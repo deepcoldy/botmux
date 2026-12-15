@@ -43,6 +43,7 @@ describe('external durable coordination provider', () => {
     // Old providers do not advertise readStoreTime. Durable consumers must treat
     // that as unsupported rather than inferring time from lease arithmetic.
     expect(store.readStoreTime).toBeUndefined();
+    expect(store.commitControlOperationCanonical).toBeUndefined();
     const acquisition = await store.acquireSessionLease({
       sessionKey: 'session-a',
       ownerId: 'worker-a',
@@ -133,6 +134,26 @@ describe('external durable coordination provider', () => {
     await store.close();
   });
 
+  it('forwards an atomic canonical control commit when the provider advertises it', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand(['--atomic-control-capability']));
+    const commit = store.commitControlOperationCanonical;
+    expect(commit).toBeDefined();
+    if (!commit) throw new Error('expected atomic control capability');
+    await expect(commit({
+      lease: { sessionKey: 'session-a', ownerId: 'worker-a', epoch: 1, leaseUntil: 1234 },
+      operationId: 'fixture-control',
+      expectedRevision: 4,
+      value: { type: 'botmux.session.primary' },
+      outbox: [],
+    })).resolves.toEqual({
+      kind: 'written',
+      record: {
+        sessionKey: 'session-a', revision: 5, value: { type: 'botmux.session.primary' }, updatedAt: 2,
+      },
+    });
+    await store.close();
+  });
+
   it.each([
     ['readStoreTime', -1],
     ['enqueueControlOperation', { kind: 'applied' }],
@@ -145,10 +166,16 @@ describe('external durable coordination provider', () => {
     ['retryControlOperationAttempt', { kind: 'applied', record: {} }],
     ['markControlOperationAmbiguous', { kind: 'applied', record: {} }],
     ['reconcileControlOperation', { kind: 'applied', record: {} }],
+    ['commitControlOperationCanonical', { kind: 'written', record: { revision: 'wrong' } }],
     ['readControlOperation', { operationId: '', state: 'completed' }],
     ['listSessions', { records: [{ revision: 'wrong' }] }],
     ['readAuxiliaryState', { revision: 'wrong' }],
     ['writeAuxiliaryState', { kind: 'written', record: { revision: 'wrong' } }],
+    ['readInboxStatus', { eventId: '', state: 'completed', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'unknown', updatedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 1.5, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'queued', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 100, completedAt: -1 }],
   ] satisfies Array<[DurableCoordinationProviderMethod, DurableJson]>)(
     'fails closed on a malformed %s result',
     (method, result) => {
@@ -303,6 +330,28 @@ describe('external durable coordination provider', () => {
       .resolves.toEqual({ kind: 'not_found' });
     await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 3 }))
       .resolves.toMatchObject({ kind: 'conflict', current: { stateKey: 'auxiliary::k', revision: 9 } });
+    await modern.close();
+  });
+
+  it('exposes readInboxStatus only when advertised by provider hello capabilities (#4070)', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.readInboxStatus).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--read-inbox-status-capability']),
+    );
+    expect(typeof modern.readInboxStatus).toBe('function');
+    await expect(modern.readInboxStatus!('evt-completed'))
+      .resolves.toEqual({ eventId: 'evt-completed', state: 'completed', updatedAt: 100, completedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-queued'))
+      .resolves.toEqual({ eventId: 'evt-queued', state: 'queued', updatedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-claimed'))
+      .resolves.toEqual({ eventId: 'evt-claimed', state: 'claimed', updatedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-missing'))
+      .resolves.toBeUndefined();
+    await expect(modern.readInboxStatus!('evt-mismatched'))
+      .rejects.toThrow(/mismatched inbox status/);
     await modern.close();
   });
 });

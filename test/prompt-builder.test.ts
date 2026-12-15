@@ -713,6 +713,34 @@ describe('local-address prompt rule removed', () => {
 describe('buildFollowUpContent', () => {
   const SESSION_ID = 'follow-up-session-456';
 
+  it.each(['codex-app', 'codex', 'claude-code', 'pi', 'traex', 'grok', 'ebsd'] as const)(
+    'routes the Dashboard lookup hint to %s only after the Dashboard has joined the conversation', (cliId) => {
+      const opts = { cliId, larkAppId: 'app_test', locale: 'zh' as const };
+      const ask = '那下一步呢？';
+      // Assert against the localized block itself rather than a hard-coded
+      // sentence, so a harmless wording edit does not turn this wiring test red.
+      const hint = t('ai.followup.session_history', undefined, 'zh');
+      const original = mockGetSession.getMockImplementation();
+      try {
+        mockGetSession.mockReturnValue({ sessionId: SESSION_ID });
+        const ordinary = buildFollowUpCliInput(ask, SESSION_ID, opts);
+        expect(ordinary.content).not.toContain(hint);
+        mockGetSession.mockReturnValue({ sessionId: SESSION_ID, dutyPrivateTranscript: true });
+        const resumed = buildFollowUpCliInput(ask, SESSION_ID, opts);
+        expect(resumed.content).toContain(hint);
+        if (cliId === 'codex-app') {
+          expect(resumed.codexAppInput?.text).toBe(ask);
+          expect(resumed.codexAppInput?.additionalContext?.botmux_application_context).toEqual({
+            kind: 'application', value: expect.stringContaining(hint),
+          });
+        }
+      } finally {
+        if (original) mockGetSession.mockImplementation(original);
+        else mockGetSession.mockReset();
+      }
+    },
+  );
+
   it('includes <session_id> only for CLIs that depend on per-turn session markers', () => {
     for (const cliId of ['kimi', 'hermes', 'doubao', 'opencode', 'opencode2', 'mimocode'] as const) {
       expect(needsFollowUpSessionIdMarker(cliId)).toBe(true);

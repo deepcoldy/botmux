@@ -112,7 +112,7 @@ import {
 } from './schedule-task-generation.js';
 import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
 import { isAssistantOwnerOfChat } from './assistant-spawn.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateFreeLoopEffort, updateFreeLoopRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -210,7 +210,7 @@ import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
 import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
@@ -2596,7 +2596,7 @@ export async function reconcileRetiredEffortTaskInput(
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2606,7 +2606,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!((cliId === 'atomcode' || cliId === 'qodercli') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -3341,8 +3341,11 @@ export async function handleCommand(
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
           const sessionCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-          if (applyNow && sessionCliId === 'atomcode') {
-            const live = await updateAtomcodeRuntimeConfig(ds);
+          if (applyNow && (sessionCliId === 'atomcode' || sessionCliId === 'freeloop')) {
+            const liveLabel = sessionCliId === 'freeloop' ? 'FreeLoop' : 'AtomCode';
+            const live = sessionCliId === 'freeloop'
+              ? await updateFreeLoopRuntimeConfig(ds)
+              : await updateAtomcodeRuntimeConfig(ds);
             if (live.status === 'applied' || live.status === 'future_only') {
               const suffix = live.status === 'applied'
                 ? '，已实时热切换生效（无需重启 CLI）。'
@@ -3365,15 +3368,15 @@ export async function handleCommand(
                   // writeSessionModelPin 写库失败时会把内存 pin 补偿回滚到本次回滚调用前的
                   // 被拒 pin 并 rethrow；空吞会让用户误以为已恢复，后续启动仍解析被拒配置。
                   rollbackFailed = true;
-                  logger.warn(`[${logTag}] AtomCode /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+                  logger.warn(`[${logTag}] ${liveLabel} /modelpin 非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
                 }
               }
               if (rollbackFailed) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，实时切换未生效；但话题模型设置回滚失败（会话存储写入异常），当前保存的仍是本次被拒绝的配置。请稍后用受支持的模型/强度重新执行 /modelpin。`);
               } else if (pinReplacedConcurrently) {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，本次设置未生效；话题固定期间已有更新的设置，当前保留最新的话题模型设置。`);
               } else {
-                await sessionReply(rootId, `AtomCode 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
+                await sessionReply(rootId, `${liveLabel} 不支持该模型/强度配置${choices}，已恢复原话题模型设置。`);
               }
               break;
             }
@@ -3524,9 +3527,11 @@ export async function handleCommand(
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
-            : cliId === 'qodercli'
-              ? 'cmd.effort.qoder_usage'
-              : 'cmd.effort.usage';
+            : cliId === 'freeloop'
+              ? 'cmd.effort.freeloop_usage'
+              : cliId === 'qodercli'
+                ? 'cmd.effort.qoder_usage'
+                : 'cmd.effort.usage';
           await sessionReply(rootId, t(usageKey, undefined, loc));
           break;
         }
@@ -3540,7 +3545,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && (((cliId === 'atomcode' || cliId === 'qodercli') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3557,7 +3562,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3575,7 +3580,9 @@ export async function handleCommand(
               ? updateCodexCliEffort
               : cliId === 'atomcode'
                 ? updateAtomcodeEffort
-                : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
+                : cliId === 'freeloop'
+                  ? updateFreeLoopEffort
+                  : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
           ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
           ds.initConfig?.model, ds.initConfig?.reasoningEffort, ds.initConfig?.qoderReasoningEffort,
@@ -3625,9 +3632,11 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : result.status === 'unavailable' && cliId === 'qodercli'
-                ? 'cmd.effort.qoder_unavailable'
-                : `cmd.effort.${result.status}`;
+              : result.status === 'unavailable' && cliId === 'freeloop'
+                ? 'cmd.effort.freeloop_unavailable'
+                : result.status === 'unavailable' && cliId === 'qodercli'
+                  ? 'cmd.effort.qoder_unavailable'
+                  : `cmd.effort.${result.status}`;
         try {
           await sessionReply(rootId, t(replyKey, {
             effort, choices: result.choices?.join(', ') ?? '',
@@ -4198,7 +4207,7 @@ export async function handleCommand(
           // deleting it would be unsafe.
           if (isSharedAdoptSession(ds)) {
             const targetSessionId = ds.session.sessionId;
-            const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+            const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
               const current = [...activeSessions.values()].find(
                 candidate => candidate.session.sessionId === targetSessionId,
               );
@@ -4211,6 +4220,11 @@ export async function handleCommand(
                 return 'refused' as const;
               }
             });
+            if (!mutation.acquired) {
+              await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+              break;
+            }
+            const detached = mutation.value;
             if (detached === 'missing') {
               await replyNoSession(replyHere, loc);
               break;
@@ -4308,7 +4322,7 @@ export async function handleCommand(
           }
           const targetSessionId = ds.session.sessionId;
           let closedCardReceipt: Promise<boolean> | undefined;
-          const closed = await withBotTurnMutation(ds.larkAppId, async () => {
+          const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
             // Re-resolve the exact session after all peer admissions drain. A
             // relay may have moved it to another key while this command was
             // admitted; closeSession removes its current identity, never the
@@ -4363,6 +4377,11 @@ export async function handleCommand(
             }
             return { status: 'closed' as const, current, card, privateCard };
           });
+          if (!mutation.acquired) {
+            await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+            break;
+          }
+          const closed = mutation.value;
           if (!closed) {
             await replyNoSession(replyHere, loc);
             break;
@@ -4640,7 +4659,7 @@ export async function handleCommand(
           break;
         }
         const closedSessionId = ds.session.sessionId;
-        const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+        const detachMutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === closedSessionId,
           );
@@ -4653,6 +4672,11 @@ export async function handleCommand(
             return 'refused' as const;
           }
         });
+        if (!detachMutation.acquired) {
+          await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+          break;
+        }
+        const detached = detachMutation.value;
         if (detached === 'missing') {
           await replyNoSession(replyHere, loc);
           break;
@@ -4975,7 +4999,7 @@ export async function handleCommand(
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
-          await sessionReply(rootId, t('cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
+          await sessionReply(rootId, t(agentSync.cliId === 'freeloop' ? 'cmd.rename.updated_queued' : 'cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
         } else if (agentSync.status === 'not_running') {
           await sessionReply(rootId, t('cmd.rename.updated_not_running', { title: updated.title }, loc));
         } else if (agentSync.status === 'unsupported') {
@@ -5075,7 +5099,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
+            let wrappedInput: { content: string; displayText?: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5106,6 +5130,7 @@ export async function handleCommand(
                   chatId: current.chatId,
                   whiteboardId: current.session.whiteboardId,
                   substituteTrigger: current.pendingSubstituteTrigger,
+                  displayText: [current.pendingCodexAppText, ...(current.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
                   codexAppText: current.pendingCodexAppText,
                   acceptedInput: current.pendingAcceptedInput,
                   codexAppApplicationContext: current.pendingCodexAppApplicationContext,
@@ -5141,6 +5166,7 @@ export async function handleCommand(
                 ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
                   ? { codexAppInput: wrappedInput.codexAppInput }
                   : {}),
+                ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
                 ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
                 codexAppInputGateFrozen: true,
               };
@@ -9450,6 +9476,7 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
+            : helpCliId === 'freeloop' ? [t('cmd.effort.freeloop_usage', undefined, loc)]
             : helpCliId === 'qodercli'
               ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
               : helpCliId === 'codex-app'

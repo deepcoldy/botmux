@@ -16,6 +16,7 @@ import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { doubaoDataRoot } from '../src/adapters/cli/doubao.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { readBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { SessionController } from '../src/core/session-controller.js';
@@ -63,7 +64,8 @@ function startScenario(options: { autoAck?: boolean } = {}) {
   mkdirSync(dataDir);
   const sessionId = randomUUID();
   const nativeId = '38452222222222222';
-  const systemDir = join(root, '.local', 'share', 'doubao_cli', 'agent_mode', '100', 'workspace',
+  const env = { HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, '.local', 'share'), LOCALAPPDATA: root };
+  const systemDir = join(doubaoDataRoot(env)!, 'agent_mode', '100', 'workspace',
     '.sessions', nativeId, 'agents', 'main', 'system');
   mkdirSync(systemDir, { recursive: true });
   const assignment = join(systemDir, 'assignment.md');
@@ -89,7 +91,7 @@ function startScenario(options: { autoAck?: boolean } = {}) {
   child = spawnTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
     env: {
-      ...tmuxEnv, HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, '.local', 'share'),
+      ...tmuxEnv, ...env,
       SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, BOTMUX_NO_CLAIM: '1',
       LARK_APP_ID: 'app_doubao', LARK_APP_SECRET: 'test-only',
     },

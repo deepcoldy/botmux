@@ -46,6 +46,17 @@ function fixture() {
 }
 
 describe('project group mode', () => {
+  it('保留存储截断后的任务标记，群卡标题和摘要只显示正文', async () => {
+    const f = fixture();
+    const body = '终'.repeat(41);
+    const title = body + ' [task:0917f0d4099c854321c8aca3f1459c31]';
+    await f.coordinator.run(f.context, { action: 'init', title, goal: '验证标题' });
+    expect(readProjectGroup(f.dataDir, f.context.chatId)?.title).toBe(title.slice(0, -1));
+    const card = JSON.parse(f.cards[0]!);
+    expect(card.header.title.content).toBe(body);
+    expect(card.config.summary.content).toContain(body + ' · ');
+  });
+
   it('defaults import notifications off and retains an opted-in policy through legacy writer calls', async () => {
     const f = fixture();
     const config = {

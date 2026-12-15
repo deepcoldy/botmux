@@ -1570,7 +1570,7 @@ import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnsw
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
-import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN, type PendingAsk } from './core/ask-types.js';
+import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell, type PendingAsk } from './core/ask-types.js';
 import { isHookPermissionAsk } from './core/ask-hook/types.js';
 import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
@@ -14399,6 +14399,7 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         ...(boundAsk.answererOpenId ? { answererOpenId: boundAsk.answererOpenId } : {}),
         ...(boundAsk.answererLabel ? { answererLabel: boundAsk.answererLabel } : {}),
         ...(boundAsk.allowTextReply !== undefined ? { allowTextReply: boundAsk.allowTextReply } : {}),
+        ...pickAskCardShell(boundAsk),
       })
       : undefined;
     return jsonRes(res, 200, recorded ?? askRoute.result);
@@ -14561,6 +14562,8 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       ? { answererOpenId: documentDelivery?.openId ?? asyncCaller ?? boundAsk.answererOpenId } : {}),
     ...(boundAsk.answererLabel ? { answererLabel: boundAsk.answererLabel } : {}),
     ...(boundAsk.allowTextReply !== undefined ? { allowTextReply: boundAsk.allowTextReply } : {}),
+    // Caller-chosen card look and timeout default (explicit asks only; parseAskBody enforces it).
+    ...pickAskCardShell(boundAsk),
     // Authoritative persistence gate (codex P1-4): derive resumability from the
     // authenticated session's FROZEN backend, not the client's origin string. A
     // PTY-backed session dies with the daemon, so its ask must NOT persist; only
@@ -26250,6 +26253,7 @@ function buildReservedInitialInput(
       chatId: ds.chatId,
       whiteboardId: ds.session.whiteboardId,
       substituteTrigger: ds.pendingSubstituteTrigger,
+      displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
       codexAppText: ds.pendingCodexAppText,
       acceptedInput: ds.pendingAcceptedInput,
       codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
@@ -26459,6 +26463,7 @@ function releaseQueuedActivationReservationNow(ds: DaemonSession, acknowledgedTo
         larkAppId: ds.larkAppId,
         chatId: ds.chatId,
         whiteboardId: ds.session.whiteboardId,
+        displayText: rawCodexText,
         codexAppText: rawCodexText || buffered.join('\n\n'),
         sessionBackendType: ds.session.backendType,
         promptInjection: sessionPromptInjection(ds),
@@ -29760,6 +29765,7 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
         && input.codexAppInput
         ? { codexAppInput: input.codexAppInput }
         : {}),
+      ...(input.displayText ? { displayText: input.displayText } : {}),
       ...(input.localImages?.length ? { localImages: input.localImages } : {}),
       codexAppInputGateFrozen: true,
     };
@@ -35899,6 +35905,7 @@ async function handleThreadReplyAdmittedInner(
           chatId: ds.session.chatId,
           whiteboardId: ds.session.whiteboardId,
           substituteTrigger,
+          displayText: parsed.content,
           codexAppText: parsed.content,
           acceptedInput: ctx.acceptedInput,
           codexAppApplicationContext,
@@ -36054,6 +36061,7 @@ async function handleThreadReplyAdmittedInner(
           chatId: ds.session.chatId,
           whiteboardId: ds.session.whiteboardId,
           substituteTrigger,
+          displayText: parsed.content,
           codexAppText: parsed.content,
           acceptedInput: ctx.acceptedInput,
           codexAppApplicationContext,
@@ -36642,6 +36650,7 @@ async function handleThreadReplyAdmittedInner(
             chatId: ds.session.chatId,
             whiteboardId: ds.session.whiteboardId,
             substituteTrigger,
+            displayText: parsed.content,
             codexAppText: parsed.content,
             acceptedInput: ctx.acceptedInput,
             codexAppApplicationContext,
@@ -36674,6 +36683,7 @@ async function handleThreadReplyAdmittedInner(
           chatId: ds.session.chatId,
           whiteboardId: ds.session.whiteboardId,
           substituteTrigger,
+          displayText: parsed.content,
           codexAppText: parsed.content,
           acceptedInput: ctx.acceptedInput,
           codexAppApplicationContext,
@@ -36945,6 +36955,7 @@ async function handleThreadReplyAdmittedInner(
             chatId: ds.session.chatId,
             whiteboardId: ds.session.whiteboardId,
             substituteTrigger,
+            displayText: parsed.content,
             codexAppText: parsed.content,
             acceptedInput: ctx.acceptedInput,
             codexAppApplicationContext,
@@ -37136,6 +37147,7 @@ async function handleThreadReplyAdmittedInner(
           chatId: ds.session.chatId,
           whiteboardId: ds.session.whiteboardId,
           substituteTrigger,
+          displayText: reforkCodexApp.text,
           codexAppText: reforkCodexApp.text,
           acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
           codexAppApplicationContext,
@@ -37166,6 +37178,7 @@ async function handleThreadReplyAdmittedInner(
         selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
         sender: queuedHasDurableTail ? undefined : reforkSender,
         substituteTrigger: queuedHasDurableTail ? undefined : substituteTrigger,
+        displayText: reforkCodexApp.text,
         codexAppText: reforkCodexApp.text,
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,

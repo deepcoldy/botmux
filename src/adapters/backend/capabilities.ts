@@ -25,7 +25,7 @@ export function backendCliCompatibilityError(
   cliId: CliId,
   adapter?: TurnTerminalAdapter | null,
 ): string | undefined {
-  if (backendType === 'zmx' && ['codex-app', 'mira', 'mir', 'dsh'].includes(cliId)) {
+  if (backendType === 'zmx' && ['codex-app', 'mira', 'mir', 'dsh', 'freeloop'].includes(cliId)) {
     return `backend "zmx" cannot carry ${cliId}'s hidden OSC final/thread events; use tmux/pty`;
   }
   if (backendType === 'hc' && hasAppRunnerOscControlChannel(cliId, adapter)) {

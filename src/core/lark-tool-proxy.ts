@@ -51,6 +51,17 @@ export async function executeHostedLarkToolRequest(client: Client, request: Lark
   return { status: response.status, headers, body: body.toString('base64') };
 }
 
+/** Explicit named_curve keeps macOS LibreSSL EC certs accepted by Bun/BoringSSL. */
+export function buildLarkToolProxyOpenSslArgs(cfgPath: string, keyPath: string, certPath: string): string[] {
+  return [
+    'req', '-x509', '-newkey', 'ec',
+    '-pkeyopt', 'ec_paramgen_curve:P-256',
+    '-pkeyopt', 'ec_param_enc:named_curve',
+    '-nodes', '-days', '1',
+    '-config', cfgPath, '-keyout', keyPath, '-out', certPath,
+  ];
+}
+
 export async function startLarkToolProxy(input: {
   brand: 'feishu' | 'lark'; forward: (request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>;
 }): Promise<{ env: NodeJS.ProcessEnv; close(): Promise<void> }> {
@@ -69,8 +80,7 @@ export async function startLarkToolProxy(input: {
   };
   try {
     writeFileSync(cfg, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${host}\n[ext]\nsubjectAltName=DNS:${host}\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n`, { mode: 0o600 });
-    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
-      '-days', '1', '-config', cfg, '-keyout', key, '-out', cert], { timeout: 10_000, stdio: 'ignore' });
+    execFileSync('openssl', buildLarkToolProxyOpenSslArgs(cfg, key, cert), { timeout: 10_000, stdio: 'ignore' });
     const handle = async (req: IncomingMessage, res: import('node:http').ServerResponse) => {
       try {
         if (req.headers.host !== host || req.headers.authorization !== `Bearer ${token}` || !safePath(req.url ?? '')) {

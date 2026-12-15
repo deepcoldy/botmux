@@ -72,7 +72,8 @@ import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
@@ -93,6 +94,7 @@ import {
   findAuthenticatedAncestorSessionContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
+  SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -9808,7 +9810,17 @@ const ASK_HELP_BODY = [
   '  ask buttons --no-text-reply          仅允许点击卡片作答，禁止话题文字回复自动结算并隐藏文字回复提示',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
   '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
-  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
+  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡；参数（含下面的卡片外壳参数）变了会报 identity conflict',
+  '  ask buttons --json                   stdout 输出一行 JSON：selected / answers / by / comment（话题里文字作答的原文，可多行）/ timedOut；',
+  '                                       带 --timeout-default 时另有 defaultApplied。不加 --json 时 stdout 只有选项 key，文字作答时为空',
+  '  ask buttons --title <text>           换掉待答卡标题（≤60 字纯文本）；作答后标题保留，只换颜色',
+  '  ask buttons --template <color>       待答卡顶条颜色：blue/wathet/turquoise/green/yellow/orange/red/carmine/violet/purple/indigo/grey',
+  '  ask buttons --body-file <md>         问题上方的 Markdown 正文（UTF-8，≤8 KiB）；其中的 <at> 会被去掉，只有 --mention 能 @ 人；不能与 --diff 同用',
+  '  ask buttons --layout row             选项排成底部一排按钮，点一下即提交（自动打开 --quick）；仅单题单选，',
+  '                                       2–4 个选项且每个标签 ≤12 字，否则仍按竖排显示；不能与 --multi、--questions-file 同用',
+  '  ask buttons --timeout-default <key>  超时无人作答时按该 key 处理：stdout 照样给 key，但 timedOut=true、defaultApplied=true，退出码 125；',
+  '                                       key 须在 --options 里，不能配 --timeout 0 或 --multi。调用方必须看 defaultApplied 或退出码区分「本人选的」和',
+  '                                       「超时按默认」；默认项是「批准 / 发布 / 删除」这类动作时不要用自动超时',
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
   '                                       否则只丢掉 @，卡片照发',
@@ -12059,6 +12071,36 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   process.exit(1);
 }
 
+type DashboardHistoryRead = {
+  messages: ReturnType<typeof dashboardHistoryMessages>;
+  /** Non-private notice when the optional dashboard record could not be read. */
+  dashboardError?: string;
+};
+
+async function readCurrentDashboardHistory(session: SessionData): Promise<DashboardHistoryRead> {
+  if (!session.dutyPrivateTranscript) return { messages: [] };
+  const dataDir = resolveDataDir();
+  let origin: ReturnType<typeof findAuthenticatedAncestorSessionContext>;
+  try { origin = findAuthenticatedAncestorSessionContext(dataDir); }
+  catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return { messages: [] };
+    throw err;
+  }
+  if (origin?.sessionId !== session.sessionId) return { messages: [] };
+  // The dashboard transcript is an optional enrichment layered on top of the
+  // already-fetched Feishu window. A corrupt/unreadable record or an unexpected
+  // shape must degrade to Feishu-only instead of failing the whole history read;
+  // the notice carries no record content.
+  try {
+    const { readGuidanceTurns } = await import('./services/private-guidance.js');
+    const turns = readGuidanceTurns(dataDir, session);
+    if (!Array.isArray(turns)) return { messages: [], dashboardError: '后台记录形状异常，本次仅返回飞书记录' };
+    return { messages: dashboardHistoryMessages(turns) };
+  } catch {
+    return { messages: [], dashboardError: '后台记录读取或解析失败，本次仅返回飞书记录' };
+  }
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -12161,9 +12203,19 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const { messages, retrieval } = await readHistoryMessages(appId, raw, readOptions, withCardJson, {
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+        ? await readCurrentDashboardHistory(s)
+        : { messages: [] };
+      const dashboard = dashboardRead.messages;
+      const dashboardNotice = dashboardRead.dashboardError ? { dashboardError: dashboardRead.dashboardError } : {};
+      const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
+      // Only a window that actually retains Dashboard rows is a mixed result;
+      // the tail can squeeze all Dashboard items out, leaving Feishu only.
+      const dashboardInWindow = Boolean(window?.dashboard.length);
+      const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
+      const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
       // history. The decisive fact is `sessionScope` (this session's own scope),
       // NOT the chat's `chat_mode`: a thread opened inside a 普通群 keeps
@@ -12177,12 +12229,12 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // cannot act on. Describe the symptom instead: the topic starts mid-discussion
       // and its own history looks too short to explain the task.
       const rangeHint = isChatScope
-        ? '范围：本次返回当前群整群最近 N 条（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
+        ? '飞书范围：当前群整群的近期消息（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
         : effectiveScope === 'thread'
-          ? '范围：本次只返回当前话题内的消息。如果话题内的内容不足以说明任务背景（例如任务像是延续话题之外的讨论、出现没有出处的指代或结论），说明上下文在话题外的群聊里：用 `botmux history --scope ambient --limit 20` 读取本话题之外、话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要群聊背景时使用，并优先用较小的 limit。'
+          ? '飞书范围：只返回当前话题内的消息。如果话题内的内容不足以说明任务背景，结合当前 Agent 会话已有的上下文以及可用的后台记录。如果还需要话题之外的群聊背景，用 `botmux history --scope ambient --limit 20` 读取话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要时使用，并优先用较小的 limit。'
           : effectiveScope === 'ambient'
-            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。要回到本话题内的消息用 `botmux history`（默认即本话题）。'
-            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只要本话题内的用 `botmux history`（默认即本话题）。';
+            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。只查本话题的飞书消息用 `botmux history --scope thread`。'
+            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只查本话题的飞书消息用 `botmux history --scope thread`。';
       const historyResult = {
         sessionId: sid,
         chatId: s.chatId,
@@ -12199,14 +12251,21 @@ async function cmdHistory(rest: string[]): Promise<void> {
         messages,
         total: messages.length,
         incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window?.countLimitReached ?? raw.length >= limit },
         rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
+        // In a mixed result the two sources have different follow-up keys: Feishu
+        // rows carry om_* messageIds for `quoted`; Dashboard rows carry only a
+        // turnId and are read via `--view full` (attachment names/meta only).
         ...(readOptions.view === 'index' || messages.some(m => (m as any).resources?.length || m.msgType === 'interactive') ? {
           hint: readOptions.view === 'index'
-            ? '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
-            : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
+            ? dashboardInWindow
+              ? '索引未展开卡片或转发。飞书行用 botmux quoted <messageId> [<id> ...] --no-download 定向读全文；Dashboard 行只有 turnId、没有飞书 messageId，不能用 quoted：用 botmux history --view full 查看其正文和附件名称（后台附件不提供 quoted 下载）。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+              : '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+            : dashboardInWindow
+              ? '飞书消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地），只读文本用 --no-download；Dashboard 行的附件仅含名称/类型元数据、正文已在本结果中，不能用 quoted 读取。筛选仅覆盖本次 --limit 窗口。'
+              : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
@@ -12216,7 +12275,39 @@ async function cmdHistory(rest: string[]): Promise<void> {
         sourceId: `${effectiveScope}:${messages.length}`,
         value: historyResult,
       });
-      console.log(JSON.stringify(decorated, null, 2));
+      // Keep private text and links out of the public message LinkRef registration path.
+      if (window && dashboardInWindow) {
+        let mixedOutput: Record<string, unknown> | undefined;
+        try {
+          const combined = [
+            ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
+            ...filterDashboardHistory(window.dashboard, readOptions),
+          ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+          mixedOutput = { ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
+            contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
+          };
+        } catch {
+          // The projection/filter are total for malformed records; this is a
+          // last-resort boundary for an unexpected render failure. The mixed
+          // window may already have squeezed Feishu out, so re-read the ORIGINAL
+          // raw Feishu window instead of emitting the partial windowed subset.
+          const fallback = await readFeishu(raw);
+          const fallbackResult = {
+            ...historyResult,
+            messages: fallback.messages,
+            total: fallback.messages.length,
+            incomplete: fallback.retrieval.detailFailures.length > 0,
+            retrieval: { ...fallback.retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+          };
+          const fallbackDecorated = readOptions.view === 'index' ? fallbackResult : await decorateSessionCliLinkRefResult({
+            sessionId: sid, appId, sourceType: 'history', sourceId: `${effectiveScope}:${fallback.messages.length}`, value: fallbackResult,
+          });
+          mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
+        }
+        console.log(JSON.stringify(mixedOutput, null, 2));
+      } else {
+        console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
+      }
     });
     await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
   } catch (err: any) {
@@ -22675,6 +22766,10 @@ export async function sendCliResolvedReport(
 
 const CLI_RESOLVED_UNKNOWN_ASK_RETRY_MS = 3_000;
 const CLI_RESOLVED_UNKNOWN_ASK_POLL_MS = 200;
+/** `botmux ask --timeout-default`: nobody answered and the preset key was applied. Not 0, so a
+ *  caller that only checks the exit code never mistakes the default for a person's answer;
+ *  not 124 (plain timeout) or 3 (ask errors). */
+const ASK_DEFAULT_APPLIED_EXIT_CODE = 125;
 
 async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   if (sub === '--help' || sub === '-h' || rest.includes('--help') || rest.includes('-h')) {
@@ -22751,10 +22846,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel, AskArgsError } =
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel,
+    parseAskTitle, parseAskTemplate, parseAskBodyMarkdown, parseAskLayout, parseAskTimeoutDefault, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
-  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES } = await import('./core/ask-types.js');
+  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES, MAX_ASK_BODY_MARKDOWN_BYTES } = await import('./core/ask-types.js');
 
   const missing = findMissingAskEnv(process.env);
   if (missing) {
@@ -22791,7 +22887,46 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   let mentionedOpenId;
   let answererLabel;
   let requestId;
+  let title;
+  let template;
+  let bodyMarkdown;
+  let layout;
+  let timeoutDefaultKey;
   try {
+    // Card shell flags take a value; the space form must not swallow the next flag
+    // (`--title --quick` would otherwise keep --quick active and also use it as the title).
+    const shellValue = (flag: string, code: ConstructorParameters<typeof AskArgsError>[0]): string | undefined => {
+      const eq = rest.find(arg => arg.startsWith(`${flag}=`));
+      if (eq !== undefined) return eq.slice(flag.length + 1);
+      const index = rest.indexOf(flag);
+      if (index < 0) return undefined;
+      const next = rest[index + 1];
+      if (next === undefined || next.startsWith('--')) throw new AskArgsError(code, `${flag} 缺少参数值`);
+      return next;
+    };
+    title = parseAskTitle(shellValue('--title', 'title_invalid'));
+    template = parseAskTemplate(shellValue('--template', 'template_invalid'));
+    layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
+    const bodyFile = shellValue('--body-file', 'body_invalid');
+    const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
+    if (layout && (multiSelect || hasQuestionsFile)) {
+      throw new AskArgsError('layout_invalid', '--layout row 只用于单题单选，不能与 --multi 或 --questions-file 混用');
+    }
+    if (bodyFile !== undefined) {
+      if (diff.path) throw new AskArgsError('body_invalid', '--body-file 不能与 --diff 混用');
+      const { readFileSync, statSync } = await import('node:fs');
+      let raw: string;
+      try {
+        if (statSync(bodyFile).size > MAX_ASK_BODY_MARKDOWN_BYTES) {
+          throw new AskArgsError('body_invalid', `--body-file 不能超过 ${MAX_ASK_BODY_MARKDOWN_BYTES / 1024} KiB`);
+        }
+        raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(bodyFile));
+      } catch (error) {
+        if (error instanceof AskArgsError) throw error;
+        throw new AskArgsError('body_invalid', '--body-file 无法读取，或不是 UTF-8 文本');
+      }
+      bodyMarkdown = parseAskBodyMarkdown(raw);
+    }
     if (rest.some(a => a === '--answerer' || a.startsWith('--answerer='))
       && (!answererOpenId || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(answererOpenId))) {
       throw new AskArgsError('questions_invalid', '--answerer 需要当前应用下已核验的 ou_ 用户标识');
@@ -22833,6 +22968,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       throw new AskArgsError('questions_invalid', '--no-text-reply 不能用于纯文本回复问题（inputMode: "text"）');
     }
     timeoutMs = parseAskTimeoutSeconds(timeoutRaw);
+    timeoutDefaultKey = parseAskTimeoutDefault(timeoutDefaultRaw, { options: questions ? undefined : options, multiSelect, timeoutMs });
     mentionedOpenId = parseAskMention(mentionRaw);
     requestId = parseAskRequestId(argValue(rest, '--request-id'));
   } catch (err) {
@@ -22861,7 +22997,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     askRelayDir,
     process.env.BOTMUX_ORIGIN_CHANNEL_ID,
   )?.capability;
-  const disableCustom = noCustom || quickMode;
+  // `--layout row` is a one-click card: it turns on --quick.
+  const disableCustom = noCustom || quickMode || layout === 'row';
   const body = {
     sessionId: askSessionId,
     chatId: process.env.BOTMUX_CHAT_ID!,
@@ -22880,6 +23017,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     ...(answererOpenId ? { answererOpenId } : {}),
     ...(answererLabel ? { answererLabel } : {}),
     ...(noTextReply ? { allowTextReply: false } : {}),
+    ...(title ? { title } : {}),
+    ...(template ? { template } : {}),
+    ...(bodyMarkdown ? { bodyMarkdown } : {}),
+    ...(layout ? { layout } : {}),
+    ...(timeoutDefaultKey !== undefined ? { timeoutDefaultKey } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
     ...(liveAskOrigin?.dispatchAttempt !== undefined
@@ -22968,6 +23110,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
         await postAsk(ackBody);
       } catch { /* durable receipt + sweep handles ambiguous delivery */ }
       if (resultKind === 'answered') process.exit(0);
+      if (resultKind === 'timedOut' && (settledResult as { defaultApplied?: unknown } | null)?.defaultApplied === true) {
+        console.error('botmux ask: 已超时，无人作答；已按 --timeout-default 预设的默认选项处理（不是本人选择）');
+        process.exit(ASK_DEFAULT_APPLIED_EXIT_CODE);
+      }
       const noWaitFailureCode = (settledResult as { failureCode?: string } | null | undefined)?.failureCode;
       if (noWaitFailureCode === 'click_only_card_not_interactive') {
         console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
@@ -22994,7 +23140,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   }
 
   // result.kind==='answered' 时用 toLegacySelected 取回旧的 string（单问单选）
-  const selected = toLegacySelected(result);
+  // `--timeout-default`：超时按默认处理时 kind 仍是 timedOut，key 在 answers[0][0]。
+  const defaultApplied = result.kind === 'timedOut' && result.defaultApplied === true;
+  const defaultKey = defaultApplied && result.kind === 'timedOut' ? result.answers?.[0]?.[0] ?? null : null;
+  const selected = defaultApplied ? defaultKey : toLegacySelected(result);
 
   let stdoutPayload: string | undefined;
   if (useJson) {
@@ -23004,15 +23153,20 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       // 此时 `selected` 必须恒为 null——否则「多选恰好 1 项」会因形状巧合退化出一个
       // key，令 `selected` 的含义随选中数量漂移（违反公开契约）。
       selected: multiSelect || questions?.some(q => q.multiSelect) ? null : selected,
-      answers: result.kind === 'answered' ? (result.answers as string[][]) : null,
+      answers: result.kind === 'answered' ? (result.answers as string[][]) : defaultKey !== null ? [[defaultKey]] : null,
       ...(questions?.some(q => q.input) ? { inputs: result.kind === 'answered' ? [...result.inputs ?? questions.map(() => null)] : null } : {}),
       by: result.kind === 'answered' ? result.by : null,
       comment: result.kind === 'answered' ? result.comment : null,
       ...(result.kind === 'answered' && result.customAnswers ? { customAnswers: result.customAnswers } : {}),
       ...(result.kind === 'answered' && result.notes ? { notes: result.notes } : {}),
       timedOut: result.kind === 'timedOut',
+      // Only callers that asked for a default see the field, so other stdout stays byte-identical.
+      ...(timeoutDefaultKey !== undefined ? { defaultApplied } : {}),
     };
     stdoutPayload = JSON.stringify(out) + '\n';
+  } else if (defaultApplied) {
+    // Same single key line as a click on that option; the exit code (125) tells them apart.
+    stdoutPayload = `${defaultKey ?? ''}\n`;
   } else if (result.kind === 'answered') {
     // 非 JSON 模式：单选输出 key，多选输出逗号分隔的 keys。
     //
@@ -23056,6 +23210,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     case 'answered':
       process.exit(0);
     case 'timedOut':
+      if (defaultApplied) {
+        console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无人作答；已按 --timeout-default 预设的默认选项「${defaultKey}」处理（不是本人选择）`);
+        process.exit(ASK_DEFAULT_APPLIED_EXIT_CODE);
+      }
       console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无回复`);
       process.exit(124);
     case 'invalidated':
@@ -25276,6 +25434,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'atomcode-runner') await import('./atomcode-runner.js');
   else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
+  else if (__entrySubcommand === 'freeloop-runner') await import('./freeloop-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
@@ -26409,9 +26568,12 @@ if (command === 'send' && inNativeGatewaySession()) {
   }
   const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
   const { readFileSync: readContentFile } = await import('node:fs');
+  // Preflight already consumed stdin for a piped body or a lone '-'.
+  // Waiting for a second EOF would leave the native send pending.
+  const cachedStdin = sendPreflight?.kind === 'plan' ? sendPreflight.plan.stdinContent : undefined;
   process.exit(await runNativeGatewaySend(process.argv.slice(3), {
     env: process.env,
-    readStdin,
+    readStdin: async () => cachedStdin ?? readStdin(),
     readFile: path => readContentFile(path, 'utf-8'),
     sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
     post: async (path, body) => {

@@ -648,7 +648,7 @@ import {
   reconcilePersistedQoderPermissionMode,
   type QoderPermissionMode,
 } from '../services/qoder-permission-mode.js';
-import { tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, tryWithBotTurnMutation, withBotTurnAdmission, withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import {
   SESSION_WAKE_DEADLINE_HEADER,
   sessionWakeAcquireTimeoutMs,
@@ -926,7 +926,7 @@ import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js'
 import { createProductionBytedcliBroker, type BytedcliBroker, type BytedcliHostLayout } from './bytedcli-broker.js';
 import { bytedcliSessionWasStrict, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
 import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
-import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl } from './platform-credential-source.js';
+import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
@@ -4196,8 +4196,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
   const ds = findActiveBySessionId(params.sessionId);
   const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
   if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
-  const scheduledIdleCleanup = isTrustedHostIpcRequest(req)
+  const trustedHost = isTrustedHostIpcRequest(req);
+  const scheduledIdleCleanup = trustedHost
     && body.idleCleanup === true && body.idleCleanupSource === 'scheduled';
+  const dashboardClose = trustedHost && body.closeSource === 'dashboard';
   if (body.executionCapacityRecovery !== undefined) {
     if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, {ok:false, error:'host_control_required'});
     const recovery = body.executionCapacityRecovery as {token?: unknown} | null;
@@ -4345,13 +4347,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/close', async (req, res, params) => {
     const archiveError = r.ok ? await cleanupArchive() : undefined;
     jsonRes(res, r.ok ? 200 : 502, { ...r, ...(archiveError ? { archiveError } : {}) });
   };
-  if (!scheduledIdleCleanup) return withBotTurnMutation(larkAppId, closeAfterDrain);
-  // A long-running admission must not block new turns while a background sweep waits.
-  const mutation = await tryWithBotTurnMutation(larkAppId, 1_000, () => {
+  // The dashboard can ask an operator to retry. Keep waiting for callers such
+  // as group leave/disband, which already completed their external action.
+  if (!scheduledIdleCleanup && !dashboardClose) return withBotTurnMutation(larkAppId, closeAfterDrain);
+  // Attachment preparation can hold an admission for minutes. Keep the close
+  // fence, but release it promptly when existing admissions cannot drain.
+  const mutation = await tryWithBotTurnMutation(larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, () => {
     if (!req.aborted && !res.destroyed) return closeAfterDrain();
   });
   if (!mutation.acquired && !res.destroyed) {
-    return jsonRes(res, 409, { ok: false, error: 'idle_cleanup_admission_busy' });
+    return jsonRes(res, 409, scheduledIdleCleanup
+      ? { ok: false, error: 'idle_cleanup_admission_busy' }
+      : { ok: false, error: 'close_admission_busy', message: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) });
   }
 });
 
@@ -7595,17 +7602,19 @@ async function handleProviderAuthRequest(
 
 type PublishedIdentity = ((tool: TriggerUserAuthTool) => string | undefined) | undefined;
 
-/** Only the broker's frozen attended actor can request this notification. */
-async function requestBrokerActorAuthorization(
+/** Only the broker's frozen attended actor can request this notification. @internal exported for route-level tests. */
+export async function requestBrokerActorAuthorization(
   {authority,signal}: Pick<import('./bytedcli-executor.js').BytedcliExecutionRequest,'authority'|'signal'>,
 ): Promise<{status:import('./provider-auth-request.js').ProviderAuthStatus}> {
   const ds = findActiveBySessionId(authority.sessionId);
   const openId = authority.personalAuthOpenId;
   if (!ds || ds.larkAppId !== authority.botAppId || !openId) return {status:'unavailable'};
   const turnId = authority.identityTurnId ?? authority.turnId;
+  const selectedPlatformUrl = () => platformBindingUrlForTransport(getBot(ds.larkAppId).config.larkTransport);
   return requestBytedcliActorAuthorization(authority,signal,{
     botConfig:()=>getBot(ds.larkAppId).config,
-    bindingKey:activePlatformCredentialBindingKey,platformPage:platformAuthorizeUrl,
+    bindingKey:()=>activePlatformCredentialBindingKey(selectedPlatformUrl()),
+    platformPage:()=>platformAuthorizeUrl(selectedPlatformUrl()),
     locale:localeForBot(ds.larkAppId),chatId:ds.chatId,
     authorizationContext:{sessionId:authority.sessionId,turnId,
       replyAnchor:platformAuthorizationReplyAnchorFor(ds,turnId)},
@@ -7627,11 +7636,12 @@ async function requestBrokerActorAuthorization(
  * authorization card. The card itself is the platform bot's direct message to
  * the person: neither the agent's result nor the conversation carries a link.
  */
-async function platformCardOutcome(
+export async function platformCardOutcome(
   ds: DaemonSession, asked: Exclude<PlatformAuthorizationRequestResult, { kind: 'legacy' }>,
   isCurrent?: () => boolean,
 ): Promise<ProviderAuthResult> {
   const loc = localeForBot(ds.larkAppId);
+  const selectedPlatformPage = () => platformAuthorizeUrl(platformBindingUrlForTransport(getBot(ds.larkAppId).config.larkTransport));
   const reply = (text: string) => replyInSession(ds, text, isCurrent).catch(() => undefined);
   switch (asked.kind) {
     case 'sent':
@@ -7641,10 +7651,10 @@ async function platformCardOutcome(
     case 'ready':
       return { status: 'ready', message: t('provider_auth.platform_ready', undefined, loc) };
     case 'undeliverable':
-      if (!asked.repeat) await reply(t('auth_link.platform_undeliverable', { url: platformAuthorizeUrl() ?? '' }, loc));
+      if (!asked.repeat) await reply(t('auth_link.platform_undeliverable', { url: selectedPlatformPage() ?? '' }, loc));
       return { status: 'undeliverable', message: t('provider_auth.platform_undeliverable', undefined, loc) };
     case 'request_cap':
-      if (!asked.repeat) await reply(t('auth_link.platform_request_cap', { url: platformAuthorizeUrl() ?? '' }, loc));
+      if (!asked.repeat) await reply(t('auth_link.platform_request_cap', { url: selectedPlatformPage() ?? '' }, loc));
       return { status: 'unavailable', message: t('provider_auth.platform_request_cap', undefined, loc) };
     case 'unavailable':
       return { status: 'unavailable', message: t('provider_auth.platform_unavailable', undefined, loc) };
@@ -16598,7 +16608,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   // Per-bot dsh / MiniMax runner timeout (`--turn-timeout-ms`). The
   // field is optional in the body, so distinguish absent (preserve) from
   // present-but-empty (clear → watchdog disabled) like reasoningEffort does.
-  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax' || selected.cliId === 'atomcode' || selected.cliId === 'qodercli';
+  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax' || selected.cliId === 'atomcode' || selected.cliId === 'qodercli' || selected.cliId === 'freeloop';
   const turnTimeoutFieldPresent = Object.prototype.hasOwnProperty.call(body, 'turnTimeoutMs');
   let nextTurnTimeoutMs: number | undefined;
   if (turnTimeoutFieldPresent && body.turnTimeoutMs !== null && body.turnTimeoutMs !== '') {
@@ -19642,6 +19652,7 @@ export function startIpcServer(opts: {
     : undefined;
   const bytedcliBroker = opts.bytedcliBroker ?? createProductionBytedcliBroker({
     daemonBootId: getDaemonBootId(), dataDir: config.session.dataDir, findSession: findActiveBySessionId,
+    botConfig: appId => getBot(appId).config,
     policy: ds => getBot(ds.larkAppId).config.triggerUserAuth,
     internalAuthority: executor => {
       const ds = findActiveBySessionId(executor.sessionId);

@@ -46,7 +46,7 @@ import {
 } from '../../core/streaming-card-post-slot.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
 import { resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
-import { writeSessionModelPin, recordTurnExplicitMention } from '../../core/worker-pool.js';
+import { writeSessionModelPin, recordTurnExplicitMention, updateFreeLoopRuntimeConfig } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
@@ -138,7 +138,7 @@ import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js'
 import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
-import { cliHasNoRawPassthroughSurface, cliSupportsCompactAction } from '../../core/passthrough-commands.js';
+import { cliSupportsCompactAction, cliSupportsSessionModelAction } from '../../core/passthrough-commands.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
@@ -201,7 +201,7 @@ import {
 } from '../../services/local-cli-opener.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from '../../core/session-mutation-guard.js';
 import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
-import { runDetachedBotTurnAdmission, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
+import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
@@ -966,6 +966,7 @@ export async function commitRepoSelection(
               chatId: ds.chatId,
               whiteboardId: ds.session.whiteboardId,
               substituteTrigger: ds.pendingSubstituteTrigger,
+              displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
               codexAppText: ds.pendingCodexAppText,
               acceptedInput: ds.pendingAcceptedInput,
               codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
@@ -1017,6 +1018,7 @@ export async function commitRepoSelection(
           ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
             ? { codexAppInput: wrappedInput.codexAppInput }
             : {}),
+          ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
           ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
           codexAppInputGateFrozen: true,
         };
@@ -4753,7 +4755,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // conversation; treat it as "disconnect BotMux" just like /close does.
       if (isSharedAdoptSession(ds)) {
         const targetSessionId = ds.session.sessionId;
-        const disconnected = await withBotTurnMutation(ds.larkAppId, async () => {
+        const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === targetSessionId,
           );
@@ -4767,6 +4769,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
         });
         const locDs = localeForBot(ds.larkAppId);
+        if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
+        const disconnected = mutation.value;
         if (disconnected === 'missing') {
           return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
         }
@@ -4792,7 +4796,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return;
       }
       const targetSessionId = ds.session.sessionId;
-      const closed = await withBotTurnMutation(ds.larkAppId, async () => {
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
         // Card payload roots survive transfers. Re-resolve by immutable session
         // id after draining admissions, then let the pool remove the target's
         // CURRENT activeSessionKey. Never delete the stale payload root, which
@@ -4850,6 +4854,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         return { status: 'closed' as const, current, botCfg, card, patchClickedCardInPlace };
       });
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
+      const closed = mutation.value;
       if (!closed) {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
@@ -5018,7 +5024,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     if (actionType === 'disconnect' && ds) {
       const targetSessionId = ds.session.sessionId;
-      const disconnected = await withBotTurnMutation(ds.larkAppId, async () => {
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
         const current = [...activeSessions.values()].find(
           candidate => candidate.session.sessionId === targetSessionId,
         );
@@ -5032,6 +5038,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
       });
       const locDs = localeForBot(ds.larkAppId);
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
+      const disconnected = mutation.value;
       if (disconnected === 'missing') {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
@@ -6388,7 +6396,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli' || compactCliId === 'freeloop';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
@@ -6563,7 +6571,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // whose only outcome is a refusal.
         const claude = sessionUsesClaudeCode(ds);
         if ((claude && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane))
-          || cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+          || !cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
           const cardJson = menuNoticeCard(t(claude ? 'card.session_settings.unsupported' : 'card.reply_actions.model_unsupported', undefined, loc));
           await deliverEphemeralOrReply(ds, operatorOpenId, cardJson, 'interactive',
             () => sessionReply(rootId, cardJson, 'interactive'));
@@ -6611,8 +6619,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!ds.worker || ds.worker.killed) {
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
-      if (cliHasNoRawPassthroughSurface(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || (sessionCliId(ds) !== 'codex' && !deps.deliverPassthroughCommand)) {
+      if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
+        || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'freeloop' && !deps.deliverPassthroughCommand)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -6652,7 +6660,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('card.reply_actions.model_busy', undefined, loc) } };
       }
       if (sessionCliId(ds) !== cliId
-        || cliHasNoRawPassthroughSurface(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
+        || !cliSupportsSessionModelAction(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       // A bot-level `disabledPassthroughCommands: ['/model']` is authoritative
@@ -6673,12 +6681,50 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (freshStrict && !freshStrict.includes(slug)) {
         return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
+      const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
       try {
         writeSessionModelPin(ds, { model: slug, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() });
       } catch (error) { return { toast: { type: 'warning', content: String(error instanceof Error ? error.message : error) } }; }
+      const writtenPin = ds.session.modelPin;
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      if (cliId === 'freeloop') {
+        const live = await updateFreeLoopRuntimeConfig(ds);
+        if (live.status === 'applied' || live.status === 'future_only') {
+          const suffix = live.status === 'applied'
+            ? '，已实时热切换生效（无需重启 CLI）'
+            : '，已更新运行配置，从下一轮生效（无需重启 CLI）';
+          logger.info(`[${tag(ds)}] reply-card menu: freeloop model ${slug} applied live (${live.status})`);
+          return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : ''}${suffix}` } };
+        }
+        if (live.status === 'invalid') {
+          const pinReplacedConcurrently = ds.session.modelPin !== writtenPin;
+          let rollbackFailed = false;
+          if (!pinReplacedConcurrently) {
+            try {
+              writeSessionModelPin(ds, beforePin);
+            } catch (rollbackError) {
+              rollbackFailed = true;
+              logger.warn(`[${tag(ds)}] FreeLoop 卡片切模型非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+            }
+          }
+          if (rollbackFailed) {
+            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，实时切换未生效，且原设置回滚失败，请重新选择受支持的模型。' } };
+          }
+          if (pinReplacedConcurrently) {
+            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，本次未生效；已保留并发更新后的最新模型设置。' } };
+          }
+          return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，已恢复原设置。' } };
+        }
+        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后 /restart。', 'text', ds.larkAppId);
+        } }, { applyModelPinNow: true });
+        if (!restart || restart.startFailure) {
+          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
+        }
+        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : ''}，正在重启 CLI 应用` } };
+      }
       if (cliId === 'codex') {
         // A model pin is applied by the managed restart. Sending /model as well
         // races its text/Enter write against teardown, and a deferred replay can
