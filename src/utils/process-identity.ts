@@ -206,10 +206,8 @@ function readPosixProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
-  if (process.platform === 'darwin') {
-    const libprocLstart = darwinReadProcessLstart(pid, timeZone, { allowNodeBridge: false });
-    if (libprocLstart) return libprocLstart;
-  }
+  // Preserve the legacy ps rendering whenever it works. The Darwin fallback
+  // separately reproduces ps's scrubbed-TZ local-time contract.
   const ps = systemPsBin();
   if (ps) {
     try {
