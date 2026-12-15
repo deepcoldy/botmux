@@ -107,7 +107,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   bridge.save();
   // The context of the earlier conversation does not carry over: say so on the
   // card the requester is looking at. Once, best effort.
-  if (confirmedAdmissionNotice(task) === 'stream') {
+  if (confirmedAdmissionNotice(task) === 'stream' && bridge.taskAllowed(task)) {
     try {
       await bridge.replyTask(task, WECOM_SESSION_RENEWED, { streamId: task.streamId, finish: false });
     } catch { /* not retried */ }
@@ -129,6 +129,12 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
           // renewSession 的目录/通知等待窗里任务可能已被 Dashboard close /
           // 撤销结束：不再对一个已交付/撤销的任务发起新 turn。
           if (task.revoked || task.delivered) return undefined;
+          // A grant can also expire while the old session or its replacement
+          // is being looked up. Check before sending the fresh request.
+          if (!bridge.taskAllowed(task)) {
+            bridge.revoke(task);
+            return undefined;
+          }
           continue;
         }
         return undefined;
