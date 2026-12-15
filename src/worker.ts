@@ -793,8 +793,8 @@ import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
-import { FreeLoopRename } from './core/freeloop-rename.js';
-import { normalizeFreeLoopCotMarker } from './services/freeloop-cot.js';
+import { OnlyLoopsRename } from './core/onlyloops-rename.js';
+import { normalizeOnlyLoopsCotMarker } from './services/onlyloops-cot.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -8716,7 +8716,7 @@ function adoptWriteFenceIsCurrent(fence: AdoptWriteFence): boolean {
 /** Latest requested canonical session title. Unlike a normal prompt this is an
  * administrative TUI command: never type-ahead while the agent is busy, never
  * open a model turn, and latest-wins if several renames arrive before idle. */
-const freeLoopRename = new FreeLoopRename();
+const onlyLoopsRename = new OnlyLoopsRename();
 let pendingSessionRename: string | null = null;
 let nativeSessionTitleSyncInFlight: string | undefined;
 let nativeSessionTitleAppliedThreadId: string | undefined;
@@ -9697,7 +9697,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && isCompactCommandContent(msg.content)
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') && isCompactCommandContent(msg.content)
     && (!isPromptReady || commandLineWritesPending > 0)) {
     pendingRawInputs.push(msg);
     return;
@@ -9835,7 +9835,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       // been cancelled cleanly: one that could not be is left to ZMX recovery
       // (the notice below says so), and reannouncing ready would invite the
       // very input that backend now refuses.
-      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop')
+      const untouchedCompact = (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops')
         && isCompactCommandContent(msg.content)
         && err instanceof SubmissionWriteError && !err.submissionStarted
         && !recoveryFailureReason
@@ -10067,7 +10067,7 @@ function setCaptureIdentity(
     currentPromotedFromDispatchAttempt = currentBotmuxDispatchAttempt;
     currentPromotedAbsorbedTurn = false;
   }
-  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop')) {
+  if (changed && (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops')) {
     minimaxFinalReceiver.reset({
       preserveDeferred: lastInitConfig?.cliId === 'qodercli' && turnId !== undefined,
     });
@@ -10110,7 +10110,7 @@ let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
-const freeloopRunnerState: { activeTurn?: { turnId: string; dispatchAttempt?: number; nativeSessionId?: string; consumed?: boolean } } = {};
+const onlyloopsRunnerState: { activeTurn?: { turnId: string; dispatchAttempt?: number; nativeSessionId?: string; consumed?: boolean } } = {};
 interface AntigravityReconcileHint {
   textSha256: string;
   sampledTranscriptPath?: string;
@@ -12727,7 +12727,7 @@ function syncQueuedTurnsFromMarkerDisk(): boolean {
         // IM delivery can advance the marker before the native runner has
         // accepted a steer or emitted its host final. Only the live runner
         // owns this transition. Reattach still imports its initial identity.
-        if (typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'freeloop'
+        if (typeof lastInitConfig !== 'undefined' && lastInitConfig?.cliId === 'onlyloops'
           && currentBotmuxTurnId && parsed?.turnId !== currentBotmuxTurnId
           && !isPromptReady && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)
           && queuedTypeAheadTurns.some(t => t.turnId === parsed?.turnId)) return;
@@ -12873,7 +12873,7 @@ function advanceQueuedTypeAheadTurn(reason: string): boolean {
   return true;
 }
 
-function promoteFreeLoopQueuedTurn(
+function promoteOnlyLoopsQueuedTurn(
   targetTurnId: string,
   targetAttempt: number | undefined,
   reason: string,
@@ -12898,7 +12898,7 @@ function promoteFreeLoopQueuedTurn(
   markActiveTurnStarted(next);
   writeCliPidMarker();
   publishSandboxRelayCapability();
-  log(`Advanced FreeLoop active turn (${reason}): ${prevTurnId?.slice(0, 12) ?? '-'} -> ${currentBotmuxTurnId?.slice(0, 12) ?? '-'} (remaining queued: ${queuedTypeAheadTurns.length})`);
+  log(`Advanced OnlyLoops active turn (${reason}): ${prevTurnId?.slice(0, 12) ?? '-'} -> ${currentBotmuxTurnId?.slice(0, 12) ?? '-'} (remaining queued: ${queuedTypeAheadTurns.length})`);
   return true;
 }
 
@@ -13643,7 +13643,7 @@ function failPendingAtomcodeControlRequests(status: 'unavailable' | 'error' = 'u
   }
 }
 
-const freeloopControlRequests = new Map<string, {
+const onlyloopsControlRequests = new Map<string, {
   kind: 'effort' | 'config';
   model?: string;
   effort?: string;
@@ -13651,12 +13651,12 @@ const freeloopControlRequests = new Map<string, {
   timer: NodeJS.Timeout;
 }>();
 
-function failPendingFreeLoopControlRequests(status: 'unavailable' | 'error' = 'unavailable'): void {
-  for (const [requestId, request] of freeloopControlRequests) {
+function failPendingOnlyLoopsControlRequests(status: 'unavailable' | 'error' = 'unavailable'): void {
+  for (const [requestId, request] of onlyloopsControlRequests) {
     clearTimeout(request.timer);
-    freeloopControlRequests.delete(requestId);
+    onlyloopsControlRequests.delete(requestId);
     send({
-      type: request.kind === 'effort' ? 'freeloop_effort_result' : 'freeloop_config_result',
+      type: request.kind === 'effort' ? 'onlyloops_effort_result' : 'onlyloops_config_result',
       requestId,
       status,
     });
@@ -13815,7 +13815,7 @@ function stopCodexAppControlChannel(
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
   failPendingAtomcodeControlRequests('unavailable');
-  failPendingFreeLoopControlRequests('unavailable');
+  failPendingOnlyLoopsControlRequests('unavailable');
   codexAppRunnerProcessIdentity = undefined;
   clearCodexAppEngineIdentity();
   // Attribution belongs to exactly one worker/control generation.  A fresh or
@@ -17152,7 +17152,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // Independent of the capped/display-only CoT buffer. No text, args or results
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
-    || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'freeloop') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
+    || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'onlyloops') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
     send({ type: 'turn_progress', turnId: turn.turnId,
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
@@ -34463,7 +34463,7 @@ const appRunnerControlDecoder = new RunnerControlDecoder();
 const minimaxFinalReceiver = new MinimaxFinalReceiver(
   payload => {
     void handleTrustedCodexAppMarker('final', payload);
-    // AtomCode / Qoder CLI / FreeLoop: arm the bounded lost-idle recovery anchored on this
+    // AtomCode / Qoder CLI / OnlyLoops: arm the bounded lost-idle recovery anchored on this
     // trusted final, unless a queued type-ahead successor was just promoted and
     // is now actively running (no-op for minimax and for chunked duplicates).
     const qoderHandoffDeferred = lastInitConfig?.cliId === 'qodercli'
@@ -34640,7 +34640,7 @@ async function handleTrustedCodexAppMarker(
   payload: Record<string, unknown>,
   control?: { generation: string; seq: number; socket?: Socket; channelId?: number; epoch?: string },
 ): Promise<boolean> {
-  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop')
+  const acpRuntimeCliId = (lastInitConfig?.cliId === 'antigravity' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops')
     && cliAdapter?.runnerFramedInput
     ? lastInitConfig.cliId
     : undefined;
@@ -34654,7 +34654,7 @@ async function handleTrustedCodexAppMarker(
         reasoningEffort, source: 'acp-config' });
       return true;
     }
-    if (((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'freeloop') && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
+    if (((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'onlyloops') && (!lastInitConfig?.cliSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId))
       || (reasoningEffort !== null && !isNativeReasoningEffort(reasoningEffort))) return false;
     publishNativeReasoningObservation({ cliId: acpRuntimeCliId, nativeSessionId: payload.nativeSessionId,
       reasoningEffort, source: 'acp-config' });
@@ -34708,7 +34708,7 @@ async function handleTrustedCodexAppMarker(
       || (payload.reasoningEffort !== undefined && (
         typeof payload.reasoningEffort !== 'string'
         || payload.reasoningEffort.length > 32
-        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli' || acpRuntimeCliId === 'freeloop') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
+        || ((acpRuntimeCliId === 'atomcode' || acpRuntimeCliId === 'qodercli' || acpRuntimeCliId === 'onlyloops') && !isNativeReasoningEffortForCli(acpRuntimeCliId, payload.reasoningEffort))
       ))) return false;
     let mode: string | undefined;
     if (payload.mode !== undefined) {
@@ -34840,20 +34840,20 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
-  if (kind === 'freeloop_bound' && lastInitConfig?.cliId === 'freeloop') {
+  if (kind === 'onlyloops_bound' && lastInitConfig?.cliId === 'onlyloops') {
     if (!payload.nativeSessionId || payload.nativeSessionId !== lastInitConfig.cliSessionId) return false;
-    freeLoopRename.thread(lastInitConfig.cliSessionId!, lastInitConfig, cliSpawnGeneration, true);
+    onlyLoopsRename.thread(lastInitConfig.cliSessionId!, lastInitConfig, cliSpawnGeneration, true);
     return true;
   }
-  if (kind === 'rename_result' && lastInitConfig?.cliId === 'freeloop') {
+  if (kind === 'rename_result' && lastInitConfig?.cliId === 'onlyloops') {
     if (typeof payload.requestId !== 'string' || !['applied', 'unavailable', 'error'].includes(String(payload.status))) return false;
-    log(`FreeLoop native rename ${payload.status} (${payload.requestId})`);
+    log(`OnlyLoops native rename ${payload.status} (${payload.requestId})`);
     return true;
   }
-  if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'freeloop') {
+  if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'onlyloops') {
     if (typeof payload.requestId !== 'string') return false;
     const expectedKind = kind === 'effort_result' ? 'effort' : 'config';
-    const pending = freeloopControlRequests.get(payload.requestId);
+    const pending = onlyloopsControlRequests.get(payload.requestId);
     if (!pending || pending.kind !== expectedKind) return false;
     if (!['applied', 'future_only', 'invalid', 'unavailable', 'error'].includes(String(payload.status))
       || (payload.reason !== undefined
@@ -34862,7 +34862,7 @@ async function handleTrustedCodexAppMarker(
         || payload.choices.length > 256
         || !payload.choices.every(choice => typeof choice === 'string')))) return false;
     clearTimeout(pending.timer);
-    freeloopControlRequests.delete(payload.requestId);
+    onlyloopsControlRequests.delete(payload.requestId);
     if (payload.status === 'applied' || payload.status === 'future_only') {
       if (pending.model) {
         lastInitConfig.model = pending.model.toLowerCase() === 'auto' ? undefined : pending.model;
@@ -34879,8 +34879,8 @@ async function handleTrustedCodexAppMarker(
       ...(payload.choices ? { choices: payload.choices as string[] } : {}),
       ...(payload.reason ? { reason: payload.reason as import('./types.js').CodexAppEffortResult['reason'] } : {}),
     };
-    if (expectedKind === 'effort') send({ type: 'freeloop_effort_result', ...resultFields });
-    else send({ type: 'freeloop_config_result', ...resultFields });
+    if (expectedKind === 'effort') send({ type: 'onlyloops_effort_result', ...resultFields });
+    else send({ type: 'onlyloops_config_result', ...resultFields });
     return true;
   }
   if (kind === 'effort_rejected' && acpRuntimeCliId === 'qodercli') {
@@ -35177,8 +35177,8 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
   if (kind === 'thread' && typeof payload.threadId === 'string') {
-    if (lastInitConfig?.cliId === 'freeloop' && payload.threadId) {
-      freeLoopRename.thread(payload.threadId, lastInitConfig, cliSpawnGeneration, false);
+    if (lastInitConfig?.cliId === 'onlyloops' && payload.threadId) {
+      onlyLoopsRename.thread(payload.threadId, lastInitConfig, cliSpawnGeneration, false);
     }
     if (lastInitConfig?.forkSession && payload.threadId && payload.threadId !== lastInitConfig.cliSessionId) {
       lastInitConfig.forkSession = false;
@@ -35187,7 +35187,7 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
-  if (kind === 'turn_started' && lastInitConfig?.cliId === 'freeloop') {
+  if (kind === 'turn_started' && lastInitConfig?.cliId === 'onlyloops') {
     const startedTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
     const startedAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
       ? payload.dispatchAttempt : undefined;
@@ -35201,11 +35201,11 @@ async function handleTrustedCodexAppMarker(
       : undefined;
     if (!matchesCurrent && !matchedQueued) return false;
     const resolvedAttempt = matchesCurrent ? currentBotmuxDispatchAttempt : matchedQueued!.dispatchAttempt;
-    if (matchedQueued && typeof promoteFreeLoopQueuedTurn === 'function') {
-      promoteFreeLoopQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'freeloop_turn_started');
+    if (matchedQueued && typeof promoteOnlyLoopsQueuedTurn === 'function') {
+      promoteOnlyLoopsQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'onlyloops_turn_started');
     }
-    if (typeof freeloopRunnerState !== 'undefined') {
-      freeloopRunnerState.activeTurn = {
+    if (typeof onlyloopsRunnerState !== 'undefined') {
+      onlyloopsRunnerState.activeTurn = {
         turnId: startedTurnId,
         nativeSessionId: startedNativeSessionId,
         ...(resolvedAttempt !== undefined ? { dispatchAttempt: resolvedAttempt } : {}),
@@ -35214,16 +35214,16 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
-  if (kind === 'freeloop_consumed' && lastInitConfig?.cliId === 'freeloop') {
-    const host = freeloopRunnerState.activeTurn;
+  if (kind === 'onlyloops_consumed' && lastInitConfig?.cliId === 'onlyloops') {
+    const host = onlyloopsRunnerState.activeTurn;
     if (!host || host.consumed || payload.turnId !== host.turnId || payload.dispatchAttempt !== host.dispatchAttempt
       || !host.nativeSessionId || payload.nativeSessionId !== host.nativeSessionId) return false;
     host.consumed = true;
-    acknowledgeNativeInputConsumed(host.turnId, 'freeloop_acp_prompt', host.nativeSessionId, undefined, host.dispatchAttempt);
+    acknowledgeNativeInputConsumed(host.turnId, 'onlyloops_acp_prompt', host.nativeSessionId, undefined, host.dispatchAttempt);
     return true;
   }
 
-  if (kind === 'steer_accepted' && lastInitConfig?.cliId === 'freeloop') {
+  if (kind === 'steer_accepted' && lastInitConfig?.cliId === 'onlyloops') {
     const steeredTurnId = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : undefined;
     const hostTurnId = typeof payload.hostTurnId === 'string' && payload.hostTurnId ? payload.hostTurnId : undefined;
     const steeredAttempt = typeof payload.dispatchAttempt === 'number' && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
@@ -35235,7 +35235,7 @@ async function handleTrustedCodexAppMarker(
     if (!steeredTurnId || !hostTurnId || steeredTurnId === hostTurnId) return false;
     const matchesCurrentHost = hostTurnId === currentBotmuxTurnId
       && (hostAttempt === undefined || hostAttempt === currentBotmuxDispatchAttempt);
-    const runnerActive = typeof freeloopRunnerState !== 'undefined' ? freeloopRunnerState.activeTurn : undefined;
+    const runnerActive = typeof onlyloopsRunnerState !== 'undefined' ? onlyloopsRunnerState.activeTurn : undefined;
     const matchesRunnerHost = !!runnerActive
       && hostTurnId === runnerActive.turnId
       && (hostAttempt === undefined || hostAttempt === runnerActive.dispatchAttempt);
@@ -35250,7 +35250,7 @@ async function handleTrustedCodexAppMarker(
     if (!matchedQueued && !matchesCurrentSteered) return false;
     acknowledgeNativeInputConsumed(
       steeredTurnId,
-      'freeloop_acp_steer',
+      'onlyloops_acp_steer',
       steeredNativeSessionId,
       undefined,
       matchedQueued ? matchedQueued.dispatchAttempt : currentBotmuxDispatchAttempt,
@@ -35286,11 +35286,11 @@ async function handleTrustedCodexAppMarker(
   }
 
   if (kind === 'cot') {
-    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') {
+    if (lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
       const marker = lastInitConfig.cliId === 'qodercli'
         ? normalizeQoderCotMarker(lastInitConfig.cliId, payload)
-        : lastInitConfig.cliId === 'freeloop'
-          ? normalizeFreeLoopCotMarker(lastInitConfig.cliId, payload)
+        : lastInitConfig.cliId === 'onlyloops'
+          ? normalizeOnlyLoopsCotMarker(lastInitConfig.cliId, payload)
           : normalizeAtomcodeCotMarker(lastInitConfig.cliId, payload);
       if (!marker) {
         log(`${cliName()} dropped untrusted or malformed cot control marker`);
@@ -35639,7 +35639,7 @@ async function handleTrustedCodexAppMarker(
     let linkRefMode: 'observe' | 'enabled' | undefined;
     let codexAppDispatchId: string | undefined;
     let codexAppDispatchHandle: number | undefined;
-    let freeloopReconciledHostTurn: { turnId: string; dispatchAttempt?: number } | undefined;
+    let onlyloopsReconciledHostTurn: { turnId: string; dispatchAttempt?: number } | undefined;
     if (isCodexAppCliId(lastInitConfig?.cliId)) {
       // flushPending may finish writing N+1 before final N arrives.  Attribute
       // only from the immutable worker-owned FIFO head; currentBotmuxTurnId is
@@ -35705,7 +35705,7 @@ async function handleTrustedCodexAppMarker(
       // exactly one extra logical slot but keeps awaiting=true / never publishes
       // ready; only the real final clears awaiting. See the post-commit block.
     } else {
-      // Mira/Mir/FreeLoop retain their terminal OSC control path and do not use
+      // Mira/Mir/OnlyLoops retain their terminal OSC control path and do not use
       // the Codex App serial dispatch FIFO.
       const identity = resolveCodexAppFinalTurnIdentity(
         payload,
@@ -35718,7 +35718,7 @@ async function handleTrustedCodexAppMarker(
         : undefined;
       if (!identity.ok) {
         let reconciledTurnId: string | undefined;
-        if (lastInitConfig?.cliId === 'freeloop') {
+        if (lastInitConfig?.cliId === 'onlyloops') {
           const markerTurnId = identity.markerTurnId;
           // Case 1: runner completed a queued turn whose turn_started had not
           // yet advanced currentBotmuxTurnId.
@@ -35726,8 +35726,8 @@ async function handleTrustedCodexAppMarker(
             ? queuedTypeAheadTurns.find(q =>
               q.turnId === markerTurnId && (markerDispatchAttempt === undefined || q.dispatchAttempt === markerDispatchAttempt))
             : undefined;
-          if (matchedQueued && typeof promoteFreeLoopQueuedTurn === 'function'
-            && promoteFreeLoopQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'freeloop_final')) {
+          if (matchedQueued && typeof promoteOnlyLoopsQueuedTurn === 'function'
+            && promoteOnlyLoopsQueuedTurn(matchedQueued.turnId, matchedQueued.dispatchAttempt, 'onlyloops_final')) {
             reconciledTurnId = matchedQueued.turnId;
             nativeTurnId = markerTurnId;
             dispatchAttempt = matchedQueued.dispatchAttempt;
@@ -35745,12 +35745,12 @@ async function handleTrustedCodexAppMarker(
               return memberTurnId === currentBotmuxTurnId
                 && (memberAttempt === undefined || memberAttempt === currentBotmuxDispatchAttempt);
             });
-            const host = typeof freeloopRunnerState !== 'undefined' ? freeloopRunnerState.activeTurn : undefined;
+            const host = typeof onlyloopsRunnerState !== 'undefined' ? onlyloopsRunnerState.activeTurn : undefined;
             if (matchedSteeredCurrent && host?.turnId === markerTurnId && host.dispatchAttempt === markerDispatchAttempt) {
               reconciledTurnId = currentBotmuxTurnId;
               nativeTurnId = markerTurnId;
               dispatchAttempt = currentBotmuxDispatchAttempt;
-              freeloopReconciledHostTurn = {
+              onlyloopsReconciledHostTurn = {
                 turnId: markerTurnId,
                 ...(markerDispatchAttempt !== undefined ? { dispatchAttempt: markerDispatchAttempt } : {}),
               };
@@ -36016,10 +36016,10 @@ async function handleTrustedCodexAppMarker(
     const silenceDisposition = appRunnerSilenceDisposition({
       finalContent, status: outcome.status, nativeGatewayCore: isNativeGatewayCoreProcess(), cliId: lastInitConfig?.cliId,
     });
-    const freeloopSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
-    if (lastInitConfig?.cliId === 'freeloop') {
-      if (typeof freeloopRunnerState !== 'undefined') {
-        freeloopRunnerState.activeTurn = undefined;
+    const onlyloopsSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
+    if (lastInitConfig?.cliId === 'onlyloops') {
+      if (typeof onlyloopsRunnerState !== 'undefined') {
+        onlyloopsRunnerState.activeTurn = undefined;
       }
       if (Array.isArray(payload.steeredTurns)) {
         const seen = new Set<string>();
@@ -36036,21 +36036,21 @@ async function handleTrustedCodexAppMarker(
           const dedupKey = `${matched.turnId}\0${matched.dispatchAttempt ?? ''}`;
           if (seen.has(dedupKey)) continue;
           seen.add(dedupKey);
-          freeloopSteeredMembers.push({
+          onlyloopsSteeredMembers.push({
             turnId: matched.turnId,
             ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
           });
         }
       }
     }
-    if (freeloopReconciledHostTurn) {
-      inflightInputs.retireTurn(freeloopReconciledHostTurn.turnId);
-      if (!turnTerminalEmitted(freeloopReconciledHostTurn.turnId, freeloopReconciledHostTurn.dispatchAttempt)) {
+    if (onlyloopsReconciledHostTurn) {
+      inflightInputs.retireTurn(onlyloopsReconciledHostTurn.turnId);
+      if (!turnTerminalEmitted(onlyloopsReconciledHostTurn.turnId, onlyloopsReconciledHostTurn.dispatchAttempt)) {
         emitTurnTerminal(
-          freeloopReconciledHostTurn.turnId,
+          onlyloopsReconciledHostTurn.turnId,
           outcome.status,
           outcome.errorCode,
-          freeloopReconciledHostTurn.dispatchAttempt,
+          onlyloopsReconciledHostTurn.dispatchAttempt,
           silenceDisposition,
           undefined,
           completedAtMs,
@@ -36058,7 +36058,7 @@ async function handleTrustedCodexAppMarker(
           undefined,
           undefined,
           undefined,
-          { absorbedTurnIds: [turnId, ...freeloopSteeredMembers.map(member => member.turnId)] },
+          { absorbedTurnIds: [turnId, ...onlyloopsSteeredMembers.map(member => member.turnId)] },
         );
       }
     }
@@ -36074,23 +36074,23 @@ async function handleTrustedCodexAppMarker(
       undefined,
       undefined,
       undefined,
-      freeloopReconciledHostTurn
+      onlyloopsReconciledHostTurn
         ? {
-          absorbedIntoTurnId: freeloopReconciledHostTurn.turnId,
-          ...(freeloopReconciledHostTurn.dispatchAttempt !== undefined
-            ? { absorbedIntoDispatchAttempt: freeloopReconciledHostTurn.dispatchAttempt }
+          absorbedIntoTurnId: onlyloopsReconciledHostTurn.turnId,
+          ...(onlyloopsReconciledHostTurn.dispatchAttempt !== undefined
+            ? { absorbedIntoDispatchAttempt: onlyloopsReconciledHostTurn.dispatchAttempt }
             : {}),
           absorbedCoverage: 'host_execution',
         }
-        : freeloopSteeredMembers.length > 0
-          ? { absorbedTurnIds: freeloopSteeredMembers.map(member => member.turnId) }
+        : onlyloopsSteeredMembers.length > 0
+          ? { absorbedTurnIds: onlyloopsSteeredMembers.map(member => member.turnId) }
           : undefined,
     );
-    const absorbedHostTurnId = freeloopReconciledHostTurn?.turnId ?? turnId;
-    const absorbedHostDispatchAttempt = freeloopReconciledHostTurn
-      ? freeloopReconciledHostTurn.dispatchAttempt
+    const absorbedHostTurnId = onlyloopsReconciledHostTurn?.turnId ?? turnId;
+    const absorbedHostDispatchAttempt = onlyloopsReconciledHostTurn
+      ? onlyloopsReconciledHostTurn.dispatchAttempt
       : dispatchAttempt;
-    for (const member of freeloopSteeredMembers) {
+    for (const member of onlyloopsSteeredMembers) {
       inflightInputs.retireTurn(member.turnId);
       emitTurnTerminal(
         member.turnId,
@@ -36193,9 +36193,9 @@ function handleAppRunnerOscMarker(body: string): void {
   let owner = { turnId: currentBotmuxTurnId, dispatchAttempt: currentBotmuxDispatchAttempt };
   // The runner can fail before turn_started, or finish a host already
   // displaced by an absorbed steer. Only use identities held by the worker.
-  if (lastInitConfig?.cliId === 'freeloop' && kind === 'final' && typeof payload?.turnId === 'string'
+  if (lastInitConfig?.cliId === 'onlyloops' && kind === 'final' && typeof payload?.turnId === 'string'
     && payload.turnId !== currentBotmuxTurnId) {
-    const host = freeloopRunnerState.activeTurn;
+    const host = onlyloopsRunnerState.activeTurn;
     const markerAttempt = typeof payload.dispatchAttempt === 'number'
       && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
       ? payload.dispatchAttempt : undefined;
@@ -36218,7 +36218,7 @@ function handleAppRunnerOscMarker(body: string): void {
       if (matched) owner = { turnId: matched.turnId, dispatchAttempt: matched.dispatchAttempt };
     }
   }
-  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && minimaxFinalReceiver.accept(kind,
+  if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') && minimaxFinalReceiver.accept(kind,
       payload && typeof payload === 'object' ? payload : undefined,
       owner)) return;
   if (!payload || typeof payload !== 'object') return;
@@ -38385,17 +38385,17 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (cliEmitsExplicitTurnTerminal && displacedTurnsTracked) {
     promptReadyDisplacedTurns.length = 0;
   }
-  const freeloopIdleScreenConfirmed = lastInitConfig?.cliId === 'freeloop'
+  const onlyloopsIdleScreenConfirmed = lastInitConfig?.cliId === 'onlyloops'
     && source === 'screen'
     && !durableTurnInFlight;
   // A screen prompt is emitted between queued runner turns too; it cannot
   // prove that their records are stale. OSC idle is emitted only after the
   // runner has drained its local queue, so only that edge may retire leftovers.
-  const freeloopQueueDrainConfirmed = lastInitConfig?.cliId === 'freeloop'
+  const onlyloopsQueueDrainConfirmed = lastInitConfig?.cliId === 'onlyloops'
     && source === 'program-status'
     && !durableTurnInFlight
     && queuedTypeAheadTurns.length > 0;
-  if ((beforeMarkerSync.releaseActiveTurnAuthority || freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
+  if ((beforeMarkerSync.releaseActiveTurnAuthority || onlyloopsIdleScreenConfirmed || onlyloopsQueueDrainConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
     const activeBeforeRelease = typeof activeTurnAuthority !== 'undefined'
       && typeof activeTurnAuthority?.snapshot === 'function'
       ? activeTurnAuthority.snapshot()
@@ -38449,9 +38449,9 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (typeof settlePendingLocalPassthroughTurns === 'function') {
     settlePendingLocalPassthroughTurns();
   }
-  if (freeloopQueueDrainConfirmed) {
-    if (typeof freeloopRunnerState !== 'undefined') {
-      freeloopRunnerState.activeTurn = undefined;
+  if (onlyloopsQueueDrainConfirmed) {
+    if (typeof onlyloopsRunnerState !== 'undefined') {
+      onlyloopsRunnerState.activeTurn = undefined;
     }
     if (queuedTypeAheadTurns.length > 0) {
       const staleQueued = queuedTypeAheadTurns.slice();
@@ -38461,15 +38461,15 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
         });
       }
       writeCliPidMarker();
-      log(`FreeLoop reached drained idle with ${staleQueued.length} stale queued type-ahead turn(s) — cleared before ready`);
+      log(`OnlyLoops reached drained idle with ${staleQueued.length} stale queued type-ahead turn(s) — cleared before ready`);
     }
   }
   const beforeSyncTurnId = currentBotmuxTurnId;
   const beforeSyncDispatchAttempt = currentBotmuxDispatchAttempt;
-  const syncedFromDisk = (freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) ? false : syncQueuedTurnsFromMarkerDisk();
+  const syncedFromDisk = (onlyloopsIdleScreenConfirmed || onlyloopsQueueDrainConfirmed) ? false : syncQueuedTurnsFromMarkerDisk();
   let advancedQueuedTurn = beforeSyncTurnId !== currentBotmuxTurnId
     || beforeSyncDispatchAttempt !== currentBotmuxDispatchAttempt;
-  if (!(freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) && readyTransition(syncedFromDisk).advanceQueuedTurn) {
+  if (!(onlyloopsIdleScreenConfirmed || onlyloopsQueueDrainConfirmed) && readyTransition(syncedFromDisk).advanceQueuedTurn) {
     advancedQueuedTurn = true;
     advanceQueuedTypeAheadTurn('prompt_ready');
   }
@@ -41061,10 +41061,10 @@ async function flushPending(): Promise<void> {
   const administrativeInputReady = !reattachSteerFence
     && (!codexRpcEngine || !hybridRpcTurnBlocksAdministrativeInput());
   if (cliAdapter.buildSessionRenameFrame && lastInitConfig && pendingSessionRename !== null) {
-    freeLoopRename.queue(pendingSessionRename, lastInitConfig);
+    onlyLoopsRename.queue(pendingSessionRename, lastInitConfig);
     pendingSessionRename = null;
   }
-  const framedRenameReady = !!cliAdapter.buildSessionRenameFrame && !!lastInitConfig && freeLoopRename.ready(lastInitConfig, cliSpawnGeneration);
+  const framedRenameReady = !!cliAdapter.buildSessionRenameFrame && !!lastInitConfig && onlyLoopsRename.ready(lastInitConfig, cliSpawnGeneration);
   const sessionRenameReady = isPromptReady && administrativeInputReady && (pendingSessionRename !== null || framedRenameReady) && !traexNativeCommandBlocked;
   const rawInputReady = isPromptReady && administrativeInputReady && pendingRawInputs.length > 0 && !traexNativeCommandBlocked;
   const adoptInputReady = isPromptReady && administrativeInputReady && lastInitConfig?.adoptMode === true && pendingAdoptMessages.length > 0;
@@ -41262,7 +41262,7 @@ async function flushPending(): Promise<void> {
         return;
       }
       if (cliAdapter.buildSessionRenameFrame) {
-        const intent = lastInitConfig && freeLoopRename.take(lastInitConfig, cliSpawnGeneration);
+        const intent = lastInitConfig && onlyLoopsRename.take(lastInitConfig, cliSpawnGeneration);
         if (intent) {
           const requestId = randomUUID();
           try {
@@ -41430,9 +41430,9 @@ async function flushPending(): Promise<void> {
         }
         break;
       }
-      // Keep excess FreeLoop messages in pendingMessages until prompt-ready
+      // Keep excess OnlyLoops messages in pendingMessages until prompt-ready
       // drains them. Blocking the runner's reader would also block raw Ctrl+C.
-      if (lastInitConfig?.cliId === 'freeloop' && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+      if (lastInitConfig?.cliId === 'onlyloops' && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
         && queuedTypeAheadTurns.filter(turn => !turn.inputConsumed).length >= 16) break;
       // A serial / non-type-ahead head (e.g. a queued schedule left behind a
       // promoted interactive message, or a head revealed after an async gate)
@@ -41802,7 +41802,7 @@ async function flushPending(): Promise<void> {
       let retiredAfterAdmission = false;
       let retiredBeforeSubmit = false;
       let webWireWriteRefused = false;
-      let waitForFreeLoopReady = false;
+      let waitForOnlyLoopsReady = false;
       let reattachSteerWriteRefused = false;
       let submissionPreparationFailed = false;
       // Remote-runner, RPC and structured runner input bypass the composer.
@@ -41843,16 +41843,16 @@ async function flushPending(): Promise<void> {
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
-        // A tool can publish the IM final while FreeLoop is still running the
+        // A tool can publish the IM final while OnlyLoops is still running the
         // host prompt. Rotating capture now would reject that prompt's eventual
         // ACP final, and steering into it could consume an already-closed reply.
         // Check at the write edge because delivery can race the submission lock.
-        if (lastInitConfig?.cliId === 'freeloop' && currentTurnFinalDelivered
+        if (lastInitConfig?.cliId === 'onlyloops' && currentTurnFinalDelivered
           && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
           && currentBotmuxTurnId && item.turnId && item.turnId !== currentBotmuxTurnId
           && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
-          waitForFreeLoopReady = true;
-          throw new SubmissionWriteError('Waiting for FreeLoop native completion', undefined, false);
+          waitForOnlyLoopsReady = true;
+          throw new SubmissionWriteError('Waiting for OnlyLoops native completion', undefined, false);
         }
         if (currentTurnFinalDelivered && queuedTypeAheadTurns.length > 0) {
           advanceQueuedTypeAheadTurnAfterFinal();
@@ -42790,13 +42790,13 @@ async function flushPending(): Promise<void> {
           log('Retained definitely-unwritten input behind the dirty Web terminal wire');
           break;
         }
-        if ((waitForFreeLoopReady || (err instanceof SubmissionWriteError && err.retainPendingInput))
+        if ((waitForOnlyLoopsReady || (err instanceof SubmissionWriteError && err.retainPendingInput))
           && writeContinuationIsCurrent()) {
           if (!pendingMessages.includes(item)) pendingMessages.unshift(item);
           requeueUnsubmittedQueuedActivation(item);
           keepPromptReadyAfterHold();
           if (writeContinuationIsCurrent() && pendingMessages[0] === item) {
-            if (waitForFreeLoopReady) {
+            if (waitForOnlyLoopsReady) {
               // Normal prompt-ready drains the queue. Replay only if the edge
               // arrived while this flush still held the mutex.
               if (isPromptReady) queueMicrotask(() => { void flushPending(); });
@@ -45184,7 +45184,7 @@ function clearRunnerIdleRecovery(): void {
 }
 
 function supportsRunnerIdleRecovery(cliId: string | undefined): boolean {
-  return cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop';
+  return cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops';
 }
 
 function armRunnerIdleRecovery(payload: Record<string, unknown>): void {
@@ -55152,7 +55152,7 @@ async function spawnCliBody(
       log(`Ignored stale backend exit (code: ${code}, signal: ${signal})`);
       return;
     }
-    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') {
+    if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
       minimaxFinalReceiver.reset();
       if (typeof clearRunnerIdleRecovery === 'function') clearRunnerIdleRecovery();
     }
@@ -55399,7 +55399,7 @@ async function spawnCliBody(
     setCaptureIdentity(undefined, undefined);
     currentBotmuxLinkRefMode = undefined;
     queuedTypeAheadTurns = [];
-    freeloopRunnerState.activeTurn = undefined;
+    onlyloopsRunnerState.activeTurn = undefined;
     if (typeof settledAbsorbedTurnsByKey !== 'undefined') settledAbsorbedTurnsByKey.clear();
     if (typeof absorbedMarkerWrittenAtMsByKey !== 'undefined') absorbedMarkerWrittenAtMsByKey.clear();
     foldedTypeAheadTurn = undefined;
@@ -55909,7 +55909,7 @@ function killCli(opts: {
    * record of the turn it is executing) for the worker that reattaches it. */
   preserveCliPidMarker?: boolean;
 } = {}): void {
-  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') {
+  if (lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') {
     minimaxFinalReceiver.reset();
     if (typeof clearRunnerIdleRecovery === 'function') clearRunnerIdleRecovery();
   }
@@ -56040,7 +56040,7 @@ function killCli(opts: {
   setCaptureIdentity(undefined, undefined);
   currentBotmuxLinkRefMode = undefined;
   queuedTypeAheadTurns = [];
-  freeloopRunnerState.activeTurn = undefined;
+  onlyloopsRunnerState.activeTurn = undefined;
   if (typeof settledAbsorbedTurnsByKey !== 'undefined') settledAbsorbedTurnsByKey.clear();
   if (typeof absorbedMarkerWrittenAtMsByKey !== 'undefined') absorbedMarkerWrittenAtMsByKey.clear();
   foldedTypeAheadTurn = undefined;
@@ -56223,7 +56223,7 @@ async function restartCliProcess(
   activeRestartEpisode = restartEpisode;
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
-  failPendingFreeLoopControlRequests('unavailable');
+  failPendingOnlyLoopsControlRequests('unavailable');
   // Authorization is always generation-scoped: an unrelated later restart drops it.
   authorizedQueuedActivationReplays.clear();
   if (opts.allowUnconfirmedActivationReplay) authorizeUnconfirmedQueuedActivationReplay();
@@ -63538,21 +63538,21 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
 
-    case 'freeloop_effort':
-    case 'freeloop_config': {
-      const kind = msg.type === 'freeloop_effort' ? 'effort' : 'config';
-      const resultType = kind === 'effort' ? 'freeloop_effort_result' : 'freeloop_config_result';
-      const model = msg.type === 'freeloop_config' && typeof msg.model === 'string' && msg.model.trim()
+    case 'onlyloops_effort':
+    case 'onlyloops_config': {
+      const kind = msg.type === 'onlyloops_effort' ? 'effort' : 'config';
+      const resultType = kind === 'effort' ? 'onlyloops_effort_result' : 'onlyloops_config_result';
+      const model = msg.type === 'onlyloops_config' && typeof msg.model === 'string' && msg.model.trim()
         ? msg.model.trim()
         : undefined;
       const effort = typeof msg.effort === 'string' && msg.effort.trim()
         ? msg.effort.trim()
         : undefined;
-      const clearEffort = msg.type === 'freeloop_config' && msg.clearEffort === true && !effort;
-      if (lastInitConfig?.cliId !== 'freeloop' || !backend
+      const clearEffort = msg.type === 'onlyloops_config' && msg.clearEffort === true && !effort;
+      if (lastInitConfig?.cliId !== 'onlyloops' || !backend
         || isFlushing || commandLineWritesPending > 0 || cliRestartInProgress
-        || lastInitConfig.adoptMode || freeloopControlRequests.size >= 32
-        || freeloopControlRequests.has(msg.requestId)
+        || lastInitConfig.adoptMode || onlyloopsControlRequests.size >= 32
+        || onlyloopsControlRequests.has(msg.requestId)
         || (kind === 'effort' && !effort)
         || (kind === 'config' && !model && !effort && !clearEffort)) {
         send({ type: resultType, requestId: msg.requestId, status: 'unavailable' });
@@ -63569,21 +63569,21 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           };
       const frame = Buffer.from(JSON.stringify(payload)).toString('base64');
       const timer = setTimeout(() => {
-        if (freeloopControlRequests.delete(msg.requestId)) {
+        if (onlyloopsControlRequests.delete(msg.requestId)) {
           send({ type: resultType, requestId: msg.requestId, status: 'error' });
         }
       }, 15_000);
       timer.unref?.();
-      freeloopControlRequests.set(msg.requestId, { kind, model, effort, clearEffort, timer });
+      onlyloopsControlRequests.set(msg.requestId, { kind, model, effort, clearEffort, timer });
       try {
-        if (backend.write(`::botmux-freeloop:${frame}\n`) === false) {
+        if (backend.write(`::botmux-onlyloops:${frame}\n`) === false) {
           clearTimeout(timer);
-          freeloopControlRequests.delete(msg.requestId);
+          onlyloopsControlRequests.delete(msg.requestId);
           send({ type: resultType, requestId: msg.requestId, status: 'error' });
         }
       } catch {
         clearTimeout(timer);
-        freeloopControlRequests.delete(msg.requestId);
+        onlyloopsControlRequests.delete(msg.requestId);
         send({ type: resultType, requestId: msg.requestId, status: 'error' });
       }
       break;
@@ -63922,7 +63922,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         || injectionFlushing || shouldDeferUserFlush(pendingInjections)
         || bareShellCheckInProgress || bareShellLaunchBlocked
         || startupInputGateHolds
-        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && isCompactCommandContent(msg.content)
+        || ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'onlyloops') && isCompactCommandContent(msg.content)
           && isFlushing)
         || hookReviewInputHold || traexQuestionDraftWaiting || codexModelMigrationHoldsRawInput()) {
         freshnessInputQueue.enqueueRaw(msg);
@@ -63960,7 +63960,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         lastInitConfig.nativeSessionTitlePrompt = undefined;
       }
       stopNativeSessionTitleSync();
-      if (lastInitConfig?.cliId === 'freeloop') freeLoopRename.queue(msg.title, lastInitConfig);
+      if (lastInitConfig?.cliId === 'onlyloops') onlyLoopsRename.queue(msg.title, lastInitConfig);
       else pendingSessionRename = msg.title;
       log(`Queued native session rename: ${msg.title}`);
       void flushPending();
@@ -65349,8 +65349,8 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
         if (msg.type === 'internal_parent_park') send({ type: 'internal_parent_park_result', requestId: msg.requestId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, outcome: 'refused', reason: 'stale_runtime_target' });
         if (msg.type === 'atomcode_effort') send({ type: 'atomcode_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'atomcode_config') send({ type: 'atomcode_config_result', requestId: msg.requestId, status: 'unavailable' });
-        if (msg.type === 'freeloop_effort') send({ type: 'freeloop_effort_result', requestId: msg.requestId, status: 'unavailable' });
-        if (msg.type === 'freeloop_config') send({ type: 'freeloop_config_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'onlyloops_effort') send({ type: 'onlyloops_effort_result', requestId: msg.requestId, status: 'unavailable' });
+        if (msg.type === 'onlyloops_config') send({ type: 'onlyloops_config_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'codex_app_interrupt' || msg.type === 'codex_app_guide_queue') send({ type: 'codex_app_interrupt_result', requestId: msg.requestId, status: 'stale_turn' });
         if (msg.type === 'qoder_effort') send({ type: 'qoder_effort_result', requestId: msg.requestId, status: 'unavailable' });
         if (msg.type === 'qoder_config') send({ type: 'qoder_config_result', requestId: msg.requestId, status: 'unavailable' });

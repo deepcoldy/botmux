@@ -113,7 +113,7 @@ export function snapshotPreDispatchGitProcesses(
     const identity = `${pid}:${procStart}`;
     if (previous.has(identity) || (peerBelongsToCurrentTurn({
       peer: { pid, procStart }, trustedRootPids, procRoot, preexistingProcessIdentities, codexCli: cli === 'codex',
-      freeLoopRunner: cli === 'freeloop' ? attestation.cliPid : undefined,
+      onlyLoopsRunner: cli === 'onlyloops' ? attestation.cliPid : undefined,
     }) && readProcStart(pid, procRoot) === procStart)) ordinary.add(identity);
   }
   return ordinary;
@@ -207,7 +207,7 @@ function processParent(pid: number, procRoot: string): number | undefined {
 /** Only the runner's own guarded ACP child persists across prompts. Match both
  * edges against the attested launch, including the exact Node executable and
  * native argv. A background shell or MCP server below ACP is never a host. */
-function freeLoopGuardIdentity(
+function onlyLoopsGuardIdentity(
   pid: number, guard: number, runner: number, root: string, prior: ReadonlySet<string>,
 ): string | undefined {
   const start = readProcStart(guard, root);
@@ -216,7 +216,7 @@ function freeLoopGuardIdentity(
   const shell = readProcessArgv(guard, root, true);
   const native = readProcessArgv(pid, root, true);
   if (!launch || !shell || !native || !launch[3] || !launch[5] || !launch[7]
-    || launch[2] !== '--freeloop-bin' || launch[4] !== '--sessions-dir' || launch[6] !== '--node-bin'
+    || launch[2] !== '--onlyloops-bin' || launch[4] !== '--sessions-dir' || launch[6] !== '--node-bin'
     || readProcessExePath(pid, root) !== launch[7]
     || shell[0] !== '/bin/sh' || shell[1] !== '-c' || shell[2] !== OWNER_GUARD || shell[3] !== 'botmux-model-only'
     || shell[4] !== launch[3] || shell[5] !== 'acp' || shell[6] !== '--sessions-dir' || shell[7] !== launch[5]
@@ -233,7 +233,7 @@ function peerBelongsToCurrentTurn(input: {
   preDispatchGitProcesses?: ReadonlySet<string>;
   /** The session runs the Codex CLI. */
   codexCli: boolean;
-  freeLoopRunner?: number;
+  onlyLoopsRunner?: number;
   onRefusal?: (reason: string) => void;
 }): boolean {
   const stop = (reason: string) => { input.onRefusal?.(`lineage walk stopped: ${reason}`); return false; };
@@ -274,9 +274,9 @@ function peerBelongsToCurrentTurn(input: {
     const processIdentity = `${pid}:${started}`;
     const existedBeforeDispatch = input.preDispatchGitProcesses?.has(processIdentity);
     if (input.preexistingProcessIdentities.has(processIdentity) || existedBeforeDispatch) {
-      const isGuard = matchedGuard === processIdentity && parent === input.freeLoopRunner;
-      matchedGuard = !isGuard && input.freeLoopRunner && pid !== input.peer.pid
-        ? freeLoopGuardIdentity(pid, parent, input.freeLoopRunner, input.procRoot, input.preexistingProcessIdentities)
+      const isGuard = matchedGuard === processIdentity && parent === input.onlyLoopsRunner;
+      matchedGuard = !isGuard && input.onlyLoopsRunner && pid !== input.peer.pid
+        ? onlyLoopsGuardIdentity(pid, parent, input.onlyLoopsRunner, input.procRoot, input.preexistingProcessIdentities)
         : undefined;
       const nativeHost = isGuard || !!matchedGuard || isNativeCodexToolHost(pid, parent, input.procRoot, input.trustedRootPids, input.codexCli)
         || (input.codexCli && isNativeCodexProcess(pid, input.procRoot, input.trustedRootPids));
@@ -290,7 +290,7 @@ function peerBelongsToCurrentTurn(input: {
         // old tool descendants.
         if (pid === input.peer.pid) return stop(`pid ${pid} comm ${comm()} is the peer itself and was pre-existing`);
         if (!nativeHost) {
-          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : input.freeLoopRunner ? 'the verified FreeLoop ACP host' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
+          return stop(`pid ${pid} comm ${comm()} was pre-existing and is not ${input.codexCli ? 'a native Codex process under a trusted root' : input.onlyLoopsRunner ? 'the verified OnlyLoops ACP host' : 'the native Codex tool host (the session does not run the Codex CLI)'}`);
         }
       }
       if (readProcStart(pid, input.procRoot) !== started) return stop(`pid ${pid} comm ${comm()} changed start time`);
@@ -454,7 +454,7 @@ export function attestCurrentExecutionLoopbackPeer(
   if (!peerBelongsToCurrentTurn({
     peer: input.peer, trustedRootPids, procRoot,
     preexistingProcessIdentities, preDispatchGitProcesses,
-    freeLoopRunner: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'freeloop' ? cliPid : undefined,
+    onlyLoopsRunner: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'onlyloops' ? cliPid : undefined,
     codexCli: (ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'codex',
     onRefusal: reason => input.onRefusal?.(`${reason}; ${roots}`),
   })) {

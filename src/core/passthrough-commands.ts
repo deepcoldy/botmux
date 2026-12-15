@@ -122,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'freeloop']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -160,7 +160,7 @@ export function cliSupportsCompactAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /** Framed runner CLIs with no general raw-passthrough TUI surface that still
@@ -172,7 +172,7 @@ export function cliSupportsCompactAction(
 const NARROW_FRAMED_PASSTHROUGH_COMMANDS: Readonly<Record<string, readonly string[]>> = {
   atomcode: ['/compact'],
   qodercli: ['/compact'],
-  freeloop: ['/compact'],
+  onlyloops: ['/compact'],
 };
 
 export function narrowFramedPassthroughCommands(cliId: string | undefined): readonly string[] {
@@ -197,14 +197,14 @@ export function isCompactCommandContent(content: string | undefined | null): boo
   return firstToken.toLowerCase() === '/compact';
 }
 
-/** Session model picker and reply-card model switching can also use FreeLoop's
+/** Session model picker and reply-card model switching can also use OnlyLoops's
  *  framed ACP control channel (`session/set_model`), without enabling arbitrary
  *  raw TUI passthrough commands. */
 export function cliSupportsSessionModelAction(
   cliId: string | undefined,
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
-  return cliId === 'freeloop' || !cliHasNoRawPassthroughSurface(cliId, opts);
+  return cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
 }
 
 /**

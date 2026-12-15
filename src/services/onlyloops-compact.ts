@@ -5,7 +5,7 @@ import { isCompactCommandContent } from '../core/passthrough-commands.js';
  * context-management reminder so the model manages its own editable `transcript.json`
  * directly rather than applying opaque black-box compaction.
  */
-export function rewriteFreeLoopCompactPrompt(content: string): string {
+export function rewriteOnlyLoopsCompactPrompt(content: string): string {
   if (!isCompactCommandContent(content)) return content;
   const trimmed = content.trim();
   const focus = trimmed.slice('/compact'.length).trim();

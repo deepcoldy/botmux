@@ -600,7 +600,7 @@ describe('repo select card — plain switch', () => {
   });
 
   it('keeps the raw display text on the buffered follow-up stashed for a raw cold start', async () => {
-    // Regression: the builder's displayText (original user text for FreeLoop's
+    // Regression: the builder's displayText (original user text for OnlyLoops's
     // [user] echo) was dropped while staging pendingFollowUpInput at the card
     // commit, so the model received the follow-up but the terminal replay did
     // not show the original text.
