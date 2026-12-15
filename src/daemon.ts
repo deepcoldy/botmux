@@ -13300,6 +13300,42 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && authority.task.chatId === ds!.chatId
     && talkerSchedulePolicyFor(ds!.larkAppId,
       { chatId: ds!.chatId, chatType: ds!.chatType === 'p2p' ? 'p2p' : 'group', openId: caller!.requestUserOpenId }).enabled;
+  if (currentHumanTalkerOwner) {
+    // The static predicate above only proves identity and policy at entry. The
+    // creator's talk access can be revoked or they can leave the group while
+    // the live turn is still open. Re-run the same admission the execution path
+    // uses (live switch, union resolution, talk evaluation, group membership,
+    // with re-checks after the network waits) before any management write. Any
+    // lookup failure fails closed. This covers update/resume/run as well as
+    // pause/remove through the single talker gate.
+    const talkerTarget = {
+      chatId: ds!.chatId,
+      chatType: ds!.chatType === 'p2p' ? 'p2p' as const : 'group' as const,
+      openId: caller!.requestUserOpenId,
+    };
+    let talkerAdmissionOk = false;
+    try {
+      await authorizeTalkerScheduleRun(
+        authority!.task, authority!, talkerScheduleRuntimeDeps(ds!.larkAppId, talkerTarget), talkerTarget,
+      );
+      // Re-read the authority row after the awaits so a revocation/rewrite in
+      // the admission window cannot be committed against the stale snapshot.
+      const freshAuthority = scheduleAuthorityStore.getRecord(appId, id);
+      talkerAdmissionOk = !!freshAuthority
+        && freshAuthority.kind === 'direct'
+        && isTalkerScheduledTask(freshAuthority.task)
+        && freshAuthority.controlOpenId === authority!.controlOpenId
+        && freshAuthority.controlUnionId === authority!.controlUnionId
+        && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
+        && freshAuthority.task.chatId === authority!.task.chatId
+        && ds!.managedTurnOrigin?.turnId === turnId;
+    } catch {
+      talkerAdmissionOk = false;
+    }
+    if (!talkerAdmissionOk) {
+      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_manage_denied' });
+    }
+  }
   let providerActorAdmin = false;
   // A private result task stores the virtual execution anchor as chatId, while
   // its creator still manages it from the real source conversation recorded in

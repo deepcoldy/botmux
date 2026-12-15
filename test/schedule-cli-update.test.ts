@@ -878,6 +878,29 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
     });
   });
 
+  it('defers a proof-only confined talker whose assistant sandbox masks the projection (#5281 P2)', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      // No persisted session row: personal-assistant confinement denies the
+      // session store, so `s` is built solely from the verified proof location.
+      await managed(f, proof => {
+        proof.callerOpenId = talkerOpenId;
+        proof.scheduleOperator = { ok: false, error: 'caller_not_allowed' };
+        proof.scheduleCreator = { ok: false, error: 'caller_not_allowed' };
+        proof.session = {
+          status: 'active', chatId: 'oc_chat', chatType: 'group', scope: 'chat',
+          rootMessageId: 'om_root', ownerOpenId: 'ou_membera', ownerUnionId: 'on_membera',
+        } as typeof proof.session;
+      }, 'om_live', observed);
+      // The bot-level schedules projection is masked by the assistant sandbox.
+      rmSync(f.path, { force: true });
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      expect(res.code).not.toBe(0);
+    });
+  });
+
   it('lets administrator B add a task even though the frozen session owner is A', async () => {
     await withFixture(async f => {
       const observed: Array<Record<string, unknown>> = [];

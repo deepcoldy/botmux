@@ -10427,16 +10427,7 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
       ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
     }
   } else {
-    // The verified current caller is not the frozen session owner. Two shapes
-    // land here: an ownerless operate call, or — the #5259 shape — a shared
-    // chat-scope group session whose first sender froze ownerOpenId while a
-    // later turn is driven by the Bot administrator. The daemon's task gate
-    // admits resolved operators BEFORE the creator check
-    // (authorizeScheduleTaskManagement / SCHEDULE_MANAGED_MUTATE_ROUTE's
-    // currentHumanAdmin), so the CLI preflight must apply the same rule rather
-    // than locking every later caller to the first sender. A non-operator is
-    // still refused fail-closed, and a frozen-owner mismatch never inherits the
-    // owner's union id. The daemon route remains the authoritative boundary.
+    attested ??= await attestCurrentOrigin();
     try {
       await requireScheduleCallerOperator({
         dataDir,
@@ -10455,23 +10446,48 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
       // schedules.json projection is CLI-writable rather than the authority
       // record. This preflight therefore applies only the cheap identity/chat
       // filter and defers the rest to the daemon; a caller that does not match
-      // the task's talker identity keeps the local fail-closed refusal.
+      // a readable task keeps the local fail-closed refusal.
       let talkerCandidate = false;
+      let projectionReadable = false;
       if (purpose === 'operate' && targetTaskId) {
         try {
           const scheduleStore = await import('./services/schedule-store.js');
           const { isTalkerScheduledTask } = await import('./core/schedule-talker.js');
           const task = scheduleStore.getTask(targetTaskId, s.larkAppId);
+          // getTask() collapses an unreadable/masked projection to undefined.
+          // Probe the file itself so a sandbox mask is not mistaken for "this
+          // task is not the caller's".
+          try {
+            readFileSync(scheduleStore.scheduleFilePathFor(s.larkAppId), 'utf-8');
+            projectionReadable = true;
+          } catch {
+            projectionReadable = false;
+          }
           talkerCandidate = !!task
             && isTalkerScheduledTask(task)
             && task.ownerOpenId === provenance.callerOpenId
             && !!task.ownerUnionId
             && task.chatId === s.chatId;
         } catch {
+          projectionReadable = false;
           talkerCandidate = false;
         }
       }
-      if (!talkerCandidate) throw operatorErr;
+      const proofBound = !!attested
+        && attested.sessionId === provenance.sessionId
+        && attested.turnId === provenance.turnId
+        && attested.larkAppId === provenance.larkAppId
+        && attested.callerOpenId === provenance.callerOpenId;
+      // Personal-assistant confinement redirects BOT_HOME to the owner's user
+      // home and denies the bot-level session store + schedules projection; the
+      // session row is absent and `s` is built from the verified proof location.
+      // In that shape (or whenever the projection is masked) the CLI cannot
+      // evaluate the predicate, so defer to the authoritative daemon route.
+      const proofOnlyConfined = !stored && !!attested?.session;
+      const deferToDaemon = !talkerCandidate
+        && proofBound
+        && (proofOnlyConfined || !projectionReadable);
+      if (!talkerCandidate && !deferToDaemon) throw operatorErr;
     }
   }
   return {
