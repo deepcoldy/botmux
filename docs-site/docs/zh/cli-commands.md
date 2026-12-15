@@ -318,7 +318,12 @@ botmux autostart status   # 查看状态
 | `botmux card stream open/write/finish ...` | 让一张自定义卡片里的文字以打字机效果流式更新，还可以把 daemon 的运行状态绑到卡片上。完整流程见 `botmux card stream --help` |
 | `botmux ask buttons --options "a,b" "<问题>"` | 把选择题做成按钮卡片发给用户，等对方点选后返回结果。`--multi` 允许多选 |
 | `botmux ask buttons --questions-file <文件>` | 一张卡片里放多道题（选择、文本、数值，可预选），一次提交，返回全部答案 |
-| `botmux ask buttons --answerer <open_id> ...` | 只允许指定的人提交答案（只限制谁能答，不代表业务上的批准） |
+| `botmux ask buttons --answerer <open_id> ...` | 只允许指定的人提交答案（只限制谁能答，不代表业务上的批准）。在话题里打字作答同样只认这个人 |
+| `botmux ask buttons --json ...` | stdout 输出一行 JSON：`selected`、`answers`、`by`、`comment`（在话题里打字作答的原文，可能多行）、`timedOut`，带 `--timeout-default` 时另有 `defaultApplied`。不加 `--json` 时 stdout 只有选项 key，打字作答时为空 |
+| `botmux ask buttons --title <文字> --template <颜色> --body-file <md> ...` | 自定义卡片外壳：标题（≤60 字纯文本，作答后保留，只换颜色）、顶条颜色（blue / wathet / turquoise / green / yellow / orange / red / carmine / violet / purple / indigo / grey）、问题上方的 Markdown 正文（UTF-8，≤8 KiB，其中的 `<at>` 会被去掉，只有 `--mention` 能 @ 人；不能与 `--diff` 同用） |
+| `botmux ask buttons --layout row --options "a,b" ...` | 选项排成底部一排按钮，点一下即提交（自动打开 `--quick`）。只用于单题单选；2–4 个选项、每个标签 ≤12 字，否则仍按竖排显示。不能与 `--multi`、`--questions-file` 同用 |
+| `botmux ask buttons --timeout <秒> --timeout-default <key> ...` | 超时没人答时按这个 key 处理：stdout 照样给出 key，但 JSON 里 `timedOut=true`、`defaultApplied=true`，退出码 125（没设默认时超时仍是 124）。key 必须在 `--options` 里，不能配 `--timeout 0` 或 `--multi`。**调用方必须看 `defaultApplied` 或退出码**，才能区分「本人选的」和「超时按默认」；默认项是「批准 / 发布 / 删除」这类动作时不要用自动超时 |
+| `botmux ask buttons --no-wait --request-id <id> ...` | 只登记卡片就返回；作答、超时（含按默认处理）或失效后，daemon 在原会话续跑，注入的结果带 `defaultApplied`。用相同参数和相同 `--request-id` 再跑一次，会直接拿到已记录的结果；参数（含上面的外壳参数）变了会报 identity conflict |
 | `botmux history [--limit N]` | 读当前会话的消息历史（JSON）。话题里读话题内，普通群读整个群 |
 | `botmux history --scope ambient` | 在话题会话里读话题外的群聊上下文。`--scope` 可选 `session` / `thread` / `chat` / `ambient` |
 | `botmux history --with-card-json` | 给每张卡片附上原始结构化 JSON |
