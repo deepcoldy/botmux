@@ -226,7 +226,7 @@ export class WecomBridge {
           return {};
         }
       },
-      allowed: user => this.allowed(user),
+      allowed: (user, task) => access.allowed.call(this, user, task.message),
       current: task => {
         try {
           return !!task.sessionId
