@@ -301,6 +301,19 @@ it('extracts exact root/error code signals with path and unicode-key awareness',
   expect(huge.code?.exact).toContain('1e-');
   // Negative exponent keeps the faithful raw lexeme.
   expect(extractExactCodeSignals('{"code":2e-2}').code?.exact).toBe('2e-2');
+  // Empty/nested containers must each consume their own close so a later root
+  // code is still found (regression: double-consuming nested `]`/`}`).
+  for (const body of [
+    '{"metadata":{},"code":200.0000000000000000001}',
+    '{"metadata":{"x":{}},"code":200.0000000000000000001}',
+    '{"metadata":[[[]]],"code":200.0000000000000000001}',
+    '{"metadata":[],"code":200.0000000000000000001}',
+  ]) {
+    expect(extractExactCodeSignals(body).code?.exact).toBe('200.0000000000000000001');
+  }
+  // Leading-dot decimals are valid numeric tokens.
+  expect(extractExactCodeSignals('{"code":".5"}').code?.exact).toBe('.5');
+  expect(extractExactCodeSignals('{"error_code":".000"}').errorCode?.exact).toBe('.000');
 });
 
 it('fails closed on extreme raw JSON number lexemes despite parse rounding', async () => {

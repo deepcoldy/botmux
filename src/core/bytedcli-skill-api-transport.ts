@@ -47,14 +47,14 @@ type CodeClass = 'zero' | 'twohundred' | 'other' | 'nonnumeric';
 function classifyCodeToken(raw: unknown): CodeClass {
   if (typeof raw === 'number') raw = Number.isFinite(raw) ? String(raw) : 'nonnumeric';
   if (typeof raw !== 'string') return 'nonnumeric';
-  const m = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  const m = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
   if (!m) return 'nonnumeric';
   const negative = m[1] === '-';
-  const intDigits = m[2]!;
-  const fracDigits = m[3] ?? '';
+  const intDigits = m[2] ?? '';
+  const fracDigits = m[3] ?? m[4] ?? '';
   if (/^0+$/.test(intDigits + fracDigits)) return 'zero';
   let exp = 0n;
-  const expRaw = m[4];
+  const expRaw = m[5];
   if (expRaw !== undefined) {
     try {
       // Saturate absurd exponent lengths; they can never equal the small
@@ -164,38 +164,43 @@ export function extractExactCodeSignals(text: string): ExactCodeSignals {
     else if (path.length === 1 && path[0] === 'error_code') signals.errorCode = { exact: value, numeric };
     else if (path.length === 2 && path[0] === 'error' && path[1] === 'code') signals.errorNestedCode = { exact: value, numeric };
   }
-  function walk(path: string[]): void {
+
+  // Consume exactly one JSON value starting at i (whitespace skipped). Every
+  // container consumes its matching close exactly once; the loops never eat
+  // the close themselves.
+  function parseValue(path: string[]): void {
     ws();
     if (i >= n) return;
     const c = text[i];
     if (c === '{') {
-      i++; ws();
-      while (i < n && text[i] !== '}') {
+      i++;
+      while (i < n) {
         ws();
-        if (text[i] === '}') { i++; break; }
-        if (text[i] !== '"') { i++; continue; }
+        if (text[i] === '}') break;
+        if (text[i] !== '"') { i++; continue; } // malformed safeguard
         const key = readString();
         ws();
         if (text[i] === ':') i++;
-        ws();
-        walk([...path, key]);
+        parseValue([...path, key]);
         ws();
         if (text[i] === ',') { i++; continue; }
-        if (text[i] === '}') { i++; break; }
-        i++; // malformed input: guarantee progress
+        if (text[i] === '}') break;
+        i++; // malformed safeguard: guarantee progress
       }
+      if (i < n && text[i] === '}') i++;
     } else if (c === '[') {
-      i++; ws();
+      i++;
       let idx = 0;
-      while (i < n && text[i] !== ']') {
+      while (i < n) {
         ws();
-        if (text[i] === ']') { i++; break; }
-        walk([...path, String(idx)]);
+        if (text[i] === ']') break;
+        if (text[i] === ',') { i++; continue; }
+        parseValue([...path, String(idx)]);
         idx++;
         ws();
         if (text[i] === ',') { i++; continue; }
-        if (text[i] === ']') { i++; break; }
-        i++;
+        if (text[i] === ']') break;
+        i++; // malformed safeguard
       }
       if (i < n && text[i] === ']') i++;
     } else if (c === '"') {
@@ -206,7 +211,8 @@ export function extractExactCodeSignals(text: string): ExactCodeSignals {
       while (i < n && /[A-Za-z]/.test(text[i]!)) i++; // true/false/null
     }
   }
-  walk([]);
+
+  parseValue([]);
   return signals;
 }
 
