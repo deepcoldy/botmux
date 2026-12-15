@@ -33,6 +33,7 @@ const reviewedBytedcliHosts = new Map([
   ['src/core/bytedcli-skill-api.ts', ['bits.bytedance.net', 'kibana-bytees.bytedance.net']],
   ['src/core/bytedcli-skill-api-services.ts', ['selfdo.bytedance.net', 'cloud.bytedance.net', 'eops.bytedance.net']],
   ['test/bytedcli-business-command-catalog.test.ts', ['slardar.bytedance.net', 'bits.bytedance.net']],
+  ['test/bytedcli-exec-client.test.ts', ['slardar.bytedance.net']],
   ['test/bytedcli-skill-api.test.ts', ['slardar.bytedance.net']],
   ['test/bytedcli-skill-api-transport.test.ts', ['bits.bytedance.net']],
   ['docs/bytedcli-business-command-catalog.md', ['slardar.bytedance.net']],
