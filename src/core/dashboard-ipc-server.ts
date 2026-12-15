@@ -929,6 +929,7 @@ import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.
 import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
+import { scopesCover } from './lark-scope-fallback.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
 import { requestUnattendedAuthorization, noticeUnattendedLapse, deliverUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider, type AuthorizationEntry } from './capability-authorization.js';
 import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication, publishTurnCliIdentity } from './turn-cli-identity.js';
@@ -8220,14 +8221,27 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // Bound lark-tool sessions resolve the local token live and need no write.
     const adoptCoveringLocalLarkIdentity = async (): Promise<void> => {
       if (boundTool) return;
-      if (!authorizationPolicyStillCurrent() || !isCurrent()) return;
+      // The token read below is async and may refresh the grant; fence the write
+      // against a revocation epoch bump or a turn/generation rotation in that
+      // window, mirroring the publisher's own epoch + current-turn guards.
+      const epochAtStart = readCliAuthEpoch(callerOpenId);
+      const authoritative = () => authorizationPolicyStillCurrent()
+        && isCurrent()
+        && readCliAuthEpoch(callerOpenId) === epochAtStart;
+      if (!authoritative()) return;
       try {
         const snapshot = await resolveUserTokenWithScopes(
           appId, appSecret, brand, callerOpenId, undefined, cfg.openApiBaseUrl, cfg.clientAssertion,
         );
         if (!snapshot?.accessToken) return;
-        if (!authorizationPolicyStillCurrent() || !isCurrent()) return;
+        // This is a separate read from checkUserTokenScopes: re-prove coverage on
+        // the exact snapshot we are about to write (a concurrent refresh could
+        // carry a narrower scope set). Unknown metadata is not proof.
+        if (!scopesCover(scopes, snapshot.scopes)) return;
+        if (!authoritative()) return;
         const storageModel = identityStorageModelForDaemonSession(ds);
+        // refreshSessionIdentity is synchronous, so the fence above holds to
+        // the write with no intervening await.
         const written = refreshSessionIdentity(config.session.dataDir, params.sessionId, {
           tool: 'lark-cli', appId, userAccessToken: snapshot.accessToken,
           turnId: identityTurnId, openId: callerOpenId,
@@ -8235,12 +8249,13 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         if (written) return;
         // The turn material was collected or never published: republish so
         // gatherCredentials reads the active scope-fallback memory and emits
-        // the covering local identity.
+        // the covering local identity. The fence is checked at each write.
         await publishTurnCliIdentity({
           botConfig: cfg, sessionDataDir: config.session.dataDir, sessionId: params.sessionId,
           senderOpenId: callerOpenId, turnId: identityTurnId, locale: loc, storageModel,
           privateChat: ds.chatType === 'p2p' && !actingAsOwner,
-          currentPolicy: () => getBot(appId).config.triggerUserAuth, tools: ['lark-cli'],
+          currentPolicy: () => getBot(appId).config.triggerUserAuth,
+          validateBeforeWrite: authoritative, tools: ['lark-cli'],
         });
       } catch (error) {
         logger.warn(`[platform-auth] could not adopt covering local lark identity for ${appId}: ${error instanceof Error ? error.message : String(error)}`);

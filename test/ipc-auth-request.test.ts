@@ -27,6 +27,7 @@ import { __resetPersonDirectoryForTest } from '../src/services/person-directory.
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import { activePlatformScopeFallback, __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
+import * as cliAuthEpoch from '../src/services/cli-auth-epoch.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
@@ -170,6 +171,81 @@ describe('legacy auto scope revalidation', () => {
       turnId: 'om_turn', openId: 'ou_sender',
     });
     expect(refresh.mock.calls[0]?.[3]).toBe(process.platform === 'linux' ? 'proven' : 'single');
+  });
+
+  const setupReuseReady = (required: string) => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+  };
+
+  it('does not adopt a second snapshot whose scopes no longer cover the request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    setupReuseReady(required);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'narrower-replacement-token', scopes: ['im:chat:read'],
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('aborts the adoption write when the principal auth epoch advances during token resolution', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    let revoked = false;
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
+      .mockImplementation((openId: string) => (openId === 'ou_sender' && revoked ? 1 : 0));
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
+      revoked = true; // epoch advances while the async token read is in flight
+      return { accessToken: 'revoked-token', scopes: [required] };
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      expect(response.status).toBe(200);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      epochSpy.mockRestore();
+    }
+  });
+
+  it('passes a current-turn fence to the fallback republish and honors rotation', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    vi.mocked(cliIdentity.refreshSessionIdentity).mockReturnValue(false);
+    const publish = vi.spyOn(turnCliIdentity, 'publishTurnCliIdentity').mockResolvedValue([] as any);
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(publish).toHaveBeenCalledTimes(1);
+    const args = publish.mock.calls[0]?.[0] as any;
+    expect(args?.turnId).toBe('om_turn');
+    expect(typeof args?.validateBeforeWrite).toBe('function');
+    expect(args.validateBeforeWrite()).toBe(true);
+    // A worker generation rotation moves the live turn away from this request.
+    session.workerGeneration = 99;
+    expect(args.validateBeforeWrite()).toBe(false);
+    session.workerGeneration = 4;
+    publish.mockRestore();
   });
 });
 
