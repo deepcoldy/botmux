@@ -130,16 +130,17 @@ it.each(['chat', 'thread'] as const)('recovers alternating Feishu and Dashboard 
     expect(indexed.messages).toEqual([
       expect.objectContaining({ source: 'dashboard', preview: operatorDecision, resourceCount: 1 }),
     ]);
-    // P3: the mixed index hint must route the two sources by their protocol key
-    // without pinning the exact Chinese prose. Dashboard rows carry turnId and
-    // are read via --view full; Feishu rows keep the om_* `quoted <messageId>`
-    // contract, and the bare `quoted <id>` form must not be advertised for them.
+    // P3: pin the source distinction to the Dashboard clause itself, not the
+    // whole hint (a wrong hint could still mention quoted for Feishu). Split on
+    // Chinese sentence separators and isolate the clause naming Dashboard+turnId:
+    // it must route to --view full and must NOT advertise `botmux quoted`.
     const hint = String(indexed.hint);
-    expect(hint).toContain('Dashboard');
-    expect(hint).toContain('turnId');
-    expect(hint).toContain('--view full');
+    const dashboardHint = hint.split(/[。；]/).find(part => part.includes('Dashboard') && part.includes('turnId'));
+    expect(dashboardHint).toBeDefined();
+    expect(dashboardHint).toContain('--view full');
+    expect(dashboardHint).not.toContain('botmux quoted');
+    // The Feishu clause still keeps the om_* `quoted <messageId>` contract.
     expect(hint).toContain('botmux quoted <messageId>');
-    expect(hint).not.toContain('botmux quoted <id>');
     // A pure-Feishu index call keeps the original quoted guidance.
     const feishuIndex = history('--scope', scope, '--view', 'index');
     expect(String(feishuIndex.hint)).toContain('botmux quoted');
