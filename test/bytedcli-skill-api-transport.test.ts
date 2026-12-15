@@ -87,6 +87,9 @@ it.each([
  { name: 'negative numeric-string error_code fails', status: 200, body: { error_code: '-1' }, logId: 'neg-ec-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-ec-log' } },
  { name: 'nonzero error_code wins over success code 0', status: 200, body: { code: 0, error_code: 600013 }, logId: 'mixed-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-code-log' } },
  { name: 'nonzero error_code wins over nested success code 0', status: 200, body: { error: { code: 0 }, error_code: 600013 }, logId: 'mixed-nested-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-nested-log' } },
+ { name: 'long decimal just above 200 is not success', status: 200, body: { code: '200.0000000000000000001' }, logId: 'dec200p1-log', want: { httpStatus: 200, businessCode: '200.0000000000000000001', logId: 'dec200p1-log' } },
+ { name: 'long decimal just below 200 is not success', status: 200, body: { code: '199.9999999999999999999' }, logId: 'dec199-log', want: { httpStatus: 200, businessCode: '199.9999999999999999999', logId: 'dec199-log' } },
+ { name: 'tiny nonzero decimal that underflows Number is still failure', status: 200, body: { error_code: '0.000000000000000000001' }, logId: 'tiny-ec-log', want: { httpStatus: 200, businessCode: '0.000000000000000000001', logId: 'tiny-ec-log' } },
  { name: 'prefixed JWT business code is stripped', status: 200, body: { success: false, error: { code: PREFIXED_JWT } }, logId: 'prefix-jwt-log', want: { httpStatus: 200, logId: 'prefix-jwt-log' } },
 ])('retains safe upstream diagnostics through executor and audit: $name', async fixture => {
  let calls = 0;
@@ -206,8 +209,8 @@ it('redacts a JWT even when a prefix is glued to the header segment', () => {
   }
 });
 
-it('normalizes leading-zero numeric-string success codes', async () => {
-  for (const code of ['00', '0200']) {
+it('normalizes leading-zero and trailing-zero decimal-string success codes', async () => {
+  for (const code of ['00', '0200', '200.0', '0.000']) {
     const server = createServer((_req, res) => { res.writeHead(200); res.end(JSON.stringify({ code })); });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as any).port;
@@ -241,4 +244,20 @@ it('redacts long prefixed JWTs without corrupting normal hyphenated text', () =>
   expect(redactBytedcliOutput(Buffer.from('ERR_ghp_1234567890'), []).toString('utf8')).toContain('[REDACTED]');
   // A token prefix glued directly after a letter is part of a normal word.
   expect(redactBytedcliOutput(Buffer.from('xsk-abcdefgh'), []).toString('utf8')).toBe('xsk-abcdefgh');
+});
+
+it('structurally redacts prefix/empty-signature/JWE runs without matching identifiers', () => {
+  const spaceHeader = Buffer.from(' {"alg":"none"}').toString('base64url');
+  const ws = `ERR_${spaceHeader}.eyJzdWIiOiJ4In0.sig`;
+  expect(redactBytedcliOutput(Buffer.from(ws), []).toString('utf8')).not.toContain(spaceHeader);
+  const emptySig = 'ERR_eyJhbGciOiJIUzI1NiJ9.e30.';
+  expect(redactBytedcliOutput(Buffer.from(emptySig), []).toString('utf8')).toBe('[REDACTED]');
+  const jweHeader = Buffer.from(JSON.stringify({ alg: 'RSA-OAEP', enc: 'A256GCM' })).toString('base64url');
+  const jwe = `${jweHeader}.encryptedKey.iv.ciphertext.authTag`;
+  const jweOut = redactBytedcliOutput(Buffer.from(jwe), []).toString('utf8');
+  expect(jweOut).not.toContain('ciphertext');
+  expect(jweOut).not.toContain('authTag');
+  expect(jweOut).toBe('[REDACTED]');
+  const identifier = 'surveyJson.schema.v1';
+  expect(redactBytedcliOutput(Buffer.from(identifier), []).toString('utf8')).toBe(identifier);
 });

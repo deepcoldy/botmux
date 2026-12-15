@@ -31,26 +31,43 @@ function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHe
   add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
   return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
 }
-/** Parse a numeric business code, accepting numeric strings with signs and
- * decimals and leading zeros (`"00"`→0, `"0200"`→200, `"-1"`→-1, `"1.5"`→1.5).
- * Non-numeric enum strings return undefined and are handled via `data.error`. */
-function numericBusinessCode(code: unknown): number | undefined {
-  if (typeof code === 'number') return Number.isFinite(code) ? code : undefined;
-  if (typeof code === 'string') {
-    const trimmed = code.trim();
-    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed);
-  }
-  return undefined;
+/** Exact decimal-string equality against a small integer target, without
+ * IEEE-754 conversion so long decimals (`200.000…001`, tiny `0.000…001`)
+ * keep their true nonzero/non-200 meaning. */
+function exactDecimalEqualsInteger(raw: string, target: 0 | 200): boolean {
+  const s = raw.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(s)) return false;
+  const negative = s[0] === '-';
+  const body = s.replace(/^[+-]/, '');
+  const dot = body.indexOf('.');
+  const intPart = (dot === -1 ? body : body.slice(0, dot)).replace(/^0+/, '') || '0';
+  const fracPart = dot === -1 ? '' : body.slice(dot + 1).replace(/0+$/, '');
+  if (fracPart !== '') return false;
+  if (negative) return target === 0 && intPart === '0';
+  return intPart === String(target);
 }
-/** Platform business codes: 0/200 are the closed success set. Every other
- * numeric value fails closed, including negatives, decimals and unsafe ints. */
+
+type NumericCodeClass = 'success' | 'failure' | 'nonnumeric';
+function classifyBusinessCode(code: unknown): NumericCodeClass {
+  if (typeof code === 'number') return code === 0 || code === 200 ? 'success' : 'failure';
+  if (typeof code === 'string'
+    && (exactDecimalEqualsInteger(code, 0) || exactDecimalEqualsInteger(code, 200))) return 'success';
+  if (typeof code === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(code.trim())) return 'failure';
+  return 'nonnumeric';
+}
+function classifyErrorCode(code: unknown): NumericCodeClass {
+  if (typeof code === 'number') return code === 0 ? 'success' : 'failure';
+  if (typeof code === 'string' && exactDecimalEqualsInteger(code, 0)) return 'success';
+  if (typeof code === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(code.trim())) return 'failure';
+  return 'nonnumeric';
+}
+/** A numeric business code outside {0,200} fails closed; non-numeric enum
+ * strings are neutral here (they arrive via `data.error`). */
 function isNonSuccessBusinessCode(code: unknown): boolean {
-  const value = numericBusinessCode(code);
-  return value !== undefined && value !== 0 && value !== 200;
+  return classifyBusinessCode(code) === 'failure';
 }
 function isNonZeroErrorCode(code: unknown): boolean {
-  const value = numericBusinessCode(code);
-  return value !== undefined && value !== 0;
+  return classifyErrorCode(code) === 'failure';
 }
 /** Pick the code that actually signals failure when several fields coexist
  * (e.g. `{error:{code:0},error_code:600013}` must report 600013, not 0). */
@@ -59,11 +76,11 @@ function selectBusinessCode(data: any): unknown {
   const topCode = data?.code;
   const errorCode = data?.error_code;
   // A non-numeric nested enum code is an explicit provider error.
-  if (typeof nested === 'string' && nested.length > 0 && numericBusinessCode(nested) === undefined) return nested;
+  if (typeof nested === 'string' && nested.length > 0 && classifyBusinessCode(nested) === 'nonnumeric') return nested;
   // Prefer a numeric field whose value fails its own success set.
-  if (isNonZeroErrorCode(errorCode)) return errorCode;
-  if (isNonSuccessBusinessCode(topCode)) return topCode;
-  if (isNonSuccessBusinessCode(nested)) return nested;
+  if (classifyErrorCode(errorCode) === 'failure') return errorCode;
+  if (classifyBusinessCode(topCode) === 'failure') return topCode;
+  if (classifyBusinessCode(nested) === 'failure') return nested;
   // Nothing failing: report the most specific present code for diagnostics.
   return nested ?? topCode ?? errorCode;
 }
@@ -156,8 +173,8 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
               upstream = upstreamDiagnostics(response.statusCode, response.headers, data, lease.jwt);
               if (!httpOk) throw new BytedcliBrokerError('upstream_failed');
               if (api.dutyPlan) {
-                if (data?.success === false || data?.error || data?.code !== undefined && ![0, 200].includes(data.code)
-                  || data?.error_code !== undefined && data.error_code !== 0) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
+                if (data?.success === false || data?.error
+                  || isNonSuccessBusinessCode(data?.code) || isNonZeroErrorCode(data?.error_code)) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
                 let plan: Record<string, any>;
                 try { plan = safeDutyPlan(data, api.dutyPlan.name); } catch { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
                 data = api.dutyPlan.format === 'native' ? { name: plan.name, host: new URL(api.url).origin, action_user: lease.accountUsername, plan }
