@@ -57,9 +57,16 @@ export interface NativeCoreState {
     hash: string;
     sourceId: string;
     sourceUser: string;
+    /** Scope for rechecking an active fallback without another source request. */
+    fallback?: { sourceBotId: string; chatType: WecomInboundMessage['chatType']; sourceChat: string };
     sessionId?: string;
     triggerId?: string;
-    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled';
+    /** A revoked fallback had already been acknowledged to its source. */
+    status: 'pending' | 'accepted' | 'uncertain' | 'cancelled' | 'revoked';
+    /** Retry only this receipt's exact interrupt, including after restart. */
+    interruptPending?: true;
+    /** The core already returned a terminal result or confirmed interruption. */
+    finished?: true;
     request?: unknown;
     /** `mention`: a group hand-over taken as task `taskKey` at `at`. Absent: a quota-limit hand-over. */
     operation?: 'mention';
@@ -221,7 +228,7 @@ export function nativeReserve(
 export function nativeTaskAllowed(
   state: NativeCoreState,
   p: NativeAdmissionPolicy,
-  m: WecomInboundMessage,
+  m: NativeActor,
   key: string,
   now: number,
 ): boolean {

@@ -11,7 +11,7 @@
  */
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { WecomPeerAuthorityChangedError } from './peer.js';
+import { cleanupFallbacks, WecomPeerAuthorityChangedError } from './peer.js';
 import { enqueueWecomFeedbackEvent, dispatchWecomFeedbackOutbox } from '../native-feedback.js';
 import type { TriggerResponse } from '../../../../services/trigger-types.js';
 import { buildWecomTaskCard } from '../presentation.js';
@@ -216,6 +216,7 @@ export function tick(this: WecomBridge): Promise<void> {
       this.asksFailureLogged = false;
     }
     if (!this.halted) {
+      await cleanupFallbacks(this);
       await this.reminders.owners();
       await dispatchWecomFeedbackOutbox({
         state: this.state,
