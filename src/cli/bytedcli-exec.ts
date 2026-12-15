@@ -105,6 +105,12 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     const code = !submitted && error instanceof BytedcliOperationPolicyError
       ? error.code : unknown ? 'write_outcome_unknown' : 'broker_request_failed';
     options.stderr(Buffer.from(`bytedcli: ${code} (requestId=${requestId})\n`));
+    if (!submitted && error instanceof BytedcliOperationPolicyError && error.diagnostic) {
+      const { operationId, missingFlags, invalidFlags } = error.diagnostic;
+      const reasons = [missingFlags.length ? `missing flags: ${missingFlags.join(', ')}` : '',
+        invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : ''].filter(Boolean);
+      options.stderr(Buffer.from(`bytedcli: ${operationId} rejected${reasons.length ? ` (${reasons.join('; ')})` : ''}\n`));
+    }
     return unknown?75:77;
   }finally{clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
 }
