@@ -2,6 +2,7 @@
  * peer, actor, operation effect and executable are exclusively host derived. */
 import {parseBytedcliCommandDeclaration,type BytedcliCustomCommandRule} from '../core/bytedcli-command-declaration.js';
 import {bytedcliPolicyArray} from '../core/bytedcli-command-path.js';
+import {containsCredentialMaterial} from '../core/credential-shapes.js';
 export const BYTEDCLI_EXEC_SCHEMA = 'botmux.bytedcli-exec.v1' as const;
 export const BYTEDCLI_EXEC_ROUTE = '/api/bytedcli-exec' as const;
 export const BYTEDCLI_EXEC_LIMITS = Object.freeze({
@@ -81,10 +82,6 @@ function text(value: unknown, field: string, pattern?: RegExp): string {
 }
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-/** JWS compact tokens carry an `eyJ`-prefixed base64url header plus at least one
- * more segment. The match is unanchored because upstream codes can prefix the
- * token (e.g. `ERR_eyJ…`); such a value must never reach the wire or audit. */
-const JWT_SHAPE = /eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?/;
 
 export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstreamDiagnostics {
   const rec = record(raw, ['httpStatus', 'businessCode', 'logId'], 'upstream diagnostics');
@@ -92,9 +89,11 @@ export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstream
     || (rec.httpStatus as number) > 599)) fail('upstream HTTP status');
   const businessCode = rec.businessCode === undefined ? undefined
     : text(rec.businessCode, 'upstream business code', /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/);
-  if (businessCode && JWT_SHAPE.test(businessCode)) fail('upstream business code');
+  // Anywhere in the field: a prefixed/empty-segment JWT or known token shape
+  // must never reach the wire or the durable audit.
+  if (businessCode && containsCredentialMaterial(businessCode)) fail('upstream business code');
   const logId = rec.logId === undefined ? undefined : text(rec.logId, 'upstream logId', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
-  if (logId && JWT_SHAPE.test(logId)) fail('upstream logId');
+  if (logId && containsCredentialMaterial(logId)) fail('upstream logId');
   return Object.freeze({ ...(rec.httpStatus !== undefined ? { httpStatus: rec.httpStatus as number } : {}),
     ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}) });
 }

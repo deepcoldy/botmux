@@ -79,6 +79,10 @@ it.each([
  { name: 'error status with success-shaped body stays failed', status: 500, body: { ok: true, data: { ticketId: '123' } }, logId: 'status-success-shape', want: { httpStatus: 500, logId: 'status-success-shape' } },
  { name: 'top-level error_code business failure on HTTP 200', status: 200, body: { error_code: 600013, message: 'upstream denied' }, logId: 'error-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'error-code-log' } },
  { name: 'numeric-string code business failure on HTTP 200', status: 200, body: { code: '600013' }, logId: 'string-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'string-code-log' } },
+ { name: 'non-integer numeric code still fails closed', status: 200, body: { code: 1.5 }, logId: 'float-code-log', want: { httpStatus: 200, logId: 'float-code-log' } },
+ { name: 'unsafe integer code still fails closed', status: 200, body: { code: 9007199254740992 }, logId: 'big-code-log', want: { httpStatus: 200, logId: 'big-code-log' } },
+ { name: 'non-integer error_code still fails closed', status: 200, body: { error_code: 1.5 }, logId: 'float-ec-log', want: { httpStatus: 200, logId: 'float-ec-log' } },
+ { name: 'nonzero error_code wins over success code 0', status: 200, body: { code: 0, error_code: 600013 }, logId: 'mixed-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-code-log' } },
  { name: 'prefixed JWT business code is stripped', status: 200, body: { success: false, error: { code: PREFIXED_JWT } }, logId: 'prefix-jwt-log', want: { httpStatus: 200, logId: 'prefix-jwt-log' } },
 ])('retains safe upstream diagnostics through executor and audit: $name', async fixture => {
  let calls = 0;

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
+import { BytedcliBrokerError } from '../src/core/bytedcli-broker-process.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { parseBytedcliOperationPolicy } from '../src/core/bytedcli-operation-policy-config.js';
 import { parseBytedcliExecResponse } from '../src/cli/bytedcli-exec-protocol.js';
@@ -305,6 +306,20 @@ describe('bounded host business execution', () => {
     expect((await s.executor.execute(s.request(write()))).outcome).toBe('completed'); revoked = true;
     const result = await s.executor.execute(s.request(write()));
     expect(result.outcome).toBe('write_outcome_unknown'); expect(result.stdoutBase64).toBe(''); expect(s.dispatches).toHaveLength(1);
+  });
+  it('keeps the settled upstream diagnostics when a replay revalidate fails', async () => {
+    let revoked = false;
+    const upstream = { httpStatus: 403, businessCode: 'ACCESS_DENIED', logId: 'replay-log' };
+    const s = setup({
+      lease: { stillCurrent: async () => revoked ? 'binding_changed' : undefined },
+      run: async () => { throw new BytedcliBrokerError('upstream_failed', upstream); },
+    });
+    const first = parseBytedcliExecResponse(await s.executor.execute(s.request(write())));
+    expect(first).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'upstream_failed', upstream });
+    revoked = true;
+    const replay = parseBytedcliExecResponse(await s.executor.execute(s.request(write())));
+    expect(replay).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'binding_changed', upstream });
+    expect(s.dispatches).toHaveLength(1);
   });
   it('treats a nonzero generic write exit as uncertain rather than proving no remote mutation', async () => {
     const s = setup({ run: () => ({ stdout: Buffer.alloc(0), stderr: Buffer.from('failed after send'), exitCode: 1 }) });

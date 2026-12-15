@@ -27,22 +27,37 @@ function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHe
   };
   add('httpStatus', status);
   add('logId', headers['x-tt-logid'] ?? headers['x-request-id']);
-  const code = data?.error?.code ?? data?.code ?? data?.error_code;
+  const code = selectBusinessCode(data);
   add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
   return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
 }
 /** Platform business codes are numeric or numeric strings; 0/200 are the
- * closed success set. Non-numeric top-level `code` is not a status signal —
- * enum failures arrive under `error.code` and are caught by `data.error`. */
+ * closed success set. The failure decision is value-based and fail-closed for
+ * every other number (including non-integers and unsafe integers); the safe
+ * integer check only governs converting the value into the diagnostic string.
+ * Non-numeric top-level `code` is not a status signal — enum failures arrive
+ * under `error.code` and are caught by `data.error`. */
 function isNonSuccessBusinessCode(code: unknown): boolean {
-  if (typeof code === 'number') return Number.isSafeInteger(code) && code !== 0 && code !== 200;
+  if (typeof code === 'number') return code !== 0 && code !== 200;
   if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0' && code.trim() !== '200';
   return false;
 }
 function isNonZeroErrorCode(code: unknown): boolean {
-  if (typeof code === 'number') return Number.isSafeInteger(code) && code !== 0;
+  if (typeof code === 'number') return code !== 0;
   if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0';
   return false;
+}
+/** Pick the code that actually signals failure when several fields coexist
+ * (e.g. `{code:0, error_code:600013}` must report 600013, not the success 0). */
+function selectBusinessCode(data: any): unknown {
+  const nested = data?.error?.code;
+  if (nested !== undefined && nested !== null) return nested;
+  const topCode = data?.code;
+  const errorCode = data?.error_code;
+  if (isNonZeroErrorCode(errorCode)) return errorCode;
+  if (isNonSuccessBusinessCode(topCode)) return topCode;
+  if (errorCode !== undefined && errorCode !== null) return errorCode;
+  return topCode;
 }
 /** Error bodies are bounded metadata JSON normally delivered with the headers.
  * A stalled/partial non-2xx drain must not hold a broker slot until the full

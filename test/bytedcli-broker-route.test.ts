@@ -133,6 +133,27 @@ it('post-result authority recheck keeps the pre-override code and verified upstr
   const response=await post({...body,argv:['codebase','mr','create','--repo','ns/repo','--head','x','--base','master','--title','demo']});
   expect(await response.json()).toMatchObject({outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',failureCode:'binding_changed',upstream});
 });
+it('hard deadline during post-result recheck retains the settled upstream',async()=>{
+  let rechecks=0; let releaseRecheck:()=>void=()=>{}; let enterSecond:()=>void=()=>{};
+  const secondRecheck=new Promise<void>(resolve=>{releaseRecheck=resolve;});
+  const secondEntered=new Promise<void>(resolve=>{enterSecond=resolve;});
+  const upstream={httpStatus:502,logId:'deadline-overlap-log'};
+  const authority:any={daemonBootId:'boot',botAppId:'cli_broker',sessionId:'s-broker',turnId:'turn-A',workerGeneration:1,dispatchAttempt:0,policyFingerprint:'frozen',
+    executionIdentity:'actor',actor:{verifiedEmail:'a@example.com',credentialOpenId:'ou_A',source:'local'},
+    recheck:async()=>{rechecks++;if(rechecks===1)return undefined;enterSecond();await secondRecheck;return undefined;}};
+  const broker=new BytedcliBroker({deadlineMs:2000,authority:async()=>({ok:true,authority}),
+    executor:{execute:async(request:any)=>({schema:BYTEDCLI_EXEC_SCHEMA,requestId:request.requestId,operationId:request.operation.id,
+      effectiveIdentity:{kind:'actor'},outcome:'write_outcome_unknown',stdoutBase64:'',stderrBase64:'',exitCode:77,
+      errorCode:'write_outcome_unknown',failureCode:'upstream_failed',upstream}),retireSession:async()=>{},close:async()=>{}}} as any);
+  ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:broker});
+  try{
+    const responsePromise=post({...body,argv:['codebase','mr','create','--repo','ns/repo','--head','x','--base','master','--title','demo']});
+    await secondEntered;
+    const response=await responsePromise;
+    expect(response.status).toBe(408);
+    expect(await response.json()).toMatchObject({outcome:'write_outcome_unknown',errorCode:'write_outcome_unknown',failureCode:'timeout',upstream});
+  }finally{releaseRecheck();}
+},15000);
 it('session retirement aborts a request waiting inside the executor',async()=>{
   const f=fixture({wait:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
   const pending=post(body);await f.entered;await ipc.retireBytedcliSession('s-broker');await pending;expect(f.aborted()).toBe(true);

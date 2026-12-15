@@ -139,6 +139,10 @@ export class BytedcliBroker {
     let requestId='unparsed',operationId='unparsed';
     let operationEffect: BytedcliOperation['effect'] | undefined;
     let commandDeclarations: readonly BytedcliCustomCommandRule[] | undefined;
+    // Verified upstream diagnostics from an executor response that has already
+    // settled; the hard-deadline callback can read it while a post-result
+    // recheck is still in flight.
+    let settledUpstream: BytedcliUpstreamDiagnostics | undefined;
     const unsafeWrite=()=>submitted&&write&&executorOutcome!=='rejected';
     const failed=(code:BytedcliExecErrorCode, upstream?:BytedcliUpstreamDiagnostics):BytedcliExecResponse=>{
       const rejected={...refusal(code,requestId,operationId),...(operationEffect?{operationEffect}:{}),...(commandDeclarations?{commandDeclarations}:{}),
@@ -154,7 +158,7 @@ export class BytedcliBroker {
     const abort=()=>controller.abort();
     const responseClosed=()=>{if(!res.writableFinished)abort();};
     req.once('aborted',abort);res.once('close',responseClosed);
-    const timer=setTimeout(()=>{deadline=true;abort();answer(res,408,failed('timeout'));},Math.min(180_000,this.deps.deadlineMs??180_000));
+    const timer=setTimeout(()=>{deadline=true;abort();answer(res,408,failed('timeout',settledUpstream));},Math.min(180_000,this.deps.deadlineMs??180_000));
     try {
       const rawBody=await readBody(req,controller.signal,Math.min(1000,this.deps.bodyTimeoutMs??1000));
       const request=parseBytedcliExecRequest(rawBody);
@@ -192,6 +196,7 @@ export class BytedcliBroker {
       let response=safe ? await runBytedcliSafeCommand(execution,this.deps.personalLeases)
         : await this.deps.executor.execute(execution);
       executorOutcome=response.outcome;
+      settledUpstream=response.upstream;
       effectiveIdentity=response.effectiveIdentity;
       if (response.operationEffect !== undefined && response.operationEffect !== operation.effect) {
         operationEffect=response.operationEffect;
@@ -227,7 +232,7 @@ export class BytedcliBroker {
         :(BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes((error as {code?:unknown})?.code)?(error as {code:BytedcliExecErrorCode}).code
         :(error as Error)?.message==='input_limit'?'input_limit':(error as Error)?.message==='timeout'?'timeout':'invalid_request';
       if((code==='input_limit'||code==='timeout')&&!res.writableEnded){res.setHeader('connection','close');res.once('finish',()=>req.destroy());}
-      answer(res,code==='input_limit'?413:code==='timeout'?408:400,failed(code));
+      answer(res,code==='input_limit'?413:code==='timeout'?408:400,failed(code,settledUpstream));
     }finally{clearTimeout(timer);req.off('aborted',abort);res.off('close',responseClosed);if(preauthHeld)this.preauth--;}
   }
   /** The daemon supplies the closed worker generation. Legacy embedders without
