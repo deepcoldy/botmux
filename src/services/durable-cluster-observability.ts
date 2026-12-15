@@ -189,6 +189,10 @@ export interface ClusterDurableQueuesSummary {
     oldestPendingAgeMs?: number;
     oldestAmbiguousAt?: number;
     oldestAmbiguousAgeMs?: number;
+    expiredReserved: number;
+    expiredAttempting: number;
+    oldestExpiredAttemptingAt?: number;
+    oldestExpiredAttemptingAgeMs?: number;
   };
   controlOperations: {
     pending: number;
@@ -1317,7 +1321,7 @@ function emptyQueuesSummary(): ClusterDurableQueuesSummary {
     supported: false,
     alertLevel: 'ok',
     inbox: { queued: 0, claimed: 0, expiredClaims: 0, completed: 0 },
-    outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0 },
+    outbox: { pending: 0, reserved: 0, attempting: 0, ambiguous: 0, delivered: 0, expiredReserved: 0, expiredAttempting: 0 },
     controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 0 },
   };
 }
@@ -1326,11 +1330,15 @@ export function evaluateClusterQueuesAlertLevel(input: {
   inboxExpiredClaims: number;
   inboxOldestQueuedAgeMs?: number;
   outboxAmbiguous: number;
+  outboxExpiredAttempting?: number;
+  outboxExpiredReserved?: number;
   outboxOldestPendingAgeMs?: number;
   controlAmbiguous: number;
 }): ClusterQueuesAlertLevel {
+  const outboxExpiredAttempting = input.outboxExpiredAttempting ?? 0;
   if (
     input.outboxAmbiguous >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
+    || outboxExpiredAttempting >= CLUSTER_QUEUES_CRITICAL_OUTBOX_AMBIGUOUS
     || input.controlAmbiguous >= CLUSTER_QUEUES_CRITICAL_CONTROL_AMBIGUOUS
     || (input.inboxOldestQueuedAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
     || (input.outboxOldestPendingAgeMs ?? 0) >= CLUSTER_QUEUES_CRITICAL_LAG_MS
@@ -1339,6 +1347,8 @@ export function evaluateClusterQueuesAlertLevel(input: {
   }
   if (
     input.outboxAmbiguous > 0
+    || outboxExpiredAttempting > 0
+    || (input.outboxExpiredReserved ?? 0) > 0
     || input.controlAmbiguous > 0
     || input.inboxExpiredClaims > 0
     || (input.inboxOldestQueuedAgeMs ?? 0) >= CLUSTER_QUEUES_WARNING_LAG_MS
@@ -1358,11 +1368,14 @@ export function buildClusterQueuesSummary(
   const inboxOldestQueuedAgeMs = ageOf(stats.inbox.oldestQueuedAt);
   const outboxOldestPendingAgeMs = ageOf(stats.outbox.oldestPendingAt);
   const outboxOldestAmbiguousAgeMs = ageOf(stats.outbox.oldestAmbiguousAt);
+  const outboxOldestExpiredAttemptingAgeMs = ageOf(stats.outbox.oldestExpiredAttemptingAt);
   const controlOldestAmbiguousAgeMs = ageOf(stats.controlOperations.oldestAmbiguousAt);
   const alertLevel = evaluateClusterQueuesAlertLevel({
     inboxExpiredClaims: stats.inbox.expiredClaims,
     ...(inboxOldestQueuedAgeMs !== undefined ? { inboxOldestQueuedAgeMs } : {}),
     outboxAmbiguous: stats.outbox.ambiguous,
+    outboxExpiredAttempting: stats.outbox.expiredAttempting,
+    outboxExpiredReserved: stats.outbox.expiredReserved,
     ...(outboxOldestPendingAgeMs !== undefined ? { outboxOldestPendingAgeMs } : {}),
     controlAmbiguous: stats.controlOperations.ambiguous,
   });
@@ -1385,11 +1398,19 @@ export function buildClusterQueuesSummary(
       attempting: stats.outbox.attempting,
       ambiguous: stats.outbox.ambiguous,
       delivered: stats.outbox.delivered,
+      expiredReserved: stats.outbox.expiredReserved ?? 0,
+      expiredAttempting: stats.outbox.expiredAttempting ?? 0,
       ...(stats.outbox.oldestPendingAt !== undefined
         ? { oldestPendingAt: stats.outbox.oldestPendingAt, oldestPendingAgeMs: outboxOldestPendingAgeMs }
         : {}),
       ...(stats.outbox.oldestAmbiguousAt !== undefined
         ? { oldestAmbiguousAt: stats.outbox.oldestAmbiguousAt, oldestAmbiguousAgeMs: outboxOldestAmbiguousAgeMs }
+        : {}),
+      ...(stats.outbox.oldestExpiredAttemptingAt !== undefined
+        ? {
+            oldestExpiredAttemptingAt: stats.outbox.oldestExpiredAttemptingAt,
+            oldestExpiredAttemptingAgeMs: outboxOldestExpiredAttemptingAgeMs,
+          }
         : {}),
     },
     controlOperations: {
@@ -1883,6 +1904,23 @@ export function formatClusterMetricsPrometheus(
         'Age in seconds of the oldest ambiguous durable outbox row.',
         'gauge',
         [{ labels: {}, value: Math.max(0, Math.floor(q.outbox.oldestAmbiguousAgeMs / 1000)) }],
+      );
+    }
+    pushMetric(
+      'botmux_cluster_durable_outbox_expired_claims',
+      'Outbox rows whose claim lease expired before settlement, classified by lifecycle state.',
+      'gauge',
+      [
+        { labels: { kind: 'reserved' }, value: q.outbox.expiredReserved },
+        { labels: { kind: 'attempting' }, value: q.outbox.expiredAttempting },
+      ],
+    );
+    if (q.outbox.oldestExpiredAttemptingAgeMs !== undefined) {
+      pushMetric(
+        'botmux_cluster_durable_outbox_oldest_expired_attempting_age_seconds',
+        'Age in seconds of the oldest lease-expired attempting outbox row awaiting ambiguity reconciliation.',
+        'gauge',
+        [{ labels: {}, value: Math.max(0, Math.floor(q.outbox.oldestExpiredAttemptingAgeMs / 1000)) }],
       );
     }
     pushMetric(

@@ -437,6 +437,9 @@ export function validateDurableCoordinationProviderResult(
         && integer(outbox.delivered)
         && (outbox.oldestPendingAt === undefined || integer(outbox.oldestPendingAt))
         && (outbox.oldestAmbiguousAt === undefined || integer(outbox.oldestAmbiguousAt))
+        && (outbox.expiredReserved === undefined || integer(outbox.expiredReserved))
+        && (outbox.expiredAttempting === undefined || integer(outbox.expiredAttempting))
+        && (outbox.oldestExpiredAttemptingAt === undefined || integer(outbox.oldestExpiredAttemptingAt))
         && !!controlOps
         && integer(controlOps.pending)
         && integer(controlOps.attempting)

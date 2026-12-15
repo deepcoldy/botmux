@@ -124,6 +124,9 @@ export type ClusterOverviewApiSnapshot = {
       delivered: number;
       oldestPendingAgeMs?: number;
       oldestAmbiguousAgeMs?: number;
+      expiredReserved?: number;
+      expiredAttempting?: number;
+      oldestExpiredAttemptingAgeMs?: number;
     };
     controlOperations: {
       pending: number;
@@ -325,18 +328,26 @@ export function ReplicaPoolPanel({
                       + activeOverview.queues.outbox.attempting}
                   </strong>
                 </span>
-                {activeOverview.queues.outbox.ambiguous + activeOverview.queues.controlOperations.ambiguous > 0 ? (
+                {activeOverview.queues.outbox.ambiguous
+                  + (activeOverview.queues.outbox.expiredAttempting ?? 0)
+                  + activeOverview.queues.controlOperations.ambiguous > 0 ? (
                   <span className="resource-pill is-warn" data-cluster-queues-ambiguous="">
                     <span>{tr('monitoring.replicas.queueAmbiguous')}</span>
                     <strong>
-                      {activeOverview.queues.outbox.ambiguous + activeOverview.queues.controlOperations.ambiguous}
+                      {activeOverview.queues.outbox.ambiguous
+                        + (activeOverview.queues.outbox.expiredAttempting ?? 0)
+                        + activeOverview.queues.controlOperations.ambiguous}
                     </strong>
                   </span>
                 ) : null}
-                {activeOverview.queues.inbox.expiredClaims > 0 ? (
+                {activeOverview.queues.inbox.expiredClaims
+                  + (activeOverview.queues.outbox.expiredReserved ?? 0) > 0 ? (
                   <span className="resource-pill is-warn" data-cluster-queues-expired-claims="">
                     <span>{tr('monitoring.replicas.queueExpiredClaims')}</span>
-                    <strong>{activeOverview.queues.inbox.expiredClaims}</strong>
+                    <strong>
+                      {activeOverview.queues.inbox.expiredClaims
+                        + (activeOverview.queues.outbox.expiredReserved ?? 0)}
+                    </strong>
                   </span>
                 ) : null}
               </>

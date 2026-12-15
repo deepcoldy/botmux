@@ -160,7 +160,7 @@ lines.on('line', line => {
       result: {
         sampledAt: 100_000,
         inbox: { queued: 2, claimed: 1, expiredClaims: 0, completed: 10, oldestQueuedAt: 95_000 },
-        outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000 },
+        outbox: { pending: 1, reserved: 0, attempting: 1, ambiguous: 1, delivered: 20, oldestPendingAt: 98_000, oldestAmbiguousAt: 90_000, expiredReserved: 0, expiredAttempting: 0 },
         controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
       },
     });

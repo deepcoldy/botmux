@@ -1432,8 +1432,10 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 }
 
 .resource-pill.accent > b,
+.resource-pill.accent > strong,
 .resource-pill.accent .resource-reasons,
 .resource-pill.is-accent > b,
+.resource-pill.is-accent > strong,
 .resource-pill.is-accent .resource-reasons {
   color: var(--accent);
 }
@@ -1445,7 +1447,9 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 }
 
 .resource-pill.ok > b,
-.resource-pill.is-ok > b {
+.resource-pill.ok > strong,
+.resource-pill.is-ok > b,
+.resource-pill.is-ok > strong {
   color: var(--success);
 }
 
@@ -1456,7 +1460,9 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 }
 
 .resource-pill.warn > b,
-.resource-pill.is-warn > b {
+.resource-pill.warn > strong,
+.resource-pill.is-warn > b,
+.resource-pill.is-warn > strong {
   color: var(--warning);
 }
 

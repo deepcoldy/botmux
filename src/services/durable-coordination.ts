@@ -595,10 +595,26 @@ export interface DurableCoordinationQueueStats {
     attempting: number;
     ambiguous: number;
     delivered: number;
-    /** Oldest `visibleAt` (Unix ms) among `pending` rows with visibleAt<=now. */
+    /**
+     * Oldest `visibleAt` (Unix ms) among rows currently deliverable:
+     * `pending` with visibleAt<=now, or `reserved` whose claim lease expired
+     * (the reclaim predicate in reserveNextOutbox). Expired `attempting` rows
+     * are excluded because they must first be reconciled to `ambiguous`.
+     */
     oldestPendingAt?: number;
     /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
     oldestAmbiguousAt?: number;
+    /** `reserved` rows whose claim lease has expired and are immediately reclaimable. */
+    expiredReserved?: number;
+    /**
+     * `attempting` rows whose claim lease has expired. The side effect may have
+     * happened, so the outcome is unknown; the next reserveNextOutbox reaper
+     * moves these to `ambiguous`. Derived read-only so a stopped pump cannot
+     * hide them behind a raw `attempting` count.
+     */
+    expiredAttempting?: number;
+    /** Oldest `updatedAt` (Unix ms) among expired `attempting` rows. */
+    oldestExpiredAttemptingAt?: number;
   };
   controlOperations: {
     pending: number;

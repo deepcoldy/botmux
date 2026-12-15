@@ -686,4 +686,48 @@ describe('dashboard replica pool panel', () => {
       renderer.unmount();
     });
   });
+
+  it('includes lease-expired outbox attempts/reservations in the ambiguous and expired pills', () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ReplicaPoolPanel, {
+        snapshot: makePrimarySnapshot(),
+        overview: {
+          ok: true,
+          coordinationMode: 'primary',
+          sessions: { supported: true, total: 5, active: 2, closed: 3, quarantined: 0, truncated: false },
+          schedules: {
+            supported: true,
+            liveFenceClaims: 1,
+            settledRetainedClaims: 0,
+            reclaimableClaims: 0,
+            gcEligibleClaims: 0,
+            quarantined: 0,
+            recentClaims: [],
+            truncated: false,
+          },
+          queues: {
+            supported: true,
+            alertLevel: 'critical',
+            inbox: { queued: 1, claimed: 0, expiredClaims: 2, completed: 4 },
+            outbox: {
+              pending: 0, reserved: 0, attempting: 0, ambiguous: 1, delivered: 9,
+              expiredReserved: 3, expiredAttempting: 4,
+            },
+            controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 1 },
+          },
+        },
+        canMutate: false,
+      }));
+    });
+    // ambiguous = outbox.ambiguous(1) + expiredAttempting(4) + control.ambiguous(0) = 5
+    const ambiguousPill = renderer.root.findByProps({ 'data-cluster-queues-ambiguous': '' });
+    expect(textContent(ambiguousPill)).toContain('5');
+    // expired claims = inbox.expiredClaims(2) + outbox.expiredReserved(3) = 5
+    const expiredPill = renderer.root.findByProps({ 'data-cluster-queues-expired-claims': '' });
+    expect(textContent(expiredPill)).toContain('5');
+    act(() => {
+      renderer.unmount();
+    });
+  });
 });
