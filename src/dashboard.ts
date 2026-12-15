@@ -275,6 +275,7 @@ import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catal
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
   buildDashboardUrls,
@@ -1885,10 +1886,12 @@ interface ResolvedDashboardSettings {
   /** 远程访问: emit central-platform URLs (terminals / cards / webhooks) instead
    *  of local host:port. Off by default; only meaningful when bound. */
   remoteAccess: boolean;
-  /** OAuth 授权回跳基址（`<base>/oauth/callback`），null = 未配置 ⇒ 退回
-   *  `http://127.0.0.1:9768/callback` 的手工粘贴流程。见 global-config 的
-   *  `oauthRedirectBase`。 */
+  /** 持久化的 OAuth 授权回跳基址（`<base>/oauth/callback`）。null 表示手填值为空；
+   *  是否自动派生由 source/effective 字段表达，不能用本字段覆盖。 */
   oauthRedirectBase: string | null;
+  /** 实际生效的 http(s) 回跳基址；null = 本机回环的手工粘贴流程。 */
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   /** Outbound HTTP(S) proxy for botmux's own downloads (binary self-update
    *  from GitHub Releases), null = unset ⇒ falls back to HTTPS_PROXY /
    *  HTTP_PROXY. See global-config `httpProxy`. */
@@ -2512,6 +2515,10 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
+  const remoteAccess = global.remoteAccess === true;
+  // Use the same config snapshot for both switches: an environment override in
+  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const codexNotifierBots = codexNotifierBotOptions();
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
@@ -2629,8 +2636,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       enabled: global.taskRouting?.enabled === true, // default OFF
       botOptions: taskRoutingMatcherBotOptions(),
     },
-    remoteAccess: global.remoteAccess === true,
+    remoteAccess,
     oauthRedirectBase: global.oauthRedirectBase ?? null,
+    effectiveOAuthRedirectBase: oauthRedirect.effective,
+    oauthRedirectBaseSource: oauthRedirect.source,
     httpProxy: global.httpProxy ?? null,
     scheduleTimeZone: global.scheduleTimeZone ?? null,
     hostTimeZone: hostLocalTimeZone(),

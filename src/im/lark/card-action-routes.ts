@@ -104,6 +104,15 @@ export const CARD_PREFIX_ROUTES: readonly CardPrefixRoute[] = [
   dashboardRoute('dash_schedules_', async () => (await import('./schedules-card.js')).handleSchedulesCardAction),
   // `/dashboard groups`
   dashboardRoute('dash_groups_', async () => (await import('./groups-card.js')).handleGroupsCardAction),
+  // Local Feishu user OAuth cards authenticate the verified operator against
+  // the exact state/message binding inside the card service, not canOperate.
+  {
+    prefix: 'user_oauth_',
+    async handle(data, larkAppId) {
+      const { handleUserAuthorizationCardAction } = await import('../../core/user-authorization-card.js');
+      return handleUserAuthorizationCardAction(data, larkAppId);
+    },
+  },
   // `/issue` Issue Board：权限门（allowedUsers + invoker lock）在 handleIssueCardAction 里，
   // 每次回调都重跑；依赖形态与 dashboard 系不同，所以不走 dashboardRoute。
   {

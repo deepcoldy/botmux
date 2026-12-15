@@ -303,6 +303,47 @@ describe('cluster observability and readiness HTTP API', () => {
     await store.close();
   });
 
+  it('does not 503 when the non-core queues section fails together with two core sections', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:');
+    // listAuxiliaryStates failure degrades both replicas and schedules (two core sections);
+    // the queues section failing on top must not push the core-failure count to the 503 threshold.
+    const brokenStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async () => { throw new Error('aux_down'); },
+      readCoordinationQueueStats: async () => { throw new Error('queue_stats_down'); },
+    });
+    const deps = {
+      coordinationMode: 'primary' as const,
+      localReplicaId: 'pod-queues',
+      store: brokenStore,
+      localFallback: { localReplicaId: 'pod-queues', startedAt: 1_000, listLocalBots: () => [] },
+      isAuthorized: () => true,
+      now: () => 100_000,
+    };
+
+    const rOverview = makeRes();
+    const overviewReq = makeReq('GET', '/api/cluster/overview');
+    await handleClusterObservabilityApi(overviewReq.req, rOverview.res, overviewReq.url, {
+      ...deps,
+      jsonRes: rOverview.jsonRes,
+    });
+    expect(rOverview.read().status).toBe(200);
+    expect(rOverview.read().json.degradedSections.map((d: { section: string }) => d.section).sort())
+      .toEqual(['queues', 'replicas', 'schedules']);
+    expect(rOverview.read().json.queues).toMatchObject({ supported: false, alertLevel: 'ok' });
+
+    const rMetrics = makeRes();
+    const metricsReq = makeReq('GET', '/api/cluster/metrics?format=prometheus');
+    await handleClusterObservabilityApi(metricsReq.req, rMetrics.res, metricsReq.url, {
+      ...deps,
+      jsonRes: rMetrics.jsonRes,
+    });
+    expect(rMetrics.read().status).toBe(200);
+    expect(rMetrics.read().body).toContain('botmux_cluster_section_degraded{section="queues"} 1');
+    expect(rMetrics.read().body).not.toContain('botmux_cluster_durable_inbox_rows');
+
+    await store.close();
+  });
+
   it('stops multi-page scanning on client disconnect and enforces end-to-end request deadline', async () => {
     const store = new SqliteDurableCoordinationStore(':memory:');
     let sessionListCalls = 0;

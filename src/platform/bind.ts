@@ -331,10 +331,21 @@ async function finishSuccessfulBinding(
 ): Promise<void> {
   const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId });
   const isPrimary = saved.primary === binding.platformUrl;
+  const current = (deps.readGlobalConfig ?? readGlobalConfig)();
+  const primaryBinding = saved.bindings.find(candidate => candidate.platformUrl === saved.primary) ?? binding;
+  const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
 
   // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
-  if ((deps.readGlobalConfig ?? readGlobalConfig)().remoteAccess === undefined) {
-    (deps.mergeGlobalConfig ?? mergeGlobalConfig)({ remoteAccess: true });
+  if (current.remoteAccess === undefined) patch.remoteAccess = true;
+  // OAuth follows the same opt-in boundary. An explicit null is a durable
+  // loopback choice, not a missing value; a manual origin always wins.
+  if (current.oauthRedirectBase === undefined && current.remoteAccess !== false) {
+    patch.oauthRedirectBase = machineRemoteUrl(primaryBinding);
+    patch.oauthRedirectBaseSource = 'platform_auto';
+  }
+  if (Object.keys(patch).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(patch);
+  if (patch.oauthRedirectBase) {
+    console.log(`  OAuth 回调地址: ${patch.oauthRedirectBase}/oauth/callback（已由平台绑定自动启用）`);
   }
 
   console.log(`✓ 已绑定到平台 ${binding.platformUrl}${isPrimary ? ' [主平台]' : ''}`);
@@ -676,6 +687,20 @@ export async function cmdBind(
   }
 }
 
+function machineRemoteUrlMatchesPlatform(configured: string, platformUrl: string): boolean {
+  try {
+    const callback = new URL(configured);
+    const platform = new URL(normalizePersistedPlatformUrl(platformUrl));
+    const machineLabel = callback.hostname.split('.')[0] ?? '';
+    return callback.protocol === platform.protocol
+      && callback.pathname === '/' && !callback.search && !callback.hash
+      && /^m-[a-z0-9-]+$/i.test(machineLabel)
+      && callback.host === `${machineLabel}.${platform.host}`;
+  } catch {
+    return false;
+  }
+}
+
 export async function cmdUnbind(
   argsOrDependencies: string[] | BindCommandDependencies = [],
   maybeDependencies: BindCommandDependencies = {},
@@ -704,6 +729,29 @@ export async function cmdUnbind(
       printBindings(outcome.bindings, readPlatformBinding()?.platformUrl ?? null);
       process.exitCode = 1;
       return;
+    }
+    // Cleanup is deliberately before the empty/pending early returns: if the
+    // first attempt removed the binding but failed the config write, an explicit
+    // retry must still recognize and clear the persisted dead callback.
+    const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
+    if (typeof current.oauthRedirectBase === 'string' && current.oauthRedirectBase.trim()) {
+      const configured = current.oauthRedirectBase.trim().replace(/\/+$/, '');
+      let stale = (outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [])
+        .some(binding => machineRemoteUrl(binding) === configured);
+      if (!stale && args[0] && args[0] !== '--all') {
+        stale = machineRemoteUrlMatchesPlatform(configured, args[0]);
+      }
+      // An auto-provenance value on a completely empty sole binding store is
+      // always safe to retire, including a no-argument retry.
+      if (!stale && outcome.kind === 'empty' && !args[0]
+        && current.oauthRedirectBaseSource === 'platform_auto') stale = true;
+      if (stale) {
+        const automatic = current.oauthRedirectBaseSource === 'platform_auto';
+        (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)(automatic
+          ? { oauthRedirectBase: undefined, oauthRedirectBaseSource: null }
+          : { oauthRedirectBase: null });
+        console.log('  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程');
+      }
     }
     if (outcome.kind === 'empty') {
       // Explicit `unbind <url>` on a platform with neither binding nor pending
