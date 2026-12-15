@@ -260,7 +260,7 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
@@ -17355,6 +17355,9 @@ function observePendingMonitorWakeCotActivity(ev: TranscriptEvent, anchor: Backg
   if ((ev as any).isApiErrorMessage === true) return;
   const target = resolveMonitorWakeCotAnchor(anchor);
   if (!target) return;
+  if (typeof claudeCotNarrationBuffer !== 'undefined') {
+    claudeCotNarrationBuffer.clear(`${target.turnId}|${target.dispatchAttempt ?? ''}`);
+  }
   observeCotEntries(extractCotEntries(ev), target);
 }
 
@@ -17371,6 +17374,8 @@ const observePendingMonitorWakeCot: PendingWakeCotObserver = {
   onTextlessComplete: flushPendingMonitorWakeCotOnTextlessComplete,
 };
 
+const claudeCotNarrationBuffer = new ClaudeCotNarrationBuffer();
+
 function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn): void {
   // API-error records are execution metadata, not model thinking.
   if ((ev as any).isApiErrorMessage === true) return;
@@ -17384,25 +17389,33 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
       dispatchAttempt: turn.replyAnchorDispatchAttempt,
     });
     if (!anchor) return;
+    if (typeof claudeCotNarrationBuffer !== 'undefined') {
+      claudeCotNarrationBuffer.clear(`${anchor.turnId}|${anchor.dispatchAttempt ?? ''}`);
+    }
     observeCotEntries(extractCotEntries(ev), anchor);
     return;
   }
-  if (bridgeQueue?.isLateUnobservedRecovery?.(turn) === true && turn.replyAnchorTurnId) {
-    // Scenario 3A late recovery: keep CoT entries anchored on the originating
-    // Lark turn so `thinkingTurnKey` never moves to a synthetic `late-recovery-*`
-    // id (which would supersede the held bubble without a terminal and blind
-    // subsequent Monitor wakes anchored to the originating turn).
-    observeCotEntries(extractCotEntries(ev), {
-      turnId: turn.replyAnchorTurnId,
-      ...(turn.replyAnchorDispatchAttempt !== undefined
-        ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
-        : turn.dispatchAttempt !== undefined
-          ? { dispatchAttempt: turn.dispatchAttempt }
-          : {}),
-    });
-    return;
-  }
-  observeCotEntries(extractCotEntries(ev), turn);
+  const target: { turnId: string; dispatchAttempt?: number } =
+    bridgeQueue?.isLateUnobservedRecovery?.(turn) === true && turn.replyAnchorTurnId
+      // Scenario 3A late recovery: keep CoT entries anchored on the originating
+      // Lark turn so `thinkingTurnKey` never moves to a synthetic `late-recovery-*`
+      // id (which would supersede the held bubble without a terminal and blind
+      // subsequent Monitor wakes anchored to the originating turn).
+      ? {
+        turnId: turn.replyAnchorTurnId,
+        ...(turn.replyAnchorDispatchAttempt !== undefined
+          ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
+          : turn.dispatchAttempt !== undefined
+            ? { dispatchAttempt: turn.dispatchAttempt }
+            : {}),
+      }
+      : turn;
+  const rawEntries = extractCotEntries(ev);
+  const turnKey = `${target.turnId}|${target.dispatchAttempt ?? ''}`;
+  const entries = typeof claudeCotNarrationBuffer !== 'undefined'
+    ? claudeCotNarrationBuffer.push(turnKey, rawEntries)
+    : rawEntries;
+  if (entries.length > 0) observeCotEntries(entries, target);
 }
 
 /** Per folded turn: the live trigger's state (takeAbsorbedReplyCandidates). */
@@ -17683,6 +17696,7 @@ function resetThinkingChannel(): void {
   thinkingEntries = [];
   thinkingTotalChars = 0;
   thinkingCapNoted = false;
+  if (typeof claudeCotNarrationBuffer !== 'undefined') claudeCotNarrationBuffer.clear();
 }
 
 // ─── Codex bridge state ──────────────────────────────────────────────────
@@ -22557,6 +22571,9 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   // if the worker dies in between, the answer is lost rather than duplicated
   // (the daemon-side dedupe key does not survive restarts).
   for (const turn of ready) {
+    if (typeof claudeCotNarrationBuffer !== 'undefined') {
+      claudeCotNarrationBuffer.clear(`${turn.turnId}|${turn.dispatchAttempt ?? ''}`);
+    }
     // The turn is popped and terminal: retire its per-turn full-scan/abstain
     // bookkeeping so a long-lived worker doesn't accumulate turnId keys (the
     // abstain map also retains candidate path arrays). The fingerprint-keyed

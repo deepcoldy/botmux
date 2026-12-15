@@ -16180,6 +16180,24 @@ describe('PUT /api/bot-card-prefs — unified card tool visibility', () => {
         body: JSON.stringify({ replyCardNativeCot: 'true' }),
       });
       expect(invalidNative.status).toBe(400);
+
+      for (const showThinking of [false, true]) {
+        const saved = await fetch(url, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cotShowThinking: showThinking }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, cotShowThinking: showThinking });
+        expect(getBot(appId).config.cotShowThinking !== false).toBe(showThinking);
+        const stored = loadBotConfigs()[0];
+        if (!showThinking) expect(stored.cotShowThinking).toBe(false);
+        else expect(stored.cotShowThinking).toBeUndefined();
+      }
+      const invalidShowThinking = await fetch(url, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cotShowThinking: 'false' }),
+      });
+      expect(invalidShowThinking.status).toBe(400);
     } finally {
       if (handle) await handle.close();
       handle = null;
