@@ -139,6 +139,38 @@ describe('legacy auto scope revalidation', () => {
       platformUrl: 'https://platform.example.test', appId: 'cli_test', openId: 'ou_sender',
     })?.requestedScopes).toEqual([required]);
   });
+
+  it('adopts the covering local grant into the current turn snapshot before the immediate retry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls[0]?.[1]).toBe('auth-session');
+    expect(refresh.mock.calls[0]?.[2]).toMatchObject({
+      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'local-covering-token',
+      turnId: 'om_turn', openId: 'ou_sender',
+    });
+    expect(refresh.mock.calls[0]?.[3]).toBe(process.platform === 'linux' ? 'proven' : 'single');
+  });
 });
 
 describe('agent authorization in a group chat', () => {

@@ -918,7 +918,7 @@ import { executeHostLarkDocument, transferLarkDocumentOwner, verifyLarkDocumentO
 import { larkDocumentId, validateLarkDocumentRequest, LARK_DOCUMENT_REQUEST_LIMIT } from './lark-document-command.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
-import { resolveUserToken } from '../utils/user-token.js';
+import { resolveUserToken, resolveUserTokenWithScopes } from '../utils/user-token.js';
 import { currentLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
 import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
@@ -931,7 +931,7 @@ import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
 import { requestUnattendedAuthorization, noticeUnattendedLapse, deliverUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider, type AuthorizationEntry } from './capability-authorization.js';
-import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
+import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication, publishTurnCliIdentity } from './turn-cli-identity.js';
 import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformAuthRequestRedirect, resolveBoundLarkUserCredential } from './lark-tool-platform-credential.js';
 import type { ReplyStyleConfig } from '../im/lark/reply-card-style.js';
 import {
@@ -8212,6 +8212,40 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       ok: false, status: 'refused', error: 'unattended_turn',
       message: withScopeFallbackNotice(unattendedRefusalText(outcome, 'lark-user', loc)),
     });
+    // The reuse-ready answer promises an immediate retry. On the legacy
+    // non-bound path the next lark-cli invocation reads this turn's proven/single
+    // snapshot through /current-execution-identity and does not recompute the
+    // scope fallback, so a stale narrow platform token would be served again.
+    // Adopt the covering bot-app grant into the current turn snapshot first.
+    // Bound lark-tool sessions resolve the local token live and need no write.
+    const adoptCoveringLocalLarkIdentity = async (): Promise<void> => {
+      if (boundTool) return;
+      if (!authorizationPolicyStillCurrent() || !isCurrent()) return;
+      try {
+        const snapshot = await resolveUserTokenWithScopes(
+          appId, appSecret, brand, callerOpenId, undefined, cfg.openApiBaseUrl, cfg.clientAssertion,
+        );
+        if (!snapshot?.accessToken) return;
+        if (!authorizationPolicyStillCurrent() || !isCurrent()) return;
+        const storageModel = identityStorageModelForDaemonSession(ds);
+        const written = refreshSessionIdentity(config.session.dataDir, params.sessionId, {
+          tool: 'lark-cli', appId, userAccessToken: snapshot.accessToken,
+          turnId: identityTurnId, openId: callerOpenId,
+        }, storageModel);
+        if (written) return;
+        // The turn material was collected or never published: republish so
+        // gatherCredentials reads the active scope-fallback memory and emits
+        // the covering local identity.
+        await publishTurnCliIdentity({
+          botConfig: cfg, sessionDataDir: config.session.dataDir, sessionId: params.sessionId,
+          senderOpenId: callerOpenId, turnId: identityTurnId, locale: loc, storageModel,
+          privateChat: ds.chatType === 'p2p' && !actingAsOwner,
+          currentPolicy: () => getBot(appId).config.triggerUserAuth, tools: ['lark-cli'],
+        });
+      } catch (error) {
+        logger.warn(`[platform-auth] could not adopt covering local lark identity for ${appId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
     if (platformRedirect && unattendedTurn && (delegated || scopes.length === 0)) {
       return unattendedRefused(await deliverUnattendedEntry(platformRedirect.authorizeUrl ?? null, authorizationOriginStillCurrent));
     }
@@ -8280,6 +8314,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
             // Restart and TTL expiry deliberately probe the platform again. If it
             // still refuses, an already-covering local grant proves the retry can
             // proceed immediately; do not make the user authorize it again.
+            await adoptCoveringLocalLarkIdentity();
             scopeFallbackNotice = t('auth_link.scope_fallback_reused', { scopes: rejected }, loc);
             logger.info(`[platform-auth] auto credential source: reusing bot ${appId} OAuth covering scopes rejected by platform: ${rejected}`);
             if (asked.otherToolsResult && asked.otherToolsResult.kind !== 'ready') {
