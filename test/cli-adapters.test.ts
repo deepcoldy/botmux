@@ -2982,6 +2982,23 @@ describe('oh-my-pi model catalog', () => {
     ]);
   });
 
+  it('prefers the qualified selector so equal bare ids stay unambiguous', () => {
+    // Current OMP records carry both a bare id and provider/id selector.
+    expect(parseOmpModelsJson(JSON.stringify({ models: [
+      { id: 'gemini-3-flash', selector: 'astergate/gemini-3-flash', name: 'Astergate Gemini' },
+      { id: 'gemini-3-flash', selector: 'google/gemini-3-flash', name: 'Google Gemini' },
+      // A blank selector must fall through to id instead of emitting an empty value.
+      { id: 'bare-only', selector: '   ' },
+      // A non-string selector is ignored, not used.
+      { id: 'id-fallback', selector: 42 },
+    ] }))).toEqual([
+      'astergate/gemini-3-flash',
+      'google/gemini-3-flash',
+      'bare-only',
+      'id-fallback',
+    ]);
+  });
+
   it('exposes a live catalog detector for the Dashboard picker', () => {
     expect(createOhMyPiAdapter('/usr/bin/omp').detectModels).toEqual(expect.any(Function));
   });

@@ -58,9 +58,12 @@ export function ompTranscriptPath(sessionId: string): string | null {
  *
  * OMP currently returns `{ models: [...] }`; keep this deliberately narrow at
  * the top level so a diagnostic JSON response cannot become a picker entry.
- * Entries have been strings in some releases and records in others.  For
- * records, IDs are the only values guaranteed to be accepted by `--model`;
- * display names are intentionally never used as launch values.
+ * Entries have been strings in some releases and records in others.  Current
+ * records carry a bare `id` plus the canonical qualified `selector`
+ * (`provider/id`, which is also OMP's own model identity and the documented
+ * `--model` form); prefer `selector` so two providers sharing a bare id cannot
+ * resolve ambiguously. Older releases used `id`/`model`/`slug` as the launch
+ * value, so those remain fallbacks. Display names are never used as IDs.
  */
 export function parseOmpModelsJson(stdout: string): string[] {
   let parsed: unknown;
@@ -86,14 +89,22 @@ export function parseOmpModelsJson(stdout: string): string[] {
     if (typeof entry === 'string') {
       add(entry);
     } else if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
-      const record = entry as { id?: unknown; model?: unknown; slug?: unknown };
-      // Prefer the native identifier, then support older machine-readable
-      // shapes without ever treating a human-readable name as an ID.
-      add(record.id ?? record.model ?? record.slug);
+      const record = entry as { selector?: unknown; id?: unknown; model?: unknown; slug?: unknown };
+      // Prefer the qualified selector, then the native identifier, then older
+      // machine-readable shapes without ever treating a human name as an ID.
+      const launchValue = [record.selector, record.id, record.model, record.slug]
+        .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
+      add(launchValue);
     }
   }
   return models;
 }
+
+// A cold `omp models --json` (no ~/.omp/models.db yet) fetches the catalog and
+// measured ~12s on a first run; the shared 8s exec cap kills it before the
+// fetch finishes and the cache is never warmed, so the picker stays empty on
+// every retry. Give OMP enough headroom for that one-time refresh.
+const OMP_MODEL_CATALOG_TIMEOUT_MS = 30_000;
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -227,7 +238,13 @@ export function createOhMyPiAdapter(
     authPaths: ['~/.omp/agent'],
     resolvedBin: bin,
     async detectModels(options) {
-      return detectModelsViaExec(bin, ['models', '--json'], parseOmpModelsJson, options?.env ?? process.env);
+      return detectModelsViaExec(
+        bin,
+        ['models', '--json'],
+        parseOmpModelsJson,
+        options?.env ?? process.env,
+        OMP_MODEL_CATALOG_TIMEOUT_MS,
+      );
     },
 
     // oh-my-pi has no --session-id. Keep each Botmux session in its own OMP
