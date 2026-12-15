@@ -49,4 +49,5 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   doubao: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 Doubao CLI TUI；原生 -p 仍运行完整 Agent 工具，未验证空工具与独立认证的 model-only 契约。' },
   codem: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 CodeM TUI；原生 -p/--sse 仍运行 Agent 工具，尚未验证空工具及独立认证的 model-only 契约。' },
   codebuddy: { group: 'native-print', status: 'verification_required', reason: 'native_model_only_isolation_unverified', detail: '本地适配器接入 CodeBuddy Code TUI；原生 -p 有 --tools ""（关闭全部内置工具）、--strict-mcp-config 与 --setting-sources，但插件、技能与登录态隔离尚未验证。' },
+  freeloop: { group: 'native-acp', status: 'verification_required', reason: 'freeloop_model_only_isolation_unverified', detail: '本地适配器通过 ACP v1（freeloop acp）运行完整 Agent 循环；尚未验证空工具及独立认证的 model-only 契约。' },
 };

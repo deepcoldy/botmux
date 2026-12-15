@@ -189,7 +189,7 @@ describe('isForkCapableSession', () => {
   });
 
   it('accepts native fork-capable CLIs on a local terminal', () => {
-    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli'] as const) {
+    for (const cliId of ['claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'freeloop'] as const) {
       const ds = makeSourceDs({ cliId });
       expect(isForkCapableSession(ds)).toBe(true);
     }
@@ -249,6 +249,17 @@ describe('isForkCapableSession', () => {
     vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
     try {
       expect(isForkCapableSession(makeSourceDs({ cliId: 'qodercli', sandbox: false }))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses FreeLoop in the scratch COW sandbox (fork child overlay cannot see source session dir)', () => {
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'freeloop', sandbox: 'scratch' }))).toBe(false);
+    expect(isForkCapableSession(makeSourceDs({ cliId: 'freeloop', sandbox: true }))).toBe(true);
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    try {
+      expect(isForkCapableSession(makeSourceDs({ cliId: 'freeloop', sandbox: false }))).toBe(false);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -362,6 +373,33 @@ describe('forkSession — frozen launch posture inheritance', () => {
       config: { cliId: 'claude-code', larkAppId: 'cli_app_test' },
       botName: 'TestBot',
     } as any);
+  });
+
+  it('forks a FreeLoop session through daemon forkSession with pendingForkSession and source native ID', async () => {
+    vi.mocked(getBot).mockReturnValue({
+      config: { cliId: 'freeloop', larkAppId: 'cli_app_test' },
+      botName: 'FreeLoopBot',
+    } as any);
+    const src = makeSourceDs({
+      cliId: 'freeloop',
+      cliSessionId: 'fl_parent_daemon_1',
+      sandbox: false,
+      reasoningEffort: 'high',
+    });
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), src);
+    expect(isForkCapableSession(src)).toBe(true);
+    const res = await callFork(src);
+    expect(res.ok).toBe(true);
+    const child = vi.mocked(sessionStore.createSession).mock.results[0].value as Session;
+    expect(child.cliId).toBe('freeloop');
+    expect(child.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(child.pendingForkSession).toBe(true);
+    expect(child.reasoningEffort).toBe('high');
+    expect(forkWorkerSpy).toHaveBeenCalledTimes(1);
+    const childDs = forkWorkerSpy.mock.calls[0]?.[0] as DaemonSession;
+    expect(childDs.session.pendingForkSession).toBe(true);
+    expect(src.session.cliSessionId).toBe('fl_parent_daemon_1');
+    expect(src.session.pendingForkSession).toBeFalsy();
   });
 
   it('prepares a shared child without handing the source ID to terminal fork', async () => {
