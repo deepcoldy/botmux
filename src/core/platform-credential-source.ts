@@ -75,8 +75,14 @@ function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>
   return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
 }
 
-export function activePlatformCredentialBindingKey(): string | undefined {
-  const binding = deps.readBinding();
+export function platformBindingUrlForTransport(
+  larkTransport?: Pick<BotConfig, 'larkTransport'>['larkTransport'],
+): string | undefined {
+  return larkTransport?.mode === 'hosted' ? larkTransport.platformUrl : undefined;
+}
+
+export function activePlatformCredentialBindingKey(platformUrl?: string): string | undefined {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformBindingKey(binding) : undefined;
 }
 
@@ -270,8 +276,8 @@ function toIdentity(
 }
 
 /** The platform page a refused person should open (null when unbound). */
-export function platformAuthorizeUrl(): string | null {
-  const binding = deps.readBinding();
+export function platformAuthorizeUrl(platformUrl?: string): string | null {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformCredentialsUrl({ binding }) : null;
 }
 

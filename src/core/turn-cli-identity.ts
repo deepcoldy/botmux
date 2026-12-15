@@ -33,6 +33,7 @@ import { policyFromConfig, resolveIdentity, capabilityOfTool, type IdentityPolic
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import {
   activePlatformCredentialBindingKey,
+  platformBindingUrlForTransport,
   resolvePlatformIdentity,
   platformRefusalReason,
   platformAuthorizeUrl,
@@ -649,7 +650,7 @@ function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, arg
   const { sessionDataDir, sessionId, turnId } = entry;
   if (recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli') !== entry.snapshot
     || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
-    || activePlatformCredentialBindingKey() !== entry.bindingKey
+    || activePlatformCredentialBindingKey(platformBindingUrlForTransport(entry.botConfig.larkTransport)) !== entry.bindingKey
     || getLarkToolDelegation(sessionDataDir, sessionId, turnId)
     || !publicationValid(entry.validateBeforeWrite) || !args.executionStillCurrent()) return false;
   const policy = args.currentPolicy();
