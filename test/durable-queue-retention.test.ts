@@ -342,6 +342,90 @@ describe('durable coordination queue retention GC', () => {
     await store.close();
   });
 
+  it('fences a lease that expires mid-batch and never releases a lease taken over by another owner', async () => {
+    // S2: the authoritative clock advances past the lease TTL INSIDE a prune
+    // transaction. The in-transaction lease check must return stale_lease and
+    // the GC must stop with zero deletions rather than continuing on a dead lease.
+    let now = 1_700_000_000_000;
+    const store = createStore(() => now);
+    for (let i = 0; i < 6; i += 1) {
+      await seedCompletedInbox(store, `in_exp_${i}`, now);
+    }
+    now += 30 * DAY_MS;
+    const gcExpiry = createDurableQueueRetentionGc({
+      store,
+      ownerId: 'owner-expiry',
+      leaseDurationMs: 10_000,
+      batchLimit: 2,
+      maxBatchesPerPass: 8,
+    });
+    const originalPrune = store.pruneTerminalCoordinationRecords.bind(store);
+    store.pruneTerminalCoordinationRecords = async input => {
+      now += 11_000; // cross the 10s lease before the transaction samples its clock
+      return originalPrune(input);
+    };
+    const expired = await gcExpiry.sweepOnce();
+    expect(expired).toMatchObject({
+      supported: true,
+      skippedReason: 'lease_lost',
+      batchesRun: 0,
+      inboxDeleted: 0,
+    });
+    expect(await store.readInboxStatus('in_exp_0')).toBeDefined();
+    expect(await store.readInboxStatus('in_exp_5')).toBeDefined();
+
+    // S3: after the first committed batch the lease is lost and a challenger
+    // takes epoch 2. The old owner's finally-release must not clear the new lease,
+    // and the new owner can drain the remaining rows.
+    now = 1_700_000_000_000;
+    const takeStore = createStore(() => now);
+    for (let i = 0; i < 6; i += 1) {
+      await seedCompletedInbox(takeStore, `in_take_${i}`, now);
+    }
+    now += 40 * DAY_MS;
+    const gcA = createDurableQueueRetentionGc({
+      store: takeStore,
+      ownerId: 'owner-A',
+      leaseDurationMs: 10_000,
+      batchLimit: 2,
+      maxBatchesPerPass: 8,
+    });
+    const takeOriginal = takeStore.pruneTerminalCoordinationRecords.bind(takeStore);
+    let calls = 0;
+    takeStore.pruneTerminalCoordinationRecords = async input => {
+      calls += 1;
+      const result = await takeOriginal(input);
+      if (calls === 1) {
+        now += 11_000;
+        const stolen = await takeStore.acquireSessionLease({
+          sessionKey: DURABLE_QUEUE_RETENTION_LEASE_KEY,
+          ownerId: 'owner-B',
+          leaseDurationMs: 10_000,
+        });
+        expect(stolen.kind).toBe('acquired');
+        if (stolen.kind === 'acquired') expect(stolen.lease.epoch).toBe(2);
+      }
+      return result;
+    };
+    const sweepA = await gcA.sweepOnce();
+    expect(sweepA).toMatchObject({ inboxDeleted: 2, skippedReason: 'lease_lost' });
+    const current = await takeStore.readSessionLease(DURABLE_QUEUE_RETENTION_LEASE_KEY);
+    expect(current).toMatchObject({ ownerId: 'owner-B', epoch: 2 });
+
+    takeStore.pruneTerminalCoordinationRecords = takeOriginal;
+    const gcB = createDurableQueueRetentionGc({
+      store: takeStore,
+      ownerId: 'owner-B',
+      leaseDurationMs: 10_000,
+      batchLimit: 2,
+    });
+    const sweepB = await gcB.sweepOnce();
+    expect(sweepB).toMatchObject({ supported: true, inboxDeleted: 4 });
+    expect(sweepB.skippedReason).toBeUndefined();
+    await store.close();
+    await takeStore.close();
+  });
+
   it('fails closed on missing capability or unreadable store clock and propagates aborts in status reads', async () => {
     let now = 1_700_000_000_000;
     const store = createStore(() => now);
