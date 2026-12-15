@@ -8231,12 +8231,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // session until its own deadline. A different speaker cannot claim it.
     const requestId = randomBytes(32).toString('hex');
     let accepted = false;
-    const isAuthorizationValid = () => {
-      if (!authorizationPolicyStillCurrent()) return false;
-      // During issuance the originating turn must still be the live one.
-      if (!accepted) return isCurrent();
-      const tracked = sessionAuthRequests.get(requestId);
-      if (!tracked || tracked.expiresAt <= Date.now()) return false;
+    const authorizationSessionStillValid = () => {
       const live = findActiveBySessionId(params.sessionId);
       if (live !== ds || ds.session.status !== 'active' || !ds.worker || ds.worker.killed
         || ds.larkAppId !== appId || sessionTransportDisabled(ds)) return false;
@@ -8248,6 +8243,23 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       const liveCaller = requestingUser();
       return liveCaller === undefined || liveCaller === callerOpenId;
     };
+    const trackedAuthorizationStillValid = (trackedRequestId: string) => {
+      if (!authorizationPolicyStillCurrent()) return false;
+      const tracked = sessionAuthRequests.get(trackedRequestId);
+      if (!tracked || tracked.expiresAt <= Date.now()) return false;
+      return authorizationSessionStillValid();
+    };
+    const isAuthorizationValid = () => {
+      // During issuance the originating turn must still be the live one.
+      if (!accepted) return authorizationPolicyStillCurrent() && isCurrent();
+      return trackedAuthorizationStillValid(requestId);
+    };
+    // A terminal card may be clicked after the original request's TTL deleted
+    // it. Retry is a NEW grant whose liveness comes from the live session/app,
+    // unchanged policy and the same frozen human — never from the expired
+    // requestId. The card action itself still checks operator/app/message.
+    const restartAuthorizationStillValid = () => accepted
+      && authorizationPolicyStillCurrent() && authorizationSessionStillValid();
     // Authorization links reach only the initiator. In anything but the 1:1
     // chat with the bot, botmux DMs the link itself and the agent never sees it:
     // a link posted to a group lets any member authorize as themselves.
@@ -8310,9 +8322,54 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       replyCard: card => replyInSession(ds, card, isAuthorizationValid, 'interactive'),
       ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
       isCurrent: isAuthorizationValid,
-      restart: () => requestUserAuthorization(
-        appId, appSecret, brand, scopes, callerOpenId, isAuthorizationValid, cfg.openApiBaseUrl,
-      ),
+      restart: async (previous, previousDelivery) => {
+        const restartedRequestId = randomBytes(32).toString('hex');
+        const restartGeneration = sessionAuthRequests.lifecycleGeneration;
+        let registered = false;
+        const replacementStillValid = () => {
+          if (sessionAuthRequests.lifecycleGeneration !== restartGeneration) return false;
+          // Before registration there is no tracker to consult yet. Afterwards
+          // the provider and the card watcher share the new requestId's exact
+          // lifetime: TTL, replacement and IPC close all revoke it.
+          return registered
+            ? trackedAuthorizationStillValid(restartedRequestId)
+            : restartAuthorizationStillValid();
+        };
+        if (!replacementStillValid()) throw new Error('auth_request_expired');
+        const replacement = await requestUserAuthorization(
+          appId, appSecret, brand, scopes, callerOpenId, replacementStillValid, cfg.openApiBaseUrl,
+        );
+        if (!replacementStillValid()) throw new Error('auth_request_expired');
+        if (!replacement.state) throw new Error('authorization request has no state');
+        // Retire only the exact card generation being replaced. A newer card
+        // or an unrelated request for the same person must survive.
+        if (previous.state) {
+          for (const [id, request] of sessionAuthRequests.entries()) {
+            if (request.sessionId === params.sessionId && request.appId === appId
+              && request.callerOpenId === callerOpenId && request.authorization.state === previous.state) {
+              request.dispose();
+              sessionAuthRequests.delete(id);
+            }
+          }
+        }
+        registered = true;
+        try {
+          trackSessionAuthorization(restartedRequestId, {
+            sessionId: params.sessionId, appId, callerOpenId, identityTurnId,
+            authorization: replacement, isCurrent, isValid: replacementStillValid,
+          });
+        } catch (error) {
+          sessionAuthRequests.get(restartedRequestId)?.dispose();
+          sessionAuthRequests.delete(restartedRequestId);
+          throw error;
+        }
+        const trackedRestart = sessionAuthRequests.get(restartedRequestId);
+        if (trackedRestart && (previousDelivery === 'inline' || previousDelivery === 'dm'
+          || previousDelivery === 'ephemeral' || previousDelivery === 'platform_dm')) {
+          trackedRestart.delivery = previousDelivery;
+        }
+        return replacement;
+      },
     });
     const tracked = sessionAuthRequests.get(requestId);
     if (!isAuthorizationValid()) {

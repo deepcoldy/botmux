@@ -140,7 +140,8 @@ interface CardRecord {
   messageId: string;
   chatId?: string;
   isCurrent?: () => boolean;
-  restart?: () => Promise<UserAuthorizationRequest>;
+  restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
+  restarting?: Promise<UserAuthorizationRequest>;
   terminal?: Terminal;
   error?: string;
   timer?: ReturnType<typeof setTimeout>;
@@ -223,7 +224,7 @@ export interface DeliverUserAuthorizationCardInput {
   replyCard: (card: string) => Promise<string>;
   outOfRange?: () => OutOfRangeEscalation;
   isCurrent?: () => boolean;
-  restart?: () => Promise<UserAuthorizationRequest>;
+  restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
 }
 
 export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizationCardInput): Promise<{
@@ -243,12 +244,21 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
     `${TEXT[input.locale === 'en' ? 'en' : 'zh'].scopes}: ${input.authorization.scopes.join(' ')}`,
     TEXT[input.locale === 'en' ? 'en' : 'zh'].validity,
   ].join('\n');
-  let delivery: AuthLinkDelivery;
+  let delivery: AuthLinkDelivery | undefined;
   if (input.privateChat) {
     if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
-    record.messageId = await input.replyCard(card);
-    delivery = 'inline';
-  } else {
+    try {
+      record.messageId = await input.replyCard(card);
+      delivery = 'inline';
+    } catch (error) {
+      if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
+      // An inline reply can be unavailable on a restored/malformed session or
+      // fail independently of OAuth issuance. Retry the SAME card privately;
+      // never mint another grant or expose its URL to the agent.
+      logger.warn(`[user-oauth-card] inline delivery failed; trying private DM: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (!delivery) {
     delivery = await deliverAuthLink({
       privateChat: false,
       openId: input.openId,
@@ -292,16 +302,37 @@ function owns(record: CardRecord | undefined, appId: string, openId: string | un
     && !!record.messageId && record.messageId === messageId;
 }
 
-function rebind(record: CardRecord, authorization: UserAuthorizationRequest): void {
+function rebind(record: CardRecord, authorization: UserAuthorizationRequest, rebindSessionRequest = true): void {
   const previous = record.authorization.state;
   stop(record);
-  if (previous) sessionAuthRequests.rebindAuthorizationState(previous, authorization);
+  if (previous && rebindSessionRequest) sessionAuthRequests.rebindAuthorizationState(previous, authorization);
   if (previous) cards.delete(previous);
   record.authorization = authorization;
   record.terminal = undefined;
   record.error = undefined;
   if (authorization.state) cards.set(authorization.state, record);
   schedule(record);
+}
+
+function restartRecord(record: CardRecord): Promise<UserAuthorizationRequest> {
+  if (record.restarting) return record.restarting;
+  const previous = record.authorization;
+  const pending = (async () => {
+    const replacement = await record.restart!(previous, record.delivery);
+    if (!replacement.state) throw new Error('authorization request has no state');
+    if (record.authorization !== previous) throw new Error('authorization generation changed');
+    // IPC restart installs a fresh tracker itself: the previous request may
+    // already have reached TTL and disappeared. Loopback, by contrast,
+    // rebinds the still-pending tracker in place above.
+    rebind(record, replacement, false);
+    return replacement;
+  })();
+  record.restarting = pending;
+  const clear = () => { if (record.restarting === pending) record.restarting = undefined; };
+  // Concurrent clicks share both the provider request and the one card rebind;
+  // no invisible tracker can be left behind by a second completion.
+  void pending.then(clear, clear);
+  return pending;
 }
 
 export async function handleUserAuthorizationCardAction(data: CardActionData, larkAppId: string): Promise<any> {
@@ -327,9 +358,7 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
   if (action === USER_OAUTH_RESTART_ACTION) {
     if (!current.restart) return denied(current);
     try {
-      const replacement = await current.restart();
-      if (!replacement.state) throw new Error('authorization request has no state');
-      rebind(current, replacement);
+      await restartRecord(current);
       return { card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
     } catch { return denied(current); }
   }

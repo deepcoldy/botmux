@@ -120,6 +120,18 @@ describe('user authorization Card 2.0', () => {
     expect(publicText).not.toContain('https://accounts.feishu.cn');
   });
 
+  it('falls back to a private DM of the same card when inline delivery fails', async () => {
+    const replyText = vi.fn(async () => 'om_notice');
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true, chatId: 'oc_p2p',
+      authorization: authorization(), replyText,
+      replyCard: vi.fn(async () => { throw new Error('session has no reply anchor'); }),
+    });
+    expect(result).toMatchObject({ delivery: 'dm', messageId: 'om_dm' });
+    expect(sendUserMessage).toHaveBeenCalledWith(APP, USER, expect.stringContaining(STATE), 'interactive');
+    expect(replyText).toHaveBeenCalledWith(expect.not.stringContaining('https://accounts.feishu.cn'));
+  });
+
   it('rejects a non-owner and never exchanges their pasted callback', async () => {
     await deliver();
     const result = await handleUserAuthorizationCardAction(action(USER_OAUTH_SUBMIT_ACTION, STATE, 'ou_other', {

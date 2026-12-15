@@ -33,7 +33,11 @@ import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
 import type { TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { t } from '../src/i18n/index.js';
 import { syncHostedOAuthApp, setHostedOAuthTransport, type HostedOAuthTransport } from '../src/utils/hosted-oauth-transport.js';
-import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
+import {
+  handleUserAuthorizationCardAction,
+  USER_OAUTH_RESTART_ACTION,
+  __testOnly_resetUserAuthorizationCards,
+} from '../src/core/user-authorization-card.js';
 
 const CAP = 'ab'.repeat(32);
 const SECRET = 'auth-request-test-secret';
@@ -543,6 +547,18 @@ describe('agent authorization', () => {
     expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
   });
 
+  it('falls back to a private card DM instead of failing authorization when inline reply fails', async () => {
+    vi.mocked(larkClient.replyMessage).mockRejectedValue(new Error('session has no reply anchor'));
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await post();
+    expect(response.status).toBe(200);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body).toMatchObject({ ok: true, delivery: 'dm' });
+    expect(body.authUrl).toBeUndefined();
+    expect(dm).toHaveBeenCalledWith('cli_test', 'ou_sender', expect.stringContaining(AUTH_URL), 'interactive');
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+  });
+
   it('returns a safe error when creating the device grant fails', async () => {
     vi.mocked(tokens.requestUserAuthorization).mockRejectedValue(new Error('secret-bearing upstream error'));
     const response = await post();
@@ -804,6 +820,184 @@ describe('agent authorization', () => {
       expect(next).toMatchObject({ requestId: first.requestId, delivery: 'inline', expiresIn: 570 });
       expect(next).not.toHaveProperty('authUrl');
       expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['close', 'expiry'] as const)('restarts an expired authorization-code card under a fresh tracked request, revoked on %s', async teardown => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const oldState = 'a'.repeat(64);
+    const newState = 'b'.repeat(64);
+    const oldPoll = vi.fn(async () => ({ status: 'failed' as const, error: 'expired_token' }));
+    const nextPoll = vi.fn().mockResolvedValue({ status: 'pending' });
+    const authorizations = [
+      { authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 2,
+        flow: 'authorization_code' as const, state: oldState, poll: oldPoll },
+      { authUrl: AUTH_URL.replace('test', 'next'), scopes: ['offline_access', 'im:chat:read'], expiresIn: 5,
+        flow: 'authorization_code' as const, state: newState, poll: nextPoll },
+    ];
+    // Model the real provider contract: minting fails immediately when the
+    // supplied liveness callback is false. The expired requestId must not be
+    // part of the retry's liveness decision.
+    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (_app, _secret, _brand, _scopes, _openId, current) => {
+      if (!current()) throw new Error('authorization_origin_changed');
+      return authorizations.shift()!;
+    });
+    try {
+      const first = await (await post()).json();
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(sessionAuthRequests.get(first.requestId)).toBeUndefined();
+
+      const retried = await handleUserAuthorizationCardAction({
+        operator: { open_id: 'ou_sender' },
+        action: { value: { action: USER_OAUTH_RESTART_ACTION, state: oldState } },
+        context: { open_message_id: 'om_reply' },
+      }, 'cli_test');
+      expect(JSON.stringify(retried.card.data)).toContain(newState);
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+
+      const restarted = [...sessionAuthRequests.entries()].find(([id, request]) =>
+        id !== first.requestId && request.authorization.state === newState);
+      expect(restarted?.[1]).toMatchObject({
+        sessionId: 'auth-session', appId: 'cli_test', callerOpenId: 'ou_sender',
+        status: 'pending', delivery: 'inline',
+      });
+      // The replacement has its own TTL, not the already-expired old deadline.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(sessionAuthRequests.get(restarted?.[0] ?? '')?.authorization.state).toBe(newState);
+      const reused = await (await post()).json();
+      expect(reused).toMatchObject({ requestId: restarted?.[0], delivery: 'inline' });
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+
+      // The card still belongs to its original human, but a different live
+      // principal must not mint another grant from that card.
+      session.managedTurnOrigin.callerOpenId = 'ou_other';
+      const refused = await handleUserAuthorizationCardAction({
+        operator: { open_id: 'ou_sender' },
+        action: { value: { action: USER_OAUTH_RESTART_ACTION, state: newState } },
+        context: { open_message_id: 'om_reply' },
+      }, 'cli_test');
+      expect(refused.toast.type).toBe('error');
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+      session.managedTurnOrigin.callerOpenId = 'ou_sender';
+
+      nextPoll.mockResolvedValue({ status: 'ready', token: 'next-state-token' });
+      expect(await (await post('auth-status', { requestId: restarted?.[0] })).json()).toEqual({ ok: true, status: 'ready' });
+
+      const originalCurrent = vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5];
+      const restartedCurrent = vi.mocked(tokens.requestUserAuthorization).mock.calls[1][5];
+      if (teardown === 'close') {
+        await ipc.close();
+      } else {
+        // Keep the provider pending while crossing the replacement's own TTL;
+        // only the final probe below offers a ready result.
+        nextPoll.mockResolvedValue({ status: 'pending' });
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(sessionAuthRequests.get(restarted?.[0] ?? '')).toBeUndefined();
+      }
+      expect(originalCurrent()).toBe(false);
+      expect(restartedCurrent()).toBe(false);
+      nextPoll.mockClear();
+      nextPoll.mockImplementation(async () => restartedCurrent()
+        ? { status: 'ready', token: 'next-state-token' }
+        : { status: 'failed', error: 'authorization_origin_changed' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(nextPoll).toHaveBeenCalledOnce();
+      const successUpdates = vi.mocked(larkClient.updateMessage).mock.calls.filter(([, , card]) =>
+        typeof card === 'string' && card.includes('授权已完成'));
+      expect(successUpdates).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('shares one replacement across concurrent clicks on the same expired card', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const oldState = 'a'.repeat(64);
+    const nextState = 'b'.repeat(64);
+    const unusedState = 'c'.repeat(64);
+    type Authorization = Awaited<ReturnType<typeof tokens.requestUserAuthorization>>;
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>(r => { resolve = r; });
+      return { promise, resolve };
+    };
+    const next = deferred<Authorization>();
+    const unused = deferred<Authorization>();
+    const makeAuthorization = (state: string): Authorization => ({
+      authUrl: `${AUTH_URL}&state=${state}`, scopes: ['offline_access', 'im:chat:read'], expiresIn: 5,
+      flow: 'authorization_code', state, poll: vi.fn().mockResolvedValue({ status: 'pending' }),
+    });
+    let call = 0;
+    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (_app, _secret, _brand, _scopes, _openId, current) => {
+      if (!current()) throw new Error('authorization_origin_changed');
+      const index = call++;
+      if (index === 0) return {
+        authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 2,
+        flow: 'authorization_code', state: oldState,
+        poll: vi.fn(async () => ({ status: 'failed' as const, error: 'expired_token' })),
+      };
+      return index === 1 ? next.promise : unused.promise;
+    });
+    const action = () => handleUserAuthorizationCardAction({
+      operator: { open_id: 'ou_sender' },
+      action: { value: { action: USER_OAUTH_RESTART_ACTION, state: oldState } },
+      context: { open_message_id: 'om_reply' },
+    }, 'cli_test');
+    try {
+      await post();
+      await vi.advanceTimersByTimeAsync(2_100);
+      const first = action();
+      const second = action();
+      await vi.advanceTimersByTimeAsync(0);
+      next.resolve(makeAuthorization(nextState));
+      unused.resolve(makeAuthorization(unusedState));
+      const cards = await Promise.all([first, second]);
+
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+      expect([...sessionAuthRequests.values()].map(request => request.authorization.state)).toEqual([nextState]);
+      for (const card of cards) expect(JSON.stringify(card.card.data)).toContain(nextState);
+      const reused = await (await post()).json();
+      const [only] = [...sessionAuthRequests.entries()];
+      expect(reused).toMatchObject({ requestId: only?.[0], delivery: 'inline' });
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not install a replacement whose issuance finishes after IPC close', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const oldState = 'a'.repeat(64);
+    const newState = 'b'.repeat(64);
+    type Authorization = Awaited<ReturnType<typeof tokens.requestUserAuthorization>>;
+    let resolveNext!: (authorization: Authorization) => void;
+    const next = new Promise<Authorization>(resolve => { resolveNext = resolve; });
+    let call = 0;
+    vi.mocked(tokens.requestUserAuthorization).mockImplementation(async (_app, _secret, _brand, _scopes, _openId, current) => {
+      if (!current()) throw new Error('authorization_origin_changed');
+      if (call++ === 0) return {
+        authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 2,
+        flow: 'authorization_code', state: oldState,
+        poll: vi.fn(async () => ({ status: 'failed' as const, error: 'expired_token' })),
+      };
+      return next;
+    });
+    try {
+      await post();
+      await vi.advanceTimersByTimeAsync(2_100);
+      const retried = handleUserAuthorizationCardAction({
+        operator: { open_id: 'ou_sender' },
+        action: { value: { action: USER_OAUTH_RESTART_ACTION, state: oldState } },
+        context: { open_message_id: 'om_reply' },
+      }, 'cli_test');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
+      await ipc.close();
+      const replacementCurrent = vi.mocked(tokens.requestUserAuthorization).mock.calls[1][5];
+      resolveNext({
+        authUrl: AUTH_URL.replace('test', 'next'), scopes: ['offline_access', 'im:chat:read'], expiresIn: 5,
+        flow: 'authorization_code', state: newState, poll: vi.fn().mockResolvedValue({ status: 'pending' }),
+      });
+      const result = await retried;
+      expect(result.toast.type).toBe('error');
+      expect(replacementCurrent()).toBe(false);
+      expect([...sessionAuthRequests.values()]).toHaveLength(0);
     } finally { vi.useRealTimers(); }
   });
 

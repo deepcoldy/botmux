@@ -40,6 +40,12 @@ export interface SessionAuthRequest {
 
 export class SessionAuthRequestStore {
   private readonly byId = new Map<string, SessionAuthRequest>();
+  private clearGeneration = 0;
+
+  /** Advances whenever the owning IPC server tears down the whole registry.
+   *  Restart issuance captures this so a late provider response cannot install
+   *  a fresh grant into an already-closed server. */
+  get lifecycleGeneration(): number { return this.clearGeneration; }
 
   set(requestId: string, request: SessionAuthRequest): void {
     this.byId.set(requestId, request);
@@ -78,6 +84,7 @@ export class SessionAuthRequestStore {
   }
 
   disposeAndClear(): void {
+    this.clearGeneration += 1;
     for (const request of this.byId.values()) request.dispose();
     this.byId.clear();
   }
