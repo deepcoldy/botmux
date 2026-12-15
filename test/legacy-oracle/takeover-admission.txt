@@ -1,0 +1,15 @@
+// Frozen from c89a1274cbab38b81849fa0fbbc6940b52116238 src/daemon.ts. Do not update to match the candidate.
+async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
+  return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
+}
+
+async function handleThreadReplyAdmitted(
+  data: any,
+  ctx: RoutingContext,
+  prepared?: PreparedThreadReply,
+  replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
+  effortSessionIsCurrent?: () => boolean,
+): Promise<void> {
+  return runProtectedHumanInboundRead(data, ctx,
+    () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent));
+}

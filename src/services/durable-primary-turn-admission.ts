@@ -3,6 +3,29 @@ import type { DaemonSession } from '../core/types.js';
 
 export type DurablePrimaryExistingTurnDisposition = 'committed' | 'retry' | 'ready';
 
+// Observations must not add fields to ordinary routing/Session serialization.
+const durableAdmissionReceipts = new WeakMap<object, number>();
+export function recordDurableAdmissionReceipt(context: object, receivedAtMs: number): void {
+  if (!Number.isSafeInteger(receivedAtMs) || receivedAtMs < 0) throw new Error('invalid_durable_receipt_time');
+  if (!durableAdmissionReceipts.has(context)) durableAdmissionReceipts.set(context, receivedAtMs);
+}
+export function durableAdmissionReceivedAt(context: object): number | undefined {
+  return durableAdmissionReceipts.get(context);
+}
+
+/** Passive backlog admission never grants worker admission. A known held input
+ * stays held after the switch is disabled; an existing worker commit is not a
+ * new request. Returning undefined preserves the ordinary first-await boundary. */
+export function tryDurableTakeover(
+  state: { enabled: boolean; known: boolean; committed: boolean },
+  repeatReceipt: () => Promise<void>,
+  admit: () => Promise<void>,
+): Promise<void> | undefined {
+  if (state.known) return repeatReceipt();
+  if (!state.enabled || state.committed) return undefined;
+  return admit();
+}
+
 /** Persist only host-authenticated authority for a provider-committed turn.
  * The recovered-turn gate additionally requires the exact current commit proof,
  * so this record alone never authorizes execution. */

@@ -1023,7 +1023,9 @@ import { acquireHostedScheduleTurn, HOSTED_SCHEDULE_FIRE_EVENT_TYPE, registerHos
 import { scheduledTaskRunAs } from './core/schedule-run-as.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
-import { dispatchConsentCardAvailable } from './im/lark/client.js';
+import { dispatchConsentCardAvailable, downloadMessageResource } from './im/lark/client.js';
+import { TakeoverIngress, type TakeoverIngressRouting } from './services/takeover-ingress.js';
+import { sendTakeoverNotice } from './services/takeover-lark-output.js';
 import { authorityForDispatch, resolveDispatchSenderUnionId, directHumanForDispatchOnly, dispatchCallerFromReply, deliverDispatchWithUser, resolveDispatchUser, scheduleCreateCapabilities, DISPATCH_USER_DELIVERY_ROUTE, DISPATCH_USER_DELIVERY_MAX_BYTES, SCHEDULE_DELEGATED_ADD_ROUTE, SCHEDULE_MANAGED_MUTATE_ROUTE, DISPATCH_USER_MENTION_PREPARE_ROUTE, DISPATCH_USER_MENTION_BIND_ROUTE, registerPendingDispatchUser, readPendingDispatchUser, bindPendingDispatchUser, dropPendingDispatchUser, handoffMessageMatches, readHandoffMessage } from './core/dispatch-user-delegation.js';
 import { resolveMessageSenderUnionId, resolveUnionIdFromOpenId } from './im/lark/client.js';
 import { trustedCallerFromInbound } from './core/inbound-trusted-caller.js';
@@ -31510,7 +31512,55 @@ export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingCon
   });
 }
 
+const takeoverIngressByApp = new Map<string, TakeoverIngress>();
+
+function getTakeoverIngress(appId: string): TakeoverIngress {
+  let ingress = takeoverIngressByApp.get(appId);
+  if (!ingress) {
+    // Hash external app IDs before using them in a local path. Each receiving
+    // daemon owns its outboxes and attachments, independently of Sessions.
+    const root = join(config.session.dataDir, 'takeover', createHash('sha256').update(appId).digest('hex'));
+    ingress = new TakeoverIngress({
+      appId, root, configPath: join(config.session.dataDir, 'takeover.json'),
+      authorize: authorizeTakeoverIngress,
+      committed: ctx => {
+        const ds = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? ctx.anchor, appId));
+        return !!ds && activeTurnInputCommitted(ds, ctx.messageId);
+      },
+      send: sendTakeoverNotice,
+      download: (input, resource, path, signal) => downloadMessageResource(appId,
+        resource.messageId ?? input.messageId, resource.key, resource.type, path, input.senderId,
+        { allowUserTokenFallback: false, fallbackMessageIds: resource.fallbackMessageIds,
+          withinRoot: root, signal, quiet: true }),
+      observe: event => logger.info(`[takeover] ${JSON.stringify(event)}`),
+    });
+    takeoverIngressByApp.set(appId, ingress);
+  }
+  return ingress;
+}
+
+function authorizeTakeoverIngress(data: any, context: TakeoverIngressRouting): boolean {
+  const ctx = context as RoutingContext;
+  const openId = data?.sender?.sender_id?.open_id;
+  if (typeof openId !== 'string' || !openId) return false;
+  const unionId = data.sender.sender_id.union_id as string | undefined;
+  const stampedBot = data.sender.sender_type === 'app' || data.sender.sender_type === 'bot';
+  const foreignBot = openId !== getBot(ctx.larkAppId).botOpenId
+    && (stampedBot || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, openId));
+  const chatId = ctx.oncallPrivateIntake?.groupChatId ?? ctx.chatId;
+  return stampedBot || foreignBot
+    ? evaluateBotTalk(ctx.larkAppId, chatId, openId, unionId,
+      stampedBot ? data.sender.sender_id.app_id : undefined).allowed
+    : evaluateTalk(ctx.larkAppId, chatId, openId, undefined, unionId, ctx.chatType).allowed;
+}
+
+function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | undefined {
+  return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
+}
+
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
+  const held = tryTakeoverIngress(data, ctx);
+  if (held) return held;
   return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
 }
 
@@ -34536,6 +34586,8 @@ async function handleThreadReplyAdmitted(
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
 ): Promise<void> {
+  const held = tryTakeoverIngress(data, ctx);
+  if (held) return held;
   return runProtectedHumanInboundRead(data, ctx,
     () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent));
 }
@@ -43771,6 +43823,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         + `${error instanceof Error ? error.message : String(error)}`);
     });
   });
+  // Reopen existing notification/retention duties even while new admission is
+  // disabled. An absent queue remains absent; no model or worker can run here.
+  const takeoverIngress = getTakeoverIngress(cfg.larkAppId);
+  const maintainTakeover = () => { void takeoverIngress.maintain().catch(() => logger.warn('[takeover] maintenance_failed')); };
+  maintainTakeover();
+  const takeoverTimer = setInterval(maintainTakeover, 5000);
+  takeoverTimer.unref?.();
   const elapsedCardTimer = setInterval(() => {
     try { refreshElapsedCards(activeSessions); } catch { /* cosmetic */ }
   }, ELAPSED_CARD_SWEEP_MS);
@@ -45614,6 +45673,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
+    clearInterval(takeoverTimer);
+    takeoverIngress.close();
+    takeoverIngressByApp.delete(cfg.larkAppId);
     clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
@@ -45907,6 +45969,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setCrossPrincipalInterruptionDisableHandler(null);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
+    clearInterval(takeoverTimer);
+    takeoverIngress.close();
+    takeoverIngressByApp.delete(cfg.larkAppId);
     clearInterval(elapsedCardTimer);
     clearInterval(idleWorkerSweepTimer);
     for (const reconciler of durableRemoteOrphanReconcilers) reconciler.stop();
