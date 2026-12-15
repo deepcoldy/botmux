@@ -41140,6 +41140,10 @@ async function flushPending(): Promise<void> {
         }
         break;
       }
+      // Keep excess FreeLoop messages in pendingMessages until prompt-ready
+      // drains them. Blocking the runner's reader would also block raw Ctrl+C.
+      if (lastInitConfig?.cliId === 'freeloop' && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
+        && queuedTypeAheadTurns.filter(turn => !turn.inputConsumed).length >= 16) break;
       // A serial / non-type-ahead head (e.g. a queued schedule left behind a
       // promoted interactive message, or a head revealed after an async gate)
       // must never be written while the CLI is busy or as item #2+ of a batch,

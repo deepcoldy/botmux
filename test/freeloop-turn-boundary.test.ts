@@ -123,3 +123,18 @@ it('holds C when the PID marker advances to an unacknowledged steer B before A f
   s.syncQueuedTurnsFromMarkerDisk();
   expect(s.currentBotmuxTurnId).toBe('delivery');
 });
+
+it('holds the 17th pending FreeLoop turn in the worker until the runner drains', async () => {
+  const { s, flush } = liveTurn();
+  s.currentTurnHasFinalEvidence = () => false;
+  const head = s.pendingMessages[0];
+  s.queuedTypeAheadTurns.push(...Array.from({ length: 16 }, (_, i) => ({ turnId: `queued-${i}` })));
+  await flush();
+  expect(s.cliAdapter.writeInput).not.toHaveBeenCalled();
+  expect(s.pendingMessages).toEqual([head]);
+  s.queuedTypeAheadTurns.length = 0;
+  s.isPromptReady = true;
+  await flush();
+  expect(s.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  expect(s.pendingMessages).toEqual([]);
+});

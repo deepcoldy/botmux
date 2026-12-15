@@ -255,15 +255,9 @@ let inFlightConfigUpdates = 0;
 let lastRuntimeKey = '';
 let lastObservedEffortKey = '';
 let buffer = '';
-// Reserve a FIFO slot before attempting steer. A refusal keeps the slot;
-// an acceptance releases it. Stop reading stdin at capacity, never discard a turn.
+// The worker limits type-ahead before writing. Never wait for a queue
+// slot on stdin: the same byte stream carries Ctrl+C for the active turn.
 const queue: QueuedTurn[] = [];
-const MAX_PENDING = 16;
-let resumeInput: (() => void) | undefined;
-function releaseSlot(): void {
-  resumeInput?.();
-  resumeInput = undefined;
-}
 
 function emitControlMarkerIfWritable(kind: 'effort_result' | 'config_result' | 'rename_result', payload: Record<string, unknown>): void {
   if (process.stdout.destroyed || process.stdout.writableEnded) return;
@@ -366,7 +360,6 @@ async function drain(): Promise<void> {
   try {
     while (queue.length && !closing) {
       const turn = queue.shift()!;
-      releaseSlot();
       const startedAtMs = Date.now();
       const controller = new AbortController();
       const currentTurn: ActiveTurnState = {
@@ -613,7 +606,6 @@ function receive(line: string): void {
           : false;
         if (accepted && active === target && !closing) {
           queue.shift();
-          releaseSlot();
           if (incoming.turnId) {
             target.steeredTurns.push({
               turnId: incoming.turnId,
@@ -648,7 +640,6 @@ function close(): void {
   if (closing) return;
   closing = true;
   queue.length = 0;
-  releaseSlot();
   active?.controller.abort();
   if (!processing && inFlightConfigUpdates === 0) {
     finalizeShutdown();
@@ -673,9 +664,6 @@ async function readInput(): Promise<void> {
       } else if (ch === '\r' || ch === '\n') {
         const line = buffer;
         buffer = '';
-        while (!closing && queue.length >= MAX_PENDING) {
-          await new Promise<void>(resolve => { resumeInput = resolve; });
-        }
         if (closing) return;
         receive(line);
       } else if (ch === '\x7f' || ch === '\b') {

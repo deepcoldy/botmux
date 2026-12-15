@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createFreeLoopFrameReader, extractAttachmentImagePaths, extractFreeLoopUsage, FreeLoopAcpSession, loadLocalFreeLoopAcpImages, normalizeFreeLoopAcpMcpServers, runFreeLoopAcp, sniffFreeLoopImageMimeType, type FreeLoopAcpController } from '../src/services/freeloop-acp.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
@@ -371,6 +371,47 @@ describe('FreeLoop ACP transport', () => {
       steeredTurns: [{ turnId: 'turn-2', dispatchAttempt: 2 }],
     });
   });
+
+  it('interrupts the active prompt across 18 frames without cancelling its successor', async () => {
+    const bin = makeFakeFreeLoopBin(`
+      import readline from 'node:readline';
+      const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
+      readline.createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line);
+        const reply = result => send({ id, result });
+        if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { steer: true } } });
+        if (method === 'session/new' || method === 'session/load') reply({ sessionId: 'fl-stop' });
+        if (method === 'session/steer') {
+          reply({ steered: false, active: false });
+          send({ method: 'session/update', params: { sessionId: 'fl-stop', update: { sessionUpdate: 'tool_call', title: 'steer-refused' } } });
+        }
+        if (method === 'session/prompt' && params.prompt[0].text !== 'TURN1') reply({ stopReason: 'end_turn' });
+      });
+    `);
+    const child = spawnTsScript(resolve(REPO_ROOT, 'src', 'freeloop-runner.ts'), [
+      '--freeloop-bin', bin, '--turn-timeout-ms', '4000',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const decoder = new RunnerControlDecoder();
+    const finals: Array<{ turnId: string; errorCode?: string }> = [];
+    let terminal = '';
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (chunk: string) => {
+      terminal += decoder.push(chunk, true, body => {
+        if (body.startsWith('final:')) finals.push(JSON.parse(Buffer.from(body.slice(6), 'base64').toString()));
+      });
+    });
+    try {
+      const ids = Array.from({ length: 18 }, (_, i) => `TURN${i + 1}`);
+      child.stdin!.write(ids.map(id => `::botmux-freeloop:${encodeRunnerInput(id, undefined, id, undefined, undefined, 1)}\n`).join(''));
+      await vi.waitFor(() => expect(terminal).toContain('steer-refused'), { timeout: 3000 });
+      child.stdin!.write('\x03'); // separate read while TURN1 is still hanging
+      await vi.waitFor(() => expect(finals[0]).toMatchObject({ turnId: 'TURN1', errorCode: 'cancelled' }), { timeout: 2000 });
+      await vi.waitFor(() => expect(finals.map(f => f.turnId)).toEqual(ids), { timeout: 5000 });
+      expect(finals.slice(1).every(f => !f.errorCode)).toBe(true);
+    } finally {
+      child.kill();
+    }
+  }, 15_000);
 
   it('keeps a burst in order across refused steer, prompt rejection and queue backpressure', async () => {
     const bin = makeFakeFreeLoopBin(`
