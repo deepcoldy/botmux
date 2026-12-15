@@ -4,9 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   AntigravityBackgroundReplyPreview,
+  antigravityDeferredPreservedFinalSuppressed,
   antigravityPreviewSuppressedByFinalSend,
   isAntigravityBackgroundReply,
   isAntigravityOrdinaryProgress,
+  shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
@@ -90,9 +92,55 @@ function rig() {
   };
   scope.readSendMarkers = loadWorkerFunction('readSendMarkers', scope);
   scope.publishAntigravityBackgroundReply = loadWorkerFunction('publishAntigravityBackgroundReply', scope);
+  scope.setFollowUpReplyLive = loadWorkerFunction('setFollowUpReplyLive', scope);
   const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
   const observe = loadWorkerFunction<(event: any, turn: any) => void>('observeCodexMidTurnReply', scope);
   queue.setMidTurnReplyObserver(observe);
+  const terminals: Array<{ turnId: string; status: string }> = [];
+  const settleScope: Record<string, any> = {
+    cliSpawnGeneration: 1,
+    isExistingAppServerSharedBridge: () => false,
+    universalOutputHandoff: false,
+    workerSessionEventScope: undefined,
+    recoverTraexQuotaTurn: () => false,
+    traexNativeContinuation: { hasTranscriptContinuation: () => false },
+    modelRemovalReceipts: new Map(),
+    deliveredFinalFailureNoticeSuppressed: () => false,
+    usageLimitTracker: { noteTurnCompleted: () => {} },
+    ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE: 'antigravity_turn_superseded',
+    frozenImReplyTurn: () => false,
+    zeroPromptTerminalSync: () => scope.lastInitConfig?.promptInjection === 'none',
+    bridgeGateInputForTurn,
+    structuredFallbackKind,
+    attributableBridgeReplyMarkers,
+    attributableSupersededFinalMarkers,
+    composeFailedBridgeFallbackContent,
+    failedBridgeFailureText: (code?: string, summary?: string) => summary ?? code ?? 'failed',
+    emptyCompletedBridgeFallbackContent: () => 'empty',
+    bridgeTurnOutcome: (turn: { terminalStatus?: string }) =>
+      !turn.terminalStatus || turn.terminalStatus === 'completed' ? 'answered' : 'none',
+    isFinalBridgeSendMarker,
+    resolveAntigravityFoldedHostDeliveredFinalMarkers,
+    antigravitySupersededHostDeferIndex,
+    shouldDeferAntigravitySupersededHostEmit,
+    shouldSuppressStructuredFallback,
+    isBridgeNothingToSendFinal,
+    bridgePostText,
+    formatLocalTurnFields: (u: string, c: string) => ({ userText: u, content: c }),
+    attributableExplicitReplyMarkersForTurnWindow: loadWorkerFunction('attributableExplicitReplyMarkersForTurnWindow', {}),
+    notifyExplicitRepliesObserved: () => {},
+    armPostTerminalInputFence: vi.fn(),
+    checkpointCodexAdoptRecovery: vi.fn(),
+    checkpointStructuredBridgeRecovery: vi.fn(),
+    releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+    retireRpcLifecycleFromStructuredTerminal: vi.fn(),
+    retireStructuredTurnAttribution: vi.fn(),
+    emitTurnTerminal: (turnId: string, status: string) => { terminals.push({ turnId, status }); },
+  };
+  for (const [key, value] of Object.entries(settleScope)) {
+    if (!(key in scope)) scope[key] = value;
+  }
+  const realEmitReadyCodexTurns = loadWorkerFunction<() => void>('emitReadyCodexTurns', scope);
   let step = 0;
   const append = (...records: object[]) => {
     appendFileSync(path, records.map(record => JSON.stringify({ step_index: step++, created_at: new Date().toISOString(), ...record }) + '\n').join(''));
@@ -102,7 +150,7 @@ function rig() {
     scope.codexBridgePendingTail = result.pendingTail;
     queue.ingest(result.events);
   };
-  return { scope, queue, append, tick,
+  return { scope, queue, append, tick, settle: realEmitReadyCodexTurns, terminals,
     markers: (records: object[]) => writeFileSync(markerPath, records.map(record => JSON.stringify(record) + '\n').join('')),
     close: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -190,23 +238,29 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
-  it('gates speculative Antigravity background previews on followUpReply while preserving held finals and automatic modes', () => {
+  it('gates speculative Antigravity background previews on followUpReply and suppresses wakeup placeholders when botmux send delivers final', () => {
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: false })).toBe(false);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', followUpReply: true })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'transcript', followUpReply: false })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', zeroPrompt: true, followUpReply: false })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', adoptMode: true, followUpReply: false })).toBe(true);
     expect(shouldEmitAntigravityBackgroundReply({ replyDelivery: 'send', preservedFinal: true, followUpReply: false })).toBe(true);
+    expect(shouldDeferAntigravityPreservedFinal({ replyDelivery: 'send', preservedFinal: true, followUpReply: false })).toBe(true);
+    expect(shouldDeferAntigravityPreservedFinal({ replyDelivery: 'send', preservedFinal: true, followUpReply: true })).toBe(false);
+    expect(shouldDeferAntigravityPreservedFinal({ replyDelivery: 'transcript', preservedFinal: true, followUpReply: false })).toBe(false);
+    expect(shouldDeferAntigravityPreservedFinal({ replyDelivery: 'send', zeroPrompt: true, preservedFinal: true, followUpReply: false })).toBe(false);
+    expect(shouldDeferAntigravityPreservedFinal({ replyDelivery: 'send', adoptMode: true, preservedFinal: true, followUpReply: false })).toBe(false);
 
-    vi.useFakeTimers();
+    vi.useFakeTimers({ now: 1_796_100_000_000 });
     const h = rig();
     try {
       h.scope.replyDeliveryMode = () => 'send';
-      h.queue.mark('om_send_bg', '看看这个变更', Date.now());
+      const markedAt = Date.now();
+      h.queue.mark('om_send_bg_explicit_final', '核查门神与队列状态', markedAt);
       h.append(
-        user('看看这个变更'),
-        running,
-        answer('Waiting for build:dry-run (task-193) to finish.'),
+        user('核查门神与队列状态'),
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-70' },
+        answer('Waiting for the Doorgod query task (task-70) to complete.'),
       );
       // Quiet-tick preview must stay suppressed in send mode when followUpReply is off.
       h.tick();
@@ -214,43 +268,107 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick();
       expect(h.scope.send).not.toHaveBeenCalled();
 
-      // The wakeup is the last chance to deliver the held text before the next
-      // planner response replaces it. Preserve it once even when optional
-      // quiet-tick previews are disabled; the final remains independent.
+      // Wakeup 1 launches a second background task; neither wakeup may leak its
+      // `Waiting for task-N` placeholder mid-turn while followUpReply is off.
       h.append(
-        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
-        answer('代码改动与验证已完成。'),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-70 content=Task finished\n</SYSTEM_MESSAGE>' },
+        { type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: native/task-80' },
+        answer('Waiting for rta-grant-tcs-perm (task-80) to complete.'),
       );
-      expect(h.scope.send).toHaveBeenCalledTimes(1);
-      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
-        turnId: 'om_send_bg',
-        answer: 'Waiting for build:dry-run (task-193) to finish.',
-        progress: true,
-        backgroundProgress: true,
-        antigravityPreservedFinal: true,
-      }));
+      expect(h.scope.send).not.toHaveBeenCalled();
 
-      // Turn-end fallback still delivers the true final if the model never called botmux send.
+      // Wakeup 2: the model delivers its authoritative answer via `botmux send --response-kind final`
+      // and ends the transcript with `BOTMUX_NOTHING_TO_SEND`.
+      vi.advanceTimersByTime(1000);
+      h.markers([{
+        sessionId: 'sid-background',
+        turnId: 'om_send_bg_explicit_final',
+        responseKind: 'final',
+        messageId: 'om_explicit_final_card',
+        sentAtMs: Date.now(),
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-80 content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('BOTMUX_NOTHING_TO_SEND'),
+      );
+      expect(h.scope.send).not.toHaveBeenCalled();
+
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
-      expect(h.queue.drainEmittable()).toMatchObject([
-        { turnId: 'om_send_bg', finalText: '代码改动与验证已完成。' },
-      ]);
+      h.settle();
+      // Authoritative final send marker suppresses both deferred wakeup placeholders AND fallback final_output.
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.terminals).toContainEqual({ turnId: 'om_send_bg_explicit_final', status: 'completed' });
 
-      // Turning followUpReply on live enables background replies in send mode immediately.
-      h.scope.followUpReplyLive = true;
+      // Legacy unclassified short `botmux send` + `BOTMUX_NOTHING_TO_SEND` also suppresses a longer waiting placeholder.
+      vi.advanceTimersByTime(1000);
+      const legacyMarkedAt = Date.now();
       h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
       h.scope.newTask = true;
-      h.queue.mark('om_send_bg_on', '继续跑测试', Date.now());
-      h.append(user('继续跑测试'), running, answer('Waiting for test suite.'));
+      h.queue.mark('om_send_bg_legacy_short', '帮我授权', legacyMarkedAt);
+      h.append(
+        user('帮我授权'),
+        running,
+        answer(`Waiting for the long permission grant verification script (task-193) to finish executing: ${'checking_cluster_shard_status_'.repeat(6)}`),
+      );
+      vi.advanceTimersByTime(500);
+      h.markers([{
+        sessionId: 'sid-background',
+        turnId: 'om_send_bg_legacy_short',
+        messageId: 'om_legacy_short_card',
+        sentAtMs: Date.now(),
+        contentLength: 3,
+        previewText: '已授权',
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('BOTMUX_NOTHING_TO_SEND'),
+      );
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      h.settle();
+      expect(h.scope.send).not.toHaveBeenCalled();
+      expect(h.terminals).toContainEqual({ turnId: 'om_send_bg_legacy_short', status: 'completed' });
+
+      // Turning followUpReply on live flushes already-deferred preserved finals and enables live previews.
+      vi.advanceTimersByTime(1000);
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
+      h.scope.newTask = true;
+      h.queue.mark('om_send_bg_live_on', '继续跑测试', Date.now());
+      h.append(
+        user('继续跑测试'),
+        running,
+        answer('Held pre-wakeup status before live switch.'),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        running,
+        answer('Waiting for test suite.'),
+      );
+      expect(h.scope.send).not.toHaveBeenCalled();
+      h.scope.setFollowUpReplyLive(true);
+      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
+        turnId: 'om_send_bg_live_on',
+        answer: 'Held pre-wakeup status before live switch.',
+        progress: true,
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }));
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
       expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
-        turnId: 'om_send_bg_on',
+        turnId: 'om_send_bg_live_on',
         answer: 'Waiting for test suite.',
         progress: true,
         backgroundProgress: true,
@@ -258,14 +376,28 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
-  it('preserves a pre-wakeup conclusion when the post-wakeup final is only a cleanup note', () => {
-    vi.useFakeTimers();
+  it('preserves a pre-wakeup conclusion at turn settlement when no final botmux send occurred (including progress-only or bare-sentinel post-wakeup)', () => {
+    vi.useFakeTimers({ now: 1_796_200_000_000 });
     const h = rig();
     try {
       h.scope.replyDeliveryMode = () => 'send';
       const conclusion = '完整结论：目标群 ID 是 oc_conclusion_5232，所有校验均已通过。';
       const cleanup = '收尾附言：任务结束了。';
-      h.queue.mark('om_pre_wakeup_conclusion', '核验目标群', Date.now());
+      const markedAt = Date.now();
+      h.queue.mark('om_pre_wakeup_conclusion', '核验目标群', markedAt);
+      // Even if an explicit progress send happened, a missing final send must NOT swallow the conclusion.
+      h.markers([{
+        sessionId: 'sid-background',
+        turnId: 'om_pre_wakeup_conclusion',
+        responseKind: 'progress',
+        messageId: 'om_progress_only',
+        sentAtMs: markedAt + 100,
+        contentLength: 6,
+        previewText: '正在核验目标群',
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
       h.append(user('核验目标群'), running, answer(conclusion));
 
       // No speculative card while the task is running with followUpReply off.
@@ -274,28 +406,73 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick();
       expect(h.scope.send).not.toHaveBeenCalled();
 
-      // The wakeup clears the held conclusion before the cleanup note becomes
-      // the trailing final. The preservation event must carry the conclusion.
+      // At wakeup time the worker holds the pre-wakeup text until turn settlement
+      // can verify whether `botmux send --response-kind final` covered the turn.
       h.append(
         { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
         answer(cleanup),
       );
-      expect(h.scope.send).toHaveBeenCalledTimes(1);
-      expect(h.scope.send).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'absorbed_reply',
-        turnId: 'om_pre_wakeup_conclusion',
-        answer: conclusion,
-        backgroundProgress: true,
-        antigravityPreservedFinal: true,
-      }));
+      expect(h.scope.send).not.toHaveBeenCalled();
 
       h.scope.screen = '? for shortcuts';
       h.scope.newTask = false;
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
-      expect(h.queue.drainEmittable()).toMatchObject([
-        { turnId: 'om_pre_wakeup_conclusion', finalText: cleanup },
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
+        expect.objectContaining({
+          type: 'absorbed_reply',
+          turnId: 'om_pre_wakeup_conclusion',
+          answer: conclusion,
+          backgroundProgress: true,
+          antigravityPreservedFinal: true,
+        }),
+        expect.objectContaining({
+          type: 'final_output',
+          turnId: 'om_pre_wakeup_conclusion',
+          content: cleanup,
+        }),
+      ]);
+
+      // Zero-marker turn ending with bare `BOTMUX_NOTHING_TO_SEND` after wakeup still preserves pre-wakeup conclusion,
+      // and verbatim same-text post-wakeup fallback emits only `final_output` without duplicate `absorbed_reply`.
+      expect(antigravityDeferredPreservedFinalSuppressed({
+        turnId: 'om_zero_send_sentinel',
+        markTimeMs: markedAt,
+        candidateText: conclusion,
+        turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
+        markers: [],
+        sessionId: 'sid-background',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+      })).toBe(false);
+
+      h.scope.send.mockClear();
+      vi.advanceTimersByTime(1000);
+      h.scope.screen = '>\n────────\n? for shortcuts · 1 task(s) · /tasks';
+      h.scope.newTask = true;
+      h.markers([]);
+      h.queue.mark('om_same_text_send_fallback', '重复同文结论', Date.now());
+      h.append(
+        user('重复同文结论'),
+        running,
+        answer(conclusion),
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(conclusion),
+      );
+      h.scope.screen = '? for shortcuts';
+      h.scope.newTask = false;
+      h.tick();
+      vi.advanceTimersByTime(1000);
+      h.tick();
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
+        expect.objectContaining({
+          type: 'final_output',
+          turnId: 'om_same_text_send_fallback',
+          content: conclusion,
+        }),
       ]);
     } finally { h.close(); }
   });
