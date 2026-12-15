@@ -2329,6 +2329,7 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
       pendingFollowUpInput: {
         userPrompt: 'EARLIER_FOLLOWUP_MSG',
         cliInput: 'EARLIER_FOLLOWUP_MSG',
+        displayText: 'EARLIER_DISPLAY_TEXT',
         turnId: 'om_earlier_followup',
       },
     });
@@ -2364,6 +2365,11 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     const messageContents = wRaw.sent.filter((m: any) => m.type === 'message').map((m: any) => m.content);
     expect(wRaw.sent.filter((m: any) => m.type === 'raw_input')).toEqual([]);
     expect(messageContents).toEqual(['EARLIER_FOLLOWUP_MSG', 'LATER_TAIL_MSG']);
+    // Daemon-side skip of the already-submitted raw command delivers the
+    // follow-up alone via `message` IPC; its original display text must survive.
+    const earlierFollowUpMsg = wRaw.sent.find((m: any) =>
+      m.type === 'message' && m.content === 'EARLIER_FOLLOWUP_MSG');
+    expect(earlierFollowUpMsg?.displayText).toBe('EARLIER_DISPLAY_TEXT');
 
     // 3. Real turn_input_rejected(reason='execution_reconciliation_required') clears pendingOrdinaryImDeliveries with ZERO retry!
     const sRej = makeSession({ backendType: 'tmux' });
@@ -2659,6 +2665,45 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       'bundled follow-up with image',
       'om_follow',
       expect.objectContaining({ ...(displayText ? { displayText } : {}), localImages: ['/tmp/follow-image.png'] }),
+    );
+  });
+
+  it('forwards followUpDisplayText through the observe_only settlement branch', async () => {
+    const sendToPty = vi.fn(() => true);
+    const observeUnconfirmedQueuedActivation = vi.fn((_item: unknown, opts: {
+      onSettledExtra?: (proof: unknown, redrive: () => void) => void;
+    }) => {
+      // Simulate authoritative settlement: the deferred follow-up fires, then redrive.
+      opts.onSettledExtra?.(undefined, () => {});
+    });
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'freeloop' },
+      isCodexAppCliId: () => false,
+      decideRawInputSubmissionReconciliation,
+      observeUnconfirmedQueuedActivation,
+      workerSessionEventScope: {
+        currentBinding: () => undefined,
+        inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'reconciling' }),
+      },
+      sendToPty,
+      log: vi.fn(),
+    };
+    const handle = loadWorkerMessageHandler('raw_input', scope);
+    await handle({
+      type: 'raw_input',
+      content: 'unconfirmed main turn',
+      turnId: 'om_main',
+      followUpContent: 'deferred follow-up',
+      followUpTurnId: 'om_follow',
+      followUpDisplayText: 'deferred original text',
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(observeUnconfirmedQueuedActivation).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledWith(
+      'deferred follow-up',
+      'om_follow',
+      expect.objectContaining({ displayText: 'deferred original text' }),
     );
   });
 });
