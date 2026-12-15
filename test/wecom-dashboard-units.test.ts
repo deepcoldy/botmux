@@ -243,10 +243,55 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
     expect(send).not.toHaveBeenCalled();
 
+    // A policy with more than one allowed user no longer has a unique pairing owner.
+    policy.blockedUsers = [];
+    policy.allowedUsers = ['owner', 'second'];
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    policy.allowedUsers = ['owner'];
+
+    // The wire contract requires a 64-hex owner digest; a malformed hash is rejected before the bridge.
+    expect(await requestWecomOnboardingTips({ ...input, ownerHash: 'not-a-sha256' }, secret)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+
     policy.blockedUsers = [];
     expect(await requestWecomOnboardingTips(input, secret)).toBe(true);
     await requestWecomOnboardingTips(input, secret);
     expect(send).toHaveBeenCalledExactlyOnceWith('owner', expect.stringMatching(/\S/));
+  });
+
+  it('claims the one tips attempt before sending and never retries a failed or concurrent delivery', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-tips-failure-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    let attempts = 0;
+    const send = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('platform_ack_lost');
+    });
+    const policy = { allowedUsers: ['owner'], blockedUsers: [] as string[] };
+    const bridge = new WecomBridge({
+      botId: 'test', allowedUsers: ['owner'], policy: () => policy, stateFile: join(dir, 'state.json'),
+      transport: { reply: vi.fn(), send }, core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn() },
+    });
+    const secret = 'private-test-key';
+    const server = await startWecomGatewayControl({ bridge, instanceId: 'instance', coreIdentity: 'core', secret, coreAction: vi.fn() });
+    cleanups.push(() => server.stop());
+    const hash = (id: string) => createHash('sha256').update(id).digest('hex');
+    const input = { port: server.port, instanceId: 'instance', coreIdentity: 'core', ownerHash: hash('owner') };
+
+    // First send rejects after the attempt was claimed: the uncertain delivery is never retried.
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // Concurrent entry after the claim still produces a single frame.
+    const concurrent = await Promise.all([
+      requestWecomOnboardingTips(input, secret),
+      requestWecomOnboardingTips(input, secret),
+      requestWecomOnboardingTips(input, secret),
+    ]);
+    expect(concurrent).toEqual([false, false, false]);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('config discovery handles corrupt indices, concurrent registration, and deduplicated damage logging', async () => {

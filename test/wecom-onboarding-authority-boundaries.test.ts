@@ -231,6 +231,27 @@ describe('WeCom onboarding time and authority boundaries', () => {
     expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
   });
 
+  it('does not complete while desired state is stopped even if the process row is still connected', async () => {
+    vi.useFakeTimers();
+    let desired: 'running' | 'stopped' = 'stopped';
+    const sendOnboardingTips = vi.fn(async () => true);
+    const f = fixture({ waitForReady: undefined, sendOnboardingTips, manager: connections(async () => ({}), async () => ({}), async () => [{
+      id: f.service.list(actor)[0]?.connectionId, gateway: 'running', connection: 'connected', ownership: 'fleet', desired,
+    }]) });
+    vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockResolvedValue({ instanceId: 'current', coreIdentity: 'core', port: 12345 });
+    const job = await f.service.start({}, actor);
+    await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
+    const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
+    await poll();
+    await poll();
+    expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    expect(sendOnboardingTips).not.toHaveBeenCalled();
+    desired = 'running';
+    await poll();
+    expect(f.service.get(job.id, actor)).toMatchObject({ status: 'completed', liveStarted: true });
+    expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
+  });
+
   it('never turns invalid or interrupted manual binding into a platform QR creation', async () => {
     const f = fixture({ preflight: async () => ({ appName: 'manual', cliId: 'codex', workingDir: '/tmp', backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'manual' }), pair: async () => { throw new Error('temporary'); } });
     await expect(f.service.start({ botId: 'manual-bot', secret: 'invalid\nsecret' }, actor)).rejects.toThrow('wecom_invalid_credentials');
