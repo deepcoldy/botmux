@@ -79,9 +79,9 @@ it.each([
  { name: 'error status with success-shaped body stays failed', status: 500, body: { ok: true, data: { ticketId: '123' } }, logId: 'status-success-shape', want: { httpStatus: 500, logId: 'status-success-shape' } },
  { name: 'top-level error_code business failure on HTTP 200', status: 200, body: { error_code: 600013, message: 'upstream denied' }, logId: 'error-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'error-code-log' } },
  { name: 'numeric-string code business failure on HTTP 200', status: 200, body: { code: '600013' }, logId: 'string-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'string-code-log' } },
- { name: 'non-integer numeric code still fails closed', status: 200, body: { code: 1.5 }, logId: 'float-code-log', want: { httpStatus: 200, logId: 'float-code-log' } },
- { name: 'unsafe integer code still fails closed', status: 200, body: { code: 9007199254740992 }, logId: 'big-code-log', want: { httpStatus: 200, logId: 'big-code-log' } },
- { name: 'non-integer error_code still fails closed', status: 200, body: { error_code: 1.5 }, logId: 'float-ec-log', want: { httpStatus: 200, logId: 'float-ec-log' } },
+ { name: 'non-integer numeric code still fails closed', status: 200, body: { code: 1.5 }, logId: 'float-code-log', want: { httpStatus: 200, businessCode: '1.5', logId: 'float-code-log' } },
+ { name: 'unsafe integer code still fails closed', status: 200, body: { code: 9007199254740992 }, logId: 'big-code-log', want: { httpStatus: 200, businessCode: '9007199254740992', logId: 'big-code-log' } },
+ { name: 'non-integer error_code still fails closed', status: 200, body: { error_code: 1.5 }, logId: 'float-ec-log', want: { httpStatus: 200, businessCode: '1.5', logId: 'float-ec-log' } },
  { name: 'negative numeric-string code fails', status: 200, body: { code: '-1' }, logId: 'neg-code-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-code-log' } },
  { name: 'decimal numeric-string code fails', status: 200, body: { code: '1.5' }, logId: 'dec-code-log', want: { httpStatus: 200, businessCode: '1.5', logId: 'dec-code-log' } },
  { name: 'negative numeric-string error_code fails', status: 200, body: { error_code: '-1' }, logId: 'neg-ec-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-ec-log' } },
@@ -290,6 +290,17 @@ it('extracts exact root/error code signals with path and unicode-key awareness',
   const errorNested = extractExactCodeSignals('{"error":{"code":"ACCESS_DENIED"},"error_code":600013}');
   expect(errorNested.errorNestedCode?.exact).toBe('ACCESS_DENIED');
   expect(errorNested.errorCode?.exact).toBe('600013');
+  // Multi-field error object with commas must terminate and still find code
+  // (the prior hand-rolled inner scan could spin forever on the comma).
+  const multi = extractExactCodeSignals('{"error":{"code":"X","message":"m","retry":true},"code":0}');
+  expect(multi.errorNestedCode?.exact).toBe('X');
+  expect(multi.code?.exact).toBe('0');
+  // Absurd exponent must not allocate a huge decimal or throw.
+  const huge = extractExactCodeSignals('{"code":1e-100000000000000000000}');
+  expect(huge.code?.numeric).toBe(true);
+  expect(huge.code?.exact).toContain('1e-');
+  // Negative exponent keeps the faithful raw lexeme.
+  expect(extractExactCodeSignals('{"code":2e-2}').code?.exact).toBe('2e-2');
 });
 
 it('fails closed on extreme raw JSON number lexemes despite parse rounding', async () => {

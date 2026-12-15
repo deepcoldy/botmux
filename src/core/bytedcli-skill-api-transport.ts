@@ -37,46 +37,57 @@ function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHe
   add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
   return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
 }
-/** Exact decimal-string equality against a small integer target, without
- * IEEE-754 conversion so long decimals (`200.000…001`, tiny `0.000…001`)
- * keep their true nonzero/non-200 meaning. */
-function exactDecimalEqualsInteger(raw: string, target: 0 | 200): boolean {
-  const s = raw.trim();
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(s)) return false;
-  const negative = s[0] === '-';
-  const body = s.replace(/^[+-]/, '');
-  const dot = body.indexOf('.');
-  const intPart = (dot === -1 ? body : body.slice(0, dot)).replace(/^0+/, '') || '0';
-  const fracPart = dot === -1 ? '' : body.slice(dot + 1).replace(/0+$/, '');
-  if (fracPart !== '') return false;
-  if (negative) return target === 0 && intPart === '0';
-  return intPart === String(target);
+type CodeClass = 'zero' | 'twohundred' | 'other' | 'nonnumeric';
+
+/** Exact, allocation-safe classification of a code token (JSON number lexeme
+ * or numeric string). Handles arbitrary exponents without expanding to a
+ * potentially enormous decimal string. `200`/`200.0`/`2.00e2` → twohundred,
+ * `0`/`0.0`/`0e999` → zero, anything else numeric → other, non-numeric →
+ * nonnumeric. */
+function classifyCodeToken(raw: unknown): CodeClass {
+  if (typeof raw === 'number') raw = Number.isFinite(raw) ? String(raw) : 'nonnumeric';
+  if (typeof raw !== 'string') return 'nonnumeric';
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  if (!m) return 'nonnumeric';
+  const negative = m[1] === '-';
+  const intDigits = m[2]!;
+  const fracDigits = m[3] ?? '';
+  if (/^0+$/.test(intDigits + fracDigits)) return 'zero';
+  let exp = 0n;
+  const expRaw = m[4];
+  if (expRaw !== undefined) {
+    try {
+      // Saturate absurd exponent lengths; they can never equal the small
+      // success exponents once the bounded fraction length is accounted for.
+      exp = expRaw.length > 12
+        ? (expRaw.startsWith('-') ? -1000000000000n : 1000000000000n)
+        : BigInt(expRaw);
+    } catch {
+      exp = expRaw.startsWith('-') ? -1000000000000n : 1000000000000n;
+    }
+  }
+  // value = integer(int+frac) * 10^(exp - fracLen). Strip trailing zeros from
+  // the mantissa and fold their count into the exponent.
+  const E = exp - BigInt(fracDigits.length);
+  let D = (intDigits + fracDigits).replace(/^0+/, '');
+  let k = 0n;
+  while (D.length > 1 && D.endsWith('0')) { D = D.slice(0, -1); k++; }
+  const shift = E + k;
+  if (!negative && D === '2' && shift === 2n) return 'twohundred';
+  return 'other';
 }
 
 type NumericCodeClass = 'success' | 'failure' | 'nonnumeric';
-/** Canonical exact decimal for a numeric-ish string (accepts exponent). */
-function canonicalNumericString(code: string): string | null {
-  const trimmed = code.trim();
-  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
-    ? expandNumericLexeme(trimmed)
-    : null;
-}
 function classifyBusinessCode(code: unknown): NumericCodeClass {
-  if (typeof code === 'number') return code === 0 || code === 200 ? 'success' : 'failure';
-  if (typeof code === 'string') {
-    const canon = canonicalNumericString(code);
-    if (canon === null) return 'nonnumeric';
-    return exactDecimalEqualsInteger(canon, 0) || exactDecimalEqualsInteger(canon, 200) ? 'success' : 'failure';
-  }
+  const c = classifyCodeToken(code);
+  if (c === 'zero' || c === 'twohundred') return 'success';
+  if (c === 'other') return 'failure';
   return 'nonnumeric';
 }
 function classifyErrorCode(code: unknown): NumericCodeClass {
-  if (typeof code === 'number') return code === 0 ? 'success' : 'failure';
-  if (typeof code === 'string') {
-    const canon = canonicalNumericString(code);
-    if (canon === null) return 'nonnumeric';
-    return exactDecimalEqualsInteger(canon, 0) ? 'success' : 'failure';
-  }
+  const c = classifyCodeToken(code);
+  if (c === 'zero') return 'success';
+  if (c === 'other') return 'failure';
   return 'nonnumeric';
 }
 /** A numeric business code outside {0,200} fails closed; non-numeric enum
@@ -103,31 +114,8 @@ function selectBusinessCode(data: any): unknown {
   return nested ?? topCode ?? errorCode;
 }
 
-/** Expand a JSON number lexeme (including exponent) into an exact decimal
- * string so extreme values (`1e-999`, `200.000…001`) keep their true value
- * instead of being rounded by JSON.parse to IEEE-754 0/200. */
-function expandNumericLexeme(lexeme: string): string {
-  const m = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(lexeme);
-  if (!m) return lexeme;
-  const sign = m[1] === '-' ? '-' : '';
-  const intDigits = m[2] ?? '0';
-  const fracDigits = m[3] ?? '';
-  const exponent = m[4] === undefined ? 0 : Number(m[4]);
-  // Value = digits with the decimal point after intDigits, shifted by exponent.
-  let digits = intDigits + fracDigits;
-  let point = intDigits.length + exponent; // position of decimal point from left of digits
-  if (point <= 0) digits = '0'.repeat(-point + 1) + digits;
-  if (point > digits.length) digits = digits + '0'.repeat(point - digits.length);
-  if (point <= 0) {
-    // point at/before start: value 0.000…digits
-    return sign + '0.' + '0'.repeat(-point) + digits;
-  }
-  if (point >= digits.length) return sign + digits + '0'.repeat(point - digits.length);
-  return sign + digits.slice(0, point) + '.' + digits.slice(point);
-}
-
 export interface ExactCodeValue {
-  /** Exact decimal-ish value (number lexeme expanded; string decoded). */
+  /** Raw token for numbers (lexeme) or decoded string for strings. */
   readonly exact: string;
   /** True when the source token was a JSON number. */
   readonly numeric: boolean;
@@ -138,137 +126,99 @@ export interface ExactCodeSignals {
   errorNestedCode?: ExactCodeValue; // `error.code`
 }
 
-function skipJsonWhitespace(text: string, i: number): number {
-  while (i < text.length && /\s/.test(text[i]!)) i++;
-  return i;
-}
-/** Index after the JSON value starting at i. Linear and string/escape aware. */
-function skipJsonValue(text: string, i: number): number {
-  i = skipJsonWhitespace(text, i);
-  const n = text.length;
-  const c = text[i];
-  if (c === '"') {
-    i++;
-    while (i < n) {
-      if (text[i] === '\\') { i += 2; continue; }
-      if (text[i] === '"') return i + 1;
-      i++;
-    }
-    return i;
-  }
-  if (c === '{' || c === '[') {
-    const open = c; const close = c === '{' ? '}' : ']';
-    let depth = 0;
-    while (i < n) {
-      const ch = text[i];
-      if (ch === '"') {
-        i++;
-        while (i < n) { if (text[i] === '\\') { i += 2; continue; } if (text[i] === '"') { i++; break; } i++; }
-        continue;
-      }
-      if (ch === open) depth++;
-      else if (ch === close) { depth--; if (depth === 0) return i + 1; }
-      i++;
-    }
-    return i;
-  }
-  while (i < n && !/[\s,}\]]/.test(text[i]!)) i++;
-  return i;
-}
-/** Read a scalar code value at i (string or number); null/object → undefined. */
-function readScalarCode(text: string, i: number): ExactCodeValue | undefined {
-  i = skipJsonWhitespace(text, i);
-  const c = text[i];
-  if (c === '"') {
-    const end = skipJsonValue(text, i);
-    const raw = text.slice(i, end);
-    try { return { exact: JSON.parse(raw) as string, numeric: false }; } catch { return { exact: raw, numeric: false }; }
-  }
-  if (c === '-' || (c >= '0' && c <= '9')) {
-    const start = i;
-    while (i < text.length && /[0-9eE+\-.]/.test(text[i]!)) i++;
-    return { exact: expandNumericLexeme(text.slice(start, i)), numeric: true };
-  }
-  return undefined;
-}
-function readStringKey(text: string, i: number): { key: string; end: number } | undefined {
-  if (text[i] !== '"') return undefined;
-  const end = skipJsonValue(text, i);
-  const raw = text.slice(i, end);
-  try { return { key: JSON.parse(raw) as string, end }; } catch { return { key: raw, end }; }
-}
-
 /** Path-aware, lossless extraction of the three status-code fields. Only root
- * `code`/`error_code` and `error.code` are considered, so unrelated nested
- * codes (e.g. `metadata.code`) cannot cause a false failure. Unicode-escaped
- * keys (`code`) are decoded by JSON.parse of the key token. O(body). */
+ * `code`/`error_code` and `error.code` are captured, so unrelated nested codes
+ * (e.g. `metadata.code`) cannot cause a false failure. Keys are decoded, so
+ * Unicode-escaped keys (`code`) match. The recursive descent always
+ * advances, so it cannot loop; callers wrap it best-effort. */
 export function extractExactCodeSignals(text: string): ExactCodeSignals {
   const signals: ExactCodeSignals = {};
-  let i = skipJsonWhitespace(text, 0);
-  if (text[i] !== '{') return signals;
-  i++;
-  while (i < text.length && text[i] !== '}') {
-    i = skipJsonWhitespace(text, i);
-    if (text[i] === '}') break;
-    const keyToken = readStringKey(text, i);
-    if (!keyToken) { i = skipJsonValue(text, i); continue; }
-    i = skipJsonWhitespace(text, keyToken.end);
-    if (text[i] === ':') i++;
-    i = skipJsonWhitespace(text, i);
-    const key = keyToken.key;
-    if (key === 'code' || key === 'error_code') {
-      const value = readScalarCode(text, i);
-      if (value) {
-        if (key === 'code') signals.code = value; else signals.errorCode = value;
-      }
-      i = skipJsonValue(text, i);
-    } else if (key === 'error' && text[i] === '{') {
-      // Immediate `error.code` only.
-      let j = i + 1;
-      const errEnd = skipJsonValue(text, i);
-      while (j < errEnd && text[j] !== '}') {
-        j = skipJsonWhitespace(text, j);
-        if (text[j] === '}') break;
-        const ek = readStringKey(text, j);
-        if (!ek) { j = skipJsonValue(text, j); continue; }
-        j = skipJsonWhitespace(text, ek.end);
-        if (text[j] === ':') j++;
-        j = skipJsonWhitespace(text, j);
-        if (ek.key === 'code') {
-          const v = readScalarCode(text, j);
-          if (v) signals.errorNestedCode = v;
+  let i = 0;
+  const n = text.length;
+  const ws = (): void => { while (i < n && /\s/.test(text[i]!) ) i++; };
+
+  function readString(): string {
+    i++; // opening quote
+    let out = '';
+    while (i < n) {
+      const c = text[i]!;
+      if (c === '\\') {
+        const e = text[i + 1];
+        if (e === 'u') { out += String.fromCharCode(parseInt(text.slice(i + 2, i + 6), 16)); i += 6; }
+        else {
+          out += ({ '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[e ?? ''] ?? e ?? '';
+          i += 2;
         }
-        j = skipJsonValue(text, j);
-      }
-      i = errEnd;
-    } else {
-      i = skipJsonValue(text, i);
+      } else if (c === '"') { i++; return out; }
+      else { out += c; i++; }
     }
-    i = skipJsonWhitespace(text, i);
-    if (text[i] === ',') i++;
+    return out;
   }
+  function readNumber(): string {
+    const start = i;
+    while (i < n && /[0-9eE+\-.]/.test(text[i]!)) i++;
+    return text.slice(start, i);
+  }
+  function capture(path: string[], value: string, numeric: boolean): void {
+    if (path.length === 1 && path[0] === 'code') signals.code = { exact: value, numeric };
+    else if (path.length === 1 && path[0] === 'error_code') signals.errorCode = { exact: value, numeric };
+    else if (path.length === 2 && path[0] === 'error' && path[1] === 'code') signals.errorNestedCode = { exact: value, numeric };
+  }
+  function walk(path: string[]): void {
+    ws();
+    if (i >= n) return;
+    const c = text[i];
+    if (c === '{') {
+      i++; ws();
+      while (i < n && text[i] !== '}') {
+        ws();
+        if (text[i] === '}') { i++; break; }
+        if (text[i] !== '"') { i++; continue; }
+        const key = readString();
+        ws();
+        if (text[i] === ':') i++;
+        ws();
+        walk([...path, key]);
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === '}') { i++; break; }
+        i++; // malformed input: guarantee progress
+      }
+    } else if (c === '[') {
+      i++; ws();
+      let idx = 0;
+      while (i < n && text[i] !== ']') {
+        ws();
+        if (text[i] === ']') { i++; break; }
+        walk([...path, String(idx)]);
+        idx++;
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === ']') { i++; break; }
+        i++;
+      }
+      if (i < n && text[i] === ']') i++;
+    } else if (c === '"') {
+      capture(path, readString(), false);
+    } else if (c === '-' || (c >= '0' && c <= '9')) {
+      capture(path, readNumber(), true);
+    } else {
+      while (i < n && /[A-Za-z]/.test(text[i]!)) i++; // true/false/null
+    }
+  }
+  walk([]);
   return signals;
 }
 
-/** Canonical exact decimal for a code value (expands exponent strings). */
-function canonicalCodeDecimal(value: ExactCodeValue | undefined): string | null {
-  if (!value) return null;
-  const candidate = value.numeric ? value.exact : (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.exact.trim())
-    ? expandNumericLexeme(value.exact.trim()) : value.exact);
-  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(candidate) ? candidate : null;
-}
 function exactBusinessCodeFailure(value: ExactCodeValue | undefined): boolean {
-  const dec = canonicalCodeDecimal(value);
-  if (dec === null) return false; // non-numeric enum string is neutral here
-  return !exactDecimalEqualsInteger(dec, 0) && !exactDecimalEqualsInteger(dec, 200);
+  if (!value) return false;
+  return classifyCodeToken(value.exact) === 'other';
 }
 function exactErrorCodeFailure(value: ExactCodeValue | undefined): boolean {
-  const dec = canonicalCodeDecimal(value);
-  if (dec === null) return false;
-  return !exactDecimalEqualsInteger(dec, 0);
+  if (!value) return false;
+  return classifyCodeToken(value.exact) === 'other';
 }
-
-/** Raw-body numeric code lexemes whose exact value is not a success code. */
+/** Raw-body code lexemes whose exact value is not a success code. */
 function rawNumericCodeFailure(signals: ExactCodeSignals): boolean {
   return exactBusinessCodeFailure(signals.code)
     || exactErrorCodeFailure(signals.errorCode)
@@ -279,18 +229,8 @@ function rawNumericCodeFailure(signals: ExactCodeSignals): boolean {
  * exact success representation (including null, enum strings and exponent
  * strings), matching the legacy predicate's strictness. */
 function dutyCodeFailure(data: any): boolean {
-  if (data?.code !== undefined) {
-    const ok = typeof data.code === 'number' ? (data.code === 0 || data.code === 200)
-      : typeof data.code === 'string' ? (exactDecimalEqualsInteger(data.code, 0) || exactDecimalEqualsInteger(data.code, 200))
-      : false; // null / object / boolean present is not a success code
-    if (!ok) return true;
-  }
-  if (data?.error_code !== undefined) {
-    const ok = typeof data.error_code === 'number' ? data.error_code === 0
-      : typeof data.error_code === 'string' ? exactDecimalEqualsInteger(data.error_code, 0)
-      : false;
-    if (!ok) return true;
-  }
+  if (data?.code !== undefined && classifyCodeToken(data.code) !== 'zero' && classifyCodeToken(data.code) !== 'twohundred') return true;
+  if (data?.error_code !== undefined && classifyCodeToken(data.error_code) !== 'zero') return true;
   return false;
 }
 /** Error bodies are bounded metadata JSON normally delivered with the headers.
