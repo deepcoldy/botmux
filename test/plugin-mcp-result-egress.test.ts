@@ -299,6 +299,17 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
+  it('names only identifiers present in the SQL the host itself forwarded', async () => {
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const call = async (sql?: string) => JSON.parse((await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'diagnostic-identifier', ...(sql === undefined ? {} : { sql }) } }) as any).content[0].text);
+    const projected = await call("SELECT synthetic_field FROM synthetic_catalog WHERE x = 'SYNTHETIC_PRIVATE_VALUE'");
+    expect(projected).toMatchObject({ ck_error_name: 'UNKNOWN_IDENTIFIER', sql_identifiers: ['synthetic_field'] });
+    expect(JSON.stringify(projected)).not.toContain('SYNTHETIC_PRIVATE_VALUE');
+    expect(await call()).not.toHaveProperty('sql_identifiers');
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
   it.each(['deliver_query_result_for_user', 'export_query_to_excel_file'])('keeps a backgrounded %s alive through the host acknowledgement', async name => {
     let current: GatewayTrustedTurnIdentity | undefined = identity();
     const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
@@ -364,6 +375,8 @@ describe('host-required MCP result isolation', () => {
     const forged = { botmuxTrustedCaller: { requestUserUnionId: 'on_author_a' } };
     await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'capture-caller', sql: 'SELECT 1' }, _meta: forged });
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).hostCapabilities)
+      .toEqual(expect.arrayContaining(['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1']));
     expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
     expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ identity: quoting }));

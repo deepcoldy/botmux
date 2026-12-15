@@ -758,7 +758,9 @@ export class PluginMcpGateway {
     if (!caller && !identity?.turnId) return undefined;
     const hostCapabilities = this.trustedResultDelivery
       ? ['result_delivery_v1', ...(this.trustedResultStatus && this.protectedResultDeliveryAvailable?.()
-        ? ['result_delivery_receipt_only_v1'] : [])] : [];
+        // Plugins may send sql_identifiers only to hosts that project them;
+        // older hosts fail closed on unknown validation fields.
+        ? ['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1'] : [])] : [];
     return {
       ...(caller?.requestUserOpenId ? { requestUserOpenId: caller.requestUserOpenId } : {}),
       ...(caller?.requestUserUnionId ? { requestUserUnionId: caller.requestUserUnionId } : {}),
@@ -1230,7 +1232,8 @@ export class PluginMcpGateway {
           : undefined;
         if (validationStatusOnly) {
           assertResultIsolation();
-          return projectProtectedValidationStatus(result);
+          const submittedSql = request.params.arguments?.sql;
+          return projectProtectedValidationStatus(result, typeof submittedSql === 'string' ? submittedSql : undefined);
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();
