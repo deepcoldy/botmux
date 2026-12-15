@@ -74,6 +74,7 @@ import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
+import { normalizeTraceThreadFollowup, type TraceThreadFollowup } from './core/oncall-trace-followup.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
@@ -1398,6 +1399,7 @@ export interface BotDefaultOncall {
   traceDir?: string;
   traceRetentionDays?: number;
   traceBytedcli?: true;
+  traceThreadFollowup?: TraceThreadFollowup;
 }
 
 export interface SubstituteTarget {
@@ -5007,9 +5009,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
       const days = rawDefault.traceRetentionDays;
+      const traceThreadFollowup = normalizeTraceThreadFollowup(rawDefault.traceThreadFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
+        ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
         ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
       };
     }

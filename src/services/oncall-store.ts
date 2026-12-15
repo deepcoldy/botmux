@@ -14,6 +14,7 @@
  * write race. The lock is also re-acquired around the read so the modify
  * step always works against the latest on-disk snapshot.
  */
+import { normalizeTraceThreadFollowup, parseTraceThreadFollowup } from '../core/oncall-trace-followup.js';
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
@@ -186,7 +187,9 @@ export async function updateBotDefaultOncall(
       // trippable. Disabled + explicit non-empty → user is replacing it.
       : (trimmed || prior?.workingDir || '');
     const traceDir = (patch.enabled ? patch.traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    const traceThreadFollowup = normalizeTraceThreadFollowup(prior?.traceThreadFollowup);
     next = {
+      ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
       enabled: !!patch.enabled,
       workingDir: resolvedWorkingDir,
       since: nextSince,
@@ -277,6 +280,8 @@ export async function setWorkingDirMode(
       ? prior?.traceBytedcli === true
       : traceBytedcli === true;
     if (nextTraceBytedcli) nextOncall.traceBytedcli = true;
+    const followup = normalizeTraceThreadFollowup(prior?.traceThreadFollowup);
+    if (followup) nextOncall.traceThreadFollowup = followup;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -454,7 +459,8 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 }
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
-export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean, traceBytedcli?: boolean) {
+export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown) {
   const bot = getBot(appId);
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
   const check = () => { if (!current()) throw new Error('owner_required'); };
@@ -463,6 +469,10 @@ export async function setOncallTraceSettings(appId: string, traceDir: string, da
     check();
     if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
     next = { ...entry.defaultOncall };
+    const followup = traceThreadFollowup === undefined
+      ? normalizeTraceThreadFollowup(next.traceThreadFollowup) : parseTraceThreadFollowup(traceThreadFollowup);
+    if (followup) next.traceThreadFollowup = followup;
+    else delete next.traceThreadFollowup;
     if (traceDir) next.traceDir = traceDir;
     else delete next.traceDir;
     if (traceBytedcli === true) next.traceBytedcli = true;

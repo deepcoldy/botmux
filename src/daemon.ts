@@ -1188,6 +1188,7 @@ import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { ZellijBackend } from './adapters/backend/zellij-backend.js';
 import { ZmxBackend } from './adapters/backend/zmx-backend.js';
 import { probeHcAvailability } from './setup/ensure-hc.js';
+import { createOncallTraceFollowupSweeper } from './services/oncall-trace-runtime.js';
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
@@ -43722,6 +43723,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     });
   };
   sweepOrphanSandboxTrees('sandbox-sweep');
+  const sweepTraceFollowups = createOncallTraceFollowupSweeper(cfg.larkAppId);
   const closeIdleGroupSessions = createGroupIdleCloseSweeper({
     larkAppId: cfg.larkAppId,
     sessions: activeSessions,
@@ -43805,6 +43807,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     } catch (error) {
       logger.warn(`[install-watch] TRAE install sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    void sweepTraceFollowups().catch(() => logger.warn('[oncall-trace] WARN sweep thread followups'));
     void closeIdleGroupSessions().catch(error => logger.warn(`[group-idle-close] sweep failed: ${String(error)}`));
     // Claude Code prompt-cache keep-alive: off unless config.json / bots.json
     // `promptCache.keepalive.enabled`; read live so Dashboard edits apply here.
