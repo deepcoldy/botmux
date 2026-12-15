@@ -987,4 +987,84 @@ describe('self-target after command must not hollow into whole-chat grant (R3)',
     expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
     expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
   });
+
+  // R4：富文本局部样式把命令拆到相邻 text 节点（'/gr' + 'ant '）。路由按拼接文本识别命令，
+  // 三处逐节点定位却漏判 → self-self 绕过 R3 守卫开整群。统一走拼接定位后必须仍 fail closed。
+  const splitSelfSelf = (kind: 'grant' | 'revoke') => ({
+    message_id: 'om_r4_' + kind, chat_id: 'oc_room',
+    content: JSON.stringify({ content: [[
+      { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+      { tag: 'text', text: '/' + kind.slice(0, 2) },
+      { tag: 'text', text: kind.slice(2) + ' ', style: ['bold'] },
+      { tag: 'at', user_id: '@_user_2', user_name: 'Bot' },
+    ]] }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' },
+      { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Bot' },
+    ],
+  });
+
+  it('split-text self-self /grant → usage, whole-chat NOT opened', async () => {
+    expect(await tryHandleGrantCommand('b2', splitSelfSelf('grant') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('split-text self-self /revoke → usage, whole-chat NOT removed', async () => {
+    await addAllowedChatGroup('b2', 'oc_room');
+    expect(await tryHandleGrantCommand('b2', splitSelfSelf('revoke') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+  });
+
+  it('split-text target-only (@other operator / split cmd / @this bot) → silent yield, no reply, no group', async () => {
+    const msg = {
+      message_id: 'om_r4_to', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Op' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant ', style: ['bold'] },
+        { tag: 'at', user_id: '@_user_2', user_name: 'ThisBot' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_op' }, name: 'Op' },
+        { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'ThisBot' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(replyMock).not.toHaveBeenCalled();
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('split-text normal operator + human target → card carries the real openId', async () => {
+    const msg = {
+      message_id: 'om_r4_human', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant ', style: ['bold'] },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' },
+        { key: '@_user_2', id: { open_id: 'ou_human' }, name: '张三' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_human']);
+  });
+
+  it('split-text bare /grant (only leading self) still opens the whole chat', async () => {
+    const bare = {
+      message_id: 'om_r4_bare', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'text', text: 'ant', style: ['bold'] },
+      ]] }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' }],
+    };
+    expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
+  });
 });
