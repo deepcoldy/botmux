@@ -270,7 +270,7 @@ function matchingClose(files: Location, closedAt: string) {
   const fd = openFile(files, 'events.jsonl');
   try {
     for (const event of reverseTraceEvents(fd)) {
-      if (event?.type === 'feedback' || event?.type === 'thread_followup') continue;
+      if (event?.type === 'feedback' || event?.type === 'thread_followup' || event?.type === 'chat_followup') continue;
       return event?.type === 'session_closed' && event.at === closedAt;
     }
     return false;

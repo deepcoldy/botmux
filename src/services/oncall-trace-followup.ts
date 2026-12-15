@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { TraceThreadFollowup } from '../core/oncall-trace-followup.js';
+import type { TraceFollowupSettings } from '../core/oncall-trace-followup.js';
 import { extractAuthoredMessageText } from '../im/lark/message-parser.js';
 import { scrubSecrets } from './insight/scrub.js';
 import { boundedTraceText } from './oncall-trace-artifact.js';
@@ -14,12 +14,12 @@ export interface FollowupCursor {
   messageKeys: string[];
 }
 
-export interface ThreadRead {
-  threadId: string;
+export interface FollowupRead {
+  threadId?: string;
   messages: any[];
 }
 
-export type ReadThread = (appId: string, chatId: string, rootId: string, limit: number) => Promise<ThreadRead>;
+export type ReadThread = (appId: string, chatId: string, rootId: string, limit: number) => Promise<FollowupRead>;
 
 export function advanceFollowup(cursor: FollowupCursor, final: boolean, failed: boolean, now: number): FollowupCursor {
   // A late initial retry that reaches the deadline is the first final
@@ -37,18 +37,21 @@ export function advanceFollowup(cursor: FollowupCursor, final: boolean, failed: 
 /** The client returns a bounded chronological tail. Prefer the latest
  * conclusions when either budget runs out, then restore chronological order. */
 export function projectFollowup(
-  read: ThreadRead, settings: TraceThreadFollowup, keys: string[],
-  context: { chatId: string; rootId: string; since: number; through: number; turns: Set<string> },
+  read: FollowupRead, settings: TraceFollowupSettings, keys: string[],
+  context: { chatId: string; rootId: string; chat: boolean; unverified?: boolean; since: number; through: number; turns: Set<string> },
 ) {
   const seen = new Set(keys);
   const messages: Array<{ messageId: string; at: string; text: string; truncated?: true }> = [];
-  let truncated = read.messages.length > settings.maxMessages;
+  let truncated = !!context.unverified || read.messages.length > settings.maxMessages;
   let remaining = settings.maxBytes - Buffer.byteLength('{"schemaVersion":1,"messages":[],"truncated":false}\n');
-  for (const item of read.messages.slice(-settings.maxMessages).reverse()) {
+  const candidates = context.unverified ? [] : read.messages.slice(-settings.maxMessages).reverse();
+  for (const item of candidates) {
     const id = item?.message_id;
     const time = Number(item?.create_time);
     if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) || id === context.rootId || context.turns.has(id)
-      || item.chat_id !== context.chatId || item.thread_id !== read.threadId || item.root_id && item.root_id !== context.rootId
+      || item.chat_id !== context.chatId
+      || (context.chat ? item.thread_id || item.root_id
+        : !read.threadId || item.thread_id !== read.threadId || item.root_id && item.root_id !== context.rootId)
       || item.deleted || item.sender?.sender_type !== 'user' || !['text', 'post'].includes(item.msg_type)
       || !Number.isSafeInteger(time) || time <= context.since || time > context.through) continue;
     const key = createHash('sha256').update(id).digest('hex');

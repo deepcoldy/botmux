@@ -649,7 +649,8 @@ export type BotDefaultsRow = {
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
   defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string; traceRetentionDays?: number; traceBytedcli?: boolean;
-    traceThreadFollowup?: import('../../core/oncall-trace-followup.js').TraceThreadFollowup };
+    traceThreadFollowup?: import('../../core/oncall-trace-followup.js').TraceFollowupSettings;
+    traceChatFollowup?: import('../../core/oncall-trace-followup.js').TraceFollowupSettings };
   defaultWorkingDir?: string | null;
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;

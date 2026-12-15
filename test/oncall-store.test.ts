@@ -97,6 +97,25 @@ describe('default-oncall store persistence', () => {
     expect(registry.loadBotConfigs()[0].defaultOncall?.traceThreadFollowup).toBeUndefined();
   });
 
+  it('keeps flat group opt-in independent of thread preferences across legacy updates', async () => {
+    const prior = { enabled: true, workingDir: '/repo', since: 123, traceDir: '/trace' };
+    writeConfig({ defaultOncall: prior });
+    registry.loadBotConfigs().forEach(registry.registerBot);
+    const live = registry.getBot('app_default').config;
+    expect(live.defaultOncall?.traceChatFollowup).toBeUndefined();
+    const save = (chat: unknown) => store.setOncallTraceSettings('app_default', '/trace', 0, () => true, undefined, undefined, chat);
+    await expect(save({ enabled: 1 })).rejects.toThrow('invalid_trace_chat_followup');
+    expect(readConfig().defaultOncall).toEqual(prior);
+    await save({ enabled: true });
+    await store.setOncallTraceSettings('app_default', '/trace', 0, () => true, false, { enabled: false });
+    await store.setWorkingDirMode('app_default', 'oncall', '/repo', false);
+    expect(registry.loadBotConfigs()[0].defaultOncall).toMatchObject({
+      traceChatFollowup: { enabled: true, delayHours: 24 }, traceThreadFollowup: { enabled: false },
+    });
+    await save({ enabled: false });
+    expect(live.defaultOncall?.traceChatFollowup?.enabled).toBe(false);
+  });
+
   it('round-trips a trimmed trace directory through old clients, mode changes, and a reload', async () => {
     writeConfig({ defaultOncall: { enabled: true, workingDir: '/repo', since: 1, traceDir: '  ~/old  ', traceBytedcli: true } });
     registry.loadBotConfigs().forEach(registry.registerBot);

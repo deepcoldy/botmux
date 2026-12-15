@@ -14,7 +14,7 @@
  * write race. The lock is also re-acquired around the read so the modify
  * step always works against the latest on-disk snapshot.
  */
-import { normalizeTraceThreadFollowup, parseTraceThreadFollowup } from '../core/oncall-trace-followup.js';
+import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace-followup.js';
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
@@ -187,9 +187,11 @@ export async function updateBotDefaultOncall(
       // trippable. Disabled + explicit non-empty → user is replacing it.
       : (trimmed || prior?.workingDir || '');
     const traceDir = (patch.enabled ? patch.traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
-    const traceThreadFollowup = normalizeTraceThreadFollowup(prior?.traceThreadFollowup);
+    const traceThreadFollowup = normalizeTraceFollowup(prior?.traceThreadFollowup);
+    const traceChatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
     next = {
       ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
+      ...(traceChatFollowup ? { traceChatFollowup } : {}),
       enabled: !!patch.enabled,
       workingDir: resolvedWorkingDir,
       since: nextSince,
@@ -280,8 +282,10 @@ export async function setWorkingDirMode(
       ? prior?.traceBytedcli === true
       : traceBytedcli === true;
     if (nextTraceBytedcli) nextOncall.traceBytedcli = true;
-    const followup = normalizeTraceThreadFollowup(prior?.traceThreadFollowup);
+    const followup = normalizeTraceFollowup(prior?.traceThreadFollowup);
     if (followup) nextOncall.traceThreadFollowup = followup;
+    const chatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
+    if (chatFollowup) nextOncall.traceChatFollowup = chatFollowup;
 
     // Leaving an ENABLED oncall mode: chats that were auto-bound by the
     // defaultOncall flow must be released so they fall back to the bot-level
@@ -460,7 +464,7 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
 export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
-  traceBytedcli?: boolean, traceThreadFollowup?: unknown) {
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown) {
   const bot = getBot(appId);
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
   const check = () => { if (!current()) throw new Error('owner_required'); };
@@ -470,9 +474,13 @@ export async function setOncallTraceSettings(appId: string, traceDir: string, da
     if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
     next = { ...entry.defaultOncall };
     const followup = traceThreadFollowup === undefined
-      ? normalizeTraceThreadFollowup(next.traceThreadFollowup) : parseTraceThreadFollowup(traceThreadFollowup);
+      ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
     if (followup) next.traceThreadFollowup = followup;
     else delete next.traceThreadFollowup;
+    const chatFollowup = traceChatFollowup === undefined
+      ? normalizeTraceFollowup(next.traceChatFollowup) : parseTraceFollowup(traceChatFollowup, 'chat');
+    if (chatFollowup) next.traceChatFollowup = chatFollowup;
+    else delete next.traceChatFollowup;
     if (traceDir) next.traceDir = traceDir;
     else delete next.traceDir;
     if (traceBytedcli === true) next.traceBytedcli = true;

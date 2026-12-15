@@ -1,13 +1,13 @@
-/** Per-bot, opt-in collection of human replies in an Oncall thread. */
-export interface TraceThreadFollowup {
+/** Per-bot, opt-in collection of human replies in an Oncall thread or a flat group chat. */
+export interface TraceFollowupSettings {
   enabled: boolean;
   delayHours: number;
   maxMessages: number;
   maxBytes: number;
 }
 
-export function parseTraceThreadFollowup(raw: unknown): TraceThreadFollowup {
-  const invalid = () => new Error('invalid_trace_thread_followup');
+export function parseTraceFollowup(raw: unknown, scope: 'thread' | 'chat' = 'thread'): TraceFollowupSettings {
+  const invalid = () => new Error(`invalid_trace_${scope}_followup`);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalid();
   const value = raw as Record<string, unknown>;
   if (typeof value.enabled !== 'boolean' ||
@@ -26,8 +26,8 @@ export function parseTraceThreadFollowup(raw: unknown): TraceThreadFollowup {
 }
 
 /** Missing or malformed hand-edited preferences never authorize a read. */
-export function normalizeTraceThreadFollowup(raw: unknown): TraceThreadFollowup | undefined {
+export function normalizeTraceFollowup(raw: unknown): TraceFollowupSettings | undefined {
   if (raw === undefined) return;
-  try { return parseTraceThreadFollowup(raw); }
+  try { return parseTraceFollowup(raw); }
   catch { return; }
 }

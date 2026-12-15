@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBotClient, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
-import { parseTraceThreadFollowup } from '../src/core/oncall-trace-followup.js';
+import { parseTraceFollowup } from '../src/core/oncall-trace-followup.js';
+import { noteFinalOutputReceipt, recordTurnOutcome } from '../src/core/turn-outcome.js';
+import type { DaemonSession } from '../src/core/types.js';
 import { handleSkillFeedbackCardAction, buildFeedbackElement } from '../src/im/lark/skill-feedback-card.js';
 import * as cards from '../src/im/lark/card-handler.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
@@ -87,7 +89,7 @@ function revision(comment: string) {
   }).feedback;
 }
 function enable(settings = {}) {
-  bot.defaultOncall!.traceThreadFollowup = parseTraceThreadFollowup({ enabled: true, delayHours: 2, ...settings });
+  bot.defaultOncall!.traceThreadFollowup = parseTraceFollowup({ enabled: true, delayHours: 2, ...settings });
 }
 async function close(onFollowupDue?: () => Promise<void>) {
   sessions.closeSession(session.sessionId);
@@ -383,4 +385,176 @@ it('does not reimport expired discussion or old duplicate feedback after reactiv
   await collectOncallTraceFollowup(app, session.sessionId, { read, now });
   expect(meta().threadFollowup.phase).toBe('final');
   expect(events().map(row => row.type)).toEqual(['session_closed']);
+});
+
+function flatSession() {
+  session.scope = 'chat';
+  session.lastTurn = { turnId: 'turn', outcome: 'delivered', at: time - 1000 };
+  sessions.updateSession(session);
+}
+function flatMessage(id: string, at: number, text = 'human') {
+  return { ...message(id, text, at), root_id: '', thread_id: '' };
+}
+function startNext(at: number, target = chat) {
+  const other = sessions.createSession(target, 'next-root', 'Next', 'group', 'chat');
+  other.createdAt = new Date(at).toISOString();
+  sessions.updateSession(other);
+}
+
+it('never uses the thread permission to read a flat group or backfills after opt-in', async () => {
+  flatSession();
+  enable();
+  const request = vi.spyOn(getBotClient(app), 'request').mockRejectedValue(new Error('unexpected'));
+  const hook = vi.fn();
+  await close(hook);
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  await createOncallTraceFollowupSweeper(app, { now })();
+  expect(hook).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+  expect(meta().chatFollowup).toBeUndefined();
+});
+
+it('reads only the flat group timeline through the bot client and seals 24 hours after delivery', async () => {
+  flatSession();
+  const delivered = session.lastTurn!.at;
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  const human = flatMessage('flat', time - 1, 'token=hidden-value first');
+  const request = vi.spyOn(getBotClient(app), 'request').mockResolvedValue({ code: 0, data: { items: [
+    human, message('topic', 'thread'), { ...human, message_id: 'bot', sender: { sender_type: 'app' } },
+    { ...human, message_id: 'other', chat_id: 'another' }, flatMessage('old', delivered),
+  ] } });
+  await close();
+  const sweep = createOncallTraceFollowupSweeper(app, { now });
+  await sweep();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0][0].params).toMatchObject({ container_id_type: 'chat', container_id: chat,
+    start_time: String(Math.floor(delivered / 1000)), end_time: String(Math.ceil(time / 1000)) });
+  const first = events().at(-1);
+  expect(first).toMatchObject({ type: 'chat_followup', count: 1, final: false });
+  expect(readFileSync(join(path, first.artifact), 'utf8')).not.toContain('hidden-value');
+  time = delivered + 24 * hour;
+  request.mockResolvedValue({ code: 0, data: { items: [flatMessage('late', time + 1), flatMessage('last', time), human] } });
+  await sweep();
+  const last = events().at(-1);
+  expect(last).toMatchObject({ type: 'chat_followup', count: 1, final: true });
+  expect(JSON.parse(readFileSync(join(path, last.artifact), 'utf8')).messages[0].messageId).toBe('last');
+  sessions.init(app);
+  await createOncallTraceFollowupSweeper(app, { now })();
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(meta().chatFollowup.phase).toBe('done');
+});
+
+it('ends the flat window on the next same-group session even while cached or after restart', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  await close();
+  const readChat = vi.fn(async () => ({ messages: [] as any[] }));
+  const sweep = createOncallTraceFollowupSweeper(app, { now, readChat });
+  await sweep();
+  time += hour;
+  startNext(time, 'another');
+  await sweep();
+  expect(readChat).toHaveBeenCalledTimes(1);
+  startNext(time);
+  readChat.mockResolvedValue({ messages: [flatMessage('prior', time - 10), flatMessage('next-root', time - 5),
+    flatMessage('new', time - 2), flatMessage('same', time)] });
+  await sweep();
+  expect(readChat).toHaveBeenLastCalledWith(app, chat, session.lastTurn!.at, time - 1, expect.any(Number));
+  const row = events().at(-1);
+  expect(row).toMatchObject({ type: 'chat_followup', count: 1, final: true });
+  expect(JSON.parse(readFileSync(join(path, row.artifact), 'utf8')).messages[0].messageId).toBe('prior');
+  sessions.init(app);
+  time += 24 * hour;
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(readChat).toHaveBeenCalledTimes(2);
+});
+
+it('rechecks the group cutoff and opt-in after a slow read', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  await close();
+  const readChat = vi.fn(async () => {
+    startNext(time - 50);
+    return { messages: [flatMessage('prior', time - 80), flatMessage('new', time - 10)] };
+  });
+  await collectOncallTraceFollowup(app, session.sessionId, { now, readChat });
+  expect(events().at(-1)).toMatchObject({ type: 'chat_followup', count: 1 });
+  await collectOncallTraceFollowup(app, session.sessionId, { now, readChat: async () => {
+    bot.defaultOncall!.traceChatFollowup = undefined;
+    return { messages: [flatMessage('disabled', time - 90)] };
+  } });
+  expect(events().filter(row => row.type === 'chat_followup')).toHaveLength(1);
+  expect(meta().chatFollowup.phase).toBe('final');
+});
+
+it('does not scan a flat group without a delivered reply', async () => {
+  flatSession();
+  session.lastTurn!.outcome = 'no_output';
+  sessions.updateSession(session);
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  const hook = vi.fn();
+  await close(hook);
+  const readChat = vi.fn();
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(hook).not.toHaveBeenCalled();
+  expect(readChat).not.toHaveBeenCalled();
+  expect(meta().chatFollowup).toBeUndefined();
+});
+
+it('never widens the group window on late close, failed read or daemon restart', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  const delivered = session.lastTurn!.at;
+  time += 30 * hour;
+  await close();
+  const readChat = vi.fn().mockRejectedValueOnce(new Error('rate limit'))
+    .mockResolvedValue({ messages: [flatMessage('last', delivered + hour), flatMessage('late', time - 1)] });
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  sessions.init(app);
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(readChat).toHaveBeenCalledTimes(1);
+  time += 5 * 60_000;
+  await createOncallTraceFollowupSweeper(app, { now, readChat })();
+  expect(readChat).toHaveBeenCalledTimes(2);
+  expect(readChat).toHaveBeenLastCalledWith(app, chat, delivered, delivered + 24 * hour, expect.any(Number));
+  expect(events().at(-1)).toMatchObject({ type: 'chat_followup', final: true, count: 1 });
+  expect(meta().chatFollowup.phase).toBe('done');
+});
+
+it('withholds a truncated tail when the next group trigger may have fallen off the page', async () => {
+  flatSession();
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true, maxMessages: 1 });
+  await close();
+  time += hour;
+  startNext(time);
+  const request = vi.spyOn(getBotClient(app), 'request').mockResolvedValue({ code: 0, data: { has_more: true,
+    page_token: 'next', items: [flatMessage('later', time - 50), flatMessage('earlier', time - 100)] } });
+  await createOncallTraceFollowupSweeper(app, { now })();
+  expect(request).toHaveBeenCalledTimes(1);
+  const row = events().at(-1);
+  expect(row).toMatchObject({ type: 'chat_followup', count: 0, truncated: true, final: true });
+  expect(JSON.parse(readFileSync(join(path, row.artifact), 'utf8')).messages).toEqual([]);
+});
+
+it('counts the flat window from the delivered answer even when the terminal settles later', async () => {
+  session.scope = 'chat';
+  sessions.updateSession(session);
+  bot.defaultOncall!.traceChatFollowup = parseTraceFollowup({ enabled: true });
+  const ds = { session, lastMessageAt: time - 1000 } as DaemonSession;
+  const sent = time;
+  noteFinalOutputReceipt(ds, 'turn', { text: 'answer' }, { now });
+  time += 10_000;
+  await recordTurnOutcome(ds, { turnId: 'turn', status: 'completed' }, { recoveryHandled: false, isFinalDelivered: () => true, now });
+  await recordOncallTraceTurn({ bot, session, protection, turn: { turnId: 'turn', status: 'completed' }, now: new Date(time) });
+  expect(session.lastTurn?.at).toBe(time);
+  time += hour;
+  await close();
+  sessions.init(app);
+  time = sent + 24 * hour + 60_000;
+  await createOncallTraceFollowupSweeper(app, { now, readChat: async () => ({ messages: [
+    flatMessage('fast', sent + 5000), flatMessage('late', sent + 24 * hour + 5000),
+  ] }) })();
+  const row = events().at(-1);
+  expect(row).toMatchObject({ type: 'chat_followup', final: true, count: 1 });
+  expect(JSON.parse(readFileSync(join(path, row.artifact), 'utf8')).messages[0].messageId).toBe('fast');
 });
