@@ -1198,6 +1198,32 @@ function sessionModelPinView(ds: DaemonSession): ReturnType<typeof modelPinView>
   return resolveSessionModelPinView(ds, cfg);
 }
 
+// Streaming cards render synchronously. Share one in-flight lookup per worker,
+// then repaint with the same catalogue used by /models and its submit handler.
+const onlyLoopsCardCatalogues = new WeakMap<DaemonSession, {
+  worker: DaemonSession['worker']; generation: DaemonSession['workerGeneration'];
+  expires: number; models?: readonly string[];
+}>();
+
+function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
+  const cached = onlyLoopsCardCatalogues.get(ds);
+  const worker = ds.worker;
+  const generation = ds.workerGeneration;
+  const previous = cached?.worker === worker && cached?.generation === generation ? cached : undefined;
+  if (previous && previous.expires > Date.now()) return previous.models;
+  const entry = { worker, generation, expires: Date.now() + 30_000, models: previous?.models };
+  onlyLoopsCardCatalogues.set(ds, entry);
+  void import('../im/lark/session-model-picker.js').then(async ({ sessionModelPickerData }) => {
+    const data = await sessionModelPickerData(ds, { includeLoad: false });
+    if (onlyLoopsCardCatalogues.get(ds) !== entry || ds.worker !== worker || worker?.killed
+      || ds.workerGeneration !== generation || ds.session.status !== 'active' || !data.canApply()) return;
+    entry.models = data.models;
+    entry.expires = Date.now() + 60_000;
+    if (!previous?.models || previous.models.length !== data.models.length || data.models.some((m, i) => previous.models?.[i] !== m)) scheduleActiveRuntimePatch(ds);
+  }).catch(error => logger.debug(`OnlyLoops model discovery failed: ${String(error)}`));
+  return entry.models;
+}
+
 /** Streaming-card metrics obey usageDisplay; known model/effort do not depend
  * on transcript availability. Hidden metrics must not trigger transcript I/O. */
 export function getDaemonStreamingCardUsageSnapshot(
@@ -1213,6 +1239,9 @@ export function getDaemonStreamingCardUsageSnapshot(
   // The fallback warning and effort controls belong to the live status card.
   const modelFallback = ds.modelFallback;
   const reasoningControl = sessionReasoningControl(ds);
+  if (reasoningControl?.onlyloops?.modelPicker) {
+    reasoningControl.onlyloops.models = onlyLoopsCardModels(ds);
+  }
   const idleAutoCompact = idleAutoCompactCardState(ds);
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
@@ -16417,6 +16446,30 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
     return claudeSessionReasoningControl(ds);
   }
   const wrapper = cfg.wrapperCli?.trim();
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+  if (cliId === 'onlyloops') {
+    // ACP controls are scoped to this worker. No terminal menu or rollout file is involved.
+    if (wrapper || ds.session.wrapperCli || ds.session.cliLaunchSnapshot?.wrapperCli
+      || (ds.initConfig?.cliId && ds.initConfig.cliId !== 'onlyloops')
+      || isSharedAdoptSession(ds) || isRemoteBackendSession(ds) || ds.session.headless
+      || ds.initConfig?.workflowNodeSession || isWorkflowNodeSessionMarker(ds.session.workflowNode) || ds.session.status !== 'active') return undefined;
+    // A topic pin can override the session fallback even after the worker is gone.
+    const botCfg = getBot(ds.larkAppId).config;
+    const model = resolveSessionLaunchModel(ds, botCfg);
+    const selected = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
+    const suspended = !!ds.session.suspendedColdResume;
+    return {
+      choices: ONLYLOOPS_REASONING_EFFORTS,
+      selected,
+      pending: !!selected && (suspended || selected !== ds.activeReasoningEffort),
+      nextTurn: !suspended,
+      onlyloops: {
+        modelPicker: !suspended && !!ds.worker && !ds.worker.killed,
+        launchModel: model,
+        currentModel: ds.activeModel ?? ds.initConfig?.model ?? ds.session.model ?? model,
+      },
+    };
+  }
   if ((cfg.cliId ?? ds.session.cliId) !== 'codex'
     || (wrapper && (wrapperIdentityTokens(wrapper).join(' ') !== 'aiden x codex' || ds.session.cliInstanceBinding || ds.initConfig?.cliInstanceBinding))
     || (cfg.backendType !== 'tmux' && cfg.backendType !== 'hc') || ds.initConfig?.codexRpcInput
@@ -16795,6 +16848,7 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
   const live = ds.worker && !ds.worker.killed;
   if (live && (ds.lastScreenStatus !== 'idle' || !ds.workerReady)) return 'busy';
   if (!live && !ds.session.suspendedColdResume) return 'busy';
+  if (live && control.onlyloops) return 'unsupported'; // Live selections require an ACP receipt.
   if (live && ds.session.cliSessionId) {
     // Reattach can briefly report an idle screen during a native tool call.
     // Require a real turn boundary before accepting an idle-only change. Bound the read;
@@ -16823,10 +16877,11 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
       if (tail.pendingTail || !last || !['assistant_final', 'turn_aborted'].includes(last.kind)) return 'busy';
     } catch { return 'busy'; }
   }
+  const effortModel = control.onlyloops ? control.onlyloops.launchModel : currentEffortModel(ds);
   if (ds.session.reasoningEffort === selected
-    && (!ds.session.modelPin || !samePinModel(ds.session.modelPin.model, currentEffortModel(ds)) || ds.session.modelPin.effort === selected)
+    && (!ds.session.modelPin || !samePinModel(ds.session.modelPin.model, effortModel) || ds.session.modelPin.effort === selected)
     && (!live || ds.activeReasoningEffort === selected)) return 'saved';
-  persistEffortSelection(ds, selected, currentEffortModel(ds), actor);
+  persistEffortSelection(ds, selected, effortModel, actor);
   return 'saved';
 }
 

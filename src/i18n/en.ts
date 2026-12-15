@@ -2172,6 +2172,7 @@ export const messages: Record<string, string> = {
   'card.effort.claude_env_override': 'CLAUDE_CODE_EFFORT_LEVEL overrides the session setting. Remove it to use this control.',
   'card.effort.claude_startup_override': 'A startup /effort command can override this setting. Adjust the startup commands to use this control.',
   'card.effort.claude_save_failed': 'Could not save the session effort. Refresh the card and try again.',
+  'card.effort.onlyloops_updating': 'Changing reasoning effort through OnlyLoops. Confirmation will follow.',
   'card.effort.updating': 'Changing effort through the Codex menu; confirmation will follow.',
   'card.effort.busy': 'This turn is still running or starting. Try again after it finishes.',
   'card.effort.unsupported': 'This session does not support reasoning changes from cards.',

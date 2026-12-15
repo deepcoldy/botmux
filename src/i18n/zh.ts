@@ -2170,6 +2170,7 @@ export const messages: Record<string, string> = {
   'card.effort.claude_env_override': 'CLAUDE_CODE_EFFORT_LEVEL 会覆盖会话设置，请先移除该环境变量。',
   'card.effort.claude_startup_override': '启动命令包含 /effort，可能覆盖卡片设置。请先调整启动命令。',
   'card.effort.claude_save_failed': '未能保存思考强度，请刷新卡片后重试。',
+  'card.effort.onlyloops_updating': '正在通过 OnlyLoops 切换思考强度，确认后通知结果。',
   'card.effort.updating': '正在通过 Codex 原生菜单切换，确认后通知结果。',
   'card.effort.busy': '本轮仍在执行或准备中，请结束后再切换。',
   'card.effort.unsupported': '当前会话不支持卡片切换思考强度。',
