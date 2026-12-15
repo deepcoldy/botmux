@@ -2999,8 +2999,37 @@ describe('oh-my-pi model catalog', () => {
     ]);
   });
 
-  it('exposes a live catalog detector for the Dashboard picker', () => {
-    expect(createOhMyPiAdapter('/usr/bin/omp').detectModels).toEqual(expect.any(Function));
+  it('detectModels wires `omp models --json` through the native parser', async () => {
+    // The file globally mocks child_process, so assert the wiring at the exec
+    // boundary: exact argv, the OMP parser output, and a cold-start-safe timeout.
+    const { execFile } = await import('node:child_process');
+    const mockedExec = vi.mocked(execFile);
+    const calls: unknown[][] = [];
+    mockedExec.mockImplementationOnce(((...args: unknown[]) => {
+      calls.push(args);
+      const cb = args[args.length - 1] as (err: null, value: { stdout: string }) => void;
+      cb(null, { stdout: JSON.stringify({ models: [
+        { id: 'bare', selector: 'prov/bare' },
+        { id: 'other' },
+      ] }) });
+    }) as never);
+    const models = await createOhMyPiAdapter('/usr/bin/omp').detectModels({ env: { PATH: '/usr/bin' } });
+    expect(models).toEqual(['prov/bare', 'other']);
+    const [bin, argv, opts] = calls[0] as [string, string[], { timeout?: number; env?: NodeJS.ProcessEnv }];
+    expect(bin).toBe('/usr/bin/omp');
+    expect(argv).toEqual(['models', '--json']);
+    expect(typeof opts.timeout).toBe('number');
+    expect(opts.timeout!).toBeGreaterThan(8000);
+    expect(opts.env).toEqual({ PATH: '/usr/bin' });
+  });
+
+  it('detectModels fail-softs to null when the catalog command errors', async () => {
+    const { execFile } = await import('node:child_process');
+    const mockedExec = vi.mocked(execFile);
+    mockedExec.mockImplementationOnce(((_bin: unknown, _args: unknown, _opts: unknown, cb: (err: Error) => void) => {
+      cb(new Error('boom'));
+    }) as never);
+    await expect(createOhMyPiAdapter('/usr/bin/omp').detectModels()).resolves.toBeNull();
   });
 });
 
