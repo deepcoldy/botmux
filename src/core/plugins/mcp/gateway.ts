@@ -1230,7 +1230,8 @@ export class PluginMcpGateway {
           : undefined;
         if (validationStatusOnly) {
           assertResultIsolation();
-          return projectProtectedValidationStatus(result);
+          const submittedSql = request.params.arguments?.sql;
+          return projectProtectedValidationStatus(result, typeof submittedSql === 'string' ? submittedSql : undefined);
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)
           || deliveryValue.readPolicy !== 'receipt-only')) throw protectedFailure();

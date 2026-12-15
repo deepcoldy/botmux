@@ -24,7 +24,7 @@ export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | unde
   ]);
 }
 
-export function projectProtectedValidationStatus(result: unknown): {
+export function projectProtectedValidationStatus(result: unknown, submittedSql?: string): {
   content: Array<{ type: 'text'; text: string }>;
 } {
   const record = result as { isError?: unknown; content?: Array<{ type?: string; text?: string }> };
@@ -34,7 +34,7 @@ export function projectProtectedValidationStatus(result: unknown): {
   }
   const value = JSON.parse(record.content[0].text) as Record<string, unknown>;
   if (value && value.status === 'validation_error') {
-    return { content: [{ type: 'text', text: JSON.stringify(projectProtectedValidationFailure(value)) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(projectProtectedValidationFailure(value, submittedSql)) }] };
   }
   if (!value || value.status !== 'success' || typeof value.query_plan_id !== 'string'
     || !/^qplan_[A-Za-z0-9_-]{32}$/.test(value.query_plan_id)) {
