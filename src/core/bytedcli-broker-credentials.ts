@@ -304,7 +304,7 @@ export async function createBytedcliHostCredentialResolver(options: BytedcliHost
     platform: { bindingKey: request => {
       const transport = botConfigFor(request).larkTransport;
       const hosted = transport?.mode === 'hosted';
-      const binding = platform.activePlatformCredentialBindingKey(hosted ? transport.platformUrl : undefined);
+      const binding = platform.activePlatformCredentialBindingKey(platform.platformBindingUrlForTransport(transport));
       // A missing hosted binding is host configuration failure, not personal login.
       if (hosted && !binding) throw new BytedcliBrokerError('executor_unavailable');
       return binding;
