@@ -336,6 +336,17 @@ describe('v3 ephemeral lark-tool IPC identity', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
 
+  it('removes the registry entry on close so the same session id can re-register', () => {
+    register('ou_sender');
+    const first = registration;
+    registration = undefined;
+    first?.close();
+    // Deterministic synthetic ids are reused by a retried attempt after the
+    // prior registration was torn down. A leaked map entry would make this throw.
+    expect(() => register('ou_sender')).not.toThrow();
+    expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.callerOpenId).toBe('ou_sender');
+  });
+
   it('fails closed for a hosted user call without current-turn process proof', async () => {
     botConfig.larkTransport = { mode: 'hosted' };
     register('ou_sender', false);

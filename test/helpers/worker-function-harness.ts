@@ -55,6 +55,7 @@ import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursor
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
+import { GOAL_ENV } from '../../src/workflows/v3/contract.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../../src/services/antigravity-quota-state.js';
 import {
@@ -614,6 +615,13 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     }
     if (key === 'randomUUID') return randomUUID;
     if (key === 'join') return join;
+    // workflowLarkBindingMode is a worker-module helper introduced alongside the
+    // v3 ephemeral lark identity; extracted spawnCliBody references it as a free
+    // identifier. Wire the real function (which honours the scope's
+    // isWorkflowWorker stub) plus its GOAL_ENV dependency so the Bun partition
+    // harnesses resolve it instead of throwing "not a function".
+    if (key === 'workflowLarkBindingMode') return loadWorkerFunction('workflowLarkBindingMode', scope);
+    if (key === 'GOAL_ENV') return GOAL_ENV;
     if (key === 'readBackgroundTranscriptChain') return readBackgroundTranscriptChain;
     if (key === 'writeBackgroundTranscriptChain') return writeBackgroundTranscriptChain;
     if (key === 'normalizeBackgroundTranscriptPath') return normalizeBackgroundTranscriptPath;
@@ -1001,6 +1009,8 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     // AST-extracted handler cannot see worker.ts's static module import, so
     // resolve the real registry sync here (Bun worker init/recovery shards).
     if (key === 'syncClientAssertionApp') return syncClientAssertionApp;
+    if (key === 'workflowLarkBindingMode') return loadWorkerFunction('workflowLarkBindingMode', scope);
+    if (key === 'GOAL_ENV') return GOAL_ENV;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },
