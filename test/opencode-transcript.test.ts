@@ -75,14 +75,17 @@ it('isolates an unreadable row or part instead of dropping the whole batch', () 
       { kind: 'assistant_final', text: 'good answer', terminalStatus: 'completed' },
     ]);
 
-    // A corrupt part on a later valid answer is skipped while the good part survives.
+    // A corrupt part on a later answer must NOT be confirmed as a truncated
+    // completed reply: the readable "kept" text stays pending and the cursor
+    // does not advance past that message.
     message.run('u2', 110, user);
     part.run('pu2', 'u2', JSON.stringify({ type: 'text', text: 'again' }));
     message.run('a2', 111, JSON.stringify({ ...answer, parentID: 'u2' }));
     part.run('pa2-bad', 'a2', '{broken-part');
     part.run('pa2-ok', 'a2', JSON.stringify({ type: 'text', text: 'kept' }));
     const second = drainOpenCodeSession(source, first.newOffset);
-    expect(second.events.at(-1)).toMatchObject({ kind: 'assistant_final', text: 'kept' });
+    expect(second.events.some(e => e.kind === 'assistant_final')).toBe(false);
+    expect(second.newOffset).toBe(first.newOffset);
   } finally {
     db.close();
     rmSync(root, { recursive: true, force: true });

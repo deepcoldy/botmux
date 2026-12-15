@@ -128,8 +128,12 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
       const home = env.DSH_HOME?.trim() || (env.HOME && join(env.HOME, '.dsh'));
       if (!home) return Promise.resolve(null);
       const profile = options?.dshProfile?.trim() || 'botmux';
+      // Resolve through the same rc-aware entry as buildArgs/launch: a bare
+      // `dsh` installed only via .bashrc/.zshrc must be found here too, or the
+      // probe ENOENTs and silently falls back to the two built-in models.
+      const bin = cachedDshBin ??= resolveCommandEntry(rawDshBin);
       // Only expose IDs. The composed profile may also contain credentials.
-      return detectModelsViaExec(rawDshBin, ['--profile', profile, '--dump-config'],
+      return detectModelsViaExec(bin, ['--profile', profile, '--dump-config'],
         stdout => parseDshModels(stdout, home), env);
     },
   };

@@ -38,3 +38,36 @@ cat "$DSH_HOME/$2.yml"
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('resolves a bare dsh name through the same rc-shell entry as launch', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-rc-'));
+  const savedShell = process.env.SHELL;
+  try {
+    const bin = join(root, 'dsh');
+    writeFileSync(bin, `#!/bin/sh
+[ "$1" = --profile ] && [ "$3" = --dump-config ] || exit 1
+cat "$DSH_HOME/$2.yml"
+`, { mode: 0o755 });
+    writeFileSync(join(root, 'sdk.yml'), JSON.stringify([
+      { id: 'agent-default-model', config: { provider: 'local', model: 'rc-only-model' } },
+      { id: 'llm-pi-ai', config: { providers: { local: { models: [{ id: 'rc-only-model' }] } } } },
+    ]));
+    // A shell that only "finds" dsh via rc discovery (it prints the absolute
+    // entry) while the bare name is absent from the real PATH.
+    const fakeShell = join(root, 'fake-shell');
+    writeFileSync(fakeShell, `#!/bin/sh
+echo "${bin}"
+`, { mode: 0o755 });
+    process.env.SHELL = fakeShell;
+    const adapter = createDshAdapter('dsh');
+    const models = await adapter.detectModels!({
+      env: { ...process.env, DSH_HOME: root, HOME: root, PATH: `/usr/bin:/bin` },
+      dshProfile: 'sdk',
+    });
+    expect(models).toEqual(['rc-only-model']);
+  } finally {
+    if (savedShell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = savedShell;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

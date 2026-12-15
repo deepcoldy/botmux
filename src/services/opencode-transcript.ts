@@ -60,17 +60,23 @@ export function drainOpenCodeSession(source: OpenCode2TranscriptSource, offset: 
           sourceSessionId: source.sessionId,
         };
         let content: Array<Record<string, any>> = [];
+        // An unreadable part may carry unseen answer text; dropping it and
+        // confirming "completed" would publish a truncated reply. Treat the
+        // message as not safely terminal instead (retry / watchdog).
+        let hadUnreadablePart = false;
         try {
           const partRows = parts.all(source.sessionId, row.id) as Array<{ data: string }>;
           content = partRows.flatMap(part => {
             const parsed = parseJsonObject(part.data);
             if (!parsed) {
+              hadUnreadablePart = true;
               warnDrain(`part of message ${row.id}`, source, part.data);
               return [];
             }
             return [parsed];
           });
         } catch (error) {
+          hadUnreadablePart = true;
           warnDrain(`parts of message ${row.id}`, source, error);
           content = [];
         }
@@ -92,6 +98,7 @@ export function drainOpenCodeSession(source: OpenCode2TranscriptSource, offset: 
           events.push({ ...base, kind: 'assistant_final', text: '', terminalStatus: interrupted ? 'ambiguous' : 'failed',
             terminalErrorCode: interrupted ? 'opencode_turn_interrupted' : 'opencode_turn_failed' });
         } else {
+          if (hadUnreadablePart) continue;
           if (!data.time?.completed || !['stop', 'length'].includes(data.finish) || !text
             || content.some(part => part.type === 'tool' && ['pending', 'running'].includes(part.state?.status))) continue;
           events.push({ ...base, kind: 'assistant_final', text, terminalStatus: 'completed' });
