@@ -2626,11 +2626,12 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
 });
 
 describe('raw_input bundled follow-up image forwarding (skip already-submitted branch)', () => {
-  it('forwards followUpLocalImages when an already-submitted raw input is skipped', async () => {
+  it.each(['qodercli', 'freeloop'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
+    const displayText = cliId === 'freeloop' ? 'original question' : undefined;
     const sendToPty = vi.fn(() => true);
     const acknowledgeQueuedActivationToken = vi.fn();
     const scope: Record<string, any> = {
-      lastInitConfig: { cliId: 'qodercli' },
+      lastInitConfig: { cliId },
       isCodexAppCliId: () => false,
       decideRawInputSubmissionReconciliation,
       workerSessionEventScope: {
@@ -2649,6 +2650,7 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       queuedActivationToken: 'tok-skip-image',
       followUpContent: 'bundled follow-up with image',
       followUpTurnId: 'om_follow',
+      followUpDisplayText: displayText,
       followUpLocalImages: ['/tmp/follow-image.png'],
     });
     expect(acknowledgeQueuedActivationToken).toHaveBeenCalledWith('tok-skip-image');
@@ -2656,7 +2658,7 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
     expect(sendToPty).toHaveBeenCalledWith(
       'bundled follow-up with image',
       'om_follow',
-      expect.objectContaining({ localImages: ['/tmp/follow-image.png'] }),
+      expect.objectContaining({ ...(displayText ? { displayText } : {}), localImages: ['/tmp/follow-image.png'] }),
     );
   });
 });

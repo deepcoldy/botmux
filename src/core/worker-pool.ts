@@ -35355,6 +35355,7 @@ function setupWorkerHandlers(
               const sentFollowUp = sendWorkerSessionInput(ds, {
                 type: 'message',
                 content: followUp.cliInput,
+                ...(followUp.displayText ? { displayText: followUp.displayText } : {}),
                 ...(followUp.enqueuedAt !== undefined ? { enqueuedAt: followUp.enqueuedAt } : {}),
                 queueHandoffId,
                 ...(trustedSessionController(ds)
@@ -35411,6 +35412,7 @@ function setupWorkerHandlers(
                 ...(mojoLivePatchForSession(ds) ?? {}),
                 ...(effectiveRawTurnId ? { turnId: effectiveRawTurnId } : {}),
                 followUpContent: followUp?.cliInput,
+                ...(followUp?.displayText ? { followUpDisplayText: followUp.displayText } : {}),
                 ...(followUp?.enqueuedAt !== undefined ? { followUpEnqueuedAt: followUp.enqueuedAt } : {}),
                 ...(followUp?.turnId ? { followUpTurnId: followUp.turnId } : {}),
                 ...(followUpCodexAppInput ? { followUpCodexAppInput } : {}),

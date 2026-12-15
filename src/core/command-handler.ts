@@ -5084,7 +5084,7 @@ export async function handleCommand(
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
-            let wrappedInput: { content: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
+            let wrappedInput: { content: string; displayText?: string; codexAppInput?: CodexAppTurnInput; localImages?: string[] } | undefined;
             if (hasBufferedInput) {
               const { buildNewTopicCliInput: buildInput, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
               ensureSessionWhiteboard(current);
@@ -5151,6 +5151,7 @@ export async function handleCommand(
                 ...(effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true && wrappedInput.codexAppInput
                   ? { codexAppInput: wrappedInput.codexAppInput }
                   : {}),
+                ...(wrappedInput.displayText ? { displayText: wrappedInput.displayText } : {}),
                 ...(wrappedInput.localImages?.length ? { localImages: wrappedInput.localImages } : {}),
                 codexAppInputGateFrozen: true,
               };
