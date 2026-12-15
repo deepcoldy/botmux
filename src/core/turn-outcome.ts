@@ -65,6 +65,7 @@ const finalFullTexts = new WeakMap<DaemonSession, Map<string, string>>();
 const FINAL_REPLY_CONTEXT_MAX_CHARS = 2_000;
 interface FinalKind {
   kind: 'answer' | 'diagnostic' | 'blocked';
+  deliveredAt?: number;
   dispatchAttempt?: number;
 }
 const finalKinds = new WeakMap<DaemonSession, Map<string, FinalKind>>();
@@ -475,6 +476,14 @@ export function noteFinalOutputReceipt(
   }
   noteFinalReplyText(ds, turnId, receipt.text);
   noteLateFinalReply(ds, turnId, opts);
+  // A quick human reply can arrive before the terminal settles. Keep the
+  // receipt on the existing bounded turn record without moving the status clock.
+  const answer = finalKinds.get(ds)?.get(turnId);
+  if (answer?.kind === 'answer' && ds.session.scope === 'chat' && ds.session.oncallTraceDir) {
+    answer.deliveredAt = (opts.now ?? Date.now)();
+    answer.dispatchAttempt = opts.exactAttempt?.dispatchAttempt
+      ?? (ds.turnDispatchAttemptHighWater?.turnId === turnId ? ds.turnDispatchAttemptHighWater.dispatchAttempt : undefined);
+  }
 }
 
 /** 自动压缩和 HTTP 调用方的轮不进群，不能顶掉会话上用户看得到的本轮结果。 */
@@ -695,7 +704,8 @@ export async function recordTurnOutcome(
   const blocked = isTurnBlocked(ds, terminal.turnId, terminal.dispatchAttempt);
   const resolved = !blocked && taskResultResolved(matchingBlock);
   const humanAcknowledged = matchingBlock?.resolvedByHuman === true;
-  const ownKind = finalKinds.get(ds)?.get(terminal.turnId)?.kind;
+  const ownFinal = finalKinds.get(ds)?.get(terminal.turnId);
+  const ownKind = ownFinal?.kind;
   const effectiveKind = ownKind ?? (fallbackTurnId ? finalKinds.get(ds)?.get(fallbackTurnId)?.kind : undefined);
   const outcome = classifyTurnOutcome(terminal, {
     recoveryHandled: opts.recoveryHandled,
@@ -731,8 +741,11 @@ export async function recordTurnOutcome(
     ? (turnFinalSummary(ds, terminal.turnId, dataDir, terminal.dispatchAttempt)
       ?? (fallbackTurnId ? turnFinalSummary(ds, fallbackTurnId, dataDir, fallbackDispatchAttempt) : undefined))
     : undefined;
+  const deliveredAt = ownFinal?.dispatchAttempt === terminal.dispatchAttempt ? ownFinal?.deliveredAt : undefined;
   const lastTurn: SessionLastTurn = {
     turnId: terminal.turnId,
+    ...(outcome === 'delivered' && deliveredAt !== undefined && deliveredAt <= at
+      && (startedAt === undefined || deliveredAt >= startedAt) ? { deliveredAt } : {}),
     outcome,
     at,
     ...(terminal.dispatchAttempt !== undefined ? { dispatchAttempt: terminal.dispatchAttempt } : {}),

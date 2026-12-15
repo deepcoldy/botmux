@@ -1918,6 +1918,10 @@ function queueOncallTraceClose(larkAppId: string | undefined, session?: Session)
     try {
       void recordOncallTraceClosed({
         bot: getBot(larkAppId).config, session, reason: 'closed', now,
+        onFollowupDue: async () => {
+          const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
+          await collectOncallTraceFollowup(larkAppId, session.sessionId);
+        },
         stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
       });
     } catch {

@@ -3300,8 +3300,10 @@ export async function resolveAllowedUsers(larkAppId: string, raw: string[]): Pro
  *  话题 whose root message has been withdrawn (message.get 404s, and the
  *  by-root_id fallback scan can't see the 话题 either, since its replies carry
  *  `thread_id` but no `root_id` pointing at the missing root). */
-export async function listMessagesByThreadId(larkAppId: string, threadId: string, pageSize: number = 50): Promise<any[]> {
-  return listByThread(getBotClient(larkAppId), threadId, pageSize);
+export async function listMessagesByThreadId(
+  larkAppId: string, threadId: string, pageSize: number = 50, options?: LarkRequestOptions,
+): Promise<any[]> {
+  return listByThread(getBotClient(larkAppId), threadId, pageSize, options);
 }
 
 /** Read the very first native reply to a daemon-created task seed. A later
@@ -3503,10 +3505,10 @@ async function listContainerTail(
  *  to come back as its oldest N here while the chat-scope sibling returned its
  *  newest N — and the two ends are indistinguishable downstream, because both
  *  are N real messages in chronological order. */
-async function listByThread(c: any, threadId: string, pageSize: number): Promise<any[]> {
+async function listByThread(c: any, threadId: string, pageSize: number, options?: LarkRequestOptions): Promise<any[]> {
   return listContainerTail(
     c,
-    { containerType: 'thread', containerId: threadId, errorAction: 'list thread messages' },
+    { ...options, containerType: 'thread', containerId: threadId, errorAction: 'list thread messages' },
     pageSize,
   );
 }

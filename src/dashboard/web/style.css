@@ -39827,6 +39827,10 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-path label { display: grid; gap: 8px; min-width: 0; }
 .oc-board .oc-path input { min-width: 0; width: 100%; box-sizing: border-box; font: 12px/1.5 ui-monospace,monospace; }
 .oc-board .oc-path :is(input,.btn-sm) { height: 34px; border-radius: 8px; padding: 6px 10px; }
+.oc-board .oc-followup { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px 0 10px; }
+.oc-board .oc-followup label { display: grid; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+.oc-board .oc-followup input { min-width: 0; width: 100%; box-sizing: border-box; height: 34px; border-radius: 8px; padding: 6px 10px; font: 12px/1.5 ui-monospace,monospace; }
+@media (max-width: 560px) { .oc-board .oc-followup { grid-template-columns: 1fr; } }
 .oc-board .oc-sheet:has(.oc-trace-info) {
   width: min(664px,100vw); overscroll-behavior: contain; --trace-inset: clamp(18px, 3vw, 34px);
 }

@@ -17837,7 +17837,7 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
   if (!current()) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   try {
     if ('prompts' in body) {
-      if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body) throw new Error('invalid_trace_settings');
+      if ('traceDir' in body || 'days' in body || 'traceBytedcli' in body || 'traceThreadFollowup' in body || 'traceChatFollowup' in body) throw new Error('invalid_trace_settings');
       const snapshot = await oncallStore.setOncallTracePrompts(appId, body.prompts, body.revision, current);
       if (!current()) throw new Error('owner_required');
       return jsonRes(res, 200, { ok: true, ...snapshot });
@@ -17850,7 +17850,9 @@ async function oncallTraceRequest(req: IncomingMessage, res: ServerResponse) {
       const validated = validateOncallTraceDir(traceDir, { createIfMissing: true });
       if (!validated.ok) return jsonRes(res, 400, { ok: false, error: validated.error });
     }
-    const defaultOncall = await oncallStore.setOncallTraceSettings(appId, traceDir, body.days, current, body.traceBytedcli);
+    const defaultOncall = await oncallStore.setOncallTraceSettings(
+      appId, traceDir, body.days, current, body.traceBytedcli, body.traceThreadFollowup, body.traceChatFollowup,
+    );
     return jsonRes(res, 200, { ok: true, defaultOncall, traceBytedcli: defaultOncall.traceBytedcli === true });
   } catch (error) {
     const code = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'oncall_improvement_unavailable';
