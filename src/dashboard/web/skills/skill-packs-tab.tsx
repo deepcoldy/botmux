@@ -301,7 +301,7 @@ function SkillPackEditor(props: {
       const payload = {
         id,
         name,
-        description: description || undefined,
+        description: description || (props.pack?.description ? null : undefined),
         tags: tags.split(',').map(t => t.trim()).filter(Boolean),
         include: [...selected].map(s => `skill:${s}`),
         ...(props.pack ? { expectedRevision: props.pack.revision } : {}),

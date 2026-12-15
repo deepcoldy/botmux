@@ -61,6 +61,8 @@ export interface NativeCoreState {
     operation?: 'mention';
     taskKey?: string;
     at?: number;
+    /** Key of the `/stop` message that cancelled this mention hand-over, so restart redelivery keeps the combined reply. */
+    cancelledByStopKey?: string;
   }>;
   /**
    * Groups a person messaged this bot in, by chat id: when, last (epoch ms).

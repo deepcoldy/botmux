@@ -1,32 +1,35 @@
 import type { BotConfig } from '../../bot-registry.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-runtime-hosts.js';
 import {
+  createLarkRequestExecutor, larkRequestIdentityFromBot,
+} from '../../im/lark/hosted/request-executor.js';
+import {
   createOpenPlatformApiClient, extractOpenPlatformRedirectUrls, extractOpenPlatformScopeEntries,
   prepareFeishuWebSession, type OpenPlatformScopeEntry,
 } from '../../setup/open-platform-automation.js';
 import { resolveOAuthRedirectUri } from '../../utils/user-token.js';
 import { larkScopeSatisfies } from '../../utils/lark-scope-match.js';
-import { requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { authorizationScopes, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
 import { z } from 'zod';
 
 const names: Record<string, { zh: string; en: string }> = {
   'im:message:readonly': { zh: '获取单聊、群组消息', en: 'Read direct and group messages' },
   'im:message.group_msg:get_as_user': { zh: '以用户身份获取群聊消息', en: 'Read group messages as a user' },
   'offline_access': { zh: '持续访问已授权的数据', en: 'Maintain access to authorized data' },
+  'im:chat.members:write_only': { zh: '邀请机器人入群（自动跟随）', en: 'Invite the bot to groups (auto-follow)' },
   'im:chat:read': { zh: '查看群信息', en: 'Read group information' },
 };
 
 type ScopeStatus = 'granted' | 'missing' | 'pending_publication' | 'unknown';
 export interface AuthorizationDiagnostics {
   appPermissions: { status: ScopeStatus; scopes: Array<{
-    scope: string; name: { zh: string; en: string }; status: ScopeStatus; url: string | null;
+    scope: string; followOnly?: boolean; name: { zh: string; en: string }; status: ScopeStatus; url: string | null;
   }> };
   redirect: { status: 'configured' | 'missing' | 'unknown'; url: string | null; settingsUrl: string | null };
   publication: { status: 'published' | 'unpublished' | 'draft' | 'in_review' | 'unknown' };
 }
 
 const consoleVersions = z.object({ code: z.literal(0), data: z.object({ versions: z.array(z.object({ versionStatus: z.number() })) }) });
-const tenantToken = z.object({ code: z.literal(0), tenant_access_token: z.string().min(1) });
 const tenantScopes = z.object({ code: z.literal(0), data: z.object({ scopes: z.array(z.object({
   scope_name: z.string(), scope_type: z.enum(['user', 'tenant']).optional(), grant_status: z.number(),
 })) }) });
@@ -66,25 +69,24 @@ function consoleUserScopeStatus(entries: OpenPlatformScopeEntry[] | undefined, s
 
 /** Read-only tenant authorization status; an unavailable or ambiguous response never means missing. */
 export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: OncallSelfImprovementConfig,
-  source: 'local' | 'platform' | undefined, { fetcher = fetch, readConsole = readConsoleSnapshot,
-    signal = AbortSignal.timeout(8000) }: { fetcher?: typeof fetch; readConsole?: typeof readConsoleSnapshot; signal?: AbortSignal } = {},
+  source: 'local' | 'platform' | undefined, { readConsole = readConsoleSnapshot,
+    signal = AbortSignal.timeout(8000), createExecutor = createLarkRequestExecutor,
+  }: { readConsole?: typeof readConsoleSnapshot; signal?: AbortSignal; createExecutor?: typeof createLarkRequestExecutor } = {},
 ): Promise<AuthorizationDiagnostics> {
   const brand = normalizeBrand(bot.brand);
   const hosts = larkHosts(brand, bot.openApiBaseUrl);
   const app = `${hosts.console}/app/${encodeURIComponent(bot.larkAppId)}`;
-  const requested = requiredScopes(settings);
+  const requested = authorizationScopes(settings, bot.ownerGroupFollow);
   const redirectUrl = source === 'local' ? resolveOAuthRedirectUri() : null;
   async function readTenantScopes() {
     if (source !== 'local') return;
     try {
-      const token = tenantToken.safeParse(await fetcher(`${hosts.openApi}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ app_id: bot.larkAppId, app_secret: bot.larkAppSecret }), signal,
-      }).then(r => r.json()));
-      if (!token.success) return;
-      const result = tenantScopes.safeParse(await fetcher(`${hosts.openApi}/open-apis/application/v6/scopes`, {
-        redirect: 'error', headers: { authorization: `Bearer ${token.data.tenant_access_token}` }, signal,
-      }).then(r => r.json()));
+      const executor = createExecutor(larkRequestIdentityFromBot(bot));
+      const prepared = await executor.prepare({ signal, redirect: 'error' });
+      if (!prepared.ok) return;
+      const result = tenantScopes.safeParse(await executor.requestJson({
+        path: '/open-apis/application/v6/scopes', redirect: 'error', signal,
+      }));
       if (result.success) return result.data.data.scopes;
     } catch { /* Readback is optional; do not infer absence from a failed request. */ }
   }
@@ -98,7 +100,7 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
     } else if (status === 'unknown' && matching && matching.every(row => row.scope_type !== undefined)) {
       status = 'missing';
     }
-    return { scope, name: names[scope] ?? { zh: scope, en: scope }, status,
+    return { scope, ...(!requiredScopes(settings).includes(scope) ? { followOnly: true } : {}), name: names[scope] ?? { zh: scope, en: scope }, status,
       url: source === 'local' ? `${app}/auth?q=${encodeURIComponent(scope)}&op_from=openapi&token_type=user` : null };
   });
   return {

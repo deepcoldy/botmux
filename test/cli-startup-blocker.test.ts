@@ -15,6 +15,16 @@ import { detectCliStartupBlocker, startupBlockerKey } from '../src/core/cli-star
 const fixture = (name: string) => readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers', name), 'utf-8');
 
 describe('detectCliStartupBlocker', () => {
+  it('requires both OpenCode 2 release notes dialog lines, even with a visible footer', () => {
+    const title = "    What's new in 2.5.1                          esc";
+    const prompt = '    shift+tab agents  ctrl+p commands';
+    expect(detectCliStartupBlocker([title, prompt, '    ok  enter'].join('\n'))).toEqual({
+      kind: 'update', rule: 'opencode2-release-highlights',
+    });
+    expect(detectCliStartupBlocker([title, prompt].join('\n'))).toBeNull();
+    expect(detectCliStartupBlocker(['See ' + title, '    ok  enter'].join('\n'))).toBeNull();
+  });
+
   it('recognizes the Grok folder-trust dialog and the folder it asks about', () => {
     expect(detectCliStartupBlocker(fixture('grok-1.0.67-folder-trust.txt'))).toEqual({
       kind: 'folder_trust',

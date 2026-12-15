@@ -145,9 +145,16 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
  *  transport session of the same bot still sends with. Such a worker's sandbox
  *  is denied this file anyway. */
 export function writeWorkerSendCred(sessionDataDir: string, cred: {
-  larkAppId: string; larkAppSecret?: string; larkHosted?: boolean; brand?: string; apiOnly?: boolean; feedback?: unknown;
+  larkAppId: string;
+  larkAppSecret?: string;
+  larkHosted?: boolean;
+  clientAssertion?: import('../../im/lark/client-assertion.js').LarkClientAssertionConfig;
+  openApiBaseUrl?: string;
+  brand?: string;
+  apiOnly?: boolean;
+  feedback?: unknown;
 }): void {
-  if (!cred.larkHosted && !cred.larkAppSecret?.trim()) return;
+  if (!cred.larkHosted && !cred.clientAssertion && !cred.larkAppSecret?.trim()) return;
   const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
   mkdirSync(dirname(credPath), { recursive: true });
   // Hosted BOT_HOME carries only a host-relay descriptor. In particular, never
@@ -1092,7 +1099,8 @@ export function buildSeatbeltProfile(
 // 26 stamps the current hosted/direct transport on every spawn. A persistent
 // pane launched without that marker cannot safely survive a transport switch:
 // its old environment could otherwise resurrect a stale direct send-cred file.
-export const ISOLATION_PANE_MARKER_VERSION = 26;
+// 27 masks the hosted dispatch launch signing-key directory.
+export const ISOLATION_PANE_MARKER_VERSION = 27;
 
 export type IsolationCapability = 'credential' | 'read' | 'write';
 

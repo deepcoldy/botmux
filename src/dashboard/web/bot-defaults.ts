@@ -17,6 +17,10 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-po
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
+import {
+  allowedQoderPermissionModes,
+  type QoderPermissionMode,
+} from '../../services/qoder-permission-mode.js';
 
 /** Bot 配置页的分类 tab。放在这个轻量模块里：⌘K 索引（入口包）要按它生成条目，页面本身很重。 */
 export type BotDefaultsTab = 'common' | 'oncall' | 'sessions' | 'security' | 'cards' | 'advanced';
@@ -95,7 +99,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.cliConfigDir',
       'botDefaults.skillInjection', 'botDefaults.nativeSubagentTitle', 'botDefaults.runtimeTitle',
       'botDefaults.runtimeId', 'botDefaults.runtimeExecutable', 'botDefaults.runtimePackageName',
-      'botDefaults.dshProfileTitle', 'botDefaults.dshRuntimeTitle', 'botDefaults.sectionRiff',
+      'botDefaults.dshProfileTitle', 'botDefaults.dshRuntimeTitle', 'botDefaults.qoderPermissionModeTitle', 'botDefaults.sectionRiff',
       'botDefaults.riffModel', 'botDefaults.riffReasoningEffort',
       'botDefaults.riffSandboxCluster', 'botDefaults.riffAgent', 'botDefaults.riffJwtEnv',
       'botDefaults.autoModelTitle', 'botDefaults.autoModelPreflightLoadCheck',
@@ -111,7 +115,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -143,6 +147,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.groupJoinCommandSave',
     ],
   },
+  { id: 'oncall-traces', tab: 'oncall', titleKey: 'oncallBoard.traces', fieldKeys: ['botDefaults.oncallTraceDirField', 'botDefaults.oncallTraceBytedcli'] },
   { id: 'oncall-feedback', tab: 'oncall', titleKey: 'botDefaults.oncallFeedbackTitle', fieldKeys: FEEDBACK_FIELD_KEYS },
   { id: 'oncall-self-improve', tab: 'oncall', titleKey: 'botDefaults.oncallV2Daily', fieldKeys: [
     'botDefaults.oncallImproveEnabled', 'botDefaults.oncallV2Time', 'botDefaults.oncallImproveTimezone',
@@ -305,7 +310,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
-      'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
+      'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
       'botDefaults.replyFooterUsage', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
@@ -608,6 +613,9 @@ export type BotDefaultsRow = {
   /** 租户品牌，决定飞书后台深链的 host（feishu.cn vs larksuite.com）。
    *  缺省（旧 payload / 未注册）→ larkConsoleUrl 内 normalizeBrand 兜底 feishu。 */
   brand?: string;
+  /** Hosted rows expose the local recovery action; no credentialRef or platform credential is sent. */
+  transportMode?: 'direct' | 'hosted';
+  revertDirectPending?: boolean;
   /** Absent/null is the built-in runtime. Older dashboard payloads omit it. */
   cliRuntime?: CliRuntimeConfig | null;
   /** Legacy path-only executable override, returned only by private Bot Defaults APIs. */
@@ -633,10 +641,14 @@ export type BotDefaultsRow = {
   dshRuntime?: 'official' | 'tui' | null;
   /** dsh profile name; rendered as a dsh-only field. */
   dshProfile?: string | null;
+  /** Qoder CLI startup permission mode; rendered for qodercli only. */
+  qoderPermissionMode?: QoderPermissionMode | null;
+  /** When true, CLI approval/sandbox bypass flags (and Qoder 'yolo') are forbidden. */
+  disableCliBypass?: boolean;
   agentSelectionKey?: string;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
-  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string };
+  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string; traceRetentionDays?: number; traceBytedcli?: boolean };
   defaultWorkingDir?: string | null;
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
@@ -749,6 +761,7 @@ export type BotDefaultsRow = {
   usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
+  replyFooterConsole?: boolean;
   replyFooterModel?: boolean;
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
@@ -783,6 +796,7 @@ export type BotDefaultsRow = {
   replyCardActions?: boolean;
   replyCardNextStep?: boolean;
   replyCardRecap?: boolean;
+  replyCardRecapDefault?: boolean;
   taskProgressInCard?: boolean | null;
   taskProgressInCardDefault?: boolean;
   taskProgressMinSteps?: number | null;
@@ -986,7 +1000,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
-      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.turnTimeoutMs != null
+      || bot.cliPathOverride || bot.cliConfigDir || bot.dshProfile || bot.dshRuntime === 'tui' || bot.qoderPermissionMode != null || bot.turnTimeoutMs != null
       || fields(bot.nativeSubagentRuntime) || fields(bot.traexAutoModel) || fields(bot.riff)
       || (bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'))],
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
@@ -998,6 +1012,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
+    ['oncall-traces', !!bot.defaultOncall?.traceDir],
     ['oncall-feedback', fields(bot.feedback)],
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
@@ -1037,7 +1052,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
-      || bot.replyCardActions || bot.replyCardNextStep || bot.replyCardRecap || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
+      || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || REPLY_FOOTER_KEYS.some(key => bot[key] === false)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
@@ -1501,6 +1516,10 @@ export async function fetchCliOptions(): Promise<CliOptionsState> {
   } catch {
     return fallbackCliOptionsState;
   }
+}
+
+export function qoderPermissionModeChoices(disableCliBypass?: boolean): readonly QoderPermissionMode[] {
+  return allowedQoderPermissionModes(disableCliBypass);
 }
 
 export function fmtSince(since: number): string {

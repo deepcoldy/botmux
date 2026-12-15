@@ -9,8 +9,9 @@ import type { ServerResponse } from 'node:http';
 import { registerAsk, resolveHookAskFromCli } from './ask-broker.js';
 import { parseOption, parseAskQuestions } from './ask-questions.js';
 export { parseAskQuestions } from './ask-questions.js';
+import { sanitizeAskAnswererLabel } from './ask-args.js';
 import type { CreateAskInput, AskResult, AskOption, AskQuestion, CliPermissionOutcome } from './ask-types.js';
-import { isCliPermissionOutcome, shouldReturnAskStartupNotReady, NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
+import { MAX_ASK_DIFF_BYTES, isCliPermissionOutcome, shouldReturnAskStartupNotReady, NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
 import type { Locale } from '../i18n/types.js';
 import { authorizeSessionScopedIpc } from './daemon-ipc-session-auth.js';
 import type { VcMeetingLiveManagedOrigin } from '../services/vc-meeting-send-policy.js';
@@ -43,6 +44,10 @@ export interface AskApiBody {
   /** Narrows ordinary respondents; the host-verified task owner retains access.
    * Never grants talk/approval authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId`, shown in unauthorized-click toasts. */
+  answererLabel?: string;
+  /** When false, disables settling the ask via free-text thread replies and hides the reply hint. */
+  allowTextReply?: boolean;
   asyncFailure?: 'limit' | 'invalid_questions';
   /** Return after durable registration and card delivery instead of
    *  waiting for the answer. Explicit invocations only. */
@@ -56,6 +61,7 @@ export type AskApiBodyError =
   | 'bad_chatId'
   | 'bad_larkAppId'
   | 'bad_rootMessageId'
+  | 'bad_diff'
   | 'bad_prompt'
   | 'bad_timeoutMs'
   | 'bad_options'
@@ -68,6 +74,8 @@ export type AskApiBodyError =
   | 'bad_question_shape'
   | 'bad_input'
   | 'bad_answererOpenId'
+  | 'bad_answererLabel'
+  | 'bad_allowTextReply'
   | 'bad_inputMode'
   | 'bad_allowCustom'
   | 'bad_multiSelect'
@@ -184,10 +192,36 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
 
   if (r.answererOpenId !== undefined && (originKind !== 'explicit' || typeof r.answererOpenId !== 'string'
     || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(r.answererOpenId))) return { error: 'bad_answererOpenId' };
+  let answererLabel: string | undefined;
+  if (r.answererLabel !== undefined) {
+    const sanitized = typeof r.answererLabel === 'string' ? sanitizeAskAnswererLabel(r.answererLabel) : undefined;
+    if (originKind !== 'explicit' || r.answererOpenId === undefined || !sanitized) {
+      return { error: 'bad_answererLabel' };
+    }
+    answererLabel = sanitized;
+  }
+  if (
+    r.allowTextReply !== undefined
+    && (
+      typeof r.allowTextReply !== 'boolean'
+      || (r.allowTextReply === false && (originKind !== 'explicit' || questions.some(q => q.inputMode === 'text')))
+    )
+  ) {
+    return { error: 'bad_allowTextReply' };
+  }
   // Native hooks keep their existing text-reply contract; only explicit CLI form asks opt in.
   if (questions.some(q => q.input) && originKind !== 'explicit') return { error: 'bad_input' };
+  if (r.diff !== undefined) {
+    if (originKind !== 'explicit' || typeof r.diff !== 'string' || !r.diff.trim()
+      || Buffer.byteLength(r.diff, 'utf8') > MAX_ASK_DIFF_BYTES) return { error: 'bad_diff' };
+    // Keep the snapshot on the question so the broker, recovery receipts and
+    // settled redraws see exactly the bytes confirmed by the user.
+    questions[0]!.diff = r.diff;
+  }
   const parsed: AskApiBody = {
     ...(r.answererOpenId !== undefined ? { answererOpenId: r.answererOpenId as string } : {}),
+    ...(answererLabel !== undefined ? { answererLabel } : {}),
+    ...(r.allowTextReply !== undefined ? { allowTextReply: r.allowTextReply as boolean } : {}),
     sessionId: r.sessionId,
     chatId: r.chatId,
     larkAppId: r.larkAppId,
@@ -205,7 +239,7 @@ export function parseAskBody(raw: unknown): AskApiBody | { error: AskApiBodyErro
   // Reject semantics this receiver did not parse instead of silently creating
   // a different kind of Ask. Identity claims remain on the raw body for the
   // route's authorization checks; options/prompt are normalized above.
-  const routeFields = new Set(['prompt', 'options', 'originCapability', 'originTurnId', 'originDispatchAttempt']);
+  const routeFields = new Set(['prompt', 'options', 'diff', 'originCapability', 'originTurnId', 'originDispatchAttempt']);
   if (Object.keys(r).some(key => r[key] !== undefined && !Object.hasOwn(parsed, key) && !routeFields.has(key))) {
     return { error: 'unsupported_fields' };
   }

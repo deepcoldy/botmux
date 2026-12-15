@@ -111,7 +111,14 @@ describe('企微持久文字桥接', () => {
     expect(f.core.interrupt).toHaveBeenCalledWith('s1', 't1');
     await bridge.receive(message('restart', 'alice', '/restart'));
     await bridge.receive(message('2')); await bridge.tick();
-    expect(f.core.trigger).toHaveBeenCalledTimes(1);
+    // 这里验证的是 /restart 不越过活动任务：它被拒绝，已有会话没有被丢弃。
+    // 后一条消息自身仍会成轮 —— 停下待确认的命令不阻塞新输入，与飞书里同一
+    // 容器中的后续消息一致（各自成轮，由 CLI 决定是否折进当前轮）。
+    expect(f.core.trigger).toHaveBeenCalledTimes(2);
+    expect(f.transport.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'alice' }),
+      '请先停止当前任务，等待结束后再新建会话。',
+    );
   });
 });
 describe('企微群聊里带 @ 的命令', () => {

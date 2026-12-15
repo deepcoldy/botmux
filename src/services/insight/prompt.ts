@@ -1,8 +1,10 @@
 import { safeScrubAndTruncate } from './scrub.js';
-import type { TurnPromptPreview, TurnPromptSource } from './types.js';
+import type { InsightReaderOptions, ParsedTurnPrompt, TurnPromptSource } from './types.js';
 import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from '../../utils/prompt-display-strip.js';
 
 const MAX_PROMPT_PREVIEW = 400;
+// The scrubber still applies its absolute input cap in the full-prompt view.
+export const FULL_PROMPT_MAX = Number.MAX_SAFE_INTEGER;
 
 function extractBotmuxUserText(value: string): string {
   const match = value.match(/<user_message>\s*([\s\S]*?)\s*<\/user_message>/);
@@ -95,17 +97,21 @@ function extractBotmuxPromptSource(raw: string, extractedText: string): TurnProm
   };
 }
 
-export function safePromptPreview(value: string | undefined, max = MAX_PROMPT_PREVIEW): TurnPromptPreview | undefined {
+export function safePromptPreview(
+  value: string | undefined,
+  { promptMax = MAX_PROMPT_PREVIEW, includePromptSearchText }: InsightReaderOptions = {},
+): ParsedTurnPrompt | undefined {
   const raw = (value ?? '').replace(/\r\n?/g, '\n').trim();
   if (!raw) return undefined;
   const extractedText = extractBotmuxUserText(raw);
   let text = extractedText;
   if (!text) return undefined;
   const source = extractBotmuxPromptSource(raw, extractedText);
-  const { text: scrubbed, truncated } = safeScrubAndTruncate(text, max);
+  const { text: scrubbed, truncated } = safeScrubAndTruncate(text, promptMax);
   return {
     text: scrubbed,
     truncated,
     ...(source ? { source } : {}),
+    ...(includePromptSearchText && truncated ? { searchText: safeScrubAndTruncate(text, FULL_PROMPT_MAX).text } : {}),
   };
 }

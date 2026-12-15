@@ -78,7 +78,7 @@ import {
   type PrincipalWorkspaceGroup,
   type PrincipalWorkspaceMember,
 } from '../core/principal-workspace-admission.js';
-import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
+import { configuredCodexInstanceBot, newSessionCodexInstanceState, legacyCodexInstanceBinding, repairLegacyCodexInstanceBinding, type SessionCreationSource } from './codex-instance-pool.js';
 import { isCodexServiceTierCliId } from './codex-service-tier.js';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
 import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.js';
@@ -91,6 +91,7 @@ let sessions: Map<string, Session> = new Map();
 let loaded = false;
 let currentAppId: string | undefined;
 let migratedCodexInstanceConfig: string | undefined;
+let repairedLegacyCodexBindings = false;
 let resolveGroupDefaultModels: ((chatId: string) => Session['groupDefaultModels']) | undefined;
 // Only the store-owning daemon process may create/import the SQLite store.
 // Workers spawned from a NEWER dist by a still-running OLDER daemon must not
@@ -1173,6 +1174,7 @@ export function init(appId: string, opts: {
 } = {}): void {
   if (!appId) throw new Error('session store init(appId) requires a non-empty appId');
   migratedCodexInstanceConfig = undefined;
+  repairedLegacyCodexBindings = false;
   currentAppId = appId;
   resolveGroupDefaultModels = opts.groupDefaultModels;
   sqliteBootstrapAllowed = opts.owner !== false;
@@ -1955,16 +1957,73 @@ function loadForWrite(): void {
 }
 
 /** Migrate all recoverable rows before first admission/restore, not just active ones. */
+function logLegacyBindingSkip(session: Session, error: unknown): void {
+  // Never log the path itself: it may contain control characters or user data.
+  logger.warn(`Codex legacy binding migration skipped for session ${session.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** One malformed historical row must not veto repair of the whole store or
+ *  block every write / startup restore. The durable row is left untouched and
+ *  runtime resolution keeps failing safe via effectiveCodexInstanceBinding. */
+function safeRepairLegacyCodexBinding(session: Session) {
+  try {
+    return repairLegacyCodexInstanceBinding(session);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function safeLegacyCodexBinding(session: Session, bot: NonNullable<ReturnType<typeof configuredCodexInstanceBot>>, botHome: string) {
+  try {
+    return legacyCodexInstanceBinding(session, bot, botHome);
+  } catch (error) {
+    logLegacyBindingSkip(session, error);
+    return undefined;
+  }
+}
+
+function rollbackMigrationTransaction(db: OwnSqliteStore['db']): void {
+  // BEGIN IMMEDIATE itself can fail with SQLITE_BUSY, in which case no
+  // transaction is active; an unconditional ROLLBACK would mask the real error.
+  try { db.exec('ROLLBACK'); } catch { /* no active transaction */ }
+}
+
 function migrateCodexInstanceBindings(): void {
+  if (!sqliteBootstrapAllowed || !ownStore) return;
   const bot = configuredCodexInstanceBot(currentAppId);
-  if (!sqliteBootstrapAllowed || !ownStore || !bot?.codexInstancePool) return;
+  if (!bot?.codexInstancePool) {
+    if (repairedLegacyCodexBindings) return;
+    if (!readOwnStoreAllRows(ownStore).some(([, row]) => safeRepairLegacyCodexBinding(row) !== undefined)) {
+      repairedLegacyCodexBindings = true;
+      return;
+    }
+    const repairs: Session[] = [];
+    ownStore.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
+        const binding = safeRepairLegacyCodexBinding(durable);
+        if (!binding) continue;
+        repairs.push({ ...durable, cliInstanceBinding: binding });
+      }
+      for (const next of repairs) persistRow(next, { legacyCodexInstanceBindingRepair: true });
+      ownStore.db.exec('COMMIT');
+    } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
+    repairedLegacyCodexBindings = true;
+    for (const next of repairs) {
+      const cached = sessions.get(next.sessionId);
+      if (cached) Object.assign(cached, next);
+      else sessions.set(next.sessionId, next);
+    }
+    return;
+  }
   const configKey = JSON.stringify([bot.codexInstancePool, bot.cliId, bot.cliRuntime, bot.cliPathOverride, bot.codexAuthSync]);
   if (migratedCodexInstanceConfig === configKey) return;
   const changes: Session[] = [];
   ownStore.db.exec('BEGIN IMMEDIATE');
   try {
    for (const durable of readOwnStoreAllRows(ownStore).map(([, row]) => row)) {
-    const binding = legacyCodexInstanceBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
+    const binding = safeLegacyCodexBinding(durable, bot, botHomePath(dirname(config.session.dataDir), bot.larkAppId));
     if (!binding) continue;
     const cliId = durable.cliId ?? bot.cliId;
     const next: Session = { ...durable, cliInstanceBinding: binding, cliId, agentFrozen: true,
@@ -1975,10 +2034,11 @@ function migrateCodexInstanceBindings(): void {
         context: 'legacy Codex instance migration' })) };
     changes.push(next);
    }
-    for (const next of changes) persistRow(next);
+    for (const next of changes) persistRow(next, { legacyCodexInstanceBindingRepair: true });
     ownStore.db.exec('COMMIT');
-  } catch (error) { ownStore.db.exec('ROLLBACK'); throw error; }
+  } catch (error) { rollbackMigrationTransaction(ownStore.db); throw error; }
   migratedCodexInstanceConfig = configKey;
+  repairedLegacyCodexBindings = true;
   for (const next of changes) {
     const cached = sessions.get(next.sessionId);
     if (cached) Object.assign(cached, next);
@@ -2206,8 +2266,9 @@ function persistRow(session: Session, options: {
   executionCapacityWrite?: true;
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
+  legacyCodexInstanceBindingRepair?: true;
 } = {}): void {
-  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite } = options;
+  const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
     throw new SessionStoreUnavailableError(
@@ -2313,14 +2374,19 @@ function persistRow(session: Session, options: {
       };
     }
     if (durable.cliInstanceBinding) {
-      if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
-        throw new Error('Codex instance binding is immutable');
+      const allowedLegacyRepair = legacyCodexInstanceBindingRepair === true
+        && durable.cliInstanceBinding.source === 'legacy'
+        && session.cliInstanceBinding?.source === 'legacy';
+      if (!allowedLegacyRepair) {
+        if (session.cliInstanceBinding && JSON.stringify(session.cliInstanceBinding) !== JSON.stringify(durable.cliInstanceBinding)) {
+          throw new Error('Codex instance binding is immutable');
+        }
+        // Whole-row writers may hold pre-migration objects. Carry forward the
+        // complete routing identity rather than letting them erase one field.
+        session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
+          cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
+          wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
       }
-      // Whole-row writers may hold pre-migration objects. Carry forward the
-      // complete routing identity rather than letting them erase one field.
-      session = { ...session, cliInstanceBinding: durable.cliInstanceBinding, creationSource: durable.creationSource,
-        cliId: durable.cliId, cliRuntime: durable.cliRuntime, cliPathOverride: durable.cliPathOverride,
-        wrapperCli: durable.wrapperCli, cliLaunchMode: durable.cliLaunchMode, agentFrozen: durable.agentFrozen };
     }
   } else {
     if (options.initialEntryAgentHit) session.entryAgentHit = options.initialEntryAgentHit;
@@ -2374,6 +2440,7 @@ interface SessionCreationIntent {
   source?: SessionCreationSource;
   inherit?: Session;
   messageListenerRun?: Session['messageListenerRun'];
+  messageListenerExecution?: Session['messageListenerExecution'];
   cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
   entryAgentModel?: string;
   webhookEntry?: { connectorId: string; groupChatId?: string };
@@ -2609,6 +2676,10 @@ function buildNewSession(
     sessionId: randomUUID(),
     ...(triggerEnvDigest ? { triggerEnvDigest } : {}),
     ...(intent.messageListenerRun ? { messageListenerRun: { ...intent.messageListenerRun } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecution: { ...intent.messageListenerExecution } } : {}),
+    ...(intent.messageListenerExecution ? { messageListenerExecutions: {
+      [intent.messageListenerExecution.turnId]: { ...intent.messageListenerExecution },
+    } } : {}),
     chatId,
     chatType,
     rootMessageId,
@@ -3645,6 +3716,13 @@ export function runExecutionCapacityHousekeeping<T>(botId: string, decide: () =>
 export function mutateExecutionCapacity<T>(
   botId: string,
   mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>) => T,
+  unchanged?: {
+    sessionId: string;
+    result: T;
+    /** Pure proof against the fresh ledger and exact row, inside the same
+     * occupancy-checked transaction. Never use a cached screen tuple here. */
+    matches(state: Readonly<ExecutionCapacityState>, row: Readonly<Session>): boolean;
+  },
 ): T {
   if (executionCapacityBatch) {
     if (executionCapacityBatch.botId !== botId) throw new Error('execution capacity batch receiver mismatch');
@@ -3663,11 +3741,19 @@ export function mutateExecutionCapacity<T>(
     const hit = store.db.prepare('SELECT value FROM executing_session_capacity WHERE id = 1').get() as { value: string } | undefined;
     const state: ExecutionCapacityState = hit ? parseExecutionCapacityState(hit.value, botId)
       : { version: 1, botId, nextOrder: 1, records: Object.create(null) };
-    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) => {
+    // A read-only observation must retain the same receiver and revision
+    // fences as a mutation, even when no ledger value would change.
+    for (const record of Object.values(state.records)) {
       const revision = record.revision ?? 0;
       if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('invalid execution capacity CAS revision');
-      return [id, { value: JSON.stringify(record), revision }] as const;
-    }));
+    }
+    if (unchanged) {
+      const entry = store.db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(unchanged.sessionId) as { row: string } | undefined;
+      const row = entry ? JSON.parse(entry.row) as Session : undefined;
+      if (row?.sessionId === unchanged.sessionId && unchanged.matches(state, row)) return unchanged.result;
+    }
+    const recordBefore = new Map(Object.entries(state.records).map(([id, record]) =>
+      [id, { value: JSON.stringify(record), revision: record.revision ?? 0 }] as const));
     const rows = new Map<string, Session>();
     const before = new Map<string, string>();
     for (const entry of store.selectAll.all() as { session_id: string; row: string }[]) {
@@ -4700,7 +4786,7 @@ function shadowRoutingAnchor(sourceSessionId: string, laneId: string): string {
 
 const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
-  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'modelBackendVariant',
+  'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',

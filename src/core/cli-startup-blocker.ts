@@ -150,6 +150,12 @@ const RULES: readonly StartupBlockerRule[] = [
     all: [/Update available!/, dialogLine('Skip until next version')],
   },
   {
+    // OpenCode 2.5.1 的升级说明会盖在已渲染的输入框上，宽屏下页脚仍可能可见。
+    rule: 'opencode2-release-highlights',
+    kind: 'update',
+    all: [dialogLine(String.raw`What's new in \d+\.\d+\.\d+[ \t]+esc\b`), dialogLine(String.raw`ok[ \t]+enter\b`)],
+  },
+  {
     // MTR 0.4 (opencode fork) modal update dialog (binary strings).
     rule: 'mtr-update-dialog',
     kind: 'update',

@@ -319,6 +319,28 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['AFTER_STOP']);
   }, 90_000);
 
+  it('forwards an export-recovered answer without the tool status lines Doubao prefixes per tool call', async () => {
+    const s = startScenario({ fresh: true, exportOnly: true });
+    await finishFirstTurn(s);
+    expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(true);
+    // Turn 2 runs one tool (the fake writes a `tool_calls` row for it) and, like
+    // Doubao 2.39/2.40, its export response opens with that call's status line.
+    s.clear('export-only');
+    s.sendMessage('om_turn_2', 'second task with one tool call');
+    await s.waitUntil(() => readFileSync(s.trajectory, 'utf8').includes('"call-2"'), 'turn 2 tool call row', 30_000);
+    s.control('finish-2', '已读取 build 技能\n\nANSWER_AFTER_TOOL');
+    await s.waitUntil(() => s.finals('om_turn_2').length > 0, 'turn 2 export answer', 30_000);
+    // Turn 3 runs no tool: an answer that merely opens like a status line is kept whole.
+    s.control('export-only');
+    s.sendMessage('om_turn_3', 'third task without tools');
+    await s.waitUntil(() => s.assignmentText().includes('third task without tools'), 'turn 3 native start', 30_000);
+    s.control('finish-3', '已完成检查\n\nANSWER_WITHOUT_TOOL');
+    await s.waitUntil(() => s.finals('om_turn_3').length > 0, 'turn 3 export answer', 30_000);
+    await pause(1_500);
+    expect(s.finals('om_turn_2').map(msg => (msg as { content: string }).content)).toEqual(['ANSWER_AFTER_TOOL']);
+    expect(s.finals('om_turn_3').map(msg => (msg as { content: string }).content)).toEqual(['已完成检查\n\nANSWER_WITHOUT_TOOL']);
+  }, 100_000);
+
   it('export recovery retries the real output journal after only the mode barrier committed', async () => {
     const s = startScenario({ fresh: true, exportOnly: true, backend: 'pty', handoff: true });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first assignment proof', 30_000);

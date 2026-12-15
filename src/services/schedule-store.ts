@@ -25,6 +25,8 @@ import { botHomePath } from '../adapters/cli/read-isolation.js';
 import type { ScheduledTask, ParsedSchedule, ScheduleDeferredTargetState, ScheduleExecutionPosition, ScheduleNotifyEvent, ScheduleRunStats, ScheduledTaskDeferredContext, ScheduledTaskDeferredRun, ScheduleUntilDone } from '../types.js';
 import { normalizeMessageTrigger, normalizeMessageTriggerState } from '../core/schedule-message-trigger-shape.js';
 import { parseScheduleRunAsClaim } from '../core/schedule-run-as.js';
+import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from '../core/schedule-result-targets.js';
+import { assertScheduleTaskGeneration } from '../core/schedule-task-generation.js';
 import {
   absorbLegacyFailureStats,
   normalizeScheduleNotify,
@@ -124,6 +126,7 @@ export function canonicalScheduleInput(t: {
   repeat?: { times: number | null; completed?: number };
   deliver?: 'origin' | 'local' | 'new-topic';
   silent?: boolean;
+  resultDelivery?: ScheduleResultDelivery;
   followActive?: boolean;
   model?: string;
   reasoningEffort?: ScheduleReasoningEffort;
@@ -177,6 +180,9 @@ export function canonicalScheduleInput(t: {
     // `silent: false`/absent normalizes to undefined (dropped by
     // computeInputHash) so pre-existing tasks keep their canonical hash.
     silent: t.silent === true ? true : undefined,
+    // Historical mixed targets remain readable/hash-compatible; new writes
+    // and execution validate the mutually exclusive destination rule.
+    resultDelivery: normalizeScheduleResultDelivery(t.resultDelivery, { allowMixed: true }),
     followActive: t.followActive === true ? true : undefined,
     // Which model this task's runs ask for is caller input, not runtime state.
     // Absent on every pre-existing task, so `computeInputHash` drops both slots
@@ -470,6 +476,7 @@ export function normalizeDeferredContext(raw: unknown): ScheduledTaskDeferredCon
     context.reasoningEffort = r.reasoningEffort;
   }
   if (typeof r.silent === 'boolean') context.silent = r.silent;
+  if (r.resultDelivery !== undefined) context.resultDelivery = r.resultDelivery as ScheduleResultDelivery;
   if (r.deliver === 'origin' || r.deliver === 'local' || r.deliver === 'new-topic') context.deliver = r.deliver;
   if (typeof r.followActive === 'boolean') context.followActive = r.followActive;
   return context;
@@ -486,12 +493,16 @@ export function applyDeferredRunContext(task: ScheduledTask): ScheduledTask {
     'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
     'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
     'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive',
+    'runAsClaim', 'model', 'reasoningEffort', 'silent', 'resultDelivery', 'deliver', 'followActive',
   ];
   for (const key of keys) {
     const value = (context as any)[key];
     if (value === undefined) delete (next as any)[key];
-    else (next as any)[key] = Array.isArray(value) ? [...value] : value;
+    else if (key === 'resultDelivery') {
+      // Frozen recipient snapshot must not share nested arrays with the live
+      // context or the task's current (possibly edited) route.
+      (next as any)[key] = structuredClone(value);
+    } else (next as any)[key] = Array.isArray(value) ? [...value] : value;
   }
   return next;
 }
@@ -604,6 +615,7 @@ function migrate(raw: any): ScheduledTask | null {
     repeat: raw.repeat,
     deliver: raw.deliver === 'local' ? 'local' : 'origin',
     silent: raw.silent === true ? true : undefined,
+    resultDelivery: raw.resultDelivery,
     followActive: raw.followActive === true ? true : undefined,
     // Rebuilt explicitly like every other field here: omitting them would let
     // `createTask` persist a per-task model and then have the next reload drop
@@ -913,6 +925,7 @@ export function createTask(input: {
   repeat?: { times: number | null; completed: number };
   deliver?: 'origin' | 'local' | 'new-topic';
   silent?: boolean;
+  resultDelivery?: ScheduleResultDelivery;
   followActive?: boolean;
   model?: string;
   reasoningEffort?: ScheduleReasoningEffort;
@@ -926,6 +939,7 @@ export function createTask(input: {
   const { owner, ...fields } = input;
   const params = {
     ...fields,
+    resultDelivery: normalizeScheduleResultDelivery(fields.resultDelivery),
     ownerOpenId: owner.kind === 'human' ? owner.openId : undefined,
     ownerUnionId: owner.kind === 'human' ? owner.unionId : undefined,
   };
@@ -943,6 +957,7 @@ export function createTask(input: {
       createdAt: new Date().toISOString(),
       deliver: params.deliver === 'local' ? 'local' : 'origin',
       silent: params.silent === true ? true : undefined,
+      resultDelivery: params.resultDelivery,
       followActive: params.followActive === true ? true : undefined,
       model: params.model?.trim() || undefined,
     };
@@ -1012,6 +1027,7 @@ export function createTask(input: {
       // explicit executionPosition field before reaching the store.
       deliver: params.deliver === 'local' ? 'local' : 'origin',
       silent: params.silent === true ? true : undefined,
+      resultDelivery: params.resultDelivery,
       followActive: params.followActive === true ? true : undefined,
       model: params.model?.trim() || undefined,
       reasoningEffort: params.reasoningEffort,
@@ -1028,10 +1044,13 @@ export function getTask(id: string, appId?: string): ScheduledTask | undefined {
   return stateFor(getFilePath(appId)).tasks.get(id);
 }
 
-export function removeTask(id: string, appId?: string): boolean {
+export function removeTask(id: string, appId?: string, expectedFingerprint?: string): boolean {
   const existed = mutateTasks(working => {
-    const removed = working.delete(id);
-    return { result: removed, changed: removed };
+    const task = working.get(id);
+    if (!task) return { result: false, changed: false };
+    assertScheduleTaskGeneration(task, expectedFingerprint);
+    working.delete(id);
+    return { result: true, changed: true };
   }, appId);
   if (existed) logger.info(`[schedule-store] Removed task ${id}`);
   return existed;
@@ -1041,13 +1060,16 @@ export function updateTask(
   id: string,
   updates: Partial<Pick<ScheduledTask,
     'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
-    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState'
+    | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState' | 'resultDelivery'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
+  expectedFingerprint?: string,
 ): boolean {
   return mutateTasks(working => {
     const task = working.get(id);
     if (!task) return { result: false, changed: false };
+    // mutateTasks holds the cross-process file lock and has just re-read disk.
+    assertScheduleTaskGeneration(task, expectedFingerprint);
     const targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
     const targets = targetUpdate
       ? normalizeScheduleChatTargets({
@@ -1159,10 +1181,12 @@ export function requestRunNow(
   id: string,
   nextRunAt = new Date().toISOString(),
   appId?: string,
+  expectedFingerprint?: string,
 ): { ok: true } | { ok: false; error: 'not_found' | 'already_running' | 'disabled' } {
   return mutateTasks<{ ok: true } | { ok: false; error: 'not_found' | 'already_running' | 'disabled' }>(working => {
     const task = working.get(id);
     if (!task) return { result: { ok: false, error: 'not_found' } as const, changed: false };
+    assertScheduleTaskGeneration(task, expectedFingerprint);
     if (task.lastStatus === 'running') {
       return { result: { ok: false, error: 'already_running' } as const, changed: false };
     }

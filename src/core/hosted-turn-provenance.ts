@@ -209,6 +209,18 @@ export class HostedTurnProvenanceStore {
     };
   }
 
+  /** Platform reference of a captured interaction, bound or not. Registering a
+   * scheduled task names the person's own turn through it. */
+  sourceGrant(sourceRef: string): { turnProof?: string; turnGrantId: string } | null {
+    const entry = this.entries.get(sourceRef);
+    const now = this.now();
+    if (!entry || entry.expiresAtMs <= now) return null;
+    return {
+      ...(entry.claims.exp * 1000 > now ? { turnProof: entry.capture.turnProof } : {}),
+      turnGrantId: entry.capture.turnGrantId,
+    };
+  }
+
   private sourceMessageId(entry: Entry): string {
     return entry.claims.messageId || entry.claims.eventId;
   }

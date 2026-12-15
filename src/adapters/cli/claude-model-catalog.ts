@@ -6,11 +6,12 @@
  *   1. **bot 实际指向的 Anthropic 兼容端点**（`ANTHROPIC_BASE_URL` + token）。
  *      走网关 / 代理（coding-plan、GLM 等）的 bot，可选集合只有网关知道，
  *      `GET /v1/models` 是唯一权威来源 —— 官方目录里那些 id 在这类 bot 上根本跑不到。
- *   2. **有效配置根下 `settings.json` 中的 `modelPicker`**（`options[].model` 与
- *      `replaceBuiltInOptions`）。本地 bridge / 自定义模型列表场景常在这里声明本机
- *      Claude Code 的 `/model` 候选项：当 `replaceBuiltInOptions === true` 且 `options`
- *      非空（且无显式 bot 端点覆盖）时，它就是权威可用模型列表；未开启替换时，
- *      自定义项与端点/官方缓存目录保序合并去重。
+ *   2. **有效配置根下 `settings.json` 中的 `modelPicker` 与 `env.CLAUDE_CODE_MODEL_CAPABILITIES`**。
+ *      本地 bridge / 自定义模型列表场景常在这里声明本机 Claude Code 的 `/model` 候选项：
+ *      当 `modelPicker.replaceBuiltInOptions === true` 且 `options` 非空（且无显式 bot 端点
+ *      覆盖）时，它就是权威可用模型列表；未开启替换时，`modelPicker.options` 与端点/官方
+ *      缓存目录保序合并去重；当 `modelPicker.options` 缺失或为空且端点探测不可用时，兜底
+ *      解析 `env.CLAUDE_CODE_MODEL_CAPABILITIES`（分号分隔的 `model=caps` 条目）。
  *   3. **CLI 自己缓存的签名模型目录**
  *      `<CLAUDE_CONFIG_DIR>/cache/model-catalog/published-*.json`。官方账户没有
  *      base override，`/model` 选择器就是按这份目录渲染的，与用户本机 `claude` 一致。
@@ -210,6 +211,33 @@ export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig 
     models,
     replaceBuiltInOptions: picker.replaceBuiltInOptions === true,
   };
+}
+
+/**
+ * 解析 `settings.json` 中 `env.CLAUDE_CODE_MODEL_CAPABILITIES`（分号分隔的
+ * `model=caps` 条目），按声明顺序提取非空模型 ID 并去重。
+ * 缺失、非字符串或无有效条目时返回 null。
+ *
+ * 上游该变量是「按当前模型匹配的能力覆盖表」：模型键支持结尾 `*` 的前缀匹配
+ * （如 `claude-*=thinking`，单独 `*` 匹配全部）。这类键不是可在下拉中选择的
+ * 具体模型 ID，原样收录会产出 `claude-*` 之类的假选项，因此跳过；全部条目都是
+ * 通配/非法时返回 null，由调用方继续回退磁盘目录。
+ */
+export function parseClaudeModelCapabilities(input: unknown): readonly string[] | null {
+  if (typeof input !== 'string') return null;
+  const models: string[] = [];
+  const seen = new Set<string>();
+  for (const segment of input.split(';')) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const slug = trimmed.slice(0, eqIndex).trim();
+    if (slug === '' || slug.includes('*') || seen.has(slug)) continue;
+    seen.add(slug);
+    models.push(slug);
+  }
+  return models.length > 0 ? models : null;
 }
 
 /**
@@ -498,9 +526,11 @@ export async function detectModelsViaEndpoint(
 /**
  * Claude Code 的模型探测入口：
  * - bot/调用方显式覆盖 `ANTHROPIC_BASE_URL` 时：仅探测该端点（不混入宿主配置或官方缓存）；
- * - 否则读取有效配置根下的 `settings.json` `modelPicker`：
- *   - `replaceBuiltInOptions === true` 且 `options` 非空 → 直接返回自定义列表；
- *   - 否则探测端点 → 磁盘 `published-*.json`，若 `options` 非空则自定义项在前保序合并去重；
+ * - 否则读取有效配置根下的 `settings.json`：
+ *   - `modelPicker.replaceBuiltInOptions === true` 且 `options` 非空 → 直接返回自定义列表；
+ *   - 存在 `modelPicker.options` → 探测端点 → 磁盘 `published-*.json`，自定义项在前保序合并去重；
+ *   - 否则探测端点 → 仅当存在有效端点目标且探测失败/为空时，兜底解析 `env.CLAUDE_CODE_MODEL_CAPABILITIES`
+ *     → 磁盘 `published-*.json`；没有端点目标时跳过 CAPS（它只是能力覆盖表，不能盖掉磁盘目录）；
  * - 都不可用时返回 null（调用方回退静态表）。绝不抛异常。
  */
 export async function detectClaudeModels(
@@ -533,7 +563,7 @@ export async function detectClaudeModels(
     const snapshot = options.claudeSettingsSnapshot ?? (root ? readClaudeSettingsSnapshot(root) : null);
 
     // bot 自己注入了 base URL，说明它指向的是网关：可选集合只有网关知道，
-    // 不能让宿主 settings.json 的 modelPicker 或官方磁盘目录污染网关 bot。
+    // 不能让宿主 settings.json 的 modelPicker、capabilities 或官方磁盘目录污染网关 bot。
     // base URL 仅来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
     const picker = !hasExplicitBaseOverride && snapshot ? snapshot.picker : null;
     if (picker?.replaceBuiltInOptions) return picker.models;
@@ -547,8 +577,8 @@ export async function detectClaudeModels(
     const viaEndpoint = await detectModelsViaEndpoint(endpointEnv, options.fetchImpl);
     if (hasExplicitBaseOverride) return viaEndpoint;
 
-    const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
     if (picker) {
+      const discovered = viaEndpoint ?? (root ? readClaudeModelCatalogFromRoot(root) : null);
       // append 语义（replaceBuiltInOptions=false）：自定义项补充内置候选。
       // 端点与官方缓存都不可用时，以项目维护的静态内置表为基础合并，避免非空
       // 自定义 live 被上层当成完整目录而丢掉内置模型；显式 replace 已在前面短路。
@@ -559,7 +589,24 @@ export async function detectClaudeModels(
       }
       return merged;
     }
-    return discovered;
+
+    if (viaEndpoint) return viaEndpoint;
+
+    // CAPABILITIES 是「按当前模型匹配的能力覆盖表」（模型键还是前缀匹配器），
+    // 不是完整可用目录。只有在有效端点目标确实存在、且 /v1/models 探测已实际
+    // 发起并失败时，才把它当作网关模型的兜底；没有端点目标（官方账户/本机 CLI，
+    // 探测根本不会发起，fetchCalls=0）时绝不能用它盖掉磁盘签名目录——否则用户
+    // 只写一条局部能力覆盖（如 `claude-sonnet-5=-thinking`）就会让其余既有模型
+    // 从下拉里消失。判定条件与 detectModelsViaEndpoint 真正发请求的前置一致
+    // （合法 base + 凭据），避免把「没探测」误当成「探测失败」。
+    if (endpointTarget(endpointEnv) !== null) {
+      const capabilityModels = snapshot
+        ? parseClaudeModelCapabilities(snapshot.env.CLAUDE_CODE_MODEL_CAPABILITIES)
+        : null;
+      if (capabilityModels) return capabilityModels;
+    }
+
+    return root ? readClaudeModelCatalogFromRoot(root) : null;
   } catch {
     return null;
   }

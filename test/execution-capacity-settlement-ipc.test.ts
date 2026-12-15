@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
@@ -24,7 +24,7 @@ const APP = 'settlement_receiver_finalize', SECRET = 'private-settlement-loopbac
 
 describe('receiver exact release/finalize acknowledgement', () => {
   it('fresh authenticated receiver recovery cannot ACK an SQL-released receipt before durable finalization', async () => {
-    dataDir = mkdtempSync(join(tmpdir(), 'settlement-receiver-finalize-'));
+    dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'settlement-receiver-finalize-')));
     registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'claude-code', executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 10 } }); store.init(APP);
     const dag = validateDag({ runId: 'settlement-receiver-old', nodes: [{ id: 'work', type: 'goal', goal: 'one native original input' }] });
     const baseDir = join(dataDir, 'runs'), runDir = join(baseDir, dag.runId), trace = join(dataDir, 'native.ndjson'); mkdirSync(runDir, { recursive: true });

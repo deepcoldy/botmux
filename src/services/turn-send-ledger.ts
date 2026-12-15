@@ -243,6 +243,25 @@ export class TurnSendLedger {
     return join(this.sessionDirectory(key.sessionId), `.final-handoff-${this.id(key)}`);
   }
 
+  private retainedFinalPath(key: TurnSendLedgerKey): string {
+    return join(this.sessionDirectory(key.sessionId), `.retained-final-${this.id(key)}`);
+  }
+
+  /** Pin acceptance evidence until an independent durable destination record
+   * has committed. Written before dispatch, so a partial post-send write never
+   * leaves only an expiring receipt. */
+  retainFinal(key: TurnSendLedgerKey): void {
+    this.ensureSessionDirectory(key);
+    atomicWriteFileSync(this.retainedFinalPath(key), 'v1\n',
+      { mode: 0o600, durable: true, followTargetSymlink: false });
+  }
+
+  releaseRetainedFinal(key: TurnSendLedgerKey): void {
+    try { unlinkSync(this.retainedFinalPath(key)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      logger.warn(`[turn-send-ledger] retaining acceptance receipt after cleanup failure: ${String(error)}`); }
+  }
+
   handoffFenced(key: TurnSendLedgerKey): boolean {
     const path = this.handoffFencePath(key);
     if (!existsSync(path)) return false;
@@ -468,6 +487,7 @@ export class TurnSendLedger {
         await withFileLock(path, async () => {
           if (!existsSync(path)) return;
           const record = this.readPath(path);
+          if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
           if (record.final && record.final.deliveredAtMs <= cutoffMs) {
             // Only a scheduled turn's still-uncertain protected arm needs the
             // ordinary final to preserve delivered precedence. Human turns never

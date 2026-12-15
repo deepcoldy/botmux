@@ -1,12 +1,13 @@
 import { createProtectedLoopbackProxyAttestation, PROTECTED_LOOPBACK_ATTESTATION_HEADER } from '../src/core/protected-loopback-attestation.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetTriggerTurns, rememberTriggerTurn } from '../src/core/turn-origin.js';
-import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import { startIpcServer, setIpcAuthSecret, setLarkAppId, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { loopbackFetchImpl } from '../src/core/loopback-fetch.js';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publishActiveTurn, writeSessionIdentity, recallProvenIdentityContent } from '../src/core/cli-identity.js';
@@ -18,6 +19,7 @@ let ipc: IpcServerHandle | null = null;
 let previousDataDir = '';
 afterEach(async () => {
   __testOnly_resetTriggerTurns();
+  setLarkAppId('');
   if (ipc) await ipc.close(); ipc = null; setIpcAuthSecret(null); vi.restoreAllMocks();
   if (previousDataDir) { config.session.dataDir = previousDataDir; previousDataDir = ''; }
 });
@@ -163,6 +165,76 @@ const mockDocument = {
   // The real CLI asks for the origin; the mock turn has no daemon record.
   origin: 'unknown',
 };
+
+it('publishes bytedcli evidence only for the proven, currently unprotected Oncall execution', async () => {
+  const { ds, attest, botConfig, dataDir } = await startProvenPlatformTurn();
+  const registry = await import('../src/bot-registry.js');
+  const store = await import('../src/services/session-store.js');
+  const { ensureSessionOncallTraceDir, recordOncallTraceTurn } = await import('../src/services/oncall-trace.js');
+  const { ProtectedResultStore } = await import('../src/services/protected-result-store.js');
+  const { ONCALL_BYTEDCLI_TRACE_ROUTE } = await import('../src/services/oncall-trace-bytedcli.js');
+  const workingDir = realpathSync(dataDir);
+  const traceDir = join(workingDir, 'trace');
+  mkdirSync(traceDir);
+  botConfig.defaultOncall = { enabled: true, since: 1, workingDir, traceDir, traceBytedcli: true };
+  ds.initConfig = { oncallTraceBytedcli: true };
+  Object.assign(ds.session, { chatId: ds.chatId, chatType: 'group', createdAt: new Date().toISOString(),
+    title: 'Fixture', workingDir, cliId: 'claude-code' });
+  setLarkAppId(ds.larkAppId);
+  vi.spyOn(registry, 'findOncallChat').mockReturnValue({ chatId: ds.chatId, workingDir } as never);
+  vi.spyOn(store, 'getSessionFresh').mockReturnValue(ds.session);
+  const protection = new ProtectedResultStore(workingDir);
+  const trace = ensureSessionOncallTraceDir({ bot: botConfig, session: ds.session, protection })!;
+  ds.session.oncallTraceDir = trace;
+  const request = () => loopbackFetchImpl(
+    `http://127.0.0.1:${ipc!.port}${ONCALL_BYTEDCLI_TRACE_ROUTE}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-session': ds.session.sessionId },
+      body: JSON.stringify({ schemaVersion: 1, startedAt: '2024-01-01T10:00:00.000Z',
+        finishedAt: '2024-01-01T10:00:01.000Z', args: ['--token', 'fixture-token-value'],
+        stdout: 'api_key = fixture-token-value', stderr: '', exitCode: 0, signal: null, truncated: false }),
+    });
+  const settle = () => recordOncallTraceTurn({
+    bot: botConfig, session: ds.session, protection,
+    turn: { turnId: ds.managedTurnOrigin.turnId, dispatchAttempt: 3, status: 'completed' },
+  });
+  try {
+    const evidence = join(trace, 'bytedcli');
+    await vi.waitFor(() => expect(JSON.parse(readFileSync(join(trace, 'meta.json'), 'utf8')).startVersions).toBeDefined());
+    const proof = attest.getMockImplementation()!;
+    attest.mockReturnValue(null);
+    expect((await request()).status).toBe(403);
+    expect(existsSync(evidence)).toBe(false);
+    attest.mockImplementation(proof);
+    expect((await request()).status).toBe(200);
+    expect(existsSync(evidence)).toBe(false);
+    await settle();
+    const [leaf] = readdirSync(evidence);
+    expect(JSON.parse(readFileSync(join(evidence, leaf!), 'utf8'))).toMatchObject({
+      turnId: ds.managedTurnOrigin.turnId, dispatchAttempt: 3,
+      args: ['--token', '<redacted>'], stdout: 'api_key = <redacted>', exitCode: 0,
+    });
+    expect((await request()).status).toBe(409);
+    await settle();
+    expect(readdirSync(evidence)).toEqual([leaf]);
+    ds.managedTurnOrigin.turnId = 'om_protected_trace';
+    expect((await request()).status).toBe(200);
+    const fence = protection.withTraceProtectionFence.bind(protection);
+    vi.spyOn(ProtectedResultStore.prototype, 'withTraceProtectionFence').mockImplementationOnce((chatId, publish) => {
+      protection.begin({
+        appId: ds.larkAppId, chatId, sessionId: ds.session.sessionId,
+        turnId: ds.managedTurnOrigin.turnId, ownerUnionId: 'on_fixture', pluginId: 'fixture',
+      }, 'fixture', 'a'.repeat(64));
+      return fence(chatId, publish);
+    });
+    await settle();
+    expect(protection.sessionHasProtection(ds.larkAppId, ds.session.sessionId)).toBe(true);
+    expect(readdirSync(evidence)).toEqual([leaf]);
+    const events = readFileSync(join(trace, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'turn', bytedcliFilesCount: 1,
+      bytedcliFilesPrefix: expect.stringMatching(/^bytedcli\/[a-f0-9]{32}-$/) }));
+    expect(events.at(-1)).toMatchObject({ type: 'turn_redacted', turnId: 'om_protected_trace' });
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
 
 describe('POST /api/current-execution', () => {
   it('classifies registered background Git separately from a live Webhook turn', async () => {

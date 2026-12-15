@@ -370,6 +370,25 @@ describe('resolveOneShotCommand (PR review: full buildWrappedLaunch parity)', ()
       argv: ['/custom/bin/atomcode', '--ephemeral', '--no-tools', '--no-telemetry', '--dev', '-p'],
     });
   });
+
+  it('supports opencode2, codebuddy, and codex-app in ONE_SHOT_ARGV', () => {
+    expect(ONE_SHOT_ARGV.opencode2).toEqual(['opencode2', 'run']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/opencode2' }, ONE_SHOT_ARGV.opencode2)).toEqual({
+      argv: ['/custom/bin/opencode2', 'run'],
+    });
+
+    const codebuddyArgv = ONE_SHOT_ARGV.codebuddy;
+    expect(codebuddyArgv).toEqual(['codebuddy', '-p', '--tools', '', '--']);
+    expect(codebuddyArgv.at(-1)).toBe('--');
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codebuddy' }, codebuddyArgv)).toEqual({
+      argv: ['/custom/bin/codebuddy', '-p', '--tools', '', '--'],
+    });
+
+    expect(ONE_SHOT_ARGV['codex-app']).toEqual(['codex', 'exec', '--skip-git-repo-check']);
+    expect(resolveOneShotCommand({ cliPathOverride: '/custom/bin/codex' }, ONE_SHOT_ARGV['codex-app'])).toEqual({
+      argv: ['/custom/bin/codex', 'exec', '--skip-git-repo-check'],
+    });
+  });
 });
 
 describe('buildTitlePrompt', () => {
@@ -466,6 +485,24 @@ describe('oneShotTitleAllowed (/g auto title runs on the host)', () => {
     expect(oneShotTitleAllowed({ cliId: 'claude-code', sandbox: 'off', credentialsSourceDir: '/acc/b' })).toBe(false);
     expect(oneShotTitleAllowed({ cliId: 'claude-code', credentialsSourceDir: 'rel/b' })).toBe(false);
     expect(oneShotTitleAllowed({ cliId: 'claude-code', credentialsSourceDir: '  ' })).toBe(true);
+  });
+
+  it('disables the host one-shot title when a runtime plugin is the execution layer', () => {
+    const prev = process.env.BOTMUX_RUNTIME_PLUGIN;
+    delete process.env.BOTMUX_RUNTIME_PLUGIN;
+    try {
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = '/opt/hooks/sandbox.mjs';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(false);
+      // Blank/whitespace and "off" resolve to disabled.
+      process.env.BOTMUX_RUNTIME_PLUGIN = '   ';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+      process.env.BOTMUX_RUNTIME_PLUGIN = 'off';
+      expect(oneShotTitleAllowed({ cliId: 'codex', sandbox: 'off' })).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.BOTMUX_RUNTIME_PLUGIN;
+      else process.env.BOTMUX_RUNTIME_PLUGIN = prev;
+    }
   });
 
   it('refuses on a host with mandatory device-credential isolation', () => {

@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
@@ -93,6 +94,7 @@ export interface LocalBotRecord {
 
 /** JSON object written to bots.json. No app secret and no Feishu owner. */
 export function buildLocalBotRecord(draft: LocalBotDraft): LocalBotRecord {
+  if (isTMatesSelection(draft.cliId, draft.wrapperCli)) throw new Error('TMates requires a Feishu/Lark bot.');
   const displayName = draft.displayName?.trim() || undefined;
   const larkAppId = allocateLocalBotId(displayName ?? draft.name, draft.existingIds);
   const record: LocalBotRecord = {
@@ -200,7 +202,7 @@ export async function findInvalidFleetCredentials(
         normalizeBrand(opts.brandOf(bot)),
         typeof bot.openApiBaseUrl === 'string' ? bot.openApiBaseUrl : undefined,
       ).openApi;
-      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin)) {
+      if (isUnsupportedClientAssertionBaseCombo(!!assertionConfig, effectiveOpenApiOrigin, Boolean(assertionConfig?.oauthBaseUrl))) {
         invalid.push({ appId: rawAppId.trim(), reason: CLIENT_ASSERTION_CUSTOM_BASE_UNSUPPORTED_MESSAGE });
         continue;
       }

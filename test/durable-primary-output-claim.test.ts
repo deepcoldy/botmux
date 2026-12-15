@@ -178,6 +178,35 @@ describe('durable primary output claim', () => {
     })).toMatchObject({ messageId: scheduledTurn });
   });
 
+  it.each(['top-level', 'new-topic', 'task'] as const)('admits personal %s output only for its exact task and turn', position => {
+    const chatId = position === 'new-topic'
+      ? 'schedule-private:a1b2c3d4:00000000-0000-4000-8000-000000000000'
+      : 'schedule-private:a1b2c3d4';
+    const ds = daemonSession();
+    ds.chatId = chatId;
+    ds.session.chatId = chatId;
+    const record = authority({ task: task({ chatId: 'schedule-private', executionPosition: position,
+      resultDelivery: { users: ['ou_recipient'], chats: [] } }) });
+    const input = { current: undefined, turnId: scheduledTurn, daemonSession: ds, authority: record };
+    expect(resolveDurablePrimaryOutputClaim(input)).toMatchObject({
+      messageId: scheduledTurn, partitionKey: `lark-message-routing:cli_test:${chatId}`,
+    });
+    ds.managedTurnOrigin = undefined;
+    expect(() => resolveDurablePrimaryOutputClaim(input)).toThrow(DurableScheduledOutputUnauthorizedError);
+    expect(resolveDurablePrimaryOutputClaim({ ...input, frozenScheduledTurnId: scheduledTurn }))
+      .toMatchObject({ messageId: scheduledTurn });
+    for (const invalidChat of ['schedule-private', 'schedule-private:other',
+      'schedule-private:a1b2c3d4:00000000-0000-4000-8000-000000000001']) {
+      ds.chatId = invalidChat;
+      expect(() => resolveDurablePrimaryOutputClaim({ ...input, frozenScheduledTurnId: scheduledTurn }))
+        .toThrow(DurableScheduledOutputUnauthorizedError);
+    }
+    ds.chatId = chatId;
+    record.state = 'paused';
+    expect(() => resolveDurablePrimaryOutputClaim({ ...input, frozenScheduledTurnId: scheduledTurn }))
+      .toThrow(DurableScheduledOutputUnauthorizedError);
+  });
+
   it('requires exact predecessor proof before replacing a foreign closed Session', () => {
     const closed = current('om_input', { sessionId: 'closed-session', status: 'closed' });
     expect(() => resolveDurablePrimaryOutputClaim({

@@ -28,7 +28,7 @@ function makeCli(): CliAdapter {
 
 describe('IdleDetector program status', () => {
   beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
   it('keeps heuristics until the first accepted report', () => {
     const detector = new IdleDetector(makeCli());
@@ -403,6 +403,339 @@ describe('IdleDetector program status', () => {
     detector.dispose();
   });
 
+  it('keeps the armed hold when a later defer-less write follows', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  // Real worker order for every queued item: beginCliWriteCycle() runs
+  // reset({ inputCycle: true }) immediately before the literal-write hook that
+  // calls noteClaudePtyWrite. The second, defer-less (type-ahead) write must
+  // inherit the guard across that reset rather than find it already cleared.
+  it('inherits the hold across the per-write input-cycle reset before a defer-less write', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true }); // item B: beginCliWriteCycle
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);    // B arms the hold
+    detector.reset({ inputCycle: true }); // item C: beginCliWriteCycle clears it
+    detector.noteClaudePtyWrite();        // C is a defer-less type-ahead write
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  it('does not carry the hold past a terminal that arrives before the next write adopts it', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true });
+    // The predecessor terminal settles the old cycle before C's write hook.
+    detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    // The stale carry must not be adopted by a later defer-less write.
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'later terminal' });
+    expect(defer).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  // Production topology: flushPending calls beginCliWriteCycle() at flush entry
+  // and again immediately before the item's literal-write hook, so one write
+  // sees two inputCycle resets before noteClaudePtyWrite. The carry must survive
+  // both; reset count alone cannot mark it stale.
+  it('inherits the hold across the flush-entry and per-item double reset', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true }); // B
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer); // B arms
+    detector.reset({ inputCycle: true }); // C flush entry (worker.ts flushPending)
+    detector.reset({ inputCycle: true }); // C per-item (worker.ts item loop)
+    detector.noteClaudePtyWrite(); // C defer-less type-ahead
+    detector.observeProgramStatus({ state: 'done', msg: 'predecessor' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
+  // A write refused after its resets but before the write hook leaves no note
+  // to adopt the carry; the next root terminal settles the old cycle normally
+  // instead of consulting the old defer.
+  it('publishes when a terminal arrives after double reset with no adopting write', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.reset({ inputCycle: true }); // flush entry
+    detector.reset({ inputCycle: true }); // per-item, then the write is refused
+    detector.observeProgramStatus({ state: 'done', msg: 'old predecessor' });
+    expect(defer).not.toHaveBeenCalled();
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // A folded terminal that exists before the two production resets must keep
+  // its root record through BOTH resets (the second sees the guard in the
+  // carry slot), so the watchdog release still has a terminal to publish.
+  it('keeps the folded root record across both resets and publishes at the watchdog bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // C flush entry
+    detector.reset({ inputCycle: true }); // C per-item
+    detector.noteClaudePtyWrite(); // C adopts the carry
+    vi.advanceTimersByTime(1000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // If the write is refused before its note and no new OSC arrives, the
+  // carried guard still has to fail open at the original monotonic deadline;
+  // the pending state must keep a live watchdog instead of suppressing forever.
+  it('fail-opens an unadopted pending carry at the watchdog bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // write refused before note
+    vi.advanceTimersByTime(1000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // A defer-bearing replacement write that discards a folded carry but cannot
+  // arm a fresh hold (root already terminal) must not leave the preserved root
+  // terminal as an orphan blocking the empty-table authority fallback. The
+  // 15s fallback exits authority and the 2s quiescence then publishes screen idle.
+  it('restores the bounded fallback when a defer-bearing write drops a folded carry', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // folded
+    detector.reset({ inputCycle: true }); // preserves folded root; no empty fallback
+    detector.noteClaudePtyWrite(() => true); // new defer drops carry; root terminal
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000); // 15s authority fallback + 2s quiescence
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
+  // A production-faithful defer gate calls reset() (no inputCycle) on each
+  // guarded terminal. On the second folded terminal that reset temporarily
+  // empties the table and arms the 15s authority fallback; the fold must cancel
+  // it so the fallback cannot tear the guard down before the hold watchdog.
+  it('cancels the authority fallback when a terminal is folded under a live hold', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '60000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    const defer = vi.fn(() => { detector.reset(); return true; });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'v1' });
+    detector.observeProgramStatus({ state: 'done', msg: 'v2 revised' }); // folds again
+    vi.advanceTimersByTime(15_000); // would be the authority fallback bound
+    expect(detector.programStatusActive()).toBe(true);
+    detector.observeProgramStatus({ state: 'idle' }); // late predecessor terminal
+    expect(idle).not.toHaveBeenCalledWith('program-status');
+    detector.dispose();
+  });
+
+  // When a defer-bearing replacement drops a folded carry while a busy child
+  // remains, the retained root terminal must survive until the child closes so
+  // the child closure publishes it; deleting the root strands authority.
+  it('keeps the folded root for child closure when a replacement drops the carry', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'predecessor root' }); // fold
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true); // replacement drops carry; child busy
+    detector.observeProgramStatus({ state: 'done', id: 'agent/1' }); // child drains
+    detector.feed('ready ❯');
+    vi.advanceTimersByTime(30_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // Retaining a busy blocked child for later drain must keep its cached block
+  // DTO; releasing the carry must recompute info rather than wipe it.
+  it('keeps the blocked child DTO when a replacement drops the carry', () => {
+    const detector = new IdleDetector(makeCli());
+    detector.observeProgramStatus({ state: 'blocked', id: 'q/1', kind: 'question', msg: 'Which?' });
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done' }); // fold with blocked child busy
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true); // replacement drops carry
+    expect(detector.programStatusBlock()).toEqual({ kind: 'question', msg: 'Which?' });
+    detector.dispose();
+  });
+
+  // A plain reset() (the production defer gate calls reset() with no argument)
+  // after a fold must also preserve the folded root: otherwise the empty table
+  // arms the 15s fallback and publishes screen idle around 17s, before the
+  // longer hold watchdog (20s here) can bound the release.
+  it('does not let a post-fold plain reset release the guard before the watchdog (active)', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '20000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded, active hold
+    detector.reset(); // plain reset after fold
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.programStatusActive()).toBe(true);
+    vi.advanceTimersByTime(3_000); // reach the original 20s watchdog bound
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // Same guarantee when the folded guard is already in the carry slot.
+  it('does not let a post-fold plain reset release the guard before the watchdog (carry)', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '20000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset({ inputCycle: true }); // -> carry
+    detector.reset(); // plain reset while pending
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).not.toHaveBeenCalled();
+    expect(detector.programStatusActive()).toBe(true);
+    vi.advanceTimersByTime(3_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // After a post-fold plain reset preserves the root, an explicit
+  // releasePredecessorHold() must still hand the terminal back to a bounded
+  // release path instead of clearing the guard/timer and stranding authority.
+  it('re-drives the preserved terminal via fallback on explicit release (active)', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset(); // plain reset preserves root
+    detector.releasePredecessorHold();
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000); // 15s fallback + 2s quiescence
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
+  it('re-drives the preserved terminal via fallback on explicit release (carry)', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A' }); // folded
+    detector.reset({ inputCycle: true }); // -> carry
+    detector.reset(); // plain reset while pending
+    detector.releasePredecessorHold();
+    detector.feed('prompt redraw ❯');
+    vi.advanceTimersByTime(17_000);
+    expect(idle).toHaveBeenCalledExactlyOnceWith('screen');
+    detector.dispose();
+  });
+
+  // A root busy report that arrives while a FOLDED guard is sitting in the
+  // reset carry (before the next write adopts it) is the successor turn's own
+  // start evidence and must invalidate the stale folded carry. Otherwise the
+  // adoption re-folds the successor's terminal and delays its idle edge.
+  it('invalidates a folded carry when successor root busy arrives before adoption', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer);
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor A' }); // fold
+    detector.reset({ inputCycle: true }); // folded hold -> carry
+    detector.observeProgramStatus({ state: 'working', msg: 'Successor B start' });
+    detector.noteClaudePtyWrite(); // defer-less write adopts... nothing stale
+    detector.observeProgramStatus({ state: 'done', msg: 'Successor B done' });
+    expect(defer).toHaveBeenCalledOnce(); // only the original fold consulted it
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // A non-folded carry must survive a root busy re-report: that working may
+  // still be the predecessor wrapping up before its first terminal.
+  it('keeps a non-folded carry across a root busy report before adoption', () => {
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    const defer = vi.fn(() => true);
+    detector.noteClaudePtyWrite(defer); // folded=false
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', msg: 'predecessor still working' });
+    detector.noteClaudePtyWrite();
+    detector.observeProgramStatus({ state: 'done', msg: 'Predecessor late' });
+    expect(defer).toHaveBeenCalledOnce();
+    expect(idle).not.toHaveBeenCalled();
+    detector.dispose();
+  });
+
   it('keeps the hold when defer re-arms a fresh predecessor guard re-entrantly', () => {
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
@@ -493,6 +826,7 @@ describe('IdleDetector program status', () => {
   });
 
   it('watchdog releases a folded hold and re-drives the terminal after the bound', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
     detector.onIdle(idle);
@@ -501,12 +835,13 @@ describe('IdleDetector program status', () => {
     detector.noteClaudePtyWrite(() => true);
     detector.observeProgramStatus({ state: 'done', msg: 'A' });
     expect(idle).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(1000);
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
     detector.dispose();
   });
 
   it('watchdog clears the hold while busy so a later child closure publishes', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
     const detector = new IdleDetector(makeCli());
     const idle = vi.fn();
     detector.onIdle(idle);
@@ -516,10 +851,51 @@ describe('IdleDetector program status', () => {
     detector.observeProgramStatus({ state: 'working', id: 'agent/1' });
     detector.observeProgramStatus({ state: 'done', msg: 'A root' });
     expect(idle).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(1000);
     // Watchdog fires while the child is still busy: no publish, hold released.
     expect(idle).not.toHaveBeenCalled();
     detector.observeProgramStatus({ state: 'done', id: 'agent/1' });
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  it('keeps the original watchdog deadline when the hold is carried across a cycle reset', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    vi.advanceTimersByTime(300);
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(); // adopt the carry with 700ms left
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    vi.advanceTimersByTime(699); // t=999 from the first arm
+    expect(idle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1); // t=1000: original bound, not a fresh full window
+    expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
+    detector.dispose();
+  });
+
+  // The watchdog tracks a monotonic deadline, so a backward wall-clock step
+  // (Date/setSystemTime) must not extend its relative bound. The carry re-arms
+  // the remaining monotonic span at adoption.
+  it('keeps the relative watchdog bound across a wall-clock rollback while carried', () => {
+    vi.stubEnv('BOTMUX_TEST_PREDECESSOR_HOLD_MS', '1000');
+    vi.setSystemTime(1_000_000);
+    const detector = new IdleDetector(makeCli());
+    const idle = vi.fn();
+    detector.onIdle(idle);
+    detector.observeProgramStatus({ state: 'working' });
+    detector.reset({ inputCycle: true });
+    detector.noteClaudePtyWrite(() => true);
+    detector.observeProgramStatus({ state: 'done', msg: 'A root' });
+    vi.advanceTimersByTime(200);
+    detector.reset({ inputCycle: true });
+    vi.setSystemTime(400_000); // wall clock steps back 600s; monotonic clock stays at 200
+    detector.noteClaudePtyWrite(); // adopt and re-arm the ~800ms monotonic remainder
+    vi.advanceTimersByTime(800); // total relative elapsed since arm = 1000ms
     expect(idle).toHaveBeenCalledExactlyOnceWith('program-status');
     detector.dispose();
   });

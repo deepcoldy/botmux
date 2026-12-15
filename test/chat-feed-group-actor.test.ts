@@ -2,12 +2,24 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { loadBotConfigs, registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import {
+  HOSTED_APP_ID, HOSTED_BOT_ID, HOSTED_GENERATION, HOSTED_HBT, HOSTED_INCARNATION,
+  startMockStack, type MockStack,
+} from './helpers/hosted-edge-mock.js';
 import { setChatFeedGroup } from '../src/services/chat-feed-groups.js';
 import { join } from 'node:path';
 
 let root: string | undefined;
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); if (root) rmSync(root, { recursive: true, force: true }); });
+let stack: MockStack | undefined;
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  __testOnly_resetBotRegistry();
+  if (stack) await stack.stop();
+  stack = undefined;
+  if (root) rmSync(root, { recursive: true, force: true });
+});
 
 it('refuses a sender without personal authorization even when an old per-app token exists', async () => {
   root = mkdtempSync(join(tmpdir(), 'chat-label-actor-'));
@@ -133,4 +145,55 @@ it('forwards the explicit scope on the sender path: switch and close never touch
     '/open-apis/im/v1/groups/ofg_p0/batch_remove_item',
     '/open-apis/im/v1/groups/ofg_backlog/batch_remove_item',
   ]);
+});
+
+
+it('refreshes a hosted sender token before applying a scoped session feed-group tag', async () => {
+  root = mkdtempSync(join(tmpdir(), 'chat-label-hosted-'));
+  stack = await startMockStack();
+  const data = join(homedir(), '.botmux', 'data');
+  mkdirSync(data, { recursive: true });
+  const credentialRef = join(root, 'hosted.json');
+  writeFileSync(credentialRef, JSON.stringify({
+    hbt: HOSTED_HBT, hostedBotId: HOSTED_BOT_ID,
+    generation: HOSTED_GENERATION, incarnation: HOSTED_INCARNATION,
+  }), { mode: 0o600 });
+  const bots = join(root, 'bots.json');
+  vi.stubEnv('BOTS_CONFIG', bots);
+  vi.stubEnv('NODE_ENV', 'test');
+  vi.stubEnv('BOTMUX_HOSTED_ALLOW_LOOPBACK_HTTP', '1');
+  writeFileSync(bots, JSON.stringify([{
+    larkAppId: HOSTED_APP_ID, cliId: 'antigravity', allowedUsers: ['ou_operator'],
+    larkTransport: { mode: 'hosted', platformUrl: stack.edgeBase, credentialRef, hostedBotId: HOSTED_BOT_ID },
+  }]));
+  writeFileSync(join(data, `user-token-${HOSTED_APP_ID}-ou_operator.json`), JSON.stringify({
+    access_token: 'expired-operator-token', refresh_token: 'legacy-refresh-token', token_type: 'Bearer',
+    expires_at: '2020-01-01T00:00:00.000Z', refresh_expires_at: '2099-01-01T00:00:00.000Z',
+    scope: 'im:feed_group_v1:read im:feed_group_v1:write',
+    appId: HOSTED_APP_ID, brand: 'feishu', openId: 'ou_operator',
+  }), { mode: 0o600 });
+  stack.controls.oauthResponder = () => ({ body: {
+    access_token: 'hosted-session-tag-access', refresh_token: 'next-refresh-token', token_type: 'Bearer',
+    expires_in: 3600, refresh_token_expires_in: 7200,
+    scope: 'im:feed_group_v1:read im:feed_group_v1:write',
+  } });
+  loadBotConfigs().forEach(registerBot);
+
+  const directAuthorizations: Array<string | null> = [];
+  vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+    directAuthorizations.push(new Headers(init?.headers).get('authorization'));
+    if ((init?.method ?? 'GET') === 'GET') {
+      return Response.json({ code: 0, data: { groups: [
+        { group_id: 'ofg_p0', name: 'P0', type: 'normal' },
+      ], has_more: false } });
+    }
+    return Response.json({ code: 0, data: {} });
+  }));
+  await expect(setChatFeedGroup(HOSTED_APP_ID, 'oc_current', 'ou_operator', 'P0', undefined, ['P0']))
+    .resolves.toEqual({ ok: true, chatId: 'oc_current', label: 'P0' });
+
+  const refresh = stack.requests.find(request => request.path.endsWith('/lark-oauth/refresh'));
+  expect(refresh).toBeDefined();
+  expect(JSON.parse(refresh!.bodyText!)).toEqual({ refreshToken: 'legacy-refresh-token' });
+  expect(directAuthorizations).toEqual(['Bearer hosted-session-tag-access', 'Bearer hosted-session-tag-access']);
 });

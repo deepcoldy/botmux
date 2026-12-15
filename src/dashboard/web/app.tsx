@@ -32,6 +32,7 @@ import {
 import { maybeReloadBrowserForStaleRouteChunk } from './stale-chunk-reload.js';
 import { buildBotCards, loadGroupsSnapshot } from './overview.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardingDialog, OPEN_BOT_ONBOARDING_EVENT, openBotOnboarding } from './bot-onboarding.js';
+import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
 import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
@@ -59,7 +60,8 @@ import {
 import { dashboardLoginHref } from './auth-login.js';
 import { classifyFetchUnauthorized } from './fetch-auth-guard.js';
 import { ToastStack, toast } from './toast.js';
-import { createHashChangeHandler } from './leave-guard.js';
+import { createHashChangeHandler, navigateToHash, shouldForceSameRouteRemount } from './leave-guard.js';
+import { isPageErrorActive } from './page-error-state.js';
 import { ConfirmModalRoot } from './confirm-modal.js';
 import {
   NO_WORKBENCH_CAPABILITIES,
@@ -310,6 +312,26 @@ function renderNavAnchor(item: NavItem): React.JSX.Element {
       data-route={item.id}
       className={[navClassName(item), item.plugin ? 'sidebar-plugin-item' : ''].filter(Boolean).join(' ') || undefined}
       title={item.plugin ? labelOf(item) : undefined}
+      onClick={event => {
+        // 停在当前页再点同一菜单项时浏览器不触发 hashchange，壳层不会重新挂载——
+        // 页面一旦异常空白，重复点击同一导航永远恢复不了（#5110）。这里把同路由
+        // 左键点击显式转成一次重挂（仍走过未保存改动的离开确认）。中键/⌘/Ctrl
+        // 等保留浏览器「新开标签页」的默认行为。
+        if (shouldForceSameRouteRemount({
+          defaultPrevented: event.defaultPrevented,
+          button: event.button,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          currentHash: location.hash,
+          href: item.href,
+          pageErrorActive: isPageErrorActive(),
+        })) {
+          event.preventDefault();
+          navigateToHash(item.href);
+        }
+      }}
     >
       {icon(item.icon)}
       <span className="sidebar-nav-label">{labelOf(item)}</span>
@@ -2032,7 +2054,18 @@ function renderAuthRequiredPage(host: HTMLElement): void {
     '</section>';
 }
 
+function consumeRevertDirectDeepLink(): void {
+  const normalized = normalizeRevertDirectLocation(location.search, location.hash);
+  if (!normalized) return;
+  history.replaceState(
+    history.state,
+    '',
+    `${location.pathname}${normalized.search}${normalized.hash}`,
+  );
+}
+
 async function route(): Promise<void> {
+  consumeRevertDirectDeepLink();
   const seq = beginDashboardRoute(routeState);
   const hash = location.hash || '#/';
   activeHash = hash;
@@ -2119,6 +2152,9 @@ void (async () => {
   if (canonicalClientShellUrl) {
     window.history.replaceState(window.history.state, '', canonicalClientShellUrl);
   }
+  // Preserve the one-shot target in the hash before auth redirects, whose
+  // return URL deliberately carries the hash rather than arbitrary search flags.
+  consumeRevertDirectDeepLink();
   ui.init();
   applyShellLocaleFromHash();
   const host = document.getElementById('app-root');

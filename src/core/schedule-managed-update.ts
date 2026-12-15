@@ -1,4 +1,5 @@
 import { updateTaskWithOptionalPrecondition } from './schedule-precondition-config.js';
+import { normalizeScheduleResultDelivery, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { previewTaskCalendar } from '../services/work-calendar.js';
 import { logger } from '../utils/logger.js';
 import type { CalendarDayType } from '../services/work-calendar.js';
@@ -19,6 +20,7 @@ export interface ManagedScheduleUpdate {
   calendar?: string | null;
   calendarDayType?: CalendarDayType;
   silent?: boolean;
+  resultDelivery?: ScheduleResultDelivery | null;
   /** Set (object) or clear (null) the message trigger. */
   messageTrigger?: MessageTriggerInput | null;
 }
@@ -33,6 +35,7 @@ export interface ManagedScheduleUpdateReceipt {
   calendar?: string;
   nextEligibleRunAt?: string | null;
   silent: boolean;
+  resultDelivery: ScheduleResultDelivery | null;
   /** Always present from a daemon that understands message triggers; `null`
    *  = none. Its absence tells the CLI the daemon predates the feature. */
   messageTrigger: ScheduleMessageTrigger | null;
@@ -50,6 +53,12 @@ export function readManagedScheduleUpdate(
   const hasSchedule = typeof body.schedule === 'string' && body.schedule.trim().length > 0;
   const hasCalendar = body.calendar !== undefined || body.calendarDayType !== undefined;
   const hasSilent = body.silent !== undefined;
+  const hasResultDelivery = body.resultDelivery !== undefined;
+  let resultDelivery: ScheduleResultDelivery | null | undefined;
+  if (hasResultDelivery) {
+    try { resultDelivery = normalizeScheduleResultDelivery(body.resultDelivery) ?? null; }
+    catch { return { ok: false, error: 'invalid_schedule_result_delivery' }; }
+  }
   if (body.prompt !== undefined && !hasPrompt) return { ok: false, error: 'invalid_schedule_prompt' };
   if (body.schedule !== undefined
     && (!hasSchedule || Array.from(body.schedule as string).length > MAX_SCHEDULE_CHARS)) {
@@ -64,7 +73,7 @@ export function readManagedScheduleUpdate(
   } else if (hasMessageTrigger) {
     messageTrigger = null;
   }
-  if (!hasPrompt && !hasSchedule && !hasCalendar && !hasSilent && !hasMessageTrigger) {
+  if (!hasPrompt && !hasSchedule && !hasCalendar && !hasSilent && !hasMessageTrigger && !hasResultDelivery) {
     return { ok: false, error: 'invalid_schedule_update' };
   }
   if (body.calendar !== undefined && body.calendar !== null && typeof body.calendar !== 'string') {
@@ -86,6 +95,7 @@ export function readManagedScheduleUpdate(
       ...(body.calendar !== undefined ? { calendar: body.calendar as string | null } : {}),
       ...(body.calendarDayType !== undefined ? { calendarDayType: body.calendarDayType as CalendarDayType } : {}),
       ...(hasSilent ? { silent: body.silent as boolean } : {}),
+      ...(resultDelivery !== undefined ? { resultDelivery } : {}),
       ...(messageTrigger !== undefined ? { messageTrigger } : {}),
     },
   };
@@ -102,6 +112,7 @@ function receiptFor(task: ScheduledTask, appId: string): ManagedScheduleUpdateRe
     ...(task.calendar !== undefined ? { calendar: task.calendar } : {}),
     ...(calendar ? { nextEligibleRunAt: calendar.nextEligibleRunAt } : {}),
     silent: task.silent === true,
+    resultDelivery: task.resultDelivery ?? null,
     messageTrigger: task.messageTrigger ?? null,
   };
 }

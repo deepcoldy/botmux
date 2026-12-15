@@ -5,7 +5,7 @@
  *
  * Run: pnpm vitest run test/bot-config-store.test.ts
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -471,6 +471,28 @@ describe('bot-config store', () => {
     }
   });
 
+  it.each([
+    ['sandbox', { sandbox: 'oncall' }],
+    ['credential source', { credentialsSourceDir: '/accounts/b' }],
+    ['legacy credential source without cliId', { cliId: undefined, credentialsSourceDir: '/accounts/b' }],
+  ])('shows and persists the isolated recap opt-in through /config (%s)', async (_name, isolation) => {
+    const { registry, store } = await loaded(isolation);
+    const spec = store.findConfigField('replyCardRecap')!;
+    const shown = () => store.getConfigCardData('app_default', [])?.booleans
+      .find((row: { key: string; on: boolean }) => row.key === 'replyCardRecap')?.on;
+    expect(shown()).toBe(false);
+
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(true);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(true);
+    expect(shown()).toBe(true);
+
+    expect(await store.applyConfigField('app_default', spec, false)).toMatchObject({ ok: true });
+    expect(readConfig().replyCardRecap).toBe(false);
+    expect(registry.getBot('app_default').config.replyCardRecap).toBe(false);
+    expect(shown()).toBe(false);
+  });
+
   it('checks a picker model snapshot inside the file lock before writing effort', async () => {
     const { registry, store } = await loaded({ model: 'opus' });
     const { withFileLock } = await import('../src/utils/file-lock.js');
@@ -723,6 +745,35 @@ describe('bot-config store', () => {
     // A fresh reload accepts the next generation instead of running one
     // family's binary under the other family's interaction contract.
     expect(() => registry.loadBotConfigs()).not.toThrow();
+  });
+
+  it('publishes the complete CLI selection to a registry replaced during rename', async () => {
+    const runtime = { id: 'vendor-codex', executable: '/opt/bin/vendor-codex' } as const;
+    const { registry, store } = await loaded({
+      cliId: 'codex', cliRuntime: { ...runtime, update: { provider: 'none' } }, cliPathOverride: runtime.executable,
+    });
+    const oldConfig = registry.getBot('app_default').config;
+    const actualRename = fsp.rename;
+    let replacedByReload = false;
+    const renameSpy = vi.spyOn(fsp, 'rename').mockImplementation(async (oldPath, newPath) => {
+      if (!replacedByReload && String(newPath) === configPath) {
+        registry.loadBotConfigs().forEach((cfg: any) => registry.registerBot(cfg));
+        replacedByReload = registry.getBot('app_default').config !== oldConfig;
+      }
+      return actualRename(oldPath, newPath);
+    });
+    try {
+      expect(await store.applyConfigField('app_default', store.findConfigField('cli')!, 'kimi'))
+        .toMatchObject({ ok: true });
+    } finally {
+      renameSpy.mockRestore();
+    }
+    expect(replacedByReload).toBe(true);
+    expect(readConfig()).toMatchObject({ cliId: 'kimi' });
+    const live = registry.getBot('app_default').config;
+    expect(live).toMatchObject({ cliId: 'kimi' });
+    expect(live.cliRuntime).toBeUndefined();
+    expect(live.cliPathOverride).toBeUndefined();
   });
 
   it.each([

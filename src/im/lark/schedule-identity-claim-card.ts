@@ -9,9 +9,9 @@
  *     创建人、清掉了认领），无需认领，去掉按钮。
  *   - gone：任务已删除，去掉按钮。
  *
- * 按钮 value 只带任务 id 和 `claim_rev`（渲染这张卡时任务当前认领的时间，没有认领为
- * 空串），用来在回调里做「卡片是不是旧的」比较。身份一律取回调的 operator，value 里
- * 从不放 open_id / union_id。
+ * 按钮 value 带任务 id、渲染时的认领时间 `claim_rev` 和授权代际摘要
+ * `auth_rev`，回调同时比较两者，防止等待平台登记期间任务已换代。身份一律
+ * 取回调的 operator，value 里从不放 open_id / union_id。
  */
 import { t, type Locale } from '../../i18n/index.js';
 import type { ScheduleIdentityGapReason } from '../../services/schedule-authority-store.js';
@@ -33,6 +33,8 @@ export interface ScheduleClaimCardTask {
   /** 给人看的执行时间表（parsed.display，缺省用原始 schedule）。 */
   schedule: string;
   prompt: string;
+  /** 渲染时任务授权代际的不可逆摘要，随按钮回调做乐观并发校验。 */
+  authorizationRev: string;
 }
 
 interface CommonInput {
@@ -100,12 +102,15 @@ export function promptExcerpt(prompt: string): string {
   return lines.map(line => line.trim() ? `<font color='grey'>${escapeLarkMd(line)}</font>` : '').join('\n');
 }
 
-function button(label: string, type: 'primary' | 'default', action: string, taskId: string, claimRev: string): unknown {
+function button(label: string, type: 'primary' | 'default', action: string, task: ScheduleClaimCardTask, claimRev: string): unknown {
   return {
     tag: 'button',
     text: { tag: 'plain_text', content: label },
     type,
-    behaviors: [{ type: 'callback', value: { action, task_id: taskId, claim_rev: claimRev } }],
+    behaviors: [{
+      type: 'callback',
+      value: { action, task_id: task.id, claim_rev: claimRev, auth_rev: task.authorizationRev },
+    }],
   };
 }
 
@@ -137,7 +142,9 @@ export function buildScheduleIdentityClaimCard(input: ScheduleClaimCardInput): R
       ? t('scheduler.claim.reason_creator_revoked', { who: mention(input.lapsedOpenId) }, loc)
       : input.reason === 'claimant_revoked'
         ? t('scheduler.claim.reason_claimant_revoked', { who: mention(input.lapsedOpenId) }, loc)
-        : t('scheduler.claim.reason_no_creator', undefined, loc);
+        : input.reason === 'hosted_unregistered'
+          ? t('scheduler.claim.reason_hosted_unregistered', { who: mention(input.lapsedOpenId) }, loc)
+          : t('scheduler.claim.reason_no_creator', undefined, loc);
     return card(t('scheduler.claim.title_pending', undefined, loc), 'orange', [
       {
         tag: 'markdown',
@@ -152,7 +159,7 @@ export function buildScheduleIdentityClaimCard(input: ScheduleClaimCardInput): R
       { tag: 'hr' },
       { tag: 'markdown', content: `<font color='grey'>${t('scheduler.claim.note_pending', undefined, loc)}</font>` },
       button(t('scheduler.claim.button_claim', undefined, loc), 'primary',
-        SCHEDULE_IDENTITY_CLAIM_ACTION, input.task.id, input.currentClaimedAt ?? ''),
+        SCHEDULE_IDENTITY_CLAIM_ACTION, input.task, input.currentClaimedAt ?? ''),
     ]);
   }
   if (input.state === 'resolved') {
@@ -187,9 +194,9 @@ export function buildScheduleIdentityClaimCard(input: ScheduleClaimCardInput): R
       flex_mode: 'none',
       columns: [
         { tag: 'column', width: 'auto', elements: [button(t('scheduler.claim.button_reclaim', undefined, loc), 'default',
-          SCHEDULE_IDENTITY_RECLAIM_ACTION, input.task.id, input.claim.claimedAt)] },
+          SCHEDULE_IDENTITY_RECLAIM_ACTION, input.task, input.claim.claimedAt)] },
         { tag: 'column', width: 'auto', elements: [button(t('scheduler.claim.button_rerun', undefined, loc), 'primary',
-          SCHEDULE_IDENTITY_RERUN_ACTION, input.task.id, input.claim.claimedAt)] },
+          SCHEDULE_IDENTITY_RERUN_ACTION, input.task, input.claim.claimedAt)] },
       ],
     },
   ]);

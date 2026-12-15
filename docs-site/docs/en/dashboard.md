@@ -133,7 +133,7 @@ Common actions:
 | The CLI is stuck | **Restart CLI**. If the session still has unfinished work, the restart is refused for now so nothing is lost |
 | Close sessions | **Close Session**, or multi-select and **Close selected** |
 | Bring back a closed session | **Resume Session** |
-| Clean up idle sessions in bulk | **Clean idle**, choosing idle for more than 24 hours, 72 hours, or 7 days. Sessions waiting for you and locked sessions are left alone |
+| Clean up idle sessions in bulk | **Clean idle**, choosing idle for more than 24 hours, 72 hours, 7 days, 14 days, or 30 days. Sessions waiting for you and locked sessions are left alone |
 | Keep a session safe from Clean idle | **Lock session** |
 | Watch several sessions at once | Multi-select and **Add to monitor room** to see several terminals on one screen in the Session Monitor Room |
 | See what a session did | **Insight**: counts tool calls, failures, and time spent, with suggestions |

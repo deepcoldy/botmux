@@ -46,7 +46,7 @@ function pointResolverAt(path: string, kind: 'claude' | 'codex'): void {
   vi.mocked(resolveSessionTranscriptPath).mockReturnValue({ path, kind });
 }
 
-function read(cliId: 'claude-code' | 'codex' | 'traex') {
+function read(cliId: 'claude-code' | 'codex' | 'traex' | 'opencode') {
   return getSessionUsageWithContext({ cliId, sessionId: 'botmux-sid', cliSessionId: 'cli-sid', fresh: true });
 }
 
@@ -268,13 +268,29 @@ describe('Codex context observation', () => {
 });
 
 describe('other CLIs', () => {
-  it('report no observation even when their transcript has a usable gauge', () => {
+  it('reports TraeX provenance from its Codex-compatible rollout', () => {
     pointResolverAt(transcript, 'codex');
     writeFileSync(transcript, `${tokenCount(5_000, 258_400, 1)}\n`);
 
     const { snapshot, contextObservation } = read('traex');
 
+    expect(snapshot.context).toMatchObject({ usedTokens: 5_000, windowTokens: 258_400 });
+    expect(contextObservation).toEqual({
+      measuredAtMs: T0 + 1_000,
+      compactions: null,
+      source: 'traex-jsonl',
+    });
+  });
+
+  it('still withholds the observation for a gauge-bearing CLI outside the proven allowlist', () => {
+    pointResolverAt(transcript, 'codex');
+    writeFileSync(transcript, `${tokenCount(5_000, 258_400, 1)}\n`);
+
+    const { snapshot, contextObservation } = read('opencode');
+
+    // The native gauge is still parsed into the snapshot...
     expect(snapshot.context).toMatchObject({ usedTokens: 5_000 });
+    // ...but observe provenance stays fail-closed until the CLI is wired in.
     expect(contextObservation).toBeUndefined();
   });
 });

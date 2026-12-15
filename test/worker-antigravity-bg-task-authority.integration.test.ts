@@ -169,6 +169,32 @@ const extraTurns = {
       { step_index: 87, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '并行多工具批处理中的后台任务仍在运行。' },
     ],
   },
+  HELD_CONCLUSION_TURN_MARKER: {
+    body: '收尾附言：任务结束了。',
+    records: [
+      { step_index: 90, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nHELD_CONCLUSION_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 91, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 100' } }] },
+      { step_index: 92, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-held-conclusion\\nTask Description: sleep 100\\n' },
+      { step_index: 93, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '完整结论 HELD_CONCLUSION_5232：目标群 ID 与全部校验证据均已确认。' },
+      { step_index: 94, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-held-conclusion content=Task id "' + nativeId + '/task-held-conclusion" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 95, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '收尾附言：任务结束了。' },
+    ],
+  },
+  EXPLICIT_FINAL_SEND_BG_TURN_MARKER: {
+    body: 'BOTMUX_NOTHING_TO_SEND',
+    records: [
+      { step_index: 96, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\nEXPLICIT_FINAL_SEND_BG_TURN_MARKER\\n</USER_REQUEST>' },
+      { step_index: 97, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'query-doorgod' } }] },
+      { step_index: 98, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-explicit-70\\nTask Description: query-doorgod\\n' },
+      { step_index: 99, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for query-doorgod (task-70) to complete.' },
+      { step_index: 100, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-explicit-70 content=Task id "' + nativeId + '/task-explicit-70" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 101, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'grant-perm' } }] },
+      { step_index: 102, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ' + nativeId + '/task-explicit-80\\nTask Description: grant-perm\\n' },
+      { step_index: 103, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for grant-perm (task-80) to complete.' },
+      { step_index: 104, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=' + nativeId + '/task-explicit-80 content=Task id "' + nativeId + '/task-explicit-80" finished with result: code 0\\n</SYSTEM_MESSAGE>' },
+      { step_index: 105, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'BOTMUX_NOTHING_TO_SEND' },
+    ],
+  },
   TIMER_FIRED_FIRST_TURN_MARKER: {
     body: '定时器先到期，真实后台命令仍在运行。',
     records: [
@@ -363,11 +389,17 @@ setInterval(() => {}, 1_000);
       .filter(m => m.type === 'screen_update' && m.status === 'idle');
     expect(idleUpdatesAfterTurnStarted, `Unexpected idle screen_updates after turn started:\n${JSON.stringify(postTurnMessages, null, 2)}\nLogs:\n${logTextWhileRunning}`).toEqual([]);
 
-    // 正文先送达，但仍在等待的任务不能被当作成功终态。
-    await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
-    expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
-      { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
-    ]);
+    // 零注入模式正文先送达，默认 send 模式在 followUpReply 关闭时不泄露中途等待占位文本；
+    // 两种模式下仍在等待的任务都不能被当作成功终态。
+    if (promptInjection === 'none') {
+      await waitFor(() => messages.some(m => m.type === 'absorbed_reply' && m.turnId === turnId), logs);
+      expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toMatchObject([
+        { answer: '等待 BOE 与 PPE 升级工单下发返回结果。', progress: true, backgroundProgress: true },
+      ]);
+    } else {
+      await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+      expect(messages.filter(m => m.type === 'absorbed_reply' && m.turnId === turnId)).toEqual([]);
+    }
     expect(messages.some(m => m.type === 'final_output' && m.turnId === turnId)).toBe(false);
 
     // Reproduce an IM Queue arrival while the old command is still RUNNING.
@@ -397,12 +429,92 @@ setInterval(() => {}, 1_000);
     );
     expect(messages.slice(messageStartIndex).filter(m => m.type === 'final_output' && m.turnId === turnId))
       .toMatchObject([{ content: 'BOE 与 PPE 升级均已成功。' }]);
+    if (promptInjection === 'default') {
+      // The optional quiet preview stayed off, but the wakeup must still deliver
+      // the held text once before the final planner response replaces it.
+      expect(messages.slice(messageStartIndex).filter(m => m.type === 'absorbed_reply' && m.turnId === turnId))
+        .toMatchObject([{
+          answer: '等待 BOE 与 PPE 升级工单下发返回结果。',
+          backgroundProgress: true,
+          antigravityPreservedFinal: true,
+        }]);
+    }
     await waitFor(() => messages.some(m => m.type === 'final_output' && m.turnId === queuedTurnId), logs);
     const firstFinal = messages.findIndex(m => m.type === 'final_output' && m.turnId === turnId);
     const successorOrigin = messages.findIndex(m => m.type === 'managed_turn_origin' && m.turnId === queuedTurnId);
     expect(successorOrigin).toBeGreaterThan(firstFinal);
     expect(messages.filter(m => m.type === 'final_output' && m.turnId === queuedTurnId))
       .toMatchObject([{ content: '排队的下一轮已完成。' }]);
+
+    // Reverse order regression: the substantive conclusion precedes the wakeup,
+    // and the post-wakeup planner emits only a short cleanup note. It must reach
+    // an actual reply carrier rather than surviving only in screen/thinking IPC.
+    const heldConclusionTurnId = 'om_held_conclusion_before_wakeup';
+    const heldConclusionStart = messages.length;
+    child.send({
+      type: 'message',
+      content: 'HELD_CONCLUSION_TURN_MARKER',
+      turnId: heldConclusionTurnId,
+      caller: {
+        requestUserOpenId: 'ou_tester',
+        requestLarkAppId: 'app_test',
+        senderType: 'user',
+      },
+    } satisfies DaemonToWorker);
+    await waitFor(
+      () => messages.slice(heldConclusionStart).some(m => m.type === 'final_output' && m.turnId === heldConclusionTurnId),
+      logs,
+    );
+    const heldConclusionMessages = messages.slice(heldConclusionStart);
+    expect(heldConclusionMessages.filter(m => m.type === 'absorbed_reply' && m.turnId === heldConclusionTurnId))
+      .toMatchObject([{
+        answer: '完整结论 HELD_CONCLUSION_5232：目标群 ID 与全部校验证据均已确认。',
+        backgroundProgress: true,
+        antigravityPreservedFinal: true,
+      }]);
+    expect(heldConclusionMessages.filter(m => m.type === 'final_output' && m.turnId === heldConclusionTurnId))
+      .toMatchObject([{ content: '收尾附言：任务结束了。' }]);
+
+    // Explicit `botmux send --response-kind final` regression (default send mode):
+    // multiple background wakeups (`Waiting for ... (task-70/80)`) followed by an
+    // authoritative final send receipt and `BOTMUX_NOTHING_TO_SEND` must emit ZERO
+    // `absorbed_reply` waiting cards and ZERO fallback `final_output` messages.
+    if (promptInjection === 'default') {
+      const explicitFinalTurnId = 'om_explicit_final_send_after_wakeups';
+      const explicitFinalStart = messages.length;
+      const explicitFinalLogStart = logs.join('').length;
+      const markerDir = join(dataDir, 'turn-sends');
+      mkdirSync(markerDir, { recursive: true });
+      writeFileSync(join(markerDir, `${sessionId}.jsonl`), JSON.stringify({
+        sessionId,
+        turnId: explicitFinalTurnId,
+        responseKind: 'final',
+        messageId: 'om_explicit_final_msg',
+        sentAtMs: Date.now() + 50,
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }) + '\n');
+      child.send({
+        type: 'message',
+        content: 'EXPLICIT_FINAL_SEND_BG_TURN_MARKER',
+        turnId: explicitFinalTurnId,
+        caller: {
+          requestUserOpenId: 'ou_tester',
+          requestLarkAppId: 'app_test',
+          senderType: 'user',
+        },
+      } satisfies DaemonToWorker);
+      await waitFor(
+        () => logs.join('').slice(explicitFinalLogStart).includes(`Released active turn authority ${explicitFinalTurnId.slice(0, 12)} (turn_terminal)`),
+        logs,
+      );
+      const explicitFinalMessages = messages.slice(explicitFinalStart);
+      expect(explicitFinalMessages.filter(m => m.type === 'absorbed_reply' && m.turnId === explicitFinalTurnId)).toEqual([]);
+      expect(explicitFinalMessages.filter(m => m.type === 'final_output' && m.turnId === explicitFinalTurnId)).toEqual([]);
+      expect(explicitFinalMessages.filter(m => m.type === 'turn_terminal' && m.turnId === explicitFinalTurnId))
+        .toMatchObject([{ status: 'completed' }]);
+    }
 
     // A second live turn exercises the mixed-batch collision in the same real
     // worker. The ordinary sibling remains RUNNING: no authority release,
@@ -641,6 +753,7 @@ setInterval(() => {}, 1_000);
       cliPathOverride: fakeCli,
       backendType: 'pty',
       sandbox: false,
+      promptInjection: 'none',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

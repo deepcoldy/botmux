@@ -57,6 +57,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `nca` | NCA | `nca` | 本地进程 | ✅ |
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
+| `freeloop` | [FreeLoop](https://github.com/freeloop-ai/freeloop) | `freeloop` | 本地进程（ACP v1） | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -340,6 +341,13 @@ Grok Build、Reasonix、OpenCode 2、DeepSeek Harness（dsh / dsh-tui）、MiniM
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
+| FreeLoop | `freeloop` | `freeloop` |
+
+用 `npm install -g @freeloop-ai/cli` 安装 FreeLoop。命令名仍为 `freeloop`，首次启动会话前请运行 `freeloop init`。
+
+**Grok Build**：Dashboard 从探测环境的 `GROK_HOME`（默认 `~/.grok`）下的 `models_cache.json` 读取可见模型。找不到 `grok` 可执行文件或缓存不可用时，模型选择器回退到内置候选，包括 `grok-4.7` 和 `grok-4.7-build-fast`。
+
+**OpenCode 2**：Botmux 默认通过 `OPENCODE_CLI_CONFIG_CONTENT` 关闭升级说明弹窗，优先于本地 `cli.json`，不修改文件。若要显示弹窗，在该 Bot 的 `env` 中设置 `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"`。出现弹窗时，首条消息会留在队列中，直到你在 Web 终端关闭弹窗。
 
 **Forge × TraeX**：想经 Forge 启动 TraeX，在 `botmux setup` 或 Dashboard 的 CLI 菜单里选「Forge x TraeX」，或在 `bots.json` 写 `"cliId": "traex", "cliLaunchMode": "forge-traex"`。botmux 会改用 `forge run --agent traex --agent-args ...` 启动，所以 `forge` 要在 PATH 上。这种启动方式只能配 `cliId: "traex"`，而且不能和 `wrapperCli`、`cliRuntime`、`cliPathOverride`、文件沙盒或 `readIsolation` 一起用，否则配置会被拒绝。
 

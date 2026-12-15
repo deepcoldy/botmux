@@ -1,15 +1,45 @@
 /** Enterprise WeChat identifiers remain native, separate from callback reply tokens. */
 export interface WecomAttachment { type: 'image' | 'file'; url: string; aesKey?: string }
+/** Where a reply must go: the callback token of a group/DM message, or the
+ *  channel (topic) coordinates of a post/reply event. */
+export interface WecomReplyContext {
+  /** Callback token of a group/DM message. Empty for channel events, which
+   *  have no per-message reply token. */
+  requestId: string;
+  /** Present for channel (`aibot_topic_event_callback`) messages: the post a
+   *  reply belongs to. Sending goes through `aibot/topic/send_reply`. */
+  topic?: { topicId: string; postId: string; replyId?: string };
+}
 export interface WecomInboundMessage {
   messageId: string;
   userId: string;
   conversationId: string;
-  chatType: 'single' | 'group';
+  chatType: 'single' | 'group' | 'topic';
   text: string;
-  replyContext: { requestId: string };
+  replyContext: WecomReplyContext;
   attachments: WecomAttachment[];
   /** The quoted message: its text, and (in a group, the one way a user can hand the bot an image there) its images and files. */
   quote?: { type: string; text: string; attachments?: WecomAttachment[] };
+  /** Channel post the message came from (`chatType === 'topic'`). */
+  topicPostId?: string;
+  /** Channel reply the message came from, when it is a reply rather than the post itself. */
+  topicReplyId?: string;
+  /** True when the event was `topic_at_bot` (the post/reply @-mentioned this bot). */
+  topicMentioned?: boolean;
+  /** 正文外层包了 `<forwarded_chat_record>`：频道帖子里带合并转发的聊天记录。 */
+  forwardedChatRecord?: boolean;
+  /**
+   * 内部为模型建帖显式受理的 synthetic Worker 任务。它的 text 是模型生成的任务
+   * 简报，必须只当任务文本，不能进入真人网关命令解析（否则 brief 里的
+   * `/grant …` 会以 owner 身份执行管理命令 = confused-deputy）。仍过 ACL/去重。
+   */
+  syntheticWorker?: boolean;
+  /**
+   * 后台重试的 synthetic Worker 受理：准入被拒（额度/权限）时不再向工单帖重复
+   * 发「额度已用完」之类的提示（首次受理已提示过一次），只记录并等待下一 tick。
+   * 仅内部重试路径使用，不来自平台事件。
+   */
+  workerQuiet?: boolean;
 }
 export type WecomMessage = WecomInboundMessage;
 

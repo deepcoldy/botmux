@@ -35,6 +35,19 @@ function manager(path: string, hooks: {
 }
 
 describe('dashboard local onboarding', () => {
+  it('does not persist a Lark-only managed agent as a local bot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-dash-local-'));
+    dirs.push(dir);
+    const path = join(dir, 'bots.json');
+    const onboard = manager(path);
+    const job = onboard.start({
+      registrationMode: 'local', cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner', workingDir: dir,
+    });
+    await job.done;
+    expect(onboard.get(job.id)?.status).toBe('failed');
+    expect(existsSync(path)).toBe(false);
+  });
+
   it('persists a local bot and can ask the fleet starter to load that id', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-dash-local-'));
     dirs.push(dir);

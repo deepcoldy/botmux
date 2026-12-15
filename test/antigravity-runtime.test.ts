@@ -71,6 +71,103 @@ describe('Antigravity native runtime model', () => {
     expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' }); expect(onEntries).not.toHaveBeenCalled();
   });
 
+  // Regression for #5085/#5091: a commit can land in the same filesystem
+  // timestamp slice AND the same 4 KiB page, leaving dev/ino/size/mtimeNs
+  // identical to the seed signature. A stat-only cache then skips the reopen
+  // and the model switch is lost until some later write changes the signature.
+  // Pinning mtime to one fixed second before/after the commit reproduces that
+  // collision deterministically (no sleep, no reliance on clock granularity).
+  it('still observes a model switch when the stat signature collides', async () => {
+    const db = database('native-a', 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const pinnedSeconds = 1_700_000_000;
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    const sizeBeforeInsert = statSync(databasePath).size;
+    insert(db, 2, 'model-next');
+    // The second row fits the existing page, so size is unchanged; restore the
+    // exact seed mtime so every stat component of the signature collides.
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(databasePath).size).toBe(sizeBeforeInsert);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+  });
+
+  // Production Antigravity databases are WAL mode. A PASSIVE checkpoint ends
+  // the WAL generation and the next commit reuses the existing WAL slots, so the
+  // -wal size high-water mark (and inode/mtime/main-db change counter) can all
+  // return to the seeded signature while only the WAL header salt changes. The
+  // salt must be part of the signature or the switch is missed (#5085/#5091).
+  it('observes a WAL model switch across a generation reset when stat collides', async () => {
+    const db = database('native-a');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    insert(db, 1, 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const walPath = `${databasePath}-wal`;
+    const pinnedSeconds = 1_700_000_000;
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    const walSizeAtSeed = statSync(walPath).size;
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    insert(db, 2, 'model-next');
+    // The reset generation reuses the WAL file's existing frames: size does not
+    // grow. Restore the exact seed mtimes so every stat/cc component collides.
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(walPath).size).toBe(walSizeAtSeed);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+  });
+
+  // Regression for a WAL reset followed by multiple commits inside the same new
+  // generation: the second and later commits keep overwriting slots inside the
+  // old high-water mark, so -wal size stays constant and the header salt does not
+  // change. With mtime pinned the salt-only signature repeats for consecutive
+  // commits and the newest switch is missed. The signature needs a per-commit
+  // frame-index token rather than the salt alone.
+  it('observes consecutive WAL model switches inside one reset generation when stat collides', async () => {
+    const db = database('native-a');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+    // Build a generous WAL high-water mark; the last warm row is the seed model.
+    for (let i = 1; i <= 7; i++) insert(db, i, `warm-${i}`);
+    insert(db, 8, 'model-first');
+    const databasePath = join(conversationsDir, 'native-a.db');
+    const walPath = `${databasePath}-wal`;
+    const pinnedSeconds = 1_700_000_000;
+    db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const onRuntime = vi.fn();
+    startAntigravityCot('native-a', vi.fn(), { brainDir, onRuntime, pollIntervalMs: 10 });
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-first' }, { seeded: true });
+
+    insert(db, 9, 'model-next');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    const walSizeAfterFirst = statSync(walPath).size;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-next' });
+
+    // Second commit in the same new generation: still inside the high-water mark,
+    // so size is unchanged and only a per-commit frame token can distinguish it.
+    insert(db, 10, 'model-final');
+    utimesSync(databasePath, pinnedSeconds, pinnedSeconds);
+    utimesSync(walPath, pinnedSeconds, pinnedSeconds);
+    expect(statSync(walPath).size).toBe(walSizeAfterFirst);
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onRuntime).toHaveBeenLastCalledWith({ model: 'model-final' });
+  });
+
   it('keeps the historical model seeded when a DB-only write adds no metadata row', async () => {
     const db = database('native-a', 'model-first');
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');

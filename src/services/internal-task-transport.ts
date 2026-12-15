@@ -1,11 +1,13 @@
 import { hasInternalNativeClose } from '../core/internal-task-native-close.js';
+import { renderInternalTaskCard } from '../im/lark/internal-task-card.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
 import {validInternalHostUsageSummary,type InternalHostUsageSummary} from './internal-task-usage-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
-import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope } from './internal-task-protocol.js';
+import { INTERNAL_TASK_PREFIX, isInternalTaskEnvelope, isInternalTaskId, internalTaskEventKey, internalTaskFingerprint, type InternalTaskEnvelope, internalSampleTime, heartbeatTime, PRESENCE_TTL_MS } from './internal-task-protocol.js';
 
 type TerminalPolicy=(sessionId:string,turnId:string,workerGeneration:number)=>boolean;
 type InternalSlotStopProof={reason:'native_terminal'|'native_close'|'never_started';workerGeneration:number|null;turnId:string|null};
@@ -24,8 +26,11 @@ export interface InternalTaskWireWrite {
   messageType: 'text' | 'image' | 'file'; content: string;
   /** Host-only final send fence; never persisted or included in provider JSON. */
   isCurrent?:()=>boolean;
+  /** Render-only context. Not part of the durable topic identity. */
+  topicSpec?: unknown;
 }
 export interface InternalTaskWireProvider {
+  requiresArtifact?(wire: string, chatId: string): boolean;
   /** Must verify the exact root and never fall back to chat top-level. */
   write(input: InternalTaskWireWrite): Promise<string>;
   upload?(appId: string, type: 'image' | 'file', bytes: Buffer, name: string): Promise<string>;
@@ -33,6 +38,8 @@ export interface InternalTaskWireProvider {
 }
 export interface InternalTaskArtifact { messageId: string; key: string; type: 'image' | 'file'; name: string }
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
+const artifactDigest = (type: string, name: string, bytes: Buffer) =>
+  createHash('sha256').update(`${type}:${name}:`).update(bytes).digest('hex');
 const validId = isInternalTaskId;
 class TransportDatabase {
   private readonly path: string;
@@ -107,7 +114,7 @@ export class InternalTaskTransport {
       || new Set(config.peers.map(p => p.appId)).size !== config.peers.length) throw new Error('invalid internal transport configuration');
     this.store = new TransportDatabase(dataDir, config.appId);
   }
-  private async write(id: string, wire: Omit<InternalTaskWireWrite, 'uuid' | 'isCurrent'>, isCurrent?:()=>boolean): Promise<string> {
+  private async write(id: string, wire: Omit<InternalTaskWireWrite, 'uuid' | 'isCurrent' | 'topicSpec'>, isCurrent?:()=>boolean, topicSpec?: unknown): Promise<string> {
     const text = JSON.stringify(wire), digest = hash(text), now = this.now(), token = randomUUID();
     const claimed = this.store.transaction(db => {
       const uuid = hash(`${this.config.appId}:${id}`).slice(0, 32);
@@ -122,7 +129,7 @@ export class InternalTaskTransport {
     });
     if (claimed.messageId) return claimed.messageId;
     try {
-      const messageId = await this.provider.write({ ...wire, uuid: claimed.uuid, ...(isCurrent?{isCurrent}:{}) });
+      const messageId = await this.provider.write({ ...wire, uuid: claimed.uuid, ...(isCurrent?{isCurrent}:{}), ...(topicSpec ? {topicSpec} : {}) });
       if (!validId(messageId)) throw new Error('internal transport missing provider receipt');
       this.store.use(db => {
         const update = db.prepare('UPDATE writes SET message_id=?,lease_until=0,token=NULL WHERE id=? AND token=?').run(messageId, id, token);
@@ -134,27 +141,51 @@ export class InternalTaskTransport {
       throw error;
     }
   }
-  ensureTopic(parentTaskId: string, taskId: string, planRevision: number, attempt: number): Promise<string> {
+  ensureTopic(parentTaskId: string, taskId: string, planRevision: number, attempt: number, topicSpec?: unknown): Promise<string> {
     if (!validId(parentTaskId) || !validId(taskId) || !Number.isSafeInteger(planRevision) || planRevision < 1 || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error('invalid internal topic identity');
     // A non-addressed reserved marker is consumed/quarantined by protocol intake;
     // it never starts a normal Bot conversation. OFFER follows only after its ID is known.
     return this.write(JSON.stringify(['topic', parentTaskId, taskId, planRevision, attempt]), {
       appId: this.config.appId, chatId: this.config.fixedChatId, messageType: 'text',
       content: INTERNAL_TASK_PREFIX + JSON.stringify({ version: 1, kind: 'TOPIC_SEED', parentTaskId, taskId, planRevision, attempt }),
-    });
+    }, undefined, topicSpec);
   }
   async sendEnvelope(envelope: InternalTaskEnvelope, options: {isCurrent?:()=>boolean} = {}): Promise<string> {
     if (!isInternalTaskEnvelope(envelope) || envelope.sourceAppId !== this.config.appId || envelope.executionChatId !== this.config.fixedChatId) throw new Error('invalid internal outbound envelope');
-    if ((envelope.kind === 'OFFER' || envelope.kind === 'RESULT') && Buffer.byteLength(JSON.stringify(envelope).replace(/</g, '\\u003c')) > 20_000) {
-      const bytes = Buffer.from(JSON.stringify(envelope.payload));
-      if (bytes.length > 512 * 1024) throw new Error('internal context too large');
-      const artifact = await this.publishArtifact(envelope.executionRootId, `context_${hash(envelope.eventId)}`,
-        {type:'file',name:'task-context.json',bytes});
-      envelope = {...envelope,payload:{...(envelope.kind === 'OFFER' ? {identityMode:envelope.payload.identityMode ?? 'independent_remote'} : {}),
-        contextArtifact:{...artifact,sha256:hash(bytes),size:bytes.length}}};
-    }
     const peer = this.config.peers.find(candidate => candidate.appId === envelope.targetAppId);
     if (!peer || peer.appId === this.config.appId) throw new Error('unknown internal task recipient');
+    if (options.isCurrent && !options.isCurrent()) throw new Error('internal_envelope_cancelled');
+    const address = `<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}`;
+    const inline = JSON.stringify(envelope).replace(/</g, '\\u003c');
+    const needsFile = () => {
+      if (Buffer.byteLength(inline) > 20_000) return true;
+      // Preserve the original fingerprint when redriving an event across a
+      // presentation change, even if the new format has a different budget.
+      const stored = this.store.use(db => db.prepare('SELECT envelope FROM deliveries WHERE id=?')
+        .get(internalTaskEventKey(envelope))) as { envelope: string } | undefined;
+      if (stored) return !!JSON.parse(stored.envelope).payload.contextArtifact && !envelope.payload.contextArtifact;
+      return this.provider.requiresArtifact?.(address + inline, this.config.fixedChatId) ?? false;
+    };
+    if ((envelope.kind === 'OFFER' || envelope.kind === 'RESULT') && needsFile()) {
+      // The hashed file and its outer OFFER must carry the same identity,
+      // including old plans without an explicit mode.
+      const identity = envelope.kind === 'OFFER' ? { identityMode: envelope.payload.identityMode ?? 'independent_remote' } : {};
+      const artifactId = `context_${hash(envelope.eventId)}`;
+      let bytes = Buffer.from(JSON.stringify({ ...envelope.payload, ...identity }));
+      if (envelope.kind === 'OFFER' && !Object.hasOwn(envelope.payload, 'identityMode')) {
+        // A crash may have frozen the pre-upgrade upload but not its delivery.
+        // Only redrive the old bytes if their exact stored digest proves it.
+        const previous = this.store.use(db => db.prepare('SELECT digest FROM uploads WHERE id=?')
+          .get(JSON.stringify(['artifact', envelope.executionRootId, artifactId]))) as { digest: string } | undefined;
+        const legacy = Buffer.from(JSON.stringify(envelope.payload));
+        if (previous?.digest === artifactDigest('file', 'task-context.json', legacy)) bytes = legacy;
+      }
+      if (bytes.length > 512 * 1024) throw new Error('internal context too large');
+      const artifact = await this.publishArtifact(envelope.executionRootId, artifactId,
+        {type:'file',name:'task-context.json',bytes}, options);
+      envelope = {...envelope,payload:{...identity,
+        contextArtifact:{...artifact,sha256:hash(bytes),size:bytes.length}}};
+    }
     // JSON escapes prevent body text containing literal <at> from becoming extra
     // provider mentions. The receiver recovers exactly the original JSON values.
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_envelope_cancelled');
@@ -167,7 +198,7 @@ export class InternalTaskTransport {
     const body = JSON.stringify(envelope).replace(/</g, '\\u003c');
     return this.write(JSON.stringify(['event', internalTaskEventKey(envelope)]), {
       appId: this.config.appId, chatId: this.config.fixedChatId, rootId: envelope.executionRootId,
-      messageType: 'text', content: `<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`,
+      messageType: 'text', content: address + body,
     },options.isCurrent);
   }
   /** Bounded physical redelivery retains the exact logical event/fingerprint. */
@@ -196,7 +227,7 @@ export class InternalTaskTransport {
   async publishArtifact(rootId: string, artifactId: string, input: { type: 'image' | 'file'; name: string; bytes: Buffer }, options: {isCurrent?:()=>boolean} = {}): Promise<InternalTaskArtifact> {
     if(options.isCurrent && !options.isCurrent())throw new Error('internal_artifact_cancelled');
     if (!validId(rootId) || !validId(artifactId) || !this.provider.upload || !['image', 'file'].includes(input.type) || !input.name) throw new Error('invalid internal artifact');
-    const id = JSON.stringify(['artifact', rootId, artifactId]), digest = hash(Buffer.concat([Buffer.from(`${input.type}:${input.name}:`), input.bytes]));
+    const id = JSON.stringify(['artifact', rootId, artifactId]), digest = artifactDigest(input.type, input.name, input.bytes);
     let resourceKey = this.store.use(db => {
       const row = db.prepare('SELECT digest,resource_key FROM uploads WHERE id=?').get(id) as { digest: string; resource_key: string } | undefined;
       if (row && row.digest !== digest) throw new Error('internal artifact content conflict');
@@ -227,7 +258,7 @@ export class InternalTaskTransport {
 /** Native Lark adapter deliberately avoids ordinary chat body rewrite hooks.
  * Only this local app's credentials are used; remote peers are configuration IDs.
  */
-export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
+export function createLarkInternalTaskProvider(presentation: 'text' | 'card' = 'text'): InternalTaskWireProvider {
   const verify = async (appId: string, chatId: string, messageId: string, rootId: string) => {
     const { getMessageDetail } = await import('../im/lark/client.js');
     const detail = await getMessageDetail(appId, messageId, { userCardContent: false });
@@ -238,17 +269,24 @@ export function createLarkInternalTaskProvider(): InternalTaskWireProvider {
     return item;
   };
   return {
+    requiresArtifact: (wire, chatId) => presentation === 'card'
+      && turnReplyCardRequestBytes(renderInternalTaskCard(wire), chatId) > TURN_REPLY_CARD_MAX_BYTES,
     async write(input) {
       const { getBotClient } = await import('../bot-registry.js');
       const { executeWithLarkGate } = await import('../im/lark/api-gate.js');
       return executeWithLarkGate(input.appId, 'internal-task-write', async () => {
         const client = getBotClient(input.appId);
-        const content = input.messageType === 'text' ? JSON.stringify({ text: input.content }) : input.content;
+        const card = presentation === 'card' && input.messageType === 'text' ? renderInternalTaskCard(input.content, input.topicSpec) : undefined;
+        // Pre-upgrade inline deliveries cannot change fingerprint on retry.
+        const msg_type = card && turnReplyCardRequestBytes(card, input.chatId, input.uuid) <= TURN_REPLY_CARD_MAX_BYTES
+          ? 'interactive' : input.messageType;
+        const content = msg_type === 'interactive' ? card!
+          : msg_type === 'text' ? JSON.stringify({ text: input.content }) : input.content;
         if (input.rootId) await verify(input.appId, input.chatId, input.rootId, input.rootId);
         if(input.isCurrent&&!input.isCurrent())throw new Error('internal_envelope_cancelled_at_send');
         const response = input.rootId
-          ? await client.im.v1.message.reply({ path: { message_id: input.rootId }, data: { msg_type: input.messageType, content, reply_in_thread: true, uuid: input.uuid } })
-          : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: input.chatId, msg_type: input.messageType, content, uuid: input.uuid } });
+          ? await client.im.v1.message.reply({ path: { message_id: input.rootId }, data: { msg_type, content, reply_in_thread: true, uuid: input.uuid } })
+          : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: input.chatId, msg_type, content, uuid: input.uuid } });
         if (response.code !== 0 || !response.data?.message_id) throw new Error(`internal task Lark write failed: ${response.code ?? 'no receipt'}`);
         return response.data.message_id;
       }, { singleAttempt: true });
@@ -314,8 +352,9 @@ export class InternalTaskWorkerInbox {
         const previous=db.prepare('SELECT seq,payload FROM worker_presence WHERE app_id=?').get(envelope.sourceAppId) as {seq:number;payload:string}|undefined;
         const payload=JSON.stringify(p);
         if(previous?.seq===envelope.seq && previous.payload!==payload) return 'rejected';
-        if(!previous || previous.seq<envelope.seq) {db.prepare('INSERT INTO worker_presence(app_id,seq,received_at,payload) VALUES(?,?,?,?) ON CONFLICT(app_id) DO UPDATE SET seq=excluded.seq,received_at=excluded.received_at,payload=excluded.payload')
-          .run(envelope.sourceAppId,envelope.seq,Date.now(),payload);
+        const observedAt = internalSampleTime(envelope.seq * 60_000, Date.now(), PRESENCE_TTL_MS);
+        if(observedAt !== undefined && (!previous || previous.seq<envelope.seq)) {db.prepare('INSERT INTO worker_presence(app_id,seq,received_at,payload) VALUES(?,?,?,?) ON CONFLICT(app_id) DO UPDATE SET seq=excluded.seq,received_at=excluded.received_at,payload=excluded.payload')
+          .run(envelope.sourceAppId,envelope.seq,observedAt,payload);
         db.prepare("DELETE FROM worker_quarantine WHERE kind='presence' AND id=?").run(envelope.sourceAppId);}
       } else {
         const id = this.key(envelope), existing = db.prepare('SELECT * FROM controls WHERE id=?').get(id) as { root_id: string; chat_id: string; status: string; envelope: string | null } | undefined;
@@ -366,9 +405,23 @@ export class InternalTaskWorkerInbox {
   }
   observedPeers():Array<{appId:string;presence:{observedAt:number;expiresAt:number;online:boolean;running:number;capacity:number}}>{
     return this.store.transaction(db=>{
-      const rows=db.prepare("SELECT app_id,received_at,payload FROM worker_presence WHERE NOT EXISTS (SELECT 1 FROM worker_quarantine q WHERE q.kind='presence' AND q.id=worker_presence.app_id)").all() as Array<{app_id:string;received_at:number;payload:string}>;
+      const rows=db.prepare("SELECT app_id,seq,received_at,payload FROM worker_presence WHERE NOT EXISTS (SELECT 1 FROM worker_quarantine q WHERE q.kind='presence' AND q.id=worker_presence.app_id)").all() as Array<{app_id:string;seq:number;received_at:number;payload:string}>;
       const output:Array<{appId:string;presence:{observedAt:number;expiresAt:number;online:boolean;running:number;capacity:number}}>=[];
-      for(const r of rows){try{const p=JSON.parse(r.payload);if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).some(k=>!['online','running','capacity'].includes(k))||!Number.isSafeInteger(r.received_at)||r.received_at<0||r.received_at>Date.now()||!Number.isSafeInteger(r.received_at+180000)||typeof p.online!=='boolean'||!Number.isSafeInteger(p.running)||p.running<0||!Number.isSafeInteger(p.capacity)||p.capacity<1)throw new Error('invalid presence');output.push({appId:r.app_id,presence:{...p,observedAt:r.received_at,expiresAt:r.received_at+180000}});}catch{db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('presence',?,'corrupt_presence')").run(r.app_id);}}
+      const now = Date.now();
+      for (const r of rows) {
+        try {
+          const p = JSON.parse(r.payload);
+          if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).some(k => !['online','running','capacity'].includes(k))
+            || !Number.isSafeInteger(r.received_at) || r.received_at < 0 || r.received_at > now
+            || typeof p.online !== 'boolean' || !Number.isSafeInteger(p.running) || p.running < 0
+            || !Number.isSafeInteger(p.capacity) || p.capacity < 1) throw new Error('invalid presence');
+          // Also cap rows written by an older version at the sample time.
+          const sample = internalSampleTime(r.seq * 60_000, now, PRESENCE_TTL_MS);
+          if (sample === undefined) continue;
+          const observedAt = Math.min(sample, r.received_at);
+          if (observedAt + PRESENCE_TTL_MS > now) output.push({appId:r.app_id,presence:{...p,observedAt,expiresAt:observedAt+PRESENCE_TTL_MS}});
+        } catch { db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('presence',?,'corrupt_presence')").run(r.app_id); }
+      }
       return output;
     });
   }
@@ -483,7 +536,22 @@ export class InternalTaskWorkerInbox {
   }
   pendingReports():InternalTaskEnvelope[]{return this.store.transaction(db=>{
     const rows=db.prepare('SELECT id,envelope FROM worker_reports WHERE sent=0 ORDER BY rowid').all() as Array<{id:string;envelope:string}>;const output:InternalTaskEnvelope[]=[];
-    for(const r of rows){try{const report=JSON.parse(r.envelope);if(!isInternalTaskEnvelope(report)||report.sourceAppId!==this.appId)throw new Error('invalid report');output.push(report);}catch{db.prepare('UPDATE worker_reports SET sent=2 WHERE id=?').run(r.id);db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('report',?,'corrupt_report')").run(r.id);}}
+    const now = Date.now();
+    for (const r of rows) {
+      try {
+        const report = JSON.parse(r.envelope);
+        if (!isInternalTaskEnvelope(report) || report.sourceAppId !== this.appId) throw new Error('invalid report');
+        if ((report.kind === 'PRESENCE' && internalSampleTime(report.seq * 60_000, now, PRESENCE_TTL_MS) === undefined)
+          || (report.kind === 'HEARTBEAT' && heartbeatTime(report, now) === undefined)) {
+          db.prepare('UPDATE worker_reports SET sent=3 WHERE id=?').run(r.id); // expired, never acknowledged
+          continue;
+        }
+        output.push(report);
+      } catch {
+        db.prepare('UPDATE worker_reports SET sent=2 WHERE id=?').run(r.id);
+        db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('report',?,'corrupt_report')").run(r.id);
+      }
+    }
     return output;
   });}
   reportSent(eventId: string): void { this.store.use(db => { db.prepare('UPDATE worker_reports SET sent=1 WHERE id=?').run(eventId); }); }

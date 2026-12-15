@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages } from '../src/cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, selectSessionHistoryWindow } from '../src/cli/history-read.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from '../src/cli/quoted-render.js';
+import type { GuidanceTurn } from '../src/services/private-guidance.js';
 
 const message = (id: string, type: string, content: unknown, time = 1_700_000_000_000) => ({
   message_id: id, msg_type: type, create_time: String(time), root_id: 'om_root',
@@ -109,5 +110,109 @@ describe('read option validation', () => {
   });
   it.each([[], ['--session-id'], ['om_one', '--unknown'], ['oc_chat'], Array.from({ length: 21 }, (_, index) => `om_${index}`)].map(args => ({ args })))('rejects invalid quoted inputs: $args', ({ args }) => {
     expect(() => parseQuotedReadOptions(args)).toThrow();
+  });
+});
+
+describe('dashboard history projection', () => {
+  const turn = (over: Partial<GuidanceTurn>): GuidanceTurn => ({
+    id: 'turn', input: '问题', answer: '答复', draft: '未发布草稿',
+    askedAt: 1_000, answeredAt: 2_000, state: 'guided', ...over,
+  });
+
+  it('projects a guided turn into an ordered user/assistant pair with metadata-only attachments', () => {
+    const messages = dashboardHistoryMessages([turn({
+      id: 't1',
+      attachments: [{ name: 'sample.log', mimeType: 'text/plain' }],
+    })]);
+    expect(messages.map(m => [m.role, m.createTime, m.content])).toEqual([
+      ['user', '1000', '问题'],
+      ['assistant', '2000', '答复'],
+    ]);
+    expect(messages[0]).toMatchObject({ source: 'dashboard', visibility: 'private', turnId: 't1', msgType: 'text' });
+    expect(messages[0]?.attachments).toEqual([{ name: 'sample.log', mimeType: 'text/plain' }]);
+    // Draft text and attachment bytes never live in the projected record.
+    expect(JSON.stringify(messages)).not.toContain('未发布草稿');
+  });
+
+  it('excludes non-guided turns even when recovery stamped an answeredAt', () => {
+    // Restart recovery flips a stale running turn to failed and sets answeredAt
+    // (private-guidance.ts). The timestamp alone must not surface the request.
+    const recoveredFailed = turn({ id: 'failed-recovered', state: 'failed', answeredAt: 3_000 });
+    const failedWithoutAnswer = turn({ id: 'failed-append', state: 'failed', answer: '', answeredAt: undefined });
+    const running = turn({ id: 'running', state: 'running', answer: '' });
+    expect(dashboardHistoryMessages([recoveredFailed, failedWithoutAnswer, running])).toEqual([]);
+  });
+
+  it('keeps legacy successful turns that carry no explicit state', () => {
+    const legacy = turn({ id: 'legacy', state: undefined });
+    expect(dashboardHistoryMessages([legacy]).map(m => m.role)).toEqual(['user', 'assistant']);
+  });
+
+  it('merges Feishu and dashboard items by time and keeps only the trailing limit', () => {
+    const feishu = [
+      { message_id: 'f3', create_time: '3000' },
+      { message_id: 'f1', create_time: '1000' },
+    ];
+    const dashboard = dashboardHistoryMessages([turn({ id: 'd2', askedAt: 2_000, answeredAt: 2_500, input: '后台问', answer: '后台答' })]);
+    const window = selectSessionHistoryWindow(feishu, dashboard, 3);
+    expect(window.countLimitReached).toBe(true);
+    expect(window.feishu.map(m => m.message_id)).toEqual(['f3']);
+    expect(window.dashboard.map(m => m.role)).toEqual(['user', 'assistant']);
+    // Under the cap everything is retained and the limit flag is false.
+    const full = selectSessionHistoryWindow(feishu, dashboard, 50);
+    expect(full.countLimitReached).toBe(false);
+    expect(full.feishu).toHaveLength(2);
+    expect(full.dashboard).toHaveLength(2);
+  });
+
+  it('filters dashboard rows by query (including attachment names), time and index preview', () => {
+    const messages = dashboardHistoryMessages([turn({
+      id: 't1', input: '这次故障要重新构建吗', answer: '用已有产物',
+      attachments: [{ name: 'sample.log', mimeType: 'text/plain' }],
+    }), turn({ id: 't2', input: '另一个问题', answer: '另一个答复', askedAt: 9_000, answeredAt: 9_500 })]);
+    const byAttachment = filterDashboardHistory(messages, parseHistoryReadOptions(['--query', 'sample.log']));
+    expect(byAttachment).toHaveLength(1);
+    expect(byAttachment[0]).toMatchObject({ turnId: 't1', role: 'user' });
+
+    const indexed = filterDashboardHistory(messages, parseHistoryReadOptions(['--view', 'index', '--query', '构建']));
+    expect(indexed).toHaveLength(1);
+    expect(indexed[0]).toMatchObject({ turnId: 't1', preview: '这次故障要重新构建吗', resourceCount: 1, detailsDeferred: false });
+    expect(indexed[0]).not.toHaveProperty('content');
+
+    const bounded = filterDashboardHistory(messages, parseHistoryReadOptions(['--since', new Date(5_000).toISOString()]));
+    expect(bounded.map(m => m.turnId)).toEqual(['t2', 't2']);
+  });
+
+  it('coerces wrong-typed JSON fields without throwing in full/index/query views', () => {
+    // Legal JSON, but field types disagree with the schema (Kimi R2 P2).
+    const malformed = [{
+      id: 'bad-type', input: 42, answer: 7, draft: '', state: 'guided', askedAt: 1, answeredAt: 2,
+      attachments: [
+        { name: 99, mimeType: 'text/plain' },
+        { name: 'ok.log' },
+        { name: '' },
+        null,
+        'not-an-object',
+      ],
+    }] as unknown as Parameters<typeof dashboardHistoryMessages>[0];
+    const full = dashboardHistoryMessages(malformed);
+    expect(full).toHaveLength(2);
+    expect(full[0]).toMatchObject({ role: 'user', content: '42', turnId: 'bad-type' });
+    expect(full[1]).toMatchObject({ role: 'assistant', content: '7' });
+    expect(full[0]?.attachments?.map(a => a.name)).toEqual(['99', 'ok.log']);
+
+    // Index rendering used to call content.replace on a number and throw.
+    const indexed = filterDashboardHistory(full, parseHistoryReadOptions(['--view', 'index']));
+    expect(indexed[0]).toMatchObject({ preview: '42', previewTruncated: false, resourceCount: 2 });
+    expect(() => filterDashboardHistory(full, parseHistoryReadOptions(['--view', 'index', '--query', '42']))).not.toThrow();
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', '42']))).toHaveLength(1);
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', '7']))).toHaveLength(1);
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', 'ok.log']))).toHaveLength(1);
+  });
+
+  it('returns no rows for a non-array or non-object turn record', () => {
+    expect(dashboardHistoryMessages(null)).toEqual([]);
+    expect(dashboardHistoryMessages({ turns: [] })).toEqual([]);
+    expect(dashboardHistoryMessages([null, 42, 'x', { id: 'ok', askedAt: 1, answeredAt: 2, input: 'hi', state: 'guided' }])).toHaveLength(1);
   });
 });

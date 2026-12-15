@@ -52,7 +52,7 @@ function recoveryHarness(extra: Record<string, unknown> = {}) {
     currentTraexObservedPid: () => 123, findTraexRolloutSetByPid: () => new Set(['live-native-thread']),
     currentBotmuxDispatchAttempt: undefined,
     shouldRecoverUnconfirmedSessionRename, send: vi.fn(), t: (key: string) => key, cliName: () => 'TRAE', log: vi.fn(),
-    restartCliProcess: vi.fn(), ...extra,
+    sessionRenameHistoricalRecorded: undefined, restartCliProcess: vi.fn(), ...extra,
   };
   scope.sessionRenameRecoveryRuntimeAllowed = loadWorkerFunction('sessionRenameRecoveryRuntimeAllowed', scope);
   scope.sessionRenameOwnedRecoverySessionId = loadWorkerFunction('sessionRenameOwnedRecoverySessionId', scope);
@@ -242,6 +242,37 @@ describe('settleSessionRename blocked recovery wiring', () => {
     // Recovery owns the tick: the generic hold-timeout notice and re-arm must not run.
     expect(h.scope.notifySessionRenameInputTimeout).not.toHaveBeenCalled();
     expect(h.scope.armSessionRenameIdleTimeout).not.toHaveBeenCalled();
+  });
+
+  it('preserves a draft over an already recorded rename, then drains when the composer clears', () => {
+    const h = settleBlockedWiringHarness(true);
+    armPersistentBlockedReattach(h, false);
+    h.scope.sessionRenameHistoricalRecorded = () => true;
+    vi.advanceTimersByTime(45_000);
+    h.settle('timer');
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.forceClearSessionRenameInFlight).not.toHaveBeenCalled();
+    expect(h.scope.flushPending).not.toHaveBeenCalled();
+
+    h.scope.currentSurface = 'settled';
+    h.settle('timer');
+    expect(h.scope.forceClearSessionRenameInFlight).toHaveBeenCalledOnce();
+    expect(h.scope.restoreSessionRenameReadiness).toHaveBeenCalledWith('settled', { preserveReattachGate: true });
+    expect(h.scope.flushPending).toHaveBeenCalledOnce();
+    expect(h.scope.send).not.toHaveBeenCalled();
+  });
+
+  it('accepts a confirmed empty prompt after Web input without resubmitting or restarting', () => {
+    const h = settleBlockedWiringHarness(true);
+    h.scope.webTerminalInputGeneration++;
+    h.settle('timer');
+    h.scope.sessionRenameHistoricalRecorded = () => true;
+    h.scope.currentSurface = 'settled';
+    h.settle('prompt');
+    expect(h.scope.forceClearSessionRenameInFlight).toHaveBeenCalledOnce();
+    expect(h.scope.resubmitSessionRename).not.toHaveBeenCalled();
+    expect(h.scope.restartCliProcess).not.toHaveBeenCalled();
+    expect(h.scope.flushPending).not.toHaveBeenCalled();
   });
 
   it('never restarts an ordinary blocked surface whose rename is not reattach-inherited', () => {

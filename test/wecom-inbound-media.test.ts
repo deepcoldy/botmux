@@ -373,6 +373,42 @@ describe('企微入站媒体：评审补充的完整性与交叠覆盖', () => {
     expect(transport.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'mstop-cmd' }), expect.stringContaining('已停止'));
   });
 
+  it('下载在途时 /stop 既要取消媒体，也要停掉同一发起人已在跑的任务（不互斥）', async () => {
+    // 回归对抗复核 F1：旧逻辑里媒体回执命中后整段任务停止被跳过，第一条 /stop
+    // 回复「已停止该消息的处理」但运行中的 t1 未被中断，要再发一条 /stop 才行。
+    const dir = tempDir();
+    const replies: string[] = [];
+    const transport = { reply: vi.fn(async (_m: unknown, text: string) => { replies.push(text); }), send: vi.fn(async () => {}) };
+    const interrupt = vi.fn(async () => {});
+    const core: WecomCore = {
+      trigger: vi.fn(async () => ({ ok: true, triggerId: 't1', target: { kind: 'turn', sessionId: 's1' } })),
+      result: vi.fn(async () => ({ ok: true, state: 'running' })),
+      interrupt,
+    };
+    const download = vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_res, rej) => {
+      init?.signal?.addEventListener('abort', () => rej(new Error('aborted')));
+    })) as unknown as typeof fetch;
+    const bridge = new WecomBridge({
+      botId: 'bot', stateFile: join(dir, 'state.json'), allowedUsers: ['alice'], transport, core,
+      policy: () => ({ allowedUsers: ['alice'], disableStreamingCard: true }),
+      media: { dir: join(dir, 'media'), download },
+    } as any);
+    const text = (messageId: string, content: string): WecomInboundMessage => ({
+      messageId, userId: 'alice', conversationId: 'alice', chatType: 'single', text: content,
+      attachments: [], replyContext: { requestId: `req-${messageId}` },
+    });
+
+    await bridge.receive(text('m1', '长任务'));
+    await bridge.tick();
+    const mediaP = bridge.receive(imageMessage('m2'));
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
+
+    await bridge.receive(text('stop1', '/stop'));
+    await mediaP.catch(() => {});
+    expect(interrupt).toHaveBeenCalledWith('s1', 't1');
+    expect(replies.some(t => t.includes('停止当前任务'))).toBe(true);
+  });
+
   it('额度交接重建请求时，源指令带附件则明确告知备用 Bot 无法读取，不静默丢失', () => {
     const base = peerFallbackInstruction(undefined);
     expect(base).toContain('受控交接');

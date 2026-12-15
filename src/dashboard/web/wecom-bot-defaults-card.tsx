@@ -203,6 +203,13 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
           defaultWorkingDirAutoWorktreeNotify: settings.defaultWorkingDirAutoWorktreeNotify !== false,
           sandbox: mode !== 'off',
           mode,
+          // Explicit receipt so the shared BotAgentSection can distinguish a
+          // current daemon (key present, possibly null after clear) from an old
+          // daemon that omits the field entirely. Spreading ...settings would
+          // drop the key when the value was deleted.
+          qoderPermissionMode: typeof settings.qoderPermissionMode === 'string'
+            ? settings.qoderPermissionMode
+            : null,
           ...(settings.herdr ? { herdr: JSON.stringify(settings.herdr) } : {}),
           ...(settings.riff ? { riff: JSON.stringify(settings.riff) } : {}),
         },

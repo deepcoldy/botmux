@@ -272,6 +272,7 @@ The footer at the bottom of the final reply card can show the items below; toggl
 |---------|---------|---------|
 | `replyFooterEnabled` | Master switch; when off the whole footer is hidden and the item settings are kept | On |
 | `replyFooterBrand` | Brand signature (customize the text with `brandLabel`) | On |
+| `replyFooterConsole` | Platform console link; appears only when remote access is on, the host is bound to the central platform, and the brand signature is shown. Turning it off hides just this link | On |
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |

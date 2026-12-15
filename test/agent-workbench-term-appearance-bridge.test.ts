@@ -27,7 +27,7 @@ function extractTerminalPageFunction(name: string): string {
 
 /** 终端页 `var term=new Terminal({…});` 那一句：注入替身构造函数，拿到它真正传给 xterm 的选项。 */
 function bootTerminalConstructor(width = 1440, autoFontSize: (width: number) => number = () => 14): {
-  options: { theme: Record<string, string>; fontSize: unknown };
+  options: { theme: Record<string, string>; fontSize: unknown; minimumContrastRatio?: number };
 } {
   const source = terminalPageSource();
   const start = source.indexOf('var term=new Terminal({');
@@ -192,6 +192,12 @@ describe('工作台 → 终端 iframe 的外观下发接缝', () => {
       Object.entries(theme).map(([key, value]) => [key, value.toLowerCase()]),
     );
     expect(lower(bootTerminalConstructor().options.theme)).toEqual(lower({ ...WORKBENCH_CLASSIC_TERM_THEME }));
+  });
+
+  // #4534：CLI 常把提示、状态栏写成 ANSI 黑或接近黑的真彩色，在任何深色画布上都看不清。
+  // 对比度下限交给 xterm 按当前主题实时调整，经典与阅读风（外观下发只换 theme）都生效。
+  it('终端页给 xterm 设了 WCAG AA 的最低对比度 4.5', () => {
+    expect(bootTerminalConstructor().options.minimumContrastRatio).toBe(4.5);
   });
 
   it('只认父窗口发来的合法载荷：冒充来源、错类型、脏色值一律丢弃', () => {

@@ -123,6 +123,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     resolveBotToBotSerialInput,
     readGlobalConfig: () => ({}),
   });
+  assert(Number.isFinite(ds.pendingPromptEnqueuedAt), 'opening admission records its queue timestamp');
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
 

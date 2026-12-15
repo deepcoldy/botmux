@@ -416,6 +416,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     for (const [extra, error] of [
       [{ traceDir: null }, 'invalid_trace_dir'],
       [{ traceDir, createTraceDir: 'true' }, 'invalid_create_trace_dir'],
+      [{ traceBytedcli: 'true' }, 'invalid_trace_bytedcli'],
       [{ traceDir: '/' }, 'invalid_trace_dir'],
       [{ traceDir }, 'traceDir_not_found'],
     ] as const) {
@@ -431,6 +432,16 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(statSync(traceDir).mode & 0o777).toBe(0o700);
     const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
     expect(await defaults.json()).toMatchObject({ defaultOncall: { traceDir } });
+    const traceOn = await save({ traceDir, createTraceDir: true, traceBytedcli: true });
+    expect(traceOn.status).toBe(200);
+    expect(await traceOn.json()).toMatchObject({ traceBytedcli: true, defaultOncall: { traceBytedcli: true } });
+    expect(persistedBot().defaultOncall.traceBytedcli).toBe(true);
+    const traceOff = await save({ traceDir, createTraceDir: true, traceBytedcli: false });
+    expect(traceOff.status).toBe(200);
+    const traceOffBody = await traceOff.json();
+    expect(traceOffBody.traceBytedcli).toBe(false);
+    expect(traceOffBody.defaultOncall).not.toHaveProperty('traceBytedcli');
+    expect(persistedBot().defaultOncall).not.toHaveProperty('traceBytedcli');
     for (const extra of [{ mode: 'off' }, { mode: 'default', traceDir: 'ignored' }, {}]) {
       expect(await (await save(extra)).json()).toMatchObject({ ok: true, defaultOncall: { traceDir } });
       expect(persistedBot().defaultOncall.traceDir).toBe(traceDir);
@@ -632,6 +643,27 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       setBot('antigravity', 'zmx');
       expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
+    });
+
+    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
+      const reload = () => {
+        __testOnly_resetBotRegistry();
+        loadBotConfigs().forEach((c: any) => registerBot(c));
+      };
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
+      reload();
+      const before = readFileSync(configPath, 'utf8');
+      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(denied.status).toBe(400);
+      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      // Positive control: a normal Feishu/Lark bot is the supported target.
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
+      reload();
+      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
+      expect(allowed.status).toBe(200);
+      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
     });
 
     it('validates the inherited backend when removing a working override', async () => {
@@ -1073,6 +1105,39 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     const defaultsRes = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
     expect(defaultsRes.status).toBe(200);
     expect(await defaultsRes.json()).toMatchObject({ envelopeInjection: 'auto' });
+  });
+
+  it('/api/bot-super-agent round-trips through PUT, disk and GET /api/bot-default-oncall', async () => {
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).superAgent;
+    };
+    expect(await shown()).toBeNull();
+
+    const payload = {
+      enabled: true,
+      routerSessionMode: 'unified',
+      globalScope: 'all_chats',
+      includeDm: true,
+      defaultWorkerChatId: 'oc_worker_pool_1',
+      defaultWorkerAppId: 'cli_worker_bot_1',
+      maxInlineTickets: 48,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    };
+    const saved = await put('/api/bot-super-agent', JSON.stringify({ superAgent: payload }));
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, superAgent: payload });
+    expect(persistedBot().superAgent).toMatchObject(payload);
+    expect(getBot(APP_ID).config.superAgent).toMatchObject(payload);
+    expect(await shown()).toMatchObject(payload);
+
+    const cleared = await put('/api/bot-super-agent', JSON.stringify({ superAgent: null }));
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ ok: true, superAgent: null });
+    expect(persistedBot()).not.toHaveProperty('superAgent');
+    expect(await shown()).toBeNull();
   });
 });
 

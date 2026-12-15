@@ -56,7 +56,7 @@ export interface BundleDiffEntry {
   id: string;
   locale?: Locale;
   /** What the import would do to this item vs current state. */
-  action: 'add' | 'replace' | 'unchanged' | 'disable';
+  action: 'add' | 'replace' | 'unchanged' | 'disable' | 'remove';
   /** Short before/after preview for the confirm UI. */
   before?: string;
   after?: string;
@@ -66,7 +66,7 @@ export interface BundleImportPreview {
   bundle: CustomizationBundle;
   diff: BundleDiffEntry[];
   /** Aggregate counts for a quick summary line. */
-  summary: { adds: number; replaces: number; disables: number; unchanged: number };
+  summary: { adds: number; replaces: number; disables: number; removes: number; unchanged: number };
 }
 
 // ─── Export ──────────────────────────────────────────────────────────────────
@@ -242,21 +242,58 @@ export function previewBundleImport(
   }
 
   // Skills
+  // Body and disabled flag are compared separately: applyBundle takes both from
+  // the bundle, so either can change while the other stays the same.
   for (const [name, ov] of Object.entries(bundle.builtinSkills ?? {})) {
     const existing = current.builtinSkills?.[name];
-    if (ov.disabled && !ov.body) {
-      diff.push({ kind: 'skill', id: name, action: 'disable', after: '停用' });
-      continue;
-    }
     const existingBody = existing?.body !== undefined ? readSkillOverrideBody(name, scope) : undefined;
-    const action = existingBody === undefined ? 'add' : existingBody === ov.body ? 'unchanged' : 'replace';
-    diff.push({ kind: 'skill', id: name, action, before: preview(existingBody), after: preview(ov.body) });
+    if (ov.body !== undefined) {
+      const action = existingBody === undefined ? 'add' : existingBody === ov.body ? 'unchanged' : 'replace';
+      diff.push({ kind: 'skill', id: name, action, before: preview(existingBody), after: preview(ov.body) });
+    } else if (existing?.body !== undefined) {
+      diff.push({ kind: 'skill', id: name, action: 'remove', before: preview(existingBody) });
+    }
+    if (ov.disabled && !existing?.disabled) {
+      diff.push({ kind: 'skill', id: name, action: 'disable', after: '停用' });
+    } else if (!ov.disabled && existing?.disabled) {
+      diff.push({ kind: 'skill', id: name, action: 'remove', before: '停用' });
+    } else if (ov.disabled && ov.body === undefined) {
+      diff.push({ kind: 'skill', id: name, action: 'unchanged', after: '停用' });
+    }
+  }
+
+  // applyBundle replaces the whole state, so current overrides the bundle does
+  // not carry are dropped on import; list them so the confirm step shows it.
+  for (const [loc, entries] of Object.entries(current.promptOverrides ?? {}) as [Locale, Record<string, string>][]) {
+    for (const [key, val] of Object.entries(entries)) {
+      if (!Object.hasOwn(bundle.promptOverrides?.[loc] ?? {}, key)) {
+        diff.push({ kind: 'prompt', id: key, locale: loc, action: 'remove', before: preview(val) });
+      }
+    }
+  }
+  for (const [key, val] of Object.entries(current.conditionalLines ?? {})) {
+    if (!Object.hasOwn(bundle.conditionalLines ?? {}, key)) {
+      diff.push({ kind: 'conditional', id: key, action: 'remove', before: String(val) });
+    }
+  }
+  for (const [loc, val] of Object.entries(current.responseStyle ?? {}) as [Locale, string][]) {
+    if (!Object.hasOwn(bundle.responseStyle ?? {}, loc)) {
+      diff.push({ kind: 'responseStyle', id: 'responseStyle', locale: loc, action: 'remove', before: preview(val) });
+    }
+  }
+  for (const [name, entry] of Object.entries(current.builtinSkills ?? {})) {
+    if (!Object.hasOwn(bundle.builtinSkills ?? {}, name)) {
+      const body = entry.body !== undefined ? preview(readSkillOverrideBody(name, scope)) : undefined;
+      const before = [entry.disabled ? '停用' : undefined, body].filter(Boolean).join(' · ');
+      diff.push({ kind: 'skill', id: name, action: 'remove', before: before || undefined });
+    }
   }
 
   const summary = {
     adds: diff.filter((d) => d.action === 'add').length,
     replaces: diff.filter((d) => d.action === 'replace').length,
     disables: diff.filter((d) => d.action === 'disable').length,
+    removes: diff.filter((d) => d.action === 'remove').length,
     unchanged: diff.filter((d) => d.action === 'unchanged').length,
   };
   return { bundle, diff, summary };

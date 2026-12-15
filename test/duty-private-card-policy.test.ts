@@ -36,6 +36,16 @@ const predicates = [
 ] as const;
 
 describe.each(predicates)('%s', (_name, disabled) => {
+  it('suppresses the exact personal-result turn while leaving subsequent ordinary turns available', () => {
+    const ds = fixture();
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    ds.currentTurnId = turnId;
+    ds.session.scheduledRun = { taskId: 'abcdef12', runId: 'run-private', turnId,
+      resultDelivery: { users: ['ou_private'], chats: [] } };
+    expect(disabled(ds, turnId)).toBe(true);
+    expect(disabled(ds)).toBe(true);
+    expect(disabled(ds, 'om_followup')).toBe(false);
+  });
   it('does not latch card suppression onto a later ordinary Feishu turn after a private duty turn', () => {
     const ds = fixture({ dutyPrivateTranscript: true });
     expect(disabled(ds, 'om_later_normal_reply')).toBe(false);
@@ -82,7 +92,7 @@ describe.each(predicates)('%s', (_name, disabled) => {
   });
 });
 
-it('arms the duty response budget from the real worker-start IPC branch', () => {
+it('marks a private history turn active from the real worker-start IPC branch', () => {
   const start = vi.fn();
   const turnId = dutyHistoryTurnPrefix + 'worker-start';
   const worker = {};

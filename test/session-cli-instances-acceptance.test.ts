@@ -1,14 +1,18 @@
 /** Independent acceptance: real files and subprocesses, no real account or live daemon. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BotConfig } from '../src/bot-registry.js';
 import {
+  applyCodexInstanceEnv,
   codexInstanceEnv,
   codexInstanceIdentity,
+  effectiveCodexInstanceBinding,
+  legacyCodexInstanceBinding,
   newSessionCodexInstanceState,
   normalizeCodexInstancePool,
+  resolveSessionFrozenCodexHome,
   selectWeightedCodexInstance,
   validateCodexGoalHome,
   validateCodexInstanceHome,
@@ -546,5 +550,282 @@ describe('A4/A5: actual durable session store', () => {
     expect(() => assertCodexInstanceConfigWrite([], [bot(), second])).toThrow(/different bots/);
     second.codexInstancePool = { ...pool(), instances: [{ id: 'a', codexHome: accountHome('c') }] };
     expect(() => assertCodexInstanceConfigWrite([], [bot(), second])).not.toThrow();
+  });
+
+  it('migrates legacy sessions to their frozen cliConfigDir / codexProfileHome and repairs drifted legacy rows atomically', () => {
+    sessionStore.init('acceptance-app');
+    const customHome = join(root, 'frozen-custom');
+    const specialCharsHome = join(root, 'codex~work$1');
+    const profileHome = join(root, 'frozen-profile');
+    const tildeDirName = `botmux-legacy-tilde-${process.pid}`;
+    const tildeExpanded = join(homedir(), tildeDirName);
+    const defaultHome = join(homedir(), '.codex');
+
+    const withDir = create('other');
+    withDir.cliId = 'codex';
+    withDir.larkAppId = 'acceptance-app';
+    withDir.cliConfigDir = customHome;
+    withDir.agentFrozen = true;
+    sessionStore.updateSession(withDir);
+
+    // Closed historical row with literal `~` and `$` (legal under normalizeCliConfigDir)
+    // must migrate cleanly instead of rolling back the whole bot's migration transaction.
+    const withSpecialChars = create('other');
+    withSpecialChars.cliId = 'codex';
+    withSpecialChars.larkAppId = 'acceptance-app';
+    withSpecialChars.cliConfigDir = specialCharsHome;
+    withSpecialChars.agentFrozen = true;
+    sessionStore.updateSession(withSpecialChars);
+    sessionStore.closeSession(withSpecialChars.sessionId);
+
+    const withTilde = create('other');
+    withTilde.cliId = 'codex';
+    withTilde.larkAppId = 'acceptance-app';
+    withTilde.cliConfigDir = `~/${tildeDirName}`;
+    withTilde.agentFrozen = true;
+    sessionStore.updateSession(withTilde);
+
+    const profileSeed = create('other');
+    const withProfile = sessionStore.createSession('oc_acceptance', 'om_profile', 'profile', 'group', 'thread', {
+      source: 'other',
+      inherit: { ...profileSeed, cliId: 'codex', larkAppId: 'acceptance-app', codexProfile: 'work', codexProfileHome: profileHome },
+    });
+    withProfile.cliId = 'codex';
+    withProfile.larkAppId = 'acceptance-app';
+    withProfile.agentFrozen = true;
+    sessionStore.updateSession(withProfile);
+
+    // Pre-existing drifted legacy row written by an older build (synthesized ~/.codex + isolated auth).
+    const drifted = create('other');
+    drifted.cliId = 'codex';
+    drifted.larkAppId = 'acceptance-app';
+    drifted.cliConfigDir = customHome;
+    drifted.agentFrozen = true;
+    drifted.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(drifted);
+
+    const plain = create('other');
+    plain.cliId = 'codex';
+    plain.larkAppId = 'acceptance-app';
+    plain.agentFrozen = true;
+    sessionStore.updateSession(plain);
+
+    // Even if the live bot enables isolated auth sync, frozen custom/profile homes stay authoritative.
+    registerCodexInstanceBot({ ...bot(), codexAuthSync: 'isolated' } as BotConfig);
+    sessionStore.init('acceptance-app');
+    const migrated = sessionStore.listSessionsStrict();
+    const byId = (id: string) => migrated.find(r => r.sessionId === id)!;
+
+    expect(byId(withDir.sessionId).cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: customHome, authMode: 'global',
+    });
+    expect(byId(withSpecialChars.sessionId).cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: specialCharsHome, authMode: 'global',
+    });
+    expect(byId(withSpecialChars.sessionId).status).toBe('closed');
+    expect(codexInstanceEnv({}, byId(withSpecialChars.sessionId).cliInstanceBinding).CODEX_HOME).toBe(specialCharsHome);
+    expect(byId(withTilde.sessionId).cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: tildeExpanded, authMode: 'global',
+    });
+    expect(byId(withProfile.sessionId).cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: profileHome, authMode: 'global',
+    });
+    expect(byId(drifted.sessionId).cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: customHome, authMode: 'global',
+    });
+    expect(byId(plain.sessionId).cliInstanceBinding?.source).toBe('legacy');
+    expect(byId(plain.sessionId).cliInstanceBinding?.authMode).toBe('isolated');
+    expect(byId(plain.sessionId).cliInstanceBinding?.codexHome).not.toBe(customHome);
+
+    // Store reload is idempotent (0 writes on second init + listSessionsStrict),
+    // and ordinary updateSession still enforces immutability.
+    let reloadWrites = 0;
+    sessionStore.__testOnly_setBeforeRowPersist(() => { reloadWrites++; });
+    sessionStore.init('acceptance-app');
+    sessionStore.listSessionsStrict();
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    expect(reloadWrites).toBe(0);
+    expect(legacyCodexInstanceBinding(byId(drifted.sessionId), bot(), join(root, 'bot-home'))).toBeUndefined();
+    expect(() => sessionStore.updateSession({
+      ...byId(drifted.sessionId),
+      cliInstanceBinding: { ...byId(drifted.sessionId).cliInstanceBinding!, codexHome: b },
+    })).toThrow(/immutable/);
+
+    // Even after a bot removes codexInstancePool, a pre-existing drifted legacy row is still repaired on reload.
+    clearCodexInstanceBots();
+    const poolRemovedDrifted = create('other');
+    poolRemovedDrifted.cliId = 'codex';
+    poolRemovedDrifted.larkAppId = 'acceptance-app';
+    poolRemovedDrifted.cliConfigDir = specialCharsHome;
+    poolRemovedDrifted.agentFrozen = true;
+    poolRemovedDrifted.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(poolRemovedDrifted);
+    sessionStore.init('acceptance-app');
+    expect(sessionStore.listSessionsStrict().find(r => r.sessionId === poolRemovedDrifted.sessionId)?.cliInstanceBinding).toEqual({
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex', codexHome: specialCharsHome, authMode: 'global',
+    });
+  });
+
+  it('prefers frozen cliConfigDir/codexProfileHome over stale legacy bindings in env and transcript resolution while keeping explicit pool authority', async () => {
+    const customHome = join(root, 'runtime-custom');
+    const profileHome = join(root, 'runtime-profile');
+    const staleHome = join(root, 'runtime-stale-default');
+    const cliSessionId = '019dd80d-d922-7a11-8339-0208d8c5b494';
+    const rollouts = Object.fromEntries([a, customHome, profileHome, staleHome].map(home => {
+      const dir = join(home, 'sessions', '2026', '12', '10');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `rollout-test-${cliSessionId}.jsonl`);
+      writeFileSync(file, '{}\n');
+      return [home, file];
+    }));
+
+    // 1. Stale legacy binding + frozen cliConfigDir / codexProfileHome -> frozen home wins; adopted sessions ignored.
+    const staleLegacy = {
+      version: 1 as const, source: 'legacy' as const, instanceId: null, cliId: 'codex' as const,
+      codexHome: staleHome, authMode: 'isolated' as const,
+    };
+    expect(effectiveCodexInstanceBinding(staleLegacy, { cliConfigDir: customHome })).toEqual({
+      ...staleLegacy, codexHome: customHome, authMode: 'global',
+    });
+    expect(effectiveCodexInstanceBinding(staleLegacy, { codexProfileHome: profileHome })).toEqual({
+      ...staleLegacy, codexHome: profileHome, authMode: 'global',
+    });
+    expect(effectiveCodexInstanceBinding(staleLegacy, { cliConfigDir: customHome, adoptMode: true })).toEqual(staleLegacy);
+    expect(effectiveCodexInstanceBinding(staleLegacy, { cliConfigDir: customHome, adoptedFrom: { pid: 1 } })).toEqual(staleLegacy);
+
+    const legacyEnv: NodeJS.ProcessEnv = { OPENAI_API_KEY: 'keep-for-legacy', CODEX_HOME: '/ambient' };
+    applyCodexInstanceEnv(legacyEnv, staleLegacy, { cliConfigDir: customHome });
+    expect(legacyEnv.CODEX_HOME).toBe(customHome);
+    expect(legacyEnv.OPENAI_API_KEY).toBe('keep-for-legacy');
+
+    // 2. Explicit pool/default binding + decoy cliConfigDir -> explicit binding wins and strips API keys.
+    const explicitBinding = newSessionCodexInstanceState(bot(), 'http').cliInstanceBinding!;
+    expect(effectiveCodexInstanceBinding(explicitBinding, { cliConfigDir: customHome })).toEqual(explicitBinding);
+    const poolEnv = codexInstanceEnv({ OPENAI_API_KEY: 'strip-me', CODEX_HOME: customHome }, explicitBinding, { cliConfigDir: customHome });
+    expect(poolEnv.CODEX_HOME).toBe(a);
+    expect(poolEnv.OPENAI_API_KEY).toBeUndefined();
+
+    // 3. Transcript resolver in a read-only (`owner: false`) process where SQLite migration cannot write:
+    // unrepaired stale legacy rows still resolve frozen home, while explicit pool rows stay locked inside pool home.
+    sessionStore.init('acceptance-app');
+    const staleDirRow = create('other');
+    staleDirRow.cliId = 'codex';
+    staleDirRow.larkAppId = 'acceptance-app';
+    staleDirRow.cliSessionId = cliSessionId;
+    staleDirRow.cliConfigDir = customHome;
+    staleDirRow.cliInstanceBinding = staleLegacy;
+    sessionStore.updateSession(staleDirRow);
+
+    const staleProfSeed = create('other');
+    const staleProfRow = sessionStore.createSession('oc_acceptance', 'om_stale_prof', 'stale-prof', 'group', 'thread', {
+      source: 'other',
+      inherit: { ...staleProfSeed, cliId: 'codex', larkAppId: 'acceptance-app', codexProfile: 'work', codexProfileHome: profileHome },
+    });
+    staleProfRow.cliId = 'codex';
+    staleProfRow.larkAppId = 'acceptance-app';
+    staleProfRow.cliSessionId = cliSessionId;
+    staleProfRow.cliInstanceBinding = staleLegacy;
+    sessionStore.updateSession(staleProfRow);
+
+    const explicitRow = create('other');
+    explicitRow.cliId = 'codex';
+    explicitRow.larkAppId = 'acceptance-app';
+    explicitRow.cliSessionId = cliSessionId;
+    explicitRow.cliConfigDir = customHome;
+    explicitRow.cliInstanceBinding = explicitBinding;
+    sessionStore.updateSession(explicitRow);
+
+    // Reopen read-only (`owner: false`) so the durable rows stay unrepaired in SQLite.
+    sessionStore.init('acceptance-app', { owner: false });
+    expect(sessionStore.getSessionFresh(staleDirRow.sessionId)?.cliInstanceBinding?.codexHome).toBe(staleHome);
+
+    const { resolveSessionTranscriptPath } = await import('../src/services/transcript-resolver.js');
+    expect(resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: staleDirRow.sessionId, cliSessionId, larkAppId: 'acceptance-app', fresh: true,
+    })?.path).toBe(rollouts[customHome]);
+    expect(resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: staleProfRow.sessionId, cliSessionId, larkAppId: 'acceptance-app', fresh: true,
+    })?.path).toBe(rollouts[profileHome]);
+    expect(resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: explicitRow.sessionId, cliSessionId, larkAppId: 'acceptance-app', fresh: true,
+    })?.path).toBe(rollouts[a]);
+    expect(resolveSessionTranscriptPath({
+      cliId: 'codex', sessionId: explicitRow.sessionId, cliSessionId, larkAppId: 'other-app', fresh: true,
+    })).toBeNull();
+  });
+
+  it('keeps one malformed CR/LF frozen-home row from aborting the whole migration or blocking writes', () => {
+    // Embedded CR/LF is accepted by normalizeCliConfigDir but is unsafe in
+    // CODEX_HOME; the frozen-home resolver must refuse it rather than throw.
+    expect(resolveSessionFrozenCodexHome({ cliConfigDir: '/data/bad\nLF-home' })).toBeUndefined();
+    expect(resolveSessionFrozenCodexHome({ cliConfigDir: '/data/bad\rCR-home' })).toBeUndefined();
+
+    sessionStore.init('acceptance-app');
+    const defaultHome = join(homedir(), '.codex');
+    const healthyHome = join(root, 'healthy-frozen');
+    const malformedHome = join(root, 'bad\nLF-home');
+
+    const healthy = create('other');
+    healthy.cliId = 'codex';
+    healthy.larkAppId = 'acceptance-app';
+    healthy.cliConfigDir = healthyHome;
+    healthy.agentFrozen = true;
+    healthy.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(healthy);
+
+    const malformed = create('other');
+    malformed.cliId = 'codex';
+    malformed.larkAppId = 'acceptance-app';
+    malformed.cliConfigDir = malformedHome;
+    malformed.agentFrozen = true;
+    malformed.cliInstanceBinding = {
+      version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+      codexHome: defaultHome, authMode: 'isolated',
+    };
+    sessionStore.updateSession(malformed);
+
+    // Re-init with NO pool: the repair-only branch must isolate the bad row
+    // instead of throwing on every load and wedging all writes/startup.
+    sessionStore.init('acceptance-app');
+    expect(() => sessionStore.listSessionsStrict()).not.toThrow();
+    const afterNoPool = sessionStore.listSessionsStrict();
+    expect(afterNoPool.find(r => r.sessionId === healthy.sessionId)?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    const badAfter = afterNoPool.find(r => r.sessionId === malformed.sessionId)!;
+    expect(badAfter.cliConfigDir).toBe(malformedHome);
+    expect(badAfter.cliInstanceBinding?.codexHome).toBe(defaultHome);
+    expect(badAfter.cliInstanceBinding?.authMode).toBe('isolated');
+
+    // Writes stay available after the bad row.
+    expect(() => sessionStore.createSession('oc_acceptance', 'om_after_bad', 'after', 'group', 'thread', { source: 'other' })).not.toThrow();
+    const healthyCached = sessionStore.getSession(healthy.sessionId);
+    expect(healthyCached?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    expect(() => sessionStore.updateSession({ ...healthyCached!, model: 'keep-writing' })).not.toThrow();
+
+    // The pool branch isolates the same row too and still migrates healthy rows.
+    // A wrapperCli session with no binding makes legacyCodexInstanceBinding
+    // throw "home is ambiguous"; one such row must not abort the pool migration.
+    const ambiguous = create('other');
+    ambiguous.cliId = 'codex';
+    ambiguous.larkAppId = 'acceptance-app';
+    ambiguous.wrapperCli = '/usr/local/bin/codex-wrapper';
+    ambiguous.agentFrozen = true;
+    sessionStore.updateSession(ambiguous);
+
+    registerCodexInstanceBot({ ...bot(), codexAuthSync: 'isolated' } as BotConfig);
+    sessionStore.init('acceptance-app');
+    expect(() => sessionStore.listSessionsStrict()).not.toThrow();
+    const afterPool = sessionStore.listSessionsStrict();
+    expect(afterPool.find(r => r.sessionId === malformed.sessionId)?.cliInstanceBinding?.codexHome).toBe(defaultHome);
+    expect(afterPool.find(r => r.sessionId === healthy.sessionId)?.cliInstanceBinding?.codexHome).toBe(healthyHome);
+    expect(afterPool.find(r => r.sessionId === ambiguous.sessionId)?.cliInstanceBinding).toBeUndefined();
   });
 });

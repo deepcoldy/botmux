@@ -72,6 +72,19 @@ export type WriteSessionResult =
   | { kind: 'conflict'; current?: DurableSessionRecord }
   | { kind: 'stale_lease' };
 
+export interface DeleteSessionInput {
+  /** lease.sessionKey 必须与目标 sessionKey 相同。 */
+  lease: SessionLease;
+  /** 仅当存储当前 revision 精确匹配时才删除，防止误删并发恢复/复活的新记录。 */
+  expectedRevision: number;
+}
+
+export type DeleteSessionResult =
+  | { kind: 'deleted' }
+  | { kind: 'not_found' }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' };
+
 /**
  * 与 canonical Session 分表保存的内部共享状态。
  *
@@ -163,6 +176,15 @@ export interface RetryInboxClaimInput {
 export type InboxClaimMutationResult =
   | { kind: 'applied'; claim?: InboxClaim }
   | { kind: 'stale' };
+
+export type DurableInboxState = 'queued' | 'claimed' | 'completed';
+
+export interface DurableInboxStatus {
+  eventId: string;
+  state: DurableInboxState;
+  updatedAt: number;
+  completedAt?: number;
+}
 
 export const DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND = 'lark-close-command' as const;
 export type DurableOutboxFifoLane = 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND;
@@ -378,6 +400,22 @@ export interface ReconcileControlOperationInput {
   outcome: ControlOperationReconciliationOutcome;
 }
 
+export interface CommitControlOperationCanonicalInput {
+  lease: SessionLease;
+  operationId: string;
+  /** CAS anchor for both the canonical value and its permanent operation proof. */
+  expectedRevision: number;
+  value: DurableJson;
+  /** Idempotent user-visible output committed in the same transaction. */
+  outbox: DurableOutboxMessage[];
+}
+
+export type CommitControlOperationCanonicalResult =
+  | { kind: 'written'; record: DurableSessionRecord }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' }
+  | { kind: 'outbox_conflict'; messageId: string };
+
 export type ReconcileControlOperationResult =
   | { kind: 'applied'; record: DurableControlOperationRecord }
   | { kind: 'stale' }
@@ -411,6 +449,12 @@ export interface DurableSessionStateStore {
     nextSessionKey?: string;
   }>;
   writeSession(input: WriteSessionInput): Promise<WriteSessionResult>;
+  /**
+   * 按租约与 revision CAS 安全删除 canonical Session 记录；可选以兼容旧 provider。
+   * 实现必须保证同一 sessionKey 删除后重建时不会复用历史 revision（revision 单调递增），
+   * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
+   */
+  deleteSession?(input: DeleteSessionInput): Promise<DeleteSessionResult>;
 }
 
 /**
@@ -462,6 +506,13 @@ export interface DurableInboxStore {
    *  or `undefined` when there is no such row. Optional: a store without it
    *  leaves every row that needs it a barrier. */
   readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null } | undefined>;
+  /**
+   * Optional read-only status probe for an Inbox row, used by admission-evidence
+   * TTL GC to verify that the corresponding Inbox event is terminal (`completed`)
+   * before pruning its auxiliary evidence record. Returns `undefined` when no
+   * Inbox row exists for `eventId`.
+   */
+  readInboxStatus?(eventId: string): Promise<DurableInboxStatus | undefined>;
 }
 
 export interface DurableFencedInboxStore extends DurableInboxStore {
@@ -521,6 +572,10 @@ export interface DurableControlOperationStore {
     input: ReconcileControlOperationInput,
   ): Promise<ReconcileControlOperationResult>;
   readControlOperation(operationId: string): Promise<DurableControlOperationRecord | undefined>;
+  /** Atomically CAS canonical Session, record its permanent operation proof, and enqueue output. */
+  commitControlOperationCanonical?(
+    input: CommitControlOperationCanonicalInput,
+  ): Promise<CommitControlOperationCanonicalResult>;
 }
 
 export interface DurableCoordinationStore

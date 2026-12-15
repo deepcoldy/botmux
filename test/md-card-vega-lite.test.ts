@@ -120,6 +120,15 @@ describe('buildCardBodyElements · vega-lite fences', () => {
     expect(diagnostics).toEqual([{ kind: 'chart_degraded', reason: 'card_budget_exceeded', title: 'Big' }]);
   });
 
+  it('counts tables created by chart degradation against the same card limit', () => {
+    const tables = Array(5).fill('| A | B |\n| --- | --- |\n| x | y |').join('\n\n');
+    const values = Array.from({ length: 480 }, (_, i) => ({ d: `day-${i}-${'"\\'.repeat(8)}`, v: i }));
+    const card = createReplyCard(buildCardBodyElements(`${tables}\n\n${chart('Big', values)}`));
+    expect(fitChartsToCardBudget(card).fits).toBe(true);
+    expect(card.body.elements.filter(e => e.tag === 'table')).toHaveLength(5);
+    expect(card.body.elements.find(e => e.tag === 'div')?.text).toMatchObject({ tag: 'plain_text', content: expect.stringContaining('day-0') });
+  });
+
   it('keeps shrinking degraded tables down to the notice when even 50 rows do not fit', () => {
     const wide = Array.from({ length: 50 }, (_, i) => Object.fromEntries(
       Array.from({ length: 10 }, (_, c) => [`col${c}`, `${i}-${'宽'.repeat(12)}`]),

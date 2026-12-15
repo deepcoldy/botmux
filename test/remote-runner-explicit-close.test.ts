@@ -689,13 +689,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     },
   );
 
-  it('uses an empty, non-deferred resume fork for the control-only wake', async () => {
+  it.each(['test-provider', 'tmates'])('uses a non-deferred control wake for %s', async provider => {
     const { ds } = createFixture(false);
+    ds.session.remoteBackendState!.provider = provider;
+    sessionStore.updateSession(ds.session);
     const fork = vi.fn((
       target: DaemonSession,
       prompt: unknown,
       resume: unknown,
-      opts: { deferDuringDeviceIsolation?: boolean; onAdmission?: (value: 'accepted') => void },
+      opts: { remoteResumeMode?: string; deferDuringDeviceIsolation?: boolean; onAdmission?: (value: 'accepted') => void },
     ) => {
       const worker = createFakeWorker();
       target.worker = worker as never;
@@ -710,6 +712,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(fork).toHaveBeenCalledTimes(1);
     expect(fork.mock.calls[0]?.[1]).toBe('');
     expect(fork.mock.calls[0]?.[2]).toBe(true);
+    expect(fork.mock.calls[0]?.[3].remoteResumeMode).toBe(provider === 'tmates' ? 'close-control' : undefined);
     expect(fork.mock.calls[0]?.[3]).toMatchObject({
       deferDuringDeviceIsolation: false,
       onAdmission: expect.any(Function),

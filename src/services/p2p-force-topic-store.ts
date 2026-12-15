@@ -8,11 +8,12 @@
  * so the dispatcher records the explicit user intent before releasing its raw
  * per-chat routing lane.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 
 const MAX_ROOTS_PER_APP = 10_000;
 
@@ -20,17 +21,25 @@ type RootRecord = { chatId: string; createdAt: number };
 type RootStore = Record<string, RootRecord>;
 
 const caches = new Map<string, Map<string, RootRecord>>();
+const fileStamps = new Map<string, string>();
+
+function fileStamp(file: string): string {
+  if (!existsSync(file)) return `${file}:missing`;
+  const stat = statSync(file, { bigint: true });
+  return `${file}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+}
 
 function fileFor(larkAppId: string): string {
   return join(config.session.dataDir, 'p2p-force-topic-roots', `${larkAppId}.json`);
 }
 
-function load(larkAppId: string): Map<string, RootRecord> {
+function load(larkAppId: string, strict = false): Map<string, RootRecord> {
+  const file = fileFor(larkAppId);
+  const stamp = fileStamp(file);
   const cached = caches.get(larkAppId);
-  if (cached) return cached;
+  if (cached && fileStamps.get(larkAppId) === stamp) return cached;
 
   const roots = new Map<string, RootRecord>();
-  const file = fileFor(larkAppId);
   try {
     if (existsSync(file)) {
       const parsed = JSON.parse(readFileSync(file, 'utf-8')) as RootStore;
@@ -53,33 +62,46 @@ function load(larkAppId: string): Map<string, RootRecord> {
     }
   } catch (err) {
     logger.warn(`[p2p-force-topic] failed to load ${file}: ${err}`);
+    if (strict) throw err;
   }
+  fileStamps.set(larkAppId, stamp);
   caches.set(larkAppId, roots);
   return roots;
 }
 
-function persist(larkAppId: string, roots: Map<string, RootRecord>): void {
+function persist(larkAppId: string, roots: Map<string, RootRecord>, durable = false): void {
   const file = fileFor(larkAppId);
   try {
     mkdirSync(dirname(file), { recursive: true });
-    atomicWriteFileSync(file, `${JSON.stringify(Object.fromEntries(roots), null, 2)}\n`, { mode: 0o600 });
+    atomicWriteFileSync(file, `${JSON.stringify(Object.fromEntries(roots), null, 2)}\n`, { mode: 0o600, durable });
+    fileStamps.set(larkAppId, fileStamp(file));
   } catch (err) {
     // Keep the in-process marker even if persistence is temporarily unavailable.
     logger.warn(`[p2p-force-topic] failed to persist ${file}: ${err}`);
+    if (durable) {
+      caches.delete(larkAppId); fileStamps.delete(larkAppId);
+      throw err;
+    }
   }
 }
 
-export function recordP2pForceTopicRoot(larkAppId: string, rootId: string, chatId: string): void {
+export function recordP2pForceTopicRoot(larkAppId: string, rootId: string, chatId: string, options?: { durable?: boolean }): void {
   if (!larkAppId || !rootId || !chatId) return;
-  const roots = load(larkAppId);
-  roots.delete(rootId);
-  roots.set(rootId, { chatId, createdAt: Date.now() });
-  while (roots.size > MAX_ROOTS_PER_APP) {
-    const oldest = roots.keys().next().value as string | undefined;
-    if (!oldest) break;
-    roots.delete(oldest);
-  }
-  persist(larkAppId, roots);
+  const file = fileFor(larkAppId);
+  mkdirSync(dirname(file), { recursive: true });
+  withFileLockSync(file, () => {
+    // Re-read under the lock, even if this process has an older cached map.
+    fileStamps.delete(larkAppId);
+    const roots = load(larkAppId, true);
+    roots.delete(rootId);
+    roots.set(rootId, { chatId, createdAt: Date.now() });
+    while (roots.size > MAX_ROOTS_PER_APP) {
+      const oldest = roots.keys().next().value as string | undefined;
+      if (!oldest) break;
+      roots.delete(oldest);
+    }
+    persist(larkAppId, roots, options?.durable);
+  });
 }
 
 export function isP2pForceTopicRoot(larkAppId: string, rootId: string, chatId: string): boolean {
@@ -94,13 +116,19 @@ export function isP2pForceTopicRoot(larkAppId: string, rootId: string, chatId: s
  *  the delete symmetric with isP2pForceTopicRoot's chat match. */
 export function removeP2pForceTopicRoot(larkAppId: string, rootId: string, chatId?: string): void {
   if (!larkAppId || !rootId) return;
-  const roots = load(larkAppId);
-  if (chatId && roots.get(rootId)?.chatId !== chatId) return;
-  if (!roots.delete(rootId)) return;
-  persist(larkAppId, roots);
+  const file = fileFor(larkAppId);
+  mkdirSync(dirname(file), { recursive: true });
+  withFileLockSync(file, () => {
+    fileStamps.delete(larkAppId);
+    const roots = load(larkAppId, true);
+    if (chatId && roots.get(rootId)?.chatId !== chatId) return;
+    if (!roots.delete(rootId)) return;
+    persist(larkAppId, roots);
+  });
 }
 
 /** Test-only: simulate a daemon restart without touching persisted files. */
 export function __resetP2pForceTopicRootsForTest(): void {
   caches.clear();
+  fileStamps.clear();
 }

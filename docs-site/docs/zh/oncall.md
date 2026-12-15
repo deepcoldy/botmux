@@ -128,6 +128,48 @@ Dashboard 里的设置都写在 `bots.json` 里，也可以手动改：
 
 其它字段见 [bots.json 配置](/bots-json)。
 
+## 执行轨迹与自我改进
+
+<video src="img/video-oncall-self-improve.mp4" controls preload="metadata" style="width:100%;border-radius:8px"></video>
+
+- 在 Dashboard「Bot 配置 → Oncall → 执行轨迹」中开启记录，设置存储目录和保留期限。列表可以按群或时间筛选，支持翻页和每页显示 10、20 或 50 条。打开一条轨迹可查看原始触发消息、摘要与结论，以及会话启动时的 Git 仓库和 Skill 版本快照。
+- 在「自我改进」中设置定时复盘，也可以点击「立即复盘」。BotMux 根据近期值班会话和群聊上下文生成 Skill 或角色改进建议。Owner 审批并应用所选改动后才会生效，之后可通过快照回滚。需要把已审批的 Skill 改动同步回来源仓库时，按下一节配置发布。
+
+## 把复盘改动发布回 Skill 来源仓库
+
+打开 **Bot 配置 → Oncall → 自我改进 → 高级设置 → Skill 来源仓库**，填入按仓库名配置的 JSON。手动编辑时，把同一份 JSON 放入该 bot 的 `oncallSelfImprovement.skillRegistries`。留空或填写空对象即关闭发布。
+
+```json
+{
+  "example-registry": {
+    "latest": ["/opt/example-registry/latest", "{name}"],
+    "publish": ["/opt/example-registry/publish", "{name}", "{directory}", "{baseVersion}", "{version}"]
+  }
+}
+```
+
+在 Oncall 工作目录 `.botmux/skills/<name>/` 中，为选中的 Skill 在 `SKILL.md` 声明来源：
+
+```yaml
+---
+name: my-skill
+description: Example checklist
+metadata:
+  version: "1.2.3"
+  source:
+    registry: example-registry
+    name: my-skill
+    baseVersion: "1.2.3"
+---
+```
+
+命令由本机管理，使用可执行文件的绝对路径。BotMux 只替换参数里的占位符，并在私有临时目录里直接启动可执行文件。凭据由命令从本机环境或凭据存储读取。每条命令限时 60 秒，命令输出不会写入复盘记录、通知或 Trace。
+
+- `latest` 接收 `{name}`，标准输出应为一个稳定版本号 `MAJOR.MINOR.PATCH`。版本与 `baseVersion` 不一致时，本机保留已应用改动，并通知 Owner 人工合并。
+- `publish` 接收 Skill 名、待发布目录、预期来源版本和新补丁版本。发布命令应在来源仓库**提交时**校验 `{baseVersion}`，由仓库拒绝并发覆盖。来源接受新版本后才返回退出码 0。待发布目录只包含 Trace 快照大小限制内的普通 Skill 文件，排除链接、特殊文件、BotMux 锁和临时文件及 `.git`、`node_modules` 等目录。
+- 来源确认成功且本机 Skill 仍匹配待发布内容时，BotMux 更新本机的 `metadata.version` 和 `metadata.source.baseVersion`。发布失败或中断时保留本机改动，并沿用复盘结果通知渠道提醒 Owner。发布结果不确定时先查来源。回滚提案只恢复本机文件。
+- 提案里可以查看发布状态和版本号。配置 Oncall Trace 后，`<traceDir>/improvements/` 还会保存按提案 ID 关联的发布记录。
+
 ## 常见问题
 
 **开了 Oncall 值班模式，某个群还是没自动绑上？**

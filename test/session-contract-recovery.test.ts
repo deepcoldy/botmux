@@ -15,6 +15,7 @@ import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-har
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { freezeRuntimeHostEnv } from '../src/core/agent-runtime.js';
 
 const directories: string[] = [];
 const handles: Array<{ close(): void }> = [];
@@ -48,20 +49,32 @@ function inputScope(controller: SessionController) {
     afterWorkerIpcBootstrap: (_worker: unknown, send: () => void) => { send(); return true; },
   };
 }
-function restartHarness(s: ReturnType<typeof fixture>) {
+function restartHarness(s: ReturnType<typeof fixture>, opts: { deferredBootstrap?: boolean } = {}) {
   const worker = { killed: false, send: vi.fn((_message: any) => true) }; s.ds.worker = worker as any;
+  let deferredDispatch: (() => void) | undefined;
+  const restartAborted = vi.fn();
   const scope: any = { RestartCoordinator, findActiveBySessionId: () => s.ds, controllerForSession: () => s.controller,
     isSessionTransferring: () => false, sessionContractPrimary: () => false, isSessionRestartInFlight: () => false,
+    isSessionLaunchModelBlockedError: () => false,
+    callbacks: { onSessionRestartAborted: restartAborted, sessionReply: vi.fn(async () => undefined) },
+    // The restart dispatch now orders behind the IPC-bootstrap FIFO. Default to
+    // synchronous dispatch; the deferred mode captures the flush callback so a
+    // test can exercise a send throw that happens later outside execute()'s stack.
+    afterWorkerIpcBootstrap: (_worker: unknown, send: () => void) => {
+      if (opts.deferredBootstrap) { deferredDispatch = send; return true; }
+      send(); return true;
+    },
     topicEffortRestartReadiness: new Map(), restartIpcReason: () => ({}), restartSessionEnvFields: () => ({}),
     latestModelForRespawn: () => undefined, latestTraexAutoModelForRespawn: () => undefined,
     latestCodexRpcInputForRespawn: () => undefined, latestLarkToolBindingForRespawn: () => undefined, latestReplyDeliveryForRespawn: () => undefined,
+    latestQoderPermissionModeForRespawn: () => undefined, latestDisableCliBypassForRespawn: () => undefined,
     latestTriggerUserAuthForRespawn: () => undefined,
     latestPinEffortForRespawn: () => ({}), latestLaunchCommandsForRespawn: () => ({}), latestClaudeAdvisorForRespawn: () => ({}),
     destroyLivePaneBeforeRestart: vi.fn(), forkWorker: vi.fn(), logger: { warn: vi.fn(), info: vi.fn() }, tag: () => 'test' };
   scope.restartCoordinator = loadWorkerPoolClosure('restartCoordinator', scope);
   const restart = loadWorkerPoolFunction<(ds: DaemonSession, observer: any) => { attemptId: string; joined: boolean }>('requestSessionRestart', scope);
   const restartIpc = () => worker.send.mock.calls.map(([message]) => message).filter(message => message?.type === 'restart').map(message => message.attemptId);
-  return { worker, coordinator: scope.restartCoordinator as RestartCoordinator, restart, restartIpc };
+  return { worker, coordinator: scope.restartCoordinator as RestartCoordinator, restart, restartIpc, restartAborted, flushBootstrap: () => deferredDispatch?.(true) };
 }
 /** Real worker spawnCli/receipt handlers wired to the real host handler. */
 function workerHostPair(s: ReturnType<typeof fixture>, spawnCliBody: () => Promise<void> = vi.fn(async () => {})) {
@@ -252,6 +265,34 @@ describe('restart outcomes', () => {
       expect(h.restartIpc()).toEqual([first.attemptId, retry.attemptId]);
     } finally { h.coordinator.reset(); }
   });
+  it('settles a send throw that happens later in the bootstrap flush, so the next restart is not joined', () => {
+    const s = fixture(); const h = restartHarness(s, { deferredBootstrap: true });
+    try {
+      // The old CLI was healthy/ready before the restart-begin clears them.
+      s.ds.workerReady = true; s.ds.cliReady = true;
+      const first = h.restart(s.ds, { source: 'slash', notify: vi.fn() });
+      // The restart is queued, not sent yet; readiness was optimistically cleared.
+      expect(h.restartIpc()).toEqual([]);
+      expect(s.ds.workerReady).toBe(false);
+      h.worker.send.mockImplementationOnce(() => { throw new Error('channel closed'); });
+      // The queued dispatch runs outside execute()'s stack (as the FIFO flush does).
+      expect(() => h.flushBootstrap()).not.toThrow();
+      // The failed send was still attempted/recorded; coordinator settled failed.
+      expect(h.restartIpc()).toEqual([first.attemptId]);
+      // The deferred failure runs the SAME readiness/abort reconciliation as sync.
+      expect(s.ds.workerReady).toBe(true);
+      expect(s.ds.cliReady).toBe(true);
+      expect(h.restartAborted).toHaveBeenCalledTimes(1);
+      expect(h.restartAborted.mock.calls[0]?.[1]?.error?.message).toBe('channel closed');
+      // A retry is not joined to the dead attempt and gets a fresh id.
+      const retry = h.restart(s.ds, { source: 'slash', notify: vi.fn() });
+      expect(retry.joined).toBe(false);
+      expect(retry.attemptId).not.toBe(first.attemptId);
+      // Flush the retry's queued dispatch; it sends the new attempt.
+      h.flushBootstrap();
+      expect(h.restartIpc()).toEqual([first.attemptId, retry.attemptId]);
+    } finally { h.coordinator.reset(); }
+  });
   it('settles a worker-reported failure from the receipt alone when no attempt is held in memory', () => {
     const s = fixture(); const { operation } = s.controller.beginControl('restart'); s.controller.controlStarted(operation.operationId);
     s.controller.ingest({ type: 'restart_result', attemptId: operation.operationId, status: 'failed', category: 'runner_exited', sessionContract: s.context(3, { operationId: operation.operationId }) }, s.worker);
@@ -395,6 +436,17 @@ describe('hook signals from a CLI launched without a binding ID', () => {
     const replacement = s.controller.reserveBinding('binding-restarted', s.worker);
     expect(s.controller.nativeSignal(undefined, 'native-1')).toBeUndefined();
     expect(s.controller.nativeSignal('binding-restarted', 'native-1')).toEqual({ version: 2, runtime: replacement });
+  });
+  it('keeps that binding for a runtime-plugin launch whose env omits or forges it', () => {
+    const s = fixture();
+    const { operation } = s.controller.beginControl('restart'); s.controller.controlStarted(operation.operationId);
+    const replacement = s.controller.reserveBinding('binding-restarted', s.worker);
+    const host = { BOTMUX_RUNTIME_BINDING_ID: 'binding-restarted' };
+    for (const pluginEnv of [{ PATH: '/usr/bin' }, { BOTMUX_RUNTIME_BINDING_ID: 'binding-forged' }]) {
+      const env = freezeRuntimeHostEnv(pluginEnv, host);
+      expect(s.controller.nativeSignal(env.BOTMUX_RUNTIME_BINDING_ID, 'native-1')).toEqual({ version: 2, runtime: replacement });
+    }
+    expect(freezeRuntimeHostEnv({ BOTMUX_RUNTIME_BINDING_ID: 'binding-forged' }, {})).not.toHaveProperty('BOTMUX_RUNTIME_BINDING_ID');
   });
 });
 

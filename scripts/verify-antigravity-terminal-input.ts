@@ -22,7 +22,7 @@ const bin = resolve(values['agy-bin']);
 const auth = resolve(values['auth-dir']);
 const root = join(homedir(), '.gemini', 'antigravity-cli');
 const cwd = join(homedir(), 'workspace');
-const authFiles = ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json'];
+const authFiles = ['antigravity-oauth-token', 'antigravity-oauth-token-unified', 'antigravity-oauth-token-unified-session', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json'];
 
 /** Compare the original narrow authentication snapshot without exposing credentials. */
 function authHashes(): string[] {

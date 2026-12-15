@@ -91,6 +91,8 @@ const MAX_PROMOTED_CARD_HEADINGS = 6;
  * here: the only real limit is the 30KB card request body, which can only be
  * measured once the whole card exists (see `fitChartsToCardBudget`). */
 const MAX_CARD_CHARTS = 5;
+// https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/table
+const MAX_CARD_TABLES = 5;
 
 interface CardLayoutBudget {
   promotedHeadings: number;
@@ -335,9 +337,10 @@ function renderDiffRow(row: DiffRow): string {
   return `<font color='${color}'>${prefix}${content}</font>`;
 }
 
-export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, inputBytes, inputName}: { summary?: string; maxLines?: number; inputBytes?: number; inputName?: string } = {}): DiffCardResult {
+export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, inputBytes, inputName, previewBudgetBytes = DIFF_PREVIEW_BUDGET_BYTES}: { summary?: string; maxLines?: number; inputBytes?: number; inputName?: string; previewBudgetBytes?: number } = {}): DiffCardResult {
   if (Buffer.byteLength(summary, 'utf8') > 4_000) throw new Error('摘要过长');
   if (!Number.isInteger(maxLines) || maxLines < 1 || maxLines > 200) throw new Error('max-lines 需要为 1–200');
+  if (!Number.isInteger(previewBudgetBytes) || previewBudgetBytes < 200) throw new Error('previewBudgetBytes 非法');
   // The custom final validator reserves botmux_* IDs for host sections.
   // Preserve the shared heading presentation without carrying those IDs.
   const summaryElements = summary
@@ -386,12 +389,12 @@ export function buildDiffCard(files: DiffFile[], {summary = '', maxLines = 60, i
     return {card, bytes: Buffer.byteLength(JSON.stringify(card), 'utf8'), statsScope: partial ? 'preview' : 'full', stats: partial ? previewStats : stats, preview: {files: count, rows: shownRows, truncated, omittedFiles: partial ? null : files.length - count, ...(partial ? { reason: 'input_too_large' as const, inputBytes } : {})}};
   }
   let result = assemble();
-  while (result.bytes > DIFF_PREVIEW_BUDGET_BYTES && (limit > 1 || count > 0)) {
+  while (result.bytes > previewBudgetBytes && (limit > 1 || count > 0)) {
     if (limit > 1) limit = Math.max(1, Math.floor(limit / 2));
     else count = Math.floor(count / 2);
     result = assemble();
   }
-  if (result.bytes > DIFF_PREVIEW_BUDGET_BYTES) throw new Error('卡片摘要超过预览预算');
+  if (result.bytes > previewBudgetBytes) throw new Error('卡片摘要超过预览预算');
   return result;
 }
 
@@ -1134,7 +1137,7 @@ export function buildReplyCardFooter(opts: {
   const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
   if (brandSeg) parts.push(brandSeg);
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
-  if (brandSeg && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
+  if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
     parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
   }
   let hasUsage = false;
@@ -1594,7 +1597,28 @@ export function buildCardBodyElements(
     else if (seg.type === 'img') elements.push(singleImageLayout(seg.key, imageMode, seg.alt));
     else elements.push(...buildMarkdownElements(seg.content, layoutBudget));
   }
+  limitCardTables(elements);
   return elements;
+}
+
+// Feishu rejects the entire card on the sixth table. Plain text also keeps
+// chart data literal when a chart falls back to a table during byte fitting.
+function limitCardTables(elements: any[]): void {
+  let count = 0;
+  for (const [index, element] of elements.entries()) {
+    if (element.tag !== 'table') continue;
+    count++;
+    if (count <= MAX_CARD_TABLES) continue;
+    const columns: { name: string; display_name: string }[] = element.columns;
+    const lines = [columns.map(column => column.display_name).join(' | ')];
+    for (const row of element.rows) {
+      lines.push(columns.map(column => row[column.name]).join(' | '));
+    }
+    const fallback = { tag: 'div', text: { tag: 'plain_text', content: lines.join('\n') } };
+    const group = chartGroups.get(element);
+    if (group) chartGroups.set(fallback, group);
+    elements[index] = fallback;
+  }
 }
 
 function buildMarkdownElements(
@@ -1607,11 +1631,22 @@ function buildMarkdownElements(
   const lines = input.split('\n');
   const elements: any[] = [];
   const buf: string[] = [];
+  // Indexes of buf entries that are code blocks.
+  const codeParts = new Set<number>();
 
   const flushBuf = () => {
-    const text = buf.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+    // Collapse extra blank lines in prose only: a code block keeps the blank
+    // lines its author wrote (e.g. PEP 8's two between top-level functions).
+    const text = buf
+      .map((part, idx) => codeParts.has(idx)
+        ? part
+        : part.replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''))
+      .filter(part => part !== '')
+      .join('\n\n')
+      .trim();
     if (text) elements.push({ tag: 'markdown', content: text });
     buf.length = 0;
+    codeParts.clear();
   };
 
   let i = 0;
@@ -1677,6 +1712,7 @@ function buildMarkdownElements(
       const fence = t.markup || '```';
       const info = (t.info || '').trim();
       const content = t.content.replace(/\n+$/, '');
+      codeParts.add(buf.length);
       buf.push(`${fence}${info}\n${content}\n${fence}`);
       i++;
       continue;
@@ -1815,6 +1851,7 @@ export function fitChartsToCardBudget(
     group.stage = (group.stage + 1) as ChartGroup['stage'];
     const replacement = tagChartGroup(degradedVegaLiteElements(group.degraded, STAGE_ROWS[group.stage]), group);
     elements.splice(largest.start, largest.end - largest.start + 1, ...replacement);
+    limitCardTables(elements);
     bytes = measure();
     if (bytes <= limit) return { bytes, fits: true };
   }

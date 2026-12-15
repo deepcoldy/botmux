@@ -169,7 +169,12 @@ export function peerBody(
     sourceBotId: this.options.botId,
     sourceUser: message.userId,
     sourceChat: message.conversationId,
-    chatType: message.chatType,
+    // 频道保留 topic 身份与帖子坐标：对端据此做 topic grant 鉴权和帖子隔离，
+    // 不能降级成 group（否则目标 Bot 的 topic:<id> 授权会被判 denied）。
+    chatType: message.chatType === 'single' ? 'single' : message.chatType === 'topic' ? 'topic' : 'group',
+    ...(message.chatType === 'topic' && message.replyContext.topic
+      ? { topic: { postId: message.replyContext.topic.postId, ...(message.replyContext.topic.replyId ? { replyId: message.replyContext.topic.replyId } : {}) } }
+      : {}),
     requestId,
     trace: [selfId(this), peerId],
   };
@@ -218,7 +223,8 @@ function peerRequestInScope(input: NativePeerRequest, me: string): boolean {
     && typeof input.sourceChat === 'string'
     && !!input.sourceChat
     && input.sourceChat.length <= 256
-    && (input.chatType === 'single' || input.chatType === 'group')
+    && (input.chatType === 'single' || input.chatType === 'group' || input.chatType === 'topic')
+    && (input.chatType !== 'topic' || (!!input.topic && typeof input.topic.postId === 'string' && !!input.topic.postId))
     && Array.isArray(input.trace)
     && input.trace.length === 2
     && new Set(input.trace).size === 2
@@ -261,7 +267,13 @@ export async function receivePeer(this: WecomBridge, input: NativePeerRequest): 
     conversationId: input.sourceChat,
     chatType: input.chatType,
     text: '',
-    replyContext: { requestId: input.requestId },
+    ...(input.chatType === 'topic' && input.topic
+      ? {
+          topicPostId: input.topic.postId,
+          ...(input.topic.replyId ? { topicReplyId: input.topic.replyId } : {}),
+          replyContext: { requestId: input.requestId, topic: { topicId: input.sourceChat, postId: input.topic.postId, ...(input.topic.replyId ? { replyId: input.topic.replyId } : {}) } },
+        }
+      : { replyContext: { requestId: input.requestId } }),
     attachments: [],
   };
   const receiptMode = input.operation === 'result'
@@ -501,6 +513,7 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
         status: 'cancelled',
         operation: 'mention',
         at: Date.now(),
+        cancelledByStopKey: admission.stopKey,
       };
       bridge.save();
       return refuseMention('cancelled');
@@ -596,5 +609,10 @@ export async function peerCall(
   if (task.revoked || !this.taskAllowed(task)) {
     throw new Error('wecom_peer_authority_changed');
   }
-  return task.stopRequested && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
+  // Only a lane-confirmed/host stop may rewrite the peer's real result as
+  // interrupted. A speculative pending stop must preserve the peer response
+  // (e.g. still running): synthesizing interrupted here persists a terminal
+  // "任务已停止。" that a later denied /stop cannot roll back for a dispatched
+  // peer task.
+  return this.isTaskStopAuthoritative(task) && operation === 'result' ? { ok: true, state: 'interrupted' } : response;
 }

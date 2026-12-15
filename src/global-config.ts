@@ -273,9 +273,10 @@ export interface WorkflowConcurrencyConfig {
 export type WorkflowNodeExecutorMode = 'ephemeral' | 'bot';
 
 export interface MultiTopicGlobalConfig {
-  /** Machine-wide multi-topic orchestration switch. Missing means enabled for
-   *  backwards compatibility. When disabled, botmux-orchestrate is hidden and
-   *  `botmux dispatch` may only append to an existing topic via `--into`. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  means disabled (default OFF); set enabled: true to opt in. When disabled,
+   *  botmux-orchestrate is hidden and `botmux dispatch` may only append to an
+   *  existing topic via `--into`. */
   enabled?: boolean;
   /** Dispatch task-tree card. Default OFF (missing !== true): the first
    *  dispatch posts no card, no dispatch-task-tree-cards.json is written, and
@@ -302,7 +303,7 @@ export interface WorkerConfig {
  *  "all"); never align the two — a 0 leaking into unattended sweeps means
  *  "close every eligible session". The invariant is
  *  AUTO_CLEANUP_HOUR_OPTIONS === SESSION_CLEANUP_HOUR_OPTIONS (unit-tested). */
-export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168] as const;
+export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168, 336, 720] as const;
 export type SessionCleanupHours = typeof SESSION_CLEANUP_HOUR_OPTIONS[number];
 /** Bounds for the check cadence. A 5-minute floor keeps a hand-edited config
  *  from turning the sweep into a hot loop; the default matches "once an hour". */
@@ -315,7 +316,7 @@ export interface SessionCleanupGlobalConfig {
   archiveCodex?: boolean;
   /** 定时自动清理空闲会话开关。缺省关闭 —— 不开启则完全保持既有（纯手动）行为。 */
   enabled?: boolean;
-  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168；手动清理按钮另提供
+  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168 / 336 / 720；手动清理按钮另提供
    *  1 与 0（全部）。缺省 168（7 天）。 */
   olderThanHours?: SessionCleanupHours;
   /** 检查频率（分钟）。缺省 60，最小 5（低于则回退到最小值）。 */
@@ -501,8 +502,9 @@ export interface GlobalConfig {
    *  feature OFF; set true to enable it host-wide. The
    *  `BOTMUX_WORKFLOW_ENABLED` env var overrides this when set. */
   workflow?: WorkflowFeatureGlobalConfig;
-  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== false
-   *  preserves legacy behavior. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  keeps the feature OFF (default closed since 2026-12); explicit
+   *  `enabled: true` opts in. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
   multiTopic?: MultiTopicGlobalConfig;
   /** Machine-wide task routing (`botmux assign`). Missing / enabled !== true keeps
    *  the feature OFF by default. */
@@ -1188,8 +1190,8 @@ function readHostOverloadAlert(raw: unknown): HostOverloadAlertGlobalConfig | un
 
 /** Parse `sessionCleanup` from config. Whitelist known keys; drop invalid
  *  values so a hand-edited config degrades to defaults rather than crashing.
- *  `olderThanHours` accepts only the three scheduled-sweep thresholds
- *  24 / 72 / 168 — deliberately NOT the manual button's full set (which also
+ *  `olderThanHours` accepts only the scheduled-sweep thresholds
+ *  24 / 72 / 168 / 336 / 720 — deliberately NOT the manual button's full set (which also
  *  offers 1 and 0 = all); `intervalMinutes` is clamped to a 5-minute floor. The
  *  tick (dashboard/auto-cleanup.ts) layers defaults over whatever survives
  *  here. */
@@ -1957,16 +1959,18 @@ export function workflowHandoffIdentityEnabled(): boolean {
   return readGlobalConfig().workflow?.handoffIdentity === true;
 }
 
-/** Machine-wide multi-topic orchestration switch. Defaults ON for backwards
- * compatibility. The env override is also injected into managed CLI sessions
- * so sandboxed commands agree with the host daemon. */
+/** Machine-wide multi-topic orchestration switch. Defaults OFF: a fresh install
+ *  does not expose botmux-orchestrate or new-topic dispatch; explicit
+ *  `multiTopic.enabled: true` opts in (existing configs that already set true
+ *  keep working). The env override is also injected into managed CLI sessions
+ *  so sandboxed commands agree with the host daemon. */
 export function isMultiTopicOrchestrationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const flag = env.BOTMUX_MULTI_TOPIC_ENABLED;
   if (flag != null && flag !== '') {
     const v = flag.trim().toLowerCase();
     return v === 'true' || v === '1' || v === 'yes' || v === 'on';
   }
-  return readGlobalConfig().multiTopic?.enabled !== false;
+  return readGlobalConfig().multiTopic?.enabled === true;
 }
 
 /** Machine-wide dispatch task-tree card switch. Defaults OFF: a fresh install
@@ -1996,9 +2000,8 @@ export function isDispatchTaskTreeCardEnabled(env: NodeJS.ProcessEnv = process.e
  * allowlist alone only forwards whatever stale value is already present). Pass
  * the resolved env explicitly so tests can stub it instead of process.env.
  * Covers the workflow feature, multi-topic orchestration and dispatch
- * task-tree card switches (the latter two default the opposite way: multiTopic
- * is on unless false, the card is off unless true — the readers already encode
- * that, so this only stringifies their result).
+ * task-tree card switches (all three default off unless explicitly enabled;
+ * the readers already encode that, so this only stringifies their result).
  */
 export function paneSwitchEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   return {

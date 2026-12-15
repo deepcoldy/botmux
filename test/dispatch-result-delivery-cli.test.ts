@@ -25,7 +25,9 @@ function run(args: string[], zeroPrompt = false) {
     return spawnSyncTsScript(resolve('src/cli.ts'), [
       'dispatch', '--session-id', 'source', '--title', 'task', '--brief', 'do task', ...args,
     ], { encoding: 'utf8', timeout: 20000, env: { ...env, HOME: root, USERPROFILE: root,
-      BOTS_CONFIG: bots, SESSION_DATA_DIR: data } });
+      BOTS_CONFIG: bots, SESSION_DATA_DIR: data,
+      // Fixture pins result-delivery guards, not the multi-topic default.
+      BOTMUX_MULTI_TOPIC_ENABLED: 'true' } });
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 

@@ -268,8 +268,11 @@ setInterval(() => {}, 1_000);
     writeNodeFakeCli(fakeCli, `
 const fs = require('node:fs');
 if (process.argv.includes('--version')) { console.log('1.0.0'); process.exit(0); }
-process.stdout.write(${JSON.stringify(screen)});
-setTimeout(() => process.stdout.write(${JSON.stringify(screen)}), 500);
+// Model a CLI whose first composer paint arrives after a short startup delay.
+setTimeout(() => {
+  process.stdout.write(${JSON.stringify(screen)});
+  setTimeout(() => process.stdout.write(${JSON.stringify(screen)}), 500);
+}, 400);
 try { process.stdin.setRawMode && process.stdin.setRawMode(true); } catch {}
 process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk));
 setInterval(() => {}, 1_000);
@@ -279,16 +282,22 @@ setInterval(() => {}, 1_000);
       fakeCli, root, dataDir, sessionId: sid, cliId: 'codebuddy',
       env: {
         ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '1000',
-        BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '100', BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '100',
+        // Let the real PTY receive both fake composer frames before the startup probe.
+        BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '5000', BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '5000',
       },
     });
 
-    await waitFor(() => g.messages.some(m => m.msg.type === 'prompt_ready'), 25_000, g, 'first prompt_ready');
+    const fallbackCount = () => (g.logs.join('').match(/bounded fallback window/g) ?? []).length;
+    // Startup must produce a real bounded fallback before this input arrives.
+    // The forced first-prompt timeout can declare readiness before the fake CLI paints.
+    await waitFor(() => fallbackCount() > 0 && g.messages.some(m => m.msg.type === 'prompt_ready'),
+      25_000, g, 'first ordinary fallback');
     const before = g.messages.length;
+    const beforeFallback = fallbackCount();
     g.child.send({ type: 'message', content: '\u001b', turnId: 'om_codebuddy_rejected' });
 
-    // The old bug emitted frozen INSTEAD OF the second ordinary fallback.
-    await waitFor(() => (g.logs.join('').match(/bounded fallback window/g) ?? []).length >= 2,
+    // A rejected write must still release via the ordinary fallback.
+    await waitFor(() => fallbackCount() > beforeFallback,
       25_000, g, 'second ordinary fallback after the rejected write');
     expect(cliFrozen(g, before)).toHaveLength(0);
     expect(existsSync(stdinLog)).toBe(false);

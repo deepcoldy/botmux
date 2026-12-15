@@ -1,6 +1,14 @@
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { WorkerToDaemon } from '../types.js';
-import { bridgeGateInputForTurn, bridgePostText, shouldSuppressBridgeEmit, type BridgeSendMarker } from './bridge-fallback-gate.js';
+import {
+  BRIDGE_NOTHING_TO_SEND_SENTINEL,
+  bridgeGateInputForTurn,
+  bridgePostText,
+  hasTrailingBridgeSentinelLine,
+  shouldSuppressBridgeEmit,
+  stripTrailingOaiMemoryCitation,
+  type BridgeSendMarker,
+} from './bridge-fallback-gate.js';
 import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from './antigravity-background-delivery.js';
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
@@ -10,6 +18,12 @@ export class AntigravityBackgroundReplyPreview {
   constructor(private readonly deliveryJournal?: () => string | undefined) {}
   private ownerKey: string | undefined;
   private seen = new Set<string>();
+  private skipped = new Set<string>();
+  /** Per-owner `preservedFinal` candidates deferred in explicit `send` mode
+   *  (`followUpReply` off) until turn settlement (`emitReadyCodexTurns`) or a
+   *  live `followUpReply=true` switch decides whether `botmux send` covered
+   *  the turn. Keyed by `${turnId}:${dispatchAttempt ?? 0}`. */
+  private deferredPreserved = new Map<string, CodexBridgeEvent[]>();
   /** In-flight (unacknowledged) deliveries by uuid, with last send timestamp
    *  and post-render visible text so cross-uuid replays stay throttled only
    *  inside the 5s retry window while preserving recovery if delivery fails. */
@@ -30,18 +44,31 @@ export class AntigravityBackgroundReplyPreview {
   private acknowledgedTextAt = new Map<string, number>();
   private static readonly RETRY_THROTTLE_MS = 5_000;
   private static readonly ACKNOWLEDGED_TEXT_TTL_MS = 60 * 60_000;
+  private static readonly MAX_DEFERRED_OWNERS = 64;
+  private static readonly MAX_DEFERRED_PER_OWNER = 32;
 
   take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
     supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
     delivery: { sessionId?: string; chatId?: string; rootMessageId?: string; adoptMode?: boolean;
-      replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number } = {},
+      replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number;
+      /** Turn-settlement only: recover an expired last-chance carrier without
+       * weakening delivered/final-send suppression or changing its provider key. */
+      recoverExpiredPreservedFinal?: boolean } = {},
   ): BackgroundReply | undefined {
     if (owner.isLocal) return;
     const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
       ...owner, ...delivery, text: bridgePostText(candidate.text, delivery.adoptMode === true),
     });
-    if (receipt && receipt.status !== 'pending') return;
-    if (receipt && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    // A speculative preview may have been skipped after a live policy flip.
+    // Only the transcript's last-chance preservation event may reopen that
+    // skipped receipt; an ordinary preview remains durably suppressed.
+    const preservedFinal = candidate.antigravityBackgroundProgress === true;
+    const recoverExpiredPreservedFinal = preservedFinal && delivery.recoverExpiredPreservedFinal === true;
+    const retrySkippedPreservedFinal = preservedFinal
+      && (receipt?.status === 'skipped' || this.skipped.has(candidate.uuid));
+    if (receipt && receipt.status !== 'pending' && !retrySkippedPreservedFinal) return;
+    if (!recoverExpiredPreservedFinal
+      && receipt?.status === 'pending' && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
     // A rebind may change the transcript UUID. An unconfirmed POST must retry
     // the original provider key instead of creating a second visible card.
     if (receipt) candidate = { ...candidate, uuid: receipt.replyUuid };
@@ -49,8 +76,14 @@ export class AntigravityBackgroundReplyPreview {
     if (key !== this.ownerKey) {
       this.ownerKey = key;
       this.seen.clear();
+      this.skipped.clear();
       this.pending.clear();
       this.acknowledgedTextAt.clear();
+    }
+    if (retrySkippedPreservedFinal) {
+      this.seen.delete(candidate.uuid);
+      this.skipped.delete(candidate.uuid);
+      this.pending.delete(candidate.uuid);
     }
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
@@ -67,20 +100,36 @@ export class AntigravityBackgroundReplyPreview {
     // If an identical visible text was already acknowledged for this owner
     // within the idempotency window, suppress both cross-uuid rebind replays
     // and any stale pre-rebind pending uuid carrying that same text.
-    if (this.acknowledgedTextHas(text, now)) {
+    if (!retrySkippedPreservedFinal && this.acknowledgedTextHas(text, now)) {
       this.pending.delete(candidate.uuid);
       this.seen.add(candidate.uuid);
       return;
     }
-    const previous = this.pending.get(candidate.uuid);
-    if (previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
+    let previous = this.pending.get(candidate.uuid);
+    if (recoverExpiredPreservedFinal && previous === undefined) {
+      // A path-qualified rebind may give the same text a fresh transcript UUID.
+      // Continue the existing in-flight carrier instead of letting its 5s
+      // duplicate throttle consume the only scheduled settlement opportunity.
+      const pendingCarrier = [...this.pending].find(([, entry]) => entry.text === text);
+      if (pendingCarrier) {
+        candidate = { ...candidate, uuid: pendingCarrier[0] };
+        previous = pendingCarrier[1];
+      }
+    }
+    // The same-uuid retry throttle exists for optional previews. A last-chance
+    // preserved final must still reach the daemon while that exact preview is
+    // pending; the shared UUID/journal/provider key deduplicates the POST.
+    if (!preservedFinal && previous !== undefined && now - previous.at < AntigravityBackgroundReplyPreview.RETRY_THROTTLE_MS) return;
     // Another uuid is currently in flight for the exact same visible text:
     // throttle during the 5s in-flight window to avoid racing a concurrent
     // duplicate card on immediate rebind, but allow recovery under the new
     // uuid once the 5s unacked retry window elapses without an ack.
     if (previous === undefined && this.hasFreshPendingText(text, now)) return;
     const firstAt = previous?.firstAt ?? [...this.pending.values()].find(entry => entry.text === text)?.firstAt ?? now;
-    if (now - firstAt >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    // The age budget belongs to optional speculative previews. A deferred
+    // preservedFinal is the last loss-prevention carrier, so settlement may
+    // recover it after expiry while retaining the original UUID/provider key.
+    if (!recoverExpiredPreservedFinal && now - firstAt >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
     this.pending.set(candidate.uuid, { at: now, firstAt, text });
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
@@ -120,6 +169,7 @@ export class AntigravityBackgroundReplyPreview {
     if (!entry) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.skipped.delete(uuid);
     this.acknowledgedTextAt.set(entry.text, Date.now());
     // Retire any sibling unacked uuid carrying the exact same text (e.g. an
     // older pre-rebind uuid whose retry was superseded by this acked uuid).
@@ -127,6 +177,7 @@ export class AntigravityBackgroundReplyPreview {
       if (other.text === entry.text) {
         this.pending.delete(otherUuid);
         this.seen.add(otherUuid);
+        this.skipped.delete(otherUuid);
       }
     }
   }
@@ -135,6 +186,7 @@ export class AntigravityBackgroundReplyPreview {
     if (`${turnId}:${dispatchAttempt ?? 0}` !== this.ownerKey) return;
     this.pending.delete(uuid);
     this.seen.add(uuid);
+    this.skipped.add(uuid);
   }
 
   /** A quiet-final must not race an unacknowledged preview of the same body.
@@ -188,6 +240,72 @@ export class AntigravityBackgroundReplyPreview {
     if (`${owner.turnId}:${owner.dispatchAttempt ?? 0}` !== this.ownerKey) return false;
     return this.acknowledgedTextHas(text, now);
   }
+
+  /** The daemon has transferred this exact text's original carrier into the
+   * authoritative final pipeline. That is a positive handoff, not a pending
+   * speculative preview, and lets turn settlement retire its deferred copy. */
+  hasFinalHandoffText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    scope: { chatId?: string; rootMessageId?: string } = {},
+  ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), { ...owner, ...scope, text });
+    return receipt?.status === 'final';
+  }
+
+  /** Hold a wakeup/fold `preservedFinal` candidate until turn settlement in
+   *  explicit `send` mode (`followUpReply` off). */
+  deferPreservedFinal(
+    owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean },
+    candidate: CodexBridgeEvent,
+  ): void {
+    if (owner.isLocal || !candidate.text.trim()) return;
+    const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
+    let list = this.deferredPreserved.get(key);
+    if (!list) {
+      while (this.deferredPreserved.size >= AntigravityBackgroundReplyPreview.MAX_DEFERRED_OWNERS) {
+        const oldest = this.deferredPreserved.keys().next().value;
+        if (oldest === undefined) break;
+        this.deferredPreserved.delete(oldest);
+      }
+      list = [];
+      this.deferredPreserved.set(key, list);
+    }
+    if (list.some(existing => existing.uuid === candidate.uuid)) return;
+    if (list.length >= AntigravityBackgroundReplyPreview.MAX_DEFERRED_PER_OWNER) {
+      list.shift();
+    }
+    list.push({ ...candidate, antigravityBackgroundProgress: true });
+  }
+
+  peekDeferredPreservedFinals(
+    owner: { turnId: string; dispatchAttempt?: number },
+  ): readonly CodexBridgeEvent[] {
+    return this.deferredPreserved.get(`${owner.turnId}:${owner.dispatchAttempt ?? 0}`) ?? [];
+  }
+
+  clearDeferredPreservedFinal(
+    owner: { turnId: string; dispatchAttempt?: number },
+    candidateUuid: string,
+  ): void {
+    const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
+    const list = this.deferredPreserved.get(key);
+    if (!list) return;
+    const index = list.findIndex(candidate => candidate.uuid === candidateUuid);
+    if (index < 0) return;
+    list.splice(index, 1);
+    if (list.length === 0) this.deferredPreserved.delete(key);
+  }
+
+  clearDeferredPreservedFinals(
+    owner: { turnId: string; dispatchAttempt?: number },
+  ): void {
+    this.deferredPreserved.delete(`${owner.turnId}:${owner.dispatchAttempt ?? 0}`);
+  }
+
+  clearAllDeferredPreservedFinals(): void {
+    this.deferredPreserved.clear();
+  }
 }
 
 /**
@@ -232,7 +350,104 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   );
 }
 
-/** Antigravity 后台任务/子代理等待正文：始终自动交付，不依赖 followUpReply 开关。 */
+/**
+ * 显式 `send` 模式下（`followUpReply` 关闭、非接管、非零注入），唤醒或折叠前暂存的
+ * `preservedFinal` 候选在轮末结算时是否已被 `botmux send` 覆盖：
+ * - 已收到本轮或被折叠前序/宿主的显式 `responseKind === 'final'` 回执，或单条发送已覆盖该候选 → 抑制；
+ * - 模型已执行至少一次非 progress/auxiliary 的 `botmux send` 并以 `BOTMUX_NOTHING_TO_SEND`
+ *   哨兵显式结束本轮 → 抑制（兼容未带 `--response-kind final` 的短回复）；
+ * - 未执行 `botmux send`（含零标记下仅输出哨兵或唤醒后仅写短附言）或仅发过 `progress`/`auxiliary`
+ *   → 不抑制，保留轮末防吞补发。
+ */
+export function antigravityDeferredPreservedFinalSuppressed(input: {
+  turnId: string;
+  dispatchAttempt?: number;
+  markTimeMs?: number;
+  supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }>;
+  nextBoundaryMs?: number;
+  isLocal?: boolean;
+  candidateText: string;
+  turnFinalText?: string;
+  foldedHostFinalDelivered?: boolean;
+  supersededFinalDelivered?: boolean;
+  markers: readonly BridgeSendMarker[];
+  adoptMode?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  sessionId?: string;
+  chatId?: string;
+  rootMessageId?: string;
+}): boolean {
+  if (input.adoptMode) return false;
+  if (input.foldedHostFinalDelivered || input.supersededFinalDelivered) return true;
+  if (antigravityPreviewSuppressedByFinalSend({
+    ...input,
+    text: input.candidateText,
+  })) {
+    return true;
+  }
+  if ((input.replyDelivery ?? 'send') !== 'transcript'
+    && input.turnFinalText !== undefined
+    && hasTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.turnFinalText))) {
+    const completedMarkers = input.markers.filter(marker =>
+      marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'
+      && marker.replyCardResponseKind !== 'progress' && marker.replyCardResponseKind !== 'auxiliary');
+    if (completedMarkers.length > 0 && antigravityPreviewSuppressedByFinalSend({
+      ...input,
+      text: `${input.candidateText}\n${BRIDGE_NOTHING_TO_SEND_SENTINEL}`,
+      markers: completedMarkers,
+    })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 显式 `botmux send` 模式且 `followUpReply` 关闭时，transcript 在唤醒或新输入清除
+ * held `provisionalFinal` 前产生的 `preservedFinal` 是否应暂存到轮末结算：
+ * 唤醒发生时模型尚未进入唤醒后的 `botmux send --response-kind final` 步骤，若在唤醒点
+ * 立即投递会把每次后台命令的 `Waiting for ... (task-N)` 占位卡全部发到 IM。暂存至
+ * `emitReadyCodexTurns` 后：有显式发送回执则静默丢弃，无显式发送回执则原样补发（不丢正文）。
+ */
+export function shouldDeferAntigravityPreservedFinal(opts: {
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  preservedFinal?: boolean;
+}): boolean {
+  return opts.preservedFinal === true
+    && !opts.adoptMode
+    && !opts.zeroPrompt
+    && (opts.replyDelivery ?? 'send') === 'send'
+    && opts.followUpReply !== true;
+}
+
+/**
+ * Antigravity 后台任务/子代理等待正文是否自动发往 IM：
+ * - 转写直发（`replyDelivery === 'transcript'`）、零注入（`zeroPrompt`）或接管
+ *   （`adoptMode`）模式下，终端正文就是主投递通道，始终自动送达、不依赖
+ *   `followUpReply`，避免长任务完成前的完整结论在唤醒后被覆盖丢失（PR #4862/#5026）。
+ * - 显式 `botmux send` 模式（`replyDelivery === 'send'`，非接管、非零注入）下，
+ *   quiet-tick 产生的运行中等待预览归入 `followUpReply` 开关控制，默认关闭不再
+ *   高频发送 `Waiting for ... (task-N)` 占位卡。
+ * - 防吞事件（`preservedFinal`）在自动模式下即时投递；在显式 `send` 且 `followUpReply`
+ *   关闭时由 worker 暂存至轮末结算（见 {@link shouldDeferAntigravityPreservedFinal}），
+ *   仅在本轮未通过 `botmux send` 交付最终答复时才发往 daemon 补发，daemon 侧对该
+ *   防吞载体保持放行。该事件与 quiet-tick 预览共用 uuid、投递回执和同文去重，同一份正文至多交付一次。
+ */
+export function shouldEmitAntigravityBackgroundReply(opts: {
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  preservedFinal?: boolean;
+}): boolean {
+  if (opts.preservedFinal || opts.adoptMode || opts.zeroPrompt || opts.replyDelivery === 'transcript') return true;
+  return opts.followUpReply === true;
+}
+
+/** Antigravity 后台任务/子代理等待正文消息类型判定。 */
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;

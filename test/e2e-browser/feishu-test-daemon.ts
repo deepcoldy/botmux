@@ -111,17 +111,106 @@ export async function restoreDmModeViaDaemon(
 
 const groupChatIds = new Map<string, string>();
 
+const OC_CHAT_ID_RE = /^oc_[A-Za-z0-9_-]+$/;
+
+/**
+ * The daemon could not be reached or answered (discovery / HTTP / timeout).
+ * The in-chat command path is a safe fallback for this class: the browser is
+ * already parked on the group the scenario opened.
+ */
+export class GroupDaemonTransportError extends Error {}
+
+/**
+ * The daemon answered but group identity could not be resolved uniquely
+ * (same-name ambiguity, configured chatId absent, malformed URL identity).
+ * Degrading to name-based UI clicks could mutate the wrong same-named group,
+ * so callers must fail rather than guess.
+ */
+export class GroupIdentityError extends Error {}
+
+type ConfiguredGroupChatId =
+  | { kind: 'none' }
+  | { kind: 'id'; id: string }
+  | { kind: 'invalid' };
+
+/**
+ * Read the identity anchor from FEISHU_TEST_GROUP_URL. An empty `chatId=`
+ * query is treated as absent so a valid path id still wins; a non-empty but
+ * malformed query is an explicit bad identity and fails closed.
+ */
+function configuredGroupChatId(): ConfiguredGroupChatId {
+  const raw = process.env.FEISHU_TEST_GROUP_URL;
+  if (!raw) return { kind: 'none' };
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { kind: 'none' };
+  }
+  const queryRaw = url.searchParams.get('chatId') ?? url.searchParams.get('chat_id');
+  if (queryRaw !== null) {
+    const query = queryRaw.trim();
+    if (query) {
+      return OC_CHAT_ID_RE.test(query) ? { kind: 'id', id: query } : { kind: 'invalid' };
+    }
+    // Empty query: fall through to the path id instead of shadowing it.
+  }
+  const pathId = url.pathname.split('/').find((part) => OC_CHAT_ID_RE.test(part));
+  return pathId ? { kind: 'id', id: pathId } : { kind: 'none' };
+}
+
+/**
+ * Resolve only the regular E2E group, never an arbitrary same-named topic
+ * group. The browser helper already tries [configured name, 普通群聊], because
+ * the tenant's visible name can drift from the Actions secret. A direct group
+ * URL is stronger evidence and also covers a renamed group. Diagnostics never
+ * include any of those names, the URL, or its query string.
+ */
+function resolveTestGroupChat(chats: any[], groupName: string): { chat: any } {
+  const eligible = chats.filter((candidate) => candidate?.chatMode !== 'topic' && typeof candidate?.chatId === 'string');
+  const configured = configuredGroupChatId();
+  if (configured.kind === 'invalid') {
+    throw new GroupIdentityError('configured E2E group URL carries an invalid chat identity');
+  }
+  if (configured.kind === 'id') {
+    const matches = eligible.filter((candidate) => candidate.chatId === configured.id);
+    // A direct URL is identity evidence, not merely another name hint. If its
+    // chatId is absent or duplicated, fail closed instead of name-guessing.
+    if (matches.length === 1) return { chat: matches[0] };
+    throw new GroupIdentityError('configured E2E group URL chatId is not uniquely present in the daemon list');
+  }
+  const names = [...new Set([groupName, '普通群聊'].map((name) => name.trim()).filter(Boolean))];
+  for (const name of names) {
+    const matches = eligible.filter((candidate) => typeof candidate.name === 'string' && candidate.name.trim() === name);
+    if (matches.length === 1) return { chat: matches[0] };
+    if (matches.length > 1) {
+      throw new GroupIdentityError('daemon group lookup was ambiguous; refusing to choose a same-named chat');
+    }
+  }
+  throw new GroupIdentityError('daemon did not list the configured E2E regular group');
+}
+
 async function groupChatId(
   bot: ChatModeBot,
   groupName: string,
   deps: FeishuTestDaemonDeps,
 ): Promise<{ chatId: string; chats: any[] }> {
-  const daemon = oneDaemon(bot, deps);
-  const body = await daemonJson(bot, '/api/groups', {}, deps);
+  let daemon: OnlineDaemonInfo;
+  try {
+    daemon = oneDaemon(bot, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon discovery failed`);
+  }
+  let body: any;
+  try {
+    body = await daemonJson(bot, '/api/groups', {}, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon could not list the configured E2E regular group`);
+  }
   const chats = Array.isArray(body.chats) ? body.chats : [];
-  const chat = chats.find((candidate: any) => candidate?.name === groupName);
-  if (!chat || typeof chat.chatId !== 'string') {
-    throw new Error(`${bot} daemon did not list the test group ${groupName}`);
+  const { chat } = resolveTestGroupChat(chats, groupName);
+  if (typeof chat.chatId !== 'string') {
+    throw new GroupIdentityError('daemon group entry is missing a chatId');
   }
   groupChatIds.set(`${daemon.larkAppId}\0${groupName}`, chat.chatId);
   return { chatId: chat.chatId, chats };
@@ -132,7 +221,12 @@ async function cachedGroupChatId(
   groupName: string,
   deps: FeishuTestDaemonDeps,
 ): Promise<string> {
-  const daemon = oneDaemon(bot, deps);
+  let daemon: OnlineDaemonInfo;
+  try {
+    daemon = oneDaemon(bot, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon discovery failed`);
+  }
   return groupChatIds.get(`${daemon.larkAppId}\0${groupName}`)
     ?? (await groupChatId(bot, groupName, deps)).chatId;
 }
@@ -146,8 +240,12 @@ export async function readGroupModeViaDaemon(
   const { chatId, chats } = await groupChatId(bot, groupName, deps);
   const chat = chats.find((candidate: any) => candidate?.chatId === chatId);
   const mode = kind === 'reply' ? chat?.replyMode?.effective : chat?.mentionMode;
-  if (typeof mode !== 'string' || !mode) throw new Error(`Missing ${kind} mode for ${groupName}`);
-  return mode;
+  if (typeof mode !== 'string' || !mode) {
+    throw new Error(`${bot} daemon returned no ${kind} mode for the configured E2E regular group`);
+  }
+  // Daemon `shared` is written and confirmed as `topic` in the chat UI. Keep
+  // the baseline in UI terms so a later IPC failure can restore it by command.
+  return kind === 'reply' && mode === 'shared' ? 'topic' : mode;
 }
 
 export async function restoreGroupModeViaDaemon(
@@ -161,9 +259,61 @@ export async function restoreGroupModeViaDaemon(
   const path = kind === 'reply'
     ? `/api/group-reply-mode/${encodeURIComponent(chatId)}`
     : `/api/group-mention-mode/${encodeURIComponent(chatId)}`;
-  await daemonJson(bot, path, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ mode }),
-  }, deps);
+  try {
+    await daemonJson(bot, path, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    }, deps);
+  } catch {
+    throw new GroupDaemonTransportError(`${bot} daemon could not restore the configured E2E regular group's ${kind} mode`);
+  }
+}
+
+function logGroupUiFallback(bot: ChatModeBot, action: string): void {
+  // Do not echo the caught error: daemon/OpenAPI failures may contain private
+  // chat names, direct URLs, chatIds or request tokens.
+  console.warn(`[chat-modes] ${bot} daemon could not ${action} the configured E2E regular group; using in-chat commands`);
+}
+
+/**
+ * The IPC read is an optimization; the chat UI remains the fallback for a
+ * transport failure (the browser is already on the opened group). An identity
+ * conflict must propagate: the UI name match could target a different group.
+ */
+export async function readGroupModeWithUiFallback(
+  bot: ChatModeBot,
+  groupName: string,
+  kind: 'reply' | 'mention',
+  readUi: () => Promise<string>,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<string> {
+  try {
+    return await readGroupModeViaDaemon(bot, groupName, kind, deps);
+  } catch (error) {
+    if (!(error instanceof GroupDaemonTransportError)) throw error;
+    logGroupUiFallback(bot, `read the ${kind} mode for`);
+    return readUi();
+  }
+}
+
+/**
+ * Restoring through the UI is idempotent even if a daemon write timed out
+ * after landing. Identity conflicts are not swallowed (see read wrapper).
+ */
+export async function restoreGroupModeWithUiFallback(
+  bot: ChatModeBot,
+  groupName: string,
+  kind: 'reply' | 'mention',
+  mode: string,
+  restoreUi: () => Promise<void>,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<void> {
+  try {
+    await restoreGroupModeViaDaemon(bot, groupName, kind, mode, deps);
+  } catch (error) {
+    if (!(error instanceof GroupDaemonTransportError)) throw error;
+    logGroupUiFallback(bot, `restore the ${kind} mode for`);
+    await restoreUi();
+  }
 }

@@ -69,7 +69,7 @@ describe('Qoder CLI adapter', () => {
     expect(adapter.runnerFramedInput).toBe(true);
     expect(adapter.reliableTurnTerminal).toBe(true);
     expect(adapter.supportsProgramStatus).toBe(true);
-    expect(adapter.supportsTypeAhead).toBe(false);
+    expect(adapter.supportsTypeAhead).toBe(true);
     expect(adapter.allowExtraArgs).toBe(false);
     expect(adapter.resumeRequiresCliSessionId).toBe(true);
     expect(adapter.supportsReadIsolation).toBe(true);
@@ -266,7 +266,7 @@ describe('Qoder CLI adapter', () => {
     expect(CLI_ID_CHOICES['37']).toBe('atomcode');
     expect(CLI_ID_CHOICES['38']).toBe('codebuddy');
     expect(CLI_ID_CHOICES['39']).toBe('qodercli');
-    expect(Object.keys(CLI_ID_CHOICES).at(-1)).toBe('39');
+    expect(CLI_ID_CHOICES['40']).toBe('freeloop');
   });
 
   it('encodes framed stdin lines with ::botmux-qodercli: prefix and turn metadata', async () => {

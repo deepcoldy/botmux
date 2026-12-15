@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { dispatchLaunchSourceSecret } from '../src/core/dispatch-launch-source-secret.js';
 import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 
@@ -132,6 +136,38 @@ describe('dispatch launch IPC request verifier', () => {
     await expect(verify(makeRequest(), store)).resolves.toEqual({
       ok: false, reason: 'replay', httpStatus: 401,
     });
+  });
+
+  it('verifies hosted topic launch proofs with the persisted source key across prepare and start', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-launch-key-'));
+    const source = {
+      larkAppId: 'cli_source', larkAppSecret: '',
+      larkTransport: { mode: 'hosted' as const, platformUrl: 'https://example.test' },
+    };
+    try {
+      const resolve = (id: string) => dispatchLaunchSourceSecret(dataDir, { ...source, larkAppId: id }, 'verify');
+      expect(resolve(source.larkAppId)).toBeUndefined();
+      const secret = dispatchLaunchSourceSecret(dataDir, source, 'sign')!;
+      const nonceStore = createDispatchLaunchIpcNonceStore(clock);
+      for (const action of ['prepare', 'start']) {
+        const pathWithQuery = request.pathWithQuery.replace(/prepare$/, action);
+        const nonce = (action === 'prepare' ? 'P' : 'S').repeat(43);
+        const signature = signDispatchLaunchIpcSourceProof({
+          ...request, pathWithQuery, nonce, secret, sourceLarkAppId: source.larkAppId,
+        });
+        const req = makeRequest({ signedPath: pathWithQuery, nonce, headers: {
+          [DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId]: source.larkAppId,
+          [DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature]: signature,
+        } });
+        req.url = pathWithQuery;
+        expect(await verify(req, nonceStore, resolve)).toMatchObject({ ok: true, sourceLarkAppId: source.larkAppId });
+      }
+      expect(dispatchLaunchSourceSecret(dataDir, source, 'sign')).toBe(secret);
+      expect(dispatchLaunchSourceSecret(dataDir, { ...source, larkAppId: 'cli_other' }, 'sign')).not.toBe(secret);
+      expect(dispatchLaunchSourceSecret(dataDir, { ...source, larkTransport: { mode: 'direct' }, larkAppSecret: 'direct' }, 'verify')).toBe('direct');
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('authenticates source app proof independently of the shared channel secret', async () => {

@@ -102,6 +102,7 @@ export function mergeOutputReplay(previous: OutputSnapshot, next: OutputSnapshot
  * this receipt retires only the generic output recovery copy. */
 export class UniversalOutputHandoff {
   private readonly pending = new Map<string, OutputSnapshot>();
+  private readonly settlementObservers = new Map<string, () => void>();
   private timer?: ReturnType<typeof setTimeout>;
   private stopped = false;
   constructor(private readonly deps: {
@@ -117,11 +118,16 @@ export class UniversalOutputHandoff {
     retryMs?: number;
   }) {}
 
-  publish(output: WorkerFinalOutput): void {
+  publish(output: WorkerFinalOutput, onSettled?: () => void): void {
     if (this.stopped || output.sessionId !== this.deps.sessionId) throw new Error('output_handoff_session_mismatch');
     let snapshot = outputSnapshot(this.deps.appId, output);
     const previous = this.pending.get(snapshot.id);
     if (previous) snapshot = mergeOutputReplay(previous, snapshot);
+    if (onSettled) {
+      this.settlementObservers.set(snapshot.id, onSettled);
+      // start() already transmitted a restored snapshot and owns its retries.
+      if (previous) return;
+    }
     this.pending.set(snapshot.id, snapshot);
     try { this.deps.persist(snapshot); }
     catch (error) { this.arm(); throw error; }
@@ -144,7 +150,10 @@ export class UniversalOutputHandoff {
     if (this.stopped || !snapshot || receipt.token !== this.deps.token || receipt.fingerprint !== snapshot.fingerprint) return false;
     this.deps.remove(snapshot);
     this.pending.delete(receipt.id);
+    const observer = this.settlementObservers.get(receipt.id);
+    this.settlementObservers.delete(receipt.id);
     if (!this.pending.size && this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    observer?.();
     return true;
   }
 

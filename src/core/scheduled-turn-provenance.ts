@@ -34,7 +34,7 @@ import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { botHomePath } from '../adapters/cli/read-isolation.js';
-import { effectiveScheduleChatIds } from '../services/schedule-store.js';
+import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import type { ScheduledTask, TrustedCaller } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
@@ -70,6 +70,7 @@ export function assertScheduledAuthorityCurrent(
   const controlKey = (record: ScheduleAuthorityRecord) => JSON.stringify({
     kind: record.kind, controlOpenId: record.controlOpenId, controlUnionId: record.controlUnionId,
     credentialOpenId: record.credentialOpenId, runScopes: record.runScopes,
+    personalRunAuthorizationRevision: record.personalRunAuthorizationRevision,
     grantId: record.grantId, selfManage: record.selfManage,
   });
   if (!permitted || !current
@@ -214,6 +215,7 @@ export function authorizeScheduledTurn(input: {
   turnId: string;
   sessionLarkAppId: string;
   sessionChatId: string;
+  executionSession?: ScheduleExecutionSession;
   isOwnerAllowed: (larkAppId: string, ownerOpenId: string) => boolean;
   /** Daemon-owned exact-turn liveness. Omit on paths that cannot prove it. */
   isScheduledTurnLive?: (turnId: string) => boolean;
@@ -265,13 +267,7 @@ export function authorizeScheduledTurn(input: {
   // their one chatId). The provenance reader does not migrate rows, so a
   // hand-corrupted chatIds shape must fail closed as a binding mismatch rather
   // than throw out of the error-code contract.
-  let boundChatIds: string[];
-  try {
-    boundChatIds = effectiveScheduleChatIds(task);
-  } catch {
-    return { error: 'binding_mismatch' };
-  }
-  if (!boundChatIds.includes(input.sessionChatId)) {
+  if (!scheduledTaskExecutionChatMatches(task, input.sessionChatId, input.turnId, input.executionSession)) {
     return { error: 'binding_mismatch' };
   }
 

@@ -115,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'freeloop') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -3613,8 +3613,10 @@ describe('antigravity buildArgs', () => {
     expect(args).not.toContain('--session-id');
   });
 
-  it('sets Send Immediately and statusLine for agy >= 1.5.8, and disables the survey for >= 1.5.16', () => {
-    for (const cliVersion of ['1.5.8', '1.5.12', '1.5.15']) {
+  it('sets Send Immediately and statusLine for agy >= 1.5.8, and disables the survey for >= 1.5.12', () => {
+    // agy 1.5.12 ships the feedback survey (it swallowed a paste live) and
+    // accepts showFeedbackSurvey; earlier builds reject unknown setting keys.
+    for (const cliVersion of ['1.5.8', '1.5.11']) {
       expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(false);
       const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
       const idx = args.indexOf('--settings');
@@ -3629,7 +3631,7 @@ describe('antigravity buildArgs', () => {
         },
       });
     }
-    for (const cliVersion of ['1.5.16', '1.5.17', '2.0.0', '1.5.16+build.1']) {
+    for (const cliVersion of ['1.5.12', '1.5.15', '1.5.16', '2.0.0', '1.5.16+build.1']) {
       expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(true);
       const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
       const idx = args.indexOf('--settings');
@@ -3645,7 +3647,7 @@ describe('antigravity buildArgs', () => {
         showFeedbackSurvey: false,
       });
     }
-    expect(supportsAntigravityFeedbackSurveySetting('1.5.16-beta.1')).toBe(false);
+    expect(supportsAntigravityFeedbackSurveySetting('1.5.12-beta.1')).toBe(false);
     // disableCliBypass keeps --settings (statusLine only, no bypass flag)
     const noBypass = adapter.buildArgs({ sessionId: 'sess-7', resume: false, disableCliBypass: true, cliVersion: '1.5.12' });
     expect(noBypass).not.toContain('--dangerously-skip-permissions');
@@ -4855,7 +4857,7 @@ describe('grok buildArgs', () => {
   });
 
   it('surfaces curated model choices for setup', () => {
-    expect(adapter.modelChoices).toEqual(['grok-4.6', 'grok-4.5']);
+    expect(adapter.modelChoices).toEqual(['grok-4.7', 'grok-4.7-build-fast', 'grok-4.6', 'grok-4.5']);
   });
 
   it('passes --reasoning-effort when configured', () => {

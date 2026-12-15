@@ -3,9 +3,11 @@ import { LoadingState } from './dashboard-components.js';
 import { requestJson } from './dashboard-api.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm } from './confirm-modal.js';
+import { setLeaveGuard } from './leave-guard.js';
 import { copyText } from './clipboard.js';
 import { useProviderRoster } from './provider-roster.js';
 import { controlCsrfHeaders } from './control-csrf.js';
+import { useT } from './react-hooks.js';
 
 // ─── Types (mirror src/dashboard/customization-api.ts payloads) ──────────────
 
@@ -114,19 +116,28 @@ function FragmentRow(props: {
   scope: Scope;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
   /** In search-results mode show which stage/block the row lives in. */
   stageTag?: string;
 }) {
-  const { frag, scope } = props;
+  const { frag, scope, onDirtyChange } = props;
   const locale = rowLocale(frag, props.locale);
   const ls = frag.locales[locale] ?? { factory: '', override: null };
+  const savedValue = ls.override ?? ls.factory;
   const modified = ls.override !== null;
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(ls.override ?? ls.factory);
+  const [draft, setDraft] = useState(savedValue);
   const [busy, setBusy] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => { setDraft(ls.override ?? ls.factory); setEditing(false); }, [ls.override, ls.factory, locale]);
+
+  const dirtyId = `frag:${frag.key}`;
+  const isDirty = editing && draft !== savedValue;
+  useEffect(() => {
+    onDirtyChange?.(dirtyId, isDirty);
+  }, [dirtyId, isDirty, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(dirtyId, false); }, [dirtyId, onDirtyChange]);
 
   const save = async (value: string | null) => {
     setBusy(true);
@@ -255,6 +266,7 @@ function BlockGroup(props: {
   scope: Scope;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
   stageTagFor?: (f: Fragment) => string | undefined;
 }) {
   return (
@@ -272,6 +284,7 @@ function BlockGroup(props: {
           scope={props.scope}
           onSaved={props.onSaved}
           onError={props.onError}
+          onDirtyChange={props.onDirtyChange}
           stageTag={props.stageTagFor?.(f)}
         />
       ))}
@@ -285,21 +298,35 @@ function SkillRowView(props: {
   skill: SkillRow;
   onSaved: (snap: CustomizationSnapshotPayload) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (id: string, dirty: boolean) => void;
 }) {
-  const { skill } = props;
+  const { skill, onDirtyChange } = props;
+  const savedValue = skill.override ?? skill.factory;
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(skill.override ?? skill.factory);
+  const [draft, setDraft] = useState(savedValue);
   const [busy, setBusy] = useState(false);
   useEffect(() => { setDraft(skill.override ?? skill.factory); }, [skill.override, skill.factory]);
+
+  const dirtyId = `skill:${skill.name}`;
+  const isDirty = draft !== savedValue;
+  useEffect(() => {
+    onDirtyChange?.(dirtyId, isDirty);
+  }, [dirtyId, isDirty, onDirtyChange]);
+  useEffect(() => () => { onDirtyChange?.(dirtyId, false); }, [dirtyId, onDirtyChange]);
 
   const put = async (payload: Record<string, unknown>) => {
     setBusy(true);
     try {
-      const res = await requestJson('/api/customization/skill', {
+      const { snapshot } = await requestJson<{ snapshot: CustomizationSnapshotPayload }>('/api/customization/skill', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: skill.name, ...payload }),
       });
-      props.onSaved(res.snapshot);
+      if ('body' in payload) {
+        // Saving a blank draft on a factory skill leaves the effect's inputs unchanged.
+        const row = snapshot.skills.find(s => s.name === skill.name);
+        if (row) setDraft(row.override ?? row.factory);
+      }
+      props.onSaved(snapshot);
     } catch (e: any) { props.onError(e?.message ?? '保存失败'); }
     finally { setBusy(false); }
   };
@@ -322,7 +349,7 @@ function SkillRowView(props: {
       </div>
       {open ? (
         <div className="cz-skill-body">
-          <textarea className="cz-textarea cz-skill-textarea" value={draft} onChange={e => setDraft(e.target.value)} disabled={skill.disabled} rows={12} />
+          <textarea className="cz-textarea cz-skill-textarea" value={draft} onChange={e => setDraft(e.target.value)} readOnly={busy} disabled={skill.disabled} rows={12} />
           <div className="cz-edit-actions">
             <button className="cz-btn cz-btn-primary" disabled={busy || skill.disabled} onClick={() => void put({ body: draft })}>保存正文覆盖</button>
             <span className="cz-hint">留空并保存 = 用出厂默认；完整 SKILL.md（frontmatter + 正文）</span>
@@ -417,12 +444,14 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
           <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
-              <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 无变化 {preview.summary.unchanged}</div>
+              <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 移除 {preview.summary.removes} · 无变化 {preview.summary.unchanged}</div>
               {preview.diff.map((d: any, i: number) => (
                 <div key={i} className={`cz-diff-row cz-diff-${d.action}`}>
-                  <span className="cz-diff-mark">{d.action === 'add' ? '＋' : d.action === 'replace' ? '↻' : d.action === 'disable' ? '⊘' : '＝'}</span>
+                  <span className="cz-diff-mark">{d.action === 'add' ? '＋' : d.action === 'replace' ? '↻' : d.action === 'disable' ? '⊘' : d.action === 'remove' ? '－' : '＝'}</span>
                   <span className="cz-diff-id">{d.kind}:{d.id}{d.locale ? ` (${d.locale})` : ''}</span>
-                  {d.after ? <span className="cz-diff-after">{d.after}</span> : null}
+                  {d.action === 'remove'
+                    ? (d.before ? <span className="cz-diff-after">{d.before}</span> : null)
+                    : (d.after ? <span className="cz-diff-after">{d.after}</span> : null)}
                 </div>
               ))}
             </div>
@@ -499,12 +528,24 @@ function ScopedCustomization(props: {
   onScope: (scope: Scope) => void;
 }) {
   const { scope, hasWecomBots, data, loadErr } = props;
+  const tr = useT();
   const [toast, setToast] = useState<string | null>(null);
   const [locale, setLocale] = useState<string>('zh');
   const [tab, setTab] = useState<TabId>('new');
   const [query, setQuery] = useState('');
   const [showImport, setShowImport] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const [dirtyCount, setDirtyCount] = useState(0);
+  const discardConfirmingRef = useRef(false);
+  const reportDirty = useCallback((id: string, dirty: boolean) => {
+    const set = dirtyKeysRef.current;
+    const had = set.has(id);
+    if (dirty === had) return;
+    if (dirty) set.add(id);
+    else set.delete(id);
+    setDirtyCount(set.size);
+  }, []);
   // Confirm dialogs opened under this scope are withdrawn when it goes away.
   const dialogs = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -512,9 +553,44 @@ function ScopedCustomization(props: {
     dialogs.current = controller;
     return () => controller.abort();
   }, []);
+  useEffect(() => {
+    if (dirtyCount === 0) return;
+    const cleanup = setLeaveGuard(() => ({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+    }));
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      cleanup();
+      if (hasWindowEvents) window.removeEventListener?.('beforeunload', onBeforeUnload);
+    };
+  }, [dirtyCount, tr]);
   const ask = async (options: Parameters<typeof confirm>[0]): Promise<boolean> => {
     const signal = dialogs.current?.signal;
     return await confirm({ ...options, signal }) && !signal?.aborted;
+  };
+  const switchWithGuard = (apply: () => void) => {
+    if (dirtyKeysRef.current.size === 0) {
+      apply();
+      return;
+    }
+    if (discardConfirmingRef.current) return;
+    discardConfirmingRef.current = true;
+    void ask({
+      title: tr('workspaceAgents.discardTitle'),
+      message: tr('workspaceAgents.discard'),
+      confirmLabel: tr('workspaceAgents.discardConfirm'),
+      danger: true,
+    }).then(ok => {
+      discardConfirmingRef.current = false;
+      if (ok) apply();
+    });
   };
 
   const { commit } = props;
@@ -587,7 +663,7 @@ function ScopedCustomization(props: {
             role="tab"
             aria-selected={scope === id}
             className={`cz-scope-tab${scope === id ? ' cz-scope-tab-on' : ''}`}
-            onClick={() => { if (id !== scope) props.onScope(id); }}
+            onClick={() => { if (id !== scope) switchWithGuard(() => props.onScope(id)); }}
           >
             {label}
           </button>
@@ -658,7 +734,7 @@ function ScopedCustomization(props: {
               key={s.id}
               role="tab"
               className={`cz-stage-tab${activeTab === s.id ? ' cz-stage-tab-on' : ''}`}
-              onClick={() => setTab(s.id)}
+              onClick={() => { if (s.id !== activeTab) switchWithGuard(() => setTab(s.id)); }}
             >
               {s.label}
               {modifiedCountByStage[s.id] > 0 ? <span className="cz-tab-badge">{modifiedCountByStage[s.id]}</span> : null}
@@ -670,7 +746,7 @@ function ScopedCustomization(props: {
               <button
                 role="tab"
                 className={`cz-stage-tab${activeTab === 'skills' ? ' cz-stage-tab-on' : ''}`}
-                onClick={() => setTab('skills')}
+                onClick={() => { if (activeTab !== 'skills') switchWithGuard(() => setTab('skills')); }}
               >
                 内置 Skill
                 {skillsModified > 0 ? <span className="cz-tab-badge">{skillsModified}</span> : null}
@@ -685,7 +761,7 @@ function ScopedCustomization(props: {
             <>
               <div className="cz-locale-tabs">
                 {Object.keys(data.fragments[0]?.locales ?? { zh: 0, en: 0 }).map(loc => (
-                  <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => setLocale(loc)}>{loc.toUpperCase()}</button>
+                  <button key={loc} className={`cz-tab${locale === loc ? ' cz-tab-on' : ''}`} onClick={() => { if (loc !== locale) switchWithGuard(() => setLocale(loc)); }}>{loc.toUpperCase()}</button>
                 ))}
               </div>
               <input
@@ -739,6 +815,7 @@ function ScopedCustomization(props: {
                         scope={scope}
                         onSaved={onSaved}
                         onError={onError}
+                        onDirtyChange={reportDirty}
                         stageTagFor={f => stageLabel.get(f.stage) ?? f.stage}
                       />
                     ))
@@ -757,6 +834,7 @@ function ScopedCustomization(props: {
                     scope={scope}
                     onSaved={onSaved}
                     onError={onError}
+                    onDirtyChange={reportDirty}
                   />
                 </div>
               ))
@@ -780,7 +858,7 @@ function ScopedCustomization(props: {
               <span className="cz-sub">{data.skills.length} 个内置技能 · {skillsModified} 个已改/停用</span>
             </header>
             <div className="cz-section-body">
-              {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} />)}
+              {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} onDirtyChange={reportDirty} />)}
             </div>
           </div>
         )}
@@ -935,6 +1013,8 @@ const PAGE_CSS = `
 .cz-diff-add .cz-diff-mark{color:var(--success);}
 .cz-diff-replace .cz-diff-mark{color:var(--warning);}
 .cz-diff-disable .cz-diff-mark{color:var(--danger);}
+.cz-diff-remove .cz-diff-mark{color:var(--danger);}
+.cz-diff-remove .cz-diff-after{text-decoration:line-through;}
 .cz-diff-id{color:var(--fg);flex:none;}
 .cz-diff-after{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .cz-hist-row{display:flex;align-items:center;gap:12px;padding:8px 2px;border-bottom:1px solid var(--border-soft);font-size:12.5px;flex-wrap:wrap;}

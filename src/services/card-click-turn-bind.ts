@@ -215,7 +215,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     if (deps.activeSessions.get(activeSessionKey(ds)) !== ds
       || ds.session.status !== 'active'
       || (currentTurnId !== undefined && currentTurnId !== turnId)
-      || getBot(ds.larkAppId).config.replyCardNextStep !== true) return false;
+      || getBot(ds.larkAppId).config.replyCardNextStep === false) return false;
     const delivered = normalizeLastTurn(ds.session.lastTurn);
     const inputLineage = [ds.lastCliInputTurnId, ds.session.lastCliInputTurnId];
     const routeLineage = [ds.currentReplyTarget?.turnId, ds.session.currentReplyTarget?.turnId];

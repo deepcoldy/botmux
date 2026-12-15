@@ -5,6 +5,8 @@ import { capabilityOn, type TriggerUserAuthConfig, type TriggerUserAuthTool } fr
 import { capabilityOfTool } from './identity-policy.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import { delegatedCliExecutionAllowed, configuredCliExecutionMode, type CliExecutionConfig } from './cli-execution-mode.js';
+import { isSchedulePrivateDelivery } from './schedule-result-targets.js';
+import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
 
 export interface DelegatedScheduleRuntimeDependencies {
   manualRunId?: string;
@@ -60,6 +62,7 @@ async function revalidateController(
   deps: Pick<DelegatedScheduleRuntimeDependencies,
     'adminOpenIds' | 'currentAdminOpenIds' | 'resolveTargetOpenId' | 'listChatMemberOpenIds'>,
   targetChatId: string = task.chatId,
+  requireChatMembership: boolean = true,
 ): Promise<string> {
   if (!authority.controlOpenId || !authority.controlUnionId
     || !(deps.currentAdminOpenIds?.() ?? deps.adminOpenIds).includes(authority.controlOpenId)) {
@@ -69,9 +72,11 @@ async function revalidateController(
   if (currentOpenId !== authority.controlOpenId) {
     throw new Error('schedule controller identity is no longer resolvable');
   }
-  const members = await deps.listChatMemberOpenIds(targetChatId);
-  if (!members.includes(authority.controlOpenId)) {
-    throw new Error('schedule controller is no longer a target chat member');
+  if (requireChatMembership) {
+    const members = await deps.listChatMemberOpenIds(targetChatId);
+    if (!members.includes(authority.controlOpenId)) {
+      throw new Error('schedule controller is no longer a target chat member');
+    }
   }
   if (!(deps.currentAdminOpenIds?.() ?? deps.adminOpenIds).includes(authority.controlOpenId)) {
     throw new Error('schedule controller is no longer an allowed bot operator');
@@ -143,11 +148,13 @@ export async function authorizeDelegatedScheduleRun(
 export async function authorizeScheduleSelfManage(
   authority: ScheduleAuthorityRecord,
   deps: Pick<DelegatedScheduleRuntimeDependencies,
-    'adminOpenIds' | 'resolveTargetOpenId' | 'listChatMemberOpenIds'> & {
+    'adminOpenIds' | 'currentAdminOpenIds' | 'resolveTargetOpenId' | 'listChatMemberOpenIds'> & {
       selfManageEnabled: boolean;
       allowPaused?: boolean;
       validateBotGrant?: (record: ScheduleAuthorityRecord) => void;
       targetChatId: string;
+      scheduledTurnId?: string;
+      executionSession?: ScheduleExecutionSession;
     },
 ): Promise<void> {
   assertBotGrantStillActive(authority, deps.validateBotGrant);
@@ -159,13 +166,17 @@ export async function authorizeScheduleSelfManage(
     throw new Error(`schedule authority state is ${authority.state}`);
   }
   if (authority.kind === 'direct') {
+    const personal = isSchedulePrivateDelivery(authority.task.resultDelivery);
+    if (personal && !scheduledTaskExecutionChatMatches(authority.task, deps.targetChatId, deps.scheduledTurnId ?? '', deps.executionSession)) {
+      throw new Error('schedule private execution binding mismatch');
+    }
     // A task added from the host terminal carries no controller at all: its
     // creator is the host administrator, so there is no person whose access
     // could have lapsed. It may still only stop itself (the route limits the
     // action and the exact task). A task with any controller field recorded,
     // even an empty one, keeps the live re-check and fails closed inside it.
     if (authority.controlOpenId === undefined && authority.controlUnionId === undefined) return;
-    await revalidateController(authority.task, authority, deps, deps.targetChatId);
+    await revalidateController(authority.task, authority, deps, deps.targetChatId, !personal);
     return;
   }
   if (authority.kind !== 'delegated'

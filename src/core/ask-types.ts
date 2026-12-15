@@ -46,10 +46,15 @@ export interface AskInputField {
   max?: number;
 }
 
+// The full patch is persisted with the request and replayed on reconnect.
+export const MAX_ASK_DIFF_BYTES = 128 * 1024;
+
 /** 多问多选模型中一个问题的描述。`key` 是问题的稳定标识符（可选，默认用序号），
  *  `label` 是人类可读的标题（暂保留向后兼容），`prompt` 是问题正文，
  *  `options` 是该问题的选项列表，`multiSelect` 表示是否允许多选。 */
 export interface AskQuestion {
+  /** One unified diff for the whole explicit Ask, carried by its first question. */
+  diff?: string;
   /** Opt-in Card 2.0 form input; legacy inputMode=text remains a chat reply. */
   input?: AskInputField;
   /** Disable free-form answers for constrained/native permission choices. */
@@ -144,7 +149,7 @@ export type AskResult =
        *  worker or turn that asked changed before the answer was returned, so
        *  the answer is not applied. */
       failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
-        | 'permission_origin_changed';
+        | 'permission_origin_changed' | 'click_only_card_not_interactive';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -154,7 +159,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
-  'permission_origin_changed',
+  'permission_origin_changed', 'click_only_card_not_interactive',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -283,6 +288,12 @@ export interface CreateAskInput {
   /** Exact responder for system approvals. Explicit agent asks additionally
    * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` (e.g. from `--answerer-label`),
+   *  used in unauthorized-click rejection toasts when set. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask. Defaults to true when omitted;
+   *  when false, the card omits the reply-in-thread hint and text replies never settle it. */
+  allowTextReply?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
    *  带点名的 ask 走独立卡：嵌进回复卡是 PATCH，不会触发通知。 */
@@ -322,6 +333,10 @@ export interface PendingAsk {
   /** Exact responder for system approvals; ordinary explicit asks also admit
    * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` shown in unauthorized toasts. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask (defaults to true when omitted). */
+  allowTextReply?: boolean;
   /** Runtime-only presentation of the host-verified task owner. Never accepted
    * from IPC or persisted as authority; the broker resolves it on every answer. */
   ownerAnswererOpenId?: string;
@@ -407,7 +422,8 @@ export function isCustomReply(result: AskResult): boolean {
 /** Card dispatcher contract. The im/lark side registers a dispatcher via
  *  `setCardDispatcher`; the broker is otherwise IM-agnostic. */
 export interface AskCardDispatcher {
-  send(ask: PendingAsk): Promise<{ messageId: string }>;
+  /** Multi-step dispatchers can recheck after each await before sending more messages. */
+  send(ask: PendingAsk, isLive?: () => boolean): Promise<{ messageId: string }>;
   /** Called when an ask settles (answered / timedOut / invalidated). Card
    *  builder uses this to PATCH the card into a terminal state. Best-effort —
    *  the broker does not block on it. */
@@ -435,15 +451,23 @@ export interface AskCardDispatcher {
  */
 export class AskDispatchError extends Error {
   readonly retryable: boolean;
+  /** Stable machine-readable reason (e.g. `click_only_card_not_interactive`),
+   *  propagated to the terminal AskResult failureCode for callers that can act. */
+  readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
    *  broker does not record it as a delivery failure. Only the native gateway
    *  dispatcher sets this; every other failure is reported as before. */
   readonly releasedBySettle: boolean;
-  constructor(message: string, retryable: boolean, options: { releasedBySettle?: boolean } = {}) {
+  constructor(
+    message: string,
+    retryable: boolean,
+    options: { releasedBySettle?: boolean; code?: string } = {},
+  ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
+    this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
   }
 }

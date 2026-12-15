@@ -184,6 +184,11 @@ describe('mobile allowedUsers entries', () => {
 });
 
 describe('applyBotConfigEdits', () => {
+  it('rejects a managed agent that needs a Lark caller when editing a local bot', () => {
+    const bot = { localIdentity: true, apiOnly: true, cliId: 'codex' };
+    expect(() => applyBotConfigEdits(bot, { cliChoice: 'remote-runner', wrapperCli: 'botmux tmates-runner' })).toThrow();
+  });
+
   it('normalizes the custom bot status name', () => {
     expect(botProcessName({ name: 'botmux-Codex Main' }, 0)).toBe('botmux-Codex-Main');
     expect(botProcessName({ name: '中文 名称' }, 1)).toBe('botmux-中文-名称');

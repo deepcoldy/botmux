@@ -174,6 +174,20 @@ describe('dashboard host children run on a redacted env', () => {
     expect(await spawnStartBotLive('cli_target')).toEqual({ ok: false, message: '启动失败' });
   });
 
+  it('forwards the fresh-start state needed to reject an already-online recovery no-op', async () => {
+    spawnMock.mockImplementation(() => fakeChild({
+      code: 0,
+      stdout: '{"processName":"botmux-3","state":"started","freshIncarnation":true,"generation":7}',
+    }));
+    const { spawnStartBotLive } = await import('../src/dashboard/managed-spawn.js');
+    const result = await spawnStartBotLive('cli_target', { requireFreshIncarnation: true });
+    const [, args] = spawnMock.mock.calls[0] as [string, string[], unknown];
+    expect(args.slice(1)).toEqual(['start-bot', 'cli_target', '--json', '--require-fresh-incarnation']);
+    expect(result).toEqual({
+      ok: true, message: 'botmux-3 已上线', state: 'started', freshIncarnation: true, generation: 7,
+    });
+  });
+
   // 源码结构护栏(K1/K2)：dashboard.ts 是持有飞书 H5 登录密钥族的进程，宿主子进程必须全部经
   // managed-spawn 的 env 脱敏出口（P1-9）。直接在 dashboard.ts 里引入 child_process 就能绕过
   // 脱敏且不会让上面任何行为用例变红，只能用 import 边界来守。
