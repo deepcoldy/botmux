@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -12,6 +13,7 @@ import { spawnTsEval } from './helpers/ts-runner.js';
 const actor = {
   userId: 'local-owner', authSessionId: 'session-a'
 };
+const readyTarget = { port: 12345, instanceId: 'instance', coreIdentity: 'core' };
 const roots: string[] = [];
 const commands: ChildProcess[] = [];
 afterEach(() => {
@@ -84,15 +86,15 @@ function fixture(extra: Partial<WecomOnboardingOptions> = {}) {
     };
   });
   const start = vi.fn(async (_id: string) => undefined);
+  const sendOnboardingTips = vi.fn(async () => true);
   const options: WecomOnboardingOptions = {
     root, preflight: async () => ({
       appName: '显示名称', cliId: 'codex', workingDir: root, backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'qr'
-    }), authorize, pair, manager: connections(start), waitForReady: async () => {
-    }, ...extra
+    }), authorize, pair, manager: connections(start), waitForReady: async () => readyTarget, sendOnboardingTips, ...extra
   };
   const service = new WecomOnboardingManager(options);
   return {
-    root, authorize, pair, start, options, service
+    root, authorize, pair, start, options, service, sendOnboardingTips
   };
 }
 describe('Wecom onboarding private receipt and exact activation', () => {
@@ -113,12 +115,39 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     for (const privateValue of ['server-only-secret', 'real-user', 'session-a', 'bot-id-new'])
       expect(publicJson).not.toContain(privateValue);
     expect(f.start).toHaveBeenCalledTimes(1);
+    expect(f.sendOnboardingTips).toHaveBeenCalledExactlyOnceWith({
+      ...readyTarget, ownerHash: createHash('sha256').update('real-user').digest('hex'),
+    });
     expect(f.service.get(job.id, {
       ...actor, authSessionId: 'session-b'
     })).toBeUndefined();
     expect(f.service.list({
       ...actor, userId: 'another'
     })).toEqual([]);
+  });
+  it('keeps manual onboarding complete on an uncertain send and does not resend after reloading', async () => {
+    const ack = deferred<boolean>();
+    const f = fixture({
+      preflight: async () => ({
+        appName: 'manual', cliId: 'codex', workingDir: tmpdir(), backend: 'pty', port: 19345, dirMode: 'fixed', mode: 'manual',
+      }),
+    });
+    f.sendOnboardingTips.mockImplementation(() => ack.promise);
+    const job = await f.service.start({ botId: 'existing-bot', secret: 'private-manual-secret' }, actor);
+    await settle(f.service, job.id, 'completed');
+    expect(f.sendOnboardingTips).toHaveBeenCalledOnce();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      ack.resolve(false);
+      await vi.waitFor(() => expect(warn).toHaveBeenCalled());
+    } finally {
+      warn.mockRestore();
+    }
+    const restored = new WecomOnboardingManager(f.options);
+    expect(restored.get(job.id, actor)?.status).toBe('completed');
+    await expect(restored.action(job.id, 'retry', actor)).rejects.toThrow('wecom_onboarding_already_completed');
+    expect(f.sendOnboardingTips).toHaveBeenCalledOnce();
+    expect(f.authorize).not.toHaveBeenCalled();
   });
   it('keeps a saved bot on start failure and retries the same connection without a new QR or owner socket', async () => {
     const start = vi.fn().mockRejectedValueOnce(new Error('failure with secret')).mockResolvedValue({}), f = fixture({
@@ -128,6 +157,7 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.service.get(job.id, actor)).toMatchObject({
       status: 'failed', saved: true, retryable: true, error: 'wecom_start_pending'
     });
+    expect(f.sendOnboardingTips).not.toHaveBeenCalled();
     await f.service.action(job.id, 'retry', actor);
     await settle(f.service, job.id, 'completed');
     expect(f.service.get(job.id, actor)).toMatchObject({
@@ -136,6 +166,7 @@ describe('Wecom onboarding private receipt and exact activation', () => {
     expect(f.authorize).toHaveBeenCalledTimes(1);
     expect(f.pair).toHaveBeenCalledTimes(1);
     expect(start).toHaveBeenCalledTimes(2);
+    expect(f.sendOnboardingTips).toHaveBeenCalledOnce();
   });
   it('persists the created credential receipt across process restart, retry never creates another platform bot', async () => {
     const f = fixture({
@@ -536,13 +567,13 @@ it('requires authenticated connected runtime and a live child core proof, and re
       readIdentity: pid => pid === 100 ? 'gateway-birth' : pid === 200 ? 'core-birth' : undefined, readCommandLine: () => undefined, readPidNamespace: () => undefined, pidExists: pid => [100, 200].includes(pid)
     }, readParentPid: pid => pid === 200 ? 100 : undefined, fetchCore: probe
   });
-  expect(await service.coreReady(wecomConfigId(file))).toBe(false);
+  expect(await service.readyGateway(wecomConfigId(file))).toBeUndefined();
   ready = true;
-  expect(await service.coreReady(wecomConfigId(file))).toBe(true);
+  expect(await service.readyGateway(wecomConfigId(file))).toMatchObject(runtime.control);
   disconnect = true;
-  expect(await service.coreReady(wecomConfigId(file))).toBe(false);
+  expect(await service.readyGateway(wecomConfigId(file))).toBeUndefined();
   probe.mockClear();
-  expect(await service.coreReady(wecomConfigId(file))).toBe(false);
+  expect(await service.readyGateway(wecomConfigId(file))).toBeUndefined();
   expect(probe).not.toHaveBeenCalled();
 });
 it('rejects malformed manual credentials without an orphan job and never substitutes a platform QR for manual setup', async () => {
@@ -604,10 +635,12 @@ async function controlledReadinessOnboarding(){
 it('keeps a real onboarding manager saved and starting while authenticated child core is restoring, then completes only on healthz ok',async()=>{
   const f=await controlledReadinessOnboarding(),job=await f.service.start({},actor);await vi.waitFor(()=>expect(f.calls).toContain('/healthz'));
   expect(f.service.get(job.id,actor)).toMatchObject({status:'starting_bot',saved:true});f.setReady();await settle(f.service,job.id,'completed');
+  expect(f.sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'instance', port: 12345 }));
 });
 it('a cancelled generation cannot complete when core restoration later becomes healthy',async()=>{
   const f=await controlledReadinessOnboarding(),job=await f.service.start({},actor);await vi.waitFor(()=>expect(f.calls).toContain('/healthz'));
   await f.service.action(job.id,'cancel',actor);f.setReady();await settle(f.service,job.id,'cancelled');expect(new WecomOnboardingManager(f.options).get(job.id,actor)?.status).toBe('cancelled');
+  expect(f.sendOnboardingTips).not.toHaveBeenCalled();
 });
 
 /** The id of the connection the default fixture's wizard creates (bot `bot-id-new`). */

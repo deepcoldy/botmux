@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -10,7 +11,7 @@ import { WecomDashboardConfig } from '../src/dashboard/wecom/config.js';
 import { readIsolationEnforceableFor } from '../src/core/dashboard-ipc-server.js';
 import { handleWecomSessionApi, mergeWecomSessionSnapshot } from '../src/dashboard/wecom/session-api.js';
 import { WecomTerminalFront } from '../src/dashboard/wecom/terminal.js';
-import { requestWecomSessionControl } from '../src/dashboard/wecom/gateway-control-client.js';
+import { requestWecomOnboardingTips, requestWecomSessionControl } from '../src/dashboard/wecom/gateway-control-client.js';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 import { verifyTerminalControlGrant } from '../src/core/terminal-control-grant.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
@@ -215,6 +216,37 @@ describe('WeCom gateway control, config discovery, and native command triggers',
     expect(await requestWecomSessionControl(input, 'private-test-key')).toEqual({ ok: true, status: 'completed' });
     expect(await requestWecomSessionControl(input, 'private-test-key')).toEqual({ ok: true, status: 'completed' });
     expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends onboarding tips only once to the paired owner while the signed target and live policy still match', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-tips-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const send = vi.fn(async (_to: string, _text: string) => {});
+    const policy = { allowedUsers: ['owner'], blockedUsers: [] as string[] };
+    const bridge = new WecomBridge({
+      botId: 'test', allowedUsers: ['owner'], policy: () => policy, stateFile: join(dir, 'state.json'),
+      transport: { reply: vi.fn(), send }, core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn() },
+    });
+    const secret = 'private-test-key';
+    const server = await startWecomGatewayControl({ bridge, instanceId: 'instance', coreIdentity: 'core', secret, coreAction: vi.fn() });
+    cleanups.push(() => server.stop());
+    const hash = (id: string) => createHash('sha256').update(id).digest('hex');
+    const input = { port: server.port, instanceId: 'instance', coreIdentity: 'core', ownerHash: hash('owner') };
+    expect(await requestWecomOnboardingTips(input, 'wrong-key')).toBe(false);
+    expect(await requestWecomOnboardingTips({ ...input, instanceId: 'stale' }, secret)).toBe(false);
+    expect(await requestWecomOnboardingTips({ ...input, coreIdentity: 'other' }, secret)).toBe(false);
+    expect(await requestWecomOnboardingTips({ ...input, ownerHash: hash('guest') }, secret)).toBe(false);
+    policy.allowedUsers = ['replacement'];
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
+    policy.allowedUsers = ['owner'];
+    policy.blockedUsers = ['owner'];
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+
+    policy.blockedUsers = [];
+    expect(await requestWecomOnboardingTips(input, secret)).toBe(true);
+    await requestWecomOnboardingTips(input, secret);
+    expect(send).toHaveBeenCalledExactlyOnceWith('owner', expect.stringMatching(/\S/));
   });
 
   it('config discovery handles corrupt indices, concurrent registration, and deduplicated damage logging', async () => {
