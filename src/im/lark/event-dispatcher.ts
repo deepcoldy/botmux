@@ -3135,6 +3135,58 @@ function hasChatGrant(larkAppId: string, chatId: string | undefined, openId: str
   return grantNotExpired(larkAppId, 'chat', chatId, openId, chatQuotaKey(chatId, openId));
 }
 
+/** 授权 key 既无额度记录也无有效期（永久不限额）。 */
+function isUnmeteredGrantKey(larkAppId: string, grantKey: string): boolean {
+  return !getBot(larkAppId).config.quotaState?.[grantKey] && getGrantExpiresAt(larkAppId, grantKey) === undefined;
+}
+
+interface GlobalGrantCandidate {
+  quotaKey: string;
+  unmetered: boolean;
+}
+
+interface ChatGrantCandidate {
+  quotaKey: string;
+}
+
+/**
+ * per-user 授权的唯一优先级（纯判定）：永久不限额 global → 来源 chat → 有限 global。
+ * 候选是否存在、是否过期由调用方实时构造；会话群额外传 originChatId，保证切到
+ * 来源 chat 后的扣费与耗尽撤销仍落在来源 DM，而不是新会话群。
+ */
+function selectGrantTalkByPrecedence(
+  globalGrant: GlobalGrantCandidate | undefined,
+  chatGrant: ChatGrantCandidate | undefined,
+  originChatId?: string,
+): TalkEvaluation | undefined {
+  if (globalGrant?.unmetered) {
+    return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  }
+  if (chatGrant) {
+    return {
+      allowed: true,
+      reason: 'chatGrant',
+      quotaKey: chatGrant.quotaKey,
+      ...(originChatId ? { grantChatId: originChatId } : {}),
+    };
+  }
+  if (globalGrant) return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  return undefined;
+}
+
+function currentGlobalGrantCandidate(larkAppId: string, openId: string | undefined): GlobalGrantCandidate | undefined {
+  if (!openId || !hasGlobalGrant(larkAppId, openId)) return undefined;
+  const quotaKey = globalQuotaKey(openId);
+  return { quotaKey, unmetered: isUnmeteredGrantKey(larkAppId, quotaKey) };
+}
+
+function currentChatGrantCandidate(
+  larkAppId: string, chatId: string | undefined, openId: string | undefined,
+): ChatGrantCandidate | undefined {
+  if (!chatId || !openId || !hasChatGrant(larkAppId, chatId, openId)) return undefined;
+  return { quotaKey: chatQuotaKey(chatId, openId) };
+}
+
 /** 全局对话授权命中判断（人/bot 通用，仅用于 canTalk / bot 路由闸 —— 不给管理命令权）。 */
 function hasGlobalGrant(larkAppId: string, openId: string | undefined): boolean {
   if (!openId || !getBot(larkAppId).config.globalGrants?.includes(openId)) return false;
@@ -3172,10 +3224,11 @@ function oncallTalk(): TalkEvaluation {
  *   • reason 从 chatGrant/globalGrant 变成 oncall → restrictGrantCommands 这道闸静默失效。
  * 一条私聊即可确定性触发，且 oncall 绑定永久留存（onClose 默认 keep）。
  *
- * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行，且沿用出生时持久化下来的原授权
- * —— 原 quotaKey（同一个计数器）、原 reason（restrictGrantCommands 照旧判定）、原 chat 上的
- * 到期与撤销（hasChatGrant/hasGlobalGrant 每条消息实时复查，owner 一撤销/一过期立即失效）。
- * oncall 在会话群里退回它本来的职责：只解析 workingDir。
+ * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行。chat/global provenance
+ * 持久化的是授权来源位置（originChatId），不是终身固定计费 key：每条消息都实时复查
+ * 来源 chat 与 global，并与普通会话共用当前优先级；这样后补的永久 global 不会再被
+ * 残留 chat 额度盖住，global 撤销后也能回到来源 DM 上仍有效的 chat。其它 reason 仍
+ * 沿用出生 verdict；oncall 在会话群里退回它本来的职责：只解析 workingDir。
  *
  * 返回 undefined = 本腿不表态，继续按 evaluateTalk 的其余通用腿判定（但**不再回落 oncall**）。
  */
@@ -3195,25 +3248,15 @@ function evaluateSessionGroupTalk(
   const reason = (TALK_REASONS as readonly string[]).includes(entry.originReason ?? '')
     ? entry.originReason as TalkReason
     : undefined;
-  if (reason === 'chatGrant') {
-    // 实时复查来源私聊上的那条授权：撤销 / 到期都在这里生效（grantNotExpired 还会按
-    // **来源 chatId** 排一次条件式清理，不会误删别的 chat 的记录）。
+  if (reason === 'chatGrant' || reason === 'globalGrant') {
+    // 出生 reason 只证明这条会话群来自 per-user 授权；当前使用哪一条必须按来源 DM
+    // 重新判定，不能沿用 originQuotaKey。否则后补永久 global 仍被旧 chat 盖住，或
+    // global 耗尽撤销后在新群 chatId 上找不到来源 DM 的有效 chatGrant。
     const originChatId = entry.originChatId;
-    if (!originChatId || !hasChatGrant(larkAppId, originChatId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'chatGrant',
-      quotaKey: entry.originQuotaKey ?? chatQuotaKey(originChatId, senderOpenId),
-      grantChatId: originChatId,
-    };
-  }
-  if (reason === 'globalGrant') {
-    if (!hasGlobalGrant(larkAppId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'globalGrant',
-      quotaKey: entry.originQuotaKey ?? globalQuotaKey(senderOpenId),
-    };
+    if (!originChatId) return undefined;
+    const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+    const chatGrant = currentChatGrantCandidate(larkAppId, originChatId, senderOpenId);
+    return selectGrantTalkByPrecedence(globalGrant, chatGrant, originChatId);
   }
   if (reason && reason !== 'none') {
     // 出生时就不带额度的来源（p2pOpen / open / allowedUser / teamMember …）：沿用原
@@ -3358,14 +3401,14 @@ export function evaluateTalk(
   // 但解析失败时也保持限制态, 不 fail-open。
   if (!botHasConfiguredAllowlist(bot)) return { allowed: true, reason: 'open' };
 
-  if (hasChatGrant(larkAppId, chatId, senderOpenId)) {
-    return { allowed: true, reason: 'chatGrant', quotaKey: chatQuotaKey(chatId!, senderOpenId!) };
-  }
-  // 全局对话授权（talk-only，人/bot 通用）：命中即在任意群放行，与 chatGrants 同级、不授 operate。
-  if (hasGlobalGrant(larkAppId, senderOpenId)) {
-    return { allowed: true, reason: 'globalGrant', quotaKey: globalQuotaKey(senderOpenId!) };
-  }
-  return { allowed: false, reason: 'none' };
+  // 不限额、不过期的全局对话授权优先于有额度的本群授权：否则旧的本群额度会盖住 owner
+  // 给的永久全局授权，额度用完即拒消息并撤销（跨机 bot 互聊场景）。有限额的全局授权维持原位。
+  // 永久 global 已胜出不读 chat：既不触发其过期清理，也保持“本群授权不删不改”。
+  const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+  const chatGrant = globalGrant?.unmetered
+    ? undefined
+    : currentChatGrantCandidate(larkAppId, chatId, senderOpenId);
+  return selectGrantTalkByPrecedence(globalGrant, chatGrant) ?? { allowed: false, reason: 'none' };
 }
 
 

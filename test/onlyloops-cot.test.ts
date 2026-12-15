@@ -7,11 +7,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
 import {
-  FreeLoopCotCollector,
-  batchFreeLoopCotEntries,
-  isPublicFreeLoopThoughtUpdate,
-  normalizeFreeLoopCotMarker,
-} from '../src/services/freeloop-cot.js';
+  OnlyLoopsCotCollector,
+  batchOnlyLoopsCotEntries,
+  isPublicOnlyLoopsThoughtUpdate,
+  normalizeOnlyLoopsCotMarker,
+} from '../src/services/onlyloops-cot.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tempDirs: string[] = [];
@@ -22,22 +22,22 @@ afterEach(() => {
   }
 });
 
-function makeFakeFreeLoopBin(scriptBody: string): string {
-  const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-cot-'));
+function makeFakeOnlyLoopsBin(scriptBody: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-cot-'));
   tempDirs.push(dir);
-  const scriptPath = join(dir, 'fake-freeloop.mjs');
+  const scriptPath = join(dir, 'fake-onlyloops.mjs');
   writeFileSync(scriptPath, `#!/usr/bin/env node\n${scriptBody}\n`, 'utf8');
   chmodSync(scriptPath, 0o755);
   return scriptPath;
 }
 
-describe('FreeLoop ACP CoT collector & marker normalizer', () => {
+describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
   it('gates agent_thought_chunk on explicit _meta.visibility === "public" and suppresses private/unannotated thoughts', () => {
-    expect(isPublicFreeLoopThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'raw' } })).toBe(false);
-    expect(isPublicFreeLoopThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'private' }, content: { type: 'text', text: 'priv' } })).toBe(false);
-    expect(isPublicFreeLoopThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'public' }, content: { type: 'text', text: 'pub' } })).toBe(true);
+    expect(isPublicOnlyLoopsThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'raw' } })).toBe(false);
+    expect(isPublicOnlyLoopsThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'private' }, content: { type: 'text', text: 'priv' } })).toBe(false);
+    expect(isPublicOnlyLoopsThoughtUpdate({ sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'public' }, content: { type: 'text', text: 'pub' } })).toBe(true);
 
-    const cot = new FreeLoopCotCollector();
+    const cot = new OnlyLoopsCotCollector();
     const emitted = [
       ...cot.observe({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'UNANNOTATED_PRIVATE_THOUGHT' } }),
       ...cot.observe({ sessionUpdate: 'agent_thought_chunk', _meta: { visibility: 'private' }, content: { type: 'text', text: 'EXPLICIT_PRIVATE_THOUGHT' } }),
@@ -77,8 +77,8 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
     expect(emitted.some(e => e.kind === 'thinking' && e.text.includes('Preparing summary'))).toBe(true);
     expect(emitted.some(e => e.kind === 'text' && e.text.includes('Final answer'))).toBe(false);
 
-    for (const batch of batchFreeLoopCotEntries(emitted)) {
-      const normalized = normalizeFreeLoopCotMarker('freeloop', {
+    for (const batch of batchOnlyLoopsCotEntries(emitted)) {
+      const normalized = normalizeOnlyLoopsCotMarker('onlyloops', {
         entries: batch,
         turnId: 'turn_1',
         dispatchAttempt: 0,
@@ -89,17 +89,17 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
     }
   });
 
-  it('rejects non-freeloop cliIds and malformed payloads', () => {
+  it('rejects non-onlyloops cliIds and malformed payloads', () => {
     const valid = { entries: [{ kind: 'thinking', text: 'hello' }] };
-    expect(normalizeFreeLoopCotMarker('atomcode', valid)).toBeUndefined();
-    expect(normalizeFreeLoopCotMarker('codex', valid)).toBeUndefined();
-    expect(normalizeFreeLoopCotMarker(undefined, valid)).toBeUndefined();
-    expect(normalizeFreeLoopCotMarker('freeloop', { entries: [] })).toBeUndefined();
-    expect(normalizeFreeLoopCotMarker('freeloop', { entries: [{ kind: 'thinking', text: 'ok' }], extra: 1 })).toBeUndefined();
+    expect(normalizeOnlyLoopsCotMarker('atomcode', valid)).toBeUndefined();
+    expect(normalizeOnlyLoopsCotMarker('codex', valid)).toBeUndefined();
+    expect(normalizeOnlyLoopsCotMarker(undefined, valid)).toBeUndefined();
+    expect(normalizeOnlyLoopsCotMarker('onlyloops', { entries: [] })).toBeUndefined();
+    expect(normalizeOnlyLoopsCotMarker('onlyloops', { entries: [{ kind: 'thinking', text: 'ok' }], extra: 1 })).toBeUndefined();
   });
 
-  it('enforces the shared-chat output boundary end-to-end in freeloop-runner', async () => {
-    const bin = makeFakeFreeLoopBin(`
+  it('enforces the shared-chat output boundary end-to-end in onlyloops-runner', async () => {
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -122,8 +122,8 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
       });
     `);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -147,7 +147,7 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
     });
 
     try {
-      child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('inspect', undefined, 'om_turn_1', undefined, undefined, 0)}\n`);
+      child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('inspect', undefined, 'om_turn_1', undefined, undefined, 0)}\n`);
       await Promise.race([
         sawFinal,
         new Promise((_, reject) => setTimeout(() => reject(new Error('cot boundary runner test timeout')), 10_000)),
@@ -177,7 +177,7 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
 
 
 it('omits shell fallback titles and raw output from shared progress', () => {
-  const cot = new FreeLoopCotCollector();
+  const cot = new OnlyLoopsCotCollector();
   const command = 'private-command';
   const entries = [
     ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'call', title: command, rawInput: { command } }),

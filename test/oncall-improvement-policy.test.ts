@@ -49,14 +49,14 @@ describe('Oncall improvement policy', () => {
     }
   });
 
-  it('requires a positive expansion rule and adds only the chat-list scope', () => {
+  it('requires no owner scopes for bound groups and only chat listing plus offline access for expansion', () => {
     expect(() => normalizeOncallSelfImprovementConfig({ ...settings,
       expansion: { kind: 'rules', rules: { excludeChatIds: ['oc_skip'] } },
     })).toThrow('expansion_include_required');
     const expanded = normalizeOncallSelfImprovementConfig({ ...settings, expansion: { kind: 'follow' } })!;
     const basic = normalizeOncallSelfImprovementConfig(settings)!;
-    expect(requiredScopes(expanded).filter(scope => !requiredScopes(basic).includes(scope))).toEqual(['im:chat:read']);
-    expect(requiredScopes(basic)).toContain('im:message.group_msg:get_as_user');
+    expect(requiredScopes(expanded)).toEqual(['im:chat:read', 'offline_access']);
+    expect(requiredScopes(basic)).toEqual([]);
   });
 
   it('rejects URL credentials, redirects via query, insecure external endpoints and arbitrary environment keys', () => {

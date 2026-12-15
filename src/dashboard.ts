@@ -8165,10 +8165,10 @@ const server = createServer(async (req, res) => {
       try {
         upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/${op}`, {
           method: 'POST',
-          ...(op === 'close' && rootId
+          ...(op === 'close'
             ? {
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ rootId }),
+                body: JSON.stringify({ rootId, closeSource: 'dashboard' }),
               }
             : {}),
           signal: AbortSignal.timeout(dashboardSessionActionTimeoutMs(op)),

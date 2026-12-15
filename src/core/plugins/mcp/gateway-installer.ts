@@ -420,13 +420,13 @@ function atomcodeGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> 
   };
 }
 
-function freeloopGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+function onlyloopsGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
   return {
     args: entry.args,
     command: entry.command,
     disabled: false,
     env: {
-      // FreeLoop stdio MCP children inherit the owning CLI process env.
+      // OnlyLoops stdio MCP children inherit the owning CLI process env.
       // Keep forwarded session/socket keys unset here so standalone runs stay clean
       // while managed Botmux sessions inherit the live gateway env automatically.
       [MCP_GATEWAY_OWNER_ENV]: '1',
@@ -671,8 +671,8 @@ function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
   }
 }
 
-function ensureFreeLoopEntry(path: string, entry: GatewayEntry): boolean {
-  const desired = freeloopGatewayJsonValue(entry);
+function ensureOnlyLoopsEntry(path: string, entry: GatewayEntry): boolean {
+  const desired = onlyloopsGatewayJsonValue(entry);
   const precheck = readJsonConfigSnapshot(path, true);
   if (precheck.raw !== undefined) {
     const servers = managedJsonServers(precheck.data);
@@ -869,8 +869,8 @@ export function ensureGatewayEntry(
       case 'qoder-json':
         changed = ensureQoderEntry(path, entry);
         break;
-      case 'freeloop-json':
-        changed = ensureFreeLoopEntry(path, entry);
+      case 'onlyloops-json':
+        changed = ensureOnlyLoopsEntry(path, entry);
         break;
       default: {
         const _exhaustive: never = spec.format;
@@ -910,7 +910,7 @@ export function inspectGatewayEntry(
         break;
       }
       case 'antigravity-json':
-      case 'freeloop-json': {
+      case 'onlyloops-json': {
         const snap = readJsonConfigSnapshot(path, true);
         if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
         const servers = managedJsonServers(snap.data);

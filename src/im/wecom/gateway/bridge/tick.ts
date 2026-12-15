@@ -11,7 +11,7 @@
  */
 import { existsSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { WecomPeerAuthorityChangedError } from './peer.js';
+import { cleanupFallbacks, WecomPeerAuthorityChangedError } from './peer.js';
 import { enqueueWecomFeedbackEvent, dispatchWecomFeedbackOutbox } from '../native-feedback.js';
 import type { TriggerResponse } from '../../../../services/trigger-types.js';
 import { buildWecomTaskCard } from '../presentation.js';
@@ -107,7 +107,7 @@ async function renewSession(bridge: WecomBridge, task: Task): Promise<boolean> {
   bridge.save();
   // The context of the earlier conversation does not carry over: say so on the
   // card the requester is looking at. Once, best effort.
-  if (confirmedAdmissionNotice(task) === 'stream') {
+  if (confirmedAdmissionNotice(task) === 'stream' && bridge.taskAllowed(task)) {
     try {
       await bridge.replyTask(task, WECOM_SESSION_RENEWED, { streamId: task.streamId, finish: false });
     } catch { /* not retried */ }
@@ -129,6 +129,12 @@ async function dispatchTurn(bridge: WecomBridge, task: Task): Promise<TriggerRes
           // renewSession 的目录/通知等待窗里任务可能已被 Dashboard close /
           // 撤销结束：不再对一个已交付/撤销的任务发起新 turn。
           if (task.revoked || task.delivered) return undefined;
+          // A grant can also expire while the old session or its replacement
+          // is being looked up. Check before sending the fresh request.
+          if (!bridge.taskAllowed(task)) {
+            bridge.revoke(task);
+            return undefined;
+          }
           continue;
         }
         return undefined;
@@ -210,6 +216,7 @@ export function tick(this: WecomBridge): Promise<void> {
       this.asksFailureLogged = false;
     }
     if (!this.halted) {
+      await cleanupFallbacks(this);
       await this.reminders.owners();
       await dispatchWecomFeedbackOutbox({
         state: this.state,

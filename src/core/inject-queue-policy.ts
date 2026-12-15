@@ -96,5 +96,5 @@ export function minimaxCompactQueueSuppressesPromptReady(
   cliId: string | undefined,
   pendingRawInputs: readonly { content: string }[],
 ): boolean {
-  return (cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && pendingRawInputs.some(input => isCompactCommandContent(input.content));
+  return (cliId === 'minimax' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && pendingRawInputs.some(input => isCompactCommandContent(input.content));
 }

@@ -3,6 +3,8 @@ import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import {
   buildTaskContinuationCaller,
   reforkActivationTrustedCaller,
+  revalidateRestoredTaskContinuation,
+  snapshotTaskContinuationSourceRegistry,
   taskContinuationSourceOpenId,
 } from '../src/core/task-continuation-caller.js';
 
@@ -131,5 +133,108 @@ describe('cross-chat task continuation caller', () => {
       continuationCaller: continuation,
       queuedHasDurableTail: true,
     })).toBe(humanPrincipal);
+  });
+});
+
+describe('restored cross-chat continuation revalidation', () => {
+  function journaledInput() {
+    return {
+      content: 'cross-chat result',
+      foreignBotInput: true as const,
+      trustedCaller: {
+        ...botCaller,
+        senderType: botCaller.senderType as 'bot' | 'user',
+        taskContinuation: {
+          appId: APP_ID,
+          openId: HUMAN,
+          sourceSessionId: 'source-session',
+          sourceTurnId: 'om_source_turn',
+        },
+      },
+    };
+  }
+
+  const validContext = () => ({
+    sessionId: 'source-session',
+    larkAppId: APP_ID,
+    sourceRegistry: sourceSession(),
+  });
+
+  it('keeps a still-valid continuation and restores its serial boundary without mutating the journal entry', () => {
+    const input = journaledInput();
+    const restored = revalidateRestoredTaskContinuation(input, validContext());
+    expect(restored).toEqual({ ...input, queueAfterActiveTurn: true });
+    expect(input).not.toHaveProperty('queueAfterActiveTurn');
+    expect(restored.trustedCaller.taskContinuation).toEqual(input.trustedCaller.taskContinuation);
+  });
+
+  it.each(['ordinaryTurnRecovery', 'failedTurnRecovery', 'readonlyTaskContinuation'] as const)(
+    'carries a pre-existing %s fence in the registry snapshot',
+    fence => {
+      const source = sourceSession();
+      if (fence === 'failedTurnRecovery') source.failedTurnRecovery = { turnId: 'om_source_turn' };
+      else source[fence] = {
+        logicalTurnId: 'om_before_recovery',
+        currentTurnId: 'om_source_turn',
+      };
+      const registry = snapshotTaskContinuationSourceRegistry(source);
+      expect(taskContinuationSourceOpenId(registry, 'om_source_turn')).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['registry evidence is absent', () => ({ ...validContext(), sourceRegistry: undefined })],
+    ['the journal names another session', () => ({ ...validContext(), sessionId: 'other-session' })],
+    ['the journal names another app', () => ({ ...validContext(), larkAppId: 'cli_other' })],
+    ['the source session is closed', () => {
+      const context = validContext();
+      context.sourceRegistry.status = 'closed';
+      return context;
+    }],
+    ['the source turn now names another human', () => ({
+      ...validContext(), sourceRegistry: sourceSession('ou_other_human'),
+    })],
+    ['the source sender is not provably human', () => ({
+      ...validContext(), sourceRegistry: sourceSession(HUMAN, true),
+    })],
+    ['the source turn is a recovery clone', () => {
+      const context = validContext();
+      context.sourceRegistry.ordinaryTurnRecovery = {
+        logicalTurnId: 'om_before_recovery', currentTurnId: 'om_source_turn',
+      };
+      return context;
+    }],
+  ])('strips only the stale continuation when %s', (_label, context) => {
+    const input = journaledInput();
+    expect(revalidateRestoredTaskContinuation(input, context())).toEqual({
+      content: input.content,
+      foreignBotInput: true,
+      queueAfterActiveTurn: true,
+      trustedCaller: botCaller,
+    });
+  });
+
+  it('rejects a malformed continuation with no source human or valid sourceTurnId', () => {
+    const input = journaledInput();
+    delete (input.trustedCaller.taskContinuation as any).openId;
+    (input.trustedCaller.taskContinuation as any).sourceTurnId = 42;
+    const restored = revalidateRestoredTaskContinuation(input, validContext());
+    expect(restored.trustedCaller.taskContinuation).toBeUndefined();
+    expect(restored.content).toBe(input.content);
+    expect(restored.queueAfterActiveTurn).toBe(true);
+  });
+
+  it('does not honor a continuation attached to a human rather than the peer bot', () => {
+    const input = journaledInput();
+    input.trustedCaller.senderType = 'user';
+    const restored = revalidateRestoredTaskContinuation(input, validContext());
+    expect(restored.trustedCaller.taskContinuation).toBeUndefined();
+    expect(restored.trustedCaller.senderType).toBe('user');
+    expect(restored.queueAfterActiveTurn).toBe(true);
+  });
+
+  it('leaves an input without a continuation untouched', () => {
+    const input = { content: 'ordinary input', trustedCaller: botCaller };
+    expect(revalidateRestoredTaskContinuation(input, validContext())).toBe(input);
   });
 });

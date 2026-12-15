@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, readlinkSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -203,6 +203,60 @@ export function collectDarwinUserExecutableImages(
  * Canonical microsecond process-birth identity on Darwin derived directly from
  * XNU `proc_bsdinfo` `(pbi_start_tvsec, pbi_start_tvusec)`.
  */
+const LSTART_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const LSTART_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+/** Resolve the host zone used by ps when its scrubbed child environment omits TZ. */
+function darwinSystemTimeZone(): string | undefined {
+  try {
+    // On macOS /etc/localtime links to /var/db/timezone/zoneinfo/<Area>/<Location>.
+    // Linux test hosts use the same conventional zoneinfo suffix.
+    const match = /(?:^|\/)zoneinfo\/([A-Za-z0-9_./+-]+)$/.exec(readlinkSync('/etc/localtime', 'utf8'));
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function formatDarwinProcessLstartInZone(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    weekday: 'short',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    year: 'numeric',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const day = String(Number(values.day)).padStart(2, ' ');
+  return `${values.weekday} ${values.month} ${day} ${values.hour}:${values.minute}:${values.second} ${values.year}`;
+}
+
+/**
+ * Format XNU `proc_bsdinfo.pbi_start_tvsec` to match POSIX `LANG=C ps -o lstart=`
+ * (`ctime(3)` layout: `Day Mon DD HH:MM:SS YYYY`, space-padding single-digit days).
+ * `timeZone` accepts UTC0 or an IANA zone; omitted uses the runtime's local zone.
+ */
+export function formatDarwinProcessLstart(
+  startTvsec: bigint,
+  timeZone?: string,
+): string {
+  const date = new Date(Number(startTvsec) * 1000);
+  if (timeZone && timeZone !== 'UTC0') return formatDarwinProcessLstartInZone(date, timeZone);
+  const utc = timeZone === 'UTC0';
+  const dow = LSTART_DAYS[utc ? date.getUTCDay() : date.getDay()];
+  const mon = LSTART_MONTHS[utc ? date.getUTCMonth() : date.getMonth()];
+  const day = String(utc ? date.getUTCDate() : date.getDate()).padStart(2, ' ');
+  const hh = String(utc ? date.getUTCHours() : date.getHours()).padStart(2, '0');
+  const mm = String(utc ? date.getUTCMinutes() : date.getMinutes()).padStart(2, '0');
+  const ss = String(utc ? date.getUTCSeconds() : date.getSeconds()).padStart(2, '0');
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  return `${dow} ${mon} ${day} ${hh}:${mm}:${ss} ${year}`;
+}
+
 export function formatDarwinProcessStartIdentity(
   info: Pick<DarwinProcessBsdInfo, 'startTvsec' | 'startTvusec'>,
 ): string {
@@ -1048,13 +1102,17 @@ export function __setForceNodeBunBridgeForTest(force: boolean): void {
 }
 
 /** Read non-zombie BSD process metadata on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`. */
-export function darwinReadLiveProcessBsdInfo(pid: number): DarwinProcessBsdInfo | undefined {
+export function darwinReadLiveProcessBsdInfo(
+  pid: number,
+  options?: { allowNodeBridge?: boolean },
+): DarwinProcessBsdInfo | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
   const provider = getInProcessDarwinProvider();
   if (provider) {
     const info = provider.readProcessBsdInfo(pid);
     return info && info.status !== DARWIN_SZOMB ? info : undefined;
   }
+  if (options?.allowNodeBridge === false) return undefined;
   const raw = runNodeBunBridgeSync(['bsd', String(pid)]) as {
     pid: number;
     ppid: number;
@@ -1311,6 +1369,48 @@ export function darwinReadProcessStartIdentity(pid: number): string | undefined 
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
   const info = darwinReadLiveProcessBsdInfo(pid);
   return info ? formatDarwinProcessStartIdentity(info) : undefined;
+}
+
+/**
+ * Return the `ps -o lstart=` compatible birth timestamp on Darwin via
+ * `proc_pidinfo(PROC_PIDTBSDINFO)` without spawning setuid `/bin/ps`
+ * (which fails with EPERM inside macOS `sandbox-exec`).
+ */
+export function darwinReadProcessLstart(
+  pid: number,
+  timeZone?: 'UTC0',
+  options?: { allowNodeBridge?: boolean },
+): string | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    const info = darwinReadLiveProcessBsdInfo(pid, options);
+    if (!info) return undefined;
+    // Legacy ps identities deliberately ignore the caller's TZ: the worker and
+    // a per-bot CLI may have different business environments. Use the host zone
+    // explicitly so the libproc fallback matches that ps contract in both places.
+    const systemTimeZone = timeZone === undefined ? darwinSystemTimeZone() : undefined;
+    if (timeZone === undefined && !systemTimeZone && process.env.TZ !== undefined) return undefined;
+    return formatDarwinProcessLstart(info.startTvsec, timeZone ?? systemTimeZone);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Return the parent PID on Darwin via `proc_pidinfo(PROC_PIDTBSDINFO)`
+ * without spawning setuid `/bin/ps`.
+ */
+export function darwinReadParentPid(
+  pid: number,
+  options?: { allowNodeBridge?: boolean },
+): number | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    const info = darwinReadLiveProcessBsdInfo(pid, options);
+    return info && Number.isSafeInteger(info.ppid) && info.ppid > 0 ? info.ppid : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface DarwinPeerHolderCandidate {

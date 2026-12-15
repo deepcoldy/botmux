@@ -1,34 +1,34 @@
 #!/usr/bin/env node
-/** Long-lived Botmux framed stdin/OSC bridge around a persistent FreeLoop ACP v1 server (`freeloop acp`). */
+/** Long-lived Botmux framed stdin/OSC bridge around a persistent OnlyLoops ACP v1 server (`onlyloops acp`). */
 import { delimiter, dirname, resolve } from 'node:path';
-import { recordFreeLoopUsage } from './services/freeloop-usage.js';
+import { recordOnlyLoopsUsage } from './services/onlyloops-usage.js';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { isCompactCommandContent } from './core/passthrough-commands.js';
-import { rewriteFreeLoopCompactPrompt } from './services/freeloop-compact.js';
-import { FreeLoopCotCollector, batchFreeLoopCotEntries } from './services/freeloop-cot.js';
+import { rewriteOnlyLoopsCompactPrompt } from './services/onlyloops-compact.js';
+import { OnlyLoopsCotCollector, batchOnlyLoopsCotEntries } from './services/onlyloops-cot.js';
 import { resolveFrozenAcpGatewayServer } from './core/plugins/mcp/gateway-installer.js';
 import {
   extractAttachmentImagePaths,
-  FreeLoopAcpSession,
-  loadLocalFreeLoopAcpImages,
-  MAX_FREELOOP_ACP_IMAGE_BYTES,
-  MAX_FREELOOP_ACP_IMAGES_PER_TURN,
-  MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES,
-  normalizeFreeLoopAcpMcpServers,
-  SUPPORTED_FREELOOP_IMAGE_MIME_TYPES,
+  OnlyLoopsAcpSession,
+  loadLocalOnlyLoopsAcpImages,
+  MAX_ONLYLOOPS_ACP_IMAGE_BYTES,
+  MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN,
+  MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES,
+  normalizeOnlyLoopsAcpMcpServers,
+  SUPPORTED_ONLYLOOPS_IMAGE_MIME_TYPES,
   type ExtractedAttachmentImage,
-  type FreeLoopAcpController,
-  type FreeLoopAcpImageBlock,
-  type FreeLoopAcpMcpServer,
-  type FreeLoopAcpRuntimeState,
-  type FreeLoopMcpServersInput,
-} from './services/freeloop-acp.js';
-import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
+  type OnlyLoopsAcpController,
+  type OnlyLoopsAcpImageBlock,
+  type OnlyLoopsAcpMcpServer,
+  type OnlyLoopsAcpRuntimeState,
+  type OnlyLoopsMcpServersInput,
+} from './services/onlyloops-acp.js';
+import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 
-const FRAME_PREFIX = '::botmux-freeloop:';
+const FRAME_PREFIX = '::botmux-onlyloops:';
 const MAX_MCP_SERVERS_JSON_BYTES = 512 * 1024;
 const ALLOWED_FLAGS = new Set([
-  '--freeloop-bin',
+  '--onlyloops-bin',
   '--node-bin',
   '--sessions-dir',
   '--cwd',
@@ -44,12 +44,12 @@ const ALLOWED_FLAGS = new Set([
 
 const output = new RunnerControlWriter();
 const values = new Map<string, string>();
-const offset = process.argv[2] === '__freeloop-runner' ? 3 : 2;
+const offset = process.argv[2] === '__onlyloops-runner' ? 3 : 2;
 for (let i = offset; i < process.argv.length; i += 2) {
   const key = process.argv[i];
   const value = process.argv[i + 1];
   if (!key || !ALLOWED_FLAGS.has(key) || !value) {
-    output.error('Invalid FreeLoop runner arguments\n');
+    output.error('Invalid OnlyLoops runner arguments\n');
     process.exit(2);
   }
   values.set(key, value);
@@ -60,7 +60,7 @@ let timeoutMs: number | undefined;
 if (rawTimeout !== undefined) {
   const parsed = Number(rawTimeout);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > 2_147_483_647) {
-    output.error('FreeLoop runner: invalid --turn-timeout-ms\n');
+    output.error('OnlyLoops runner: invalid --turn-timeout-ms\n');
     process.exit(2);
   }
   timeoutMs = parsed;
@@ -69,27 +69,27 @@ if (rawTimeout !== undefined) {
 const rawReasoningEffort = values.get('--reasoning-effort')?.trim().toLowerCase();
 let reasoningEffort: CodexReasoningEffort | undefined;
 if (rawReasoningEffort !== undefined) {
-  if (!FREELOOP_REASONING_EFFORTS.includes(rawReasoningEffort as CodexReasoningEffort)) {
-    output.error('FreeLoop runner: invalid --reasoning-effort\n');
+  if (!ONLYLOOPS_REASONING_EFFORTS.includes(rawReasoningEffort as CodexReasoningEffort)) {
+    output.error('OnlyLoops runner: invalid --reasoning-effort\n');
     process.exit(2);
   }
   reasoningEffort = rawReasoningEffort as CodexReasoningEffort;
 }
 
-const executable = values.get('--freeloop-bin');
+const executable = values.get('--onlyloops-bin');
 if (!executable) {
-  output.error('FreeLoop runner requires --freeloop-bin\n');
+  output.error('OnlyLoops runner requires --onlyloops-bin\n');
   process.exit(2);
 }
 
-const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+const rawMcpServersJson = values.get('--mcp-servers-json') ?? process.env.BOTMUX_ONLYLOOPS_MCP_SERVERS_JSON;
 // Scrub immediately so no helper or child process in this runner can inherit dynamic MCP secrets.
-delete process.env.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+delete process.env.BOTMUX_ONLYLOOPS_MCP_SERVERS_JSON;
 
-let mcpServers: FreeLoopAcpMcpServer[] = [];
+let mcpServers: OnlyLoopsAcpMcpServer[] = [];
 if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
   if (Buffer.byteLength(rawMcpServersJson, 'utf8') > MAX_MCP_SERVERS_JSON_BYTES) {
-    output.error('FreeLoop runner: --mcp-servers-json exceeds limit\n');
+    output.error('OnlyLoops runner: --mcp-servers-json exceeds limit\n');
     process.exit(2);
   }
   let parsed: unknown;
@@ -97,17 +97,17 @@ if (rawMcpServersJson !== undefined && rawMcpServersJson.trim() !== '') {
     parsed = JSON.parse(rawMcpServersJson);
   } catch {
     // Do not echo SyntaxError.message: V8/Bun include raw JSON snippets that may contain headers/tokens.
-    output.error('FreeLoop runner: invalid --mcp-servers-json (invalid JSON)\n');
+    output.error('OnlyLoops runner: invalid --mcp-servers-json (invalid JSON)\n');
     process.exit(2);
   }
   if (!parsed || typeof parsed !== 'object') {
-    output.error('FreeLoop runner: invalid --mcp-servers-json (expected JSON object or array)\n');
+    output.error('OnlyLoops runner: invalid --mcp-servers-json (expected JSON object or array)\n');
     process.exit(2);
   }
   try {
-    mcpServers = normalizeFreeLoopAcpMcpServers(parsed as FreeLoopMcpServersInput);
+    mcpServers = normalizeOnlyLoopsAcpMcpServers(parsed as OnlyLoopsMcpServersInput);
   } catch (err) {
-    output.error(`FreeLoop runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
+    output.error(`OnlyLoops runner: invalid --mcp-servers-json (${err instanceof Error ? err.message : String(err)})\n`);
     process.exit(2);
   }
 }
@@ -122,7 +122,7 @@ const nativeEnv: NodeJS.ProcessEnv = {
     ? { PATH: [dirname(values.get('--node-bin')!), process.env.PATH ?? ''].filter(Boolean).join(delimiter) }
     : {}),
 };
-delete nativeEnv.BOTMUX_FREELOOP_MCP_SERVERS_JSON;
+delete nativeEnv.BOTMUX_ONLYLOOPS_MCP_SERVERS_JSON;
 
 // Auto-inject Botmux's frozen session MCP gateway into ACP `mcpServers` when enabled for this session.
 const gatewayServer = resolveFrozenAcpGatewayServer(nativeEnv);
@@ -134,7 +134,7 @@ interface QueuedTurn {
   /** Original user-visible text only. Never reconstruct from the prompt. */
   displayText?: string;
   content: string;
-  images?: FreeLoopAcpImageBlock[];
+  images?: OnlyLoopsAcpImageBlock[];
   turnId?: string;
   dispatchAttempt?: number;
 }
@@ -144,8 +144,8 @@ function estimateBase64Bytes(base64: string): number {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
-function resolveTurnImages(content: string, rawFrameImages: unknown, localImages: unknown): FreeLoopAcpImageBlock[] | undefined {
-  const blocks: FreeLoopAcpImageBlock[] = [];
+function resolveTurnImages(content: string, rawFrameImages: unknown, localImages: unknown): OnlyLoopsAcpImageBlock[] | undefined {
+  const blocks: OnlyLoopsAcpImageBlock[] = [];
   const seenUris = new Set<string>();
   const localPaths: ExtractedAttachmentImage[] = [];
   let totalBytes = 0;
@@ -171,17 +171,17 @@ function resolveTurnImages(content: string, rawFrameImages: unknown, localImages
       }
       const mimeType = entry.mimeType.trim().toLowerCase();
       const data = entry.data.replace(/\s+/g, '');
-      if (!SUPPORTED_FREELOOP_IMAGE_MIME_TYPES.has(mimeType) || !data) {
+      if (!SUPPORTED_ONLYLOOPS_IMAGE_MIME_TYPES.has(mimeType) || !data) {
         throw new Error('invalid image entry');
       }
       const approxBytes = estimateBase64Bytes(data);
       if (
-        blocks.length >= MAX_FREELOOP_ACP_IMAGES_PER_TURN
+        blocks.length >= MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN
         || approxBytes === 0
-        || approxBytes > MAX_FREELOOP_ACP_IMAGE_BYTES
-        || totalBytes + approxBytes > MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES
+        || approxBytes > MAX_ONLYLOOPS_ACP_IMAGE_BYTES
+        || totalBytes + approxBytes > MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES
       ) {
-        output.error(`[FreeLoop] skipped inline image (${mimeType}, ~${approxBytes} bytes): limit exceeded\n`);
+        output.error(`[OnlyLoops] skipped inline image (${mimeType}, ~${approxBytes} bytes): limit exceeded\n`);
         continue;
       }
       const uri = typeof entry.uri === 'string' && entry.uri.trim() ? entry.uri.trim() : undefined;
@@ -203,7 +203,7 @@ function resolveTurnImages(content: string, rawFrameImages: unknown, localImages
     localPaths.push(extracted);
   }
 
-  if (localPaths.length > 0 && blocks.length < MAX_FREELOOP_ACP_IMAGES_PER_TURN && totalBytes < MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES) {
+  if (localPaths.length > 0 && blocks.length < MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN && totalBytes < MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES) {
     const dedupedPaths: ExtractedAttachmentImage[] = [];
     const seenPathStrings = new Set<string>();
     for (const p of localPaths) {
@@ -211,13 +211,13 @@ function resolveTurnImages(content: string, rawFrameImages: unknown, localImages
       seenPathStrings.add(p.path);
       dedupedPaths.push(p);
     }
-    const loaded = loadLocalFreeLoopAcpImages(dedupedPaths, {
-      maxImages: MAX_FREELOOP_ACP_IMAGES_PER_TURN - blocks.length,
-      maxImageBytes: MAX_FREELOOP_ACP_IMAGE_BYTES,
-      maxTotalBytes: MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES - totalBytes,
+    const loaded = loadLocalOnlyLoopsAcpImages(dedupedPaths, {
+      maxImages: MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN - blocks.length,
+      maxImageBytes: MAX_ONLYLOOPS_ACP_IMAGE_BYTES,
+      maxTotalBytes: MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES - totalBytes,
     });
     for (const skip of loaded.skipped) {
-      output.error(`[FreeLoop] skipped local image (${skip.reason}): ${skip.path}\n`);
+      output.error(`[OnlyLoops] skipped local image (${skip.reason}): ${skip.path}\n`);
     }
     for (const img of loaded.images) {
       if (img.uri && seenUris.has(img.uri)) continue;
@@ -237,7 +237,7 @@ interface SteeredTurnRecord {
 interface ActiveTurnState {
   turn: QueuedTurn;
   controller: AbortController;
-  acp?: FreeLoopAcpController;
+  acp?: OnlyLoopsAcpController;
   steeredTurns: SteeredTurnRecord[];
   steerChain: Promise<void>;
 }
@@ -245,7 +245,7 @@ interface ActiveTurnState {
 let nativeSessionId = values.get('--native-session-id');
 const forkFromSessionId = values.get('--fork-from');
 if (nativeSessionId && forkFromSessionId) {
-  output.error('FreeLoop runner: cannot combine --native-session-id and --fork-from\n');
+  output.error('OnlyLoops runner: cannot combine --native-session-id and --fork-from\n');
   process.exit(2);
 }
 let active: ActiveTurnState | undefined;
@@ -268,7 +268,7 @@ function finalizeShutdown(): void {
   void session.close().catch(() => {}).finally(() => process.exit(0));
 }
 
-function publishRuntimeState(state: FreeLoopAcpRuntimeState): void {
+function publishRuntimeState(state: OnlyLoopsAcpRuntimeState): void {
   if (closing) return;
   const sid = state.nativeSessionId ?? nativeSessionId;
   if (!sid) return;
@@ -300,7 +300,7 @@ function publishRuntimeState(state: FreeLoopAcpRuntimeState): void {
   }
 }
 
-const session = new FreeLoopAcpSession({
+const session = new OnlyLoopsAcpSession({
   executable,
   cwd,
   env: nativeEnv,
@@ -377,12 +377,12 @@ async function drain(): Promise<void> {
       const confirmPrompt = () => {
         if (consumed || !turn.turnId || closing) return;
         consumed = true;
-        output.marker('freeloop_consumed', { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, nativeSessionId });
+        output.marker('onlyloops_consumed', { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, nativeSessionId });
       };
-      const cot = new FreeLoopCotCollector();
-      const emitCot = (entries: ReturnType<InstanceType<typeof FreeLoopCotCollector>['observe']>) => {
+      const cot = new OnlyLoopsCotCollector();
+      const emitCot = (entries: ReturnType<InstanceType<typeof OnlyLoopsCotCollector>['observe']>) => {
         if (closing || controller.signal.aborted || entries.length === 0) return;
-        for (const batch of batchFreeLoopCotEntries(entries)) {
+        for (const batch of batchOnlyLoopsCotEntries(entries)) {
           output.marker('cot', {
             entries: batch,
             ...(turn.turnId ? { turnId: turn.turnId } : {}),
@@ -390,12 +390,12 @@ async function drain(): Promise<void> {
           });
         }
       };
-      output.programStatus('working', 'freeloop');
+      output.programStatus('working', 'onlyloops');
       displayUserMessage(turn.displayText);
-      output.line('[FreeLoop] running…');
+      output.line('[OnlyLoops] running…');
       try {
         const result = await session.prompt(
-          rewriteFreeLoopCompactPrompt(turn.content),
+          rewriteOnlyLoopsCompactPrompt(turn.content),
           {
             onController(acp) {
               currentTurn.acp = acp;
@@ -405,7 +405,7 @@ async function drain(): Promise<void> {
                 nativeSessionId = id;
                 output.marker('thread', { threadId: id });
               }
-              output.marker('freeloop_bound', { nativeSessionId: id });
+              output.marker('onlyloops_bound', { nativeSessionId: id });
               if (turn.turnId) {
                 output.marker('turn_started', {
                   turnId: turn.turnId,
@@ -435,7 +435,7 @@ async function drain(): Promise<void> {
         );
         confirmPrompt(); // Successful prompts may produce no streaming updates.
         await currentTurn.steerChain;
-        if (result.usage && sessionsDir && nativeSessionId) recordFreeLoopUsage(sessionsDir, nativeSessionId, result.usage);
+        if (result.usage && sessionsDir && nativeSessionId) recordOnlyLoopsUsage(sessionsDir, nativeSessionId, result.usage);
         try { emitCot(cot.flush()); } catch { /* ignore */ }
         finishDisplay();
         output.marker('final', {
@@ -456,10 +456,10 @@ async function drain(): Promise<void> {
               ? 'cancelled'
               : 'execution_failed';
           const content = errorCode === 'turn_budget_exhausted'
-            ? `FreeLoop 单轮总预算已耗尽（${timeoutMs}ms）。可在机器人设置中调大或清空单轮总预算后重试。`
+            ? `OnlyLoops 单轮总预算已耗尽（${timeoutMs}ms）。可在机器人设置中调大或清空单轮总预算后重试。`
             : controller.signal.aborted
-              ? 'FreeLoop 本轮执行已中断。'
-              : `FreeLoop ACP 执行失败：${(error instanceof Error ? error.message : String(error)).slice(0, 16_384)}`;
+              ? 'OnlyLoops 本轮执行已中断。'
+              : `OnlyLoops ACP 执行失败：${(error instanceof Error ? error.message : String(error)).slice(0, 16_384)}`;
           finishDisplay();
           displayChunk(content);
           finishDisplay();
@@ -480,7 +480,7 @@ async function drain(): Promise<void> {
       finishDisplay();
       if (!closing) {
         output.line('›');
-        if (queue.length === 0) output.programStatus('idle', 'freeloop');
+        if (queue.length === 0) output.programStatus('idle', 'onlyloops');
       }
     }
   } finally {
@@ -496,7 +496,7 @@ async function drain(): Promise<void> {
 function receive(line: string): void {
   if (!line.trim()) return;
   if (!line.startsWith(FRAME_PREFIX)) {
-    if (!closing) output.line('[FreeLoop] ignoring non-frame input');
+    if (!closing) output.line('[OnlyLoops] ignoring non-frame input');
     return;
   }
   try {
@@ -632,7 +632,7 @@ function receive(line: string): void {
     }
     void drain();
   } catch {
-    output.line('[FreeLoop] invalid input frame');
+    output.line('[OnlyLoops] invalid input frame');
   }
 }
 
@@ -671,7 +671,7 @@ async function readInput(): Promise<void> {
       } else {
         buffer += ch;
         if (buffer.length > 8 * 1024 * 1024) {
-          output.error('FreeLoop input frame exceeds limit\n');
+          output.error('OnlyLoops input frame exceeds limit\n');
           close();
           break;
         }
@@ -682,6 +682,6 @@ async function readInput(): Promise<void> {
 void readInput().then(close, close);
 
 if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
-output.line('FreeLoop ACP runner ready.');
+output.line('OnlyLoops ACP runner ready.');
 output.line('›');
-output.programStatus('idle', 'freeloop');
+output.programStatus('idle', 'onlyloops');
