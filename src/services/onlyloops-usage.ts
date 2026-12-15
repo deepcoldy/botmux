@@ -3,16 +3,16 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { SessionUsageSnapshot } from '../core/cost-calculator.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import type { FreeLoopUsage } from './freeloop-acp.js';
+import type { OnlyLoopsUsage } from './onlyloops-acp.js';
 
-export function freeloopDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+export function onlyloopsDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  return join(home, '.freeloop');
+  return join(home, '.onlyloops');
 }
 
-export function freeloopDataDir(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.FREELOOP_HOME?.trim();
-  return custom ? resolve(custom) : freeloopDefaultDataDir(env);
+export function onlyloopsDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = env.ONLYLOOPS_HOME?.trim();
+  return custom ? resolve(custom) : onlyloopsDefaultDataDir(env);
 }
 
 const summary = 'botmux-usage.json';
@@ -31,7 +31,7 @@ function tail(path: string, limit: number): string {
   } finally { closeSync(fd); }
 }
 
-function readTotals(dir: string): (FreeLoopUsage & { turns: number }) | undefined {
+function readTotals(dir: string): (OnlyLoopsUsage & { turns: number }) | undefined {
   try {
     const v = JSON.parse(tail(join(dir, summary), 2048));
     if (count(v.turns) && count(v.inputTokens) && count(v.outputTokens)
@@ -41,7 +41,7 @@ function readTotals(dir: string): (FreeLoopUsage & { turns: number }) | undefine
 
 /** The persistent runner serializes prompts. ACP reports each completed prompt
  * once, including all its tool calls and steers. Store only the four counters. */
-export function recordFreeLoopUsage(sessions: string, id: string, usage: FreeLoopUsage): void {
+export function recordOnlyLoopsUsage(sessions: string, id: string, usage: OnlyLoopsUsage): void {
   if (!validId(id)) return;
   try {
     const dir = join(sessions, id);
@@ -57,7 +57,7 @@ export function recordFreeLoopUsage(sessions: string, id: string, usage: FreeLoo
   } catch { /* optional metrics must never fail the prompt */ }
 }
 
-// ACP omits the context window. FreeLoop's meter injects a developer message
+// ACP omits the context window. OnlyLoops's meter injects a developer message
 // after a tool round. Match the structured message, never a quote in tool output.
 function latestMeter(dir: string) {
   try {
@@ -81,10 +81,10 @@ function latestMeter(dir: string) {
 
 /** Rounded meter values are a card-only fallback before the first ACP result.
  * Never feed these estimates into the usage/billing ledger. */
-export function readFreeLoopCardUsage(id: string | undefined, env: NodeJS.ProcessEnv, exactOnly = false): SessionUsageSnapshot {
+export function readOnlyLoopsCardUsage(id: string | undefined, env: NodeJS.ProcessEnv, exactOnly = false): SessionUsageSnapshot {
   const empty = { context: null, tokens: null, turnTokens: null };
   if (!id || !validId(id)) return empty;
-  const dir = join(freeloopDataDir(env), 'sessions', id);
+  const dir = join(onlyloopsDataDir(env), 'sessions', id);
   const meter = exactOnly ? undefined : latestMeter(dir);
   const totals = readTotals(dir) ?? meter?.totals;
   if (!totals) return empty;

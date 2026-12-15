@@ -2632,8 +2632,8 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
 });
 
 describe('raw_input bundled follow-up image forwarding (skip already-submitted branch)', () => {
-  it.each(['qodercli', 'freeloop'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
-    const displayText = cliId === 'freeloop' ? 'original question' : undefined;
+  it.each(['qodercli', 'onlyloops'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
+    const displayText = cliId === 'onlyloops' ? 'original question' : undefined;
     const sendToPty = vi.fn(() => true);
     const acknowledgeQueuedActivationToken = vi.fn();
     const scope: Record<string, any> = {
@@ -2677,7 +2677,7 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       opts.onSettledExtra?.(undefined, () => {});
     });
     const scope: Record<string, any> = {
-      lastInitConfig: { cliId: 'freeloop' },
+      lastInitConfig: { cliId: 'onlyloops' },
       isCodexAppCliId: () => false,
       decideRawInputSubmissionReconciliation,
       observeUnconfirmedQueuedActivation,

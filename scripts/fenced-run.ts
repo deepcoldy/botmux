@@ -91,7 +91,7 @@ const MAX_IPC_ALLOCATION_ATTEMPTS = 32;
  * listener may probe upward, neither of which can recover from an invalid port.
  * Retry high allocations until the whole reserved span fits in the TCP range.
  */
-function requestFreeLoopbackPort(): Promise<number> {
+function requestOnlyLoopsbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer();
     server.on('error', reject);
@@ -103,8 +103,8 @@ function requestFreeLoopbackPort(): Promise<number> {
   });
 }
 
-export async function allocateFreeLoopbackPort(
-  requestPort: () => Promise<number> = requestFreeLoopbackPort,
+export async function allocateOnlyLoopsbackPort(
+  requestPort: () => Promise<number> = requestOnlyLoopsbackPort,
 ): Promise<number> {
   for (let attempt = 0; attempt < MAX_IPC_ALLOCATION_ATTEMPTS; attempt++) {
     const port = await requestPort();
@@ -182,7 +182,7 @@ async function main(): Promise<number> {
   const fences = { tmux: createTmuxFence(process.env), hc: createHcFence(process.env) };
   let status = 1;
   try {
-    const ipcBasePort = await allocateFreeLoopbackPort();
+    const ipcBasePort = await allocateOnlyLoopsbackPort();
     const env = fencedRunEnv(process.env, home, fences, { ...parsed, ipcBasePort });
     const [cmd, ...args] = parsed.command;
     const child = spawnSync(cmd!, args, { stdio: 'inherit', env });

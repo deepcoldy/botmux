@@ -46,7 +46,7 @@ import {
 } from '../../core/streaming-card-post-slot.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout } from './streaming-card-buttons.js';
 import { resolveStreamingCardTitle } from '../../core/cli-auto-title.js';
-import { writeSessionModelPin, recordTurnExplicitMention, updateFreeLoopRuntimeConfig } from '../../core/worker-pool.js';
+import { writeSessionModelPin, recordTurnExplicitMention, updateOnlyLoopsRuntimeConfig } from '../../core/worker-pool.js';
 import { failedTurnRewindInFlight } from '../../core/failed-turn-rewind.js';
 import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
@@ -6390,7 +6390,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
       const compactCliId = sessionCliId(ds);
-      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli' || compactCliId === 'freeloop';
+      const isAcpCompact = compactCliId === 'minimax' || compactCliId === 'atomcode' || compactCliId === 'qodercli' || compactCliId === 'onlyloops';
       if (!cliSupportsCompactAction(compactCliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
         return { toast: { type: 'warning', content: t('card.action.compact_unsupported', undefined, locDs) } };
       }
@@ -6614,7 +6614,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
       if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'freeloop' && !deps.deliverPassthroughCommand)) {
+        || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'onlyloops' && !deps.deliverPassthroughCommand)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -6683,13 +6683,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
-      if (cliId === 'freeloop') {
-        const live = await updateFreeLoopRuntimeConfig(ds);
+      if (cliId === 'onlyloops') {
+        const live = await updateOnlyLoopsRuntimeConfig(ds);
         if (live.status === 'applied' || live.status === 'future_only') {
           const suffix = live.status === 'applied'
             ? '，已实时热切换生效（无需重启 CLI）'
             : '，已更新运行配置，从下一轮生效（无需重启 CLI）';
-          logger.info(`[${tag(ds)}] reply-card menu: freeloop model ${slug} applied live (${live.status})`);
+          logger.info(`[${tag(ds)}] reply-card menu: onlyloops model ${slug} applied live (${live.status})`);
           return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : ''}${suffix}` } };
         }
         if (live.status === 'invalid') {
@@ -6700,16 +6700,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               writeSessionModelPin(ds, beforePin);
             } catch (rollbackError) {
               rollbackFailed = true;
-              logger.warn(`[${tag(ds)}] FreeLoop 卡片切模型非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+              logger.warn(`[${tag(ds)}] OnlyLoops 卡片切模型非法配置回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
             }
           }
           if (rollbackFailed) {
-            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，实时切换未生效，且原设置回滚失败，请重新选择受支持的模型。' } };
+            return { toast: { type: 'warning', content: 'OnlyLoops 不支持该模型/强度配置，实时切换未生效，且原设置回滚失败，请重新选择受支持的模型。' } };
           }
           if (pinReplacedConcurrently) {
-            return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，本次未生效；已保留并发更新后的最新模型设置。' } };
+            return { toast: { type: 'warning', content: 'OnlyLoops 不支持该模型/强度配置，本次未生效；已保留并发更新后的最新模型设置。' } };
           }
-          return { toast: { type: 'warning', content: 'FreeLoop 不支持该模型/强度配置，已恢复原设置。' } };
+          return { toast: { type: 'warning', content: 'OnlyLoops 不支持该模型/强度配置，已恢复原设置。' } };
         }
         const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
           if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但模型切换未完成；请在会话空闲后 /restart。', 'text', ds.larkAppId);

@@ -1,98 +1,98 @@
-/** Persistent ACP v1 stdio transport for FreeLoop, preserving exact native session IDs and warm MCP connections across turns. */
+/** Persistent ACP v1 stdio transport for OnlyLoops, preserving exact native session IDs and warm MCP connections across turns. */
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
-import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-reasoning-effort.js';
+import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-reasoning-effort.js';
 
 type JsonObject = Record<string, unknown>;
 
-export interface FreeLoopUsage {
+export interface OnlyLoopsUsage {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreateTokens: number;
 }
 
-export interface FreeLoopAcpImageBlock {
+export interface OnlyLoopsAcpImageBlock {
   type: 'image';
   data: string;
   mimeType: string;
   uri?: string;
 }
 
-export type FreeLoopAcpPromptBlock =
+export type OnlyLoopsAcpPromptBlock =
   | { type: 'text'; text: string }
-  | FreeLoopAcpImageBlock;
+  | OnlyLoopsAcpImageBlock;
 
 export interface ExtractedAttachmentImage {
   path: string;
   mimeType?: string;
 }
 
-export interface LoadedFreeLoopImagesResult {
-  images: FreeLoopAcpImageBlock[];
+export interface LoadedOnlyLoopsImagesResult {
+  images: OnlyLoopsAcpImageBlock[];
   skipped: Array<{ path: string; reason: string }>;
 }
 
-export interface FreeLoopAcpController {
+export interface OnlyLoopsAcpController {
   /** Attempt to steer the active ACP prompt via `session/steer`. Returns true only when accepted by the running turn. */
-  steer(content: string, images?: readonly FreeLoopAcpImageBlock[]): Promise<boolean>;
+  steer(content: string, images?: readonly OnlyLoopsAcpImageBlock[]): Promise<boolean>;
 }
 
-export interface FreeLoopAcpMcpNameValue {
+export interface OnlyLoopsAcpMcpNameValue {
   name: string;
   value: string;
 }
 
-export type FreeLoopAcpMcpServer =
+export type OnlyLoopsAcpMcpServer =
   | {
       name: string;
       command: string;
       args: string[];
-      env: FreeLoopAcpMcpNameValue[];
+      env: OnlyLoopsAcpMcpNameValue[];
     }
   | {
       name: string;
       type: 'http';
       url: string;
-      headers: FreeLoopAcpMcpNameValue[];
+      headers: OnlyLoopsAcpMcpNameValue[];
     };
 
-export interface FreeLoopMcpServerConfig {
+export interface OnlyLoopsMcpServerConfig {
   name?: string;
   type?: string;
   transport?: string;
   disabled?: boolean;
   command?: string;
   args?: string[];
-  env?: Record<string, string> | FreeLoopAcpMcpNameValue[];
+  env?: Record<string, string> | OnlyLoopsAcpMcpNameValue[];
   url?: string;
   serverUrl?: string;
-  headers?: Record<string, string> | FreeLoopAcpMcpNameValue[];
+  headers?: Record<string, string> | OnlyLoopsAcpMcpNameValue[];
 }
 
-export type FreeLoopMcpServersInput =
-  | FreeLoopMcpServerConfig[]
-  | Record<string, FreeLoopMcpServerConfig>
-  | { mcpServers?: Record<string, FreeLoopMcpServerConfig>; servers?: Record<string, FreeLoopMcpServerConfig> }
+export type OnlyLoopsMcpServersInput =
+  | OnlyLoopsMcpServerConfig[]
+  | Record<string, OnlyLoopsMcpServerConfig>
+  | { mcpServers?: Record<string, OnlyLoopsMcpServerConfig>; servers?: Record<string, OnlyLoopsMcpServerConfig> }
   | undefined;
 
-export interface FreeLoopAcpRuntimeState {
+export interface OnlyLoopsAcpRuntimeState {
   nativeSessionId?: string;
   model?: string;
   reasoningEffort?: CodexReasoningEffort | null;
 }
 
-export interface FreeLoopLiveConfigResult {
+export interface OnlyLoopsLiveConfigResult {
   status: 'applied' | 'future_only' | 'invalid' | 'unavailable' | 'error';
   choices?: string[];
   reason?: 'cli_next_turn';
 }
 
-export interface FreeLoopAcpSessionOptions {
+export interface OnlyLoopsAcpSessionOptions {
   executable: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -103,34 +103,34 @@ export interface FreeLoopAcpSessionOptions {
   reasoningEffort?: string;
   mcpConfig?: string;
   mcpOAuthTokens?: string;
-  mcpServers?: FreeLoopMcpServersInput;
+  mcpServers?: OnlyLoopsMcpServersInput;
   onSession?: (id: string) => void;
-  onRuntimeState?: (state: FreeLoopAcpRuntimeState) => void;
+  onRuntimeState?: (state: OnlyLoopsAcpRuntimeState) => void;
 }
 
-export interface FreeLoopAcpTurnCallbacks {
+export interface OnlyLoopsAcpTurnCallbacks {
   onSession?: (id: string) => void;
-  onController?: (controller: FreeLoopAcpController) => void;
+  onController?: (controller: OnlyLoopsAcpController) => void;
   onText?: (text: string) => void;
   onThought?: (text: string) => void;
   onTool?: (title: string) => void;
   onUpdate?: (update: Record<string, unknown>) => void;
 }
 
-export interface FreeLoopAcpResult {
+export interface OnlyLoopsAcpResult {
   content: string;
-  usage?: FreeLoopUsage;
+  usage?: OnlyLoopsUsage;
 }
 
-export const SUPPORTED_FREELOOP_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
+export const SUPPORTED_ONLYLOOPS_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   'image/png',
   'image/jpeg',
   'image/gif',
   'image/webp',
 ]);
-export const MAX_FREELOOP_ACP_IMAGES_PER_TURN = 8;
-export const MAX_FREELOOP_ACP_IMAGE_BYTES = 20 * 1024 * 1024;
-export const MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN = 8;
+export const MAX_ONLYLOOPS_ACP_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
 
 // Accommodate base64 image replay frames during session/load (up to 20 MiB raw ~= 26.7 MiB base64).
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
@@ -165,7 +165,7 @@ function parseXmlTagAttr(attrs: string, name: string): string | undefined {
 }
 
 /** Detect PNG/JPEG/GIF/WEBP magic bytes from image file contents. */
-export function sniffFreeLoopImageMimeType(buffer: Buffer): string | undefined {
+export function sniffOnlyLoopsImageMimeType(buffer: Buffer): string | undefined {
   if (buffer.length < 12) return undefined;
   if (
     buffer[0] === 0x89 &&
@@ -201,7 +201,7 @@ export function sniffFreeLoopImageMimeType(buffer: Buffer): string | undefined {
  */
 export function extractAttachmentImagePaths(
   content: string,
-  maxImages = MAX_FREELOOP_ACP_IMAGES_PER_TURN,
+  maxImages = MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN,
 ): ExtractedAttachmentImage[] {
   if (!content.includes('<attachments')) return [];
   const withoutUserMessage = content.replace(/<user_message\b[^>]*>[\s\S]*<\/user_message>/, '');
@@ -231,18 +231,18 @@ export function extractAttachmentImagePaths(
  * Enforces absolute paths, regular files, magic-byte verification (PNG/JPEG/GIF/WEBP), and size caps.
  * Never throws on unreadable/unsupported files; records them in `skipped` so text turns still succeed.
  */
-export function loadLocalFreeLoopAcpImages(
+export function loadLocalOnlyLoopsAcpImages(
   entries: readonly ExtractedAttachmentImage[],
   opts?: {
     maxImages?: number;
     maxImageBytes?: number;
     maxTotalBytes?: number;
   },
-): LoadedFreeLoopImagesResult {
-  const maxImages = opts?.maxImages ?? MAX_FREELOOP_ACP_IMAGES_PER_TURN;
-  const maxImageBytes = opts?.maxImageBytes ?? MAX_FREELOOP_ACP_IMAGE_BYTES;
-  const maxTotalBytes = opts?.maxTotalBytes ?? MAX_FREELOOP_ACP_TOTAL_IMAGE_BYTES;
-  const images: FreeLoopAcpImageBlock[] = [];
+): LoadedOnlyLoopsImagesResult {
+  const maxImages = opts?.maxImages ?? MAX_ONLYLOOPS_ACP_IMAGES_PER_TURN;
+  const maxImageBytes = opts?.maxImageBytes ?? MAX_ONLYLOOPS_ACP_IMAGE_BYTES;
+  const maxTotalBytes = opts?.maxTotalBytes ?? MAX_ONLYLOOPS_ACP_TOTAL_IMAGE_BYTES;
+  const images: OnlyLoopsAcpImageBlock[] = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   let totalBytes = 0;
 
@@ -290,8 +290,8 @@ export function loadLocalFreeLoopAcpImages(
       skipped.push({ path: entry.path, reason: 'exceeds_image_bytes' });
       continue;
     }
-    const mimeType = sniffFreeLoopImageMimeType(buf);
-    if (!mimeType || !SUPPORTED_FREELOOP_IMAGE_MIME_TYPES.has(mimeType)) {
+    const mimeType = sniffOnlyLoopsImageMimeType(buf);
+    if (!mimeType || !SUPPORTED_ONLYLOOPS_IMAGE_MIME_TYPES.has(mimeType)) {
       skipped.push({ path: entry.path, reason: 'unsupported_image_format' });
       continue;
     }
@@ -309,11 +309,11 @@ export function loadLocalFreeLoopAcpImages(
 
 function buildPromptBlocks(
   text: string,
-  images: readonly FreeLoopAcpImageBlock[] | undefined,
+  images: readonly OnlyLoopsAcpImageBlock[] | undefined,
   imageSupported: boolean,
-): FreeLoopAcpPromptBlock[] {
+): OnlyLoopsAcpPromptBlock[] {
   const deliverable = imageSupported && images && images.length > 0 ? images : undefined;
-  const blocks: FreeLoopAcpPromptBlock[] = [];
+  const blocks: OnlyLoopsAcpPromptBlock[] = [];
   if (text.length > 0 || !deliverable) {
     blocks.push({ type: 'text', text });
   }
@@ -334,38 +334,38 @@ function normalizeNameValuePairs(
   raw: unknown,
   field: 'env' | 'headers',
   serverName: string,
-): FreeLoopAcpMcpNameValue[] {
+): OnlyLoopsAcpMcpNameValue[] {
   if (raw === undefined || raw === null) return [];
   if (Array.isArray(raw)) {
-    const out: FreeLoopAcpMcpNameValue[] = [];
+    const out: OnlyLoopsAcpMcpNameValue[] = [];
     for (const item of raw) {
       if (!isObject(item) || typeof item.name !== 'string' || !item.name.trim() || typeof item.value !== 'string') {
-        throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+        throw new Error(`onlyloops_acp_mcp_invalid_${field}: "${serverName}"`);
       }
       out.push({ name: item.name.trim(), value: item.value });
     }
     return out;
   }
   if (isObject(raw)) {
-    const out: FreeLoopAcpMcpNameValue[] = [];
+    const out: OnlyLoopsAcpMcpNameValue[] = [];
     for (const [k, v] of Object.entries(raw)) {
       if (typeof v !== 'string') {
-        throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+        throw new Error(`onlyloops_acp_mcp_invalid_${field}: "${serverName}"`);
       }
       const key = k.trim();
       if (key) out.push({ name: key, value: v });
     }
     return out;
   }
-  throw new Error(`freeloop_acp_mcp_invalid_${field}: "${serverName}"`);
+  throw new Error(`onlyloops_acp_mcp_invalid_${field}: "${serverName}"`);
 }
 
 /**
  * Normalize user/host MCP server definitions (ACP array, `{ mcpServers: {...} }`, or `{ name: {...} }`)
- * into ACP v1 `session/new` / `session/load` `mcpServers` entries supported by FreeLoop (`stdio` and `http`).
+ * into ACP v1 `session/new` / `session/load` `mcpServers` entries supported by OnlyLoops (`stdio` and `http`).
  * Skips `disabled: true` and unsupported legacy `sse` entries; never echoes raw credential values in errors.
  */
-export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): FreeLoopAcpMcpServer[] {
+export function normalizeOnlyLoopsAcpMcpServers(input: OnlyLoopsMcpServersInput): OnlyLoopsAcpMcpServer[] {
   if (input === undefined || input === null) return [];
 
   let entries: Array<{ fallbackName?: string; config: unknown }>;
@@ -379,16 +379,16 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
         : input;
     entries = Object.entries(container).map(([key, config]) => ({ fallbackName: key, config }));
   } else {
-    throw new Error('freeloop_acp_mcp_invalid_input');
+    throw new Error('onlyloops_acp_mcp_invalid_input');
   }
 
   const seenNames = new Set<string>();
-  const out: FreeLoopAcpMcpServer[] = [];
+  const out: OnlyLoopsAcpMcpServer[] = [];
 
   for (let index = 0; index < entries.length; index++) {
     const { fallbackName, config } = entries[index]!;
     if (!isObject(config)) {
-      throw new Error(`freeloop_acp_mcp_invalid_server: entry #${index + 1} must be an object`);
+      throw new Error(`onlyloops_acp_mcp_invalid_server: entry #${index + 1} must be an object`);
     }
     if (config.disabled === true) continue;
 
@@ -398,10 +398,10 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
         ? fallbackName.trim()
         : '';
     if (!rawName) {
-      throw new Error(`freeloop_acp_mcp_missing_name: entry #${index + 1} requires a non-empty name`);
+      throw new Error(`onlyloops_acp_mcp_missing_name: entry #${index + 1} requires a non-empty name`);
     }
     if (seenNames.has(rawName)) {
-      throw new Error(`freeloop_acp_mcp_duplicate_name: "${rawName}"`);
+      throw new Error(`onlyloops_acp_mcp_duplicate_name: "${rawName}"`);
     }
 
     const rawType = (typeof config.type === 'string'
@@ -410,7 +410,7 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
         ? config.transport
         : '').trim().toLowerCase();
 
-    // FreeLoop declares mcpCapabilities: { http: true, sse: false }.
+    // OnlyLoops declares mcpCapabilities: { http: true, sse: false }.
     if (rawType === 'sse') continue;
 
     const rawCommand = typeof config.command === 'string' ? config.command.trim() : '';
@@ -427,12 +427,12 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
     const isStdioType = rawType === 'stdio';
 
     if ((rawCommand && rawUrl) || (isStdioType && rawUrl)) {
-      throw new Error(`freeloop_acp_mcp_ambiguous_server: "${rawName}" cannot specify both command and url`);
+      throw new Error(`onlyloops_acp_mcp_ambiguous_server: "${rawName}" cannot specify both command and url`);
     }
 
     if (isHttpType || (!rawCommand && rawUrl)) {
       if (!rawUrl) {
-        throw new Error(`freeloop_acp_mcp_missing_url: "${rawName}" requires a non-empty url`);
+        throw new Error(`onlyloops_acp_mcp_missing_url: "${rawName}" requires a non-empty url`);
       }
       const headers = normalizeNameValuePairs(config.headers, 'headers', rawName);
       seenNames.add(rawName);
@@ -441,16 +441,16 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
     }
 
     if (rawType && !isStdioType) {
-      throw new Error(`freeloop_acp_mcp_unsupported_type: "${rawName}" has unsupported type "${rawType}"`);
+      throw new Error(`onlyloops_acp_mcp_unsupported_type: "${rawName}" has unsupported type "${rawType}"`);
     }
     if (!rawCommand) {
-      throw new Error(`freeloop_acp_mcp_missing_command: "${rawName}" requires a non-empty command or url`);
+      throw new Error(`onlyloops_acp_mcp_missing_command: "${rawName}" requires a non-empty command or url`);
     }
 
     const args: string[] = [];
     if (config.args !== undefined) {
       if (!Array.isArray(config.args) || config.args.some(arg => typeof arg !== 'string')) {
-        throw new Error(`freeloop_acp_mcp_invalid_args: "${rawName}" args must be an array of strings`);
+        throw new Error(`onlyloops_acp_mcp_invalid_args: "${rawName}" args must be an array of strings`);
       }
       args.push(...config.args);
     }
@@ -462,7 +462,7 @@ export function normalizeFreeLoopAcpMcpServers(input: FreeLoopMcpServersInput): 
   return out;
 }
 
-export function extractFreeLoopUsage(result: JsonObject): FreeLoopUsage | undefined {
+export function extractOnlyLoopsUsage(result: JsonObject): OnlyLoopsUsage | undefined {
   const meta = isObject(result._meta) ? result._meta : undefined;
   const raw = meta && isObject(meta.usage) ? meta.usage : undefined;
   if (!raw) return undefined;
@@ -478,7 +478,7 @@ export function extractFreeLoopUsage(result: JsonObject): FreeLoopUsage | undefi
 }
 
 /** Byte-safe NDJSON line decoder that preserves multi-byte UTF-8 across chunk boundaries. */
-export function createFreeLoopFrameReader(onLine: (line: string) => void | boolean) {
+export function createOnlyLoopsFrameReader(onLine: (line: string) => void | boolean) {
   let frameBytes = 0;
   let fragments: Buffer[] = [];
   return (chunk: Buffer): void => {
@@ -486,7 +486,7 @@ export function createFreeLoopFrameReader(onLine: (line: string) => void | boole
       const end = chunk.indexOf(0x0a, start);
       const part = chunk.subarray(start, end < 0 ? chunk.length : end);
       frameBytes += part.length;
-      if (frameBytes > MAX_FRAME_BYTES) throw new Error('FreeLoop ACP frame exceeds limit');
+      if (frameBytes > MAX_FRAME_BYTES) throw new Error('OnlyLoops ACP frame exceeds limit');
       if (part.length) fragments.push(part);
       if (end < 0) return;
       const line = Buffer.concat(fragments, frameBytes).toString('utf8');
@@ -510,11 +510,11 @@ interface ActiveTurnState {
   content: string;
   contentBytes: number;
   toolSinceText: boolean;
-  callbacks: FreeLoopAcpTurnCallbacks;
-  bufferedSteers: Array<{ content: string; images?: readonly FreeLoopAcpImageBlock[]; resolve: (accepted: boolean) => void }>;
+  callbacks: OnlyLoopsAcpTurnCallbacks;
+  bufferedSteers: Array<{ content: string; images?: readonly OnlyLoopsAcpImageBlock[]; resolve: (accepted: boolean) => void }>;
 }
 
-class FreeLoopRpcError extends Error {
+class OnlyLoopsRpcError extends Error {
   readonly rpcCode?: number;
   constructor(message: string, rpcCode?: number) {
     super(message);
@@ -522,14 +522,14 @@ class FreeLoopRpcError extends Error {
   }
 }
 
-function isFreeLoopEffort(value: unknown): value is CodexReasoningEffort {
-  return typeof value === 'string' && FREELOOP_REASONING_EFFORTS.includes(value as CodexReasoningEffort);
+function isOnlyLoopsEffort(value: unknown): value is CodexReasoningEffort {
+  return typeof value === 'string' && ONLYLOOPS_REASONING_EFFORTS.includes(value as CodexReasoningEffort);
 }
 
-function extractFreeLoopRuntimeState(
+function extractOnlyLoopsRuntimeState(
   payload: JsonObject,
   sessionId?: string,
-): FreeLoopAcpRuntimeState | undefined {
+): OnlyLoopsAcpRuntimeState | undefined {
   let model: string | undefined;
   let reasoningEffort: CodexReasoningEffort | null | undefined;
   let observed = false;
@@ -553,7 +553,7 @@ function extractFreeLoopRuntimeState(
         }
       } else if ((raw.id === 'reasoning_effort' || raw.id === 'thought_level') && typeof raw.currentValue === 'string') {
         const val = raw.currentValue.trim().toLowerCase();
-        if (isFreeLoopEffort(val)) {
+        if (isOnlyLoopsEffort(val)) {
           reasoningEffort = val;
           observed = true;
         } else if (val === '' || val === 'default') {
@@ -615,7 +615,7 @@ class AcpConnection {
     this.child = child;
     this.closed = new Promise<void>(resolve => child.once('close', () => resolve()));
 
-    const readFrames = createFreeLoopFrameReader(line => {
+    const readFrames = createOnlyLoopsFrameReader(line => {
       this.handleMessage(JSON.parse(line));
       return !this.failure && !this.closing;
     });
@@ -625,14 +625,14 @@ class AcpConnection {
       try {
         readFrames(chunk);
       } catch (error) {
-        this.fail(error instanceof Error ? error : new Error('FreeLoop ACP invalid JSON'));
+        this.fail(error instanceof Error ? error : new Error('OnlyLoops ACP invalid JSON'));
       }
     });
     child.stderr.resume();
-    child.stdin.on('error', () => this.fail(new Error('FreeLoop ACP input closed')));
-    child.once('error', () => this.fail(new Error('FreeLoop ACP spawn failed')));
+    child.stdin.on('error', () => this.fail(new Error('OnlyLoops ACP input closed')));
+    child.once('error', () => this.fail(new Error('OnlyLoops ACP spawn failed')));
     child.once('close', () => {
-      if (!this.closing) this.fail(new Error('FreeLoop ACP process exited'));
+      if (!this.closing) this.fail(new Error('OnlyLoops ACP process exited'));
     });
   }
 
@@ -658,7 +658,7 @@ class AcpConnection {
   }
 
   write(message: JsonObject): void {
-    if (this.failure || this.closing || this.dead) throw this.failure ?? new Error('FreeLoop ACP closed');
+    if (this.failure || this.closing || this.dead) throw this.failure ?? new Error('OnlyLoops ACP closed');
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
@@ -673,7 +673,7 @@ class AcpConnection {
 
   rpc(method: string, params: JsonObject, timeoutOption: boolean | number = true): Promise<JsonObject> {
     if (this.failure || this.closing || this.dead) {
-      return Promise.reject(this.failure ?? new Error('FreeLoop ACP closed'));
+      return Promise.reject(this.failure ?? new Error('OnlyLoops ACP closed'));
     }
     const timeoutMs = typeof timeoutOption === 'number'
       ? Math.max(1, timeoutOption)
@@ -688,7 +688,7 @@ class AcpConnection {
             // A valid peer may still answer after the local deadline. Remember
             // the id so that response is ignored instead of killing the wire.
             this.rememberExpiredRpc(id);
-            reject(new Error(`FreeLoop ACP ${method} timed out`));
+            reject(new Error(`OnlyLoops ACP ${method} timed out`));
           }, timeoutMs)
         : undefined;
       this.pending.set(id, { resolve, reject, timer });
@@ -702,7 +702,7 @@ class AcpConnection {
     });
   }
 
-  async sendSteer(text: string, images?: readonly FreeLoopAcpImageBlock[]): Promise<boolean> {
+  async sendSteer(text: string, images?: readonly OnlyLoopsAcpImageBlock[]): Promise<boolean> {
     if (!this.sessionId || !this.steerSupported || this.closing || this.failure || this.dead) return false;
     const deliverableImages = this.imageSupported && images && images.length > 0 ? images : undefined;
     if (!text && !deliverableImages) return false;
@@ -736,7 +736,7 @@ class AcpConnection {
   }
 
   private handleMessage(message: unknown): void {
-    if (!isObject(message)) throw new Error('FreeLoop ACP invalid JSON-RPC frame');
+    if (!isObject(message)) throw new Error('OnlyLoops ACP invalid JSON-RPC frame');
     if (typeof message.method === 'string') {
       if (message.method !== 'session/update' || !isObject(message.params)) return;
       if (this.sessionId && message.params.sessionId !== this.sessionId) return;
@@ -751,7 +751,7 @@ class AcpConnection {
       if (!turn || !turn.prompting || turn.finished) return;
       if (update.sessionUpdate === 'agent_message_chunk') {
         if (!isObject(update.content) || update.content.type !== 'text' || typeof update.content.text !== 'string') {
-          throw new Error('FreeLoop ACP invalid message chunk');
+          throw new Error('OnlyLoops ACP invalid message chunk');
         }
         if (turn.toolSinceText) {
           turn.content = '';
@@ -760,7 +760,7 @@ class AcpConnection {
         turn.toolSinceText = false;
         turn.content += update.content.text;
         turn.contentBytes += Buffer.byteLength(update.content.text, 'utf8');
-        if (turn.contentBytes > MAX_CONTENT_BYTES) throw new Error('FreeLoop ACP response exceeds limit');
+        if (turn.contentBytes > MAX_CONTENT_BYTES) throw new Error('OnlyLoops ACP response exceeds limit');
         turn.callbacks.onText?.(update.content.text);
         turn.callbacks.onUpdate?.(update);
       } else if (update.sessionUpdate === 'agent_thought_chunk') {
@@ -780,22 +780,22 @@ class AcpConnection {
       return;
     }
 
-    if (typeof message.id !== 'number') throw new Error('FreeLoop ACP invalid response id');
+    if (typeof message.id !== 'number') throw new Error('OnlyLoops ACP invalid response id');
     const request = this.pending.get(message.id);
     if (!request) {
       if (this.expiredRpcIds.has(message.id)) return;
-      throw new Error('FreeLoop ACP unknown response id');
+      throw new Error('OnlyLoops ACP unknown response id');
     }
     this.pending.delete(message.id);
     clearTimeout(request.timer);
     if (isObject(message.error)) {
       const detail = typeof message.error.message === 'string' ? message.error.message : String(message.error.code);
       const code = typeof message.error.code === 'number' ? message.error.code : undefined;
-      request.reject(new FreeLoopRpcError(`FreeLoop ACP: ${detail}`, code));
+      request.reject(new OnlyLoopsRpcError(`OnlyLoops ACP: ${detail}`, code));
     } else if (isObject(message.result)) {
       request.resolve(message.result);
     } else {
-      request.reject(new Error('FreeLoop ACP invalid response'));
+      request.reject(new Error('OnlyLoops ACP invalid response'));
     }
   }
 
@@ -852,13 +852,13 @@ class AcpConnection {
 }
 
 /**
- * Long-lived ACP v1 stdio session that keeps a single `freeloop acp` child process warm across turns,
+ * Long-lived ACP v1 stdio session that keeps a single `onlyloops acp` child process warm across turns,
  * avoiding per-turn cold spawns, `initialize`/`session/load` history replay, and MCP reconnects.
  * Automatically respawns and restores exact `nativeSessionId` via `session/load` after crash or abort.
  */
-export class FreeLoopAcpSession {
-  private readonly opts: FreeLoopAcpSessionOptions;
-  private readonly mcpServers: FreeLoopAcpMcpServer[];
+export class OnlyLoopsAcpSession {
+  private readonly opts: OnlyLoopsAcpSessionOptions;
+  private readonly mcpServers: OnlyLoopsAcpMcpServer[];
   private nativeSessionId?: string;
   private pendingForkFromSessionId?: string;
   private desiredModel?: string;
@@ -872,19 +872,19 @@ export class FreeLoopAcpSession {
   private busy = false;
   private closed = false;
 
-  constructor(opts: FreeLoopAcpSessionOptions) {
+  constructor(opts: OnlyLoopsAcpSessionOptions) {
     this.opts = opts;
     this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
     this.pendingForkFromSessionId = this.nativeSessionId ? undefined : opts.forkFromSessionId?.trim() || undefined;
     const rawModel = opts.model?.trim();
     this.desiredModel = rawModel && rawModel.toLowerCase() !== 'auto' ? rawModel : undefined;
     const rawEffort = opts.reasoningEffort?.trim().toLowerCase();
-    this.desiredEffort = isFreeLoopEffort(rawEffort) ? rawEffort : undefined;
-    this.mcpServers = normalizeFreeLoopAcpMcpServers(opts.mcpServers);
+    this.desiredEffort = isOnlyLoopsEffort(rawEffort) ? rawEffort : undefined;
+    this.mcpServers = normalizeOnlyLoopsAcpMcpServers(opts.mcpServers);
   }
 
   private emitRuntimeFromPayload(payload: JsonObject, sessionId?: string, conn?: AcpConnection): void {
-    const state = extractFreeLoopRuntimeState(payload, sessionId ?? this.nativeSessionId);
+    const state = extractOnlyLoopsRuntimeState(payload, sessionId ?? this.nativeSessionId);
     if (conn) {
       let observedModel = state?.model;
       if (!observedModel && Array.isArray(payload.configOptions)) {
@@ -966,15 +966,15 @@ export class FreeLoopAcpSession {
         clientCapabilities: {},
         clientInfo: { name: 'botmux', version: '1' },
       });
-      if (initialized.protocolVersion !== 1) throw new Error('FreeLoop ACP protocol version unsupported');
+      if (initialized.protocolVersion !== 1) throw new Error('OnlyLoops ACP protocol version unsupported');
       const forkSupported = isObject(initialized.agentCapabilities)
         && ((isObject(initialized.agentCapabilities.sessionCapabilities) && isObject(initialized.agentCapabilities.sessionCapabilities.fork))
           || (isObject(initialized.agentCapabilities._meta) && initialized.agentCapabilities._meta.fork === true));
       if (this.pendingForkFromSessionId && !forkSupported) {
-        throw new Error('FreeLoop ACP session/fork unsupported');
+        throw new Error('OnlyLoops ACP session/fork unsupported');
       }
       if (this.nativeSessionId && (!isObject(initialized.agentCapabilities) || initialized.agentCapabilities.loadSession !== true)) {
-        throw new Error('FreeLoop ACP exact session restore unsupported');
+        throw new Error('OnlyLoops ACP exact session restore unsupported');
       }
       conn.setTitleSupported = isObject(initialized.agentCapabilities)
         && isObject(initialized.agentCapabilities.sessionCapabilities)
@@ -1006,7 +1006,7 @@ export class FreeLoopAcpSession {
         ? (typeof control.sessionId === 'string' && control.sessionId !== forkSourceId ? control.sessionId : undefined)
         : (this.nativeSessionId ?? (typeof control.sessionId === 'string' ? control.sessionId : undefined));
       if (!sessionId || (control.sessionId !== undefined && control.sessionId !== sessionId)) {
-        throw new Error('FreeLoop ACP native session identity invalid');
+        throw new Error('OnlyLoops ACP native session identity invalid');
       }
       this.nativeSessionId = sessionId;
       this.pendingForkFromSessionId = undefined;
@@ -1027,13 +1027,13 @@ export class FreeLoopAcpSession {
 
   async prompt(
     content: string,
-    callbacks: FreeLoopAcpTurnCallbacks,
+    callbacks: OnlyLoopsAcpTurnCallbacks,
     signal: AbortSignal,
-    images?: readonly FreeLoopAcpImageBlock[],
-  ): Promise<FreeLoopAcpResult> {
-    if (this.closed) throw new Error('FreeLoop ACP closed');
+    images?: readonly OnlyLoopsAcpImageBlock[],
+  ): Promise<OnlyLoopsAcpResult> {
+    if (this.closed) throw new Error('OnlyLoops ACP closed');
     signal.throwIfAborted();
-    if (this.busy || this.promptPending) throw new Error('FreeLoop ACP prompt already active');
+    if (this.busy || this.promptPending) throw new Error('OnlyLoops ACP prompt already active');
     this.promptPending = true;
 
     const turn: ActiveTurnState = {
@@ -1049,8 +1049,8 @@ export class FreeLoopAcpSession {
     let activeConn: AcpConnection | undefined;
     let teardownPromise: Promise<void> | undefined;
 
-    const controller: FreeLoopAcpController = {
-      steer(text: string, steerImages?: readonly FreeLoopAcpImageBlock[]): Promise<boolean> {
+    const controller: OnlyLoopsAcpController = {
+      steer(text: string, steerImages?: readonly OnlyLoopsAcpImageBlock[]): Promise<boolean> {
         const trimmed = text.trim();
         const hasImages = !!(steerImages && steerImages.length > 0);
         if ((!trimmed && !hasImages) || turn.finished || signal.aborted) return Promise.resolve(false);
@@ -1067,7 +1067,7 @@ export class FreeLoopAcpSession {
         });
       },
       connRef: () => this.conn,
-    } as FreeLoopAcpController & { connRef: () => AcpConnection | undefined };
+    } as OnlyLoopsAcpController & { connRef: () => AcpConnection | undefined };
 
     const onAbort = (): void => {
       turn.finished = true;
@@ -1076,7 +1076,7 @@ export class FreeLoopAcpSession {
         if (turn.prompting) conn.sendCancelNotification();
         conn.rejectBufferedSteers(turn);
         if (this.conn === conn) this.conn = undefined;
-        teardownPromise = conn.teardown(new Error('FreeLoop ACP cancelled'), false);
+        teardownPromise = conn.teardown(new Error('OnlyLoops ACP cancelled'), false);
       } else {
         while (turn.bufferedSteers.length) turn.bufferedSteers.shift()!.resolve(false);
       }
@@ -1091,23 +1091,23 @@ export class FreeLoopAcpSession {
         await this.configUpdateChain;
       }
       this.promptPending = false;
-      if (this.closed) throw new Error('FreeLoop ACP closed');
+      if (this.closed) throw new Error('OnlyLoops ACP closed');
       signal.throwIfAborted();
       this.busy = true;
 
       let conn = await this.ensureConnection(turn);
       activeConn = conn;
-      if (signal.aborted) throw new Error('FreeLoop ACP cancelled');
+      if (signal.aborted) throw new Error('OnlyLoops ACP cancelled');
 
       const flushed = await this.flushPendingConfig(conn);
       if (!flushed) {
         // Pending config could not be applied live (e.g. legacy binary); respawn with latest desired argv.
         if (this.conn === conn) this.conn = undefined;
-        await conn.teardown(new Error('FreeLoop ACP config reload'), true);
-        if (signal.aborted) throw new Error('FreeLoop ACP cancelled');
+        await conn.teardown(new Error('OnlyLoops ACP config reload'), true);
+        if (signal.aborted) throw new Error('OnlyLoops ACP cancelled');
         conn = await this.ensureConnection(turn);
         activeConn = conn;
-        if (signal.aborted) throw new Error('FreeLoop ACP cancelled');
+        if (signal.aborted) throw new Error('OnlyLoops ACP cancelled');
       }
 
       const sid = conn.sessionId!;
@@ -1123,9 +1123,9 @@ export class FreeLoopAcpSession {
 
       const result = await promptPromise;
       if (result.stopReason !== 'end_turn') {
-        throw new Error(`FreeLoop ACP turn stopped: ${String(result.stopReason)}`);
+        throw new Error(`OnlyLoops ACP turn stopped: ${String(result.stopReason)}`);
       }
-      const usage = extractFreeLoopUsage(result);
+      const usage = extractOnlyLoopsUsage(result);
       return { content: turn.content, ...(usage ? { usage } : {}) };
     } catch (error) {
       // Tear down the subprocess only on transport/abort/timeout failures; keep healthy ACP connections warm across clean JSON-RPC errors.
@@ -1195,8 +1195,8 @@ export class FreeLoopAcpSession {
    *  - Cold idle (before Turn 1 or after teardown): stores desired flags for next spawn. */
   async updateRuntimeConfig(
     patch: { model?: string; effort?: string; clearEffort?: boolean },
-  ): Promise<FreeLoopLiveConfigResult> {
-    let result: FreeLoopLiveConfigResult = { status: 'error' };
+  ): Promise<OnlyLoopsLiveConfigResult> {
+    let result: OnlyLoopsLiveConfigResult = { status: 'error' };
     this.configUpdatesInFlight += 1;
     const run = async () => {
       result = await this.performRuntimeConfigUpdate(patch);
@@ -1213,16 +1213,16 @@ export class FreeLoopAcpSession {
 
   private async performRuntimeConfigUpdate(
     patch: { model?: string; effort?: string; clearEffort?: boolean },
-  ): Promise<FreeLoopLiveConfigResult> {
+  ): Promise<OnlyLoopsLiveConfigResult> {
     if (this.closed) return { status: 'unavailable' };
     const nextModel = typeof patch.model === 'string' && patch.model.trim() ? patch.model.trim() : undefined;
     const rawEffort = typeof patch.effort === 'string' && patch.effort.trim() ? patch.effort.trim().toLowerCase() : undefined;
     const clearEffort = patch.clearEffort === true && !rawEffort;
     if (!nextModel && !rawEffort && !clearEffort) return { status: 'invalid' };
-    if (rawEffort && !isFreeLoopEffort(rawEffort)) {
-      return { status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] };
+    if (rawEffort && !isOnlyLoopsEffort(rawEffort)) {
+      return { status: 'invalid', choices: [...ONLYLOOPS_REASONING_EFFORTS] };
     }
-    const nextEffort: CodexReasoningEffort | undefined = rawEffort && isFreeLoopEffort(rawEffort) ? rawEffort : undefined;
+    const nextEffort: CodexReasoningEffort | undefined = rawEffort && isOnlyLoopsEffort(rawEffort) ? rawEffort : undefined;
     if (nextModel && (nextModel.length > 256 || /[\r\n\0]/.test(nextModel))) {
       return { status: 'invalid' };
     }
@@ -1254,7 +1254,7 @@ export class FreeLoopAcpSession {
         }
         if (nextEffort || clearEffort) {
           const remaining = deadline - Date.now();
-          if (remaining <= 0) throw new Error('FreeLoop ACP config deadline exceeded');
+          if (remaining <= 0) throw new Error('OnlyLoops ACP config deadline exceeded');
           const effortRes = await conn.rpc('session/set_config_option', {
             sessionId: conn.sessionId,
             configId: 'reasoning_effort',
@@ -1281,16 +1281,16 @@ export class FreeLoopAcpSession {
           if (!rolledBack) {
             rollbackFailed = true;
             if (this.conn === conn) this.conn = undefined;
-            await conn.teardown(new Error('FreeLoop ACP rollback failed'), false);
+            await conn.teardown(new Error('OnlyLoops ACP rollback failed'), false);
           }
         }
         if (rollbackFailed) return { status: 'error' };
-        if (err instanceof FreeLoopRpcError) {
+        if (err instanceof OnlyLoopsRpcError) {
           if (err.rpcCode === -32601) return { status: 'unavailable' };
           if (err.rpcCode === -32602) {
             return {
               status: 'invalid',
-              ...(nextEffort ? { choices: [...FREELOOP_REASONING_EFFORTS] } : {}),
+              ...(nextEffort ? { choices: [...ONLYLOOPS_REASONING_EFFORTS] } : {}),
             };
           }
         }
@@ -1318,7 +1318,7 @@ export class FreeLoopAcpSession {
     // only when negotiated capabilities allow live config updates (or handshake is still pending).
     if (isBusy) {
       if (nextModel || clearEffort) return { status: 'unavailable' };
-      if (!nextEffort) return { status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] };
+      if (!nextEffort) return { status: 'invalid', choices: [...ONLYLOOPS_REASONING_EFFORTS] };
       if (conn && conn.capabilitiesKnown && !conn.setConfigOptionSupported) {
         return { status: 'unavailable' };
       }
@@ -1347,7 +1347,7 @@ export class FreeLoopAcpSession {
     const conn = this.conn;
     this.conn = undefined;
     if (conn) {
-      await conn.teardown(new Error('FreeLoop ACP closed'), true);
+      await conn.teardown(new Error('OnlyLoops ACP closed'), true);
     }
   }
 }

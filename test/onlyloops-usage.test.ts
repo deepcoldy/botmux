@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getSessionTokenUsage, getSessionUsageSnapshot, getSessionUsageWithContext } from '../src/core/cost-calculator.js';
-import { recordFreeLoopUsage } from '../src/services/freeloop-usage.js';
+import { recordOnlyLoopsUsage } from '../src/services/onlyloops-usage.js';
 import { cardUsageFooterSegment } from '../src/im/lark/md-card.js';
 
-const query = { cliId: 'freeloop', cliSessionId: 'fl_test', sessionId: 'botmux-id' } as const;
+const query = { cliId: 'onlyloops', cliSessionId: 'fl_test', sessionId: 'botmux-id' } as const;
 let home: string, dir: string;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'fl-card-'));
-  vi.stubEnv('FREELOOP_HOME', home);
+  vi.stubEnv('ONLYLOOPS_HOME', home);
   dir = join(home, 'sessions', query.cliSessionId);
   mkdirSync(dir, { recursive: true });
 });
@@ -35,7 +35,7 @@ it('renders the native meter during the first prompt and exact ACP totals after 
   expect(line).toContain('缓存命中 92%');
   expect(line).toContain('(7%)');
   const usage = { inputTokens: 3000, cacheReadTokens: 96000, cacheCreateTokens: 1000, outputTokens: 251 };
-  for (let i = 0; i < 2; i++) recordFreeLoopUsage(join(home, 'sessions'), query.cliSessionId, usage);
+  for (let i = 0; i < 2; i++) recordOnlyLoopsUsage(join(home, 'sessions'), query.cliSessionId, usage);
   const { snapshot } = getSessionUsageWithContext(query);
   expect(getSessionTokenUsage(query, true)).toEqual(snapshot.tokens);
   expect(snapshot.tokens).toMatchObject({ turns: 2, in: 200000, out: 502, cacheReadTokens: 192000 });

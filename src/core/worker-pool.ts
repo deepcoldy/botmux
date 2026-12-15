@@ -284,7 +284,7 @@ import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTt
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { ATOMCODE_REASONING_EFFORTS, FREELOOP_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
@@ -21407,10 +21407,10 @@ function requestCodexTurnControl(ds: DaemonSession, target: DaemonSession['codex
 const pendingCodexCliEffort = new WeakSet<DaemonSession>();
 const pendingCodexAppEffort = new WeakSet<DaemonSession>();
 const pendingAtomcodeControl = new WeakSet<DaemonSession>();
-const pendingFreeLoopControl = new WeakSet<DaemonSession>();
+const pendingOnlyLoopsControl = new WeakSet<DaemonSession>();
 const pendingQoderConfig = new WeakSet<DaemonSession>();
 export function isSessionEffortChangeInFlight(ds: DaemonSession): boolean {
-  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds) || pendingFreeLoopControl.has(ds) || pendingQoderConfig.has(ds);
+  return pendingCodexCliEffort.has(ds) || pendingCodexAppEffort.has(ds) || pendingAtomcodeControl.has(ds) || pendingOnlyLoopsControl.has(ds) || pendingQoderConfig.has(ds);
 }
 
 type QoderDeferredResultCallback = (result: import('../types.js').QoderConfigResult) => void | Promise<void>;
@@ -22001,10 +22001,10 @@ export function updateAtomcodeRuntimeConfig(
   });
 }
 
-/** Hot-switch FreeLoop's reasoning effort in-session without restarting the CLI.
+/** Hot-switch OnlyLoops's reasoning effort in-session without restarting the CLI.
  *  Idle warm connections apply immediately via ACP `session/set_config_option`;
  *  busy or cold-idle sessions store the desired level for the next turn/spawn. */
-export function updateFreeLoopEffort(
+export function updateOnlyLoopsEffort(
   ds: DaemonSession,
   effort: string,
   timeoutMs = 20_000,
@@ -22012,7 +22012,7 @@ export function updateFreeLoopEffort(
   actor?: PinEffortActor,
 ): Promise<import('../types.js').CodexAppEffortResult> {
   const worker = ds.worker;
-  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'freeloop'
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'onlyloops'
     || !worker || worker.killed || !ds.workerReady || !ds.cliReady
     || ds.session.status !== 'active' || isSessionTransferring(ds)
     || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
@@ -22020,8 +22020,8 @@ export function updateFreeLoopEffort(
     return Promise.resolve({ status: 'unavailable' });
   }
   const normalized = effort.trim().toLowerCase();
-  if (!FREELOOP_REASONING_EFFORTS.includes(normalized as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
-    return Promise.resolve({ status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] });
+  if (!ONLYLOOPS_REASONING_EFFORTS.includes(normalized as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ONLYLOOPS_REASONING_EFFORTS] });
   }
   const stamp = effortSelectionStamp(ds);
   const initialModel = currentEffortModel(ds);
@@ -22031,7 +22031,7 @@ export function updateFreeLoopEffort(
   const generation = ds.workerGeneration;
   const sessionGeneration = ds.session.workerGeneration;
   const nativeId = ds.session.cliSessionId;
-  pendingFreeLoopControl.add(ds);
+  pendingOnlyLoopsControl.add(ds);
   const requestId = randomUUID();
   return new Promise(resolve => {
     let settled = false;
@@ -22051,11 +22051,11 @@ export function updateFreeLoopEffort(
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
-      pendingFreeLoopControl.delete(ds);
+      pendingOnlyLoopsControl.delete(ds);
       resolve(result);
     };
     const onMessage = (msg: WorkerToDaemon): void => {
-      if (msg.type !== 'freeloop_effort_result' || msg.requestId !== requestId) return;
+      if (msg.type !== 'onlyloops_effort_result' || msg.requestId !== requestId) return;
       if (!current()) return finish({ status: 'error' });
       if (msg.status === 'applied' || msg.status === 'future_only') {
         const selected = normalized as NonNullable<Session['reasoningEffort']>;
@@ -22075,7 +22075,7 @@ export function updateFreeLoopEffort(
       if (!afterWorkerIpcBootstrap(worker, () => {
         if (settled) return;
         if (!current()) return finish({ status: 'unavailable' });
-        worker.send({ type: 'freeloop_effort', requestId, effort: normalized } satisfies DaemonToWorker);
+        worker.send({ type: 'onlyloops_effort', requestId, effort: normalized } satisfies DaemonToWorker);
       })) {
         finish({ status: 'unavailable' });
       }
@@ -22085,15 +22085,15 @@ export function updateFreeLoopEffort(
   });
 }
 
-/** Hot-switch FreeLoop's model (and optional reasoning effort) in-session without restarting
+/** Hot-switch OnlyLoops's model (and optional reasoning effort) in-session without restarting
  *  the runner/CLI via ACP `session/set_model` + `session/set_config_option`. */
-export function updateFreeLoopRuntimeConfig(
+export function updateOnlyLoopsRuntimeConfig(
   ds: DaemonSession,
   patch?: { model?: string; effort?: string; clearEffort?: boolean },
   timeoutMs = 20_000,
 ): Promise<import('../types.js').CodexAppEffortResult> {
   const worker = ds.worker;
-  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'freeloop'
+  if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) !== 'onlyloops'
     || !worker || worker.killed || !ds.workerReady || !ds.cliReady
     || ds.session.status !== 'active' || isSessionTransferring(ds)
     || ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
@@ -22116,13 +22116,13 @@ export function updateFreeLoopRuntimeConfig(
   if (!targetModel && !targetEffort && !clearEffort) {
     return Promise.resolve({ status: 'unavailable' });
   }
-  if (targetEffort && !FREELOOP_REASONING_EFFORTS.includes(targetEffort as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
-    return Promise.resolve({ status: 'invalid', choices: [...FREELOOP_REASONING_EFFORTS] });
+  if (targetEffort && !ONLYLOOPS_REASONING_EFFORTS.includes(targetEffort as import('../services/codex-reasoning-effort.js').CodexReasoningEffort)) {
+    return Promise.resolve({ status: 'invalid', choices: [...ONLYLOOPS_REASONING_EFFORTS] });
   }
   const generation = ds.workerGeneration;
   const sessionGeneration = ds.session.workerGeneration;
   const nativeId = ds.session.cliSessionId;
-  pendingFreeLoopControl.add(ds);
+  pendingOnlyLoopsControl.add(ds);
   const requestId = randomUUID();
   return new Promise(resolve => {
     let settled = false;
@@ -22137,11 +22137,11 @@ export function updateFreeLoopRuntimeConfig(
       clearTimeout(timer);
       worker.off('message', onMessage);
       worker.off('exit', onExit);
-      pendingFreeLoopControl.delete(ds);
+      pendingOnlyLoopsControl.delete(ds);
       resolve(result);
     };
     const onMessage = (msg: WorkerToDaemon): void => {
-      if (msg.type !== 'freeloop_config_result' || msg.requestId !== requestId) return;
+      if (msg.type !== 'onlyloops_config_result' || msg.requestId !== requestId) return;
       if (!current()) return finish({ status: 'error' });
       if (msg.status === 'applied' || msg.status === 'future_only') {
         if (ds.initConfig) {
@@ -22166,7 +22166,7 @@ export function updateFreeLoopRuntimeConfig(
         if (settled) return;
         if (!current()) return finish({ status: 'unavailable' });
         worker.send({
-          type: 'freeloop_config',
+          type: 'onlyloops_config',
           requestId,
           ...(targetModel ? { model: targetModel } : {}),
           ...(targetEffort ? { effort: targetEffort } : {}),
@@ -23513,7 +23513,7 @@ export async function transferSession(
  *  byte-level fork we can reproduce — they are refused. Riff / other pure-remote
  *  backends have no local rollout to fork either. */
 const FORK_CAPABLE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
-  'claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'freeloop',
+  'claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops',
 ]);
 
 /** True when this session can be byte-level forked via a CLI-native primitive.
@@ -23531,7 +23531,7 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
   // per-session COW upper; the fork child gets a fresh overlay keyed by its own
   // session id and cannot see those writes, so the fork would fail and the
   // child would fall back to a blank session. Refuse at the gate like agy.
-  if ((cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'freeloop')
+  if ((cliId === 'antigravity' || cliId === 'qodercli' || cliId === 'onlyloops')
     && sessionCardSandboxMode(ds.session.sandbox, ds.reportedIdentityModel?.sandboxEngaged) === 'scratch') return false;
   // Shared Codex threads fork on their server, never through terminal CODEX_HOME.
   if (ds.session.existingAppServerEndpoint) {
@@ -29954,7 +29954,7 @@ function forkWorkerPrepared(
     // Codex App no-progress nudge tuning: read live from bot config so
     // /config set noProgressNotify takes effect on the next worker fork
     // without recreating the session (same pattern as turnTimeoutMs).
-    noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' || agentCfg.cliId === 'freeloop' ? botCfg.noProgressNotify : undefined,
+    noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' || agentCfg.cliId === 'onlyloops' ? botCfg.noProgressNotify : undefined,
     codexBrowser: botCfg.codexBrowser,
     // Existing App Server attachment owns neither an app-server nor a JSON-RPC
     // input channel. It is a normal official remote TUI, so all user input goes
@@ -31209,7 +31209,7 @@ function setupWorkerHandlers(
   };
   // Opt-in, daemon-owned watchdog: it still ticks when the CLI/model stops
   // producing events. Never run it for App, synthetic turns or silent listeners.
-  const cliNoticeEnabled = () => (ds.session.cliId === 'codex' || ds.session.cliId === 'freeloop')
+  const cliNoticeEnabled = () => (ds.session.cliId === 'codex' || ds.session.cliId === 'onlyloops')
     && getBot(ds.larkAppId).config.noProgressNotify?.cliEnabled === true
     && getBot(ds.larkAppId).config.noProgressNotify?.enabled !== false;
   // A retiring owner may only finish known cards during its bounded drain.
@@ -34330,10 +34330,10 @@ function setupWorkerHandlers(
         if (isFreshSpawn && ds.nativeReasoningObservation) {
           if (ds.nativeReasoningObservation.cliSpawnGeneration !== msg.cliSpawnGeneration) {
             ds.nativeReasoningObservation = undefined;
-            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'freeloop') ds.activeReasoningEffort = undefined;
+            if (effectiveCliId === 'grok' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'onlyloops') ds.activeReasoningEffort = undefined;
           }
           retiredReasoning = true;
-        } else if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'freeloop') && ds.activeReasoningEffort !== undefined) {
+        } else if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'onlyloops') && ds.activeReasoningEffort !== undefined) {
           ds.activeReasoningEffort = undefined;
           retiredReasoning = true;
         }
@@ -34344,7 +34344,7 @@ function setupWorkerHandlers(
         // generation's live activeModel would remain on the card indefinitely.
         // Until the new ACP reading arrives the card falls back to the frozen
         // launch model (withCardRuntimeIdentity's ds.session.model fallback).
-        if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'freeloop') && ds.activeModel !== undefined) {
+        if (isFreshSpawn && (effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli' || effectiveCliId === 'onlyloops') && ds.activeModel !== undefined) {
           ds.activeModel = undefined;
           retiredReasoning = true;
         } else if (!msg.statuslineReattach && isFreshSpawn && ds.activeModel && freshLaunchModel
@@ -39542,9 +39542,9 @@ function setupWorkerHandlers(
           `[${t}] Codex App steer accepted `
           + `appTurn=${msg.appTurnId.slice(0, 12)} replyTurn=${msg.turnId.slice(0, 12)}`,
         );
-        // FreeLoop still needs card reconciliation and waiter activation above.
+        // OnlyLoops still needs card reconciliation and waiter activation above.
         // Its in-turn guidance does not need a separate chat acknowledgement.
-        if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'freeloop') break;
+        if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'onlyloops') break;
         if (managedAuxUiSuppressed(msg.turnId, undefined) || silentTurnReactions(ds)) break;
         try {
           await scopedReply(tr('worker.steer_accepted', undefined, loc), 'text', msg.turnId);

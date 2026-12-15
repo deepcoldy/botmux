@@ -2817,8 +2817,8 @@ type DaemonToWorkerBase =
   | { type: 'codex_app_effort'; requestId: string; effort: string }
   | { type: 'atomcode_effort'; requestId: string; effort: string }
   | { type: 'atomcode_config'; requestId: string; model?: string; effort?: string }
-  | { type: 'freeloop_effort'; requestId: string; effort: string }
-  | { type: 'freeloop_config'; requestId: string; model?: string; effort?: string; clearEffort?: boolean }
+  | { type: 'onlyloops_effort'; requestId: string; effort: string }
+  | { type: 'onlyloops_config'; requestId: string; model?: string; effort?: string; clearEffort?: boolean }
   | { type: 'qoder_effort'; requestId: string; effort: string; awaitApply?: boolean }
   | { type: 'qoder_control_cancel'; requestId: string }
   | { type: 'qoder_config'; requestId: string; model?: string; effort?: string; effortOptional?: boolean }
@@ -3238,8 +3238,8 @@ export type WorkerToDaemonBase =
   | ({ type: 'atomcode_config_result'; requestId: string } & CodexAppEffortResult)
   | { type: 'atomcode_usage_update'; nativeSessionId: string; usage: import('./services/atomcode-acp.js').AtomcodeAcpUsageUpdate }
   | { type: 'atomcode_session_info'; nativeSessionId: string; info: import('./services/atomcode-acp.js').AtomcodeAcpSessionInfo }
-  | ({ type: 'freeloop_effort_result'; requestId: string } & CodexAppEffortResult)
-  | ({ type: 'freeloop_config_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'onlyloops_effort_result'; requestId: string } & CodexAppEffortResult)
+  | ({ type: 'onlyloops_config_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_effort_result'; requestId: string } & CodexAppEffortResult)
   | ({ type: 'qoder_config_result'; requestId: string } & QoderConfigResult)
   | ({ type: 'qoder_mode_result'; requestId: string } & QoderModeResult)
@@ -3331,7 +3331,7 @@ export type WorkerToDaemonBase =
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
    * adapter `submitted` flag qualifies. The daemon covers shared group
    * background at this boundary; terminal completion stays the fallback. */
-  | { type: 'native_input_consumed'; ordinaryInteractive?: true; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'freeloop_acp_prompt' | 'freeloop_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
+  | { type: 'native_input_consumed'; ordinaryInteractive?: true; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
   | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
   /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
    * with, the text this worker wrote for this turn. Read before the model
