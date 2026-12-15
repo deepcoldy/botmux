@@ -26462,9 +26462,12 @@ if (command === 'send' && inNativeGatewaySession()) {
   }
   const { runNativeGatewaySend } = await import('./cli/native-gateway-send.js');
   const { readFileSync: readContentFile } = await import('node:fs');
+  // Preflight already consumed stdin for a piped body or a lone '-'.
+  // Waiting for a second EOF would leave the native send pending.
+  const cachedStdin = sendPreflight?.kind === 'plan' ? sendPreflight.plan.stdinContent : undefined;
   process.exit(await runNativeGatewaySend(process.argv.slice(3), {
     env: process.env,
-    readStdin,
+    readStdin: async () => cachedStdin ?? readStdin(),
     readFile: path => readContentFile(path, 'utf-8'),
     sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
     post: async (path, body) => {
