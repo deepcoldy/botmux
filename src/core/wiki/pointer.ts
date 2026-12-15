@@ -43,6 +43,10 @@ const EXTRA_HOME_SENSITIVE_SUBPATHS: readonly string[] = [
   '.codex',
   '.gemini',
   '.meegle',
+  '.atomcode',
+  '.qoder',
+  '.antigravity',
+  '.kimi',
 ];
 
 const SYSTEM_DENY_ROOTS: readonly string[] = ['/etc', '/proc', '/sys'];
@@ -124,6 +128,13 @@ function buildDeniedRoots(
     if (customLarkStore) {
       addDeniedPath(customLarkStore);
     }
+    for (const envKey of [
+      'ATOMCODE_HOME', 'QODER_CONFIG_DIR', 'CLAUDE_CONFIG_DIR',
+      'CODEX_HOME', 'GEMINI_CONFIG_DIR', 'ANTIGRAVITY_HOME',
+    ]) {
+      const envRoot = process.env[envKey]?.trim();
+      if (envRoot) addDeniedPath(envRoot);
+    }
 
     // Also resolve any symlinked plugin private directories out of ~/.botmux/plugins/*/private.
     const pluginsDir = join(h, '.botmux', 'plugins');
@@ -147,7 +158,9 @@ function buildDeniedRoots(
       if (typeof rawDeny !== 'string') continue;
       const trimmed = rawDeny.trim();
       if (trimmed.length === 0) continue;
-      if (trimmed.startsWith('~/')) {
+      if (trimmed === '~') {
+        for (const h of homeRoots) addDeniedPath(h);
+      } else if (trimmed.startsWith('~/')) {
         for (const h of homeRoots) {
           addDeniedPath(join(h, trimmed.slice(2)));
         }

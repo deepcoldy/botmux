@@ -411,6 +411,25 @@ interface DiscoveredFile {
   readonly relPath: string;
 }
 
+/**
+ * Extracts reference-style link DEFINITIONS (`[label]: target ["title"]`) so
+ * Gate 3 validates their targets too. Inline extractor handles `[text](target)`;
+ * without this, `[Design][arch]` + `[arch]: ./removed.md` bypassed link checks.
+ */
+export function extractReferenceDefinitionLinks(markdown: string): ExtractedMarkdownLink[] {
+  const out: ExtractedMarkdownLink[] = [];
+  const lines = markdown.split(/\r?\n/);
+  const defRe = /^ {0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))(?:\s+.*)?$/;
+  lines.forEach((line, idx) => {
+    const m = defRe.exec(line);
+    if (m) {
+      const target = (m[1] ?? m[2] ?? '').trim();
+      if (target) out.push({ rawTarget: target, line: idx + 1, isImage: false });
+    }
+  });
+  return out;
+}
+
 interface WalkOutcome {
   readonly files: DiscoveredFile[];
   readonly symlinkErrors: string[];
@@ -678,7 +697,7 @@ export function lintCompiledWiki(
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
-    const links = extractMarkdownLinks(content);
+    const links = [...extractMarkdownLinks(content), ...extractReferenceDefinitionLinks(content)];
 
     for (const link of links) {
       const classified = classifyLinkTarget(link.rawTarget);

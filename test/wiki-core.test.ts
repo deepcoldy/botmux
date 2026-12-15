@@ -690,6 +690,44 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('../../outside.md'))).toBe(true);
     expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('log.md') && e.includes('missing-log.md'))).toBe(true);
   });
+
+  it('Gate 3 resolves reference-style link definitions and bare ~ deny root (review R3)', () => {
+    const root = join(createTempDir(), 'wiki-ref-links');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'topics', 'current-focus.md'),
+      '# Focus\n\n[Design][arch]\n\n[arch]: ./removed.md\n',
+      'utf8',
+    );
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('removed.md'))).toBe(true);
+
+    // A valid reference definition to an existing page stays green on a fresh
+    // template (the negative case above replaced its page without frontmatter).
+    const validRoot = join(createTempDir(), 'wiki-ref-valid');
+    initCompiledWiki(validRoot, { template: 'personal' });
+    const validFocus = join(validRoot, 'topics', 'current-focus.md');
+    writeFileSync(
+      validFocus,
+      `${readFileSync(validFocus, 'utf8')}\n[Style][style]\n\n[style]: ../preferences/working-style.md\n`,
+      'utf8',
+    );
+    const validReport = lintCompiledWiki(validRoot);
+    expect(validReport.ok, validReport.errors.join(' | ')).toBe(true);
+
+    // Bare '~' in extra deny roots must expand to HOME and reject a wiki under it.
+    const home = createTempDir('wiki-tilde-home-');
+    mkdirSync(join(home, 'wiki'), { recursive: true });
+    writeFileSync(join(home, 'wiki', 'index.md'), '# W\n', 'utf8');
+    const tilde = prepareSessionWikiPointer({
+      config: { root: '~/wiki' },
+      homeDir: home,
+      extraDenyRoots: ['~'],
+    });
+    expect(tilde.pointer).toBeNull();
+    expect(tilde.diagnostics).toContain('wiki_root_denied');
+  });
 });
 
 describe('renderWikiL1Index', () => {

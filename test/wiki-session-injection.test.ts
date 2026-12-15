@@ -551,6 +551,27 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(pointer.diagnostics).toContain('wiki_root_denied');
   });
 
+  it('pins the wiki root against rename/unlink on macOS Seatbelt (review R3)', () => {
+    const realHome = realpathSync(home);
+    const wikiDir = join(realHome, 'darwin-wiki');
+    initCompiledWiki(wikiDir, { template: 'personal' });
+    const policy = buildFsPolicy({
+      platform: 'darwin',
+      homeDir: realHome,
+      botmuxHome: join(realHome, '.botmux'),
+      defaultBotmuxHome: join(realHome, '.botmux'),
+      sessionDataDir: dataDir,
+      sessionId: 'wiki-darwin-pin',
+      workingDir: join(realHome, 'proj'),
+      currentAppId: 'cli_self',
+      botHome: join(realHome, '.botmux', 'bots', 'cli_self'),
+      redirectedCliData: true,
+      larkTransportEnabled: true,
+      wikiReadonlyRoots: [realpathSync(wikiDir)],
+    } as FsPolicyContext);
+    expect(policy.pinnedDirs ?? []).toContain(realpathSync(wikiDir));
+  });
+
   it('validates and clamps CompiledWikiConfig across normalizeCompiledWikiConfig, GlobalConfig, BotConfig, and keeps it off remote bot-config-store', () => {
     expect(normalizeCompiledWikiConfig(null)).toBeUndefined();
     expect(normalizeCompiledWikiConfig('~/wiki')).toBeUndefined();

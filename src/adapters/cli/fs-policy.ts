@@ -1834,6 +1834,10 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
 
   const pinnedDirs = [...new Set([
     ...(ctx.platform === 'darwin' ? effectiveRouteRenamePinPaths : []),
+    // A read-only wiki root must not be rename-swapped via a writable parent on
+    // Seatbelt (which has no bind-mount point protection like bwrap). Pin the
+    // root itself against unlink/rename; the ceiling downgrade handles writes.
+    ...(ctx.platform === 'darwin' ? safeWikiReadonlyRoots : []),
     ...(ctx.withholdSendCredential ? [ctx.botHome, ...(ctx.outbox ? [ctx.outbox] : [])] : []),
   ])].map(path => normalizeFsPath(path)).filter((path): path is string => !!path);
 

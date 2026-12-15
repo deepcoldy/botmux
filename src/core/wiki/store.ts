@@ -571,28 +571,20 @@ export function writeWikiInboxNote(
           continue;
         }
         if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOSYS') {
-          // Fallback for filesystems without hard-link support: exclusive O_EXCL write.
-          let fd: number;
+          // Fallback for filesystems without hard-link support. The temp note is
+          // already fully written and closed in the SAME directory, so publish it
+          // with an atomic rename instead of O_EXCL-creating the final name and
+          // writing it in place (which exposed a 0-byte window to concurrent
+          // linter/readers). The collision suffix makes an overwrite negligible;
+          // the outer finally best-effort-removes the now-renamed temp.
           try {
-            fd = openSync(candidatePath, openFlags, 0o600);
-          } catch (openErr) {
-            if ((openErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
-              lastError = openErr;
+            renameSync(tmpPath, candidatePath);
+          } catch (renameErr) {
+            if ((renameErr as NodeJS.ErrnoException)?.code === 'EEXIST') {
+              lastError = renameErr;
               continue;
             }
-            throw openErr;
-          }
-          try {
-            writeFileSync(fd, content, 'utf8');
-          } catch (fallbackErr) {
-            try {
-              unlinkSync(candidatePath);
-            } catch {
-              // Best-effort cleanup.
-            }
-            throw fallbackErr;
-          } finally {
-            closeSync(fd);
+            throw renameErr;
           }
           return {
             path: candidatePath,
