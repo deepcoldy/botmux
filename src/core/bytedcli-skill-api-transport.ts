@@ -379,7 +379,9 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
                 if (httpOk && api.dutyPlan) { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
                 throw new BytedcliBrokerError('upstream_failed');
               }
-              const signals = extractExactCodeSignals(text);
+              // Best-effort exact scan: it must never break the primary parse.
+              let signals: ExactCodeSignals = {};
+              try { signals = extractExactCodeSignals(text); } catch { signals = {}; }
               upstream = upstreamDiagnostics(response.statusCode, response.headers, data, lease.jwt, signals);
               if (!httpOk) throw new BytedcliBrokerError('upstream_failed');
               // Exact raw lexeme scan keeps extreme JSON numbers precise despite parse loss.
