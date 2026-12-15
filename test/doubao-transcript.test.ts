@@ -10,7 +10,7 @@
  * the real logged-in account's session store.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,7 @@ import {
   doubaoSystemDirForSession,
   drainDoubaoTranscript,
   doubaoLiveUser,
+  DoubaoTurnTools,
   doubaoWorkspaceForSession,
   doubaoExportAnswer,
   doubaoExportFrontier,
@@ -504,6 +505,40 @@ describe('Doubao export recovery authority', () => {
 });
 
 describe('Doubao live submission proof', () => {
+  it('recovers only open questions within the verified mark and never renews them on reattach', () => {
+    const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-live-question-')));
+    const ask = (id: string) => JSON.stringify({ role: 'assistant', tool_calls: [
+      { id, function: { name: 'interaction.ask', arguments: '{}' } },
+    ] }) + '\n';
+    const done = (id: string) => JSON.stringify({ role: 'tool', tool_call_id: id, content: 'selected' }) + '\n';
+    const history = ask('old');
+    const complete = history + ask('closed') + done('closed');
+    const pending = complete + ask('live');
+    writeFileSync(trajectory, pending + done('live'));
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + 110_000);
+    const turn = { turnId: 'live', started: true };
+    const restore = (prefix: string) => {
+      const tools = new DoubaoTurnTools();
+      tools.restoreQuestions(turn, trajectory, Buffer.byteLength(history), Buffer.byteLength(prefix));
+      return tools;
+    };
+    try {
+      expect(restore(complete).waiting(turn)).toBe(false);
+      const tools = restore(pending);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'live', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(restore(pending + done('live')).waiting(turn)).toBe(false);
+      const reattached = restore(pending);
+      clock.mockReturnValue(start.getTime() + 180_000);
+      expect(reattached.waiting(turn)).toBe(false);
+      expect(restore(pending).waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
   const stamp = Date.parse('2026-11-12T00:00:00Z');
   const proof = (text: string, path: string) => ({ uuid: `${path}:0`, hash: createHash('sha256').update(text).digest('hex'), timestampMs: stamp });
   it.each(['Inspect the docs', '<session_id>session-live</session_id>\n<message_location message_id="om_live" />\n<user_message>Read</user_message>'])('requires exact persisted native input: %s', text => {

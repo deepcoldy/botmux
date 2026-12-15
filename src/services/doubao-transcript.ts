@@ -27,7 +27,7 @@
 import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readJsonlWindow } from './jsonl-cursor.js';
+import { readJsonlWindow, scanJsonlFromOffset } from './jsonl-cursor.js';
 import { logger } from '../utils/logger.js';
 import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
 import { doubaoSessionRoots, doubaoContentWithCaptureId } from '../adapters/cli/doubao.js';
@@ -42,6 +42,81 @@ import {
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
 const TRAJECTORY_FILE = 'trajectory.jsonl';
+
+// The native interaction.ask dialog can leave an apparently idle composer
+// visible for 120s. Allow for delivery of the result, but don't hold an
+// abandoned tool forever if the CLI never writes the matching row.
+const DOUBAO_QUESTION_HOLD_MS = 150_000;
+
+/** Only observe calls attributed by the queue. No question text or answers
+ *  are needed. Scope by turn object so a stop or retry cannot inherit a wait. */
+export class DoubaoTurnTools {
+  private readonly calls = new WeakMap<CodexPendingTurn, Set<string>>();
+  private readonly questions = new WeakMap<CodexPendingTurn, Map<string, number>>();
+
+  observe(turn: CodexPendingTurn, entries: readonly CodexCotEntry[]): void {
+    for (const entry of entries) {
+      if (entry?.kind === 'tool_result') {
+        this.questions.get(turn)?.delete(entry.id);
+        continue;
+      }
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      let ids = this.calls.get(turn);
+      if (!ids) this.calls.set(turn, ids = new Set());
+      if (ids.has(entry.id)) continue; // replay must not renew a wait
+      ids.add(entry.id);
+      if (entry.name !== 'interaction.ask') continue;
+      let pending = this.questions.get(turn);
+      if (!pending) this.questions.set(turn, pending = new Map());
+      pending.set(entry.id, Date.now() + DOUBAO_QUESTION_HOLD_MS);
+    }
+  }
+
+  count(turn: CodexPendingTurn): number {
+    return this.calls.get(turn)?.size ?? 0;
+  }
+
+  /** Only called after doubaoLiveUser proved the surviving execution. The
+   *  checkpoint has already consumed these rows. Restore the wait without
+   *  replaying progress or changing the export status count. Native rows lack
+   *  timestamps, so use the file's last write, never the reattach time. */
+  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number): void {
+    if (!Number.isSafeInteger(mark) || mark < 0 || mark >= frontier) return;
+    try {
+      const stat = statSync(path);
+      const now = Date.now();
+      const deadline = stat.mtimeMs + DOUBAO_QUESTION_HOLD_MS;
+      if (stat.size < frontier || stat.mtimeMs > now || deadline <= now) return;
+      const pending = new Map<string, number>();
+      const start = Math.max(mark, frontier - 1024 * 1024);
+      const scan = scanJsonlFromOffset(path, start, {
+        expectedStat: stat, endOffset: frontier,
+        onLine(line, offset) {
+          if (offset === start && start !== mark) return; // possibly a partial row
+          const event = parseTrajectoryLine(path, line, offset);
+          if (!event) return;
+          if ('userRow' in event || event.kind === 'assistant_final') {
+            pending.clear();
+            return;
+          }
+          for (const entry of event.cotEntries ?? []) {
+            if (entry.kind === 'tool_call' && entry.name === 'interaction.ask') pending.set(entry.id, deadline);
+            if (entry.kind === 'tool_result') pending.delete(entry.id);
+          }
+        },
+      });
+      if (scan?.newOffset === frontier && pending.size) this.questions.set(turn, pending);
+    } catch { /* Missing evidence cannot block the normal idle recovery. */ }
+  }
+
+  waiting(turn: CodexPendingTurn): boolean {
+    const pending = this.questions.get(turn);
+    if (!pending || !turn.started || turn.finalText !== undefined) return false;
+    const now = Date.now();
+    for (const deadline of pending.values()) if (now < deadline) return true;
+    return false;
+  }
+}
 
 /** A turn heading: `## [2026-11-02T05:40:07.661657173Z] 需求`. */
 const SECTION_HEADING_RE = /^## \[([^\]]+)\]\s*需求\s*$/;

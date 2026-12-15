@@ -683,7 +683,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, DoubaoTurnTools, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -18066,7 +18066,7 @@ const codexBridgeQueue = new CodexBridgeQueue(Date.now, notifyTerminalTurnStarte
 // the final text (#5225); this count is what lets the export recovery strip
 // exactly those. Memory only: after a worker restart the count is gone and the
 // export answer is forwarded as before.
-const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
+const doubaoTurnTools = new DoubaoTurnTools();
 // Structured rollout CoT: Codex/Pi messages and TraeX history mutations emit
 // rollout reasoning/tool events attributed to the collecting turn, feeding
 // the same thinking channel as Claude's transcript attribution. The observer
@@ -18074,12 +18074,7 @@ const doubaoTurnToolCallIds = new WeakMap<CodexPendingTurn, Set<string>>();
 // Claude's: no Lark turn to anchor the bubble to.
 codexBridgeQueue.setCotObserver((entries, turn) => {
   if (lastInitConfig?.cliId === 'doubao') {
-    for (const entry of entries) {
-      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
-      let ids = doubaoTurnToolCallIds.get(turn);
-      if (!ids) doubaoTurnToolCallIds.set(turn, ids = new Set());
-      ids.add(entry.id);
-    }
+    doubaoTurnTools.observe(turn, entries);
   }
   if (turn.isLocal) return;
   observeCotEntries(entries, turn);
@@ -23996,6 +23991,9 @@ function hasStructuredLifecycleBlock(): boolean {
   if (codexBridgeQueue.peek().some(turn =>
     turn.rpcActive === true && turn.finalText === undefined,
   )) return true;
+  if (lastInitConfig?.cliId === 'doubao' && codexBridgeQueue.peek().some(turn => doubaoTurnTools.waiting(turn))) {
+    return true;
+  }
   if (lastInitConfig?.cliId === 'cursor' && !lastInitConfig.adoptMode) {
     // Cursor can render the old composer before it takes a submitted input.
     // Hold the exact owner's or its native follow-up's pre-start lease.
@@ -25012,7 +25010,14 @@ function codexBridgeStartTimer(): void {
       // completion created by that replay in the same call stack.
       try {
         pruneExpiredStructuredHeadsAndEmit('structured bridge tick');
-        if (structuredBridgeIs('doubao')) void doubaoExportRecovery.tick();
+        if (structuredBridgeIs('doubao')) {
+          // A question result (or a missing result reaching its bound) may
+          // leave the screen unchanged. Recheck the held idle edge on either.
+          if (structuredRejectedReadyEvidenceGeneration !== undefined && !hasStructuredLifecycleBlock()) {
+            redriveRejectedStructuredReady();
+          }
+          void doubaoExportRecovery.tick();
+        }
       } catch (err: any) {
         log(`Codex bridge tick expiry error: ${err.message}`);
       }
@@ -25038,6 +25043,7 @@ function doubaoExportRecoveryAvailable(): boolean {
 
 function currentDoubaoExportRecoveryView(): DoubaoRecoveryView | undefined {
   if (!doubaoExportRecoveryAvailable()) return;
+  if (codexBridgeQueue.peek().some(turn => doubaoTurnTools.waiting(turn))) return;
   const nativeId = inputDeliveryObservedCliSessionId;
   const activeBackend = backend;
   const adapter = cliAdapter;
@@ -25074,7 +25080,7 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
   // Status lines are removed before the answer reaches the shared settlement.
   settle: (turn, answer) => settleDoubaoExportTurn(turn, answer === undefined
-    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnToolCallIds.get(turn)?.size ?? 0)),
+    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnTools.count(turn))),
   expire: expireDoubaoExportTurn,
 });
 
@@ -25405,9 +25411,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       if (recoverySkipReason) log(`Doubao bridge recovery skipped (${recoverySkipReason})`);
       if (restored && !recoverySkipReason) {
         const journalPath = structuredBridgeJournalPath();
-        const proof = journalPath ? readBridgeTurnJournal(journalPath).find(entry => !entry.pendingNotice
+        const checkpoint = journalPath ? readBridgeTurnJournal(journalPath).find(entry => !entry.pendingNotice
           && entry.turnId === restored.turnId
-          && entry.dispatchAttempt === restored.dispatchAttempt && entry.jsonlPath === rolloutPath)?.nativeUserProof : undefined;
+          && entry.dispatchAttempt === restored.dispatchAttempt && entry.jsonlPath === rolloutPath) : undefined;
+        const proof = checkpoint?.nativeUserProof;
         const validFrontier = proof && Number.isSafeInteger(proof.trajectoryOffset)
           && proof.trajectoryOffset >= 0 && proof.trajectoryOffset <= traj.newOffset
           && traj.newOffset - proof.trajectoryOffset <= 64 * 1024 * 1024;
@@ -25420,9 +25427,11 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
             { jsonlPath: rolloutPath, offsetAtMark: proof!.trajectoryOffset }, currentBotmuxLinkRefMode);
           codexBridgeQueue.confirmPendingTurn(restored.turnId, undefined, restored.dispatchAttempt);
           codexBridgeQueue.ingest([user]);
-          restoredLiveOwner = codexBridgeQueue.peek().some(turn => turn.turnId === restored.turnId && turn.started);
-          if (restoredLiveOwner) {
+          const owner = codexBridgeQueue.peek().find(turn => turn.turnId === restored.turnId && turn.started);
+          if (owner) {
+            restoredLiveOwner = true;
             recoveredOffset = proof!.trajectoryOffset;
+            doubaoTurnTools.restoreQuestions(owner, rolloutPath, checkpoint!.offsetAtMark, recoveredOffset);
             recoveredAssignmentOffset = user.assignmentOffset;
             const nativeSessionId = lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
             const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();
@@ -28455,6 +28464,7 @@ function structuredMissingFinalTarget(): StructuredMissingFinalTarget | undefine
     ? queued.find(candidate => candidate.started && candidate.finalText === undefined && !candidate.isLocal)
     : head;
   if (!turn?.started || turn.finalText !== undefined || turn.isLocal) return undefined;
+  if (structuredBridgeIs('doubao') && doubaoTurnTools.waiting(turn)) return undefined;
   if (!structuredMissingFinalHasLifecycleSignals() || structuredMissingFinalBlockedByPage()) return undefined;
   // task_started-only claims retain their original, much longer corroboration
   // lease. A 20s screen wait must not turn that provisional start into a drop.

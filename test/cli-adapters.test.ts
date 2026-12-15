@@ -663,6 +663,9 @@ describe('claude-code buildArgs', () => {
       expect(doubao).not.toContain('--mention');
       expect(doubao).toContain('BOTMUX_NOTHING_TO_SEND');
       expect(doubao).toContain('botmux history');
+      expect(doubao).toContain('interaction.ask');
+      expect(buildBotmuxShellHints(locale, true, 'transcript', 'doubao').join('\n')).not.toContain('interaction.ask');
+      expect(buildBotmuxShellHints(locale, false, 'transcript', 'codex').join('\n')).not.toContain('interaction.ask');
     }
   });
 
