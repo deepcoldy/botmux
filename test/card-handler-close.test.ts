@@ -320,6 +320,31 @@ describe('close card action', () => {
     expect(closeSessionMock).toHaveBeenCalledOnce();
   });
 
+  it('bounds the adopt-card disconnect button the same way while preparation holds the gate', async () => {
+    const ds = makeDs({ adoptedFrom: 'tmux:botmux-src' });
+    const file = Promise.withResolvers<void>();
+    const preparing = withBotTurnAdmission(LARK_APP_ID, () => file.promise);
+    vi.useFakeTimers();
+    const result = vi.fn();
+    const disconnect = handleCardAction(actionData('disconnect', ADMIN), depsWith(ds), LARK_APP_ID).then(result);
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(result).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toast: { type: 'warning', content: expect.any(String) } }));
+      const nextTopic = vi.fn();
+      await withBotTurnAdmission(LARK_APP_ID, nextTopic);
+      expect(nextTopic).toHaveBeenCalledOnce();
+      expect(closeSessionMock).not.toHaveBeenCalled();
+    } finally {
+      file.resolve();
+      await preparing;
+      vi.useRealTimers();
+      await disconnect;
+    }
+    expect(closeSessionMock).not.toHaveBeenCalled();
+    await handleCardAction(actionData('disconnect', ADMIN), depsWith(ds), LARK_APP_ID);
+    expect(closeSessionMock).toHaveBeenCalledOnce();
+  });
+
   it('closes the session for a talk-only session owner and hands them the closed card', async () => {
     const ds = makeDs();
     const result = await handleCardAction(actionData('close', OWNER), depsWith(ds), LARK_APP_ID);

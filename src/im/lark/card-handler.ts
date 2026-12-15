@@ -5024,7 +5024,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     if (actionType === 'disconnect' && ds) {
       const targetSessionId = ds.session.sessionId;
-      const disconnected = await withBotTurnMutation(ds.larkAppId, async () => {
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
         const current = [...activeSessions.values()].find(
           candidate => candidate.session.sessionId === targetSessionId,
         );
@@ -5038,6 +5038,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
       });
       const locDs = localeForBot(ds.larkAppId);
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+      const disconnected = mutation.value;
       if (disconnected === 'missing') {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
       }
