@@ -1,6 +1,6 @@
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
-import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { cliModelMayKeepReasoningEffort, isAntigravityThinkingModel, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -241,8 +241,11 @@ export function resolveSessionLaunchEffort(
     // session model's. Levels without a supported --effort value (xhigh/max in
     // the verified table) resolve to undefined so --model selects the tier.
     // Models ending in -thinking encode the tier in the model id itself and
-    // agy rejects the standalone --effort flag for them.
-    if (/-thinking$/i.test(pin.model.trim())) return undefined;
+    // agy rejects the standalone --effort flag for them. The capability table
+    // already returns [] for them; this early return is still needed because
+    // the level-suffix regex below does not match the -thinking ending, which
+    // would otherwise fall through to the stale inherited `prior`.
+    if (isAntigravityThinkingModel(pin.model)) return undefined;
     const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
     if (!variant) return prior;
     return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);

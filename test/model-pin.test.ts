@@ -6,6 +6,7 @@ import { composeRowFromActive } from '../src/core/dashboard-rows.js';
 import { getDaemonStreamingCardUsageSnapshot, __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import { clearTakeoverModelSources, modelPinText, modelPinView, validateModelPin, type ModelPin } from '../src/core/model-pin.js';
 import { resolveSessionLaunchModel, resolveSessionLaunchEffort, resolveSessionModelPinView } from '../src/core/session-model.js';
+import { reasoningEffortsForCliModel } from '../src/services/codex-reasoning-effort.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 import { buildSessionCard } from '../src/im/lark/card-builder.js';
 import type { Session } from '../src/types.js';
@@ -89,6 +90,26 @@ describe('explicit topic launch choice', () => {
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
     modelPin.model = 'claude-opus-4-6-thinking';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    // An explicit pin effort on a -thinking id is still dropped at launch: agy
+    // rejects --effort for these models regardless of where the level came from.
+    modelPin.effort = 'medium';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    modelPin.effort = 'low';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, undefined)).toBeUndefined();
+    delete modelPin.effort;
+  });
+  it('reports no Antigravity effort levels for -thinking ids and rejects explicit efforts at write time', () => {
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-3.1-pro-low-thinking')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'claude-opus-4-6-thinking')).toEqual([]);
+    // The suffix rule is case/whitespace tolerant, matching the resolver.
+    expect(reasoningEffortsForCliModel('antigravity', 'Gemini-X-THINKING ')).toEqual([]);
+    // Ordinary tier models keep the verified Antigravity table.
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-4-neon-high')).toEqual(['low', 'medium', 'high']);
+    expect(validateModelPin({ model: 'gemini-3.1-pro-low-thinking', effort: 'medium' }, { cliId: 'antigravity' })).toBeTruthy();
+    expect(validateModelPin({ model: 'claude-opus-4-6-thinking', effort: 'high' }, { cliId: 'antigravity' })).toBeTruthy();
+    // Model-only pins and ordinary tier models remain valid writes.
+    expect(validateModelPin({ model: 'gemini-3.1-pro-low-thinking' }, { cliId: 'antigravity' })).toBeUndefined();
+    expect(validateModelPin({ model: 'gemini-4-neon-high', effort: 'high' }, { cliId: 'antigravity' })).toBeUndefined();
   });
   it('applies pin effort only to its matching model and gates levels its verified row refutes', () => {
     const ds = subject();
