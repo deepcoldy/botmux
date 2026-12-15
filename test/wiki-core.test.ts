@@ -647,6 +647,49 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     const relaxedReport = lintCompiledWiki(root, { strictPrivacy: false });
     expect(relaxedReport.ok).toBe(true);
   });
+
+  it('Gate 4/5 regressions: Cookie headers, unquoted assignments, and on_ union ids are caught (review P2)', () => {
+    const root = join(createTempDir(), 'wiki-secret-regressions');
+    initCompiledWiki(root, { template: 'personal' });
+    const note = join(root, 'inbox', '2026-12-16-reg.md');
+
+    const cases: Array<[string, RegExp]> = [
+      ['Cookie: sessionid=abcdef1234567890abcdef', /cookie-header/],
+      ['Set-Cookie: token=abcdef1234567890abcdef; HttpOnly', /cookie-header/],
+      ['api_key=abcdef1234567890abcdef', /secret-assignment-unquoted/],
+      ['token: abcdef1234567890abcdef', /secret-assignment-unquoted/],
+      ['on_1234567890abcdef', /Gate 5/],
+    ];
+    for (const [line, rule] of cases) {
+      writeFileSync(note, `---\ntitle: t\nsource: s\nentity: e\n---\n\n${line}\n`, 'utf8');
+      const report = lintCompiledWiki(root);
+      expect(report.ok, line).toBe(false);
+      expect(report.errors.some((e) => rule.test(e)), `${line} -> ${report.errors.join(' | ')}`).toBe(true);
+    }
+
+    // Obvious placeholders must not be flagged by the unquoted rule.
+    for (const benign of ['api_key=<your-api-key-here>', 'token: ***', 'secret = changeme']) {
+      writeFileSync(note, `---\ntitle: t\nsource: s\nentity: e\n---\n\n${benign}\n`, 'utf8');
+      const report = lintCompiledWiki(root);
+      expect(report.errors.some((e) => e.includes('secret-assignment-unquoted')), benign).toBe(false);
+    }
+  });
+
+  it('Gate 3 covers inbox notes and log.md links, not only formal pages (review P2)', () => {
+    const root = join(createTempDir(), 'wiki-gate3-all');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'inbox', '2026-12-16-link.md'),
+      '---\ntitle: t\nsource: s\nentity: e\n---\n\n[broken](missing-inbox.md) [escape](../../outside.md)\n',
+      'utf8',
+    );
+    writeFileSync(join(root, 'log.md'), `${readFileSync(join(root, 'log.md'), 'utf8')}\n[broken log](missing-log.md)\n`, 'utf8');
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('missing-inbox.md'))).toBe(true);
+    expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('../../outside.md'))).toBe(true);
+    expect(report.errors.some((e) => e.includes('Gate 3') && e.includes('log.md') && e.includes('missing-log.md'))).toBe(true);
+  });
 });
 
 describe('renderWikiL1Index', () => {

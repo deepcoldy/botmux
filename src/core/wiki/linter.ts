@@ -34,7 +34,7 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|cli)_[A-Za-z0-9]{12,}\b/g;
+const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{12,}\b/g;
 
 interface SecretRule {
   readonly id: string;
@@ -81,6 +81,17 @@ const SECRET_RULES: readonly SecretRule[] = [
   {
     id: 'signed-url',
     pattern: /https?:\/\/[^\s"'<>)]+[?&](?:X-Amz-Signature|X-Tos-Signature|X-Goog-Signature|Signature|token)=[^&\s"'<>)]+/i,
+  },
+  {
+    id: 'cookie-header',
+    pattern: /\b(?:set-cookie|cookie)\s*:\s*[^\s;][^\r\n]{6,}/i,
+  },
+  {
+    // Unquoted assignments such as `api_key=abcd…` / `token: abcd…`. The
+    // quoted rule above only covers quoted values; this catches bare high-signal
+    // tokens while excluding obvious placeholders (`<…>`, `***`, `your-…`).
+    id: 'secret-assignment-unquoted',
+    pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|private[_-]?key|secret|token)\s*[:=]\s*(?!\s|[*]{2,}|<|\[|\{|your[_-]|example|placeholder|changeme|REDACTED)[A-Za-z0-9_./+=-]{12,}\b/i,
   },
 ];
 
@@ -477,7 +488,7 @@ function classifyLinkTarget(
  * Deterministic 5-gate zero-tolerance Compiled Wiki linter:
  * - Gate 1: Frontmatter schema on formal pages + `index.md` <= 200 lines + `inbox/*.md` (except README.md) <= 50 lines
  * - Gate 2: Exact bijection between formal `.md` pages and relative Markdown links in `index.md`
- * - Gate 3: Zero broken/escaping relative Markdown links and zero symlinks inside wiki across formal pages, `index.md`, and `SCHEMA.md`
+ * - Gate 3: Zero broken/escaping relative Markdown links in EVERY markdown file (index/SCHEMA/formal/log/inbox) and zero symlinks inside wiki
  * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
  * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
  */
@@ -659,12 +670,9 @@ export function lintCompiledWiki(
   }
 
   // ---- Gate 3: Zero broken or escaping relative Markdown links ----
-  const linkCheckFiles: string[] = [];
-  if (contentByRel.has('index.md')) linkCheckFiles.push('index.md');
-  if (contentByRel.has('SCHEMA.md')) linkCheckFiles.push('SCHEMA.md');
-  for (const page of formalPages) {
-    linkCheckFiles.push(page.relPath);
-  }
+  // The contract covers EVERY in-library Markdown file — index/SCHEMA, formal
+  // pages, log.md and transient inbox notes alike.
+  const linkCheckFiles: string[] = allMdFiles.map((file) => file.relPath);
 
   for (const relPath of linkCheckFiles) {
     const content = contentByRel.get(relPath) ?? '';

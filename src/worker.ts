@@ -3840,6 +3840,10 @@ function resolveWorkerWikiExtraDenyRoots(
   dataDir: string | undefined,
   loadedBotsConfigPath?: string,
   homeDir: string = homedir(),
+  sessionCfg?: Pick<
+    Extract<DaemonToWorker, { type: 'init' }>,
+    'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment'
+  >,
 ): string[] {
   const norm = (p: string): string => {
     try { return realpathSync(p); } catch { return resolve(p); }
@@ -3874,6 +3878,17 @@ function resolveWorkerWikiExtraDenyRoots(
       roots.add(cfgDir);
     }
   }
+  // Session-scoped deny boundaries (user sandbox denies, extra read-deny paths,
+  // bytedcli credential roots) must gate the pointer exactly as they gate
+  // buildFsPolicy; otherwise a wiki root overlapping one could still inject its
+  // index.md even though the sandbox mount fails closed.
+  for (const denyRoot of [
+    ...(sessionCfg?.sandboxPaths?.deny ?? []),
+    ...(sessionCfg?.readDenyExtraPaths ?? []),
+    ...(sessionCfg?.bytedcliContainment?.credentialRoots ?? []),
+  ]) {
+    if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) roots.add(denyRoot.trim());
+  }
   return [...roots];
 }
 
@@ -3894,6 +3909,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
     'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath'
+      | 'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment'
   >,
   dataDir: string | undefined,
   pluginGenerationPrepared = false,
@@ -3909,7 +3925,12 @@ function resolveWorkerDarwinWikiReadonlyRoots(
   const effectiveConfig = bot.compiledWiki ?? globalCfg?.compiledWiki;
   if (!effectiveConfig) return [];
   const extraDenyRoots = typeof resolveWorkerWikiExtraDenyRoots === 'function'
-    ? resolveWorkerWikiExtraDenyRoots(dataDir, cfg.loadedBotsConfigPath)
+    ? resolveWorkerWikiExtraDenyRoots(
+        dataDir,
+        cfg.loadedBotsConfigPath,
+        homedir(),
+        cfg,
+      )
     : undefined;
   const pointer = prepareSessionWikiPointer({
     config: effectiveConfig,
@@ -3922,7 +3943,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
 function buildWorkerDarwinIsolationPolicyDigest(opts: {
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'workingDir' | 'cliId'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'workingDir' | 'cliId'
   >;
   dataDir: string | undefined;
   pluginGenerationPrepared?: boolean;
@@ -4050,7 +4071,12 @@ function refreshCliPluginGeneration(
     previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
       ? deliveredWikiIndexFingerprint : undefined,
     wikiExtraDenyRoots: typeof resolveWorkerWikiExtraDenyRoots === 'function'
-      ? resolveWorkerWikiExtraDenyRoots(config.session.dataDir, cfg.loadedBotsConfigPath)
+      ? resolveWorkerWikiExtraDenyRoots(
+          config.session.dataDir,
+          cfg.loadedBotsConfigPath,
+          homedir(),
+          cfg,
+        )
       : undefined,
     locale: cfg.locale,
   });

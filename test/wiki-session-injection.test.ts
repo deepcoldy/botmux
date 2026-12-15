@@ -474,6 +474,83 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     expect(accessForPath(assistantPolicy.rules, join(canonicalWikiDir, 'index.md')).access).toBe('readOnly');
   });
 
+  it('enforces a read-only write ceiling: deeper RW grants nested in the wiki stay read-only (review P2)', () => {
+    const realHome = realpathSync(home);
+    const wikiDir = join(realHome, 'ceiling-wiki');
+    initCompiledWiki(wikiDir, { template: 'personal' });
+    const nestedWorkdir = join(wikiDir, 'topics');
+    mkdirSync(nestedWorkdir, { recursive: true });
+    const canonicalWiki = realpathSync(wikiDir);
+
+    // Auto workingDir readWrite lands INSIDE the wiki root.
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: realHome,
+      botmuxHome: join(realHome, '.botmux'),
+      defaultBotmuxHome: join(realHome, '.botmux'),
+      sessionDataDir: dataDir,
+      sessionId: 'wiki-ceiling',
+      workingDir: nestedWorkdir,
+      currentAppId: 'cli_self',
+      botHome: join(realHome, '.botmux', 'bots', 'cli_self'),
+      redirectedCliData: true,
+      larkTransportEnabled: true,
+      wikiReadonlyRoots: [canonicalWiki],
+    } as FsPolicyContext);
+
+    expect(accessForPath(policy.rules, join(canonicalWiki, 'index.md')).access).toBe('readOnly');
+    // The deeper workingDir rule would normally be readWrite (deepest-prefix wins);
+    // the wiki ceiling must downgrade it so curated pages cannot be written.
+    expect(accessForPath(policy.rules, join(nestedWorkdir, 'page.md')).access).toBe('readOnly');
+
+    // Explicit user readWrite inside the wiki is likewise downgraded.
+    const userRwPolicy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: realHome,
+      botmuxHome: join(realHome, '.botmux'),
+      defaultBotmuxHome: join(realHome, '.botmux'),
+      sessionDataDir: dataDir,
+      sessionId: 'wiki-ceiling-rw',
+      workingDir: join(realHome, 'proj'),
+      currentAppId: 'cli_self',
+      botHome: join(realHome, '.botmux', 'bots', 'cli_self'),
+      redirectedCliData: true,
+      larkTransportEnabled: true,
+      wikiReadonlyRoots: [canonicalWiki],
+      userPaths: { readWrite: [join(canonicalWiki, 'inbox')], readOnly: [], deny: [] },
+    } as FsPolicyContext);
+    expect(accessForPath(userRwPolicy.rules, join(canonicalWiki, 'inbox', 'note.md')).access).toBe('readOnly');
+  });
+
+  it('shares session deny roots with the pointer so an overlapping wiki is not injected (review P2)', () => {
+    const wikiDir = join(home, 'deny-wiki');
+    initCompiledWiki(wikiDir, { template: 'personal' });
+    const secretSubdir = join(wikiDir, 'bytedcli-creds');
+    mkdirSync(secretSubdir, { recursive: true });
+
+    const resolveDenyRoots = loadWorkerFunction<
+      (dataDir: string | undefined, botsConfig: string | undefined, home: string, cfg: unknown) => string[]
+    >('resolveWorkerWikiExtraDenyRoots', {
+      homedir: () => home,
+      resolve,
+      dirname,
+      realpathSync,
+      join,
+    });
+
+    const cfg = {
+      sandboxPaths: { deny: [secretSubdir] },
+      readDenyExtraPaths: [],
+      bytedcliContainment: { credentialRoots: [] },
+    };
+    const roots = resolveDenyRoots(dataDir, undefined, home, cfg);
+    expect(roots.some((r) => r === secretSubdir)).toBe(true);
+
+    const pointer = prepareSessionWikiPointer({ config: { root: wikiDir }, homeDir: home, extraDenyRoots: roots });
+    expect(pointer.pointer).toBeNull();
+    expect(pointer.diagnostics).toContain('wiki_root_denied');
+  });
+
   it('validates and clamps CompiledWikiConfig across normalizeCompiledWikiConfig, GlobalConfig, BotConfig, and keeps it off remote bot-config-store', () => {
     expect(normalizeCompiledWikiConfig(null)).toBeUndefined();
     expect(normalizeCompiledWikiConfig('~/wiki')).toBeUndefined();

@@ -1779,10 +1779,27 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ? effectiveRouteRenamePinPaths.filter(path => !candidatePaths.has(path))
       .map(path => ({ path, access: 'readWrite' as const, source: 'internal' as const }))
     : [];
-  const rules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
+  const mergedRules = mergeFsRules([...transformedCandidateRules, ...routeMountPins]).filter(rule =>
     rule.access === 'deny'
     || ![...withheldLarkStores, ...hostOnlyRoots, ...maskedHostBytedcliRoots].some(root =>
       coversPath(root, rule.path) && !nativeHostBytedcliPathSet.has(rule.path)));
+  // Compiled Wiki roots are a read-only CEILING for managed sessions: a deeper
+  // readWrite grant (auto workingDir, explicit sandboxPaths.readWrite) that
+  // happens to land inside a wiki root must not make curated formal pages
+  // writable. Deepest-prefix precedence would otherwise let that child RW rule
+  // beat the shallower wiki readOnly rule (and the bwrap shallow->deep emit would
+  // bind the RW child last). Downgrade such grants to readOnly; the host
+  // compiler/writer remains the sole writer. This only affects sessions that
+  // configured compiledWiki, so default policies are unchanged.
+  const rules = mergedRules.map((rule) => {
+    if (
+      rule.access === 'readWrite'
+      && safeWikiReadonlyRoots.some((wikiRoot) => coversPath(wikiRoot, rule.path))
+    ) {
+      return { ...rule, access: 'readOnly' as FsAccess };
+    }
+    return rule;
+  });
 
   // Post-merge self-check for the loaded bots-config (codex P1). Being inside a
   // frozen authority root is necessary but NOT sufficient: this is a white-in-black
