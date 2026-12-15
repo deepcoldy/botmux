@@ -639,6 +639,31 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
     expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_t']);
   });
 
+  it('post placeholder: one mapped + one unmapped target → whole command fails closed, no card for the mapped one', async () => {
+    const msg = {
+      message_id: 'om_ppmix', chat_id: 'oc_1',
+      content: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+        { tag: 'text', text: ' /grant ' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'at', user_id: '@_user_9', user_name: '无映射' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_t' }, name: '张三' },
+        // @_user_9 故意缺失
+      ],
+    };
+    expect(await tryHandleGrantCommand('btb', msg, 'ou_owner')).toBe(true);
+    // 不弹授权卡（否则已解析的 ou_t 会被单独授权，未解析目标被静默丢弃）。
+    const cardCalls = replyMock.mock.calls.filter(c => c[3] === 'interactive');
+    expect(cardCalls).toHaveLength(0);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1) ?? [];
+    expect(msgType ?? 'text').not.toBe('interactive');
+    expect(String(content ?? '')).not.toContain('已授权本群所有成员');
+    expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
   it('still pops a card when this bot IS the leading operator (regression guard)', async () => {
     // @ThisBot /grant @someone → ou_bot is the operator, ou_z is the human target.
     const opMsg = {

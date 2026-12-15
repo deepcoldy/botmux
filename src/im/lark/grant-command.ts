@@ -68,6 +68,16 @@ export function hasAnyTargetMention(message: any, botOpenId: string | undefined)
   return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN).length > 0;
 }
 
+/**
+ * 命令词之后是否存在「身份无法映射」的 post 占位目标（at.user_id 是 @_user_N
+ * 但 message.mentions 里找不到对应身份）。混合形态（一个已解析、一个未解析）下
+ * 不能只授权已解析的那个而静默丢掉未解析目标——owner 会以为多人都已授权。
+ * 与 /invite 的 unresolved 守卫一致：整条命令 fail closed 回 usage。
+ */
+export function hasUnresolvedTargetMention(message: any, botOpenId: string | undefined): boolean {
+  return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN).some(t => t.unresolved === true);
+}
+
 /** 取第一个非本 bot 的目标（单目标场景的便捷封装）。 */
 export function parseGrantTarget(message: any, botOpenId: string | undefined): { openId: string; name: string } | undefined {
   return parseGrantTargets(message, botOpenId)[0];
@@ -138,6 +148,14 @@ export async function tryHandleGrantCommand(
   }
 
   const targets = parseGrantTargets(message, getBotOpenId(larkAppId));
+
+  // 任一命令后目标的真实身份映射不到（post 占位 key 在 mentions 里缺失）→ 整条命令
+  // fail closed 回 usage：既不写占位 key 授权，也不在混合形态下静默漏掉未解析目标。
+  if (hasUnresolvedTargetMention(message, getBotOpenId(larkAppId))) {
+    await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
+      .catch(err => logger.debug(`grant unresolved-target guard reply failed: ${err}`));
+    return true;
+  }
 
   // 无 @目标（裸 `/grant`、`/grant all`、裸 `/revoke`）→ 整群 talk 授权：把当前 chat 加入/移出
   // allowedChatGroups（chatId 级 talk-open，仅 canTalk，不授 canOperate）。
