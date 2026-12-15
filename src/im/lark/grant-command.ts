@@ -16,6 +16,7 @@ import { localeForBot, t } from '../../i18n/index.js';
 import { logger } from '../../utils/logger.js';
 import {
   parseTargetsAfterCommand, isCommandTargetOnly, stripAllMentions,
+  hasSelfTargetAfterCommand,
 } from './mention-targets.js';
 import { DEFAULT_GRANT_DURATION_MS, DEFAULT_GRANT_QUOTA } from '../../services/grant-policy.js';
 import { hasTriggeredMessage, markMessageTriggered } from '../../services/triggered-message-store.js';
@@ -171,6 +172,15 @@ export async function tryHandleGrantCommand(
     if (hasAnyTargetMention(message, getBotOpenId(larkAppId))) {
       await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
         .catch(err => logger.debug(`grant app-id-target guard reply failed: ${err}`));
+      return true;
+    }
+    // `@本Bot /grant @本Bot`（前导 @ 是操作 bot、命令后唯一目标也是自己）：尾部 self 被
+    // parseTargetsAfterCommand 按 self 过滤掏空，hasAnyTargetMention 也看不到，若继续会被当成
+    // 裸 /grant 打开整群 talk（提权）。这是定向命令而非裸命令，fail closed 回 usage。
+    // `@其他Bot /grant @本Bot` 的 target-only 静默让路已在上方 isGrantTargetOnly 提前返回，不受影响。
+    if (hasSelfTargetAfterCommand(message, getBotOpenId(larkAppId), GRANT_CMD_PATTERN, larkAppId)) {
+      await replyMessage(larkAppId, messageId, t(isGrant ? 'cmd.grant.usage' : 'cmd.revoke.usage', undefined, loc))
+        .catch(err => logger.debug(`grant self-target guard reply failed: ${err}`));
       return true;
     }
     // 无 @目标时只接受"整群"意图：精确 `/grant`（空尾巴）或 `/grant all`。带其它 token

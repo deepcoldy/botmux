@@ -261,6 +261,54 @@ export function isCommandTargetOnly(
   return false;
 }
 
+/**
+ * 命令词【之后】是否出现指向本 bot 的 @（open_id 或 app_id 任一命中）。
+ * 与 isCommandTargetOnly 不同：不要求「首个 self 在命令后」——`@本Bot /grant @本Bot`
+ * 前导 @ 是操作 bot、尾部 @ 是 self 目标时，parseTargetsAfterCommand 会把尾部 self
+ * 过滤掉，导致目标被掏空、误落裸 /grant 整群分支。本谓词单独保留「命令后有 self」事实，
+ * 供 grant/revoke 空目标分支 fail closed。命令词之前的 self（操作点名）不计。
+ */
+export function hasSelfTargetAfterCommand(
+  message: any, botOpenId: string | undefined, cmdPattern: CommandPattern, botAppId?: string,
+): boolean {
+  if (!botOpenId && !botAppId) return false;
+  const isSelfIdentity = (openId?: string, appId?: string): boolean =>
+    (!!botOpenId && openId === botOpenId) || (!!botAppId && appId === botAppId);
+  let content: any;
+  try { content = JSON.parse(message?.content ?? '{}'); } catch { return false; }
+
+  if (typeof content?.text === 'string') {
+    const cmdIdx = content.text.search(cmdPattern);
+    if (cmdIdx < 0) return false;
+    for (const m of (message?.mentions ?? [])) {
+      const { openId, appId } = resolveMentionIdentity(m);
+      if (!isSelfIdentity(openId, appId)) continue;
+      const key = m?.key;
+      if (typeof key !== 'string' || !key) continue;   // 无 key 无法在正文定位，保守不计
+      const km = new RegExp(`${escapeRe(key)}(?!\\d)`).exec(content.text);
+      if (km && km.index > cmdIdx) return true;
+    }
+    return false;
+  }
+
+  const inner = content?.zh_cn ?? content?.en_us ?? content;
+  if (Array.isArray(inner?.content)) {
+    let seq = 0, cmdSeq = -1;
+    for (const para of inner.content) {
+      if (!Array.isArray(para)) continue;
+      for (const node of para) {
+        if (cmdSeq < 0 && node?.tag === 'text' && cmdPattern.test(node.text ?? '')) cmdSeq = seq;
+        if (node?.tag === 'at' && node.user_id && cmdSeq >= 0 && seq > cmdSeq) {
+          const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
+          if (ident && isSelfIdentity(ident.openId, ident.appId)) return true;
+        }
+        seq++;
+      }
+    }
+  }
+  return false;
+}
+
 /** 把文本里所有 `@<name>` mention token 去掉（split/join，防正则注入），归一空白后 trim。 */
 export function stripAllMentions(text: string, mentions: any[]): string {
   let s = text;

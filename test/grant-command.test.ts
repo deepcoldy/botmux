@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly } from '../src/im/lark/grant-command.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
-import { addChatGrant } from '../src/services/grant-store.js';
+import { addChatGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
 import * as pending from '../src/im/lark/grant-pending.js';
 import { hasTriggeredMessage, _resetCacheForTest as resetTriggered } from '../src/services/triggered-message-store.js';
 
@@ -916,5 +916,75 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     await tryHandleGrantCommand('b2', revokeMultiMsg(), 'ou_owner');
     expect(getBot('b2').config.chatGrants?.oc_room).toContain('ou_a');
     expect(replyMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe('self-target after command must not hollow into whole-chat grant (R3)', () => {
+  let configPath: string;
+  beforeEach(() => {
+    replyMock.mockClear();
+    pending._resetForTest();
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-r3self-'));
+    configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    process.env.SESSION_DATA_DIR = dir;
+    writeFileSync(configPath, JSON.stringify([
+      { larkAppId: 'b2', larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] },
+    ], null, 2), 'utf-8');
+    loadBotConfigs().forEach(c => registerBot(c));
+    const bot = getBot('b2');
+    bot.botOpenId = 'ou_bot';
+    bot.resolvedAllowedUsers = ['ou_owner'];
+  });
+  afterEach(() => { delete process.env.BOTS_CONFIG; delete process.env.SESSION_DATA_DIR; vi.restoreAllMocks(); });
+
+  const selfSelfPost = (kind: 'grant' | 'revoke') => ({
+    message_id: 'om_r3_' + kind, chat_id: 'oc_room',
+    content: JSON.stringify({ title: '', content: [[
+      { tag: 'at', user_id: '@_user_1', user_name: 'Codex' },
+      { tag: 'text', text: ' /' + kind + ' ' },
+      { tag: 'at', user_id: '@_user_2', user_name: 'Codex' },
+    ]] }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+      { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Codex' },
+    ],
+  });
+
+  it('post placeholder @bot /grant @bot → usage, whole-chat NOT opened', async () => {
+    expect(await tryHandleGrantCommand('b2', selfSelfPost('grant') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+    expect(replyMock).toHaveBeenCalled();
+  });
+
+  it('post placeholder @bot /revoke @bot → usage, whole-chat NOT removed', async () => {
+    await addAllowedChatGroup('b2', 'oc_room');   // 正确落盘的整群授权，供撤销路径读改
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+    expect(await tryHandleGrantCommand('b2', selfSelfPost('revoke') as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual(['oc_room']);
+    expect(replyMock).toHaveBeenCalled();
+  });
+
+  it('text form @bot /grant @bot → usage, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_r3_text', chat_id: 'oc_room',
+      content: JSON.stringify({ text: '@_user_1 /grant @_user_2' }),
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' },
+        { key: '@_user_2', id: { open_id: 'ou_bot' }, name: 'Codex' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('positive control: bare /grant still opens the whole chat', async () => {
+    const bare = {
+      message_id: 'om_r3_bare', chat_id: 'oc_room',
+      content: JSON.stringify({ text: '@_user_1 /grant' }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Codex' }],
+    };
+    expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
   });
 });
