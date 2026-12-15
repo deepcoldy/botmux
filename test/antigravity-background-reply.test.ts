@@ -2230,4 +2230,58 @@ describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel g
     );
     expect(taken).not.toBeUndefined();
   });
+
+  it('does not treat a non-finite contentLength (JSON 1e400 -> Infinity) as coverage proof', () => {
+    const infinityReport = {
+      ...reportMarker,
+      turnId: 'om_report_infinity',
+      contentLength: Number.POSITIVE_INFINITY,
+    } as BridgeSendMarker;
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      turnId: 'om_report_infinity',
+      markers: [infinityReport],
+    })).toBe(false);
+  });
+});
+
+describe('publishAntigravityBackgroundReply production entry (#5304)', () => {
+  it('defers the preserved final instead of dropping it when a half-written dispatch_report precedes deferral', () => {
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      const turnId = 'om_prod_half_report';
+      const markedAt = 1_700_000_000_000;
+      h.queue.mark(turnId, '生产入口半条 report', markedAt);
+      // Real JSONL journal read by the production readSendMarkers.
+      h.markers([{
+        sentAtMs: markedAt + 500,
+        sessionId: 'sid-background',
+        turnId,
+        messageId: 'om_half_prod_msg',
+        deliveryKind: 'dispatch_report',
+        targetChatId: 'oc_test',
+        targetRootMessageId: 'om_root',
+      }]);
+      const turn = h.queue.peek().find((t: any) => t.turnId === turnId);
+      expect(turn).toBeTruthy();
+      const longConclusion = '已完成全部根因定位与修复验证：'
+        + '重建索引、补齐边界用例、核对并发重试边界与日志落盘完整性。'.repeat(8);
+      const candidate = {
+        uuid: 'u-prod-half',
+        text: longConclusion,
+        antigravityBackgroundProgress: true,
+      } as any;
+      // Returns true only when the early suppression gate considers the turn
+      // already handled; the fixed path defers and returns false.
+      const handled = h.scope.publishAntigravityBackgroundReply(turn, candidate);
+      expect(handled).toBe(false);
+      const deferred = h.scope.antigravityBackgroundReplyPreview
+        .peekDeferredPreservedFinals({ turnId });
+      expect(deferred).toHaveLength(1);
+      expect(deferred[0]!.uuid).toBe('u-prod-half');
+    } finally {
+      h.close();
+    }
+  });
 });

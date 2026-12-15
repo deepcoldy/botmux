@@ -15,21 +15,22 @@ type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
 /**
  * A classified `dispatch_report` is a status report, not proof that the turn's
- * final answer was delivered. Well-formed report markers carry a content
+ * final answer was delivered. Well-formed report markers carry a finite content
  * fingerprint so the coverage comparison can still credit a report that actually
- * contained the whole conclusion. A parseable report row that has NO content
- * proof is a half-written/corrupt journal entry: the shared gate's legacy
+ * contained the whole conclusion. A parseable report row whose fingerprint is
+ * missing or non-finite (a torn/corrupt journal entry, e.g. JSON `1e400` →
+ * `Infinity`) cannot prove coverage: the shared gate's legacy
  * "unstructured marker proves coverage" credit exists only for genuine
- * pre-classification rows (`deliveryKind === undefined`), not for a modern
- * classified report missing its fingerprint. Drop only those unprovable rows
- * for the preserved-final decision; structured reports are retained so a
- * full-body report still deduplicates instead of double-posting.
+ * pre-classification rows (`deliveryKind === undefined`), and an `Infinity`
+ * length would otherwise dominate every finite final. Drop only those unprovable
+ * rows at the single wrapper used by every preserved-final gate; structured
+ * reports are retained so a full-body report still deduplicates (no double post).
  */
 function excludeUnprovableDispatchReports(markers: readonly BridgeSendMarker[]): BridgeSendMarker[] {
   return markers.filter(marker =>
     !(marker.deliveryKind === 'dispatch_report'
       && marker.responseKind !== 'final'
-      && typeof marker.contentLength !== 'number'));
+      && !Number.isFinite(marker.contentLength)));
 }
 
 /** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
@@ -107,8 +108,7 @@ export class AntigravityBackgroundReplyPreview {
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
     if (antigravityPreviewSuppressedByFinalSend({
-      ...owner, ...delivery, text: candidate.text,
-      markers: excludeUnprovableDispatchReports(delivery.markers ?? []),
+      ...owner, ...delivery, text: candidate.text, markers: delivery.markers ?? [],
     })) {
       this.pending.delete(candidate.uuid);
       this.seen.add(candidate.uuid);
@@ -350,6 +350,10 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   rootMessageId?: string;
 }): boolean {
   if (input.adoptMode) return false;
+  // Single chokepoint for every preserved-final/preview gate (worker defer
+  // entry, recovery closure, take(), settlement): never let an unprovable
+  // classified dispatch_report stand in for the turn's final delivery.
+  const markers = excludeUnprovableDispatchReports(input.markers);
   const gateInput = bridgeGateInputForTurn(
     input.sessionId,
     { turnId: input.turnId, dispatchAttempt: input.dispatchAttempt, supersededTurns: input.supersededTurns },
@@ -364,7 +368,7 @@ export function antigravityPreviewSuppressedByFinalSend(input: {
   return shouldSuppressBridgeEmit(
     gateInput,
     input.nextBoundaryMs,
-    input.markers,
+    markers,
     false,
     input.replyDelivery ?? 'send',
   );
@@ -402,7 +406,6 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
     text: input.candidateText,
-    markers: excludeUnprovableDispatchReports(input.markers),
   })) {
     return true;
   }
