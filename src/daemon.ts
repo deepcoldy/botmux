@@ -1188,6 +1188,7 @@ import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { ZellijBackend } from './adapters/backend/zellij-backend.js';
 import { ZmxBackend } from './adapters/backend/zmx-backend.js';
 import { probeHcAvailability } from './setup/ensure-hc.js';
+import { createOncallTraceFollowupSweeper } from './services/oncall-trace-runtime.js';
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
@@ -1480,7 +1481,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -26240,7 +26241,7 @@ async function resolveSoloSessionForTurn(
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId;
     // 续轮 solo 去壳只在「这个存活会话真的走 transcript 采集」时成立：传冻结
     // session.sandbox，防止 live 关掉 sandbox 再开 transcript 把续轮信封误去壳。
-    if (effectiveReplyDelivery(ds.larkAppId, cliId, sessionPromptInjection(ds), { sessionSandbox: ds.session.sandbox }) === 'transcript') {
+    if (effectiveReplyDelivery(ds.larkAppId, cliId, sessionPromptInjection(ds), { sessionSandbox: ds.session.sandbox, sessionEnv: ds.initConfig }) === 'transcript') {
       let chatMode: 'group' | 'topic' | undefined;
       let stats: { userCount: number; botCount: number } | undefined;
       if (chatType === 'group') {
@@ -31582,11 +31583,43 @@ export async function runProtectedHumanInboundRead<T>(data: any, ctx: RoutingCon
   });
 }
 
+/**
+ * OAuth paste-back recognition shared by new-topic and thread entries. Feishu
+ * may prepend @<bot> inside a bot-created topic, so the command lane gets the
+ * same mention stripping as slash commands before the anchored URL check.
+ */
+async function replyWithCallbackUrlResult(
+  content: string,
+  commandLane: string,
+  mentions: LarkMessage['mentions'],
+  anchor: string,
+  larkAppId: string,
+): Promise<boolean> {
+  const text = content.trim();
+  const stripped = stripLeadingMentions(commandLane, mentions);
+  const callbackText = isCallbackUrl(text) ? text : isCallbackUrl(stripped) ? stripped : null;
+  if (!callbackText) return false;
+  const result = await handleCallbackUrl(callbackText);
+  if (!result) return false;
+  // Route through sessionReply so chat-scope (普通群) lands as a plain chat
+  // message instead of a forced new thread.
+  sessionReply(anchor, result, 'text', larkAppId)
+    .catch(err => logger.error(`Failed to reply login result: ${err}`));
+  return true;
+}
+
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
   return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
+  // Callback paste-back is login bookkeeping, not a task. Intercept it before
+  // feedback/fork handling and, in particular, before p2pMode=group preflight,
+  // reservation, quota charging, group creation, or CLI startup.
+  const callbackPreview = extractMessageTextForRouting(data?.message);
+  if (callbackPreview && await replyWithCallbackUrlResult(
+    callbackPreview, callbackPreview, data?.message?.mentions, ctx.anchor, ctx.larkAppId,
+  )) return;
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
   // Before any turn identity is published: the platform credential path keys on
@@ -34675,6 +34708,12 @@ async function handleThreadReplyAdmittedInner(
     followupMentions = parsed.mentions;
   }
 
+  // OAuth paste-back is control input, not conversation content. Intercept as
+  // soon as the message is parsed — before mention learning, title/model jobs,
+  // workflow side effects or thread.reply hooks can observe its code/state.
+  if (!ctx.effortTaskReentry && !ctx.crossChatThreadFollowUp
+    && await replyWithCallbackUrlResult(parsed.content, parsed.content, parsed.mentions, anchor, larkAppId)) return;
+
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) learnFromMentions(larkAppId, parsed.mentions);
 
   // 语音消息转写：必须排在会话群自愈命名之前，让转写文本（而非 '[语音]'
@@ -35050,25 +35089,6 @@ async function handleThreadReplyAdmittedInner(
   // blocker. Do this before command, callback, workflow, and ask-custom early
   // returns so those paths cannot leave stale needs-you rows behind.
   clearAgentAttentionForHumanInbound();
-
-  // Intercept OAuth callback URLs (from /login flow). Feishu auto-prepends an
-  // @<bot> mention to every reply inside a bot-created topic, so the raw
-  // `content` reads "@bot http://127.0.0.1...". isCallbackUrl is anchored at
-  // ^https?://127.0.0.1, so the mention prefix breaks the match — fall back to
-  // the mention-stripped cmdContent so pasting the callback back into the
-  // topic still works.
-  const callbackText = !ctx.effortTaskReentry && !ctx.crossChatThreadFollowUp && isCallbackUrl(content) ? content
-    : !ctx.effortTaskReentry && !ctx.crossChatThreadFollowUp && isCallbackUrl(cmdContent) ? cmdContent : null;
-  if (callbackText) {
-    const result = await handleCallbackUrl(callbackText);
-    if (result) {
-      // Route through sessionReply so chat-scope (普通群) lands as a plain
-      // chat message instead of a forced new thread.
-      sessionReply(anchor, result, 'text', larkAppId)
-        .catch(err => logger.error(`Failed to reply login result: ${err}`));
-      return;
-    }
-  }
 
   const threadHeaderParse = parseTopicHeader(stripBotMentions(
     cmdContent,
@@ -43788,6 +43808,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     });
   };
   sweepOrphanSandboxTrees('sandbox-sweep');
+  const sweepTraceFollowups = createOncallTraceFollowupSweeper(cfg.larkAppId);
   const closeIdleGroupSessions = createGroupIdleCloseSweeper({
     larkAppId: cfg.larkAppId,
     sessions: activeSessions,
@@ -43871,6 +43892,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     } catch (error) {
       logger.warn(`[install-watch] TRAE install sweep failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    void sweepTraceFollowups().catch(() => logger.warn('[oncall-trace] WARN sweep thread followups'));
     void closeIdleGroupSessions().catch(error => logger.warn(`[group-idle-close] sweep failed: ${String(error)}`));
     // Claude Code prompt-cache keep-alive: off unless config.json / bots.json
     // `promptCache.keepalive.enabled`; read live so Dashboard edits apply here.

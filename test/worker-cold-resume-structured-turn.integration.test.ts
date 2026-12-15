@@ -75,10 +75,17 @@ describe('structured bridge cold-resume ownership', () => {
 
     const fakeGrok = join(root, 'fake-grok');
     const capturedPromptPath = join(root, 'captured-prompt.txt');
+    // The worker attaches its PTY reader after spawn. A single timed redraw
+    // can be lost on a slow startup, before the test reaches recovery.
+    const workerReadyPath = join(root, 'worker-ready');
     writeFileSync(fakeGrok, `#!/usr/bin/env node
-const { writeFileSync } = require('node:fs');
+const { existsSync, writeFileSync } = require('node:fs');
 writeFileSync(${JSON.stringify(capturedPromptPath)}, process.argv.at(-1) || '');
-setTimeout(() => process.stdout.write('❯ ready\\n'), 300);
+const timer = setInterval(() => {
+  if (!existsSync(${JSON.stringify(workerReadyPath)})) return;
+  clearInterval(timer);
+  process.stdout.write('❯ ready\\n');
+}, 20);
 process.stdin.resume();
 setInterval(() => {}, 1_000);
 `);
@@ -99,7 +106,11 @@ setInterval(() => {}, 1_000);
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    child.on('message', raw => {
+      const message = raw as WorkerToDaemon;
+      messages.push(message);
+      if (message.type === 'ready') writeFileSync(workerReadyPath, '');
+    });
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({

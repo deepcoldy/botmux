@@ -97,7 +97,7 @@ import { secureAtomcodeHome, seedIsolatedAtomcodeHome } from './services/atomcod
 import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
-import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
+import { openCodeTranscriptEnvironment, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
 import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexDimSuggestionMayExist, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
@@ -260,7 +260,7 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { localTurnFailureNotice } from './services/local-turn-failure.js';
@@ -687,6 +687,8 @@ import { doubaoTrajectoryPathForSession, doubaoLiveUser, stripDoubaoExportToolSt
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
+import { currentOpenCodeOffset, drainOpenCodeSession } from './services/opencode-transcript.js';
+import { findOpenCodeOpeningSession, latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
@@ -17669,6 +17671,9 @@ function observePendingMonitorWakeCotActivity(ev: TranscriptEvent, anchor: Backg
   if ((ev as any).isApiErrorMessage === true) return;
   const target = resolveMonitorWakeCotAnchor(anchor);
   if (!target) return;
+  if (typeof claudeCotNarrationBuffer !== 'undefined') {
+    claudeCotNarrationBuffer.clear(`${target.turnId}|${target.dispatchAttempt ?? ''}`);
+  }
   observeCotEntries(extractCotEntries(ev), target);
 }
 
@@ -17685,6 +17690,8 @@ const observePendingMonitorWakeCot: PendingWakeCotObserver = {
   onTextlessComplete: flushPendingMonitorWakeCotOnTextlessComplete,
 };
 
+const claudeCotNarrationBuffer = new ClaudeCotNarrationBuffer();
+
 function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn): void {
   // API-error records are execution metadata, not model thinking.
   if ((ev as any).isApiErrorMessage === true) return;
@@ -17698,25 +17705,33 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
       dispatchAttempt: turn.replyAnchorDispatchAttempt,
     });
     if (!anchor) return;
+    if (typeof claudeCotNarrationBuffer !== 'undefined') {
+      claudeCotNarrationBuffer.clear(`${anchor.turnId}|${anchor.dispatchAttempt ?? ''}`);
+    }
     observeCotEntries(extractCotEntries(ev), anchor);
     return;
   }
-  if (bridgeQueue?.isLateUnobservedRecovery?.(turn) === true && turn.replyAnchorTurnId) {
-    // Scenario 3A late recovery: keep CoT entries anchored on the originating
-    // Lark turn so `thinkingTurnKey` never moves to a synthetic `late-recovery-*`
-    // id (which would supersede the held bubble without a terminal and blind
-    // subsequent Monitor wakes anchored to the originating turn).
-    observeCotEntries(extractCotEntries(ev), {
-      turnId: turn.replyAnchorTurnId,
-      ...(turn.replyAnchorDispatchAttempt !== undefined
-        ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
-        : turn.dispatchAttempt !== undefined
-          ? { dispatchAttempt: turn.dispatchAttempt }
-          : {}),
-    });
-    return;
-  }
-  observeCotEntries(extractCotEntries(ev), turn);
+  const target: { turnId: string; dispatchAttempt?: number } =
+    bridgeQueue?.isLateUnobservedRecovery?.(turn) === true && turn.replyAnchorTurnId
+      // Scenario 3A late recovery: keep CoT entries anchored on the originating
+      // Lark turn so `thinkingTurnKey` never moves to a synthetic `late-recovery-*`
+      // id (which would supersede the held bubble without a terminal and blind
+      // subsequent Monitor wakes anchored to the originating turn).
+      ? {
+        turnId: turn.replyAnchorTurnId,
+        ...(turn.replyAnchorDispatchAttempt !== undefined
+          ? { dispatchAttempt: turn.replyAnchorDispatchAttempt }
+          : turn.dispatchAttempt !== undefined
+            ? { dispatchAttempt: turn.dispatchAttempt }
+            : {}),
+      }
+      : turn;
+  const rawEntries = extractCotEntries(ev);
+  const turnKey = `${target.turnId}|${target.dispatchAttempt ?? ''}`;
+  const entries = typeof claudeCotNarrationBuffer !== 'undefined'
+    ? claudeCotNarrationBuffer.push(turnKey, rawEntries)
+    : rawEntries;
+  if (entries.length > 0) observeCotEntries(entries, target);
 }
 
 /** Per folded turn: the live trigger's state (takeAbsorbedReplyCandidates). */
@@ -17997,6 +18012,7 @@ function resetThinkingChannel(): void {
   thinkingEntries = [];
   thinkingTotalChars = 0;
   thinkingCapNoted = false;
+  if (typeof claudeCotNarrationBuffer !== 'undefined') claudeCotNarrationBuffer.clear();
 }
 
 // ─── Codex bridge state ──────────────────────────────────────────────────
@@ -18330,8 +18346,12 @@ let hermesBridgeSourceSessionId: string | undefined;
 let mtrBridgeSource: MtrTranscriptSource | undefined;
 let mtrBridgeOffset = 0;
 let mtrBridgeBaselineDone = false;
-let openCode2BridgeSource: OpenCode2TranscriptSource | undefined;
-let openCode2BridgeOffset = -1;
+let openCodeBridgeSource: OpenCode2TranscriptSource | undefined;
+let openCodeBridgeOffset = -1;
+// An empty HOME can spend over two minutes installing OpenCode plugins
+// before its first user row. After this bound the normal submit grace applies.
+const OPENCODE_OPENING_HOLD_MS = parseTestMsEnv('BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS') ?? 180_000;
+let openCodeOpeningPrompt: { baseline: number; content: string; workingDir: string; botmuxSessionId: string; owner?: CodexPendingTurn } | undefined;
 /** Codex sessionId we received via writeInput but haven't yet resolved a
  *  rollout file for. The poller keeps retrying — the file appears on
  *  Codex's first user submit, but with some race delay after our submit
@@ -22915,6 +22935,9 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
   // if the worker dies in between, the answer is lost rather than duplicated
   // (the daemon-side dedupe key does not survive restarts).
   for (const turn of ready) {
+    if (typeof claudeCotNarrationBuffer !== 'undefined') {
+      claudeCotNarrationBuffer.clear(`${turn.turnId}|${turn.dispatchAttempt ?? ''}`);
+    }
     // The turn is popped and terminal: retire its per-turn full-scan/abstain
     // bookkeeping so a long-lived worker doesn't accumulate turnId keys (the
     // abstain map also retains candidate path arrays). The fingerprint-keyed
@@ -24745,8 +24768,8 @@ function codexBridgeStartTimer(): void {
   // before late-attach could leave a bare fingerprint at the head forever.
   codexBridgeTimer = setInterval(() => {
     try {
-      if (structuredBridgeIs('opencode2')) {
-        openCode2BridgeIngest();
+      if (structuredBridgeIs('opencode') || structuredBridgeIs('opencode2')) {
+        openCodeBridgeIngest();
         if (isPromptReady) emitReadyCodexTurns();
         return;
       }
@@ -25076,25 +25099,41 @@ function settleDoubaoExportTurn(turn: CodexPendingTurn, answer: string | undefin
   redriveRejectedStructuredReady();
 }
 
-function openCode2BridgeAttach(nativeSessionId: string, baselineExisting = false): void {
-  if (openCode2BridgeSource?.sessionId === nativeSessionId) return;
-  if (openCode2BridgeSource) openCode2BridgeIngest();
-  openCode2BridgeSource = openCode2TranscriptSource(nativeSessionId);
-  openCode2BridgeOffset = baselineExisting ? currentOpenCode2Offset(openCode2BridgeSource) : -1;
-  log(`OpenCode 2 bridge attached: ${nativeSessionId} offset=${openCode2BridgeOffset}`);
+function openCodeBridgeAttach(nativeSessionId: string, baselineExisting = false): void {
+  if (openCodeBridgeSource?.sessionId === nativeSessionId) return;
+  if (openCodeBridgeSource) openCodeBridgeIngest();
+  openCodeOpeningPrompt = undefined;
+  openCodeBridgeSource = openCode2TranscriptSource(nativeSessionId);
+  const readOffset = structuredBridgeIs('opencode') ? currentOpenCodeOffset : currentOpenCode2Offset;
+  openCodeBridgeOffset = baselineExisting ? readOffset(openCodeBridgeSource) : -1;
+  log(`${structuredBridgeIs('opencode') ? 'OpenCode' : 'OpenCode 2'} bridge attached: ${nativeSessionId} offset=${openCodeBridgeOffset}`);
   codexBridgeStartTimer();
 }
 
-function openCode2BridgeIngest(): void {
-  if (!openCode2BridgeSource) return;
-  const result = drainOpenCode2Session(openCode2BridgeSource, openCode2BridgeOffset);
-  openCode2BridgeOffset = result.newOffset;
+function openCodeBridgeIngest(): void {
+  // API-only turns may pass --prompt without a durable dispatch receipt.
+  if (!openCodeBridgeSource && openCodeOpeningPrompt?.owner) {
+    const { baseline, content, workingDir, botmuxSessionId, owner } = openCodeOpeningPrompt;
+    if (!backend || cliRestartInProgress || !codexBridgeQueue.peek().includes(owner) || owner.passedBySuccessor) {
+      openCodeOpeningPrompt = undefined;
+      return;
+    }
+    const nativeId = findOpenCodeOpeningSession(baseline, content, workingDir, botmuxSessionId);
+    if (nativeId) {
+      openCodeBridgeAttach(nativeId);
+      persistCliSessionId(nativeId);
+    } else {
+      codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), OPENCODE_OPENING_HOLD_MS,
+        turn => turn === owner);
+    }
+  }
+  if (!openCodeBridgeSource) return;
+  const drain = structuredBridgeIs('opencode') ? drainOpenCodeSession : drainOpenCode2Session;
+  const result = drain(openCodeBridgeSource, openCodeBridgeOffset);
+  openCodeBridgeOffset = result.newOffset;
   if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
   codexBridgeQueue.ingest(result.events);
-  if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
-    syncAntigravityBaselineTurnDaemons();
-  }
-  pruneExpiredStructuredHeadsAndEmit('OpenCode 2 ingest');
+  pruneExpiredStructuredHeadsAndEmit('OpenCode ingest');
   if (result.events.some(event => event.kind === 'assistant_final')) {
     emitReadyCodexTurns();
     idleDetector?.fireIdle();
@@ -26423,14 +26462,14 @@ function codexBridgeNotifyCliSessionId(
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
   if (structuredBridgeIs('antigravity')) cliSessionId = cliSessionId.toLowerCase();
   if (!codexBridgeFallbackActive()) return;
-  if (structuredBridgeIs('opencode2')) {
-    if (openCode2BridgeSource && openCode2BridgeSource.sessionId !== cliSessionId) {
-      log(`Keeping current OpenCode 2 bridge ${openCode2BridgeSource.sessionId} — ignoring unverified rebind to ${cliSessionId}`);
-      openCode2BridgeIngest();
+  if (structuredBridgeIs('opencode') || structuredBridgeIs('opencode2')) {
+    if (openCodeBridgeSource && openCodeBridgeSource.sessionId !== cliSessionId) {
+      log(`Keeping current OpenCode bridge ${openCodeBridgeSource.sessionId} — ignoring unverified rebind to ${cliSessionId}`);
+      openCodeBridgeIngest();
       return;
     }
-    openCode2BridgeAttach(cliSessionId);
-    openCode2BridgeIngest();
+    openCodeBridgeAttach(cliSessionId);
+    openCodeBridgeIngest();
     return;
   }
   // A reported (proven) id supersedes any not-yet-owned history candidate.
@@ -27100,8 +27139,8 @@ function codexBridgeIngest(opts: {
     rpcTurnsAwaitingActivation.keys(),
     opts.hydrationOwnerKey,
   )) return false;
-  if (structuredBridgeIs('opencode2')) {
-    openCode2BridgeIngest();
+  if (structuredBridgeIs('opencode') || structuredBridgeIs('opencode2')) {
+    openCodeBridgeIngest();
     return true;
   }
   if (structuredBridgeIs('hermes')) {
@@ -28793,7 +28832,9 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
             shouldFenceRpcEngine = true;
           }
         }
-        if (retiredRpcOwner || turn.dispatchAttempt !== undefined) {
+        const expiredOpening = typeof openCodeOpeningPrompt !== 'undefined' && openCodeOpeningPrompt?.owner === turn;
+        if (expiredOpening) openCodeOpeningPrompt = undefined;
+        if (retiredRpcOwner || turn.dispatchAttempt !== undefined || (expiredOpening && lastInitConfig?.apiOnly)) {
           emitTurnTerminal(
             turn.turnId,
             'ambiguous',
@@ -29500,8 +29541,9 @@ function stopCodexBridge(): void {
   mtrBridgeSource = undefined;
   mtrBridgeOffset = 0;
   mtrBridgeBaselineDone = false;
-  openCode2BridgeSource = undefined;
-  openCode2BridgeOffset = -1;
+  openCodeOpeningPrompt = undefined;
+  openCodeBridgeSource = undefined;
+  openCodeBridgeOffset = -1;
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
   codexBridgeQueue.setLocalTurns(false);
@@ -32751,6 +32793,11 @@ async function handleExactTurnInterrupt(
     traexAutoModelController?.endTurn(turnId);
     for (let i = pendingMessages.length - 1; i >= 0; i--) {
       if (pendingMessages[i]!.turnId === turnId) pendingMessages.splice(i, 1);
+    }
+    if (cliAdapter?.id === 'opencode' && openCodeOpeningPrompt?.owner?.turnId === turnId
+      && openCodeOpeningPrompt.owner.dispatchAttempt === currentBotmuxDispatchAttempt) {
+      openCodeOpeningPrompt = undefined;
+      dropStructuredPendingTurn(turnId, currentBotmuxDispatchAttempt);
     }
     retireDoubaoBridgeTurnOnInterrupt(turnId, currentBotmuxDispatchAttempt);
     if (typeof noteClaudeOpenTurnUserStop === 'function') {
@@ -47622,7 +47669,10 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
-      && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, { sandbox: sandboxMode })) {
+      && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
+        sandbox: sandboxMode,
+        ...openCodeTranscriptEnvironment(process.env, cfg),
+      })) {
     const warnKey = `${cfg.larkAppId}:${cfg.cliId ?? ''}`;
     if (!warnedTranscriptDeliveryDegraded.has(warnKey)) {
       warnedTranscriptDeliveryDegraded.add(warnKey);
@@ -49036,12 +49086,14 @@ async function spawnCliBody(
     // its result authoritative BEFORE deciding whether this launch is fresh.
     effectiveCliSessionId = resolveTraexResumeSessionId(effectiveAdapterSessionId, effectiveCliSessionId);
   }
-  if (effectiveCliId === 'opencode2' && effectiveResume && !willReattachPersistent && !effectiveCliSessionId) {
+  if ((effectiveCliId === 'opencode' || effectiveCliId === 'opencode2') && effectiveResume && !willReattachPersistent && !effectiveCliSessionId) {
     // 在预检、buildArgs 与 bridge 挂接前锁定同一原生目标；持久 pane 重 attach 不改绑既有身份。
-    const resolved = resolveOpenCode2ResumeSessionId(cfg.sessionId, effectiveCliSessionId);
+    const resolved = effectiveCliId === 'opencode'
+      ? latestOpenCodeSessionForBotmuxSession(cfg.sessionId)
+      : resolveOpenCode2ResumeSessionId(cfg.sessionId, effectiveCliSessionId);
     if (resolved) {
       effectiveCliSessionId = resolved;
-      log(`Resolved OpenCode 2 resume target before spawn: ${resolved}`);
+      log(`Resolved ${effectiveCliId} resume target before spawn: ${resolved}`);
     }
     // 候选须先经 tier-1 与真实提交确认。此处不调用 persistCliSessionId：
     // 它会提前设置 inputDeliveryObservedCliSessionId，并把候选 ID 归入当前 turn。
@@ -49380,11 +49432,15 @@ async function spawnCliBody(
   if (cursorOpeningMarker) {
     cursorSpawnDiscovery = { generation: spawnGeneration, sessionId: cfg.sessionId, marker: cursorOpeningMarker };
   }
-  // The nonce counts toward Cursor's argv budget even when it tips an exactly-
-  // sized prompt into the queued transport; both transports are marked below.
-  const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
-    ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
-    : cfg.prompt;
+  // The nonce counts toward Cursor/OpenCode's argv budget even when it tips an
+  // exactly-sized prompt into the queued transport; both transports are marked below.
+  // OpenCode's prepare hook only APPENDS identity, so unlike an @file shrinking
+  // transform it must not bypass the length check merely because it changed text.
+  const openingPromptForArgLimit = cfg.cliId === 'opencode'
+    ? preparedInitialPrompt
+    : cursorOpeningMarker && cfg.prompt
+      ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
+      : cfg.prompt;
   const deferInitialPrompt = shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
@@ -49401,7 +49457,7 @@ async function spawnCliBody(
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
   }) || (effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume === true)
-    || (!promptArgPreparationChanged && shouldDeferInitialPromptForArgLimit({
+    || ((!promptArgPreparationChanged || cfg.cliId === 'opencode') && shouldDeferInitialPromptForArgLimit({
       passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
       prompt: openingPromptForArgLimit,
       maxInitialPromptArgBytes: cliAdapter.maxInitialPromptArgBytes,
@@ -49416,6 +49472,9 @@ async function spawnCliBody(
   }), cursorOpeningMarker);
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
+  openCodeOpeningPrompt = cfg.cliId === 'opencode' && preparedInitialPrompt && !hasDurableInitialPrompt && !effectiveResume
+    ? { baseline: Date.now() - 1, content: preparedInitialPrompt, workingDir: cfg.workingDir, botmuxSessionId: cfg.sessionId }
+    : undefined;
   lastSpawnQueuedInitialPrompt = initialPromptDelivery.queuedContent;
   lastSpawnQueuedInitialPromptLogicalContent = initialPromptDelivery.logicalContent;
   // Argv-baked first prompt tracking (PR #633 P2 / second-round review):
@@ -54573,8 +54632,8 @@ async function spawnCliBody(
     }
   }
   const spawnBridge = bridgeSpecFor(cfg.cliId)?.spawn;
-  if (cfg.cliId === 'opencode2' && codexBridgeFallbackActive()) {
-    if (effectiveResume && effectiveCliSessionId) openCode2BridgeAttach(effectiveCliSessionId, true);
+  if ((cfg.cliId === 'opencode' || cfg.cliId === 'opencode2') && codexBridgeFallbackActive()) {
+    if (effectiveResume && effectiveCliSessionId) openCodeBridgeAttach(effectiveCliSessionId, true);
     codexBridgeStartTimer();
   } else if (cfg.cliId === 'hermes') {
     hermesBridgeAttach(effectiveResume ? 'baseline-existing' : 'fresh-empty');
@@ -62719,16 +62778,28 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             spawnMarker: currentSpawnMarker,
             backendType: effectiveBackendType,
           });
+          // OpenCode's per-spawn attempt marker is likewise part of the actual
+          // --prompt bytes. Keep the logical user prompt for display, but let the
+          // bridge's whole-input proof match the physical argv text.
+          const argvSubmittedMessage = msg.cliId === 'opencode'
+            ? lastSpawnStructuredArgvPrompt ?? argvMarkInput.submittedMessage
+            : argvMarkInput.submittedMessage;
           argvBridgeTurnId = codexBridgeMarkPendingTurn(
             effectiveInitialPrompt,
             preArgvTurnId,
             msg.dispatchAttempt,
             argvEvidenceStartedAtMs,
             undefined,
-            argvMarkInput.submittedMessage,
+            argvSubmittedMessage,
             argvMarkInput.cursorInputMarker,
           );
-          if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
+          if (argvBridgeTurnId) {
+            codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
+            if (openCodeOpeningPrompt) {
+              openCodeOpeningPrompt.owner = codexBridgeQueue.peek().find(turn =>
+                turn.turnId === argvBridgeTurnId && turn.dispatchAttempt === msg.dispatchAttempt);
+            }
+          }
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):
         //  - paste (no engine): normal queue.
@@ -63004,7 +63075,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
               && !!argvBackend;
             const finalizeArgvSubmission = (cliSessionId?: string) => {
               if (!argvIsCurrent()) return;
-              if (cliSessionId) persistCliSessionId(cliSessionId);
+              if (cliSessionId) {
+                persistCliSessionId(cliSessionId);
+                if (msg.cliId === 'opencode' && codexBridgeFallbackActive()) codexBridgeNotifyCliSessionId(cliSessionId);
+              }
               if (msg.turnId && workerSessionEventScope?.canSubmit(msg.turnId, msg.dispatchAttempt, msg.sessionCommand?.execution)) {
                 const scopeBinding = workerSessionEventScope.currentBinding();
                 if (scopeBinding) {

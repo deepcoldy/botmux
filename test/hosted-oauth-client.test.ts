@@ -7,9 +7,11 @@ import {
   createHostedOAuthTransport,
   syncHostedOAuthTransport,
   syncHostedOAuthTransports,
+  classifyHostedOAuthSyncError,
   __testOnly_resetHostedOAuthClient,
   type HostedOAuthConfig,
 } from '../src/im/lark/hosted/hosted-oauth-client.js';
+import { logger } from '../src/utils/logger.js';
 import {
   hostedOAuthAppMarked,
   hostedOAuthTransportFor,
@@ -203,7 +205,7 @@ describe('hosted OAuth platform client', () => {
     expect(oauthRequests()).toHaveLength(before);
   });
 
-  it('turns the 501 device-flow boundary into an actionable /login error', async () => {
+  it('falls back to authorization_code when the hosted boundary rejects device flow', async () => {
     const transport = client();
     setHostedOAuthTransport(HOSTED_APP_ID, transport);
     stack!.controls.oauthResponder = () => ({
@@ -211,17 +213,17 @@ describe('hosted OAuth platform client', () => {
       headers: { 'x-botmux-proxy-error': 'device_flow_unsupported' },
       body: { error: 'device_flow_unsupported', error_description: 'use authorization_code' },
     });
-    const failure = await requestUserAuthorization(
+    const authorization = await requestUserAuthorization(
       HOSTED_APP_ID, MACHINE_SECRET_CANARY, 'feishu', [], 'ou_hosted_oauth', () => true,
-    ).catch(error => error);
-    expect(failure).toBeInstanceOf(HostedDeviceFlowUnsupportedError);
-    expect(failure.message).toContain('设备授权');
-    expect(failure.message).toContain('/login');
-    expect(failure.message).not.toContain(MACHINE_SECRET_CANARY);
+    );
+    expect(authorization.flow).toBe('authorization_code');
+    expect(new URL(authorization.authUrl).searchParams.get('response_type')).toBe('code');
+    expect(authorization.state).toMatch(/^[a-f0-9]{64}$/);
     expect(oauthRequests()).toHaveLength(1);
     expect(JSON.parse(oauthRequests()[0]!.bodyText!)).toEqual({
       scopes: ['im:message:readonly', 'offline_access'],
     });
+    expect(JSON.stringify(oauthRequests())).not.toContain(MACHINE_SECRET_CANARY);
   });
 
   it('exchanges H5 identity through hosted OAuth despite a residual secret, then fails closed on unbind', async () => {
@@ -557,5 +559,67 @@ describe('hosted OAuth registration lifecycle', () => {
     expect(oauthRequests()).toHaveLength(0);
     expect(fetcher).not.toHaveBeenCalled();
     expect(existsSync(join(homedir(), '.botmux', 'data', `user-token-${HOSTED_APP_ID}-${user}.json`))).toBe(false);
+  });
+});
+
+describe('hosted OAuth sync failure diagnostics', () => {
+  it('classifies sync failures into safe reasons without raw error text', () => {
+    expect(classifyHostedOAuthSyncError(
+      new Error('Hosted credentialRef or in-memory credentialProvider is required'),
+    )).toBe('credential_ref_missing');
+    expect(classifyHostedOAuthSyncError(
+      new Error('hosted credential file is missing, unreadable, not a regular 0600 file, or has invalid JSON/fields'),
+    )).toBe('credential_file_not_ready');
+    expect(classifyHostedOAuthSyncError(
+      new Error('Hosted platformUrl allows loopback HTTP only in explicit test environments'),
+    )).toBe('platform_url_loopback_forbidden');
+    expect(classifyHostedOAuthSyncError(
+      new Error('OpenAPI base URL must use HTTPS (HTTP is allowed only for loopback hosts)'),
+    )).toBe('platform_url_invalid');
+    expect(classifyHostedOAuthSyncError(new Error('unexpected provider detail hbt=super-secret')))
+      .toBe('transport_init_failed');
+  });
+
+  it('logs appId + credential_ref_missing when no credentialRef is configured', () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const result = syncHostedOAuthTransport({
+      larkAppId: 'app-diag-missing',
+      larkTransport: { mode: 'hosted', platformUrl: stack!.edgeBase },
+    });
+    expect(result).toBeNull();
+    expect(warn).toHaveBeenCalledOnce();
+    const line = String(warn.mock.calls[0]![0]);
+    expect(line).toContain('app=app-diag-missing');
+    expect(line).toContain('reason=credential_ref_missing');
+  });
+
+  it('logs credential_file_not_ready for a damaged file and never leaks its secret contents', () => {
+    const canary = 'hbt_CANARY_do_not_leak_xyz';
+    const path = join(root, 'damaged-credential.json');
+    writeFileSync(path, `${JSON.stringify({ hbt: canary, hostedBotId: HOSTED_BOT_ID })}{broken`, { mode: 0o600 });
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const result = syncHostedOAuthTransport({
+      larkAppId: HOSTED_APP_ID,
+      larkTransport: {
+        mode: 'hosted', platformUrl: stack!.edgeBase, credentialRef: path, hostedBotId: HOSTED_BOT_ID,
+      },
+    });
+    expect(result).toBeNull();
+    const lines = warn.mock.calls.map(call => call.map(String).join(' ')).join('\n');
+    expect(lines).toContain('reason=credential_file_not_ready');
+    expect(lines).not.toContain(canary);
+    expect(lines).not.toContain(HOSTED_HBT);
+  });
+
+  it('logs platform_url_invalid for a non-HTTPS non-loopback platform URL', () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const result = syncHostedOAuthTransport({
+      larkAppId: 'app-diag-url',
+      larkTransport: {
+        mode: 'hosted', platformUrl: 'http://platform.example.test', credentialRef: credentialFile(),
+      },
+    });
+    expect(result).toBeNull();
+    expect(String(warn.mock.calls[0]![0])).toContain('reason=platform_url_invalid');
   });
 });

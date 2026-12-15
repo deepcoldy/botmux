@@ -8,6 +8,8 @@ import { collectImprovementEvidence } from '../src/services/oncall-improvement/c
 import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { BoundLarkUserCredential } from '../src/core/lark-tool-platform-credential.js';
+import * as platformAuthorization from '../src/core/platform-authorization-request.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { withFileLock } from '../src/utils/file-lock.js';
 
 const appId = 'cli_fixture';
@@ -153,6 +155,49 @@ it('does not offer owner OAuth for a bound-only draft', async () => {
     expect(result).not.toHaveProperty('authUrl');
   } finally {
     runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('falls back to the Bot app for an auto draft when the platform rejects a required scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-draft-scope-fallback-'));
+  const rejectedScope = 'im:chat:read';
+  const ask = vi.spyOn(platformAuthorization, 'askPlatformToAuthorize').mockResolvedValue({
+    kind: 'scope_not_enabled', notEnabledScopes: [rejectedScope],
+  });
+  const runtime = createOncallImprovementRuntime(appId, dir, {
+    bot: () => ({ ...bot, defaultOncall: { enabled: true, workingDir: dir },
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user'], credentialSource: 'auto' }) }),
+    owner: () => owner, groups: () => [], sessions: () => [], now: () => 10,
+    credential: async () => ({ readiness: { state: 'no_oncall_groups', source: 'platform', checkedAt: 10,
+      authorizeUrl: 'https://platform.example.test/credentials' } }),
+    diagnostics: async () => ({
+      appPermissions: { status: 'granted', scopes: [] },
+      userPermissions: { status: 'granted', scopes: [rejectedScope] },
+      redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+      publication: { status: 'published' },
+    }),
+    collect: async () => ({ coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [] }),
+    analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  });
+  try {
+    // expansion draft requests im:chat:read + offline_access under the merged policy
+    const result = await runtime.authorizeDraft(expanded);
+    if (!('authUrl' in result) || !result.authUrl) throw new Error('Expected local Bot OAuth');
+    const url = new URL(result.authUrl);
+    expect(url.searchParams.get('client_id')).toBe(appId);
+    const urlScopes = url.searchParams.get('scope')!.split(' ');
+    expect(urlScopes).toContain(rejectedScope);
+    expect(urlScopes).toContain('offline_access');
+    // The oncall draft uses the minimal-scope contract (includeDefaultScopes:false);
+    // the broad default message scope must not leak back into the fallback URL.
+    expect(urlScopes).not.toContain('im:message:readonly');
+    expect(ask).toHaveBeenCalledOnce();
+    expect(ask.mock.calls[0]?.[0]?.scopes).toEqual(expect.arrayContaining([rejectedScope]));
+    expect(result).not.toHaveProperty('delivery');
+  } finally {
+    runtime.stop();
+    ask.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
 });

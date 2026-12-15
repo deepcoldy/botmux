@@ -236,6 +236,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */

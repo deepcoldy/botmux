@@ -1538,11 +1538,11 @@ function replyDeliveryFor(
   cliId?: string,
   promptInjection?: PromptInjection,
   sessionSandbox?: Session['sandbox'],
+  sessionEnv?: { env?: Record<string, string>; envUnset?: readonly string[] },
 ): ReplyDelivery {
   if (!larkAppId || !cliId) return 'send';
   try {
-    return effectiveReplyDelivery(larkAppId, cliId, promptInjection,
-      sessionSandbox !== undefined ? { sessionSandbox } : undefined);
+    return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
 }
 
@@ -1579,6 +1579,17 @@ function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: st
  *  回退 live+env 解析口径；不能让 poisoned store 把续轮信封构造整个抛掉）。 */
 function frozenSessionSandbox(sessionId: string): Session['sandbox'] | undefined {
   try { return sessionStore.getSession(sessionId)?.sandbox; } catch { return undefined; }
+}
+
+/** Environment overlay frozen in the live worker init. Session rows do not carry
+ * this launch snapshot; use the same active-session registry as other runtime
+ * prompt facts. A missing worker/legacy init falls back to the live resolver. */
+function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; envUnset?: readonly string[] } | undefined {
+  try {
+    const registry = getActiveSessionsRegistry();
+    const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
+    return ds?.initConfig ? { env: ds.initConfig.env, envUnset: ds.initConfig.envUnset } : undefined;
+  } catch { return undefined; }
 }
 
 /** All public builders share the durable session policy, including callers
@@ -2493,7 +2504,7 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -3260,7 +3271,7 @@ function buildFollowUpCliInputUnmarked(
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
-    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId)),
+    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)),
     locale: opts.locale,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts.larkAppId, opts.locale);

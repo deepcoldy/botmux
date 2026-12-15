@@ -157,6 +157,63 @@ function TracePromptSettings(props: Props) {
   </details>;
 }
 
+type FollowupSettings = NonNullable<Settings['traceThreadFollowup']>;
+
+function useFollowupForm(raw: FollowupSettings | undefined) {
+  const [enabled, setEnabled] = useState(raw?.enabled === true);
+  const [delay, setDelay] = useState(String(raw?.delayHours ?? 24));
+  const [messages, setMessages] = useState(String(raw?.maxMessages ?? 50));
+  // Hand-edited byte limits need not be whole KiB. Keep the exact value
+  // when saving another field, even within the same follow-up settings.
+  const initialKib = (raw?.maxBytes ?? 128 * 1024) / 1024;
+  const [kib, setKib] = useState(String(initialKib));
+  const dirty = enabled !== (raw?.enabled === true)
+    || (enabled && (Number(delay) !== (raw?.delayHours ?? 24)
+      || Number(messages) !== (raw?.maxMessages ?? 50)
+      || Number(kib) !== initialKib));
+  function payload(): FollowupSettings | { enabled: false } | undefined | 'invalid' {
+    if (!dirty) return undefined;
+    if (!enabled) return { enabled: false };
+    const delayHours = Number(delay);
+    const maxMessages = Number(messages);
+    const maxKib = Number(kib);
+    if (!Number.isInteger(delayHours) || delayHours < 1 || delayHours > 72
+      || !Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > 200
+      || (maxKib !== initialKib && !Number.isInteger(maxKib)) || maxKib < 1 || maxKib > 1024) return 'invalid';
+    return { enabled: true, delayHours, maxMessages, maxBytes: maxKib * 1024 };
+  }
+  const kibStep = Number(kib) === initialKib && !Number.isInteger(initialKib) ? 'any' : 1;
+  return { enabled, setEnabled, delay, setDelay, messages, setMessages, kib, setKib, kibStep, dirty, payload };
+}
+
+type FollowupForm = ReturnType<typeof useFollowupForm>;
+
+function FollowupBlock({ prefix, titleKey, helpKey, form, busy }: {
+  prefix: string; titleKey: string; helpKey: string; form: FollowupForm; busy: boolean;
+}) {
+  const tr = useT();
+  return <>
+    <label className="toggle-row" data-input={`${prefix}Row`}>
+      <input type="checkbox" data-input={`${prefix}Enabled`} checked={form.enabled} disabled={busy}
+        onChange={event => form.setEnabled(event.currentTarget.checked)} />
+      <span className="switch" aria-hidden="true" />
+      <span className="toggle-tx"><strong>{tr(titleKey)}</strong>
+        <small>{tr(helpKey)}</small></span>
+    </label>
+    {form.enabled && <div className="oc-followup" data-input={`${prefix}Fields`}>
+      <label><span>{tr('ocTrace.followup.delay')}</span>
+        <input type="number" data-input={`${prefix}Delay`} min={1} max={72} step={1} value={form.delay}
+          disabled={busy} onChange={event => form.setDelay(event.target.value)} /></label>
+      <label><span>{tr('ocTrace.followup.messages')}</span>
+        <input type="number" data-input={`${prefix}Messages`} min={1} max={200} step={1} value={form.messages}
+          disabled={busy} onChange={event => form.setMessages(event.target.value)} /></label>
+      <label><span>{tr('ocTrace.followup.bytes')}</span>
+        <input type="number" data-input={`${prefix}Kib`} min={1} max={1024} step={form.kibStep} value={form.kib}
+          disabled={busy} onChange={event => form.setKib(event.target.value)} /></label>
+    </div>}
+  </>;
+}
+
 export function TraceSettings(props: Props & { usage?: TraceList; saved(value: Settings): void }) {
   const tr = useT();
   const { bot } = props;
@@ -167,18 +224,30 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(settings.workingDir || ''));
   const [bytedcli, setBytedcli] = useState(settings.traceBytedcli === true);
   const [days, setDays] = useState(settings.traceRetentionDays || 0);
+  const threadFf = useFollowupForm(settings.traceThreadFollowup);
+  const chatFf = useFollowupForm(settings.traceChatFollowup);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
-    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0);
+    (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
+    || (enabled && ffDirty);
   async function save() {
     if (busy || (enabled && !dir.trim())) return;
     if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
+    const threadPayload = threadFf.payload();
+    const chatPayload = chatFf.payload();
+    if (threadPayload === 'invalid' || chatPayload === 'invalid') {
+      setNotice(tr('ocTrace.followup.invalid'));
+      return;
+    }
     setBusy(true);
     setNotice('');
     try {
       const { ok, body } = await write('PUT', endpoint(bot), {
         ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
+        ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
+        ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
         traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
       });
       if (!ok || !body?.ok || !body.defaultOncall) {
@@ -223,6 +292,10 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         {data && <small>{tr('ocTrace.usage')} {data.sizePartial ? '≥ ' : ''}{formatBytes(data.bytes)}</small>}
       </div>
       {days > 0 && <small>{tr('ocTrace.expiry', { days })}</small>}
+      <FollowupBlock prefix="traceThreadFollowup" titleKey="ocTrace.followup.threadTitle"
+        helpKey="ocTrace.followup.threadHelp" form={threadFf} busy={busy} />
+      <FollowupBlock prefix="traceChatFollowup" titleKey="ocTrace.followup.chatTitle"
+        helpKey="ocTrace.followup.chatHelp" form={chatFf} busy={busy} />
     </>}
     {changed && <div className="oc-actions">
       <span role="alert">{notice}</span>

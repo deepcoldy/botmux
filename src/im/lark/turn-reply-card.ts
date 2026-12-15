@@ -2,6 +2,7 @@ import type { BotConfig } from '../../bot-registry.js';
 import type { CotEntry } from '../../types.js';
 import { t } from '../../i18n/index.js';
 import { subjectFromArgsString } from '../../services/cot-subject.js';
+import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
 import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import {
   collapseThinkingActivity, replyCardAskSnapshotMatches, replyCardIsTerminal,
@@ -57,11 +58,22 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
   return [...tools.values()];
 }
 
-/** Only text already emitted by the CLI is available here (often a summary). */
-export function publicReplyCardActivity(entries: readonly CotEntry[]): ReplyCardActivity[] {
-  return entries.flatMap((entry, index): ReplyCardActivity[] => entry.kind === 'thinking' || entry.kind === 'text'
-    ? [{ kind: 'thinking', id: `thinking:${index}`, text: entry.text }]
-    : entry.kind === 'tool_call' ? [{ kind: 'tool', id: entry.id }] : []);
+/** Only text already emitted by the CLI is available here (often a summary).
+ *  When `showThinking` is false, internal `thinking` entries are omitted while
+ *  mid-turn assistant narration (`text`) and tool nodes remain visible. */
+export function publicReplyCardActivity(entries: readonly CotEntry[], showThinking = true, stripSentinels = true): ReplyCardActivity[] {
+  return entries.flatMap((entry, index): ReplyCardActivity[] => {
+    if (entry.kind === 'thinking') {
+      return showThinking ? [{ kind: 'thinking', id: `thinking:${index}`, text: entry.text }] : [];
+    }
+    if (entry.kind === 'text') {
+      const cleaned = stripSentinels
+        ? stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(entry.text))
+        : stripTrailingOaiMemoryCitation(entry.text);
+      return cleaned.trim().length > 0 ? [{ kind: 'thinking', id: `thinking:${index}`, text: cleaned }] : [];
+    }
+    return entry.kind === 'tool_call' ? [{ kind: 'tool', id: entry.id }] : [];
+  });
 }
 
 function bounded(text: string, bytes: number, measure = (value: string) => Buffer.byteLength(value, 'utf8')): string {

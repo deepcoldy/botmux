@@ -1530,6 +1530,35 @@ export function clearSessionIdentity(
   } catch { /* best-effort: absence is the desired state */ }
 }
 
+/** Capture the exact identity body an asynchronous publication may later retire. */
+export function readSessionIdentityBodyForInvalidation(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+): string | undefined {
+  if (model === 'proven') return recallProvenIdentityContent(sessionDataDir, sessionId, turnId ?? '', tool);
+  try { return readFileSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), 'utf8'); }
+  catch { return undefined; }
+}
+
+/** Clear only if no newer publication replaced the captured body. The read and
+ * delete are synchronous, so another async publication cannot interleave here. */
+export function clearSessionIdentityIfUnchanged(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+  expectedBody: string | undefined,
+): boolean {
+  const current = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, model);
+  if (current !== expectedBody) return false;
+  clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, model);
+  return true;
+}
+
 /** Drop every identity for a session (teardown). Proven contents are memory
  *  only; single-snapshot files and any on-disk leftovers from an older layout
  *  are removed as well. */

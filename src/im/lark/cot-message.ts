@@ -14,20 +14,26 @@
  *      sessionReply's reply-target routing — thread targets create with
  *      `origin_message_id` + `reply_in_thread` so the bubble lands INSIDE the
  *      topic, see {@link cotPlacement}) → `{cot_id, message_id}` → push
- *      RUN_STARTED + REASONING_START prologue.
+ *      RUN_STARTED prologue.
  *   2. Subsequent updates → PUT AG-UI events. The worker sends the FULL
- *      cumulative ENTRY LIST (thinking paragraphs + tool calls/results in
- *      transcript order, append-only); this module pushes each unseen entry
- *      as its own node — thinking AND interim assistant narration as reasoning
- *      messages (START/CONTENT/END with a distinct messageId; a turn that
- *      starts straight into tooling gets one placeholder node first, see
- *      {@link thinkingPlaceholderEvents}), tool calls as TOOL_CALL_START/ARGS/END,
- *      tool output as TOOL_CALL_RESULT. The client does not render
- *      TOOL_CALL_ARGS (verified by live A/B: sending full args and sending
- *      none render identically), so the command line / file path travels in
- *      TOOL_CALL_START.title — see {@link toolTitleSubject}. Single
- *      in-flight PUT per session, latest-wins.
- *   3. Successful `turn_terminal` → final PUT: REASONING_END / RUN_FINISHED.
+ *      cumulative ENTRY LIST (thinking paragraphs, mid-turn narration, and
+ *      tool calls/results in transcript order, append-only); this module
+ *      pushes each unseen entry as its own node — internal `thinking` as
+ *      folded reasoning messages (REASONING_START + REASONING_MESSAGE_*),
+ *      mid-turn assistant narration (`text`) as top-level exposed assistant
+ *      text messages (TEXT_MESSAGE_* — closing any open reasoning span first
+ *      so narration surfaces outside the thinking fold), tool calls as
+ *      TOOL_CALL_START/ARGS/END (with parentMessageId pointing to the latest
+ *      text or reasoning node; when thinking is enabled and a turn starts
+ *      straight into tooling, one placeholder reasoning node is inserted
+ *      first, see {@link thinkingPlaceholderEvents}), and tool output as
+ *      TOOL_CALL_RESULT. The client does not render TOOL_CALL_ARGS (verified
+ *      by live A/B: sending full args and sending none render identically),
+ *      so the command line / file path travels in TOOL_CALL_START.title —
+ *      see {@link toolTitleSubject}. Single in-flight PUT per session,
+ *      latest-wins.
+ *   3. Successful `turn_terminal` → final PUT: closing REASONING_END (when a
+ *      reasoning span is open) / RUN_FINISHED.
  *      RUN_FINISHED auto-completes as Completed, including status=interrupted
  *      with matching thread/run IDs (verified against the live endpoint).
  *      Failed, cancelled, ambiguous and non-resumable disconnected streams use
@@ -46,6 +52,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
+import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
 import { isSilentMessageListenerSession } from '../../core/message-listener-silence.js';
@@ -64,6 +71,10 @@ import type { DaemonSession } from '../../core/types.js';
 
 /** Bounds every CoT HTTP call so a hung endpoint can't pin the pump. */
 const COT_REQUEST_TIMEOUT_MS = 15_000;
+/** Feishu `PUT /open-apis/im/v1/message_cot` caps each serialized event.content
+ *  at 4096 bytes/chars. Chunk long deltas safely below that ceiling so large
+ *  narration or thinking blocks never fail the turn with event-too-long. */
+const COT_EVENT_CONTENT_MAX_BYTES = 3_600;
 
 interface CotEvent {
   event_type: string;
@@ -76,7 +87,8 @@ interface CotEvent {
 function prepareCotEvents(events: CotEvent[], appId: string, workingDir?: string): CotEvent[] {
   const context = localAddressContextForBot(appId, workingDir);
   return events.map(event => {
-    const field = event.event_type === 'REASONING_MESSAGE_CONTENT' ? 'delta'
+    const field = event.event_type === 'REASONING_MESSAGE_CONTENT'
+      || event.event_type === 'TEXT_MESSAGE_CONTENT' ? 'delta'
       : event.event_type === 'TOOL_CALL_START' ? 'title'
         : event.event_type === 'TOOL_CALL_RESULT' ? 'content' : undefined;
     if (!field) return event;
@@ -103,8 +115,12 @@ interface CotState {
   sentCount: number;
   /** Latest full cumulative entry list awaiting push (latest-wins). */
   pendingEntries?: CotEntry[];
-  /** messageId of the most recent reasoning node — parent for tool calls. */
+  /** messageId of the most recent reasoning node (used by interrupted notice IDs). */
   lastReasoningId?: string;
+  /** messageId of the most recent text or reasoning node — parent for tool calls. */
+  lastParentId?: string;
+  /** messageId of the currently open REASONING_START span, if any. */
+  reasoningOpenId?: string;
   /** toolCallId → highlight language, resolved when the CALL is seen (a
    *  tool_result entry has no tool name) and consumed by its result. */
   resultLanguages?: Map<string, string>;
@@ -275,6 +291,8 @@ function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
       ...(state.recovery ? { nativeSessionId: state.recovery.nativeSessionId, targetKey: state.recovery.targetKey } : {}),
       prologueStarted: state.prologueStarted === true,
       lastReasoningId: state.lastReasoningId,
+      lastParentId: state.lastParentId,
+      reasoningOpenId: state.reasoningOpenId ?? null,
       resultLanguages: [...(state.resultLanguages ?? [])],
       retiredKeys: retiredKeys.get(ds) ?? [],
       ...(state.finishStatus ? { finishStatus: state.finishStatus } : {}),
@@ -447,11 +465,16 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: { turnId: string
 }
 
 function recoveredCotState(rec: any): CotState {
+  const lastReasoningId = typeof rec.lastReasoningId === 'string' && rec.lastReasoningId.length > 0 ? rec.lastReasoningId : undefined;
+  const lastParentId = typeof rec.lastParentId === 'string' && rec.lastParentId.length > 0 ? rec.lastParentId : lastReasoningId;
+  const reasoningOpenId = markerReasoningOpenId(rec);
   return {
     turnKey: rec.turnKey, turnId: rec.turnId, cotId: rec.cotId, messageId: rec.messageId,
     disabled: false, settled: false, sentCount: 0, pumping: false, nodeOffset: rec.nextNodeIndex,
     prologueStarted: rec.prologueStarted === true,
-    lastReasoningId: typeof rec.lastReasoningId === 'string' ? rec.lastReasoningId : undefined,
+    lastReasoningId,
+    lastParentId,
+    reasoningOpenId,
     resultLanguages: new Map(Array.isArray(rec.resultLanguages) ? rec.resultLanguages : []),
     recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
       nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
@@ -540,6 +563,7 @@ export async function sweepOrphanCotMessages(
         larkAppId?: string; cotId?: string; messageId?: string; version?: number;
         resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; finishStatus?: string;
         createPending?: boolean; nativeSessionId?: string; targetKey?: string;
+        prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
       };
       parsedMarker = true;
       if (rec.createPending) continue; // unresolved POST: never create/complete speculatively
@@ -567,13 +591,19 @@ export async function sweepOrphanCotMessages(
               const { assertMessageWriteAllowed } = await import('./client.js');
               await assertMessageWriteAllowed(rec.larkAppId, rec.messageId);
             }
+            const orphanLastReasoningId = typeof rec.lastReasoningId === 'string' && rec.lastReasoningId.length > 0
+              ? rec.lastReasoningId
+              : undefined;
             const noticeResponse = await c.request({
               method: 'PUT',
               url: '/open-apis/im/v1/message_cot',
               data: {
                 cot_id: rec.cotId,
                 message_id: rec.messageId,
-                events: prepareCotEvents(interruptedNoticeEvents(rec.larkAppId), rec.larkAppId),
+                events: prepareCotEvents(
+                  bracketedInterruptedNoticeEvents(rec.larkAppId, markerReasoningOpenId(rec), orphanLastReasoningId),
+                  rec.larkAppId,
+                ),
               },
               timeout: COT_REQUEST_TIMEOUT_MS,
             } as any);
@@ -693,8 +723,75 @@ export function cotToolResultEnabled(ds: DaemonSession): boolean {
   }
 }
 
+/** 思考气泡是否显示内部 thinking 段落：bot 级 `cotShowThinking`，默认 ON，
+ *  只有显式 false 隐藏。关闭时跳过 `thinking` 节点且不插入占位 reasoning，
+ *  同时保留中间旁白（`text`）与工具调用/结果；每个 entry 现场读注册表，改配置即生效。 */
+export function cotThinkingEnabled(ds: DaemonSession): boolean {
+  try {
+    return getBot(ds.larkAppId).config.cotShowThinking !== false;
+  } catch {
+    return true;
+  }
+}
+
+function shouldStripCotSentinels(ds: Pick<DaemonSession, 'session'> & Partial<Pick<DaemonSession, 'initConfig'>>): boolean {
+  return !ds.session.adoptedFrom && !ds.initConfig?.adoptMode;
+}
+
+/** Strip internal bridge sentinel lines (`BOTMUX_NOTHING_TO_SEND` / legacy
+ *  `BOTMUX_NO_REPLY`) and trailing memory-citation envelopes from mid-turn
+ *  narration before rendering so control tokens never leak into exposed CoT
+ *  `TEXT_MESSAGE_*` nodes. In adopt mode the model is unaware of botmux, so
+ *  literal tokens are preserved to stay consistent with the reply card. */
+export function sanitizeCotText(text: string, stripSentinels = true): string {
+  const withoutCitation = stripTrailingOaiMemoryCitation(text);
+  const cleaned = stripSentinels ? stripTrailingBridgeSentinelLine(withoutCitation) : withoutCitation;
+  return cleaned.trim().length > 0 ? cleaned : '';
+}
+
+function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, stripSentinels = true): boolean {
+  return entries.some(entry => {
+    if (entry.kind === 'thinking') return showThinking;
+    if (entry.kind === 'text') return sanitizeCotText(entry.text, stripSentinels).length > 0;
+    return true;
+  });
+}
+
 function ev(eventType: string, content: unknown): CotEvent {
   return { event_type: eventType, content: JSON.stringify(content), timestamp: Date.now() };
+}
+
+/** Split a delta string into one or more *_CONTENT events so every serialized
+ *  event payload stays under Feishu's 4096-byte single-event ceiling without
+ *  splitting surrogate pairs. Normal entries fit in one event unchanged. */
+function contentDeltaEvents(
+  eventType: 'REASONING_MESSAGE_CONTENT' | 'TEXT_MESSAGE_CONTENT',
+  messageId: string,
+  text: string,
+): CotEvent[] {
+  const whole = JSON.stringify({ messageId, delta: text });
+  if (Buffer.byteLength(whole, 'utf8') <= COT_EVENT_CONTENT_MAX_BYTES) {
+    return [{ event_type: eventType, content: whole, timestamp: Date.now() }];
+  }
+  const baseBytes = Buffer.byteLength(JSON.stringify({ messageId, delta: '' }), 'utf8');
+  const budget = Math.max(64, COT_EVENT_CONTENT_MAX_BYTES - baseBytes);
+  const events: CotEvent[] = [];
+  let chunk = '';
+  let chunkBytes = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
+    if (chunk.length > 0 && chunkBytes + chBytes > budget) {
+      events.push(ev(eventType, { messageId, delta: chunk }));
+      chunk = '';
+      chunkBytes = 0;
+    }
+    chunk += ch;
+    chunkBytes += chBytes;
+  }
+  if (chunk.length > 0) {
+    events.push(ev(eventType, { messageId, delta: chunk }));
+  }
+  return events;
 }
 
 /**
@@ -722,6 +819,44 @@ function interruptedNoticeEvents(
     ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
     ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t(noticeKey, {}, localeForBot(larkAppId)) }),
     ev('REASONING_MESSAGE_END', { messageId: mid }),
+  ];
+}
+
+/** Backwards-compatible recovery of whether a marker's reasoning span was open:
+ *  - explicit non-empty string → that span is open
+ *  - explicit null → span is closed
+ *  - absent (pre-change marker) → old prologues opened reasoning right after RUN_STARTED */
+function markerReasoningOpenId(rec: {
+  reasoningOpenId?: unknown;
+  prologueStarted?: unknown;
+  lastReasoningId?: unknown;
+  turnId?: unknown;
+}): string | undefined {
+  if (typeof rec.reasoningOpenId === 'string' && rec.reasoningOpenId.length > 0) {
+    return rec.reasoningOpenId;
+  }
+  if (rec.reasoningOpenId === null) return undefined;
+  const lastReasoningId = typeof rec.lastReasoningId === 'string' && rec.lastReasoningId.length > 0
+    ? rec.lastReasoningId
+    : undefined;
+  if (rec.prologueStarted === true || lastReasoningId) {
+    return lastReasoningId ?? (typeof rec.turnId === 'string' && rec.turnId ? `reasoning-${rec.turnId}-1` : 'reasoning-orphan');
+  }
+  return undefined;
+}
+
+/** Emit an interrupted notice inside a balanced REASONING_START / REASONING_END span. */
+function bracketedInterruptedNoticeEvents(
+  larkAppId: string,
+  reasoningOpenId: string | undefined,
+  lastReasoningId?: string,
+  noticeKey: 'cot.interrupted' | 'cot.worker_disconnected' = 'cot.interrupted',
+): CotEvent[] {
+  const openId = reasoningOpenId ?? `reasoning-interrupted-${lastReasoningId ?? 'orphan'}`;
+  return [
+    ...(!reasoningOpenId ? [ev('REASONING_START', { messageId: openId })] : []),
+    ...interruptedNoticeEvents(larkAppId, lastReasoningId, noticeKey),
+    ev('REASONING_END', { messageId: openId }),
   ];
 }
 
@@ -890,9 +1025,14 @@ async function completeAndClear(ds: DaemonSession, state: CotState, reason: 'don
   }
 }
 
-/** One reasoning message (= one rendered node) per thinking entry. */
+/** One reasoning message (= one folded node) per thinking entry. */
 function reasoningId(state: CotState, index: number): string {
   return `reasoning-${state.turnId}-${(state.nodeOffset ?? 0) + index + 1}`;
+}
+
+/** One assistant text message (= one exposed node) per mid-turn narration entry. */
+function textId(state: CotState, index: number): string {
+  return `text-${state.turnId}-${(state.nodeOffset ?? 0) + index + 1}`;
 }
 
 /** Built-in Feishu CoT icon + i18n label key for a CLI tool name. The label
@@ -984,52 +1124,98 @@ function resultLanguage(toolName: string | undefined, subject: string | undefine
 }
 
 /**
- * The bubble's opening node for a turn that starts straight into tooling.
+ * The bubble's opening node for a turn that starts straight into tooling
+ * (when thinking display is enabled).
  *
  * Extended thinking is OFF by default on Claude Code, so a plain turn ships
- * no `thinking` block at all — its first entry is a tool_call. That left the
- * bubble with two defects at once: nothing readable at the head (just a row
- * of tool nodes), and no reasoning node for those nodes to hang under, since
- * `parentMessageId` is only attached when `lastReasoningId` is set. One
- * placeholder reasoning node fixes both.
+ * no `thinking` block at all — its first entry can be a tool_call. When no
+ * real thinking or narration node has opened yet, one placeholder reasoning
+ * node gives the bubble a readable opening and a parent for the tools.
  *
- * Inserted at most once per turn — `lastReasoningId` being unset IS the
- * "this turn has produced no reasoning node yet" test, so a turn whose real
- * thinking or narration arrives first never sees it. It claims index 0's id,
- * which is free in exactly that case (no entry-0 reasoning node exists) and
- * is the same id the prologue's REASONING_START opened the section with.
+ * Inserted at most once per turn — `lastParentId` being unset IS the
+ * "this turn has produced no text or reasoning node yet" test, so a turn whose
+ * real thinking or narration arrives first never sees it. When `cotShowThinking`
+ * is off, no placeholder reasoning node is emitted so hidden-thinking mode
+ * stays strictly free of synthetic reasoning nodes.
  */
 function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent[] {
   const mid = reasoningId(state, 0);
+  const events: CotEvent[] = [];
+  if (!state.reasoningOpenId) {
+    state.reasoningOpenId = mid;
+    events.push(ev('REASONING_START', { messageId: mid }));
+  }
   state.lastReasoningId = mid;
-  return [
+  state.lastParentId = mid;
+  events.push(
     ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-    ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: t('cot.thinking_placeholder', undefined, localeForBot(ds.larkAppId)) }),
+    ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, t('cot.thinking_placeholder', undefined, localeForBot(ds.larkAppId))),
     ev('REASONING_MESSAGE_END', { messageId: mid }),
-  ];
+  );
+  return events;
 }
 
-/** AG-UI events for one CoT entry. Thinking and interim narration (`text`)
- *  → a complete reasoning message (its own node); tool_call → START(+ARGS)+END,
- *  preceded by the placeholder node when the turn has no reasoning node yet;
- *  tool_result → RESULT in code style (tool output is command/file content —
- *  monospace fits). */
+/** AG-UI events for one CoT entry:
+ *  - `thinking` → folded reasoning message (REASONING_START + REASONING_MESSAGE_*),
+ *    omitted completely when `cotShowThinking` is false;
+ *  - `text` → exposed assistant message (TEXT_MESSAGE_*, closing any open
+ *    reasoning span first so mid-turn narration surfaces outside the fold);
+ *  - `tool_call` → START(+ARGS)+END mounted under the latest text/reasoning
+ *    node (`parentMessageId`), preceded by the placeholder reasoning node only
+ *    when thinking is enabled and no parent node exists yet;
+ *  - `tool_result` → RESULT in code style (or compact completion marker). */
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
-  // 两者在气泡里同为 reasoning 段落：thinking 是模型的内心独白，text 是它在工具
-  // 之间写给用户的旁白。渲染一致，但协议上分开，占位判据与未来的差异化留有余地。
-  if (entry.kind === 'thinking' || entry.kind === 'text') {
+  if (entry.kind === 'thinking') {
+    if (!cotThinkingEnabled(ds)) return [];
     const mid = reasoningId(state, index);
+    const events: CotEvent[] = [];
+    if (!state.reasoningOpenId) {
+      state.reasoningOpenId = mid;
+      events.push(ev('REASONING_START', { messageId: mid }));
+    }
     state.lastReasoningId = mid;
-    return [
+    state.lastParentId = mid;
+    // Sanitize local addresses on the whole string BEFORE chunking so patterns
+    // straddling the 3600-byte split point are still redacted and any label
+    // expansion stays inside the 4096-byte single-event ceiling.
+    const safeText = sanitizeLocalAddressText(
+      entry.text,
+      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    );
+    events.push(
       ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }),
-      ev('REASONING_MESSAGE_CONTENT', { messageId: mid, delta: entry.text }),
+      ...contentDeltaEvents('REASONING_MESSAGE_CONTENT', mid, safeText),
       ev('REASONING_MESSAGE_END', { messageId: mid }),
-    ];
+    );
+    return events;
+  }
+  if (entry.kind === 'text') {
+    const text = sanitizeCotText(entry.text, shouldStripCotSentinels(ds));
+    if (!text) return [];
+    const mid = textId(state, index);
+    const events: CotEvent[] = [];
+    if (state.reasoningOpenId) {
+      events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }));
+      state.reasoningOpenId = undefined;
+    }
+    state.lastParentId = mid;
+    const safeText = sanitizeLocalAddressText(
+      text,
+      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    );
+    events.push(
+      ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }),
+      ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, safeText),
+      ev('TEXT_MESSAGE_END', { messageId: mid }),
+    );
+    return events;
   }
   if (entry.kind === 'tool_call') {
-    // 必须在构造 TOOL_CALL_START 之前求值：它会补上 lastReasoningId，
-    // 下面的 parentMessageId 才挂得住。
-    const placeholder = state.lastReasoningId ? [] : thinkingPlaceholderEvents(ds, state);
+    // 必须在构造 TOOL_CALL_START 之前求值：开启 thinking 且尚无父节点时补占位，
+    // 关闭 thinking 时不伪造占位 reasoning，让工具节点直接顶层展示。
+    const placeholder = !state.lastParentId && cotThinkingEnabled(ds)
+      ? thinkingPlaceholderEvents(ds, state)
+      : [];
     const meta = toolMeta(entry.name);
     const subject = toolTitleSubject(entry);
     // A tool_result entry carries only {id, result} — no tool name — so the
@@ -1049,7 +1235,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
         icon: meta.icon,
         title: toolTitle(ds, entry, meta.labelKey, subject.display),
         toolCallName: entry.name,
-        ...(state.lastReasoningId ? { parentMessageId: state.lastReasoningId } : {}),
+        ...(state.lastParentId ? { parentMessageId: state.lastParentId } : {}),
       }),
       ...(entry.args.length > 0 ? [ev('TOOL_CALL_ARGS', { toolCallId: entry.id, delta: entry.args })] : []),
       ev('TOOL_CALL_END', { toolCallId: entry.id }),
@@ -1148,7 +1334,6 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (!recordCotOrphanMarker(ds, state) && state.recovery) throw new Error('CoT recovery checkpoint unavailable');
         await apiAppend(ds, state, [
           ev('RUN_STARTED', { threadId: ds.session.sessionId, runId: state.turnId }),
-          ev('REASONING_START', { messageId: reasoningId(state, 0) }),
         ]);
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
@@ -1166,21 +1351,33 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
           batch.push(...entryEvents(ds, state, pending[i], i));
         }
         state.reservedCount = pending.length;
-        if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
-        await apiAppend(ds, state, batch);
-        const abandoned = stopUnownedCot(ds, state);
-        if (abandoned) { await abandoned; break; }
-        if (state.pausedForRestore) break;
+        if (batch.length > 0) {
+          if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
+          await apiAppend(ds, state, batch);
+          const abandoned = stopUnownedCot(ds, state);
+          if (abandoned) { await abandoned; break; }
+          if (state.pausedForRestore) break;
+        }
         state.sentCount = pending.length;
         continue; // re-check for newer entries queued during the push
       }
       if (state.finishStatus && !state.settled) {
         if (!checkpointCotTerminal(ds, state)) break;
-        const terminalEvents = [
-          ...(state.workerDisconnected
-            ? interruptedNoticeEvents(ds.larkAppId, state.lastReasoningId, 'cot.worker_disconnected') : []),
-          ev('REASONING_END', { messageId: state.lastReasoningId ?? reasoningId(state, 0) }),
-        ];
+        const terminalEvents: CotEvent[] = [];
+        if (state.workerDisconnected) {
+          terminalEvents.push(
+            ...bracketedInterruptedNoticeEvents(
+              ds.larkAppId,
+              state.reasoningOpenId,
+              state.lastReasoningId,
+              'cot.worker_disconnected',
+            ),
+          );
+          state.reasoningOpenId = undefined;
+        } else if (state.reasoningOpenId) {
+          terminalEvents.push(ev('REASONING_END', { messageId: state.reasoningOpenId }));
+          state.reasoningOpenId = undefined;
+        }
         if (state.finishStatus === 'done') {
           terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }));
         }
@@ -1274,6 +1471,16 @@ export function handleCotThinkingUpdate(
   if (state?.pausedForRestore) return true;
   if (state?.settled) return true; // late updates after terminal: swallow
   if (!state) {
+    const showThinking = cotThinkingEnabled(ds);
+    const stripSentinels = shouldStripCotSentinels(ds);
+    // Avoid creating an empty CoT bubble when a real thinking_update batch
+    // carries only filtered-out entries (e.g. hidden `thinking` or sentinel-only
+    // text). Empty-entry probes from `prepareCotMessageBeforeReply` in unified
+    // mode still create the ordering barrier before the reply card so later
+    // tool calls and narration are not permanently lost.
+    if (msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, stripSentinels)) {
+      return false;
+    }
     state = {
       turnKey: key,
       turnId: msg.turnId,
@@ -1399,7 +1606,9 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
   state.settled = true; // claim it: a concurrent abort/finalize must not double-send
   try {
     if (!state.disabled) {
-      await apiAppend(ds, state, interruptedNoticeEvents(ds.larkAppId, state.lastReasoningId));
+      const events = bracketedInterruptedNoticeEvents(ds.larkAppId, state.reasoningOpenId, state.lastReasoningId);
+      state.reasoningOpenId = undefined;
+      await apiAppend(ds, state, events);
     }
     await apiComplete(ds, state, 'error');
     clearCotOrphanMarker(state);
