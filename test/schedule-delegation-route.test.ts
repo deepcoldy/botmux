@@ -578,6 +578,19 @@ describe('bot-turn follow-up creation (botTurnFollowUpGrants)', () => {
     expect(h.commitDelegatedTask).not.toHaveBeenCalled();
   });
 
+  // The early native check runs before the identity/membership awaits; a mode
+  // flip to full native while those lookups are in flight must still be caught
+  // at the pre-commit re-check, otherwise the task is persisted un-runnable.
+  it('re-checks native mode after the asynchronous controller and membership lookups', async () => {
+    const h = followUpHarness();
+    h.scope.listChatMemberOpenIds = async () => {
+      h.scope.getBot = () => ({ config: { larkToolBinding: false, triggerUserAuth: { enabled: false, tools: [] } } });
+      return ['ou_user_target'];
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_bot_turn_follow_up_managed_only' } });
+    expect(h.commitDelegatedTask).not.toHaveBeenCalled();
+  });
+
   it('commits nothing when the turn changes during the identity lookups', async () => {
     const h = followUpHarness();
     h.scope.resolveTargetAppOpenId = async () => {

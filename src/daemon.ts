@@ -12967,6 +12967,14 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       scheduledChildMaxTasksPerTurn = childDecision.value.maxTasksPerTurn;
     }
     if (botTurnFollowUp) {
+      // The native-mode refusal above ran before the identity/membership
+      // awaits; re-check the live mode here so a switch to full native while
+      // those lookups were in flight cannot persist a follow-up whose run
+      // would publish the controller as its actor. No await sits between this
+      // check and the synchronous commit.
+      if (configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_managed_only' });
+      }
       // Decide again after the identity and membership lookups: a grant that
       // was revoked, re-pointed or switched off meanwhile commits nothing.
       const again = botTurnFollowUp.decide();
