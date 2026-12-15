@@ -864,6 +864,7 @@ import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader, webhookChatScopeHeader, isWebhookChatScope } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
@@ -8222,12 +8223,19 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     const adoptCoveringLocalLarkIdentity = async (): Promise<void> => {
       if (boundTool) return;
       // The token read below is async and may refresh the grant; fence the write
-      // against a revocation epoch bump or a turn/generation rotation in that
-      // window, mirroring the publisher's own epoch + current-turn guards.
-      const epochAtStart = readCliAuthEpoch(callerOpenId);
+      // against revocation epoch bumps, a platform binding rotation, or a
+      // turn/generation change in that window. This mirrors the publisher's
+      // authority surface: it covers both the app-scoped open_id epoch and the
+      // tenant-stable union_id epoch, plus the selected transport binding.
+      const unionId = personOf(callerOpenId)?.unionId;
+      const epochKeys = [callerOpenId, ...(unionId ? [unionId] : [])];
+      const epochsAtStart = new Map(epochKeys.map(key => [key, readCliAuthEpoch(key)]));
+      const selectedPlatformUrl = platformBindingUrlForTransport(cfg.larkTransport);
+      const bindingKeyAtStart = activePlatformCredentialBindingKey(selectedPlatformUrl);
       const authoritative = () => authorizationPolicyStillCurrent()
         && isCurrent()
-        && readCliAuthEpoch(callerOpenId) === epochAtStart;
+        && bindingKeyAtStart === activePlatformCredentialBindingKey(selectedPlatformUrl)
+        && epochKeys.every(key => readCliAuthEpoch(key) === epochsAtStart.get(key));
       if (!authoritative()) return;
       try {
         const snapshot = await resolveUserTokenWithScopes(
