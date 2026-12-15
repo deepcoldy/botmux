@@ -11,6 +11,8 @@ import type {
   BeginOutboxAttemptInput,
   BeginOutboxAttemptResult,
   ClaimInboxInput,
+  CommitControlOperationCanonicalInput,
+  CommitControlOperationCanonicalResult,
   CompleteControlOperationAttemptInput,
   CompleteOutboxAttemptInput,
   ControlOperationAttempt,
@@ -23,6 +25,8 @@ import type {
   DurableCoordinationStore,
   DurableControlOperationRecord,
   DurableInboxEvent,
+  DurableInboxState,
+  DurableInboxStatus,
   DurableInsertResult,
   DurableJson,
   DurableOutboxRecord,
@@ -1006,6 +1010,26 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     return row ? { orderingKey: typeof row.ordering_key === 'string' ? row.ordering_key : null } : undefined;
   }
 
+  async readInboxStatus(eventId: string): Promise<DurableInboxStatus | undefined> {
+    nonempty(eventId, 'eventId');
+    const row = this.db.prepare(
+      `SELECT event_id, state, updated_at, completed_at
+         FROM durable_inbox WHERE event_id = ?`,
+    ).get(eventId) as {
+      event_id: string;
+      state: DurableInboxState;
+      updated_at: number;
+      completed_at: number | null;
+    } | undefined;
+    if (!row) return undefined;
+    return {
+      eventId: row.event_id,
+      state: row.state,
+      updatedAt: row.updated_at,
+      ...(row.completed_at !== null ? { completedAt: row.completed_at } : {}),
+    };
+  }
+
   async enqueueOutbox(
     input: EnqueueOutboxInput,
   ): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
@@ -1552,6 +1576,130 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
   ): Promise<DurableControlOperationRecord | undefined> {
     const row = this.selectControlOperation(nonempty(operationId, 'operationId'));
     return row ? controlOperationRecord(row) : undefined;
+  }
+
+  async commitControlOperationCanonical(
+    input: CommitControlOperationCanonicalInput,
+  ): Promise<CommitControlOperationCanonicalResult> {
+    const operationId = nonempty(input.operationId, 'operationId');
+    if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive safe integer');
+    }
+    if (!Array.isArray(input.outbox) || input.outbox.length > 16) {
+      throw new Error('canonical control outbox must contain at most 16 messages');
+    }
+    const valueJson = canonicalJson(input.value);
+    const prepared: Array<{ message: CommitControlOperationCanonicalInput['outbox'][number]; payload: ReturnType<typeof encoded> }> = [];
+    const seen = new Map<string, { payloadHash: string; sessionKey: string; fifoLane: string }>();
+    for (const message of input.outbox) {
+      if (message.sessionKey !== input.lease.sessionKey) {
+        throw new Error('outbox message sessionKey must match the fencing lease');
+      }
+      nonempty(message.messageId, 'messageId');
+      timestamp(message.visibleAt, 'visibleAt');
+      timestamp(message.createdAt, 'createdAt');
+      const payload = encoded(message.payload);
+      const identity = {
+        payloadHash: payload.hash,
+        sessionKey: message.sessionKey,
+        fifoLane: message.fifoLane ?? 'main',
+      };
+      const previous = seen.get(message.messageId);
+      if (previous && (previous.payloadHash !== identity.payloadHash
+          || previous.sessionKey !== identity.sessionKey || previous.fifoLane !== identity.fifoLane)) {
+        return { kind: 'outbox_conflict', messageId: message.messageId };
+      }
+      if (!previous) {
+        seen.set(message.messageId, identity);
+        prepared.push({ message, payload });
+      }
+    }
+    return this.transaction(() => {
+      const now = this.now();
+      if (!this.leaseIsCurrent(input.lease, now)) return { kind: 'stale_lease' as const };
+      const row = this.db.prepare(
+        'SELECT session_key, revision, value_json, updated_at FROM durable_sessions WHERE session_key = ?',
+      ).get(input.lease.sessionKey) as SessionRow | undefined;
+      if (!row || Number(row.revision) !== input.expectedRevision) {
+        return { kind: 'conflict' as const, ...(row ? { current: sessionRecord(row) } : {}) };
+      }
+      const operation = this.selectControlOperation(operationId);
+      if (!operation || operation.session_key !== input.lease.sessionKey || operation.state !== 'completed') {
+        throw new Error('canonical control commit requires its completed control operation');
+      }
+      // Validate every output before any write so a payload conflict cannot leave
+      // half of the canonical/operation/outbox transaction behind.
+      for (const { message, payload } of prepared) {
+        const current = this.db.prepare(
+          'SELECT session_key, fifo_lane, payload_hash FROM durable_outbox WHERE message_id = ?',
+        ).get(message.messageId) as { session_key: string; fifo_lane: string; payload_hash: string } | undefined;
+        if (!current) continue;
+        const sameLane = message.fifoLane === undefined || current.fifo_lane === message.fifoLane;
+        if (current.session_key !== message.sessionKey || current.payload_hash !== payload.hash || !sameLane) {
+          return { kind: 'outbox_conflict' as const, messageId: message.messageId };
+        }
+      }
+
+      const writeOutbox = (): void => {
+        for (const { message, payload } of prepared) {
+          const inserted = this.db.prepare(
+            `INSERT INTO durable_outbox(
+               message_id, session_key, fifo_lane, payload_json, payload_hash, origin_epoch, state,
+               visible_at, created_at, updated_at
+             ) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+             ON CONFLICT(message_id) DO NOTHING`,
+          ).run(
+            message.messageId,
+            message.sessionKey,
+            message.fifoLane ?? 'main',
+            payload.json,
+            payload.hash,
+            input.lease.epoch,
+            message.visibleAt,
+            message.createdAt,
+            now,
+          );
+          if (Number(inserted.changes) === 1) {
+            this.db.prepare('INSERT INTO durable_outbox_order(message_id) VALUES(?)').run(message.messageId);
+          }
+        }
+      };
+      const priorProof = operation.reconciliation_json === null
+        ? undefined
+        : parseJson(operation.reconciliation_json) as Record<string, unknown> | undefined;
+      if (priorProof?.kind === 'canonical_commit'
+          && Number.isSafeInteger(priorProof.canonicalRevision)
+          && Number(priorProof.canonicalRevision) >= 1) {
+        // A completed replay owes only missing output. Keep the exact canonical
+        // record, bounded controls and permanent proof byte-for-byte stable.
+        writeOutbox();
+        return { kind: 'written' as const, record: sessionRecord(row) };
+      }
+
+      const revision = Number(row.revision) + 1;
+      this.db.prepare(
+        'INSERT INTO durable_sessions(session_key, revision, value_json, updated_at) VALUES(?, ?, ?, ?) '
+        + 'ON CONFLICT(session_key) DO UPDATE SET revision = excluded.revision, '
+        + 'value_json = excluded.value_json, updated_at = excluded.updated_at',
+      ).run(input.lease.sessionKey, revision, valueJson, now);
+      const reconciliation = canonicalJson({
+        kind: 'canonical_commit',
+        canonicalRevision: revision,
+        ...(operation.reconciliation_json !== null
+          ? { previous: parseJson(operation.reconciliation_json) }
+          : {}),
+      });
+      this.db.prepare(
+        `UPDATE durable_control_operations
+            SET reconciliation_json = ?, updated_at = ?
+          WHERE operation_id = ? AND state = 'completed'`,
+      ).run(reconciliation, now, operationId);
+      writeOutbox();
+      return {
+        kind: 'written' as const,
+        record: { sessionKey: input.lease.sessionKey, revision, value: input.value, updatedAt: now },
+      };
+    });
   }
 
   async close(): Promise<void> {

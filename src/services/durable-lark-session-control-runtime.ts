@@ -6,8 +6,11 @@ import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types
 import type { Session } from '../types.js';
 import {
   DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND,
+  type DurableControlOperationRecord,
   type DurableCoordinationStore,
   type DurableJson,
+  type DurableOutboxMessage,
+  type DurableSessionRecord,
 } from './durable-coordination.js';
 import {
   durableLarkOutboxMessage,
@@ -30,6 +33,9 @@ import type { DurableSessionFacade } from './durable-session-facade.js';
 import {
   canonicalPrimarySession,
   commitDurableLarkSessionControl,
+  commitDurableLarkSessionControlAtomic,
+  DURABLE_PRIMARY_CONTROL_LIMIT,
+  parseDurablePrimarySessionRecord,
 } from './durable-session-primary.js';
 import { logger } from '../utils/logger.js';
 
@@ -124,6 +130,41 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function closeSupersededByResume(
+  canonical: DurableSessionRecord,
+  operation: DurableControlOperationRecord | undefined,
+): boolean {
+  if (canonicalPrimarySession(canonical)?.status !== 'active') return false;
+  const reconciliation = record(operation?.reconciliation);
+  if (reconciliation?.kind === 'canonical_commit'
+      && Number.isSafeInteger(reconciliation.canonicalRevision)
+      && Number(reconciliation.canonicalRevision) >= 1) return true;
+  // Compatibility for commits written before operation-level canonical proof
+  // existed. New commits do not depend on this bounded history.
+  const { controls } = parseDurablePrimarySessionRecord(canonical);
+  if (!operation) return false;
+  const closeIndex = controls.findIndex(entry => (
+    entry.operationId === operation.operationId && entry.action === 'close'
+  ));
+  return closeIndex >= 0 && controls.slice(closeIndex + 1).some(entry => (
+    entry.action === 'resume' && record(entry.result)?.status === 'active'
+  ));
+}
+
+function closeHasUnprovenActiveOutcome(
+  canonical: DurableSessionRecord,
+  operation: DurableControlOperationRecord | undefined,
+): boolean {
+  if (canonicalPrimarySession(canonical)?.status !== 'active'
+      || operation?.state !== 'completed'
+      || record(operation.result)?.status !== 'closed'
+      || closeSupersededByResume(canonical, operation)) return false;
+  // A full control history with no matching close may already have trimmed the
+  // only legacy ordering evidence. This is independent of wall-clock precision.
+  const { controls } = parseDurablePrimarySessionRecord(canonical);
+  return controls.length >= DURABLE_PRIMARY_CONTROL_LIMIT;
 }
 
 function presentationCardJson(value: unknown): string | undefined {
@@ -365,7 +406,8 @@ export function createDurableLarkSessionControlRuntime(
       return { kind: 'ignored', reason: 'private lifecycle cards are not durable yet' };
     }
     const canonicalKey = sessionKey(control.rootId, options.larkAppId);
-    const canonicalSession = canonicalPrimarySession(await options.store.readSession(canonicalKey));
+    const canonicalRecord = await options.store.readSession(canonicalKey);
+    const canonicalSession = canonicalPrimarySession(canonicalRecord);
     if (!canonicalSession || canonicalSession.larkAppId !== options.larkAppId) {
       if (now() - context.claim.event.createdAt < CANONICAL_SESSION_ADMISSION_HORIZON_MS) {
         throw new Error('durable lifecycle control canonical Session is unavailable');
@@ -420,6 +462,15 @@ export function createDurableLarkSessionControlRuntime(
     // block newer controls.
     if (canonicalSession.sessionId !== control.sessionId) {
       return terminalIgnore('canonical Session was replaced');
+    }
+    if (control.action === 'close' && canonicalRecord) {
+      const operation = await options.store.readControlOperation(control.operationId);
+      if (closeSupersededByResume(canonicalRecord, operation)) {
+        return terminalIgnore('close was superseded by a later resume');
+      }
+      if (closeHasUnprovenActiveOutcome(canonicalRecord, operation)) {
+        throw new Error('close replay cannot prove whether its canonical close committed');
+      }
     }
     // A completed resume whose canonical commit landed before its output write
     // still owes commit replay. Let dispatch read that completed operation and
@@ -616,7 +667,10 @@ export function createDurableLarkSessionControlRuntime(
     const observed = (
       reconcileResume = false,
     ): { result: DurableJson; evidence: DurableJson } | undefined => {
-      const current = options.getPersistedSession(control.sessionId);
+      const localPersisted = options.getPersistedSession(control.sessionId);
+      const current = control.action === 'close' && canonicalSession.status === 'closed'
+        ? (localPersisted?.status === 'closed' ? localPersisted : canonicalSession)
+        : localPersisted;
       if (!current) return undefined;
       if (control.action === 'toggle_display') {
         const target = record(value)?.target_display_mode;
@@ -632,7 +686,7 @@ export function createDurableLarkSessionControlRuntime(
         return {
           result: result('closed', closeCard),
           evidence: {
-            source: 'session-store',
+            source: localPersisted?.status === 'closed' ? 'session-store' : 'canonical-session',
             status: 'closed',
             ...(current.closedAt ? { closedAt: current.closedAt } : {}),
           },
@@ -906,7 +960,7 @@ export function createDurableLarkSessionControlRuntime(
             },
           };
         },
-        commit: async (rawResult, signal) => {
+        commit: async (rawResult, signal, lease) => {
           if (signal.aborted) throw signal.reason;
           const parsed = record(rawResult);
           const status = parsed?.status;
@@ -930,10 +984,112 @@ export function createDurableLarkSessionControlRuntime(
             throw new Error('durable lifecycle control result is invalid');
           }
           const persisted = options.getPersistedSession(control.sessionId);
-          // A commit-only replay is anchored on the canonical active snapshot;
-          // a takeover replica may not have a local row yet, and an old local
-          // closed row must never be promoted back to active for this purpose.
-          const current = canReplayCompletedResume ? canonicalSession : persisted;
+          if (control.action === 'close' && status === 'closed'
+              && options.store.commitControlOperationCanonical) {
+            const [operation, currentRecord] = await Promise.all([
+              options.store.readControlOperation(control.operationId),
+              options.store.readSession(canonicalKey),
+            ]);
+            if (!currentRecord) throw new Error('durable control canonical Session is missing');
+            if (closeSupersededByResume(currentRecord, operation)) {
+              // A later active resume owns this lifecycle. Never release its
+              // same-owner lease and never emit the retired close projection.
+              return;
+            }
+            if (closeHasUnprovenActiveOutcome(currentRecord, operation)) {
+              throw new Error('close replay cannot prove whether its canonical close committed');
+            }
+            const canonical = canonicalPrimarySession(currentRecord)!;
+            // A replay whose current canonical record is closed always rebases
+            // on that exact snapshot. A stale local closed row is not evidence.
+            // Only the initial canonical-active close uses its local effect snapshot.
+            const current = canonical.status === 'closed' ? canonical : persisted;
+            if (!current || current.status !== status) {
+              throw new Error('local Session state does not match the completed control result');
+            }
+            const digest = createHash('sha256').update(control.operationId, 'utf8').digest('hex');
+            const outbox: DurableOutboxMessage[] = [];
+            const fallbackTarget = resolveControlOutboxFallbackTarget(control.rootId, current);
+            if (typeof parsed.noticeText === 'string' && parsed.noticeText && fallbackTarget) {
+              outbox.push({
+                ...durableLarkOutboxMessage({
+                  messageId: `control_notice_${digest}`,
+                  sessionKey: canonicalKey,
+                  larkAppId: options.larkAppId,
+                  target: fallbackTarget,
+                  content: parsed.noticeText,
+                  msgType: 'text',
+                  providerUuid: `bcn_${digest.slice(0, 40)}`,
+                  createdAt: context.claim.event.createdAt,
+                  visibleAt: now(),
+                }),
+                ...(source === 'lark-command'
+                  ? { fifoLane: DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND }
+                  : {}),
+              });
+            }
+            if (larkTransportEnabled({ chatId: current.chatId })
+                && typeof parsed.cardJson === 'string' && parsed.cardJson
+                && typeof effectiveCardMessageId === 'string'
+                && effectiveCardMessageId.startsWith('om_')) {
+              outbox.push(durableLarkOutboxMessage({
+                messageId: `control_update_${digest}`,
+                sessionKey: canonicalKey,
+                larkAppId: options.larkAppId,
+                target: { kind: 'update', messageId: effectiveCardMessageId },
+                content: parsed.cardJson,
+                msgType: 'interactive',
+                providerUuid: `bct_${digest.slice(0, 40)}`,
+                createdAt: context.claim.event.createdAt,
+                visibleAt: now(),
+              }));
+            }
+            const committed = await commitDurableLarkSessionControlAtomic({
+              store: options.store,
+              lease,
+              current: currentRecord,
+              control,
+              session: current,
+              result: rawResult,
+              outbox,
+            });
+            if (committed.kind !== 'written') {
+              throw new Error(`canonical control commit failed: ${committed.kind}`);
+            }
+            await options.facade().releaseLease(canonicalKey);
+            // The atomic write bypassed the facade lane. Fresh replicas still
+            // need dispatch's exact store lease released explicitly; if the
+            // facade already released it, the store reports a harmless stale token.
+            await options.store.releaseSessionLease(lease);
+            return;
+          }
+          let fallbackCloseCanonical = canonicalSession;
+          if (control.action === 'close' && status === 'closed'
+              && !options.store.commitControlOperationCanonical) {
+            const [operation, latestRecord] = await Promise.all([
+              options.store.readControlOperation(control.operationId),
+              options.store.readSession(canonicalKey),
+            ]);
+            if (latestRecord && closeSupersededByResume(latestRecord, operation)) return;
+            if (latestRecord && closeHasUnprovenActiveOutcome(latestRecord, operation)) {
+              throw new Error('close replay cannot prove whether its canonical close committed');
+            }
+            fallbackCloseCanonical = latestRecord
+              ? canonicalPrimarySession(latestRecord) ?? canonicalSession
+              : canonicalSession;
+          }
+          // A commit-only replay is anchored on the canonical snapshot:
+          // - completed resume replays anchor on canonical active (takeover
+          //   replicas may not have a local row, and stale local closed rows
+          //   must never be promoted);
+          // - completed close replays after canonical closed commit anchor on
+          //   canonical closed when this replica has no closed local row yet,
+          //   so missing close card/notice outbox writes still complete.
+          const current = canReplayCompletedResume
+            ? canonicalSession
+            : control.action === 'close' && status === 'closed' && fallbackCloseCanonical.status === 'closed'
+              ? fallbackCloseCanonical
+              : persisted;
           if (!current || current.status !== status) {
             throw new Error('local Session state does not match the completed control result');
           }

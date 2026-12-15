@@ -240,12 +240,14 @@ botmux session rename "排障｜支付链路超时"
 
 const HISTORY_SKILL = `---
 name: botmux-history
-description: 需要查看当前飞书会话历史消息时触发。话题/thread 会话默认拉话题内消息；普通群 chat-scope 会话拉整群最近 N 条（默认 50，用 --limit 调节）。普通群通过 /t 或 per-bot 配置开出的 thread 会话也按话题内读取。在 thread 内如果需要 thread 外的群聊上下文，用 --scope ambient。适合"看看之前聊了什么"、"最近的消息"、"上下文"类请求。在 CLI 会话内自动推断 session-id。
+description: 当前任务的前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
 ---
 
 # botmux-history — 读取会话消息历史
 
-想回顾当前飞书会话里用户之前发过什么、别的机器人说了什么时使用。**话题群和普通群都支持**：默认按当前 session 范围读取；话题/thread 会话只返回当前话题内消息，普通群 chat-scope 会话返回整群最近 N 条（默认 50，按时间倒序取尾部、再按时间正序返回）。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。觉得历史太多就把 \`--limit\` 调小，需要更多上下文就调大。
+用已有上下文直接续聊。缺少能影响当前答复或工作的前文时，用本命令按需回查（默认最近 50 条，按时间正序返回，用 \`--limit\` 调节）。**话题群和普通群都支持**：默认飞书范围是当前话题或 chat-scope 整群。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。
+
+在已验证的原会话进程中，默认范围会把同一会话已处理的 Dashboard 消息与飞书消息按时间合并。\`source: "dashboard"\` 表示可用于承接任务的私密前文。引用或转发后台内容须走现有的后台发布或授权代发流程。显式指定 \`--scope thread\`、\`chat\` 或 \`ambient\` 只查飞书。某次查询没有结果，只说明该范围和窗口内没有匹配，不能据此否定本会话中已经聊过的事。
 
 如果你在 thread 里需要读取 thread 外的群聊上下文（典型场景：用户在普通群讨论后用 \`/t\` 或普通群开话题回复单开话题叫你处理），使用 \`botmux history --scope ambient --limit 20\`。它会读取当前 thread 所在群里、thread root 之前的最近消息，并排除当前 thread 本身，适合作为环境上下文。注意隐私边界：ambient 会读取 thread 外群聊消息，仅在用户明确需要群聊背景时使用，并优先使用较小的 limit。
 
@@ -283,7 +285,7 @@ botmux history --with-card-json
 
 筛选只覆盖 \`--limit\` 取得的最近消息窗口，\`--since\` 包含边界、\`--until\` 不包含边界，推荐 ISO 时间带时区。\`retrieval\` 返回列出/筛选/返回的数量、筛选范围、待展开消息和详情失败消息；\`countLimitReached\` 表示已碰到条数上限，不证明已检索全部历史。索引中 \`queryMatch=deferred\` 的卡片/转发仍需核验关键词，不能当作不匹配丢掉。\`--view index\` 与 \`--with-card-json\` 不能同时用。
 
-先从索引选择 id，再运行 \`botmux quoted <id> [<id> ...] --no-download\` 取文本详情；需要附件时去掉 \`--no-download\`。每次命令重新取证，命令内只合并同一消息、同一表示形式的重复请求，并限制读取并发。
+飞书记录可从索引选择 id，再运行 \`botmux quoted <id> [<id> ...] --no-download\` 取文本详情；需要附件时去掉 \`--no-download\`。后台记录用 \`turnId\` 标识，切回 \`--view full\` 可读正文和附件名称（不下载附件）。混合结果中 \`total\` 包含两个来源，\`retrieval\` 的读取与详情计数针对飞书记录。
 
 JSON 格式，字段：
 

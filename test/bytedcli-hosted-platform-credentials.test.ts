@@ -9,14 +9,17 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { runBytedcliSafeCommand } from '../src/core/bytedcli-safe-commands.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
-import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
-import { clearPlatformBinding, upsertPlatformBinding, writePlatformBinding } from '../src/platform/binding.js';
+import { resolveBytedcliAuthority } from '../src/core/bytedcli-broker-authority.js';
+import { __setPlatformCredentialDepsForTest, activePlatformCredentialBindingKey } from '../src/core/platform-credential-source.js';
+import { clearPlatformBinding, setPrimaryPlatformBinding, upsertPlatformBinding, writePlatformBinding } from '../src/platform/binding.js';
+import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { CredentialGrantRequest } from '../src/platform/credential-grant-client.js';
 import { hostedTurnGolden } from './helpers/hosted-turn-proof.js';
 import { bytedcliHomeFor } from '../src/services/bytedcli-auth.js';
 
 const PRIMARY = 'https://primary.example.test';
 const HOSTED = 'https://hosted.example.test';
+const OTHER = 'https://other.example.test';
 const APP = 'cli_example';
 const SESSION = 'session-m4';
 const TURN = 'om_turn_m4';
@@ -170,5 +173,58 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
     await expect(leases.actor(s.leaseRequest)).rejects.toMatchObject({ code: 'execution_unverified' });
     expect(s.grants).toEqual([]);
     expect(s.sdkCalls).toEqual([]);
+  });
+
+  it('keeps a dispatched hosted write current when only the primary platform changes', async () => {
+    const s = setup(); s.bindTurn();
+    upsertPlatformBinding({ platformUrl: OTHER, machineId: 'machine-other', machineToken: 'other-token' });
+    const procStart = readProcessStartIdentity(process.pid)!;
+    const ds: any = {
+      session: { sessionId: SESSION, status: 'active', backendType: 'pty' },
+      larkAppId: APP, chatId: 'oc_hosted', workerGeneration: 3,
+      worker: { pid: process.pid, killed: false },
+      localProcessAttestation: { backendType: 'pty', workerGeneration: 3, cliPid: process.pid, cliProcStart: procStart },
+      managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'arrival-other', identityTurnId: TURN,
+        dispatchAttempt: 1, trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_person', requestUserUnionId: 'on_person' },
+        callerOpenId: 'ou_person', preexistingProcessIdentities: [`${process.pid}:${procStart}`] },
+    };
+    const policy = { enabled: true, capabilities: ['bytecloud'] as 'bytecloud'[],
+      bytecloudExecution: 'read-machine-write-actor' as const, credentialSource: 'platform' as const };
+    const operation = parseBytedcliOperation(['codebase', 'mr', 'close', '42', '--repo', 'ns/repo']);
+    const admitted = await resolveBytedcliAuthority({
+      daemonBootId: 'boot', dataDir: join(s.options.machineHome, 'authority'),
+      findSession: id => id === SESSION ? ds : undefined, botConfig: s.options.botConfig,
+      policy: () => policy, contains: () => true, canTalk: () => true,
+      identity: async (_app, openId) => ({ openId, type: 'user' as const, email: 'person@example.test' }),
+      unionIdentity: async () => undefined, schedule: () => undefined, authEpoch: () => 0,
+    }, SESSION, { pid: process.pid, procStart }, operation);
+    expect(admitted.ok).toBe(true);
+    if (!admitted.ok) return;
+    const primaryBefore = activePlatformCredentialBindingKey();
+    const hostedBefore = activePlatformCredentialBindingKey(HOSTED);
+    let primaryAfter: string | undefined;
+    let hostedAfter: string | undefined;
+    let businessCalls = 0;
+    const leases = await createBytedcliHostCredentialResolver(s.options);
+    const executor = new BytedcliExecutor({ privateRoot: join(s.options.machineHome, 'requests'), leases,
+      trustedCli: s.options.trustedCli, audit: { append: async () => {} }, run: async () => {
+        businessCalls++;
+        setPrimaryPlatformBinding(OTHER);
+        primaryAfter = activePlatformCredentialBindingKey();
+        hostedAfter = activePlatformCredentialBindingKey(HOSTED);
+        return { stdout: Buffer.from('{"success":true}'), stderr: Buffer.alloc(0), exitCode: 0 };
+      } });
+    try {
+      const response = await executor.execute({ requestId: 'hosted-primary-switch', operation, authority: admitted.authority });
+      expect(response).toMatchObject({ outcome: 'completed', exitCode: 0, effectiveIdentity: { kind: 'actor' } });
+      expect(businessCalls).toBe(1);
+      expect(primaryAfter).not.toBe(primaryBefore);
+      expect(hostedAfter).toBe(hostedBefore);
+      expect(await admitted.authority.recheck()).toBeUndefined();
+      expect(s.grants).toHaveLength(1);
+      expect(s.grants[0]?.platformUrl).toBe(HOSTED);
+      upsertPlatformBinding({ platformUrl: HOSTED, machineId: 'machine-hosted-rebound', machineToken: 'hosted-token-new' });
+      expect(await admitted.authority.recheck()).toBe('binding_changed');
+    } finally { await executor.close(); }
   });
 });

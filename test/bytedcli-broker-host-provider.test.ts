@@ -8,6 +8,7 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 const platform = { binding: undefined as string | undefined, result: undefined as any, calls: [] as any[] };
 vi.mock('../src/core/platform-credential-source.js', () => ({ activePlatformCredentialBindingKey: () => platform.binding,
+  platformBindingUrlForTransport: (transport: any) => transport?.mode === 'hosted' ? transport.platformUrl : undefined,
   resolvePlatformIdentity: async (args: any) => { platform.calls.push(args); return platform.result; } }));
 beforeEach(() => { platform.binding = undefined; platform.result = undefined; platform.calls.length = 0; });
 const roots: string[] = [];

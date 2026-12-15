@@ -11,7 +11,9 @@ const closeStdinAfterHello = process.argv.includes('--close-stdin-after-hello');
 const readLeaseCapability = process.argv.includes('--read-lease-capability');
 const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
+const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
+const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
 const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
 const delaySpec = delayArg ? (() => {
@@ -70,7 +72,9 @@ lines.on('line', line => {
       ...(readLeaseCapability ? ['readSessionLease'] : []),
       ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
+      ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
+      ...(atomicControlCapability ? ['commitControlOperationCanonical'] : []),
     ];
     send({
       ...base,
@@ -127,6 +131,23 @@ lines.on('line', line => {
         : rev === 2
           ? { kind: 'not_found' }
           : { kind: 'conflict', current: { stateKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
+    });
+    return;
+  }
+  if (request.method === 'readInboxStatus') {
+    const eventId = request.input;
+    send({
+      ...base,
+      type: 'result',
+      result: eventId === 'evt-completed'
+        ? { eventId, state: 'completed', updatedAt: 100, completedAt: 100 }
+        : eventId === 'evt-queued'
+          ? { eventId, state: 'queued', updatedAt: 100 }
+          : eventId === 'evt-claimed'
+            ? { eventId, state: 'claimed', updatedAt: 100 }
+            : eventId === 'evt-mismatched'
+              ? { eventId: 'evt-other', state: 'completed', updatedAt: 100, completedAt: 100 }
+              : null,
     });
     return;
   }
@@ -264,6 +285,22 @@ lines.on('line', line => {
             evidence: { source: 'fixture' },
           },
         }),
+      },
+    });
+    return;
+  }
+  if (request.method === 'commitControlOperationCanonical') {
+    send({
+      ...base,
+      type: 'result',
+      result: {
+        kind: 'written',
+        record: {
+          sessionKey: request.input.lease.sessionKey,
+          revision: request.input.expectedRevision + 1,
+          value: request.input.value,
+          updatedAt: 2,
+        },
       },
     });
     return;

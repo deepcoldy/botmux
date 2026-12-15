@@ -81,9 +81,18 @@ const generating = new Set<string>();
  * A fresh daemon deliberately does not inherit this set. */
 const awaitingLateOutcome = new Set<string>();
 class GuidanceAlreadyPublishedError extends Error {}
-function guidanceRecordPath(dir: string, session: Session): string {
+type GuidanceSessionKey = Pick<Session, 'larkAppId' | 'sessionId'>;
+
+function guidanceRecordPath(dir: string, session: GuidanceSessionKey): string {
   const key = createHash('sha256').update(JSON.stringify([session.larkAppId, session.sessionId])).digest('hex');
   return join(dir, 'duty-sessions', key);
+}
+
+export function readGuidanceTurns(dir: string, session: GuidanceSessionKey): readonly GuidanceTurn[] {
+  const file = guidanceRecordPath(dir, session) + '.json';
+  if (!existsSync(file)) return [];
+  const record: RecordData = JSON.parse(readFileSync(file, 'utf8'));
+  return record.turns;
 }
 
 export function readGuidanceImage(dir: string, session: Session, turnId: string, index: string) {
