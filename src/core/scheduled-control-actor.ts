@@ -6,6 +6,7 @@ import type { ScheduleAuthorityRecord } from '../services/schedule-authority-sto
 import { scheduledTaskExecutionChatMatches, type ScheduleExecutionSession } from './schedule-execution-target.js';
 import { isAutoCompletedSchedule } from '../services/schedule-until-done.js';
 import { isManualScheduledTurn } from './scheduled-turn-provenance.js';
+import { isScheduleBotTurnFollowUpRecord } from './schedule-bot-turn-follow-up.js';
 
 /** 原生控制人证明不发布个人凭据，也不将 ownerless 任务改成有 owner。 */
 export async function resolveNativeScheduledControlActor(input: {
@@ -27,6 +28,12 @@ export async function resolveNativeScheduledControlActor(input: {
     && !(a.state === 'completed' && isAutoCompletedSchedule(a.task))
     && !(a.state === 'paused' && isManualScheduledTurn(a.task, input.turnId))) {
     throw new Error(`schedule authority state is ${a.state}; refusing control actor`);
+  }
+  // A bot-turn follow-up was asked for by a bot, not by its controller, so it
+  // must never run with the controller as its current actor. Creation already
+  // refuses native mode; this covers a bot switched to native afterwards.
+  if (isScheduleBotTurnFollowUpRecord(a)) {
+    throw new Error('bot-turn follow-up does not run in native mode; refusing control actor');
   }
   input.assertCurrent();
   let actor: { openId: string; unionId: string } | undefined;

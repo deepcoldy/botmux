@@ -44,6 +44,7 @@ import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './servi
 import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
+import { canonicalScheduleBotTurnFollowUpGrant, isScheduleBotTurnFollowUpGrant } from './core/schedule-bot-turn-follow-up.js';
 import {
   normalizeProtectedMcpCapabilities,
   protectedMcpConfiguredEnvKeys,
@@ -336,6 +337,23 @@ export interface ScheduleBotGrant {
   controllerUnionId: string;
 }
 
+/** Host service authority letting a bot schedule a bounded one-shot follow-up
+ * for ITSELF from a turn another bot opened (a report, a relay reply, a review
+ * result). Nothing is handed to another bot, so no dispatch capability exists
+ * to carry it: the grant is matched on the bot alone, and the task may only
+ * wake the same bot in the same chat, conversation position and working
+ * directory. It conveys scheduling only: no personal tool credentials, no
+ * persistent run scopes, no self-management, no descendants. */
+export interface ScheduleBotTurnFollowUpGrant {
+  /** Stable host-managed grant id; never supplied by a worker. */
+  id: string;
+  /** Bots that may wake themselves under this grant. */
+  appIds: string[];
+  /** Accountable administrator, resolved in each app. Creation and every run
+   *  require them to still be a bot administrator and a member of the chat. */
+  controllerUnionId: string;
+}
+
 /** Host policy for delegating creation of persistent scheduled work across bots.
  * Creation is opt-in and independent from triggerUserAuth.  Disabling execution
  * is a separate emergency revocation switch so stopping new grants does not
@@ -375,6 +393,13 @@ export interface ScheduleDelegationGlobalConfig {
   childOneShotMaxDelayMinutes?: number;
   /** Distinct child tasks one scheduled turn may commit. Default 1, capped at 16. */
   childOneShotMaxTasksPerTurn?: number;
+  /** Bot-turn follow-up grants. Default empty (off). Independent from the
+   *  cross-bot `createEnabled`; `runEnabled=false` stops creation and runs. */
+  botTurnFollowUpGrants?: ScheduleBotTurnFollowUpGrant[];
+  /** Latest allowed follow-up fire time relative to creation. Default 24h, capped at 7d. */
+  botTurnFollowUpMaxDelayMinutes?: number;
+  /** Distinct follow-ups one bot turn may commit. Default 1, capped at 16. */
+  botTurnFollowUpMaxTasksPerTurn?: number;
 }
 
 export const SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN = 64;
@@ -382,6 +407,10 @@ export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_DELAY_MINUTES = 7 * 24 * 60;
 export const SCHEDULE_CHILD_ONE_SHOT_DEFAULT_MAX_TASKS_PER_TURN = 1;
 export const SCHEDULE_CHILD_ONE_SHOT_MAX_TASKS_PER_TURN = 16;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_DELAY_MINUTES = 24 * 60;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_DELAY_MINUTES = 7 * 24 * 60;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_TASKS_PER_TURN = 1;
+export const SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_TASKS_PER_TURN = 16;
 
 /** Invalid host identity selection must never silently become the default account. */
 export interface BytedcliBrokerConfig {
@@ -1059,6 +1088,25 @@ function readScheduleDelegation(raw: unknown): ScheduleDelegationGlobalConfig | 
     // Ambiguous grant ids fail closed, rather than choosing an arbitrary scope.
     out.botGrants = grants.filter(g => grants.filter(other => other.id === g.id).length === 1)
       .map(canonicalScheduleBotGrant);
+  }
+  if (Array.isArray(value.botTurnFollowUpGrants)) {
+    const grants = value.botTurnFollowUpGrants.filter(isScheduleBotTurnFollowUpGrant);
+    // Same fail-closed rule as bot grants: an ambiguous id grants nothing.
+    const unique = grants.filter(g => grants.filter(other => other.id === g.id).length === 1)
+      .map(canonicalScheduleBotTurnFollowUpGrant);
+    if (unique.length > 0) {
+      out.botTurnFollowUpGrants = unique;
+      out.botTurnFollowUpMaxDelayMinutes = Math.min(
+        readPositiveInteger(value.botTurnFollowUpMaxDelayMinutes)
+          ?? SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_DELAY_MINUTES,
+        SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_DELAY_MINUTES,
+      );
+      out.botTurnFollowUpMaxTasksPerTurn = Math.min(
+        readPositiveInteger(value.botTurnFollowUpMaxTasksPerTurn)
+          ?? SCHEDULE_BOT_TURN_FOLLOW_UP_DEFAULT_MAX_TASKS_PER_TURN,
+        SCHEDULE_BOT_TURN_FOLLOW_UP_MAX_TASKS_PER_TURN,
+      );
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
