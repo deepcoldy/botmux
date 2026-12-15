@@ -182,4 +182,37 @@ describe('dashboard history projection', () => {
     const bounded = filterDashboardHistory(messages, parseHistoryReadOptions(['--since', new Date(5_000).toISOString()]));
     expect(bounded.map(m => m.turnId)).toEqual(['t2', 't2']);
   });
+
+  it('coerces wrong-typed JSON fields without throwing in full/index/query views', () => {
+    // Legal JSON, but field types disagree with the schema (Kimi R2 P2).
+    const malformed = [{
+      id: 'bad-type', input: 42, answer: 7, draft: '', state: 'guided', askedAt: 1, answeredAt: 2,
+      attachments: [
+        { name: 99, mimeType: 'text/plain' },
+        { name: 'ok.log' },
+        { name: '' },
+        null,
+        'not-an-object',
+      ],
+    }] as unknown as Parameters<typeof dashboardHistoryMessages>[0];
+    const full = dashboardHistoryMessages(malformed);
+    expect(full).toHaveLength(2);
+    expect(full[0]).toMatchObject({ role: 'user', content: '42', turnId: 'bad-type' });
+    expect(full[1]).toMatchObject({ role: 'assistant', content: '7' });
+    expect(full[0]?.attachments?.map(a => a.name)).toEqual(['99', 'ok.log']);
+
+    // Index rendering used to call content.replace on a number and throw.
+    const indexed = filterDashboardHistory(full, parseHistoryReadOptions(['--view', 'index']));
+    expect(indexed[0]).toMatchObject({ preview: '42', previewTruncated: false, resourceCount: 2 });
+    expect(() => filterDashboardHistory(full, parseHistoryReadOptions(['--view', 'index', '--query', '42']))).not.toThrow();
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', '42']))).toHaveLength(1);
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', '7']))).toHaveLength(1);
+    expect(filterDashboardHistory(full, parseHistoryReadOptions(['--query', 'ok.log']))).toHaveLength(1);
+  });
+
+  it('returns no rows for a non-array or non-object turn record', () => {
+    expect(dashboardHistoryMessages(null)).toEqual([]);
+    expect(dashboardHistoryMessages({ turns: [] })).toEqual([]);
+    expect(dashboardHistoryMessages([null, 42, 'x', { id: 'ok', askedAt: 1, answeredAt: 2, input: 'hi', state: 'guided' }])).toHaveLength(1);
+  });
 });

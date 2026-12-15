@@ -40,25 +40,69 @@ interface DashboardHistoryMessage {
   attachments?: GuidanceTurn['attachments'];
 }
 
-export function dashboardHistoryMessages(turns: readonly GuidanceTurn[]): DashboardHistoryMessage[] {
+/** Coerce a value read from a (possibly malformed) duty JSON record into a
+ *  string without ever throwing. Legitimate records carry strings; a corrupted
+ *  or hand-edited record may carry numbers/objects (`input: 42`). */
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+function asFiniteTime(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Validate attachment entries: `name` must coerce to a non-empty string.
+ *  Bytes never live in this record (only name/mimeType), so shape checks are
+ *  enough to keep rendering total. */
+function normalizeAttachments(value: unknown): DashboardHistoryMessage['attachments'] {
+  if (!Array.isArray(value)) return undefined;
+  const out: NonNullable<DashboardHistoryMessage['attachments']> = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Record<string, unknown>;
+    const name = asText(record.name);
+    if (!name) continue;
+    out.push({ name, mimeType: asText(record.mimeType) });
+  }
+  return out.length ? out : undefined;
+}
+
+export function dashboardHistoryMessages(turns: unknown): DashboardHistoryMessage[] {
+  if (!Array.isArray(turns)) return [];
   const messages: DashboardHistoryMessage[] = [];
-  for (const turn of turns) {
-    if (turn.askedAt === undefined || turn.answeredAt === undefined || (turn.state && turn.state !== 'guided')) continue;
-    const source = { source: 'dashboard', visibility: 'private', turnId: turn.id, msgType: 'text' } as const;
-    const attachments = turn.attachments ?? turn.images;
-    if (turn.input || attachments?.length) messages.push({
-      ...source, role: 'user', createTime: String(turn.askedAt), content: turn.input,
+  turns.forEach((rawTurn, index) => {
+    if (!rawTurn || typeof rawTurn !== 'object') return;
+    const turn = rawTurn as Record<string, unknown>;
+    const askedAt = asFiniteTime(turn.askedAt);
+    const answeredAt = asFiniteTime(turn.answeredAt);
+    if (askedAt === undefined || answeredAt === undefined) return;
+    // Mirrors the production state gate: only explicit `guided` (or legacy
+    // records with no state) are projected. A non-string truthy state is also
+    // treated as non-guided.
+    if (turn.state && turn.state !== 'guided') return;
+    const turnId = asText(turn.id) || `turn-${index}`;
+    const source = { source: 'dashboard', visibility: 'private', turnId, msgType: 'text' } as const;
+    const attachments = normalizeAttachments(turn.attachments ?? turn.images);
+    const input = asText(turn.input);
+    if (input || attachments?.length) messages.push({
+      ...source, role: 'user', createTime: String(askedAt), content: input,
       ...(attachments?.length ? { attachments } : {}),
     });
-    if (turn.answer) messages.push({ ...source, role: 'assistant', createTime: String(turn.answeredAt), content: turn.answer });
-  }
+    const answer = asText(turn.answer);
+    if (answer) messages.push({ ...source, role: 'assistant', createTime: String(answeredAt), content: answer });
+  });
   return messages;
 }
 
 export function selectSessionHistoryWindow<T extends { create_time?: string }>(feishu: T[], dashboard: DashboardHistoryMessage[], limit: number) {
   const window = [
     ...feishu.map(message => ({ source: 'feishu' as const, message, time: Number(message.create_time) || 0 })),
-    ...dashboard.map(message => ({ source: 'dashboard' as const, message, time: Number(message.createTime) })),
+    ...dashboard.map(message => ({ source: 'dashboard' as const, message, time: Number(message.createTime) || 0 })),
   ].sort((a, b) => a.time - b.time).slice(-limit);
   return {
     feishu: window.flatMap(item => item.source === 'feishu' ? [item.message] : []),
@@ -70,14 +114,17 @@ export function selectSessionHistoryWindow<T extends { create_time?: string }>(f
 export function filterDashboardHistory(messages: DashboardHistoryMessage[], options: HistoryReadOptions) {
   const query = options.query?.toLowerCase();
   return messages.filter(message => {
-    const time = Number(message.createTime);
+    const time = Number(message.createTime) || 0;
+    const content = asText(message.content);
+    const attachmentNames = (message.attachments ?? []).map(file => asText(file?.name));
     return (options.since === undefined || time >= options.since)
       && (options.until === undefined || time < options.until)
       && (!options.types.length || options.types.includes(message.msgType))
-      && (!query || [message.content, ...(message.attachments ?? []).map(file => file.name)].join('\n').toLowerCase().includes(query));
+      && (!query || [content, ...attachmentNames].join('\n').toLowerCase().includes(query));
   }).map(message => {
     if (options.view === 'full') return message;
-    const { content, attachments, ...metadata } = message;
+    const content = asText(message.content);
+    const { content: _content, attachments, ...metadata } = message;
     const chars = Array.from(content.replace(/\s+/g, ' ').trim());
     return { ...metadata, preview: chars.slice(0, 240).join(''), previewTruncated: chars.length > 240,
       resourceCount: attachments?.length ?? 0, detailsDeferred: false };

@@ -126,9 +126,18 @@ it.each(['chat', 'thread'] as const)('recovers alternating Feishu and Dashboard 
     expect(history('--limit', '2').messages.map(({ content }: { content: string }) => content)).toEqual([
       '已记录先跑冒烟测试。', groupFollowUp,
     ]);
-    expect(history('--view', 'index', '--query', 'sample.log').messages).toEqual([
+    const indexed = history('--view', 'index', '--query', 'sample.log');
+    expect(indexed.messages).toEqual([
       expect.objectContaining({ source: 'dashboard', preview: operatorDecision, resourceCount: 1 }),
     ]);
+    // P3: the mixed index hint must not point a Dashboard turnId at `quoted`.
+    expect(String(indexed.hint)).toContain('Dashboard');
+    expect(String(indexed.hint)).toContain('--view full');
+    expect(String(indexed.hint)).toContain('不能用 quoted');
+    expect(String(indexed.hint)).not.toContain('用 botmux quoted <id> [<id>');
+    // A pure-Feishu index call keeps the original quoted guidance.
+    const feishuIndex = history('--scope', scope, '--view', 'index');
+    expect(String(feishuIndex.hint)).toContain('botmux quoted');
     const onlyFeishu = history('--scope', scope);
     expect(onlyFeishu.messages.map(({ content }: { content: string }) => content)).toEqual([buildQuestion, environmentUpdate, groupFollowUp]);
     expect(history('--session-id', other.sessionId).messages).toEqual([
@@ -199,6 +208,68 @@ it('degrades to Feishu-only with a non-private dashboardError when the duty reco
     expect(JSON.stringify(corrupt.json)).not.toContain(secretAnswer);
     expect(typeof corrupt.json.dashboardError).toBe('string');
     expect(corrupt.json.dashboardError).not.toMatch(/[{}"]|JSON|at /i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 35_000);
+
+it('tolerates parseable duty records whose fields have wrong types across full/index/query', () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmux-history-badtypes-'));
+  const dataDir = join(root, 'data');
+  const markerDir = join(dataDir, '.botmux-cli-pids');
+  mkdirSync(markerDir, { recursive: true });
+  const bots = join(root, 'bots.json');
+  const appId = 'cli_test';
+  const sessionId = 'bad_types_history';
+  const session = { sessionId, larkAppId: appId, status: 'active', cliId: 'codex-app', scope: 'thread', chatType: 'group',
+    chatId: 'oc_main', rootMessageId: 'om_original', workingDir: root, dutyPrivateTranscript: true } as Session;
+  writeFileSync(bots, JSON.stringify([{ larkAppId: appId, larkAppSecret: 'fixture', cliId: session.cliId }]));
+  seedPersistedSessionRows(dataDir, appId, { [sessionId]: session });
+
+  const dutyDir = join(dataDir, 'duty-sessions');
+  mkdirSync(dutyDir, { recursive: true });
+  const hash = createHash('sha256').update(JSON.stringify([appId, sessionId])).digest('hex');
+  // Valid JSON, wrong field types (Kimi R2 P2 reproduction): input is a number,
+  // answer a number, attachments mix a numeric name / null / junk entry.
+  writeFileSync(join(dutyDir, `${hash}.json`), JSON.stringify({
+    turns: [{
+      id: 'bad-type', input: 42, answer: 7, draft: '', state: 'guided', askedAt: start + 10, answeredAt: start + 20,
+      attachments: [{ name: 99, mimeType: 'text/plain' }, null, 'junk', { name: 'ok.log' }],
+    }],
+    revision: 'r2',
+  }));
+
+  const procStart = readProcessStartIdentity(process.pid);
+  expect(procStart).toBeTruthy();
+  writeFileSync(join(markerDir, String(process.pid)), JSON.stringify({ sessionId, turnId: 'om_follow_up', procStart }));
+
+  const rows = [feishuMessage('ok', 40, groupFollowUp)];
+  const containers = { 'thread:omt_original': rows, 'chat:oc_main': rows };
+  function history(...args: string[]) {
+    const result = spawnSyncTsScript(fixture, ['history', ...args], {
+      cwd: process.cwd(), encoding: 'utf8', timeout: 15_000,
+      env: historyChildEnv(root, dataDir, bots, sessionId, appId, containers),
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const stdout = String(result.stdout);
+    return JSON.parse(stdout.split('\n').filter(line => !line.startsWith('CAPTURE_HTTP=')).join('\n'));
+  }
+
+  try {
+    const full = history();
+    expect(full.messages.map((m: any) => m.content)).toContain(groupFollowUp);
+    expect(full.messages.some((m: any) => m.source === 'dashboard' && m.content === '42')).toBe(true);
+
+    // Index rendering used to throw "content.replace is not a function".
+    const index = history('--view', 'index');
+    expect(index.messages.map((m: any) => m.content ?? m.preview)).toContain('42');
+    const badRow = index.messages.find((m: any) => m.turnId === 'bad-type');
+    expect(badRow).toMatchObject({ preview: '42', resourceCount: 2 });
+
+    const queried = history('--query', '42');
+    expect(queried.messages.some((m: any) => m.turnId === 'bad-type')).toBe(true);
+    const byName = history('--query', 'ok.log');
+    expect(byName.messages.some((m: any) => m.turnId === 'bad-type')).toBe(true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -713,7 +713,7 @@ describe('local-address prompt rule removed', () => {
 describe('buildFollowUpContent', () => {
   const SESSION_ID = 'follow-up-session-456';
 
-  it.each(['codex-app', 'codex', 'claude-code', 'pi', 'traex', 'grok'] as const)(
+  it.each(['codex-app', 'codex', 'claude-code', 'pi', 'traex', 'grok', 'ebsd'] as const)(
     'routes the Dashboard lookup hint to %s only after the Dashboard has joined the conversation', (cliId) => {
       const opts = { cliId, larkAppId: 'app_test', locale: 'zh' as const };
       const ask = '那下一步呢？';

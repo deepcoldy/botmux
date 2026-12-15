@@ -12022,9 +12022,13 @@ async function cmdHistory(rest: string[]): Promise<void> {
       const dashboard = dashboardRead.messages;
       const dashboardNotice = dashboardRead.dashboardError ? { dashboardError: dashboardRead.dashboardError } : {};
       const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
-      const { messages, retrieval } = await readHistoryMessages(appId, window?.feishu ?? raw, readOptions, withCardJson, {
+      // Only a window that actually retains Dashboard rows is a mixed result;
+      // the tail can squeeze all Dashboard items out, leaving Feishu only.
+      const dashboardInWindow = Boolean(window?.dashboard.length);
+      const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
+      const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
       // history. The decisive fact is `sessionScope` (this session's own scope),
       // NOT the chat's `chat_mode`: a thread opened inside a 普通群 keeps
@@ -12064,10 +12068,17 @@ async function cmdHistory(rest: string[]): Promise<void> {
         rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
+        // In a mixed result the two sources have different follow-up keys: Feishu
+        // rows carry om_* messageIds for `quoted`; Dashboard rows carry only a
+        // turnId and are read via `--view full` (attachment names/meta only).
         ...(readOptions.view === 'index' || messages.some(m => (m as any).resources?.length || m.msgType === 'interactive') ? {
           hint: readOptions.view === 'index'
-            ? '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
-            : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
+            ? dashboardInWindow
+              ? '索引未展开卡片或转发。飞书行用 botmux quoted <messageId> [<id> ...] --no-download 定向读全文；Dashboard 行只有 turnId、没有飞书 messageId，不能用 quoted：用 botmux history --view full 查看其正文和附件名称（后台附件不提供 quoted 下载）。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+              : '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+            : dashboardInWindow
+              ? '飞书消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地），只读文本用 --no-download；Dashboard 行的附件仅含名称/类型元数据、正文已在本结果中，不能用 quoted 读取。筛选仅覆盖本次 --limit 窗口。'
+              : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
@@ -12078,14 +12089,35 @@ async function cmdHistory(rest: string[]): Promise<void> {
         value: historyResult,
       });
       // Keep private text and links out of the public message LinkRef registration path.
-      if (window) {
-        const combined = [
-          ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
-          ...filterDashboardHistory(window.dashboard, readOptions),
-        ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
-        console.log(JSON.stringify({ ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
-          contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
-        }, null, 2));
+      if (window && dashboardInWindow) {
+        let mixedOutput: Record<string, unknown> | undefined;
+        try {
+          const combined = [
+            ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
+            ...filterDashboardHistory(window.dashboard, readOptions),
+          ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+          mixedOutput = { ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
+            contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
+          };
+        } catch {
+          // The projection/filter are total for malformed records; this is a
+          // last-resort boundary for an unexpected render failure. The mixed
+          // window may already have squeezed Feishu out, so re-read the ORIGINAL
+          // raw Feishu window instead of emitting the partial windowed subset.
+          const fallback = await readFeishu(raw);
+          const fallbackResult = {
+            ...historyResult,
+            messages: fallback.messages,
+            total: fallback.messages.length,
+            incomplete: fallback.retrieval.detailFailures.length > 0,
+            retrieval: { ...fallback.retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+          };
+          const fallbackDecorated = readOptions.view === 'index' ? fallbackResult : await decorateSessionCliLinkRefResult({
+            sessionId: sid, appId, sourceType: 'history', sourceId: `${effectiveScope}:${fallback.messages.length}`, value: fallbackResult,
+          });
+          mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
+        }
+        console.log(JSON.stringify(mixedOutput, null, 2));
       } else {
         console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
       }
