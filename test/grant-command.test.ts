@@ -1067,4 +1067,45 @@ describe('self-target after command must not hollow into whole-chat grant (R3)',
     expect(await tryHandleGrantCommand('b2', bare as any, 'ou_owner')).toBe(true);
     expect(getBot('b2').config.allowedChatGroups).toEqual(['oc_room']);
   });
+
+  // R4 加固：at 节点夹在拆分命令的两个 text 片段之间（'/gr' @Bot 'ant'）。endSeq 边界会把
+  // 夹在中间的 self 漏判，仍掏空成整群；统一用命令起点 startSeq 判定「命令开始之后」。
+  it('interleaved self at inside split command → usage, whole-chat NOT opened', async () => {
+    const msg = {
+      message_id: 'om_r5_self', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'at', user_id: '@_user_2', user_name: 'Bot' },
+        { tag: 'text', text: 'ant ' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', name: 'Bot', id: { open_id: 'ou_bot' } },
+        { key: '@_user_2', name: 'Bot', id: { open_id: 'ou_bot' } },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('interleaved human at inside split command is retained as the grant target', async () => {
+    const msg = {
+      message_id: 'om_r5_human', chat_id: 'oc_room',
+      content: JSON.stringify({ content: [[
+        { tag: 'at', user_id: '@_user_1', user_name: 'Bot' },
+        { tag: 'text', text: '/gr' },
+        { tag: 'at', user_id: '@_user_2', user_name: '张三' },
+        { tag: 'text', text: 'ant ' },
+      ]] }),
+      mentions: [
+        { key: '@_user_1', name: 'Bot', id: { open_id: 'ou_bot' } },
+        { key: '@_user_2', name: '张三', id: { open_id: 'ou_human' } },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg as any, 'ou_owner')).toBe(true);
+    const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
+    expect(msgType).toBe('interactive');
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_human']);
+    expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
 });

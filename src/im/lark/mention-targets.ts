@@ -116,15 +116,16 @@ function resolvePostAtIdentity(
   return resolveMentionIdentity(m);
 }
 
-/** post 命令在拼接文本中覆盖到的首/末 text 节点 seq（节点序跨段落连续）。 */
-interface PostCommandSpan { startSeq: number; endSeq: number }
+/** post 命令首字符所在的 text 节点 seq（节点序跨段落连续）。 */
+interface PostCommandSpan { startSeq: number }
 
 /**
- * 在 post 文档的【拼接 text 文本】里定位命令词，并把字符偏移映射回节点 seq。
+ * 在 post 文档的【拼接 text 文本】里定位命令词，并把匹配起点的字符偏移映射回节点 seq。
  * 与路由层 extractMessageTextForRouting 的拼接一致：跨段落、只取 tag==='text' 节点、
  * 直接 join('')。富文本局部加粗/样式会把一个命令拆到相邻 text 节点（如 '/gr' + 'ant '），
  * 逐节点 cmdPattern.test 会漏判，导致位置语义三处不一致；统一用本定位。
- * 返回命令首字符所在节点与末字符所在节点；拼接文本无命令时返回 null。
+ * 调用方以 startSeq 为「命令开始」边界：节点序在它之前的 at 是命令前点名，其后（含夹在
+ * 命令片段之间的 at）都属命令开始之后。拼接文本无命令时返回 null。
  */
 function locatePostCommand(inner: any, cmdPattern: CommandPattern): PostCommandSpan | null {
   if (!Array.isArray(inner?.content)) return null;
@@ -144,17 +145,10 @@ function locatePostCommand(inner: any, cmdPattern: CommandPattern): PostCommandS
   }
   const m = cmdPattern.exec(joined);
   if (!m || m.index < 0 || m[0].length === 0) return null;
-  const charNode = (off: number): number | undefined => {
-    for (const sp of spans) {
-      if (off >= sp.start && off < sp.end) return sp.seq;
-    }
-    return undefined;
-  };
-  // 末字符偏移取 m.index + len - 1（end 是排他上界）。
-  const startSeq = charNode(m.index);
-  const endSeq = charNode(m.index + m[0].length - 1);
-  if (startSeq === undefined || endSeq === undefined) return null;
-  return { startSeq, endSeq };
+  for (const sp of spans) {
+    if (m.index >= sp.start && m.index < sp.end) return { startSeq: sp.seq };
+  }
+  return null;
 }
 
 /** 从 post inline `at` 节点取非本 bot 的目标（user_name 兜 name），按 user_id 去重、保持顺序。
@@ -191,8 +185,10 @@ function parsePostAtMentions(message: any, botOpenId: string | undefined, cmdPat
   for (const a of ats) {
     const dedup = a.openId || a.appId || a.raw;
     if ((a.openId && a.openId === botOpenId) || seen.has(dedup)) continue;
-    // at 落在命令覆盖到的末节点之前（含命令被拆成多节点、夹在命令片段间的 at）= 命令前点名，剔除。
-    if (cmdSpan && a.seq <= cmdSpan.endSeq) continue;
+    // 命令首字符所在节点之前的 at = 命令前点名，剔除。用 startSeq 而非 endSeq：命令被拆成
+    // 多个 text 片段时，夹在片段之间的 at（如 '/gr' @x 'ant'）也在命令开始之后，应作为
+    // 显式目标保留，避免被位置边界漏掉后掏空成整群授权。单节点命令 startSeq===cmdSeq。
+    if (cmdSpan && a.seq <= cmdSpan.startSeq) continue;
     seen.add(dedup);
     if (!a.openId && !a.appId) { out.push({ openId: '', name: a.name, unresolved: true }); continue; }
     out.push({ openId: a.openId, name: a.name, ...(a.appId ? { appId: a.appId } : {}) });
@@ -299,7 +295,7 @@ export function isCommandTargetOnly(
         seq++;
       }
     }
-    return !!cmdSpan && mySeq > cmdSpan.endSeq;
+    return !!cmdSpan && mySeq > cmdSpan.startSeq;
   }
   return false;
 }
@@ -343,7 +339,8 @@ export function hasSelfTargetAfterCommand(
     for (const para of inner.content) {
       if (!Array.isArray(para)) continue;
       for (const node of para) {
-        if (node?.tag === 'at' && node.user_id && seq > cmdSpan.endSeq) {
+        // 用 startSeq：命令片段之间夹的 self at 也算命令指向的目标，不能漏到整群分支。
+        if (node?.tag === 'at' && node.user_id && seq > cmdSpan.startSeq) {
           const ident = resolvePostAtIdentity(node.user_id, message?.mentions);
           if (ident && isSelfIdentity(ident.openId, ident.appId)) return true;
         }
