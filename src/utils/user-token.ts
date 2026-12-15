@@ -28,7 +28,6 @@ import { randomBytes } from 'node:crypto';
 import { logger } from './logger.js';
 import { withFileLockSync } from './file-lock.js';
 import { type Brand, larkHosts } from '../im/lark/lark-runtime-hosts.js';
-import { readGlobalConfig } from '../global-config.js';
 import { t } from '../i18n/index.js';
 import { type AppVersionReviewLookup, lookupAppVersionReview, reviewHoldsScopes } from './lark-app-version.js';
 import { ON_DEMAND_USER_SCOPES, RESOURCE_DOWNLOAD_OAUTH_SCOPES } from './lark-scope-catalog.js';
@@ -44,6 +43,12 @@ import {
 } from './hosted-oauth-transport.js';
 import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { postOAuthWithClientAuth, registeredClientAssertionFor } from '../im/lark/lark-auth.js';
+import {
+  configuredOAuthCallbackOrigins,
+  LOOPBACK_OAUTH_REDIRECT_URI,
+  oauthRedirectUriFromBase,
+  resolveOAuthRedirectBase,
+} from './oauth-redirect.js';
 
 export class HostedDeviceFlowUnsupportedError extends Error {
   constructor() {
@@ -56,6 +61,7 @@ export class HostedDeviceFlowUnsupportedError extends Error {
 
 const TOKEN_DIR = join(homedir(), '.botmux', 'data');
 const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+const CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
 /** 旧版单文件（升级前都是单 feishu bot）。仅作向后兼容读取，不再写入。 */
 const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
@@ -137,6 +143,9 @@ export interface TokenStore {
   refresh_expires_at: string;   // ISO 8601
   /** Wall-clock start of the explicit authorization flow, preserved on refresh. */
   authorizationStartedAt?: number;
+  /** One-time authorization_code state that produced this token. Used only to
+   *  wake the exact matching in-flight session request; refresh preserves it. */
+  authorizationState?: string;
   scope: string;
   /**
    * token 所属应用 / 品牌。旧的单文件没有这两个字段（undefined）——按"属于升级前
@@ -242,6 +251,75 @@ function removePendingLogin(state: string): void {
   try { unlinkSync(path); } catch { /* already absent */ }
 }
 
+/** Memory and disk pending entries share the same five-minute validity rule. */
+function readValidPendingLogin(state: string): PendingLogin | null {
+  const memory = pendingLogins.get(state);
+  const pending = memory ?? loadPendingLogin(state);
+  if (!pending || Date.now() - pending.createdAt > 5 * 60_000) {
+    pendingLogins.delete(state);
+    removePendingLogin(state);
+    return null;
+  }
+  return pending;
+}
+
+function cancellationPath(state: string): string | null {
+  return /^[a-f0-9]{64}$/.test(state) ? join(CANCEL_DIR, `${state}.json`) : null;
+}
+
+/** A secret-free, cross-process tombstone for an origin/policy cancellation. */
+function cancelAuthorizationCodeState(state: string): void {
+  const path = cancellationPath(state);
+  if (!path) return;
+  try {
+    mkdirSync(CANCEL_DIR, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(path, JSON.stringify({ state, cancelledAt: Date.now() }), { mode: 0o600 });
+  } catch (error) {
+    // The next callback still has the deadline guard, but an unwritable
+    // tombstone must be visible rather than silently weakening cancellation.
+    logger.warn(`[user-token] failed to persist OAuth cancellation for ${state.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function isAuthorizationCodeStateCancelled(state: string): boolean {
+  const path = cancellationPath(state);
+  if (!path) return false;
+  try {
+    const record = JSON.parse(readFileSync(path, 'utf8')) as { state?: string };
+    return record.state === state;
+  } catch {
+    // An unreadable tombstone is fail-closed: random state collision is already
+    // negligible, and cleanup never needs to resurrect an active login.
+    return existsSync(path);
+  }
+}
+
+// Real Dashboard callbacks are fanned back into the owning daemon over IPC, so
+// this in-memory check closes the gap before a background poll can persist the
+// cancellation tombstone. The file remains the cross-process fallback.
+const authorizationOriginChecks = new Map<string, () => boolean>();
+function authorizationCodeStateBlocked(state: string): boolean {
+  const isCurrent = authorizationOriginChecks.get(state);
+  if (isCurrent && !isCurrent()) {
+    cancelAuthorizationCodeState(state);
+    return true;
+  }
+  return isAuthorizationCodeStateCancelled(state);
+}
+
+function cleanupAuthorizationCancellations(): void {
+  try {
+    for (const name of readdirSync(CANCEL_DIR)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const path = join(CANCEL_DIR, name);
+      try {
+        const record = JSON.parse(readFileSync(path, 'utf8')) as { cancelledAt?: number };
+        if (!Number.isFinite(record.cancelledAt) || Date.now() - record.cancelledAt! > 24 * 60 * 60_000) unlinkSync(path);
+      } catch { /* retain malformed entries: fail closed for their exact state */ }
+    }
+  } catch { /* directory absent */ }
+}
+
 function cleanupPendingLogins(): void {
   try {
     for (const name of readdirSync(PENDING_DIR)) {
@@ -278,6 +356,8 @@ interface TokenReplacementResult {
   superseded: boolean;
   /** The file is gone, or this login's epoch was revoked. Do not keep the in-memory token. */
   absent?: boolean;
+  /** A caller-specific final guard (deadline/cancellation/origin) refused the write. */
+  guardRefused?: boolean;
 }
 
 type TokenReplacementPolicy = 'authorization' | 'refresh';
@@ -306,11 +386,15 @@ function replaceTokenForApp(
   expected?: TokenStore,
   policy: TokenReplacementPolicy = 'authorization',
   epoch?: number,
+  beforeWrite?: () => boolean,
 ): TokenReplacementResult {
   const path = tokenPathForApp(appId, openId);
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   return withFileLockSync(path, () => {
+    if (beforeWrite && !beforeWrite()) {
+      return { saved: false, token, droppedScopes: [], superseded: true, guardRefused: true };
+    }
     if (isUsableOpenId(openId) && epoch !== undefined && readUserTokenEpochUnlocked(appId, openId) !== epoch) {
       return {
         saved: false,
@@ -738,6 +822,7 @@ async function refreshToken(
         : token.refresh_expires_at,
       scope: data.scope || token.scope,
       ...(token.authorizationStartedAt !== undefined ? { authorizationStartedAt: token.authorizationStartedAt } : {}),
+      ...(token.authorizationState ? { authorizationState: token.authorizationState } : {}),
       appId,
       brand,
       // 归属不因刷新而改变——刷新的是同一个人的 token。旧文件没有 openId 时保持
@@ -898,7 +983,6 @@ export async function resolveUserToken(
 
 // ─── Public API: OAuth login flow ─────────────────────────────────────────────
 
-const DEFAULT_PORT = 9768;
 /**
  * 普通登录只申请消息读取和授权续期。
  * 飞书会校验授权链接里的每个 scope；默认捆绑文档权限会让仅开通消息能力的
@@ -962,6 +1046,15 @@ export type UserAuthorizationPollResult =
     appVersionReview?: AppVersionReviewLookup;
   };
 
+export interface UserAuthorizationRequest {
+  authUrl: string;
+  expiresIn: number;
+  scopes: string[];
+  flow: 'device_code' | 'authorization_code';
+  state?: string;
+  poll: () => Promise<UserAuthorizationPollResult>;
+}
+
 export async function requestUserAuthorization(
   appId: string,
   appSecret: string,
@@ -971,12 +1064,7 @@ export async function requestUserAuthorization(
   isCurrent: () => boolean,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-): Promise<{
-  authUrl: string;
-  expiresIn: number;
-  scopes: string[];
-  poll: () => Promise<UserAuthorizationPollResult>;
-}> {
+): Promise<UserAuthorizationRequest> {
   if (!isUsableOpenId(openId) || !isCurrent()) throw new Error('authorization_origin_changed');
   const authEpoch = readUserTokenEpoch(appId, openId);
   const authorizationStartedAt = Date.now();
@@ -984,15 +1072,25 @@ export async function requestUserAuthorization(
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hostedTransport = hostedOAuthRequired(appId, appSecret, assertionConfig)
     ? requireHostedOAuthTransport(appId) : undefined;
+  // Feishu device authorization does not support client_assertion. Do not send
+  // a request that is guaranteed to fail; use the same callback-backed flow as
+  // /login while retaining the session request's frozen origin and epoch.
+  if (assertionConfig) {
+    return requestAuthorizationCode(appId, appSecret, brand, extraScopes, openId, isCurrent, openApiBaseUrl, assertionConfig);
+  }
   let responseOK: boolean;
+  let responseStatus: number;
   let device: HostedOAuthDevicePayload;
   if (hostedTransport) {
     const result = await hostedTransport.beginDevice({
       appId, brand, scopes, ...(openApiBaseUrl ? { openApiBaseUrl } : {}),
       signal: AbortSignal.timeout(8_000),
     });
-    if (isHostedDeviceFlowUnsupported(result)) throw new HostedDeviceFlowUnsupportedError();
+    if (isHostedDeviceFlowUnsupported(result)) {
+      return requestAuthorizationCode(appId, appSecret, brand, extraScopes, openId, isCurrent, openApiBaseUrl);
+    }
     responseOK = result.ok;
+    responseStatus = result.status;
     device = result.body;
   } else if (assertionConfig) {
     const result = await postOAuthWithClientAuth<HostedOAuthDevicePayload>({
@@ -1006,6 +1104,7 @@ export async function requestUserAuthorization(
       signal: AbortSignal.timeout(8_000),
     });
     responseOK = result.ok;
+    responseStatus = result.status;
     device = result.body;
   } else {
     const response = await fetch(`${larkHosts(brand).accounts}/oauth/v1/device_authorization`, {
@@ -1018,7 +1117,11 @@ export async function requestUserAuthorization(
       signal: AbortSignal.timeout(8_000),
     });
     responseOK = response.ok;
+    responseStatus = response.status;
     device = await response.json() as HostedOAuthDevicePayload;
+  }
+  if (isHostedDeviceFlowUnsupported({ status: responseStatus, body: device })) {
+    return requestAuthorizationCode(appId, appSecret, brand, extraScopes, openId, isCurrent, openApiBaseUrl);
   }
   if (!responseOK || device.error) throw new Error('device_authorization_failed');
   if (!device.device_code || !device.verification_uri_complete
@@ -1132,7 +1235,8 @@ export async function requestUserAuthorization(
         openId,
         ...(authorized.userName ? { userName: authorized.userName } : {}),
         ...onDemandMarker(scopes, data.scope),
-      }, appId, brand, openId, undefined, 'authorization', authEpoch);
+      }, appId, brand, openId, undefined, 'authorization', authEpoch,
+      () => isCurrent() && Date.now() < expiresAt);
       if (!replacement.saved) {
         return {
           status: 'failed',
@@ -1149,6 +1253,7 @@ export async function requestUserAuthorization(
     authUrl: device.verification_uri_complete,
     expiresIn,
     scopes,
+    flow: 'device_code',
     poll: () => {
       if (!isCurrent()) return Promise.resolve({ status: 'failed', error: 'authorization_origin_changed' });
       if (terminal) return Promise.resolve(terminal);
@@ -1200,11 +1305,7 @@ export const FEED_GROUP_OAUTH_SCOPES = [
  * registered in the app's console redirect-URL whitelist either way.
  */
 export function resolveOAuthRedirectUri(): string {
-  try {
-    const base = readGlobalConfig().oauthRedirectBase?.trim().replace(/\/+$/, '');
-    if (base && /^https?:\/\//.test(base)) return `${base}/oauth/callback`;
-  } catch { /* fall through to legacy */ }
-  return `http://127.0.0.1:${DEFAULT_PORT}/callback`;
+  return oauthRedirectUriFromBase(resolveOAuthRedirectBase().effective);
 }
 
 /**
@@ -1222,13 +1323,13 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-  options: { includeDefaultScopes?: boolean } = {},
+  options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
 ): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
   if (hosted) requireHostedOAuthTransport(appId);
   const state = randomBytes(32).toString('hex');
-  const redirectUri = resolveOAuthRedirectUri();
+  const redirectUri = options?.redirectUri ?? resolveOAuthRedirectUri();
 
   // By default, retain the ordinary login scopes and all existing user scopes.
   // A specialized flow may omit only the default bundle; existing scopes still
@@ -1274,8 +1375,148 @@ export function generateAuthUrl(
     if (Date.now() - p.createdAt > 5 * 60_000) pendingLogins.delete(s);
   }
   cleanupPendingLogins();
+  cleanupAuthorizationCancellations();
 
   return { authUrl, state, expiresAt: pendingLogins.get(state)!.createdAt + 5 * 60_000 };
+}
+
+/** Watch the per-user token produced by one exact authorization_code state.
+ * The token file is the cross-process completion signal: Dashboard, loopback
+ * and chat paste-back all converge here without importing daemon memory. */
+export function trackAuthorizationCodeRequest(input: {
+  appId: string;
+  appSecret: string;
+  brand: Brand;
+  openId: string;
+  state: string;
+  authUrl: string;
+  isCurrent?: () => boolean;
+  openApiBaseUrl?: string;
+  clientAssertion?: LarkClientAssertionConfig;
+}): UserAuthorizationRequest {
+  const pending = readValidPendingLogin(input.state);
+  const scopes = pending?.scopes ?? [];
+  const expiresAt = (pending?.createdAt ?? Date.now()) + 300_000;
+  const expiresIn = Math.max(1, Math.ceil((expiresAt - Date.now()) / 1_000));
+  const isCurrent = input.isCurrent ?? (() => true);
+  authorizationOriginChecks.set(input.state, isCurrent);
+  let terminal: UserAuthorizationPollResult | undefined;
+  let inFlight: Promise<UserAuthorizationPollResult> | undefined;
+
+  const poll = (): Promise<UserAuthorizationPollResult> => {
+    if (!isCurrent()) {
+      cancelAuthorizationCodeState(input.state);
+      authorizationOriginChecks.delete(input.state);
+      return Promise.resolve({ status: 'failed', error: 'authorization_origin_changed' });
+    }
+    if (terminal) return Promise.resolve(terminal);
+    if (inFlight) return inFlight;
+    if (Date.now() >= expiresAt) {
+      authorizationOriginChecks.delete(input.state);
+      return Promise.resolve({ status: 'failed', error: 'expired_token' });
+    }
+    const loaded = loadTokenForApp(input.appId, input.brand, input.openId);
+    if (!loaded || loaded.token.authorizationState !== input.state) return Promise.resolve({ status: 'pending' });
+    if (loaded.token.openId !== input.openId || !loaded.token.access_token) {
+      return Promise.resolve({ status: 'failed', error: 'authorization_user_mismatch' });
+    }
+    inFlight = (async (): Promise<UserAuthorizationPollResult> => {
+      if (!isCurrent()) {
+        cancelAuthorizationCodeState(input.state);
+        return { status: 'failed', error: 'authorization_origin_changed' };
+      }
+      if (Date.now() >= expiresAt) return { status: 'failed', error: 'expired_token' };
+      const granted = new Set(splitScopes(loaded.token.scope));
+      const missingScopes = scopes.filter(scope => !granted.has(scope));
+      if (missingScopes.length > 0) {
+        const hosted = hostedOAuthRequired(input.appId, input.appSecret, input.clientAssertion);
+        const appVersionReview: AppVersionReviewLookup = hosted
+          ? { state: 'unknown', reason: 'hosted OAuth transport has no app-version review capability' }
+          : await lookupAppVersionReview(input.appId, input.appSecret, input.brand, {
+            ...(input.openApiBaseUrl ? { openApiBaseUrl: input.openApiBaseUrl } : {}),
+            ...(input.clientAssertion ? { clientAssertion: input.clientAssertion } : {}),
+            signal: AbortSignal.timeout(Math.max(1, Math.min(8_000, expiresAt - Date.now()))),
+          }).catch((error: unknown): AppVersionReviewLookup => ({
+            state: 'unknown', reason: error instanceof Error ? error.message : String(error),
+          }));
+        return { status: 'failed', error: 'authorization_scope_missing', missingScopes, appVersionReview };
+      }
+      return { status: 'ready', token: loaded.token.access_token };
+    })().then(result => {
+      authorizationOriginChecks.delete(input.state);
+      terminal = result;
+      return result;
+    }).finally(() => { inFlight = undefined; });
+    return inFlight;
+  };
+
+  return {
+    authUrl: input.authUrl,
+    expiresIn,
+    scopes,
+    flow: 'authorization_code',
+    state: input.state,
+    poll,
+  };
+}
+
+export async function requestAuthorizationCode(
+  appId: string,
+  appSecret: string,
+  brand: Brand,
+  extraScopes: string[],
+  openId: string,
+  isCurrent: () => boolean = () => true,
+  openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
+): Promise<UserAuthorizationRequest> {
+  if (!isUsableOpenId(openId) || !isCurrent()) throw new Error('authorization_origin_changed');
+  const { authUrl, state } = generateAuthUrl(
+    appId, appSecret, brand, extraScopes, openId, openApiBaseUrl, clientAssertion,
+  );
+  if (!isCurrent()) {
+    pendingLogins.delete(state);
+    removePendingLogin(state);
+    throw new Error('authorization_origin_changed');
+  }
+  return trackAuthorizationCodeRequest({
+    appId, appSecret, brand, openId, state, authUrl, isCurrent,
+    ...(openApiBaseUrl ? { openApiBaseUrl } : {}),
+    ...(clientAssertion ? { clientAssertion } : {}),
+  });
+}
+
+/** Reissue a pending grant with a fresh one-time state pinned to loopback. */
+export function reissueAuthorizationCodeWithLoopback(
+  previousState: string,
+  isCurrent: () => boolean = () => true,
+): UserAuthorizationRequest {
+  const previous = readValidPendingLogin(previousState);
+  if (!previous || !previous.openId || !isCurrent()) throw new Error('authorization_request_expired');
+  const { authUrl, state } = generateAuthUrl(
+    previous.appId,
+    previous.appSecret,
+    previous.brand,
+    previous.scopes ?? [],
+    previous.openId,
+    previous.openApiBaseUrl,
+    previous.clientAssertion,
+    { redirectUri: LOOPBACK_OAUTH_REDIRECT_URI },
+  );
+  pendingLogins.delete(previousState);
+  authorizationOriginChecks.delete(previousState);
+  removePendingLogin(previousState);
+  return trackAuthorizationCodeRequest({
+    appId: previous.appId,
+    appSecret: previous.appSecret,
+    brand: previous.brand,
+    openId: previous.openId,
+    state,
+    authUrl,
+    isCurrent,
+    ...(previous.openApiBaseUrl ? { openApiBaseUrl: previous.openApiBaseUrl } : {}),
+    ...(previous.clientAssertion ? { clientAssertion: previous.clientAssertion } : {}),
+  });
 }
 
 /** Structured callback outcome for programmatic receivers (dashboard IPC).
@@ -1304,7 +1545,7 @@ export async function tryHandleCallbackUrl(url: string): Promise<CallbackHandleR
   // been generated by another process / module instance (dashboard broadcast
   // fans the callback out to every daemon), so a memory-only precheck would
   // reject perfectly valid disk-backed states (PR review).
-  if (!(pendingLogins.get(state) ?? loadPendingLogin(state))) {
+  if (!readValidPendingLogin(state)) {
     return { matched: false, ok: false, message: 'state not pending for this app' };
   }
   const detailed = await handleCallbackUrlDetailed(url);
@@ -1408,10 +1649,12 @@ export function callbackOrigin(url: string): 'own' | 'expired' | 'unknown' {
   if (!stateMatch) return 'unknown';
   let state: string;
   try { state = decodeURIComponent(stateMatch[1]); } catch { return 'unknown'; }
-  if (pendingLogins.has(state) || loadPendingLogin(state)) return 'own';
-  // Started here but past its lifetime: the file lingers until cleanup.
   const path = pendingPath(state);
-  return path && existsSync(path) ? 'expired' : 'unknown';
+  const hadPendingFile = !!path && existsSync(path);
+  if (readValidPendingLogin(state)) return 'own';
+  // Started here but past its lifetime: preserve the page's expired/unknown
+  // distinction even though the invalid pending file has now been removed.
+  return hadPendingFile ? 'expired' : 'unknown';
 }
 
 /**
@@ -1464,9 +1707,12 @@ export async function handleCallbackUrlDetailed(
   const code = decodeURIComponent(match[1]);
   const state = decodeURIComponent(stateMatch[1]);
 
-  const pending = pendingLogins.get(state) ?? loadPendingLogin(state);
+  const pending = readValidPendingLogin(state);
   if (!pending) {
     return { message: '❌ 授权失败：state 不匹配或已过期，请重新发起授权' };
+  }
+  if (authorizationCodeStateBlocked(state)) {
+    return { message: '❌ 授权已取消，本次没有保存。请由本人重新发起授权。' };
   }
   if (options?.expectedAppId && pending.appId !== options.expectedAppId) {
     return { message: '❌ 授权失败：该回调链接不属于当前机器人，请核对后重试' };
@@ -1564,6 +1810,7 @@ export async function handleCallbackUrlDetailed(
         : '',
       scope: data.scope,
       authorizationStartedAt: pending.createdAt,
+      authorizationState: pending.state,
       appId: pending.appId,
       brand: pending.brand,
       openId: ownerOpenId,
@@ -1598,7 +1845,11 @@ export async function handleCallbackUrlDetailed(
     afterCallbackOwnerEpochReadForTest?.(ownerOpenId, authEpoch ?? 0);
     const replacement = replaceTokenForApp(
       token, pending.appId, pending.brand, ownerOpenId, undefined, 'authorization', authEpoch,
+      () => Date.now() - pending.createdAt <= 5 * 60_000 && !authorizationCodeStateBlocked(state),
     );
+    if (replacement.guardRefused) {
+      return { message: '❌ 授权已取消或已过期，本次没有保存。请由本人重新发起授权。' };
+    }
     if (!replacement.saved && replacement.absent) {
       return { message: '❌ 授权已撤销，本次没有保存。请重新 /login。' };
     }
@@ -1641,9 +1892,13 @@ export async function handleCallbackUrl(url: string): Promise<string | null> {
 export function isCallbackUrl(text: string): boolean {
   try {
     const parsed = new URL(text.trim());
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-      && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)
-      && !!parsed.searchParams.get('code');
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.searchParams.get('code')) return false;
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) return true;
+    // Non-loopback paste-back is deliberately narrower: exact /oauth/callback,
+    // both code and state, and an origin derived from trusted local config.
+    return parsed.pathname === '/oauth/callback'
+      && !!parsed.searchParams.get('state')
+      && configuredOAuthCallbackOrigins().has(parsed.origin);
   } catch {
     return false;
   }

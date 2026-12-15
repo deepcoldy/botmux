@@ -47,7 +47,8 @@ vi.mock('node:fs', async (importOriginal) => {
   const orig = await importOriginal<typeof import('node:fs')>();
   return {
     ...orig,
-    existsSync: vi.fn(() => true),
+    existsSync: vi.fn((p: string) => files.has(p)
+      || p === DIR || p === join(DIR, 'oauth-pending') || p === join(DIR, 'oauth-cancelled')),
     mkdirSync: vi.fn(),
     writeFileSync: vi.fn((p: string, data: string) => { files.set(p, data); }),
     readdirSync: vi.fn(() => [...files.keys()]

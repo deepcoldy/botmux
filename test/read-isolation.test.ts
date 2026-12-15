@@ -1008,6 +1008,33 @@ describe('isolatedPaneReattachSafe — start-time contract bump forces cold resp
     expect(migrate(direct, false)).toEqual({ action: 'reattach' });
   });
 
+  it('cold-spawns a complete v26 marker (with larkHosted) solely due to the 26->27 version bump (#5272)', () => {
+    const capabilities = ['credential', 'read', 'write'] as const;
+    const expected = (larkHosted: boolean) => ({
+      requiredCapabilities: capabilities, exactCapabilities: true, larkHosted,
+    });
+    const v26Complete = JSON.stringify({
+      version: 26,
+      bootId: 'v26-complete-marker',
+      state: 'committed',
+      capabilities: [...capabilities],
+      larkHosted: false,
+    });
+    expect(ISOLATION_PANE_MARKER_VERSION).toBeGreaterThanOrEqual(27);
+    expect(isolatedPaneReattachSafe(v26Complete, expected(false))).toBe(false);
+    expect(evaluatePersistentPaneMigration({
+      appliedIsolationCapabilities: [...capabilities],
+      isolationCapableBackend: true,
+      noTransport: false,
+      isolationMarkerPresent: true,
+      policyOffTombstonePresent: false,
+      policyOffTombstoneValid: false,
+      paneProbe: 'exists',
+      pendingProvenancePresent: false,
+      isolationMarkerReattachSafe: isolatedPaneReattachSafe(v26Complete, expected(false)),
+    })).toEqual({ action: 'kill-then-cold-spawn', clearAfterKill: true });
+  });
+
   it('rejects a pre-v11 NO-state marker (the pre-spawn-write shape) → forces cold-spawn once', () => {
     // The generational-race fix (pending→commit) added state:'committed'. A v10
     // marker was written UNCONDITIONALLY before spawn (the vulnerable path) with NO

@@ -297,6 +297,55 @@ export function hostedTurnGrantSourceFor(
 }
 
 /**
+ * Wire id shape enforced by the platform's credential endpoints
+ * (`credentialGrantID`): sessionId is mandatory on hosted requests and must
+ * match this set; turnId, when present, uses the same shape.
+ */
+const HOSTED_CREDENTIAL_WIRE_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+/**
+ * Resolve an ALS-carried ingress source reference into credential-request
+ * material for commands that run BEFORE the dispatch-time turn binding
+ * (`/login` on a brand-new topic/DM or an existing session where slash
+ * interception precedes bindForDispatch).
+ *
+ * Return semantics intentionally mirror {@link hostedTurnGrantSourceFor}:
+ *  - `undefined`: this bot is not on the hosted transport; the caller keeps the
+ *    ordinary bound-turn/direct path;
+ *  - `null`: hosted but the current message carries no valid, matching source —
+ *    the caller must fail closed instead of sending an unsigned request;
+ *  - material: turnProof/turnGrantId plus a digest computed over the exact
+ *    session/turn ids the caller will put on the wire.
+ *
+ * This never weakens {@link hostedTurnGrantSourceFor}: the ordinary gate still
+ * requires an explicit dispatch binding. Identity checks (app + authenticated
+ * message id) live in {@link HostedTurnProvenanceStore.sourceRequestGrant}.
+ */
+export function hostedTurnGrantSourceFromIngressRef(
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  sourceRef: string | undefined,
+  expected: { messageId: string; sessionId: string; turnId: string },
+): HostedTurnGrantSource | null | undefined {
+  if (botConfig.larkTransport?.mode !== 'hosted') return undefined;
+  if (!sourceRef) return null;
+  if (!expected.messageId || !expected.sessionId || !expected.turnId) return null;
+  if (!HOSTED_CREDENTIAL_WIRE_ID_RE.test(expected.sessionId)
+    || !HOSTED_CREDENTIAL_WIRE_ID_RE.test(expected.turnId)) {
+    return null;
+  }
+  try {
+    return hostedTurnProvenance.sourceRequestGrant(sourceRef, {
+      appId: botConfig.larkAppId,
+      messageId: expected.messageId,
+      sessionId: expected.sessionId,
+      turnId: expected.turnId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve this turn's identity from the platform. Never throws.
  */
 export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs): Promise<PlatformIdentityResolution> {

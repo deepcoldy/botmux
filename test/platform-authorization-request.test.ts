@@ -18,6 +18,7 @@ import type { CredentialRequest, CredentialRequestResult } from '../src/platform
 import type { TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
+import { hostedTurnGrantSourceFromIngressRef } from '../src/core/platform-credential-source.js';
 
 const turnGolden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
   iat: number;
@@ -505,6 +506,113 @@ describe('askPlatformToAuthorize', () => {
       hostedTurnProvenance.clearSession(sessionId);
       vi.useRealTimers();
     }
+  });
+
+  describe('sessionless /login ingress source', () => {
+    const config = {
+      ...bot(['lark-user']),
+      larkAppId: 'cli_example',
+      larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' },
+    };
+
+    function captureLoginSource(messageId = 'om_login_1') {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const turnGrantId = `grant-login-${messageId}`;
+      const proof = issueHostedTurnProofForTest({
+        appId: 'cli_example',
+        eventId: `evt-${messageId}`,
+        eventType: 'im.message.receive_v1',
+        messageId,
+        turnGrantId,
+        hostedGeneration: 42,
+        hostedIncarnation: 7,
+        iat: nowSec - 1,
+        exp: nowSec + 59,
+        jti: 'AAAAAAAAAAAAAAAAAAAAAA',
+      });
+      const sourceRef = hostedTurnProvenance.capture({
+        appId: 'cli_example',
+        eventId: `evt-${messageId}`,
+        eventType: 'im.message.receive_v1',
+        messageId,
+        generation: 42,
+        incarnation: 7,
+        turnProof: proof,
+        turnGrantId,
+      });
+      return { sourceRef, proof, turnGrantId };
+    }
+
+    it('resolves the ALS ingress ref into digest material bound to the wire ids', () => {
+      const messageId = 'om_login_resolve_1';
+      const { sourceRef, proof, turnGrantId } = captureLoginSource(messageId);
+      const material = hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId, sessionId: messageId, turnId: messageId,
+      });
+      expect(material).toMatchObject({ turnGrantId });
+      expect(material?.turnProof).toBe(proof);
+      expect(material?.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+    });
+
+    it.each([
+      ['non-hosted transport', { larkTransport: { mode: 'direct' as const } }, 'any-ref', undefined],
+      ['hosted without an ALS ref', config, undefined, null],
+    ])('returns the right sentinel for %s', (_label, cfg, ref, expected) => {
+      const result = hostedTurnGrantSourceFromIngressRef(cfg as any, ref, {
+        messageId: 'om_login_1', sessionId: 'om_login_1', turnId: 'om_login_1',
+      });
+      expect(result).toBe(expected);
+    });
+
+    it('fails closed when the ref belongs to another app or another message', () => {
+      const { sourceRef } = captureLoginSource('om_login_1');
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_1', sessionId: 'sess-1', turnId: 'om_login_1',
+      })).not.toBeNull();
+      expect(hostedTurnGrantSourceFromIngressRef({ ...config, larkAppId: 'other_app' }, sourceRef, {
+        messageId: 'om_login_1', sessionId: 'sess-1', turnId: 'om_login_1',
+      })).toBeNull();
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_other', sessionId: 'sess-1', turnId: 'om_login_other',
+      })).toBeNull();
+    });
+
+    it('rejects wire ids outside the platform credentialGrantID shape', () => {
+      const { sourceRef } = captureLoginSource('om_login_badid');
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_badid', sessionId: 'bad session id!', turnId: 'om_login_badid',
+      })).toBeNull();
+    });
+
+    it('sends an explicit ingress source even though no dispatch turn is bound', async () => {
+      const messageId = 'om_login_send_1';
+      const { sourceRef, turnGrantId } = captureLoginSource(messageId);
+      // No bind()/bindForDispatch(): resolveTurn would be null.
+      const hostedTurn = hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId, sessionId: messageId, turnId: messageId,
+      });
+      const { requests, deps } = setup();
+      const result = await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_alice',
+        sessionId: messageId, turnId: messageId, hostedTurn,
+      }, deps);
+      expect(result.kind).toBe('sent');
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        sessionId: messageId, turnId: messageId, platformUrl: 'https://platform.example.test',
+        hostedTurn: { turnGrantId, requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+    });
+
+    it('does not send when the caller explicitly resolves null (no valid ingress proof)', async () => {
+      const { requests, deps } = setup();
+      const result = await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_alice',
+        sessionId: 'sess-x', turnId: 'om_login_none', hostedTurn: null,
+      }, deps);
+      expect(result).toEqual({ kind: 'unavailable' });
+      expect(requests).toHaveLength(0);
+    });
   });
 });
 

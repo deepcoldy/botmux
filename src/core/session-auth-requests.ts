@@ -29,15 +29,23 @@ export interface SessionAuthRequest {
   /** Session/app liveness used to keep or retire the daemon-side background poll. */
   isValid: () => boolean;
   /** Confirmed private delivery; absent while sending (or for inline requests). */
-  delivery?: 'dm' | 'ephemeral' | 'platform_dm';
+  delivery?: 'inline' | 'dm' | 'ephemeral' | 'platform_dm';
   status: 'pending' | 'ready' | 'failed';
   expiresAt: number;
   poll: SessionAuthPoll;
   dispose: () => void;
+  /** IPC tracker hook: re-arm its physical expiry timer after state rebind. */
+  refreshExpiry?: () => void;
 }
 
 export class SessionAuthRequestStore {
   private readonly byId = new Map<string, SessionAuthRequest>();
+  private clearGeneration = 0;
+
+  /** Advances whenever the owning IPC server tears down the whole registry.
+   *  Restart issuance captures this so a late provider response cannot install
+   *  a fresh grant into an already-closed server. */
+  get lifecycleGeneration(): number { return this.clearGeneration; }
 
   set(requestId: string, request: SessionAuthRequest): void {
     this.byId.set(requestId, request);
@@ -51,6 +59,22 @@ export class SessionAuthRequestStore {
     this.byId.delete(requestId);
   }
 
+  /** Move an in-flight request to the replacement OAuth state after the user
+   *  chooses the card's loopback fallback. No session or identity ownership is
+   *  changed; stale poll completions are ignored by the IPC tracker. */
+  rebindAuthorizationState(previousState: string, authorization: SessionAuthRequest['authorization']): number {
+    let rebound = 0;
+    for (const request of this.byId.values()) {
+      if (request.authorization.state === previousState && request.status === 'pending') {
+        request.authorization = authorization;
+        request.expiresAt = Date.now() + authorization.expiresIn * 1_000;
+        request.refreshExpiry?.();
+        rebound += 1;
+      }
+    }
+    return rebound;
+  }
+
   values(): IterableIterator<SessionAuthRequest> {
     return this.byId.values();
   }
@@ -60,6 +84,7 @@ export class SessionAuthRequestStore {
   }
 
   disposeAndClear(): void {
+    this.clearGeneration += 1;
     for (const request of this.byId.values()) request.dispose();
     this.byId.clear();
   }

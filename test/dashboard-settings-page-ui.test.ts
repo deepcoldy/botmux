@@ -347,7 +347,9 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
 
     const onSave = vi.fn();
     vi.stubGlobal('location', { href: 'https://m-abc.platform.example/settings' });
-    const r = mount(React.createElement(OAuthRedirectBaseRow, { value: '', disabled: false, onSave }));
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback', disabled: false, onSave,
+    }));
     const input = () => r.root.findByProps({ 'data-input': 'oauthRedirectBase' });
     const saveBtn = () => r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' });
     const useCur = () => r.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' });
@@ -370,16 +372,95 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
     act(() => saveBtn().props.onClick());
     expect(onSave).toHaveBeenCalledWith('https://m-abc.platform.example');
 
-    const clear = mount(React.createElement(OAuthRedirectBaseRow, { value: 'https://botmux.example.com', disabled: false, onSave }));
+    const clear = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://botmux.example.com', effectiveOAuthRedirectBase: 'https://botmux.example.com',
+      oauthRedirectBaseSource: 'manual', disabled: false, onSave,
+    }));
     act(() => clear.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.onChange({ currentTarget: { value: '' } }));
     expect(clear.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(false);
     act(() => clear.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
     expect(onSave).toHaveBeenLastCalledWith('');
 
-    const ro = mount(React.createElement(OAuthRedirectBaseRow, { value: 'https://botmux.example.com', disabled: true, onSave: vi.fn() }));
+    const ro = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://botmux.example.com', effectiveOAuthRedirectBase: 'https://botmux.example.com',
+      oauthRedirectBaseSource: 'manual', disabled: true, onSave: vi.fn(),
+    }));
     expect(ro.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow displays the derived platform address without turning it into a manual value', () => {
+    const parsed = parseSettings({
+      oauthRedirectBase: null,
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+    expect(parsed).toMatchObject({
+      oauthRedirectBase: '',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+    // A response from an older daemon still keeps the existing manual editor behavior.
+    expect(parseSettings({ oauthRedirectBase: 'https://legacy-manual.example.com' })).toMatchObject({
+      oauthRedirectBase: 'https://legacy-manual.example.com',
+      effectiveOAuthRedirectBase: null,
+      oauthRedirectBaseSource: 'manual',
+    });
+
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: parsed.oauthRedirectBase,
+      effectiveOAuthRedirectBase: parsed.effectiveOAuthRedirectBase,
+      oauthRedirectBaseSource: parsed.oauthRedirectBaseSource,
+      disabled: false,
+      onSave: vi.fn(),
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://m-machine.platform.example');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('已由平台绑定自动启用');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('https://m-machine.platform.example/oauth/callback');
+    expect(r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow switches an automatic callback to loopback by saving an empty string', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+      disabled: false,
+      onSave,
+    }));
+    const useLoopback = r.root.findByProps({ 'data-action': 'oauth-redirect-base-use-loopback' });
+    expect(useLoopback.children.join('')).toContain('切回本机回环');
+    act(() => useLoopback.props.onClick());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith('');
+
+    const loopback = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback', disabled: false, onSave,
+    }));
+    expect(loopback.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('当前使用本机回环');
+    expect(loopback.root.findAllByProps({ 'data-action': 'oauth-redirect-base-use-loopback' })).toHaveLength(0);
+  });
+
+  it('OAuthRedirectBaseRow keeps the persisted manual value authoritative over the effective field', () => {
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://manual.example.com',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'manual',
+      disabled: false,
+      onSave: vi.fn(),
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://manual.example.com');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('https://manual.example.com/oauth/callback');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .not.toContain('m-machine.platform.example');
+    expect(r.root.findAllByProps({ 'data-action': 'oauth-redirect-base-use-loopback' })).toHaveLength(0);
   });
 });
 

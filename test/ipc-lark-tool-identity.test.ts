@@ -31,6 +31,7 @@ import { __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fall
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { t } from '../src/i18n/index.js';
 import * as schedulerModule from '../src/core/scheduler.js';
@@ -73,12 +74,15 @@ beforeEach(async () => {
   vi.spyOn(bots, 'getBotClient').mockReturnValue({ tokenManager: { getTenantAccessToken: botToken } } as unknown as Client);
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue({ openId: 'ou_sender', type: 'user' } as any);
   vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue('bound-user-token');
+  vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_auth_card');
+  vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
   setIpcAuthSecret('host-test-key');
   ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
 afterEach(async () => {
   clearLarkToolDelegations(dir, 'tool-session');
   await ipc?.close(); ipc = undefined; config.session.dataDir = previousDataDir;
+  __testOnly_resetUserAuthorizationCards();
   setIpcAuthSecret(null); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true });
 });
 async function request(mode: string, accessKey = binding.accessKey) {
@@ -425,6 +429,7 @@ describe('session application identity route', () => {
     }
   });
   it('authorizes the delegated human through the bound tool and retries with the target app token', async () => {
+    session.session.rootMessageId = 'om_root';
     await delegate();
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     expect(await (await request('user')).json()).toMatchObject({
@@ -443,10 +448,15 @@ describe('session application identity route', () => {
       body: JSON.stringify(body),
     });
     const grant = await (await auth('auth-request', { scopes: ['im:chat:read'] })).json();
-    expect(grant).toMatchObject({ ok: true, authUrl: expect.stringContaining('accounts.feishu.cn') });
+    expect(grant).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(typeof grant.requestId).toBe('string');
+    expect(grant.authUrl).toBeUndefined();
+    expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_bound', 'om_root',
+      expect.stringContaining('user_code=delegated'), 'interactive', true);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
       'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
+    expect(vi.mocked(tokens.requestUserAuthorization).mock.calls[0][5]()).toBe(true);
     expect(await (await auth('auth-status', { requestId: grant.requestId })).json()).toEqual({ ok: true, status: 'ready' });
     expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'target-app-grant' });
     expect(tokens.resolveUserToken).toHaveBeenLastCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_target_human', undefined, undefined);
@@ -720,6 +730,7 @@ describe('session application identity route', () => {
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', mode: 'user', credential: 'bound-user-token' });
   });
   it('authorizes the same app on macOS through the installed session entry', async () => {
+    session.session.rootMessageId = 'om_root';
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_sender', type: 'user', source: 'sender' } as any);
     const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'authorized-token' }));
@@ -964,6 +975,7 @@ describe('session application identity route', () => {
     expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
+    session.session.rootMessageId = 'om_root';
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
       triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user'], allowSpeakerSwitch: true }) } } as any);
@@ -1387,6 +1399,7 @@ describe('platform-issued user credentials in a bound session', () => {
     const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
       scopes: [required, 'offline_access'], expiresIn: 600, poll,
+      flow: 'authorization_code', state: 'c'.repeat(64),
     });
     installFakeTool();
     writeFileSync(binding.realBinary, '#!/usr/bin/env node\n' + fakeLarkHelpScript()
@@ -1398,14 +1411,19 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(first.err).toContain(required);
     expect(grants).toHaveLength(1);
 
+    session.session.rootMessageId = 'om_root';
     const response = await scopedAuthRequest([required]);
     expect(response.status).toBe(200);
     const issued = await response.json() as any;
-    expect(issued).toMatchObject({ ok: true, scopes: [required, 'offline_access'] });
+    expect(issued).toMatchObject({ ok: true, delivery: 'inline', scopes: [required, 'offline_access'] });
     expect(typeof issued.requestId).toBe('string');
     expect(issued.requestId.length).toBeGreaterThan(0);
-    expect(issued.authUrl).toContain('local-fallback');
+    expect(issued.authUrl).toBeUndefined();
     expect(issued.message).toContain(required);
+    const card = vi.mocked(larkClient.replyMessage).mock.calls.at(-1)?.[2] as string;
+    expect(card).toContain('local-fallback');
+    expect(card).toContain(required);
+    expect(card).toContain('当前 Bot 自有应用');
     expect(deviceFlow.mock.calls[0]?.slice(0, 5)).toEqual(['cli_bound', 'bound-secret', 'feishu', [required], 'ou_sender']);
     expect(platformRequest).toHaveBeenCalledTimes(1);
 
@@ -1440,6 +1458,7 @@ describe('platform-issued user credentials in a bound session', () => {
       authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
       scopes: [required], expiresIn: 600, poll: vi.fn(),
     });
+    session.session.rootMessageId = 'om_root';
     const response = await scopedAuthRequest([required]);
     expect(response.status).toBe(200);
     expect(platformRequest.mock.calls.map(call => call[0])).toMatchObject([
@@ -1488,6 +1507,7 @@ describe('platform-issued user credentials in a bound session', () => {
       authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-only',
       scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
     });
+    session.session.rootMessageId = 'om_root';
     expect((await scopedAuthRequest(['im:chat:read'])).status).toBe(200);
     expect(platformRequest).not.toHaveBeenCalled();
     expect(deviceFlow).toHaveBeenCalledTimes(1);
@@ -1752,6 +1772,7 @@ describe('platform-issued user credentials in a bound session', () => {
     });
 
     it('the scope request of an unattended turn keeps upstream behaviour when per-person auth is off or there is no policy', async () => {
+      session.session.rootMessageId = 'om_root';
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
       vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
         authUrl: 'https://accounts.example/device?code=X', scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
@@ -1763,7 +1784,9 @@ describe('platform-issued user credentials in a bound session', () => {
           body: JSON.stringify({ scopes: ['im:chat:read'] }),
         });
         expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({ ok: true, authUrl: 'https://accounts.example/device?code=X' });
+        const body = await response.json() as Record<string, unknown>;
+        expect(body).toMatchObject({ ok: true, delivery: 'inline' });
+        expect(body.authUrl).toBeUndefined();
       }
       expect(dm).not.toHaveBeenCalled();
     });
