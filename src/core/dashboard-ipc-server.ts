@@ -2796,7 +2796,12 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
-      const platformUrl = platformAuthorizeUrl(platformBindingUrlForTransport(getBot(liveAppId).config.larkTransport)) ?? undefined;
+      // The registry can drop a bot on reload paths; mirror the guarded read at
+      // the top of this route and fall back to the primary binding page.
+      let renewalPlatformUrl: string | undefined;
+      try { renewalPlatformUrl = platformBindingUrlForTransport(getBot(liveAppId).config.larkTransport); }
+      catch { /* bot missing: use the primary binding */ }
+      const platformUrl = platformAuthorizeUrl(renewalPlatformUrl) ?? undefined;
       if (renewals.includes('regional_authorization_required')) {
         return jsonRes(res, 403, blocked('bytecloud_region_authorization_required', { authorizeUrl: platformUrl }));
       }
