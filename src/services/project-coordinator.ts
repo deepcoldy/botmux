@@ -12,6 +12,7 @@ import {
 import type { Brand } from '../im/lark/lark-hosts.js';
 import {
   mutateProjectGroup,
+  PROJECT_TITLE_MAX_LENGTH,
   readProjectGroup,
   visibleProjectWorkstreams,
   type ProjectGroupState,
@@ -389,7 +390,7 @@ export class ProjectCoordinator {
       const now = nowIso();
       if (action.action === 'init') {
         if (current) throw new Error('project_already_exists');
-        const title = boundedText(action.title, 80);
+        const title = boundedText(action.title, PROJECT_TITLE_MAX_LENGTH);
         const goal = boundedText(action.goal, 500);
         if (!title || !goal) throw new Error('title_and_goal_required');
         return {
