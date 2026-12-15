@@ -1003,7 +1003,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       logger.info(`[oncall-improvement] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
       const brand = normalizeBrand(bot.brand);
       return { readiness: auth.readiness, diagnostics, canAuthorize,
-        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl, bot.clientAssertion).authUrl };
+        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl,
+          bot.clientAssertion, { includeDefaultScopes: false }).authUrl };
     }
     const page = auth.authorizeUrl ?? platformAuthorizeUrl();
     if (result.kind === 'ready') {

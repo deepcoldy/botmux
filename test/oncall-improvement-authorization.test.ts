@@ -189,6 +189,9 @@ it('falls back to the Bot app for an auto draft when the platform rejects a requ
     const urlScopes = url.searchParams.get('scope')!.split(' ');
     expect(urlScopes).toContain(rejectedScope);
     expect(urlScopes).toContain('offline_access');
+    // The oncall draft uses the minimal-scope contract (includeDefaultScopes:false);
+    // the broad default message scope must not leak back into the fallback URL.
+    expect(urlScopes).not.toContain('im:message:readonly');
     expect(ask).toHaveBeenCalledOnce();
     expect(ask.mock.calls[0]?.[0]?.scopes).toEqual(expect.arrayContaining([rejectedScope]));
     expect(result).not.toHaveProperty('delivery');
