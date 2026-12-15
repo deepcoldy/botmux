@@ -105,15 +105,15 @@ describe('buildProjectGroupCard workstream table', () => {
     expect(projectTitleWithoutTaskMarker(title)).toBe(title);
   });
 
-  it.each(['终'.repeat(41), '终'.repeat(42), '终'.repeat(72), '终'.repeat(39) + '😀'])(
-    '只在标题存储上限处剥离被截断的任务编号，正文样例 %#',
+  it.each(['终'.repeat(40), '终'.repeat(41), '终'.repeat(42), '终'.repeat(72), '终'.repeat(39) + '😀'])(
+    '标题达到存储上限时剥离完整或截断的尾部任务标记，正文样例 %#',
     body => {
       const title = (body + ' [task:0917F0D4099C854321C8ACA3F1459C31]').slice(0, 80);
       expect(projectTitleWithoutTaskMarker(title)).toBe(body);
     },
   );
 
-  it.each(['[task:', '[task:a]', '[task:g', '[task:abc 后文', '[task:' + 'f'.repeat(33)])(
+  it.each(['[task:', '[task:a]', '[task:g', '[task:0917g', '[task:abc 后文', '[task:' + 'f'.repeat(33)])(
     '保留恰好到达上限但不符合残片形状的标题尾部 %s',
     tail => {
       const title = tail.padStart(80, '文');
