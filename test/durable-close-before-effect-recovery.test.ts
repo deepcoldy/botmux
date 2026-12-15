@@ -1469,6 +1469,87 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
       operationId: 'op_legacy_cap', sessionKey: 'om_root::cli_test',
     });
     expect(fence).toMatchObject({ kind: 'present', fence: { phase: 'effect_entered', attempt: 1 } });
+    // A non-atomic fallback row must stay unproven: no attempt identity, so
+    // reconcile can never use it as a safe not_applied reopen proof.
+    expect(fence && fence.kind === 'present' ? fence.fence.attemptOwnerId : 'missing').toBeUndefined();
+    expect(fence && fence.kind === 'present' ? fence.fence.attemptEpoch : 'missing').toBeUndefined();
+
+    await real.close();
+  });
+
+  it('never reopens a non-atomic fallback fence as not_applied even when the attempt matches (round-4 double-close)', async () => {
+    let now = 1_000;
+    const real = createStore(() => now);
+    // Legacy external provider: no atomic conditional write, no readSessionLease.
+    const store = Object.create(Object.getPrototypeOf(real)) as SqliteDurableCoordinationStore;
+    Object.assign(store, real);
+    (store as { writeAuxiliaryStateConditionalOnLease?: unknown }).writeAuxiliaryStateConditionalOnLease = undefined;
+    (store as { readSessionLease?: unknown }).readSessionLease = undefined;
+    const facade = createDurableSessionFacade({ store: real, ownerId: 'owner-a' });
+    const initial = makeSession();
+    await admitDurableLarkSession({ facade, message: makeAdmissionMessage(), session: initial });
+    await facade.stop();
+    const sessionKey = 'om_root::cli_test';
+
+    let persisted: Session | undefined = initial;
+    let active: DaemonSession | undefined = {
+      session: initial, larkAppId: 'cli_test', chatId: 'oc_chat', streamCardId: 'om_card',
+    } as DaemonSession;
+    const closeC = vi.fn(async () => ({ ok: true as const, outcome: 'closed' as const }));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store: store as unknown as DurableCoordinationStore,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [], findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: v => { persisted = v; return v; },
+      canOperate: () => true, closeSession: closeC, resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed' }),
+      buildActiveCard: () => JSON.stringify({ card: 'active' }),
+      closeResidualText: () => 'residual', closeRefusedText: e => `refused:${e}`,
+      resumeRefusedText: e => e, ambiguousCloseTimeoutMs: 60_000, now: () => now,
+    });
+    const input = makeCloseControl('evt_fallback_unproven', now);
+    const opId = input.control.operationId;
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected target');
+
+    // A arms via the non-atomic fallback (identity omitted) and begins attempt 1.
+    const leaseA = await real.acquireSessionLease({
+      sessionKey, ownerId: 'owner-a', leaseDurationMs: 1000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected leaseA');
+    await armDurableCloseBeforeEffect({
+      store: store as unknown as DurableCoordinationStore, operationId: opId, sessionKey,
+      attempt: 1, ownerId: 'owner-a', leaseEpoch: leaseA.lease.epoch, now,
+    });
+    await real.enqueueControlOperation({
+      lease: leaseA.lease,
+      operation: { operationId: opId, sessionKey, payload: resolved.target.operationPayload, createdAt: now },
+    });
+    const begunA = await real.beginControlOperationAttempt({ lease: leaseA.lease, operationId: opId });
+    if (begunA.kind !== 'applied') throw new Error('expected begunA');
+
+    // A expires; B takes over and reconciles the fenced attempt.
+    now = 5_000;
+    const leaseB = await real.acquireSessionLease({
+      sessionKey, ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (leaseB.kind !== 'acquired') throw new Error('expected leaseB');
+    await real.releaseSessionLease(leaseB.lease);
+
+    now = 6_000;
+    const dispatch = createDurableSessionControlDispatch({
+      store: store as unknown as DurableCoordinationStore, sessionOwnerId: 'owner-c', resolve: runtime.resolve,
+    });
+    // Must stay unknown (not the not_applied reopen) because the fallback fence
+    // carries no provable identity.
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).rejects.toThrow('backend cannot yet prove the lifecycle outcome');
+    expect(closeC).not.toHaveBeenCalled();
+    expect(await real.readControlOperation(opId)).toMatchObject({ state: 'ambiguous', attempts: 1 });
 
     await real.close();
   });

@@ -157,6 +157,13 @@ async function writeCloseEffectFence(input: {
         leaseUntil: 0,
       }
     : undefined;
+  // Only a commit linearized with the Session-lease generation may carry
+  // usable attempt identity. A non-atomic fallback (legacy provider without the
+  // conditional write) is best-effort: its snapshot check has a TOCTOU window,
+  // so the row must stay unproven (no identity) and reconcile can only treat it
+  // as unknown/timeout — never as a safe not_applied reopen that could double
+  // close.
+  const atomicLeaseProof = supportsAtomicLeaseWrite && sessionLeaseToken !== undefined;
   // Stores without the atomic conditional commit can only do a best-effort
   // snapshot check. Never hard-fail when readSessionLease is absent (legacy
   // external providers): that would strand the operation in `pending` before
@@ -222,12 +229,12 @@ async function writeCloseEffectFence(input: {
       attempt: input.attempt,
       phase: input.phase,
       updatedAt: input.now,
-      ...(input.leaseEpoch !== undefined
+      ...(atomicLeaseProof
         ? { attemptOwnerId: input.ownerId, attemptEpoch: input.leaseEpoch }
         : {}),
     } as unknown as DurableJson;
     const expectedRevision = current?.revision ?? null;
-    if (supportsAtomicLeaseWrite && sessionLeaseToken) {
+    if (atomicLeaseProof) {
       // Linearize the Session-generation check with the fence commit so a
       // takeover cannot land between a snapshot read and the write (TOCTOU).
       const written = await input.store.writeAuxiliaryStateConditionalOnLease!({
