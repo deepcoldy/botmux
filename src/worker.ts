@@ -686,7 +686,7 @@ import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
 import { currentOpenCodeOffset, drainOpenCodeSession } from './services/opencode-transcript.js';
-import { latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
+import { findOpenCodeOpeningSession, latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
@@ -18017,7 +18017,10 @@ let mtrBridgeOffset = 0;
 let mtrBridgeBaselineDone = false;
 let openCodeBridgeSource: OpenCode2TranscriptSource | undefined;
 let openCodeBridgeOffset = -1;
-let openCodeOpeningPrompt: { baseline: number; content: string } | undefined;
+// An empty HOME can spend over two minutes installing OpenCode plugins
+// before its first user row. After this bound the normal submit grace applies.
+const OPENCODE_OPENING_HOLD_MS = parseTestMsEnv('BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS') ?? 180_000;
+let openCodeOpeningPrompt: { baseline: number; content: string; workingDir: string; owner?: CodexPendingTurn } | undefined;
 /** Codex sessionId we received via writeInput but haven't yet resolved a
  *  rollout file for. The poller keeps retrying — the file appears on
  *  Codex's first user submit, but with some race delay after our submit
@@ -24734,13 +24737,19 @@ function openCodeBridgeAttach(nativeSessionId: string, baselineExisting = false)
 
 function openCodeBridgeIngest(): void {
   // API-only turns may pass --prompt without a durable dispatch receipt.
-  // Use the same native submission check as queued input before attaching.
-  if (!openCodeBridgeSource && openCodeOpeningPrompt) {
-    const { baseline, content } = openCodeOpeningPrompt;
-    const receipt = cliAdapter?.findInitialPromptArgSubmission?.(baseline, content);
-    if (receipt?.submitted && receipt.cliSessionId) {
-      openCodeBridgeAttach(receipt.cliSessionId);
-      persistCliSessionId(receipt.cliSessionId);
+  if (!openCodeBridgeSource && openCodeOpeningPrompt?.owner) {
+    const { baseline, content, workingDir, owner } = openCodeOpeningPrompt;
+    if (!backend || cliRestartInProgress || !codexBridgeQueue.peek().includes(owner) || owner.passedBySuccessor) {
+      openCodeOpeningPrompt = undefined;
+      return;
+    }
+    const nativeId = findOpenCodeOpeningSession(baseline, content, workingDir);
+    if (nativeId) {
+      openCodeBridgeAttach(nativeId);
+      persistCliSessionId(nativeId);
+    } else {
+      codexBridgeQueue.refreshUnstartedHeadAttributionLease(Date.now(), OPENCODE_OPENING_HOLD_MS,
+        turn => turn === owner);
     }
   }
   if (!openCodeBridgeSource) return;
@@ -28448,7 +28457,9 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
             shouldFenceRpcEngine = true;
           }
         }
-        if (retiredRpcOwner || turn.dispatchAttempt !== undefined) {
+        const expiredOpening = typeof openCodeOpeningPrompt !== 'undefined' && openCodeOpeningPrompt?.owner === turn;
+        if (expiredOpening) openCodeOpeningPrompt = undefined;
+        if (retiredRpcOwner || turn.dispatchAttempt !== undefined || (expiredOpening && lastInitConfig?.apiOnly)) {
           emitTurnTerminal(
             turn.turnId,
             'ambiguous',
@@ -32402,6 +32413,11 @@ async function handleExactTurnInterrupt(
     traexAutoModelController?.endTurn(turnId);
     for (let i = pendingMessages.length - 1; i >= 0; i--) {
       if (pendingMessages[i]!.turnId === turnId) pendingMessages.splice(i, 1);
+    }
+    if (cliAdapter?.id === 'opencode' && openCodeOpeningPrompt?.owner?.turnId === turnId
+      && openCodeOpeningPrompt.owner.dispatchAttempt === currentBotmuxDispatchAttempt) {
+      openCodeOpeningPrompt = undefined;
+      dropStructuredPendingTurn(turnId, currentBotmuxDispatchAttempt);
     }
     retireDoubaoBridgeTurnOnInterrupt(turnId, currentBotmuxDispatchAttempt);
     if (typeof noteClaudeOpenTurnUserStop === 'function') {
@@ -49036,7 +49052,7 @@ async function spawnCliBody(
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
   openCodeOpeningPrompt = cfg.cliId === 'opencode' && preparedInitialPrompt && !hasDurableInitialPrompt && !effectiveResume
-    ? { baseline: Date.now() - 1, content: preparedInitialPrompt }
+    ? { baseline: Date.now() - 1, content: preparedInitialPrompt, workingDir: cfg.workingDir }
     : undefined;
   lastSpawnQueuedInitialPrompt = initialPromptDelivery.queuedContent;
   lastSpawnQueuedInitialPromptLogicalContent = initialPromptDelivery.logicalContent;
@@ -62334,7 +62350,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             argvMarkInput.submittedMessage,
             argvMarkInput.cursorInputMarker,
           );
-          if (argvBridgeTurnId) codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
+          if (argvBridgeTurnId) {
+            codexBridgeQueue.confirmPendingTurn(argvBridgeTurnId, undefined, msg.dispatchAttempt);
+            if (openCodeOpeningPrompt) {
+              openCodeOpeningPrompt.owner = codexBridgeQueue.peek().find(turn =>
+                turn.turnId === argvBridgeTurnId && turn.dispatchAttempt === msg.dispatchAttempt);
+            }
+          }
         }
         // Queue the initial prompt for flushPending (pure decision, unit-tested):
         //  - paste (no engine): normal queue.

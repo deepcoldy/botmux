@@ -81,6 +81,7 @@ function createOpenCodeDb(dbPath: string): void {
   const db = openDatabaseSyncNow(dbPath);
   if (!db) throw new Error('sqlite engine unavailable in test runtime');
   db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, directory TEXT);
     CREATE TABLE message (
       id TEXT PRIMARY KEY,
       session_id TEXT,
@@ -98,10 +99,11 @@ function createOpenCodeDb(dbPath: string): void {
   db.close();
 }
 
-function insertUserPart(dbPath: string, content: string, sessionId: string): void {
+function insertUserPart(dbPath: string, content: string, sessionId: string, directory: string): void {
   const db = openDatabaseSyncNow(dbPath);
   if (!db) throw new Error('sqlite engine unavailable in test runtime');
   const now = Date.now();
+  db.prepare('INSERT INTO session VALUES (?, NULL, ?, ?)').run(sessionId, now, directory);
   db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)')
     .run('msg-1', sessionId, now, JSON.stringify({ role: 'user' }));
   db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, ?, ?, ?)')
@@ -151,7 +153,8 @@ setInterval(() => {
 `;
 
 describe('OpenCode argv-baked first prompt start gate', () => {
-  it.each([1, undefined])('recovers the stored --prompt reply with dispatchAttempt=%s', async dispatchAttempt => {
+  it.each(['durable', 'normal', 'slow', 'unmatched', 'interrupted'])('attributes the --prompt reply once: %s', async scenario => {
+    const dispatchAttempt = scenario === 'durable' ? 1 : undefined;
     const root = mkdtempSync(join(tmpdir(), 'opencode-argv-gate-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
@@ -177,6 +180,10 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       LARK_APP_ID: 'app_test',
       LARK_APP_SECRET: 'secret',
       FAKE_PHASE_FILE: phaseFile,
+      ...(scenario === 'slow' || scenario === 'unmatched' ? {
+        BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '1800',
+        BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS: scenario === 'slow' ? '12000' : '2500',
+      } : {}),
       BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
       BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '150',
@@ -203,6 +210,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       larkAppSecret: 'secret',
       turnId: 'om_turn',
       dispatchAttempt,
+      apiOnly: scenario !== 'durable',
       cliVersion: '1.19.3',
     } satisfies DaemonToWorker);
 
@@ -225,21 +233,52 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       expect(logs.join('').includes('Deferred recheck still missing — notifying user')).toBe(false);
     }
 
+    if (scenario === 'interrupted') {
+      await delay(450);
+      child.send({ type: 'interrupt_turn', turnId: 'om_turn', requestId: 'stop' } satisfies DaemonToWorker);
+      await expect.poll(() => messages.find(m => m.type === 'turn_interrupt_result'), { timeout: 5_000 })
+        .toMatchObject({ delivered: true });
+    }
+    if (scenario === 'slow' || scenario === 'unmatched') {
+      // Another process submitted a prefix while this CLI was still installing plugins.
+      const sibling = openDatabaseSyncNow(dbPath)!;
+      try {
+        const now = Date.now();
+        sibling.prepare('INSERT INTO session VALUES (?, NULL, ?, ?)').run('ses_other', now, dataDir);
+        sibling.prepare('INSERT INTO message VALUES (?, ?, ?, ?)').run('other', 'ses_other', now,
+          JSON.stringify({ role: 'user' }));
+        sibling.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('other-part', 'other', 'ses_other', now,
+          JSON.stringify({ type: 'text', text: 'hello' }));
+      } finally {
+        sibling.close();
+      }
+      if (scenario === 'slow') {
+        await delay(4_200);
+        expect(messages.some(m => m.type === 'turn_input_superseded' || m.type === 'turn_terminal')).toBe(false);
+      } else {
+        await expect.poll(() => messages.filter(m => m.type === 'turn_terminal'), { timeout: 10_000 })
+          .toMatchObject([{ turnId: 'om_turn', status: 'ambiguous', errorCode: 'structured_start_timeout' }]);
+      }
+      expect(messages.some(m => m.type === 'cli_session_id')).toBe(false);
+    }
+
     // OpenCode finally consumes --prompt: the user row + session exist, and the
     // TUI redraws into the running frame.
-    insertUserPart(dbPath, prompt, 'ses_test_opencode_1');
+    insertUserPart(dbPath, prompt, 'ses_test_opencode_1', dataDir);
     writeFileSync(phaseFile, 'running');
 
-    // The next idle edge must now pass the gate and publish prompt_ready, and
-    // the argv completion seed must run only AFTER the row landed.
-    const deadline = Date.now() + EVENT_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (messages.some((m) => m.type === 'prompt_ready')) break;
-      if (child.exitCode !== null) throw new Error(`worker exited early\n${logs.join('')}`);
-      await delay(POLL_MS);
+    if (scenario !== 'interrupted') {
+      // The next idle edge must now pass the gate and publish prompt_ready, and
+      // the argv completion seed must run only AFTER the row landed.
+      const deadline = Date.now() + EVENT_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        if (messages.some((m) => m.type === 'prompt_ready')) break;
+        if (child.exitCode !== null) throw new Error(`worker exited early\n${logs.join('')}`);
+        await delay(POLL_MS);
+      }
+      expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(true);
+      await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
     }
-    expect(messages.some((m) => m.type === 'prompt_ready'), JSON.stringify(messages)).toBe(true);
-    await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
     // No further PTY output. The database alone must deliver the response.
     const db = openDatabaseSyncNow(dbPath)!;
     try {
@@ -251,8 +290,21 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     } finally {
       db.close();
     }
+    if (scenario === 'unmatched' || scenario === 'interrupted') {
+      // A late database write cannot re-bind or deliver an expired request.
+      await delay(2_200);
+      expect(messages.some(m => m.type === 'cli_session_id' || m.type === 'final_output')).toBe(false);
+      if (scenario === 'unmatched') expect(messages.filter(m => m.type === 'turn_terminal')).toHaveLength(1);
+      return;
+    }
     await expect.poll(() => messages.filter(m => m.type === 'final_output'), { timeout: 8_000 })
       .toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
+
+    if (scenario === 'slow') {
+      await delay(1_200);
+      expect(messages.filter(m => m.type === 'final_output')).toHaveLength(1);
+      expect(messages.filter(m => m.type === 'turn_terminal')).toMatchObject([{ turnId: 'om_turn', status: 'completed' }]);
+    }
 
     // The confirmation chain must have found the row and cancelled silently
     // (no user-facing terminal for this attempt).

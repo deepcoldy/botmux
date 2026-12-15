@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { openDatabaseSyncNow } from '../../services/sqlite-compat.js';
 import { resolveCommand } from './registry.js';
@@ -172,6 +172,29 @@ function detectNewSubmit(
     }
     return { found: false };
   }, dbPath) ?? { found: false, unreadable: true };
+}
+
+// Unlike a submit recheck, --prompt starts a new root session. Never bind
+// to a later input in another session or to a truncated prompt prefix.
+export function findOpenCodeOpeningSession(baseline: number, content: string, workingDir: string): string | undefined {
+  const prompt = normaliseText(content);
+  return withDb(db => {
+    const rows = db.prepare(`
+      SELECT s.id AS sid, json_extract(p.data, '$.text') AS text
+      FROM session s JOIN part p ON p.session_id = s.id
+      WHERE s.time_created > ? AND s.parent_id IS NULL AND s.directory IN (?, ?)
+        AND p.message_id = (
+          SELECT m.id FROM message m WHERE m.session_id = s.id
+            AND json_extract(m.data, '$.role') = 'user' ORDER BY m.id LIMIT 1
+        )
+        AND json_extract(p.data, '$.type') = 'text'
+    `).all(baseline, workingDir, realpathSync(workingDir)) as { sid: string; text: string }[];
+    const matches = rows.filter(row => {
+      const text = normaliseText(row.text);
+      return text === prompt || (text.startsWith('[Directory Context: ') && text.endsWith('\n' + prompt));
+    });
+    return matches.length === 1 ? matches[0].sid : undefined;
+  }) ?? undefined;
 }
 
 /** 提交验证轮询（writeInput 共用实现，opencode2 复用）：基线已由调用方采样，

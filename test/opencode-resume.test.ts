@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   createOpenCodeAdapter,
   detectOpenCodeSubmit,
+  findOpenCodeOpeningSession,
   isOpenCodeInitialPromptComplete,
   snapPartBaseline,
 } from '../src/adapters/cli/opencode.js';
@@ -99,6 +100,33 @@ afterEach(() => {
   if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
   else process.env.XDG_DATA_HOME = savedXdg;
   rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+it('binds a fresh opening only to a unique new session with the full prompt', () => {
+  const db = openDb();
+  const prompt = 'first prompt';
+  try {
+    seedSession(db, { id: 'ses_old', timeUpdated: 100 });
+    seedUserPart(db, 'ses_old', prompt, 201);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot)).toBeUndefined();
+    seedSession(db, { id: 'ses_other', timeUpdated: 202 });
+    seedUserPart(db, 'ses_other', 'first', 203);
+    seedUserPart(db, 'ses_other', prompt, 204);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot)).toBeUndefined();
+
+    seedSession(db, { id: 'ses_foreign', directory: join(tmpRoot, 'other'), timeUpdated: 202 });
+    seedUserPart(db, 'ses_foreign', prompt, 203);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot)).toBeUndefined();
+    seedSession(db, { id: 'ses_own', timeUpdated: 205 });
+    seedUserPart(db, 'ses_own', '[Directory Context: /tmp/AGENTS.md]\n\n' + prompt, 206);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot)).toBe('ses_own');
+
+    seedSession(db, { id: 'ses_duplicate', timeUpdated: 207 });
+    seedUserPart(db, 'ses_duplicate', prompt, 208);
+    expect(findOpenCodeOpeningSession(200, prompt, tmpRoot)).toBeUndefined();
+  } finally {
+    db.close();
+  }
 });
 
 describe('opencode buildArgs resume', () => {
