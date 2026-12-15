@@ -9569,6 +9569,17 @@ const server = createServer(async (req, res) => {
       const brandByAppId = configuredBrands();
       const transportModeByAppId = configuredTransportModes();
       const revertDirectPending = configuredRevertDirectPending();
+      // 保存的零注入模式也要带进在线描述符：当某个 Bot 的 oncall IPC 非 2xx/抛异常时，
+      // 错误行走 botDefaultsPayload(d, undefined, error)，只能从 d 回退到磁盘值，
+      // 否则前端把缺失值当 default，会把「已同步」误锁成「未同步」。
+      const promptInjectionByAppId = new Map<string, 'none' | 'default'>();
+      try {
+        for (const cfg of loadBotConfigs()) {
+          if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
+            promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
+          }
+        }
+      } catch { /* 配置不可读时退化为 default，与历史行为一致 */ }
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
         .map(b => ({
@@ -9576,6 +9587,7 @@ const server = createServer(async (req, res) => {
           brand: brandByAppId.get(b.larkAppId),
           transportMode: transportModeByAppId.get(b.larkAppId),
           revertDirectPending: revertDirectPending.has(b.larkAppId),
+          promptInjection: promptInjectionByAppId.get(b.larkAppId),
         }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {

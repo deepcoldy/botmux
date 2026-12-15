@@ -190,6 +190,12 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
   const resolvedQoderPermissionMode = j && Object.prototype.hasOwnProperty.call(j, 'qoderPermissionMode')
     ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
     : (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? null);
+  // Daemon oncall value wins when present; error/offline rows have no usable `j`,
+  // so fall back to the saved bots.json mode. Computed once and placed in `base`
+  // so the `error` early-return (IPC non-2xx / fetch throw) carries it too.
+  const resolvedPromptInjection: 'none' | 'default' = j?.promptInjection === 'none' || j?.promptInjection === 'default'
+    ? j.promptInjection
+    : bot.promptInjection === 'none' ? 'none' : 'default';
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
@@ -230,6 +236,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
     ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
+    promptInjection: resolvedPromptInjection,
   };
   if (error) return { ...base, error };
   return {
@@ -444,11 +451,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
-    // Daemon oncall value wins when present; offline recovery rows have no `j`,
-    // so fall back to the saved bots.json mode instead of silently reporting default.
-    promptInjection: j?.promptInjection === 'none' || j?.promptInjection === 'default'
-      ? j.promptInjection
-      : bot.promptInjection === 'none' ? 'none' : 'default',
+    promptInjection: resolvedPromptInjection,
     replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
     replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
