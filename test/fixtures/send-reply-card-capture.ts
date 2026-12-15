@@ -159,6 +159,12 @@ let providerFileUploadSequence = 0;
       : { code: 0, data: { items: state === 'missing' ? [] : [{ message_id: id, chat_id: 'oc_test',
         deleted: state === 'withdrawn' || (state === 'withdraw-after-preflight' && count > 1),
         body: { content: '{"text":"hello"}' } }] } };
+  } else if (url.pathname === '/open-apis/im/v1/messages' && process.env.BOTMUX_TEST_HISTORY_CONTAINERS) {
+    const containers = JSON.parse(process.env.BOTMUX_TEST_HISTORY_CONTAINERS);
+    const params = config.params ?? Object.fromEntries(url.searchParams);
+    const key = `${params.container_id_type}:${params.container_id}`;
+    if (!(key in containers)) throw new Error(`Unexpected test history container: ${key}`);
+    data = { code: 0, data: { items: containers[key].slice(0, Number(params.page_size)) } };
   } else if (url.pathname === '/open-apis/im/v1/messages' && process.env.BOTMUX_TEST_LIST_MESSAGES === '1') {
     // Env-gated list endpoint (message.list walks); defaults to an empty page
     // so read-only commands such as `botmux history` complete without extra

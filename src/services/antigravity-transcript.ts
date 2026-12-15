@@ -2975,6 +2975,7 @@ function reorderScheduledCreationsAfterOwners(events: CodexBridgeEvent[]): void 
 export function reconcileAntigravityDaemonHistory(
   path: string,
   knownScheduledTaskIds?: ReadonlySet<string>,
+  opts: { endOffset?: number } = {},
 ): { events: CodexBridgeEvent[]; state: AntigravityTranscriptState } {
   const before = statSync(path);
   const events: CodexBridgeEvent[] = [];
@@ -2983,7 +2984,9 @@ export function reconcileAntigravityDaemonHistory(
   let scanError: unknown;
   const scanned = scanJsonlFromOffset(path, 0, {
     onLine: (line, lineStart) => {
-      if (!line) return;
+      // `endOffset` is a line boundary (a drain frontier): stopping there
+      // leaves every later record to the caller's live drain, exactly once.
+      if (!line || (opts.endOffset !== undefined && lineStart >= opts.endOffset)) return;
       let obj: any;
       try { obj = JSON.parse(line); } catch { return; }
       state = foldRecord(
