@@ -27,6 +27,7 @@ import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIV
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
+import { scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
 import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
@@ -38,6 +39,7 @@ import {
   bindRuntimeTaskRootMessageId,
   completeRuntimeTaskRootSession,
   getRuntimeTask,
+  getScheduleAuthorityRecord,
   getRuntimeTaskRootAwaitingSession,
   scheduledWorkingDirSwapReason,
 } from './scheduler.js';
@@ -6746,8 +6748,10 @@ export async function executeScheduledTask(
         }
         markSessionActivity(existing);
         if (runtime?.runId) {
+          const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+            ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
           sessionStore.updateSession(existing.session);
         }
         ensureSessionWhiteboard(existing);
@@ -6863,8 +6867,12 @@ export async function executeScheduledTask(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
-    if (runtime?.runId) recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-      requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger });
+    if (runtime?.runId) {
+      const authority = getScheduleAuthorityRecord(task.id, larkAppId);
+      recordScheduledSessionRun(session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
+        requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+        ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
+    }
     if (scheduledTrustedCaller) {
       // A fresh scheduled session is owned by the authenticated task creator.
       // Persist both ids so an in-turn `botmux schedule add` can create a child

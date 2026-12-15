@@ -5017,7 +5017,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/failure-recovery', (req, res, params) 
   const row = ds?.session ?? sessionStore.getOwnedSession(params.sessionId);
   const failure = row?.lastFailedTurn;
   if (!failure) return jsonRes(res, 404, { ok: false, error: 'failure_not_found' });
-  return jsonRes(res, 200, { ok: true, sessionId: params.sessionId, failure: {
+  return jsonRes(res, 200, { ok: true, sessionId: params.sessionId, capacityReplayVersion: 1, failure: {
     turnId: failure.turnId, failedAt: failure.failedAt, errorCode: failure.errorCode,
     originalTurnId: failure.originalTurnId ?? failure.turnId,
     actorBound: !!failure.trustedCaller, recovery: failure.recovery,

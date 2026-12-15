@@ -1044,6 +1044,8 @@ import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedu
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
+  assertScheduledReplayAuthority,
+  assertScheduledReplayPrincipal,
   prepareScheduledRecoveryRun,
   reconcileScheduledDelivery,
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
@@ -5441,6 +5443,12 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
     });
   }
   if (turnId.startsWith('schedule:')) {
+    const verifyReplayAuthority = () => {
+      if (ds.session.failedTurnRecovery?.turnId !== turnId || !ds.session.failedTurnRecovery.scheduleReplay) return;
+      const taskId = parseScheduledTurnId(turnId);
+      assertScheduledReplayAuthority(ds.session, turnId, taskId ? scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId) : undefined);
+    };
+    verifyReplayAuthority();
     const modeAtStart = configuredCliExecutionMode(getBot(ds.larkAppId).config);
     const authAtStart = triggerUserAuthEnabledFor(ds);
     const clearControlActor = () => {
@@ -5465,6 +5473,7 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       try {
         await preparation;
         const assertStable = () => {
+          verifyReplayAuthority();
           if (configuredCliExecutionMode(getBot(ds.larkAppId).config) !== modeAtStart
             || triggerUserAuthEnabledFor(ds) !== authAtStart) {
             throw new Error('CLI execution policy changed during scheduled turn admission');
@@ -5553,6 +5562,9 @@ async function dispatchUserForTurn(ds: DaemonSession, turnId: string, opts: { ke
   const active = ds.activeInteractiveTurn;
   const recoveryCaller = ds.session.failedTurnRecovery?.turnId === turnId
     ? ds.session.failedTurnRecovery.caller : undefined;
+  // A host replay of a non-person turn does not acquire a grant by looking
+  // up another turn on the same reply root.
+  if (recoveryCaller && !recoveryCaller.requestUserOpenId) return undefined;
   const caller = recoveryCaller ?? (active?.turnId === turnId ? active.caller : dispatchCallerFromReply(ds.larkAppId, reply));
   // A positively identified human already has a platform identity. Their turn
   // does not depend on the unrelated delegation store being readable.
@@ -5874,6 +5886,9 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     identity = resolveScheduledRunIdentity(task, ds.larkAppId,
       (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId));
   }
+  if (ds.session.failedTurnRecovery?.scheduleReplay) {
+    assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
+  }
   const senderOpenId = identity.ok ? identity.openId : undefined;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
@@ -6011,6 +6026,7 @@ async function prepareNativeScheduledControlIdentity(ds: DaemonSession, turnId: 
     assertCurrent: () => assertScheduledAuthorityCurrent(authority,
       scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId!), { turnId, allowCompleted: true }),
   });
+  if (ds.session.failedTurnRecovery?.scheduleReplay) assertScheduledReplayPrincipal(ds.session, turnId, actor);
   if (actor) {
     noteSenderUnionId(ds.larkAppId, actor.openId, actor.unionId);
     (ds.scheduledControlActors ??= new Map()).set(turnId, actor);

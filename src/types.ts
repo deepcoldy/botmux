@@ -88,7 +88,7 @@ export interface TrustedCaller {
    *  daemon-fired scheduled turn running as the task's run-as identity (its
    *  creator, or the person who claimed it from the claim card); `taskId` names
    *  the task. `'failed_turn_recovery'` = automatic recovery of a recorded
-   *  failed human turn; it does not prove a new human action. Consumers that must
+   *  failed turn; it does not prove a new human action. Consumers that must
    *  distinguish "a human asked just now" from
    *  "someone's scheduled task is running" (audit trails, approval gates) read
    *  this instead of inferring it. */
@@ -332,6 +332,15 @@ export interface FailedTurnRecord {
   lastRetryAt?: string;    // ISO
   /** Daemon-frozen principal, never supplied by a recovery client. */
   trustedCaller?: TrustedCaller;
+  /** Exact route of an ordinary recoverable turn, even when it had no user principal. */
+  capacityReplay?: {
+    larkAppId: string;
+    chatId: string;
+    rootMessageId: string;
+    replyTarget: FrozenSessionReplyTarget;
+  };
+  /** A current-generation completion or cancellation retired this capacity failure. */
+  capacityReplayRetired?: true;
   /** A followed-chat failure never authenticates the external sender for
    * recovery, even after both per-turn indexes have been pruned. */
   crossChatOrigin?: {
@@ -783,6 +792,8 @@ export interface Session {
     resultDelivery?: import('./core/schedule-result-targets.js').ScheduleResultDelivery;
     /** Missing on pre-trigger-ledger rows; dispatch backfills it from the host execution log. */
     trigger?: 'scheduler' | 'dashboard' | 'message';
+    /** Authority definition and credential grants frozen at scheduled admission. */
+    replayAuthorityKey?: string;
     /** Host proof that this is an ordinary-recovery continuation, not another automatic tick. */
     recoveryOfTurnId?: string;
   };
@@ -1412,6 +1423,7 @@ export interface Session {
     originalTurnId: string;
     turnId: string;
     caller: TrustedCaller;
+    scheduleReplay?: true;
   };
   /** Crash-safe Codex App accepted/prepared FIFO; daemon is the sole writer. */
   codexAppDispatchLedger?: CodexAppDispatchLedgerEntry[];

@@ -1,6 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { config } from '../src/config.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { nativeFinalPublicationContent, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
 import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
@@ -75,6 +80,154 @@ afterEach(() => { __testOnly_setRecoveryOutcomeStore(); rmSync(outcomeRoot, { re
 afterEach(() => vi.restoreAllMocks());
 
 describe('controlled failed-turn recovery', () => {
+  describe('capacity replay from the recorded execution', () => {
+    function recordUnbound(turnId: string, limited = false, root = 'om_root') {
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = turnId;
+      ds.lastUserPrompt = 'task without a person';
+      ds.lastCliInput = 'exact daemon-prepared input';
+      ds.session.workerGeneration = 1;
+      beginReplyTargetTurn(ds, root, turnId, undefined, {
+        senderOpenId: 'ou_bot', participants: [{ openId: 'ou_bot', isBot: true }],
+      });
+      if (limited) {
+        ds.usageLimit = { limited: true, kind: 'rate' };
+        ds.lastScreenStatus = 'limited';
+        recordLimitedFailedTurn(ds, turnId);
+      } else {
+        recordFailedTurnTerminal(ds, { turnId, status: 'failed', errorCode: 'codex_rate_limited' },
+          { workerGeneration: 1, caller: undefined, silent: false });
+      }
+      return { ...request, turnId, failedAt: ds.session.lastFailedTurn.failedAt };
+    }
+
+    it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
+      'replays the exact input without deriving a person from %s', async turnId => {
+        const retry = recordUnbound(turnId);
+        const snapshot = structuredClone(ds.session.lastFailedTurn);
+        expect(snapshot).toMatchObject({ capacityReplay: { larkAppId: 'cli_app', chatId: 'oc_chat',
+          rootMessageId: 'om_root', replyTarget: { mode: 'thread', rootMessageId: 'om_root' } } });
+        expect(snapshot.trustedCaller).toBeUndefined();
+        expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted', originalTurnId: turnId });
+        expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted' });
+        expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+        expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds,
+          expect.objectContaining({ content: 'exact daemon-prepared input' }), expect.any(String),
+          expect.objectContaining({ atMostOnce: true,
+            trustedCaller: { requestLarkAppId: 'cli_app', source: 'failed_turn_recovery' } }));
+        expect(permissions.canTalk).not.toHaveBeenCalled();
+        expect(failedTurnCaller(ds, ds.activeInteractiveTurn.turnId)).toBeUndefined();
+      });
+
+    it('preserves an exact top-level destination for a flat chat', async () => {
+      ds.scope = ds.session.scope = 'chat';
+      const retry = recordUnbound('trg_flat', false, ds.chatId);
+      const result = await recoverFailedTurn('old', retry);
+      expect(result).toMatchObject({ ok: true, state: 'accepted' });
+      if (!result.ok) throw new Error(result.error);
+      expect(frozenReplyContextForTurn(ds, result.turnId).target).toEqual({ mode: 'plain', chatId: ds.chatId });
+    });
+
+    it('captures a native limited observation without waiting for a human or a terminal', async () => {
+      const retry = recordUnbound('om_bot_limited', true);
+      expect(ds.session.lastFailedTurn.limitedSnapshot).toBe(true);
+      expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted' });
+    });
+
+    it.each(['already_answered', 'delivery_unknown'] as const)(
+      'holds the original turn when delivery is %s after the runtime restarts', async state => {
+        const retry = recordUnbound('om_result');
+        const key = { larkAppId: 'cli_app', sessionId: 'old', turnId: retry.turnId };
+        const ledger = new TurnSendLedger(config.session.dataDir);
+        const path = ledger.recordPath(key);
+        mkdirSync(ledger.sessionDirectory(key.sessionId), { recursive: true });
+        const evidence = state === 'already_answered'
+          ? { final: { fingerprint: 'answer', messageId: 'om_delivered', deliveredAtMs: Date.now() } }
+          : { publication: { fingerprint: 'answer', providerUuid: 'unknown', startedAtMs: Date.now() } };
+        writeFileSync(path, JSON.stringify({ version: 1, ...key, ...evidence }), { mode: 0o600 });
+        try {
+          expect(await recoverFailedTurn('old', retry)).toEqual({ ok: false, error: state });
+          expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+        } finally { rmSync(path, { force: true }); }
+      });
+
+    it.each([false, true])('ignores only the journal-bound capacity notice (business receipt=%s)', async business => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const retry = recordUnbound('om_typed_notice');
+        const key = { larkAppId: 'cli_app', sessionId: 'old', turnId: retry.turnId };
+        const journal = outputDeliveryJournal(outcomeRoot, key.larkAppId);
+        const notice = journal.accept(outputSnapshot(key.larkAppId, {
+          type: 'final_output', sessionId: key.sessionId, turnId: key.turnId, lastUuid: 'notice',
+          content: 'Too many requests', turnFailed: true, turnFailureCode: 'codex_rate_limited',
+          codexAppRateLimitRetryLabel: '5 min',
+        }), { kind: 'im', chatId: 'oc_chat', chatType: 'group',
+          context: { target: { mode: 'thread', rootMessageId: 'om_root' } } });
+        try {
+          await new TurnSendLedger(outcomeRoot).execute(key, 'final',
+            business ? 'a previously delivered answer' : nativeFinalPublicationContent(notice), async () => 'om_published');
+          const result = await recoverFailedTurn('old', retry);
+          if (business) {
+            expect(result).toEqual({ ok: false, error: 'already_answered' });
+            expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+          } else {
+            expect(result).toMatchObject({ ok: true, state: 'accepted' });
+            expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+          }
+        } finally { journal.close(); }
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it.each(['delivered', 'unknown'] as const)('does not replay a protected %s result', async state => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const retry = recordUnbound('om_protected_result');
+        const store = new ProtectedResultStore(outcomeRoot);
+        const context = { appId: 'cli_app', pluginId: 'fixture', sessionId: 'old', turnId: retry.turnId,
+          ownerUnionId: 'on_fixture', chatId: 'oc_chat' };
+        store.begin(context, 'fixture-delivery', 'e'.repeat(64));
+        if (state === 'delivered') {
+          store.update(context, 'fixture-delivery', { message: { messageId: 'om_protected', kind: 'primary' } });
+        }
+        store.update(context, 'fixture-delivery', { status: state });
+        expect(await recoverFailedTurn('old', retry)).toEqual({
+          ok: false, error: state === 'delivered' ? 'already_answered' : 'delivery_unknown',
+        });
+        expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('cancels while preparing a provisional retry when the original finishes without a reply', async () => {
+      const retry = recordUnbound('om_self_healed', true);
+      vi.mocked(pool.prepareFailedTurnRecoveryIdentity).mockImplementationOnce(async () => {
+        ds.usageLimit = undefined;
+        ds.lastScreenStatus = 'idle';
+        recordFailedTurnTerminal(ds, { turnId: retry.turnId, status: 'completed' },
+          { workerGeneration: 1, caller: undefined, silent: true });
+      });
+      expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'cancelled' });
+      expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    });
+
+    it('retires an unclaimed capacity failure if the original completes before a retry', async () => {
+      const retry = recordUnbound('om_finished');
+      recordFailedTurnTerminal(ds, { turnId: retry.turnId, status: 'completed' },
+        { workerGeneration: 1, caller: undefined, silent: true });
+      expect(await recoverFailedTurn('old', retry)).toEqual({ ok: false, error: 'failure_changed' });
+      expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    });
+
+    it('cancels an unbound retry when new input arrives during identity preparation', async () => {
+      const retry = recordUnbound('om_recovery_race');
+      vi.mocked(pool.prepareFailedTurnRecoveryIdentity).mockImplementationOnce(async () => {
+        noteFailedTurnRecoveryInput('cli_app', 'om_root', 'om_new_input');
+      });
+      expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'cancelled' });
+      expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'cancelled' });
+      expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    });
+  });
+
   it.each([false, true])('inherits the original retry destination without granting its identity (quote=%s)', quoteOnly => {
     ds.scope = ds.session.scope = 'chat';
     beginReplyTargetTurn(ds, 'om_topic_a', 'om_original', undefined, {
