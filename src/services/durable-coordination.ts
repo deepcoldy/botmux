@@ -400,6 +400,22 @@ export interface ReconcileControlOperationInput {
   outcome: ControlOperationReconciliationOutcome;
 }
 
+export interface CommitControlOperationCanonicalInput {
+  lease: SessionLease;
+  operationId: string;
+  /** CAS anchor for both the canonical value and its permanent operation proof. */
+  expectedRevision: number;
+  value: DurableJson;
+  /** Idempotent user-visible output committed in the same transaction. */
+  outbox: DurableOutboxMessage[];
+}
+
+export type CommitControlOperationCanonicalResult =
+  | { kind: 'written'; record: DurableSessionRecord }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' }
+  | { kind: 'outbox_conflict'; messageId: string };
+
 export type ReconcileControlOperationResult =
   | { kind: 'applied'; record: DurableControlOperationRecord }
   | { kind: 'stale' }
@@ -556,6 +572,10 @@ export interface DurableControlOperationStore {
     input: ReconcileControlOperationInput,
   ): Promise<ReconcileControlOperationResult>;
   readControlOperation(operationId: string): Promise<DurableControlOperationRecord | undefined>;
+  /** Atomically CAS canonical Session, record its permanent operation proof, and enqueue output. */
+  commitControlOperationCanonical?(
+    input: CommitControlOperationCanonicalInput,
+  ): Promise<CommitControlOperationCanonicalResult>;
 }
 
 export interface DurableCoordinationStore
