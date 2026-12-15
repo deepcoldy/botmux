@@ -25,6 +25,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'completeInboxClaim',
   'retryInboxClaim',
   'readInboxOrderingKey',
+  'readInboxStatus',
   'enqueueOutbox',
   'reserveNextOutbox',
   'beginOutboxAttempt',
@@ -362,6 +363,15 @@ export function validateDurableCoordinationProviderResult(
       const item = record(value);
       valid = value === null || (!!item
         && (item.orderingKey === null || typeof item.orderingKey === 'string'));
+      break;
+    }
+    case 'readInboxStatus': {
+      const item = record(value);
+      valid = value === null || (!!item
+        && nonempty(item.eventId)
+        && (item.state === 'queued' || item.state === 'claimed' || item.state === 'completed')
+        && integer(item.updatedAt)
+        && (item.completedAt === undefined || (item.state === 'completed' && integer(item.completedAt))));
       break;
     }
     case 'readOutbox':

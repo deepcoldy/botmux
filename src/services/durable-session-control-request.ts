@@ -2,7 +2,10 @@ import type { DurableCoordinationStore } from './durable-coordination.js';
 import { storedSessionAnchorId } from '../core/types.js';
 import { durableDirectSessionControlEvent } from './durable-lark-session-control.js';
 import { listDurableSessionPages } from './durable-session-list.js';
-import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
+import {
+  canonicalPrimarySession,
+  parseDurablePrimarySessionRecord,
+} from './durable-session-primary.js';
 
 export interface DurableSessionControlRequest {
   larkAppId: string;
@@ -62,6 +65,13 @@ export async function requestDurableSessionControl(input: {
   let initial = canonicalKey
     ? await input.store.readSession(canonicalKey)
     : undefined;
+  // Residual shadow rows at an anchor key pre-date primary admission and count
+  // as "no canonical primary Session" (matching #3028); malformed primary
+  // envelopes still throw inside canonicalPrimarySession().
+  if (initial && !canonicalPrimarySession(initial)) {
+    initial = undefined;
+    canonicalKey = undefined;
+  }
   if (!initial) {
     for await (const records of listDurableSessionPages(input.store, {
       limit: 256,
@@ -71,9 +81,10 @@ export async function requestDurableSessionControl(input: {
     })) {
       const match = records.find(candidate => {
         try {
-          const parsed = parseDurablePrimarySessionRecord(candidate);
-          return parsed.session.sessionId === input.request.sessionId
-            && parsed.session.larkAppId === input.request.larkAppId;
+          const parsed = canonicalPrimarySession(candidate);
+          return parsed !== undefined
+            && parsed.sessionId === input.request.sessionId
+            && parsed.larkAppId === input.request.larkAppId;
         } catch {
           return false;
         }
@@ -85,7 +96,9 @@ export async function requestDurableSessionControl(input: {
       break;
     }
   }
-  if (!initial) return { ok: false, error: 'durable_session_not_found' };
+  if (!initial || !canonicalPrimarySession(initial)) {
+    return { ok: false, error: 'durable_session_not_found' };
+  }
   canonicalKey ??= initial.sessionKey;
   const canonical = parseDurablePrimarySessionRecord(initial);
   if (canonical.session.sessionId !== input.request.sessionId
@@ -131,7 +144,9 @@ export async function requestDurableSessionControl(input: {
   // 截止后再读一次快照：等待最后一个间隔里提交的结果不应被当成「仍在进行」。
   for (let finalCheck = now() >= deadline; ; finalCheck = now() >= deadline) {
     const currentRecord = await input.store.readSession(canonicalKey);
-    if (!currentRecord) return { ok: false, error: 'durable_session_disappeared' };
+    if (!currentRecord || !canonicalPrimarySession(currentRecord)) {
+      return { ok: false, error: 'durable_session_disappeared' };
+    }
     const current = parseDurablePrimarySessionRecord(currentRecord);
     if (current.session.sessionId !== input.request.sessionId) {
       return { ok: false, error: 'durable_session_identity_changed' };

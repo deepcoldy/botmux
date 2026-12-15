@@ -1,6 +1,6 @@
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
-import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { cliModelMayKeepReasoningEffort, isAntigravityThinkingModel, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -228,10 +228,28 @@ export function resolveSessionLaunchEffort(
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin?.effort || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  if (!pin || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
   if (!sameModel) return prior;
+  if (!pin.effort) {
+    if (cliId !== 'antigravity' || !prior) return prior;
+    // Antigravity tier models encode the level in the final id segment
+    // (`gemini-4-neon-high`, `claude-opus-5-5-medium`, …); agy rejects or
+    // overrides a stale --effort that disagrees with that variant. A model-only
+    // pin must derive the level from the id instead of inheriting the previous
+    // session model's. Levels without a supported --effort value (xhigh/max in
+    // the verified table) resolve to undefined so --model selects the tier.
+    // Models ending in -thinking encode the tier in the model id itself and
+    // agy rejects the standalone --effort flag for them. The capability table
+    // already returns [] for them; this early return is still needed because
+    // the level-suffix regex below does not match the -thinking ending, which
+    // would otherwise fall through to the stale inherited `prior`.
+    if (isAntigravityThinkingModel(pin.model)) return undefined;
+    const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
+    if (!variant) return prior;
+    return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);
+  }
   // Same keep-rule as config load: a pinned Codex level the table cannot refute
   // was catalogue-verified by /modelpin; the worker's launch check decides.
   return cliModelMayKeepReasoningEffort(cliId, model, pin.effort) ? pin.effort

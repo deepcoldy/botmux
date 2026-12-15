@@ -548,6 +548,40 @@ describe('managed schedule mutation route', () => {
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
 
+  // #5259: in a shared chat-scope group the persisted session owner is the first
+  // sender (a non-admin member A), while a later turn is driven by administrator
+  // B. The route must key admission off the CURRENT turn caller's live admin
+  // verdict, never off the frozen session owner.
+  it.each(['update', 'pause', 'resume', 'remove', 'run'] as const)(
+    'admits current administrator B to %s despite the chat-scope session frozen to member A',
+    async action => {
+      const h = harness(action);
+      h.record.kind = 'direct';
+      h.ds.scope = 'chat';
+      h.ds.session.scope = 'chat';
+      h.ds.session.ownerOpenId = 'ou_member_a';
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_admin';
+      h.record.task.ownerOpenId = 'ou_admin';
+      h.record.task.enabled = true;
+      const res = await h.run();
+      expect(res.status, JSON.stringify(res.value)).toBe(200);
+    },
+  );
+
+  it('refuses the frozen non-admin owner A editing an administrator-owned task (#5259)', async () => {
+    const h = harness('update');
+    h.record.kind = 'direct';
+    h.ds.scope = 'chat';
+    h.ds.session.scope = 'chat';
+    h.ds.session.ownerOpenId = 'ou_member_a';
+    h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member_a';
+    h.record.task.ownerOpenId = 'ou_admin';
+    h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
+      originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', prompt: 'A tries to edit B task' });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
   it('requires a new authorization to change a delegated task canonical input', async () => {
     const h = harness('update');
     expect(await h.run()).toMatchObject({ status: 403, value: { error: 'delegated_schedule_reauthorization_required' } });

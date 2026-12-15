@@ -59,14 +59,21 @@ import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
 import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
-import { registerSelfFromCredFile, resolveCliHostedTransport } from './cli/self-credential-registration.js';
+import {
+  canUseLiveHostedCredentialWithoutRelay,
+  lookupCliLiveBotConfig,
+  registerSelfFromCredFile,
+  resolveCliHostedTransport,
+  type CliLiveBotLookup,
+} from './cli/self-credential-registration.js';
 import { addPreviewImages, buildPreviewCard, isPreviewImageKey, parsePreviewCardArgs, previewCardHelp, previewCardUsage, type PreviewCardOptions } from './features/preview-card/card.js';
 import { createPreviewCardUpsert, previewCardPath, upsertPreviewCard } from './features/preview-card/store.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
-import { parseHistoryReadOptions, parseQuotedReadOptions, readHistoryMessages, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
+  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
@@ -87,6 +94,7 @@ import {
   findAuthenticatedAncestorSessionContext,
   resolveSessionContext,
   selectAbsorbedTurnsToSettle,
+  SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -225,6 +233,7 @@ import {
   type DispatchLaunchPrepareRequestV1,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
+import { dispatchLaunchSourceSecret } from './core/dispatch-launch-source-secret.js';
 import { createDispatchLaunchSourceCoordinator } from './core/dispatch-launch-source.js';
 import { isColdResumeDormant, isPruneProtectedSession, isRealManagedSession, sessionListDisposition } from './cli/session-list-liveness.js';
 import { deferredSuspendNote, DRY_RUN_DEFER_NOTE } from './cli/suspend-output.js';
@@ -2637,7 +2646,7 @@ export async function cmdSetupScripted(
         async (sourceAppId, sourceOwnerOpenId) => {
           usedSourceBotForOwner = true;
           const sourceBot = existing.find(bot => bot?.larkAppId === sourceAppId);
-          if (!sourceBot || (!sourceBot.larkAppSecret && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
+          if (!sourceBot || (!sourceBot.larkAppSecret && !sourceBot.clientAssertion && sourceBot.larkTransport?.mode !== 'hosted')) return undefined;
           // A deliberate account/platform switch may create under another
           // developer tenant, where the source app's union_id is not stable.
           // Require an explicit target-account identity before creating.
@@ -2651,6 +2660,7 @@ export async function cmdSetupScripted(
             botBrand(sourceBot),
             {
               openApiBaseUrl: sourceBot.openApiBaseUrl,
+              clientAssertion: sourceBot.clientAssertion,
               larkTransport: sourceBot.larkTransport,
             },
           );
@@ -2870,6 +2880,7 @@ export async function cmdSetupScripted(
     const { validateCredentials } = await import('./setup/verify-permissions.js');
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
+      clientAssertion: bot.clientAssertion,
       larkTransport: bot.larkTransport,
     });
     if (!v.ok) {
@@ -2896,6 +2907,7 @@ export async function cmdSetupScripted(
       bot.allowedUsers ?? [],
       {
         openApiBaseUrl: bot.openApiBaseUrl,
+        clientAssertion: bot.clientAssertion,
         larkTransport: bot.larkTransport,
       },
     );
@@ -3137,10 +3149,12 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, `AppID ${edited.larkAppId} 已被另一个机器人使用，配置未修改。`);
       return;
     }
-    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret) && edited.apiOnly !== true) {
+    const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+    if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
       const { validateCredentials } = await import('./setup/verify-permissions.js');
       const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
         openApiBaseUrl: edited.openApiBaseUrl,
+        clientAssertion: edited.clientAssertion,
         larkTransport: edited.larkTransport,
       });
       if (!v.ok) {
@@ -3413,11 +3427,13 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         // (cmdRestart 不校验凭证, 只 cmdStart 校验, 所以编辑路径必须自己兜.)
         const appIdChanged = edited.larkAppId !== original.larkAppId;
         const appSecretChanged = edited.larkAppSecret !== original.larkAppSecret;
-        if ((appIdChanged || appSecretChanged) && edited.apiOnly !== true) {
+        const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
+        if ((appIdChanged || appSecretChanged || assertionChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
           const { validateCredentials } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
             openApiBaseUrl: edited.openApiBaseUrl,
+            clientAssertion: edited.clientAssertion,
             larkTransport: edited.larkTransport,
           });
           if (!v.ok) {
@@ -4365,7 +4381,7 @@ async function cmdRestart(): Promise<void> {
 
 
 export type StartBotLiveResult =
-  | { ok: true; state: 'started' | 'already-online'; processName: string }
+  | { ok: true; state: 'started' | 'already-online'; processName: string; freshIncarnation?: true; generation?: number }
   | { ok: false; reason: 'not_found' | 'not_ready' | 'fleet_down' | 'timeout' | 'supervisor_error' | 'config_dir_not_writable' | 'dependency_missing'; message: string };
 
 export type StopBotLiveResult =
@@ -4472,7 +4488,7 @@ function validateBotActivationGate(appId: string, bot: any): StartBotLiveResult 
 
 async function ensureBotDaemonStarted(
   appId: string,
-  opts: { quiet?: boolean } = {},
+  opts: { quiet?: boolean; requireFreshIncarnation?: boolean } = {},
 ): Promise<StartBotLiveResult> {
   ensureConfigDir();
   try {
@@ -4553,9 +4569,17 @@ async function ensureBotDaemonStarted(
         appId,
         () => randomBytes(8).toString('hex'),
         () => new Date().toISOString(),
+        undefined,
+        { requireFreshIncarnation: opts.requireFreshIncarnation },
       );
       if (r.ok) {
-        return { ok: true, state: r.state, processName: r.name };
+        return {
+          ok: true,
+          state: r.state,
+          processName: r.name,
+          ...(r.freshIncarnation === true ? { freshIncarnation: true as const } : {}),
+          ...(r.generation !== undefined ? { generation: r.generation } : {}),
+        };
       }
       return {
         ok: false,
@@ -4582,6 +4606,7 @@ async function ensureBotDaemonStarted(
  */
 async function cmdStartBot(argv: string[]): Promise<void> {
   const wantsJson = argv.includes('--json');
+  const requireFreshIncarnation = argv.includes('--require-fresh-incarnation');
   const appId = argv.find(a => !a.startsWith('-'));
   if (!appId) {
     const msg = '用法: botmux start-bot <larkAppId> —— 拉起单个新机器人的 daemon（不重启其它 bot）';
@@ -4590,7 +4615,7 @@ async function cmdStartBot(argv: string[]): Promise<void> {
     process.exit(1);
   }
   ensureConfigDir();
-  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson });
+  const r = await ensureBotDaemonStarted(appId, { quiet: wantsJson, requireFreshIncarnation });
   if (wantsJson) {
     console.log(JSON.stringify(r, null, 2));
     if (!r.ok) process.exitCode = 1;
@@ -5717,6 +5742,12 @@ interface SessionData {
   previewTarget?: import('./core/session-preview.js').SessionPreviewTarget;
   lastCliInput?: string;
   adoptedFrom?: AdoptedFromData;
+  projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
+  /** Daemon-resolved TraeX home from the compact IPC projection (authoritative
+   *  over a local re-derivation that may miss the store row). */
+  traeHome?: string;
+  /** Legacy projection adoption boolean (older daemons omit adoptedFrom). */
+  adopt?: boolean;
   /** Deliberately suspended by the resident-session cap. No process/backing
    * session is expected until the next message cold-resumes the CLI. */
   suspendedColdResume?: boolean;
@@ -8781,19 +8812,33 @@ async function readCardUsageSnapshotForSend(
   }
 
   try {
-    const cliSessionId = session.cliSessionId ?? session.adoptedFrom?.sessionId;
+    const isManagedResumeImport = session.projectImportSource === 'resume_import';
+    const cliSessionId = isManagedResumeImport
+      ? session.cliSessionId
+      : session.adoptedFrom?.sessionId ?? session.cliSessionId;
     const cwd = session.workingDir ?? session.adoptedFrom?.cwd;
     const resolvedLarkAppId = larkAppId ?? session.larkAppId;
+    // The IPC projection's daemon-resolved traeHome is authoritative; the compact
+    // row omits adoptedFrom/cliLaunchSnapshot that a local re-derivation needs.
+    // Infer traex only when the CLI is unknown; never override an explicit id
+    // (e.g. a TraeX→Codex switch that left a stale home behind).
+    const projectedTraeHome = session.traeHome || undefined;
+    const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
+    const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
     const snapshot = getSessionUsageSnapshot({
-      cliId: (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown',
+      cliId: effectiveCliId,
       sessionId: session.sessionId,
       cliSessionId,
       cwd,
       // BOT_HOME transcript fallback for CLI-data-redirected / sandboxed bots
       // (parity with the daemon reader and the ledger/dashboard consumers).
       larkAppId: resolvedLarkAppId,
-      ...((session.cliId ?? session.adoptedFrom?.cliId) === 'traex'
-        ? { traeHome: sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd) }
+      ...(effectiveCliId === 'traex'
+        ? {
+            traeHome: projectedTraeHome ?? sessionTraexHome(session.sessionId, resolvedLarkAppId, cwd, {
+              adopted: !isManagedResumeImport && Boolean(session.adoptedFrom || session.adopt),
+            }),
+          }
         : {}),
       fresh: true,
       // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
@@ -9757,6 +9802,7 @@ const SEND_HELP_BODY = [
  * 普通 flag 跳过，问题照常发成卡片。
  */
 const ASK_HELP_BODY = [
+  '  ask buttons --diff <file>            在独立确认卡中预览 unified diff（UTF-8，最多 128 KiB）；预览不全时先发送全文附件',
   '  ask buttons --questions-file <file>   多题/文本/数值表单，支持预选；一次提交，返回 answers/inputs JSON',
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --answerer-label <text>  指定答题人的显示名（需配合 --answerer，未授权点击时在 toast 中提示）',
@@ -10174,6 +10220,70 @@ async function confinedSessionRow(sid: string): Promise<SessionData | undefined>
   } as unknown as SessionData;
 }
 
+/** The authenticated current-turn tuple this CLI preflight must bind to. */
+interface ScheduleCallerProvenance {
+  sessionId: string;
+  turnId: string;
+  callerOpenId: string;
+  larkAppId: string;
+}
+
+/**
+ * Authorize a current-turn caller who is NOT the persisted session owner for a
+ * schedule control operation. Two trust paths, identical to the ownerless
+ * operate branch:
+ *
+ * - A daemon-written managed-origin proof is bound to the exact live tuple and
+ *   carries the daemon's live allowlist verdict (`scheduleOperator`); an old
+ *   daemon without the verdict fails closed rather than falling back.
+ * - Without any origin capability (unsandboxed host PTY), the CLI reads the
+ *   durable bot registry allowlist + resolution cache of the SAME bot. It must
+ *   go through {@link loadBotConfigs} (BOTS_CONFIG-aware), not the hard-coded
+ *   ~/.botmux/bots.json reader: the worker pins the daemon's live config onto
+ *   CLI children via BOTS_CONFIG, and a custom-registry deployment would
+ *   otherwise authorize against the wrong file and falsely deny the
+ *   administrator (the #5259 custom-config shape).
+ *
+ * The daemon's task route repeats the authorization authoritatively; this is
+ * the CLI-side preflight that keeps a non-operator from reaching IPC at all.
+ */
+async function requireScheduleCallerOperator(input: {
+  dataDir: string;
+  appId: string;
+  provenance: ScheduleCallerProvenance;
+  attested?: ManagedOriginAttestation;
+  attest: () => Promise<ManagedOriginAttestation | undefined>;
+}): Promise<void> {
+  let attested = input.attested;
+  if (!attested) attested = await input.attest();
+  if (attested) {
+    if (attested.sessionId !== input.provenance.sessionId
+      || attested.turnId !== input.provenance.turnId
+      || attested.larkAppId !== input.provenance.larkAppId
+      || attested.callerOpenId !== input.provenance.callerOpenId) {
+      throw new Error('schedule creator provenance changed during authorization');
+    }
+    requireScheduleOperatorAuthorization(attested.scheduleOperator);
+    return;
+  }
+  // A config read failure fails closed as "no bot config", never as an allow.
+  let configuredBot: ReturnType<typeof loadBotConfigs>[number] | undefined;
+  try {
+    configuredBot = loadBotConfigs().find(bot => bot?.larkAppId === input.appId);
+  } catch {
+    // An unreadable/invalid registry fails closed as "no bot config"; the
+    // owning daemon re-checks against its live registry regardless.
+    configuredBot = undefined;
+  }
+  requireScheduleOperatorAuthorization(authorizeScheduleOperator({
+    callerOpenId: input.provenance.callerOpenId,
+    allowedUsers: configuredBot && (Array.isArray(configuredBot.allowedUsers)
+      ? configuredBot.allowedUsers.filter((entry: unknown): entry is string => typeof entry === 'string')
+      : []),
+    resolutionCache: readAllowedUsersResolveCache(input.dataDir, input.appId),
+  }));
+}
+
 /**
  * Resolve the session whose live CLI process is an authenticated ancestor.
  *
@@ -10278,25 +10388,21 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
   // resolved allowlist still admits them. Never copy another session owner's
   // union_id onto the caller.
   let ownerUnionId: string | undefined;
-  if (s.ownerOpenId) {
-    if (provenance.callerOpenId !== s.ownerOpenId) {
-      throw new Error('current turn caller does not match the session owner');
-    }
+  const ownerMatches = !!s.ownerOpenId && provenance.callerOpenId === s.ownerOpenId;
+  if (ownerMatches) {
     ownerUnionId = s.ownerUnionId;
-  } else {
-    // macOS can retain host ancestry while denying bots.json, so consult the
-    // managed origin for ownerless sessions even when PID provenance succeeded.
+  } else if (!s.ownerOpenId && purpose === 'create') {
+    // Ownerless creation needs the caller's own union id (the daemon resolves
+    // the same verdict authoritatively). macOS can retain host ancestry while
+    // denying bots.json, so consult the managed origin even when PID
+    // provenance succeeded.
     attested ??= await attestCurrentOrigin();
     if (attested) {
       if (attested.sessionId !== provenance.sessionId || attested.turnId !== provenance.turnId
         || attested.larkAppId !== provenance.larkAppId || attested.callerOpenId !== provenance.callerOpenId) {
         throw new Error('schedule creator provenance changed during authorization');
       }
-      if (purpose === 'create') {
-        ownerUnionId = requireScheduleCreatorUnionId(attested.scheduleCreator);
-      } else {
-        requireScheduleOperatorAuthorization(attested.scheduleOperator);
-      }
+      ownerUnionId = requireScheduleCreatorUnionId(attested.scheduleCreator);
     } else {
       // Standalone host CLI retains its durable allowlist lookup. Managed CLI
       // must never fall back from an unsupported/denied proof to host config.
@@ -10308,12 +10414,26 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
           : []),
         resolutionCache: readAllowedUsersResolveCache(dataDir, s.larkAppId),
       };
-      if (purpose === 'create') {
-        ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
-      } else {
-        requireScheduleOperatorAuthorization(authorizeScheduleOperator(caller));
-      }
+      ownerUnionId = requireScheduleCreatorUnionId(authorizeOwnerlessScheduleCreator(caller));
     }
+  } else {
+    // The verified current caller is not the frozen session owner. Two shapes
+    // land here: an ownerless operate call, or — the #5259 shape — a shared
+    // chat-scope group session whose first sender froze ownerOpenId while a
+    // later turn is driven by the Bot administrator. The daemon's task gate
+    // admits resolved operators BEFORE the creator check
+    // (authorizeScheduleTaskManagement / SCHEDULE_MANAGED_MUTATE_ROUTE's
+    // currentHumanAdmin), so the CLI preflight must apply the same rule rather
+    // than locking every later caller to the first sender. A non-operator is
+    // still refused fail-closed, and a frozen-owner mismatch never inherits the
+    // owner's union id. The daemon route remains the authoritative boundary.
+    await requireScheduleCallerOperator({
+      dataDir,
+      appId: s.larkAppId,
+      provenance,
+      attested,
+      attest: attestCurrentOrigin,
+    });
   }
   return {
     sessionId: s.sessionId,
@@ -11562,7 +11682,10 @@ async function assertAssistantPeerSessionOrExit(target: SessionData, what: strin
   }
 }
 
-async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
+async function resolveSessionAppId(
+  sessionIdArg: string | undefined,
+  options?: { protectedLookup?: CliLiveBotLookup },
+): Promise<{ sid: string; larkAppId: string; session: SessionData }> {
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   const sid = sessionIdArg ?? findAncestorSessionId() ?? process.env.BOTMUX_SESSION_ID;
   if (!sid) {
@@ -11594,10 +11717,23 @@ async function resolveSessionAppId(sessionIdArg: string | undefined): Promise<{ 
     console.error(`session ${sid} 缺少 larkAppId，无法获取消息`);
     process.exit(1);
   }
-  // Ensure bot is registered so getBotClient works
+  // Ensure bot is registered so getBotClient works.
   const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  // The history/quoted no-relay bypass already registered the exact lookup it
+  // validated as hosted. Do not let this bulk re-read overwrite that app: a
+  // duplicate app row (hosted then direct) or a concurrent transport switch in
+  // bots.json would otherwise make the last registerBot win and reconstruct a
+  // direct AppSecret client. Every row for the protected appId is skipped; the
+  // validated snapshot stays authoritative. Other apps (e.g. --session-id on a
+  // different bot) still register normally.
+  const protectedAppId = options?.protectedLookup?.status === 'loaded'
+    ? options.protectedLookup.live?.larkAppId
+    : undefined;
   try {
-    for (const cfg of loadBotConfigs()) registerBot(cfg);
+    for (const cfg of loadBotConfigs()) {
+      if (protectedAppId && cfg.larkAppId === protectedAppId) continue;
+      registerBot(cfg);
+    }
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
 }
@@ -11803,13 +11939,14 @@ async function cmdTopNotice(rest: string[]): Promise<void> {
 }
 
 /**
- * `sandboxWithholdBotSecret`: the sandbox cannot read this bot's send-cred, so
- * history / quoted go to the host through the session outbox (see
+ * Hosted panes and `sandboxWithholdBotSecret` cannot use a direct bot credential,
+ * so history / quoted go to the host through the session outbox (see
  * cli/relay-session-tool.ts). `protectedResults` also selects the host reader so
  * exact human grants are rebuilt there; its read-only index remains the direct
- * fail-closed fallback. Returns only for a host re-exec or an unserved relay.
+ * fail-closed fallback. Returns for a host re-exec, an unserved relay, or a
+ * validated non-isolated live hosted registration.
  */
-async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<void> {
+async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest: string[]): Promise<CliLiveBotLookup | undefined> {
   const relayDir = process.env.BOTMUX_SEND_RELAY?.trim();
   if (process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1') return;
   const appId = process.env.BOTMUX_LARK_APP_ID?.trim();
@@ -11823,13 +11960,25 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
     : undefined;
   // Live transport wins over a stale hosted descriptor after a switch back to
   // direct; only an unavailable registry (filesystem isolation) falls back to cred.
-  const hostedCredential = resolveCliHostedTransport(appId, cred);
+  // This lookup is the single snapshot for the transport verdict, the no-relay
+  // gate and — on the verified bypass — the registration below, so a registry
+  // change between the gate and registration cannot resurrect a stale direct
+  // AppSecret.
+  const liveLookup = lookupCliLiveBotConfig(appId);
+  const hostedCredential = resolveCliHostedTransport(appId, cred, liveLookup);
   if (!relayDir) {
-    if (hostedCredential) throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    if (hostedCredential) {
+      // A normal host pane has no sandbox outbox. Let the following self
+      // registration use its live hosted proxy only after the same live-config
+      // and local-credential checks; isolated/unreadable/conflicting states stay
+      // fail-closed and can never fall back to an AppSecret.
+      if (canUseLiveHostedCredentialWithoutRelay(liveLookup)) return liveLookup;
+      throw new Error('托管凭据不可用：当前沙箱缺少认证宿主 relay');
+    }
     return;
   }
-  // Only a watcher that serves session tools advertises it (credential-only
-  // relays and bots without the flag never do).
+  // Only a watcher that serves session tools advertises it. Hosted panes must
+  // use that reader; ordinary direct panes keep their existing credential path.
   if (!existsSync(join(relayDir, RELAY_SESSION_TOOLS_MARKER))) {
     if (hostedCredential) throw new Error('托管凭据不可用：当前宿主 relay 不支持 history/quoted');
     return;
@@ -11883,6 +12032,36 @@ async function relaySessionToolIfSecretWithheld(tool: 'history' | 'quoted', rest
   process.exit(1);
 }
 
+type DashboardHistoryRead = {
+  messages: ReturnType<typeof dashboardHistoryMessages>;
+  /** Non-private notice when the optional dashboard record could not be read. */
+  dashboardError?: string;
+};
+
+async function readCurrentDashboardHistory(session: SessionData): Promise<DashboardHistoryRead> {
+  if (!session.dutyPrivateTranscript) return { messages: [] };
+  const dataDir = resolveDataDir();
+  let origin: ReturnType<typeof findAuthenticatedAncestorSessionContext>;
+  try { origin = findAuthenticatedAncestorSessionContext(dataDir); }
+  catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return { messages: [] };
+    throw err;
+  }
+  if (origin?.sessionId !== session.sessionId) return { messages: [] };
+  // The dashboard transcript is an optional enrichment layered on top of the
+  // already-fetched Feishu window. A corrupt/unreadable record or an unexpected
+  // shape must degrade to Feishu-only instead of failing the whole history read;
+  // the notice carries no record content.
+  try {
+    const { readGuidanceTurns } = await import('./services/private-guidance.js');
+    const turns = readGuidanceTurns(dataDir, session);
+    if (!Array.isArray(turns)) return { messages: [], dashboardError: '后台记录形状异常，本次仅返回飞书记录' };
+    return { messages: dashboardHistoryMessages(turns) };
+  } catch {
+    return { messages: [], dashboardError: '后台记录读取或解析失败，本次仅返回飞书记录' };
+  }
+}
+
 async function cmdHistory(rest: string[]): Promise<void> {
   if (rest.includes('--help') || rest.includes('-h')) { console.log(HISTORY_READ_USAGE); return; }
   // Reject unrecognized flags BEFORE anything else. Every flag below is pulled
@@ -11905,10 +12084,11 @@ async function cmdHistory(rest: string[]): Promise<void> {
   catch (err: any) { console.error(err.message); process.exit(2); }
   // No-transport turn has no Feishu chat history to read — central hard gate.
   assertTurnTransportOrExit('history');
-  await relaySessionToolIfSecretWithheld('history', rest);
+  const historyLiveLookup = await relaySessionToolIfSecretWithheld('history', rest);
   // Read isolation: register this bot from its cred file so the Lark client is
-  // available without reading the denied bots.json (same as cmdSend).
-  await registerSelfFromCredFile();
+  // available without reading the denied bots.json (same as cmdSend). On the
+  // verified no-relay live-hosted bypass, reuse the gate's validated snapshot.
+  await registerSelfFromCredFile(historyLiveLookup);
   // Clamp to a positive count: the underlying list helpers treat pageSize <= 0
   // (and non-finite) as "unlimited / read the whole chat", which is reserved for
   // internal callers. A stray `--limit 0` or a typo like `--limit abc` (→ NaN)
@@ -11917,7 +12097,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 50;
   const scopeArg = argValue(rest, '--scope') ?? 'session';
   const sessionIdArg = argValue(rest, '--session-id');
-  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg);
+  const { sid, larkAppId: appId, session: s } = await resolveSessionAppId(sessionIdArg, { protectedLookup: historyLiveLookup });
   // Target-aware gate: a --session-id pointing at a virtual/apiOnly session must
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
@@ -11984,9 +12164,19 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      const { messages, retrieval } = await readHistoryMessages(appId, raw, readOptions, withCardJson, {
+      const dashboardRead: DashboardHistoryRead = scopeArg === 'session'
+        ? await readCurrentDashboardHistory(s)
+        : { messages: [] };
+      const dashboard = dashboardRead.messages;
+      const dashboardNotice = dashboardRead.dashboardError ? { dashboardError: dashboardRead.dashboardError } : {};
+      const window = dashboard.length ? selectSessionHistoryWindow(raw, dashboard, limit) : undefined;
+      // Only a window that actually retains Dashboard rows is a mixed result;
+      // the tail can squeeze all Dashboard items out, leaving Feishu only.
+      const dashboardInWindow = Boolean(window?.dashboard.length);
+      const readFeishu = (feishuRaw: typeof raw) => readHistoryMessages(appId, feishuRaw, readOptions, withCardJson, {
         expandMergeForward, resolveMergedCard: resolveMergedCardContent,
       });
+      const { messages, retrieval } = await readFeishu(window?.feishu ?? raw);
       // Range guidance, emitted at the moment the model is actually reading
       // history. The decisive fact is `sessionScope` (this session's own scope),
       // NOT the chat's `chat_mode`: a thread opened inside a 普通群 keeps
@@ -12000,12 +12190,12 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // cannot act on. Describe the symptom instead: the topic starts mid-discussion
       // and its own history looks too short to explain the task.
       const rangeHint = isChatScope
-        ? '范围：本次返回当前群整群最近 N 条（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
+        ? '飞书范围：当前群整群的近期消息（不限于 session 创建之后）。需要更早的消息就把 `--limit` 调大。当前是 chat-scope 会话，没有话题边界，`--scope thread` / `--scope ambient` 在此不适用。'
         : effectiveScope === 'thread'
-          ? '范围：本次只返回当前话题内的消息。如果话题内的内容不足以说明任务背景（例如任务像是延续话题之外的讨论、出现没有出处的指代或结论），说明上下文在话题外的群聊里：用 `botmux history --scope ambient --limit 20` 读取本话题之外、话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要群聊背景时使用，并优先用较小的 limit。'
+          ? '飞书范围：只返回当前话题内的消息。如果话题内的内容不足以说明任务背景，结合当前 Agent 会话已有的上下文以及可用的后台记录。如果还需要话题之外的群聊背景，用 `botmux history --scope ambient --limit 20` 读取话题根之前的群聊消息（自动排除本话题）。注意隐私边界：ambient 会读到话题外的群聊内容，仅在确实需要时使用，并优先用较小的 limit。'
           : effectiveScope === 'ambient'
-            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。要回到本话题内的消息用 `botmux history`（默认即本话题）。'
-            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只要本话题内的用 `botmux history`（默认即本话题）。';
+            ? '范围：本次返回的是话题之外的群聊消息（话题根之前，已排除本话题）。只查本话题的飞书消息用 `botmux history --scope thread`。'
+            : '范围：本次按 `--scope chat` 返回整群最近 N 条（含本话题内的消息）。只查本话题的飞书消息用 `botmux history --scope thread`。';
       const historyResult = {
         sessionId: sid,
         chatId: s.chatId,
@@ -12022,14 +12212,21 @@ async function cmdHistory(rest: string[]): Promise<void> {
         messages,
         total: messages.length,
         incomplete: retrieval.detailFailures.length > 0,
-        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+        retrieval: { ...retrieval, requestedLimit: limit, countLimitReached: window?.countLimitReached ?? raw.length >= limit },
         rangeHint,
         // Discoverability: agents reading history often need the actual image
         // bytes (alert charts) or the raw card JSON — both live one command away.
+        // In a mixed result the two sources have different follow-up keys: Feishu
+        // rows carry om_* messageIds for `quoted`; Dashboard rows carry only a
+        // turnId and are read via `--view full` (attachment names/meta only).
         ...(readOptions.view === 'index' || messages.some(m => (m as any).resources?.length || m.msgType === 'interactive') ? {
           hint: readOptions.view === 'index'
-            ? '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
-            : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
+            ? dashboardInWindow
+              ? '索引未展开卡片或转发。飞书行用 botmux quoted <messageId> [<id> ...] --no-download 定向读全文；Dashboard 行只有 turnId、没有飞书 messageId，不能用 quoted：用 botmux history --view full 查看其正文和附件名称（后台附件不提供 quoted 下载）。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+              : '索引未展开卡片或转发。用 botmux quoted <id> [<id> ...] --no-download 定向读全文；需要附件时去掉 --no-download。queryMatch=deferred 表示未展开内容尚未核验关键词。筛选仅覆盖本次 --limit 窗口，需要更早消息请增大 --limit。'
+            : dashboardInWindow
+              ? '飞书消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地），只读文本用 --no-download；Dashboard 行的附件仅含名称/类型元数据、正文已在本结果中，不能用 quoted 读取。筛选仅覆盖本次 --limit 窗口。'
+              : '查看某条消息的附件图片/文件或卡片全文：botmux quoted <messageId>（附件会下载到本地）；只读文本用 --no-download，可一次指定多个 id；原始卡片用 --raw。筛选仅覆盖本次 --limit 窗口。',
         } : {}),
       };
       const decorated = readOptions.view === 'index' ? historyResult : await decorateSessionCliLinkRefResult({
@@ -12039,7 +12236,39 @@ async function cmdHistory(rest: string[]): Promise<void> {
         sourceId: `${effectiveScope}:${messages.length}`,
         value: historyResult,
       });
-      console.log(JSON.stringify(decorated, null, 2));
+      // Keep private text and links out of the public message LinkRef registration path.
+      if (window && dashboardInWindow) {
+        let mixedOutput: Record<string, unknown> | undefined;
+        try {
+          const combined = [
+            ...decorated.messages.map(message => ({ ...message, source: 'feishu' as const })),
+            ...filterDashboardHistory(window.dashboard, readOptions),
+          ].sort((a, b) => (Number(a.createTime) || 0) - (Number(b.createTime) || 0));
+          mixedOutput = { ...decorated, ...dashboardNotice, messages: combined, total: combined.length,
+            contextHint: '飞书和后台记录按同一会话的时间顺序返回。dashboard 记录是内部工作依据。引用或转发后台内容须走现有的后台发布或授权代发流程。retrieval 中的消息计数与详情状态仅描述飞书记录。',
+          };
+        } catch {
+          // The projection/filter are total for malformed records; this is a
+          // last-resort boundary for an unexpected render failure. The mixed
+          // window may already have squeezed Feishu out, so re-read the ORIGINAL
+          // raw Feishu window instead of emitting the partial windowed subset.
+          const fallback = await readFeishu(raw);
+          const fallbackResult = {
+            ...historyResult,
+            messages: fallback.messages,
+            total: fallback.messages.length,
+            incomplete: fallback.retrieval.detailFailures.length > 0,
+            retrieval: { ...fallback.retrieval, requestedLimit: limit, countLimitReached: raw.length >= limit },
+          };
+          const fallbackDecorated = readOptions.view === 'index' ? fallbackResult : await decorateSessionCliLinkRefResult({
+            sessionId: sid, appId, sourceType: 'history', sourceId: `${effectiveScope}:${fallback.messages.length}`, value: fallbackResult,
+          });
+          mixedOutput = { ...fallbackDecorated, dashboardError: '后台记录渲染失败，本次仅返回飞书记录' };
+        }
+        console.log(JSON.stringify(mixedOutput, null, 2));
+      } else {
+        console.log(JSON.stringify({ ...decorated, ...dashboardNotice }, null, 2));
+      }
     });
     await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: s.chatId, work: read });
   } catch (err: any) {
@@ -12061,9 +12290,9 @@ async function cmdQuoted(rest: string[]): Promise<void> {
     console.error("botmux quoted refused: --remote-runner-session-tool requires the owning worker\'s live turn authority");
     process.exit(2);
   }
-  await relaySessionToolIfSecretWithheld('quoted', rest);
-  await registerSelfFromCredFile();
-  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg);
+  const quotedLiveLookup = await relaySessionToolIfSecretWithheld('quoted', rest);
+  await registerSelfFromCredFile(quotedLiveLookup);
+  const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
@@ -13123,29 +13352,36 @@ function reportCardRenderDiagnostics(diagnostics: CardRenderDiagnostic[]): void 
 
 type SendDiffInput = { files: DiffFile[]; inputBytes?: number; inputName: string };
 
-function readSendDiffFile(path: string): SendDiffInput {
+function readDiffFile(path: string, command: 'send' | 'ask', maxBytes: number) {
   try {
     const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) throw new Error('diff 需要普通 UTF-8 文件');
       // Read one sentinel byte beyond the parse budget, never the full file.
-      const buffer = Buffer.alloc(MAX_DIFF_INPUT_BYTES + 1);
+      const buffer = Buffer.alloc(maxBytes + 1);
       let length = 0;
       while (length < buffer.length) {
         const read = readSync(fd, buffer, length, buffer.length - length, length);
         if (read === 0) break;
         length += read;
       }
-      const partial = stat.size > MAX_DIFF_INPUT_BYTES || length > MAX_DIFF_INPUT_BYTES;
-      const prefix = buffer.subarray(0, Math.min(length, MAX_DIFF_INPUT_BYTES));
+      const partial = stat.size > maxBytes || length > maxBytes;
+      if (partial && command === 'ask') throw new Error(`--diff 文件不能超过 ${maxBytes / 1024} KiB`);
+      const prefix = buffer.subarray(0, Math.min(length, maxBytes));
       const text = new TextDecoder('utf-8', { fatal: true }).decode(prefix, { stream: partial });
-      return { files: parseUnifiedDiff(text, { allowIncomplete: partial }), inputBytes: Math.max(stat.size, length), inputName: basename(path) };
+      const files = parseUnifiedDiff(text, { allowIncomplete: partial });
+      if (command === 'ask' && !files.some(f => f.added || f.removed || f.notes.length)) throw new Error('--diff 文件缺少变更');
+      return { text, files, inputBytes: Math.max(stat.size, length), inputName: basename(path) };
     } finally { closeSync(fd); }
   } catch (error) {
-    console.error(`botmux send: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`botmux ${command}: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
   }
+}
+
+function readSendDiffFile(path: string): SendDiffInput {
+  return readDiffFile(path, 'send', MAX_DIFF_INPUT_BYTES);
 }
 
 function buildSendDiffCard(input: SendDiffInput, summary: string): DiffCardResult {
@@ -20340,7 +20576,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       requestedOverride: requestedLaunch ?? null,
       expiresAt: new Date((shared?.launchedAt ?? Date.now()) + 10 * 60_000).toISOString(),
     };
-    const sourceAppCredential = botConfigs.find(cfg => cfg.larkAppId === appId)?.larkAppSecret;
+    const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
+    // Older targets accept ordinary hosted launches without the optional proof.
+    const sourceAppCredential = startTopic || sourceConfig?.larkTransport?.mode !== 'hosted'
+      ? dispatchLaunchSourceSecret(resolveDataDir(), sourceConfig, 'sign')
+      : undefined;
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
       ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
@@ -22375,7 +22615,9 @@ async function postAsk(body: Record<string, unknown>): Promise<import('./core/as
   try {
     // Versioned admission prevents an old daemon silently dropping the
     // respondent restriction on a choice-only request. Never downgrade it.
-    const endpoint = body.timeoutMs === 0 ? '/api/asks/no-deadline-v1'
+    // Older daemons must never present approval buttons without their patch.
+    const endpoint = body.diff !== undefined ? '/api/asks/diff-v1'
+      : body.timeoutMs === 0 ? '/api/asks/no-deadline-v1'
       : body.answererOpenId || (body.questions as import('./core/ask-types.js').AskQuestion[] | undefined)?.some(q => q.input)
       ? '/api/asks/form-v1' : '/api/asks';
     // No client-side timeout — the broker owns finite expiry and explicit
@@ -22564,7 +22806,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
-  const { toLegacySelected, isCustomReply } = await import('./core/ask-types.js');
+  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES } = await import('./core/ask-types.js');
 
   const missing = findMissingAskEnv(process.env);
   if (missing) {
@@ -22575,6 +22817,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
+  const diff = parseDiffFlag(rest);
+  if (diff.error) {
+    console.error(`botmux ask: ${diff.error}`);
+    process.exit(2);
+  }
   const hasQuestionsFile = rest.some(arg => arg === '--questions-file' || arg.startsWith('--questions-file='));
   const questionsFile = argValue(rest, '--questions-file');
   const answererOpenId = argValue(rest, '--answerer');
@@ -22678,6 +22925,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       ? { questions: [{ prompt, options, multiSelect, ...(disableCustom ? { allowCustom: false } : {}) }] }
       : { options, prompt }),
     timeoutMs,
+    ...(diff.path ? { diff: readDiffFile(diff.path, 'ask', MAX_ASK_DIFF_BYTES).text } : {}),
     // Stable invocation identity: reconnect without posting a second card.
     originKind: 'explicit',
     ...(noWait ? { noWait: true } : {}),
@@ -24996,7 +25244,8 @@ if (command === 'send') {
 // host before any command can accidentally read/write sandbox-local stores.
 if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
   && (command === 'riff-host-bind' || process.env.BOTMUX_RIFF_HOST_TOOLS === '1'
-    || process.env.BOTMUX_RIFF_HOST_BINDING || process.env.BOTMUX_LARK_APP_SECRET)) {
+    || process.env.BOTMUX_RIFF_HOST_BINDING || process.env.BOTMUX_LARK_APP_SECRET
+    || (process.env.BOTMUX_READ_ISOLATION === '1' && process.env.BOTMUX_LARK_HOSTED === '1' && process.env.BOTMUX_SEND_RELAY))) {
   try {
     const { makeRiffStdinReader, maybeRunRiffHostTool } = await import('./cli/riff-host-tools.js');
     const cachedStdin = sendPreflight?.kind === 'plan' ? sendPreflight.plan.stdinContent : undefined;
@@ -25004,11 +25253,13 @@ if (process.env.BOTMUX_SESSION_ID && !command?.startsWith('__')
     if (await maybeRunRiffHostTool(process.argv.slice(2), riffStdin)) process.exit(process.exitCode ?? 0);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const hostLabel = process.env.BOTMUX_READ_ISOLATION === '1' && process.env.BOTMUX_LARK_HOSTED === '1' && process.env.BOTMUX_SEND_RELAY
+      ? 'botmux hosted sandbox' : 'botmux Riff host';
     if (isDispatchTreeJsonInvocation(command, process.argv.slice(3))) {
       const errorCode = /^(riff_host_[a-z0-9_]+)/.exec(message)?.[1] ?? 'riff_host_unavailable';
-      dispatchTreeFail(true, 1, errorCode, `botmux Riff host: ${message}`);
+      dispatchTreeFail(true, 1, errorCode, `${hostLabel}: ${message}`);
     }
-    console.error(`botmux Riff host: ${message}`);
+    console.error(`${hostLabel}: ${message}`);
     process.exit(1);
   }
 }

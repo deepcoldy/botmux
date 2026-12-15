@@ -92,7 +92,8 @@ import { parseTriggerUserAuthConfig } from './services/trigger-user-auth.js';
 import { parseExternalActorAuthorizationConfig } from './services/external-actor-authorizer.js';
 import { parseBudgetConfig } from './services/budget-tracker.js';
 import { type Brand, normalizeBrand, assertEffectiveClientAssertionCombo } from './im/lark/lark-runtime-hosts.js';
-import { assertLarkClientAssertionConfig, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { assertLarkClientAssertionConfig, clearClientAssertionCache, normalizeLarkClientAssertionConfig, type LarkClientAssertionConfig } from './im/lark/client-assertion.js';
+import { clearClientAssertionRegistry, clearTenantAccessTokenCache, syncClientAssertionApp } from './im/lark/lark-auth.js';
 import {
   createDirectLarkClient,
   createHostedLarkClient,
@@ -104,7 +105,7 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
-import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
+import { syncHostedOAuthTransport, __testOnly_resetHostedOAuthClient } from './im/lark/hosted/hosted-oauth-client.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -2556,6 +2557,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   showUsageQuota?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
+  /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */
+  replyFooterConsole?: boolean;
   replyFooterModel?: boolean;
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
@@ -3091,9 +3094,13 @@ let parsedNativeSubagentRuntimeStatus = new WeakMap<BotConfig, NativeSubagentRun
 
 export function __testOnly_resetBotRegistry(): void {
   clearCodexInstanceBots();
+  __testOnly_resetHostedOAuthClient();
   bots.clear();
   activeOpenApiBaseUrls.clear();
   larkDomainConnections.clear();
+  clearClientAssertionCache();
+  clearTenantAccessTokenCache();
+  clearClientAssertionRegistry();
   parsedNativeSubagentRuntimeStatus = new WeakMap();
   loadedConfigPath = undefined;
   loadedConfigProvenance = undefined;
@@ -3298,7 +3305,7 @@ function createRegisteredLarkClients(cfg: BotConfig, domain: string): { client: 
   const clientParams = {
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizeLarkClientAssertionConfig(cfg.clientAssertion),
     domain,
     logger: larkLogger,
   };
@@ -3319,13 +3326,20 @@ export function registerBot(cfg: BotConfig): BotState {
   const nativeSubagentRuntimeState = settleNativeSubagentRuntimeState(cfg);
   // 按五层有效域拒绝 clientAssertion + 私有网关组合（env/user/platform 也算），
   // 守卫先于 SDK Client/WS 构造；返回的有效域直接用于 transport。
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const openApiBaseUrl = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
+  clearClientAssertionCache(cfg.larkAppId);
+  clearTenantAccessTokenCache(cfg.larkAppId);
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
-  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
+  syncHostedOAuthTransport(cfg);
+  syncClientAssertionApp(cfg.larkAppId, normalizedAssertion);
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -3470,10 +3484,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
   if (!state) return false;
   // 热切目标按五层有效域做组合守卫：不支持的组合在替换 Client/WS 之前抛出，
   // 旧 transport/active 域保持不变，错误经 IPC 回到调用方。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   const nextDomain = assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     state.config.openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   const previousDomain = activeOpenApiBaseUrls.get(larkAppId) ?? nextDomain;
   if (previousDomain === nextDomain) {
@@ -3506,10 +3524,14 @@ export function refreshBotOpenApiTransport(larkAppId: string): boolean {
 export function reloadBotOpenApiBaseUrl(larkAppId: string, openApiBaseUrl: string | undefined): boolean {
   const state = getBot(larkAppId);
   // 先按候选值（含 env/user/platform 层）校验；拒绝时不改动 config、不替换 transport。
+  const normalizedAssertion = state.config.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(state.config.clientAssertion);
   assertEffectiveClientAssertionCombo(
     normalizeBrand(state.config.brand),
     openApiBaseUrl,
-    state.config.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(state.config.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   state.config.openApiBaseUrl = openApiBaseUrl;
   return refreshBotOpenApiTransport(larkAppId);
@@ -3572,6 +3594,7 @@ export function hotReloadBotConfigSnapshot(
     ? { status: 'valid', policy: current.nativeSubagentRuntime! }
     : { status: nextRuntimeStatus };
   registerCodexInstanceBot(current);
+  syncHostedOAuthTransport(current);
   refreshBotOpenApiTransport(larkAppId);
   if (current.turnResults?.enabled !== true || current.apiOnly || current.readIsolation) {
     getTurnResultRuntime()?.clearBot(current.larkAppId);
@@ -3619,10 +3642,14 @@ export function createDetachedLarkClient(
   cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
   transport?: HostedLarkTransport,
 ): LarkClient {
+  const normalizedAssertion = cfg.larkTransport?.mode === 'hosted'
+    ? undefined
+    : normalizeLarkClientAssertionConfig(cfg.clientAssertion);
   const domain = assertEffectiveClientAssertionCombo(
     normalizeBrand(cfg.brand),
     cfg.openApiBaseUrl,
-    cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
+    !!normalizedAssertion,
+    Boolean(normalizedAssertion?.oauthBaseUrl),
   );
   if (cfg.larkTransport?.mode === 'hosted') {
     return createHostedLarkClientForConfig(cfg, domain, 'probe', detachedLarkLogger, transport);
@@ -3630,7 +3657,7 @@ export function createDetachedLarkClient(
   const client = createDirectLarkClient({
     appId: cfg.larkAppId,
     appSecret: cfg.larkAppSecret,
-    clientAssertion: cfg.clientAssertion,
+    clientAssertion: normalizedAssertion,
     domain,
     logger: detachedLarkLogger,
   });
@@ -3719,6 +3746,35 @@ export function getStrictOwnerOpenId(larkAppId: string): string | undefined {
   const allResolved = entries.length > 0
     && entries.every(e => (bot.rawAllowedUserResolution.get(e) ?? (e.startsWith('ou_') ? e : undefined)) === only);
   return allResolved ? only : undefined;
+}
+
+/**
+ * Whether the configuration positively supports an *anonymous* Dashboard turn
+ * (the ownerless / deliberate multi-operator case).
+ *
+ * This is the inverse fail-closed condition for the owner-actor path. It is
+ * true only when:
+ *   - no owner is explicitly declared (`ownerOpenId` / `ownerUnionId`), AND
+ *   - every `allowedUsers` candidate is cleanly resolved to an app-scoped
+ *     `ou_` open_id. An empty list is the genuinely ownerless case; several
+ *     resolved `ou_` entries are the deliberate multi-operator case.
+ *
+ * Any declared owner (even one currently unresolved) or any email/union
+ * candidate lacking resolution evidence returns false: the caller must keep
+ * `actor:'owner'` so trigger-session fails closed with `owner_unresolved`
+ * rather than guessing an anonymous identity that downstream could attribute
+ * to the historical owner.
+ */
+export function ownerResolutionAllowsAnonymous(larkAppId: string): boolean {
+  const bot = bots.get(larkAppId);
+  if (!bot) return false;
+  if (explicitOwner(bot).declared) return false;
+  const entries = bot.config.allowedUsers ?? [];
+  return entries.every((entry) => {
+    const resolved = bot.rawAllowedUserResolution.get(entry);
+    const openId = resolved ?? (typeof entry === 'string' && entry.startsWith('ou_') ? entry : undefined);
+    return typeof openId === 'string' && openId.startsWith('ou_');
+  });
 }
 
 /**

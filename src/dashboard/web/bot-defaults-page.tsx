@@ -77,6 +77,8 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-fo
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
+import { RevertDirectDialog } from './revert-direct.js';
+import { revertDirectAppIdFromHash } from './revert-direct-model.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
@@ -1170,6 +1172,9 @@ export function BotDefaultsPage() {
   const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
   const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
+  const [pendingRevertDirectAppId, setPendingRevertDirectAppId] = useState<string | null>(() =>
+    revertDirectAppIdFromHash(typeof location === 'undefined' ? '' : location.hash));
+  const [revertDirectAppId, setRevertDirectAppId] = useState<string | null>(null);
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
@@ -1277,6 +1282,17 @@ export function BotDefaultsPage() {
   }, [refresh]);
 
   useEffect(() => {
+    if (!pendingRevertDirectAppId || loading) return;
+    const target = bots.find(bot => bot.larkAppId === pendingRevertDirectAppId);
+    setPendingRevertDirectAppId(null);
+    // One-shot handoff: retain bot selection, but do not reopen a closed dialog
+    // on every refresh. Direct/missing rows fail closed without showing a form.
+    clearHashQueryParam('action');
+    if ((target?.transportMode === 'hosted' || target?.revertDirectPending === true)
+      && ui.hostTerminal) setRevertDirectAppId(target.larkAppId);
+  }, [bots, loading, pendingRevertDirectAppId]);
+
+  useEffect(() => {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
@@ -1289,6 +1305,8 @@ export function BotDefaultsPage() {
       setActiveTab('common');
     };
     const selectHash = () => {
+      setRevertDirectAppId(null);
+      setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
       if (provider === 'dingtalk') {
         setChoosingDingtalk(true);
@@ -1653,6 +1671,7 @@ export function BotDefaultsPage() {
         onModifiedOnly={setModifiedOnly}
         onClearFilter={clearFilter}
         linkedAgent={linkedAgentNames[selectedBot.larkAppId] ?? null}
+        onRevertDirect={ui.hostTerminal ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
       />
     );
   } else {
@@ -1781,6 +1800,14 @@ export function BotDefaultsPage() {
         </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
+      {revertDirectAppId && bots.some(bot => bot.larkAppId === revertDirectAppId) ? (
+        <RevertDirectDialog
+          open
+          bot={bots.find(bot => bot.larkAppId === revertDirectAppId)!}
+          onClose={() => setRevertDirectAppId(null)}
+          onReverted={() => { void refresh(); }}
+        />
+      ) : null}
     </section></WorkspaceAgentsDialogHost>
   );
 }
@@ -1988,6 +2015,7 @@ export function BotDefaultsCard(props: {
   onModifiedOnly(modified: boolean): void;
   onClearFilter(): void;
   linkedAgent?: AgentLockInfo | null;
+  onRevertDirect?(): void;
 }) {
   const tr = useT();
   const { bot, cliState, patchBot } = props;
@@ -2030,6 +2058,19 @@ export function BotDefaultsCard(props: {
     return res;
   }, [bot.larkAppId, cardPrefsUrl, patchBot]);
 
+  const hostedTransportControl = (bot.transportMode === 'hosted' || bot.revertDirectPending === true)
+    && props.onRevertDirect ? (
+    <div className="bd-hosted-transport" data-hosted-transport={bot.revertDirectPending === true ? 'pending' : 'hosted'}>
+      <div>
+        <strong>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingTitle' : 'revertDirect.hostedTitle')}</strong>
+        <small>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingDescription' : 'revertDirect.hostedDescription')}</small>
+      </div>
+      <button type="button" data-action="open-revert-direct" onClick={props.onRevertDirect}>
+        {tr(bot.revertDirectPending === true ? 'revertDirect.pendingButton' : 'revertDirect.button')}
+      </button>
+    </div>
+  ) : null;
+
   if (bot.error) {
     return (
       <article className="bd-card bd-profile" data-appid={bot.larkAppId}>
@@ -2041,6 +2082,7 @@ export function BotDefaultsCard(props: {
           </div>
         </header>
         <p className="hint-warn-inline">查询失败：{bot.error}</p>
+        {hostedTransportControl}
       </article>
     );
   }
@@ -2080,6 +2122,7 @@ export function BotDefaultsCard(props: {
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
+      {hostedTransportControl}
       {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
         <div className="bd-startup-blocked" role="alert" data-startup-blocked>
           <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
@@ -10604,7 +10647,7 @@ export function CardBehaviorSection(props: {
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
   const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
@@ -11098,7 +11141,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] !== false}
-                help={key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;

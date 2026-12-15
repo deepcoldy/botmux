@@ -1,0 +1,26 @@
+
+  ▄▄▄▄▄▄▄
+  █ ◆ ◆ █  TRAE CLI (v0.219.0)
+   ▀▀▀▀▀▀
+  /tmp/repo
+  permissions: YOLO mode
+
+  Tip: [tui.keymap] in ~/.trae/traecli.toml lets you rebind supported shortcuts.
+
+
+▍ ask me
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  Question 2/2 (1 unanswered)
+  Choose a cache?
+
+  ❯ 1. Redis      In-memory
+    2. Memcached  Simple KV
+    3. Other      Type your answer.
+
+  type to answer  |  tab add notes  |  enter submit all  |  ←/→ navigate questions  |  esc interrupt
+
+
+

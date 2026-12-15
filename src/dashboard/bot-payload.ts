@@ -55,6 +55,10 @@ export interface DashboardBotDescriptor {
   /** 租户品牌（bots.json 的 BotConfig.brand）。决定飞书后台深链 host。
    *  缺省 → 前端 normalizeBrand 兜底 feishu，向后兼容旧 payload。 */
   brand?: string;
+  /** Private Bot Defaults only: controls hosted-to-direct recovery UI without exposing credentialRef. */
+  transportMode?: 'direct' | 'hosted';
+  /** A one-way direct handoff needs retry; never expose its operation/credential metadata. */
+  revertDirectPending?: boolean;
   cliRuntime?: CliRuntimeConfig;
   /** Legacy executable override. Private Bot Defaults payload only. */
   cliPathOverride?: string;
@@ -189,6 +193,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     apiOnly: bot.apiOnly === true || j?.apiOnly === true,
     ...(bot.cliId ? { cliId: bot.cliId } : {}),
     ...(bot.brand ? { brand: bot.brand } : {}),
+    ...(bot.transportMode ? { transportMode: bot.transportMode } : {}),
+    ...(bot.revertDirectPending === true ? { revertDirectPending: true } : {}),
     ...(bot.cliRuntime ? { cliRuntime: bot.cliRuntime } : {}),
     ...(bot.cliPathOverride ? { cliPathOverride: bot.cliPathOverride } : {}),
     ...(bot.wrapperCli ? { wrapperCli: bot.wrapperCli } : {}),

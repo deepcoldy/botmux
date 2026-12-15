@@ -548,6 +548,8 @@ import {
 } from './bot-registry.js';
 import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
 import { resolveUserToken } from './utils/user-token.js';
+import { syncHostedOAuthTransport } from './im/lark/hosted/hosted-oauth-client.js';
+import { syncClientAssertionApp } from './im/lark/lark-auth.js';
 import { normalizeBrand } from './im/lark/lark-hosts.js';
 import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
@@ -663,7 +665,7 @@ import {
 } from './services/cli-install-identity.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt, type TraexPromptCheckpoint } from './services/traex-prompt-checkpoint.js';
 import { purgeTraexToolImages, resolveTraexImagePurgeTarget, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './services/traex-tool-image-recovery.js';
-import { pinWorkerTraeHome, traeSessionsRoot } from './services/traex-paths.js';
+import { pinWorkerTraeHome, resolveTraexChildHome, traeSessionsRoot } from './services/traex-paths.js';
 import { TRAEX_CAPACITY_ERROR_CODE, drainTraexRollout, traexResumeTargetLeftInDefaultHome, resolveTraexResumeSessionId, findTraexRolloutBySessionId, findTraexRolloutByPid, findTraexRolloutSetByPid, readLatestTraexRuntime, traexHistorySidIsOwned, traexSessionIdFromRolloutPath, traexProcessFileSource, type TraexDrainResult, type TraexRuntimeSnapshot } from './services/traex-transcript.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from './services/qoder-live-notifications.js';
 import { bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
@@ -717,6 +719,10 @@ import {
   type AntigravityAccountStoreOptions,
   type ReconcileAntigravityTokenResult,
 } from './services/antigravity-accounts.js';
+import {
+  ANTIGRAVITY_FORCE_FILE_TOKEN_ENV,
+  shouldForceAntigravityFileTokenStorage,
+} from './services/antigravity-credentials.js';
 import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, isAntigravityInterruptedScreen, isAntigravityReadyComposerScreen, isAntigravityWorkingScreen, parseAntigravityFooterBackgroundTasks, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents, supportsAntigravityReadyFooterQuota } from './adapters/cli/antigravity.js';
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
@@ -753,6 +759,7 @@ import { baselineJsonlCursor, scanJsonlFromOffset, type JsonlCursor } from './se
 import { fileURLToPath } from 'node:url';
 import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { RiffHostTools, RIFF_HOST_TOOLS_ROUTE } from './services/riff-host-tools.js';
+import { createLocalHostedHostToolServer } from './services/local-hosted-host-tools.js';
 import { platformTerminalBaseUrl, publicReverseProxyBaseUrl } from './platform/binding.js';
 import { createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -1154,7 +1161,7 @@ import {
   shouldAllowTypeAheadOnReattach,
   shouldPrepareInitialPromptArg,
 } from './services/queued-activation-reconcile.js';
-import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
+import { claudeComposerHoldsInput, decideSessionStartGatedSubmitWarning, diagnoseBackendSubmitFailure, diagnoseSubmitFailure, programStatusRulesOutPtyActivity, shouldWaitThroughBusyTurn, SUBMIT_POST_SESSION_START_GRACE_MS as DEFAULT_SUBMIT_POST_SESSION_START_GRACE_MS, type SubmitFailureDiagnosisReason } from './services/submit-failure-diagnosis.js';
 import {
   runAdoptQueuedWriteSequence,
   runAdoptRawInputSequence,
@@ -4590,6 +4597,15 @@ function sandboxNamespaceDiagnosis(text: string | undefined): BwrapNamespaceFail
 let sandboxWrapperAwaitingFirstPrompt: { wrapperCli: string; mode: 'fs-policy' | 'scratch' } | undefined;
 // TRAE_HOME the worker inherited (before any per-bot pin, see followBotTraeHome).
 const workerBootTraeHome = process.env.TRAE_HOME?.trim() || undefined;
+/** Last TraeX home attested by an actually-launched CLI or adopted attach in
+ *  this worker. Warm persistent reattach deliberately leaves it untouched so
+ *  reattach never claims the replacement init's env as the surviving CLI's. */
+let confirmedSpawnTraeHome: string | undefined;
+
+function resolveWorkerTraeHome(env: NodeJS.ProcessEnv, cwd: string): string {
+  const home = resolveTraexChildHome({ baseEnv: env });
+  return isAbsolute(home) ? home : resolve(cwd, home);
+}
 
 /** Point the worker's own TRAE readers at the TRAE_HOME this bot's CLI runs
  *  with. Called at both entry points that read TRAE files: RPC engagement
@@ -4783,6 +4799,7 @@ let shutdownDetachRequestId: string | null = null;
 let shutdownDetachPhase: 'preparing' | 'prepared' | null = null;
 let httpServer: ReturnType<typeof createHttpServer> | null = null;
 const riffHostTools = new RiffHostTools();
+let refreshLocalHostedHostTools: (() => void) | undefined;
 let wss: WebSocketServer | null = null;
 let wsHeartbeat: WsHeartbeat | null = null;
 const wsClients = new Set<WebSocket>();
@@ -5722,6 +5739,22 @@ let startupCommandsInProgress = false;
  *  command still parked in the composer even if the idle report arrived while
  *  runStartupCommands was still inside its initial wait loop. */
 let lastProgramStatusIdleAtMs = 0;
+/** Latest working/blocked OSC 7501 report this spawn (0 = none) and whether
+ *  any report was accepted this spawn. See programStatusRulesOutPtyActivity. */
+let lastProgramStatusBusyAtMs = 0;
+let programStatusReportedThisSpawn = false;
+
+/** Whether program status proves a write at `sinceMs` was never taken, so PTY
+ *  repaints are not evidence that it is still being processed. */
+function submitPtyActivityRuledOut(sinceMs: number): boolean {
+  return programStatusRulesOutPtyActivity({
+    provesSubmitStart: cliAdapter?.programStatusProvesSubmitStart === true,
+    reportedThisSpawn: programStatusReportedThisSpawn,
+    heldBusyNow: idleDetector?.programStatusHeldBusy() === true,
+    lastBusyAtMs: lastProgramStatusBusyAtMs,
+    sinceMs,
+  });
+}
 
 let startupCommandAckHold: {
   cmd: string;
@@ -9721,6 +9754,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         )) {
           throw new Error(`turn authority mismatch before raw CLI write (${msg.turnId ?? '-'})`);
         }
+        if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
         markTurnExecutionStart(msg.turnId, undefined);
@@ -10375,9 +10409,53 @@ let durableTurnInFlight = false;
 let remoteRunnerRecoveredTurnInFlight = false;
 let remoteRunnerRecoveredTurnIdentity: { turnId: string; dispatchAttempt?: number } | undefined;
 const activeTurnAuthority = new ActiveTurnAuthority((previousTurnId, turnId) => {
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   // Ordered IPC reaches the daemon before any output attributed to the steer.
   send({ type: 'active_turn_envelope_changed', previousTurnId, turnId });
 });
+
+/** Serve the reviewed host-tool surface on this session's outbox Unix socket.
+ * This is transport wiring only: RiffHostTools still owns capability checks,
+ * argv/file validation, current-turn fences and durable operation receipts. */
+function localHostedHostToolOptions(
+  cfg: Extract<DaemonToWorker, { type: 'init' }>, outbox: string, baseEnv: NodeJS.ProcessEnv,
+) {
+  if (!cfg.larkHosted) return {};
+  const observedBackend = backend;
+  const observedSessionId = sessionId;
+  const local = createLocalHostedHostToolServer(riffHostTools, {
+    outbox, dataDir: process.env.SESSION_DATA_DIR ?? config.session.dataDir,
+    sessionId: cfg.sessionId, appId: cfg.larkAppId, chatId: cfg.chatId,
+    rootMessageId: cfg.rootMessageId, workingDir: cfg.workingDir, initialTurnId: cfg.turnId,
+    env: baseEnv, authority: () => activeTurnAuthority.identity(),
+    isCurrent: (turnId, attempt) => backend === observedBackend && effectiveBackendType !== 'riff'
+      && !fatalWorkerErrorPending && sessionId === observedSessionId
+      && activeTurnAuthority.identity().turnId === turnId
+      && activeTurnAuthority.identity().dispatchAttempt === attempt,
+  });
+  const refresh = local.refresh;
+  refreshLocalHostedHostTools = refresh;
+  try { refresh(); }
+  catch (error) {
+    if (refreshLocalHostedHostTools === refresh) refreshLocalHostedHostTools = undefined;
+    throw error;
+  }
+  return {
+    hostToolServer: {
+      ...local.hostToolServer,
+      onClose: () => {
+        local.hostToolServer.onClose();
+        if (refreshLocalHostedHostTools === refresh) refreshLocalHostedHostTools = undefined;
+      },
+    },
+  };
+}
+
+function refreshHostedHostToolsForActiveTurn(): void {
+  if (!activeTurnAuthority.identity().turnId) return;
+  try { refreshLocalHostedHostTools?.(); }
+  catch (error) { log(`[hosted-host-tools] capability refresh failed closed: ${(error as Error).message}`); }
+}
 
 function rememberTraexModelLoadSnapshot(snapshot: TraexModelLoadSnapshot | null): void {
   if (!snapshot) return;
@@ -11629,8 +11707,8 @@ function reserveActiveTurn(input: {
   const identity = turnAuthorityIdentity(input);
   if (!identity.turnId) return true;
   const reserved = activeTurnAuthority.reserve(identity);
-  if (reserved) return true;
-  if (adoptActiveTurnWhenIsolationOff(identity)) return true;
+  if (reserved) { if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn(); return true; }
+  if (adoptActiveTurnWhenIsolationOff(identity)) { if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn(); return true; }
   const active = activeTurnAuthority.snapshot();
   log(
     `Rejected turn ${identity.turnId.slice(0, 12)} from this worker while turn `
@@ -11665,12 +11743,14 @@ function markActiveTurnStarted(input: {
     }));
   };
   if (activeTurnAuthority.reserve(identity) && activeTurnAuthority.markStarted(identity)) {
+    if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
   // Isolation off ⇒ no principal gate to enforce, so a mismatch is a takeover,
   // not an error. Only an enforcing authority may throw here.
   if (adoptActiveTurnWhenIsolationOff(identity) && activeTurnAuthority.markStarted(identity)) {
+    if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
     syncHold();
     return;
   }
@@ -12047,6 +12127,9 @@ async function authorizeProtectedSessionToolRead(origin: {
   try {
     const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
     if (!bot || !current()) return undefined;
+    // This worker has its own process-local registry. Rebuild the hosted OAuth
+    // transport from the same freshly loaded config before refreshing a token.
+    syncHostedOAuthTransport(bot);
     const credential = await resolveBoundLarkUserCredential({ bot, openId: actor.requestUserOpenId!,
       unionId: actor.requestUserUnionId!, sessionId, turnId: origin.turnId, delegated: false,
       botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl) });
@@ -12215,6 +12298,7 @@ function adoptInitialActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
@@ -12279,6 +12363,7 @@ function adoptDisplacedActiveTurn(parsed: {
     caller: parsed.trustedCaller,
     controller: parsed.trustedController,
   });
+  if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
   if (typeof backgroundAuthorityHold !== 'undefined') {
     const adoptedSnap = activeTurnAuthority.snapshot();
     backgroundAuthorityHold.onForegroundTurnStarted({
@@ -19001,7 +19086,11 @@ function submitActivityEvidenceSince(
     ...(retained ? { retainedReceipt: retained } : {}),
     // Session-global structured activity cannot prove which turn advanced.
     // Keep it weak/bounded, together with PTY output.
-    ptyActive: lastPtyActivityAtMs > sinceMs || lastStructuredBridgeActivityAtMs > sinceMs,
+    // Program status that shows the write was never taken also voids the
+    // session-global structured activity: right after a turn ends, its late
+    // transcript tail is consumed after the next write and is not this input's.
+    ptyActive: (lastPtyActivityAtMs > sinceMs || lastStructuredBridgeActivityAtMs > sinceMs)
+      && !(typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(sinceMs)),
     structuredTurns: [...claudeTurns, ...structuredBridgeTurns],
     sendMarkers: typeof readSendMarkers === 'function' ? readSendMarkers() : [],
   });
@@ -31156,6 +31245,7 @@ let screenshotDisplayGeneration = 0;
 let larkAppIdForUpload = '';
 let larkAppSecretForUpload = '';
 let larkHostedForUpload = false;
+let larkClientAssertionForUpload: import('./im/lark/client-assertion.js').LarkClientAssertionConfig | undefined;
 let larkBrandForUpload: 'feishu' | 'lark' = 'feishu';
 let larkOpenApiBaseUrlForUpload: string | undefined;
 let apiOnlyForUpload = false;
@@ -31245,7 +31335,8 @@ async function captureAndUpload(): Promise<void> {
   if (displayMode !== 'screenshot') { logScreenshotSkip(`displayMode=${displayMode}`); return; }
   if (awaitingFirstPrompt)          { logScreenshotSkip('awaitingFirstPrompt'); return; }
   if (apiOnlyForUpload)             { logScreenshotSkip('no Feishu transport (apiOnly bot or HTTP virtual session)'); return; }
-  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
+  const assertionForUpload = typeof larkClientAssertionForUpload !== 'undefined' ? larkClientAssertionForUpload : undefined;
+  if (!larkAppIdForUpload || (!larkHostedForUpload && !larkAppSecretForUpload && !assertionForUpload)) { logScreenshotSkip('lark credentials missing'); return; }
   if (screenshotCaptureInFlight)    { logScreenshotSkip('capture/upload already in flight'); return; }
 
   // Bind the frame's FULL identity before the first await: capture revision,
@@ -31346,7 +31437,9 @@ async function captureAndUpload(): Promise<void> {
 
     let imageKey: string;
     try {
-      imageKey = await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
+      imageKey = assertionForUpload
+        ? await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload, assertionForUpload)
+        : await uploadImageBuffer(larkAppIdForUpload, larkAppSecretForUpload, png, larkBrandForUpload, larkOpenApiBaseUrlForUpload, larkHostedForUpload);
     } catch (err: any) {
       // Restore only our own key so the next regular tick retries this
       // unchanged frame; a newer reset/identity stands.
@@ -36303,6 +36396,8 @@ function onPtyData(data: string, isLiveStream = true): void {
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
       idleDetector?.observeProgramStatus(statusEvent);
+      programStatusReportedThisSpawn = true;
+      if (statusEvent.state === 'working' || statusEvent.state === 'blocked') lastProgramStatusBusyAtMs = Date.now();
       if (wasAuthoritative && !idleDetector?.programStatusActive() && statusEvent.state === 'clear' && rawEvent.state !== 'clear') {
         log(`[program-status] normalized non-modal ${rawEvent.state} (${rawEvent.msg ?? rawEvent.kind ?? 'unknown'}) to clear; handing idle back to screen/transcript`);
       }
@@ -37192,6 +37287,8 @@ function settleRestartAttemptOnReady(
       status: 'succeeded',
       category: 'prompt_ready',
       reliableTurnTerminal: cliAdapter?.reliableTurnTerminal === true,
+      ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
+      ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
       ...(appliedCodexModelPin ? { appliedModelPin: appliedCodexModelPin } : {}),
       ...(topicEffort ? { topicEffort } : {}),
     });
@@ -38759,7 +38856,8 @@ function scheduleSubmitFailureNotify(
       capturedScreenText: submitDiagnosisScreen,
       cliId: lastInitConfig?.cliId,
       submittedInput: msg,
-      lastActivityAtMs: lastPtyActivityAtMs,
+      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
+        ? 0 : lastPtyActivityAtMs,
     });
     // A retained (quarantined) draft can stop being submittable without any
     // receipt: the user cleared it in the Web terminal, or typed and sent
@@ -39799,28 +39897,69 @@ function traexPersistentReattachSteeringFence(item?: PendingCliInput):
 /**
  * Descriptor for the most recent flush-start promotion of an interactive input
  * (a human follow-up or an authorized foreign-bot `@steer`) past a held
- * bot/schedule prefix, plus the prefix length it crossed. The reorder is only
- * valid while the turn it targets is still alive: flushPending awaits several
- * async admission checks (settleInputBox, the TraeX question page, scheduled
- * admission) after promoting, and a turn terminal can land inside that window.
- * The pre-dequeue re-validation rolls a STALE BOT @steer reorder back so the
+ * bot/schedule prefix. Keep the exact moved item and every crossed prefix item
+ * by object identity: a recovery/control item may temporarily prepend a new
+ * head during async admission, and that must not silently discard the stale
+ * rollback. The reorder is only valid while the turn it targets is still alive.
+ *
+ * The pre-dequeue re-validation rolls a stale turn-bound reorder back so the
  * earlier held bot inputs keep FIFO order instead of the late steer opening
- * its own turn out of order (PR #4771 R2 P2). Human/schedule promotions keep
+ * its own turn out of order (PR #4771 R2 P2). Ordinary human/schedule promotions keep
  * their existing boundary semantics and are recorded but never rolled back by
  * this guard. Module state in production; the worker-function harness resolves
  * this free variable through its scope proxy.
  */
 let pendingInterruptionPromotion: {
   targetTurnId?: string;
-  movedTurnId?: string;
-  prefixLength: number;
-  /** Only the new foreign-bot @steer crossing gets the stale-reorder rollback;
-   *  human/schedule promotions keep their existing boundary semantics. */
-  steeredBot: boolean;
+  movedItem: PendingCliInput;
+  crossedPrefix: PendingCliInput[];
+  /** A bot steer or a human passing a followed reply targets this turn only. */
+  turnBound: boolean;
 } | null = null;
+
+/** Restore a stale turn-bound reorder before its moved item can be dequeued.
+ * A different recovery/control head is retained, not treated as proof that the
+ * promoted item vanished. Returns true only when a surviving FIFO prefix was
+ * actually restored; descriptors with no moved item or no surviving prefix are
+ * settled without recreating queue entries. */
+function restoreStalePendingInterruptionPromotion(): boolean {
+  const promotion = pendingInterruptionPromotion;
+  if (!promotion) return false;
+  if (!pendingMessages.includes(promotion.movedItem)) {
+    pendingInterruptionPromotion = null;
+    return false;
+  }
+  if (!promotion.turnBound
+    || activeTurnAuthority.snapshot()?.turnId === promotion.targetTurnId) return false;
+  const movedIndex = pendingMessages.indexOf(promotion.movedItem);
+  pendingMessages.splice(movedIndex, 1);
+  let restoreAfter = -1;
+  for (const prefixItem of promotion.crossedPrefix) {
+    restoreAfter = Math.max(restoreAfter, pendingMessages.indexOf(prefixItem));
+  }
+  pendingInterruptionPromotion = null;
+  if (restoreAfter < 0) {
+    // Every crossed prefix item was independently retired. Keep the moved item
+    // where it is; there is no surviving FIFO prefix to restore behind.
+    pendingMessages.splice(Math.min(movedIndex, pendingMessages.length), 0, promotion.movedItem);
+    return false;
+  }
+  // A prepended recovery/control owner stays before every older item, while the
+  // promoted interactive input returns behind the exact prefix it crossed.
+  pendingMessages.splice(restoreAfter + 1, 0, promotion.movedItem);
+  return true;
+}
 
 /** Reorder only an authorized interactive steer, never settle its host turn. */
 function promotePendingHumanInterruption(): boolean {
+  const outstanding = pendingInterruptionPromotion;
+  if (outstanding && !pendingMessages.includes(outstanding.movedItem)) {
+    pendingInterruptionPromotion = null;
+  } else if (outstanding?.turnBound) {
+    // A recovery/control head does not settle the older reorder. Keep its exact
+    // identity until the pre-dequeue check restores it or admits the moved item.
+    return false;
+  }
   if (!backend || !cliAdapter || cliRestartInProgress || currentInputDeliveryQuarantine()) return false;
   if (typeof backgroundAuthorityHold !== 'undefined' && backgroundAuthorityHold.isWakeActive()) return false;
   const runtimeSupportsTypeAhead = runtimePtyInputPolicy().supportsTypeAhead;
@@ -39873,14 +40012,16 @@ function promotePendingHumanInterruption(): boolean {
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)),
     input => !activeTurnBlocks(input), !codexRpcEngine,
     info => {
+      // The pure function has already unshifted the moved item to the head.
+      const movedItem = pendingMessages[0]!;
       pendingInterruptionPromotion = {
         targetTurnId: promotionTarget?.turnId,
-        // The pure function has already unshifted the moved item to the head.
-        movedTurnId: pendingMessages[0]?.turnId,
-        prefixLength: info.prefixLength,
-        steeredBot: pendingMessages[0]?.steeredBotInput === true,
+        movedItem,
+        crossedPrefix: pendingMessages.slice(1, info.prefixLength + 1),
+        turnBound: info.crossedReply === true || movedItem.steeredBotInput === true,
       };
-    });
+    }, lastInitConfig?.cliId === 'codex' && promotionTarget?.turnId && !codexRpcEngine
+      ? lastInitConfig.sessionId : undefined);
   }
   return false;
 }
@@ -40178,6 +40319,11 @@ async function flushPending(): Promise<void> {
     return;
   }
   promotePendingHumanInterruption();
+  // A descriptor can outlive the previous drain behind recovery/control input.
+  // Restore it before beginCliWriteCycle clears this flush's entry readiness;
+  // doing that only at the later dequeue check would strand the restored serial
+  // head on the synthetic not-ready state instead of the real prompt boundary.
+  restoreStalePendingInterruptionPromotion();
   const effectiveSupportsTypeAhead = typeof shouldAllowTypeAheadOnReattach === 'function'
     ? shouldAllowTypeAheadOnReattach(
         typeof reattachOpenTurnGate === 'boolean' && reattachOpenTurnGate && !isCodexAppCliId(lastInitConfig?.cliId),
@@ -40791,16 +40937,7 @@ async function flushPending(): Promise<void> {
       // restored FIFO head with fresh authority and visible-turn state. Falling
       // through to takeNormal here would dequeue the restored held bot through
       // gates already evaluated for the old promoted head (R3 P2).
-      const stalePromotion = pendingInterruptionPromotion;
-      pendingInterruptionPromotion = null;
-      if (stalePromotion
-        && stalePromotion.steeredBot
-        && stalePromotion.prefixLength > 0
-        && pendingMessages[0]?.turnId === stalePromotion.movedTurnId
-        && activeTurnAuthority.snapshot()?.turnId !== stalePromotion.targetTurnId) {
-        const promotedHead = pendingMessages.shift()!;
-        const restoreAt = Math.min(stalePromotion.prefixLength, pendingMessages.length);
-        pendingMessages.splice(restoreAt, 0, promotedHead);
+      if (restoreStalePendingInterruptionPromotion()) {
         // The captured boundary state was computed against the promoted steer
         // head (not a held bot); recompute it for the restored FIFO head so the
         // re-entered serial/type-ahead gate judges the current terminal /
@@ -40812,6 +40949,13 @@ async function flushPending(): Promise<void> {
         // ready restored held head drains in this same flush.
         promptReadyAtFlushStart = isPromptReady;
         continue;
+      }
+      const admittedPromotion = pendingInterruptionPromotion;
+      if (admittedPromotion
+        && (!admittedPromotion.turnBound || pendingMessages[0] === admittedPromotion.movedItem)) {
+        // A valid promoted item reaching its own dequeue settles the descriptor.
+        // With any other head, retain a live turn-bound reorder for a later edge.
+        pendingInterruptionPromotion = null;
       }
       const item = freshnessInputQueue.takeNormal();
       if (!item) break;
@@ -45478,6 +45622,9 @@ async function spawnCliBody(
     }));
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, cfg.adoptCwd ?? cfg.workingDir)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (orca): observing ${cfg.adoptOrcaIdentity.terminalHandle}`);
     return {
@@ -45547,6 +45694,9 @@ async function spawnCliBody(
 
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, herdrAdoptCwd)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (herdr): observing ${cfg.adoptHerdrSessionName}:${target} (${cols}x${rows})`);
     return {
@@ -45616,6 +45766,9 @@ async function spawnCliBody(
     awaitingFirstPrompt = false;
     renderer?.markNewTurn();
     const target = cfg.adoptZellijPaneId ? `${cfg.adoptZellijSession}/${cfg.adoptZellijPaneId}` : cfg.adoptTmuxTarget;
+    confirmedSpawnTraeHome = cfg.cliId === 'traex'
+      ? resolveWorkerTraeHome(process.env, cfg.adoptCwd ?? cfg.workingDir)
+      : undefined;
     publishLocalProcessAttestation(cfg.adoptCliPid);
     log(`Adopt mode (${effectiveBackendType}): observing ${target} (${cols}x${rows})`);
     return {
@@ -46280,6 +46433,9 @@ async function spawnCliBody(
         const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_LARK_APP_ID: cfg.larkAppId, BOTMUX_CHAT_ID: cfg.chatId,
           BOTMUX_ROOT_MESSAGE_ID: cfg.rootMessageId, BOTMUX_SESSION_SCOPE: rootIsMessage || silentListener ? 'thread' : 'chat',
           BOTMUX_LINK_REF_TURN_MODE: currentBotmuxLinkRefMode };
+        if (cfg.larkHosted) env.BOTMUX_LARK_HOSTED = '1';
+        else delete env.BOTMUX_LARK_HOSTED;
+        delete env.BOTMUX_LARK_APP_SECRET;
         delete env.BOTMUX_LARK_TOOL_BINDING;
         applyOncallTraceDirEnv(env, cfg.oncallTraceDir);
         if (cfg.larkToolBinding !== false) {
@@ -47763,6 +47919,8 @@ async function spawnCliBody(
   startupCommandCursor = 0;
   startupCommandsInProgress = false;
   lastProgramStatusIdleAtMs = 0;
+  lastProgramStatusBusyAtMs = 0;
+  programStatusReportedThisSpawn = false;
   clearStartupCommandAckHold();
   resetFirstWriteLiveness(
     willReattachPersistent
@@ -48269,6 +48427,8 @@ async function spawnCliBody(
       // running Linux mask and leave a readable temp sibling in BOT_HOME.
       writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
         larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, larkHosted: cfg.larkHosted,
+        ...(cfg.larkClientAssertion ? { clientAssertion: cfg.larkClientAssertion } : {}),
+        ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
         brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
       });
     } catch (e) {
@@ -49044,6 +49204,7 @@ async function spawnCliBody(
   // fails), and a hosted descriptor must not leak into a later direct pane.
   if (cfg.larkHosted) childEnv.BOTMUX_LARK_HOSTED = '1';
   else delete childEnv.BOTMUX_LARK_HOSTED;
+  if (!cfg.larkHosted || !sandboxRequested) refreshLocalHostedHostTools = undefined;
   // Host-owned apiOnly verdict. Needed because a no-transport bot's OWN
   // send-cred.json is denied by fs-policy (the `!larkTransport` branch), so the
   // sandboxed CLI cannot read its apiOnly flag from disk and would otherwise have
@@ -50480,7 +50641,8 @@ async function spawnCliBody(
           outbox,
           childEnv,
           cfg.sessionId,
-          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+          { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+            ...localHostedHostToolOptions(cfg, outbox, childEnv) },
         );
         publishSandboxRelayCapability({ failClosed: true });
         log(`[file-sandbox] host send relay via outbox=${outbox}`);
@@ -50507,7 +50669,8 @@ async function spawnCliBody(
         att.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox REATTACH (${cfg.cliId}): live pane CLI kept, re-wired outbox=${att.outbox}`);
@@ -50604,7 +50767,8 @@ async function spawnCliBody(
         sbx.outbox,
         childEnv,
         cfg.sessionId,
-        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead) },
+        { authorize: authorizeManagedSend, allowRouting: true, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, fs-policy ${policy.rules.length} rules): outbox=${sbx.outbox}`);
@@ -50751,7 +50915,9 @@ async function spawnCliBody(
           scratchHostHome = att.clonedHome;
           scratchChdirInSandbox = att.chdirInSandbox;
           sandboxStopWatcher = startOutboxWatcher(
-            att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true },
+            att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+              ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+              ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
           );
           publishSandboxRelayCapability();
           log(`Scratch(mac) REATTACH (${cfg.cliId}): live pane kept, outbox=${att.outbox}`);
@@ -50774,7 +50940,9 @@ async function spawnCliBody(
         scratchMappings = scratchLinuxMappings(att.mergedHostPath);
         scratchHostHome = scratchHostView(att.mergedHostPath, scratchHome);
         sandboxStopWatcher = startOutboxWatcher(
-          att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true },
+          att.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+            ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+            ...localHostedHostToolOptions(cfg, att.outbox, childEnv) },
         );
         publishSandboxRelayCapability();
         log(`Scratch REATTACH (${cfg.cliId}): live pane kept, outbox=${att.outbox}`);
@@ -50814,7 +50982,9 @@ async function spawnCliBody(
       scratchChdirInSandbox = sbx.chdirInSandbox;
       spawnCwd = sbx.chdirInSandbox;
       sandboxStopWatcher = startOutboxWatcher(
-        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true },
+        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+          ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, scratch APFS clone): home=${sbx.clonedHome} outbox=${sbx.outbox}`);
@@ -50865,7 +51035,9 @@ async function spawnCliBody(
       scratchMappings = scratchLinuxMappings(sbx.mergedHostPath);
       scratchHostHome = scratchHostView(sbx.mergedHostPath, scratchHome);
       sandboxStopWatcher = startOutboxWatcher(
-        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true },
+        sbx.outbox, childEnv, cfg.sessionId, { authorize: authorizeManagedSend, allowRouting: true,
+          ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+          ...localHostedHostToolOptions(cfg, sbx.outbox, childEnv) },
       );
       publishSandboxRelayCapability();
       log(`Sandbox ON (${cfg.cliId}, scratch full-root COW, ${storage}): merged=${sbx.mergedHostPath} outbox=${sbx.outbox}`);
@@ -51491,7 +51663,8 @@ async function spawnCliBody(
       credentialRelay.outbox,
       childEnv,
       cfg.sessionId,
-      { authorize: authorizeManagedSend },
+      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+        ...localHostedHostToolOptions(cfg, credentialRelay.outbox, childEnv) },
     );
     // Re-publish so the outbox capability leaf exists too: the earlier
     // credential-only publish ran before an outbox existed and therefore wrote
@@ -51529,7 +51702,8 @@ async function spawnCliBody(
       credentialRelay.outbox,
       childEnv,
       cfg.sessionId,
-      { authorize: authorizeManagedSend },
+      { authorize: authorizeManagedSend, ...protectedSessionToolRelayOptions(cfg, authorizeProtectedSessionToolRead),
+        ...localHostedHostToolOptions(cfg, credentialRelay.outbox, childEnv) },
     );
     publishSandboxRelayCapability();
     log(`[device-credential-isolation] REATTACH (${cfg.cliId}): live pane kept, re-wired relay outbox=${credentialRelay.outbox}`);
@@ -51623,6 +51797,7 @@ async function spawnCliBody(
   let scopePayloadLauncherActive = false;
   let runtimePluginPendingWritten = false;
   let runtimePluginFinalized = false;
+  let plannedSpawnTraeHome: string | undefined;
   try {
     let runtime: Awaited<ReturnType<typeof resolveAgentRuntime>> | undefined;
     // Taken before the hook runs, so the stamp describes the module this launch
@@ -51644,6 +51819,26 @@ async function spawnCliBody(
         generation: launchGeneration,
       });
       runtimePluginPendingWritten = runtimePlugin !== undefined;
+    }
+    // agy >= 1.5.30 unified OAuth: on Linux hosts with a file credential but a
+    // D-Bus bus lacking Secret Service, auto mode can select the desktop marker
+    // branch and ignore the linked `<app_data_dir>/...-unified-session` flag,
+    // stranding the TUI on the sign-in menu. Decide and stamp the force-file
+    // switch BEFORE a runtime plugin hook resolves its env baseline, so a
+    // pass-through plugin forwards it; the spawn planner also re-asserts it via
+    // requiredEnv so an allowlist-shrinking plugin cannot drop it. Keyring-only
+    // / macOS / remote / wrapper setups are left untouched.
+    let antigravityForceFileToken = false;
+    if (
+      cliAdapter?.id === 'antigravity'
+      && process.platform === 'linux'
+      && !isRemoteBackendType(cfg.backendType)
+      && !cfg.wrapperCli?.trim()
+    ) {
+      const agyCredentialHome = antigravityStateHome
+        ?? resolveEffectiveAntigravityHome(cfg, perBotInjectEnv);
+      antigravityForceFileToken = shouldForceAntigravityFileTokenStorage({ home: agyCredentialHome });
+      if (antigravityForceFileToken) childEnv[ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] = '1';
     }
     // A verified reattach (the runtime-plugin gate above matched the pane's
     // stamp) keeps the pane the hook already wrapped; nothing is launched.
@@ -51797,6 +51992,7 @@ async function spawnCliBody(
       ...appliedAdapterSpawnEnvKeys,
       ...(isolatedAtomcodeHome ? ['ATOMCODE_HOME'] : []),
       ...(isolatedQoderHome ? ['QODER_CONFIG_DIR'] : []),
+      ...(antigravityForceFileToken ? [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV] : []),
     ];
     const spawnEnvPlan = planChildSpawnEnv({
       baseEnv: childEnv,
@@ -51809,6 +52005,9 @@ async function spawnCliBody(
       // filter and (b) resurrect vars the plugin removed in pre-spawn
       // consumers that merge childEnv + injectEnv.
       runtimeEnv: runtime ? freezeRuntimeHostEnv(runtime.env, childEnv) : undefined,
+      // Re-assert the agy file-storage selector even if an allowlist runtime
+      // plugin shrank the env after the early hook baseline.
+      requiredEnv: antigravityForceFileToken ? { [ANTIGRAVITY_FORCE_FILE_TOKEN_ENV]: '1' } : undefined,
       envUnset: filterAppliedAdapterEnvUnset(cfg.envUnset, protectedSpawnEnvKeys),
       scope: dshTuiResumeScope({
         resume: effectiveResume,
@@ -51909,6 +52108,13 @@ async function spawnCliBody(
     } catch (err: any) {
       capturedSpawnCommand = null;
       log(`Failed to capture reproduce command: ${err?.message ?? err}`);
+    }
+    if (cfg.cliId === 'traex' && !cfg.adoptMode) {
+      const effectiveTraeChildEnv: NodeJS.ProcessEnv = { ...spawnEnvPlan.childEnv, ...spawnEnvPlan.injectEnv };
+      for (const key of spawnEnvPlan.unsetEnv ?? []) {
+        if (!(key in (spawnEnvPlan.injectEnv ?? {}))) delete effectiveTraeChildEnv[key];
+      }
+      plannedSpawnTraeHome = resolveWorkerTraeHome(effectiveTraeChildEnv, spawnCwd);
     }
     const spawnBackend = backend;
     const spawnCliBin = cliAdapter.resolvedBin;
@@ -52233,6 +52439,11 @@ async function spawnCliBody(
     }
   }
   lastSpawnPersistentReattach = actuallyReattachedPersistent;
+  if (cfg.cliId !== 'traex') {
+    confirmedSpawnTraeHome = undefined;
+  } else if (!actuallyReattachedPersistent && plannedSpawnTraeHome) {
+    confirmedSpawnTraeHome = plannedSpawnTraeHome;
+  }
   // The live card shows a pending Advisor choice until a new process carries
   // it. A reattach keeps the report of the process that is still running.
   if (!actuallyReattachedPersistent && !cfg.adoptMode && cliAdapter.id === 'claude-code') {
@@ -61137,7 +61348,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // Capture credentials for direct image upload from worker
       larkAppIdForUpload = msg.larkAppId;
       larkHostedForUpload = msg.larkHosted === true;
-      larkAppSecretForUpload = larkHostedForUpload ? '' : msg.larkAppSecret;
+      larkClientAssertionForUpload = larkHostedForUpload ? undefined : msg.larkClientAssertion;
+      larkAppSecretForUpload = (larkHostedForUpload || larkClientAssertionForUpload) ? '' : msg.larkAppSecret;
+      syncClientAssertionApp(msg.larkAppId, larkClientAssertionForUpload);
       // Core-only (apiOnly) bots have no Feishu transport — the worker uploads
       // screenshots via its OWN client (utils/lark-upload), bypassing the daemon's
       // bot-level assertLarkTransport gate, so the capability must ride the init
@@ -61829,6 +62042,8 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           token: writeToken,
           viewToken,
           cardViewToken,
+          ...(lastSpawnPersistentReattach ? { persistentReattach: true as const } : {}),
+          ...(confirmedSpawnTraeHome && !lastSpawnPersistentReattach ? { traeHome: confirmedSpawnTraeHome } : {}),
           ...(capturedSpawnCommand ? { spawnCommand: capturedSpawnCommand } : {}),
           // A fast initial turn can complete via `botmux send` before Herdr
           // reports idle and this ready IPC is emitted. Tell the daemon not to

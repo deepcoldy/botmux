@@ -68,6 +68,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     if (mode === 'diagnostic-code') body.ck_error_code = '386';
     if (mode === 'diagnostic-class') body.issue_codes = ['SYNTHETIC_PRIVATE_CLASS'];
     if (mode === 'diagnostic-extra') body.rows = [canary];
+    if (mode === 'diagnostic-identifier') {
+      body.ck_error_name = 'UNKNOWN_IDENTIFIER';
+      body.sql_identifiers = ['synthetic_field', 'SYNTHETIC_PRIVATE_VALUE'];
+    }
     return { content: [{ type: 'text', text: JSON.stringify(body) }],
       structuredContent: { private: canary }, _meta: { private: canary } };
   }

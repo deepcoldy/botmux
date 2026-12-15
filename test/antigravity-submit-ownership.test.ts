@@ -537,3 +537,206 @@ describe('antigravity writeInput — history display truncated at 8 KiB', () => 
     for (let attempt = 0; attempt < 17; attempt++) expect(recheck()).toBe(false);
   });
 });
+
+describe('antigravity writeInput — characters agy leaves out of USER_INPUT', () => {
+  it('proves ownership when agy dropped a private-use citation marker from the recorded input', async () => {
+    // 2026-12-14: a quoted bot message carried U+E201; history.jsonl kept it,
+    // USER_INPUT did not, and an 8-minute turn was reported as unconfirmed.
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = `<message_location message_id="om_private_use" placement="thread" root_message_id="om_root" />\n${longInputWithSplitCodepoint()}引用里的错误字符 </quote>`;
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(HISTORY, historyLine(truncatedDisplay(content)));
+      stream(cid);
+      userInput(cid, content.replace('', ''));
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('does not let a Co-only USER_INPUT claim a dropped submit without the same envelope identity', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const dropped = `${longInputWithSplitCodepoint()}正文尾部`;
+    const result = await adapter.writeInput(makePty(() => {}), dropped);
+    expect(result).toMatchObject({ submitted: false });
+    // An external successor without the dropped input's message_location has
+    // the same Co-stripped text. Weak equality alone must never prove owned.
+    stream(cid);
+    userInput(cid, dropped.replace('', ''));
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+  });
+
+  it('still refuses a USER_INPUT whose visible text differs', async () => {
+    const cid = randomUUID();
+    const { adapter, stream, startupLog } = launch();
+    startupLog();
+    const content = `${longInputWithSplitCodepoint()}原文`;
+    const result = await adapter.writeInput(makePty(() => {
+      stream(cid);
+      userInput(cid, `${longInputWithSplitCodepoint()}改文`);
+    }), content);
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+  });
+
+  it('keeps raw identity exact and isolates Co stripping to the weak hash', async () => {
+    const { hashAntigravitySubmittedText, hashAntigravitySubmittedTextWeak } = await import('../src/services/antigravity-transcript.js');
+    // U+200D ZWJ joins a family; raw identity preserves all semantic chars.
+    const joined = '角色 👨‍👩‍👧 结尾';
+    const separate = '角色 👨👩👧 结尾';
+    expect(joined).not.toBe(separate);
+    expect(hashAntigravitySubmittedText(joined)).not.toBe(hashAntigravitySubmittedText(separate));
+    // Co-only differences remain distinct in the raw identity. Only the
+    // explicitly weak comparison may equate them, never the primary hash.
+    expect(hashAntigravitySubmittedText('引用结尾'))
+      .not.toBe(hashAntigravitySubmittedText('引用结尾'));
+    expect(hashAntigravitySubmittedTextWeak('引用结尾'))
+      .toBe(hashAntigravitySubmittedTextWeak('引用结尾'));
+  });
+});
+
+describe('antigravity writeInput — truncated display in a pane-private history', () => {
+  function launchPrivate() {
+    const stateDir = mkdtempSync(join(home, 'agy-private-state-'));
+    const adapter = createAntigravityAdapter('/usr/local/bin/agy');
+    adapter.buildArgs({
+      sessionId: `s-${randomUUID()}`,
+      resume: false,
+      reattach: false,
+      antigravityStateName: `antigravity-cli/botmux-terminal/${randomUUID()}`,
+      antigravityStateDir: stateDir,
+    } as any);
+    const history = join(stateDir, 'history.jsonl');
+    writeFileSync(history, '');
+    return { adapter, history, stateDir };
+  }
+
+  /** Write this submit's own full USER_INPUT into the private brain transcript. */
+  function privateUserInput(stateDir: string, cid: string, payload: string): void {
+    const path = join(stateDir, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
+    mkdirSync(join(path, '..'), { recursive: true });
+    appendFileSync(path, JSON.stringify({
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+      content: `<USER_REQUEST>\n${payload}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+    }) + '\n');
+  }
+
+  it('confirms a long input in-band from its truncated head plus owned USER_INPUT', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const content = longInputWithSplitCodepoint();
+    expect(truncatedDisplay(content).endsWith('�…')).toBe(true);
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(content), cid));
+      privateUserInput(stateDir, cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: true, ownershipProven: true, cliSessionId: cid });
+  });
+
+  it('accepts the widest display Go can produce (three replaced bytes of a cut 4-byte character)', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const header = '<botmux_routing>emoji boundary</botmux_routing>\n';
+    // The 4-byte emoji starts at byte 8,189, so 8,192 keeps three of its bytes.
+    const content = `${header}${'x'.repeat(HISTORY_DISPLAY_BYTES - 3 - Buffer.byteLength(header))}😀 tail`;
+    const head = Buffer.from(content, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 3).toString('utf8');
+    const display = `${head}���…`;
+    expect(Buffer.byteLength(display, 'utf8')).toBe(8_201);
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(display, cid));
+      privateUserInput(stateDir, cid, content);
+    }), content);
+    expect(result).toMatchObject({ submitted: true, ownershipProven: true });
+  });
+
+  it('does not confirm from a truncated head recorded for another conversation', async () => {
+    const { adapter, history, stateDir } = launchPrivate();
+    const ownCid = randomUUID();
+    // The worker reports the pane's conversation through the busy probe.
+    adapter.isSessionBusy?.({ cliSessionId: ownCid } as any);
+    const content = longInputWithSplitCodepoint();
+    const foreignContent = `${longInputWithSplitCodepoint()}\n另一条完全不同的外部会话正文`;
+    const foreign = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(foreignContent), randomUUID()));
+    }), foreignContent);
+    expect(foreign).toMatchObject({ submitted: false });
+    const own = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(content), ownCid.toUpperCase()));
+      privateUserInput(stateDir, ownCid, content);
+    }), content);
+    expect(own).toMatchObject({ submitted: true, ownershipProven: true });
+  });
+
+  it('does not confirm from a display that is not at the truncation limit', async () => {
+    const { adapter, history } = launchPrivate();
+    const content = longInputWithSplitCodepoint();
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(`${content.slice(0, 4_000)}…`));
+    }), content);
+    expect(result).toMatchObject({ submitted: false });
+  });
+
+  it('does not acknowledge a dropped submit in-band from a same-prefix successor line during the poll', async () => {
+    // A is swallowed; B's distinct truncated line (same 8 KiB head) lands while
+    // A's 3.2s poll is still running. The in-band path must not return success
+    // without A's own USER_INPUT; it arms the deferred recheck instead.
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const sharedPrefix = `<botmux_routing>same large group context</botmux_routing>\n${'共同上下文内容'.repeat(400)}`;
+    const dropped = `${sharedPrefix}\n第一个独有问题：评估方案甲的风险AAA`;
+    const successor = `${sharedPrefix}\n第二个独有问题：评估方案乙的收益BBB`;
+    const result = await adapter.writeInput(makePty(() => {
+      appendFileSync(history, historyLine(truncatedDisplay(successor), cid));
+    }), dropped);
+    expect(result).toMatchObject({ submitted: false });
+    expect(typeof (result as { recheck?: unknown }).recheck).toBe('function');
+    // The successor's line still cannot claim A at the deferred recheck.
+    expect((result as { recheck: () => unknown }).recheck()).toBe(false);
+    // Once A's own full-text USER_INPUT exists, the recheck proves ownership.
+    privateUserInput(stateDir, cid, dropped);
+    expect(plain((result as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+
+  it('does not let a later same-conversation input sharing the 8 KiB head claim a dropped submit', async () => {
+    // Two distinct long prompts in ONE private history can share the first
+    // 8 KiB (large stable group-context/envelope prefix). A swallowed first
+    // submit must not be acknowledged from the successor's truncated line, or
+    // the unconfirmed warning is suppressed and the message is lost.
+    const { adapter, history, stateDir } = launchPrivate();
+    const cid = randomUUID();
+    adapter.isSessionBusy?.({ cliSessionId: cid } as any);
+    const sharedPrefix = `<botmux_routing>same large group context</botmux_routing>\n${'共同上下文内容'.repeat(400)}`;
+    const dropped = `${sharedPrefix}\n第一个独有问题：评估方案甲的风险AAA`;
+    const successor = `${sharedPrefix}\n第二个独有问题：评估方案乙的收益BBB`;
+    expect(Buffer.byteLength(dropped, 'utf8')).toBeGreaterThan(HISTORY_DISPLAY_BYTES);
+    expect(Buffer.from(dropped, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 4))
+      .toEqual(Buffer.from(successor, 'utf8').subarray(0, HISTORY_DISPLAY_BYTES - 4));
+
+    // A's Enter is swallowed: its own line is never appended.
+    const a = await adapter.writeInput(makePty(() => {}), dropped);
+    expect(a).toMatchObject({ submitted: false });
+    // Later distinct input B is accepted in the same conversation.
+    appendFileSync(history, historyLine(truncatedDisplay(successor), cid));
+    expect((a as { recheck: () => unknown }).recheck()).toBe(false);
+
+    // Positive control: A's own full-text USER_INPUT proves A regardless of B's line.
+    const brainTranscript = join(stateDir, 'brain', cid, '.system_generated', 'logs', 'transcript_full.jsonl');
+    mkdirSync(join(brainTranscript, '..'), { recursive: true });
+    appendFileSync(brainTranscript, JSON.stringify({
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+      content: `<USER_REQUEST>\n${dropped}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>`,
+    }) + '\n');
+    expect(plain((a as { recheck: () => unknown }).recheck())).toEqual({
+      submitted: true, cliSessionId: cid, ownershipProven: true,
+    });
+  });
+});

@@ -87,7 +87,7 @@ export interface ScheduleAuthorityRecord {
 }
 
 /** Why a scheduled run found no usable identity (claim card wording). */
-export type ScheduleIdentityGapReason = 'no_creator' | 'creator_revoked' | 'claimant_revoked';
+export type ScheduleIdentityGapReason = 'no_creator' | 'creator_revoked' | 'claimant_revoked' | 'hosted_unregistered';
 
 /** The single claim card kept per task (see core/schedule-identity-claim). */
 export interface ScheduleClaimCardRecord {
@@ -108,7 +108,7 @@ export interface ScheduleClaimCardRecord {
   updatedAt: string;
 }
 
-const CLAIM_CARD_REASONS: readonly ScheduleIdentityGapReason[] = ['no_creator', 'creator_revoked', 'claimant_revoked'];
+const CLAIM_CARD_REASONS: readonly ScheduleIdentityGapReason[] = ['no_creator', 'creator_revoked', 'claimant_revoked', 'hosted_unregistered'];
 
 export type CommitDelegatedScheduleResult =
   | { ok: true; task: ScheduledTask; replay: boolean }

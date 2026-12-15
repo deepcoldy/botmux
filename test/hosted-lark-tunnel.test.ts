@@ -61,7 +61,7 @@ describe('hosted Lark tunnel capability and key lifecycle', () => {
     vi.useRealTimers();
   });
 
-  it('advertises hostedLarkV1, retains webhook fields, and clears hosted keys on replacement and stop', () => {
+  it('advertises hostedLarkV1 and turnProofV1, retains webhook fields, and clears hosted keys on replacement and stop', () => {
     const handle = startPlatformTunnelClient({
       binding: { platformUrl: 'https://platform.example.com', machineId: 'machine_hosted_test', machineToken: 'token' },
       getDashboardPort: () => 7891,
@@ -76,6 +76,7 @@ describe('hosted Lark tunnel capability and key lifecycle', () => {
     expect(register).toMatchObject({
       type: 'register',
       hostedLarkV1: true,
+      turnProofV1: true,
       webhookIdentityV1: true,
       webhookToolCredentialV1: true,
     });

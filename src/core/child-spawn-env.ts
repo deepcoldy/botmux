@@ -31,6 +31,11 @@ export interface ChildSpawnEnvInput {
    *  so a separate layer would revive what it dropped for every consumer that
    *  merges `childEnv` + `injectEnv`. */
   runtimeEnv?: Record<string, string>;
+  /** Host-mandated values that must be present in the final `childEnv` even when
+   *  a runtime plugin returned an allowlist-shrunk env (e.g. a credential-layout
+   *  selector the harness staged). Merged after `runtimeEnv`/`baseEnv`, so a
+   *  plugin cannot drop or override them. */
+  requiredEnv?: Record<string, string>;
   scope: ChildSpawnEnvScope;
 }
 
@@ -44,6 +49,7 @@ export interface ChildSpawnEnvPlan {
 
 export function planChildSpawnEnv(input: ChildSpawnEnvInput): ChildSpawnEnvPlan {
   const childEnv = scrubDshTuiResumeEnv({ ...(input.runtimeEnv ?? input.baseEnv) }, input.scope);
+  if (input.requiredEnv) Object.assign(childEnv, input.requiredEnv);
   let injectEnv: Record<string, string> | undefined;
   if (input.botEnv && !input.runtimeEnv) {
     const botEnv = scrubDshTuiResumeEnv({ ...input.botEnv }, input.scope);

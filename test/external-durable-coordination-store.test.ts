@@ -171,6 +171,11 @@ describe('external durable coordination provider', () => {
     ['listSessions', { records: [{ revision: 'wrong' }] }],
     ['readAuxiliaryState', { revision: 'wrong' }],
     ['writeAuxiliaryState', { kind: 'written', record: { revision: 'wrong' } }],
+    ['readInboxStatus', { eventId: '', state: 'completed', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'unknown', updatedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 1.5, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'queued', updatedAt: 100, completedAt: 100 }],
+    ['readInboxStatus', { eventId: 'evt', state: 'completed', updatedAt: 100, completedAt: -1 }],
   ] satisfies Array<[DurableCoordinationProviderMethod, DurableJson]>)(
     'fails closed on a malformed %s result',
     (method, result) => {
@@ -325,6 +330,28 @@ describe('external durable coordination provider', () => {
       .resolves.toEqual({ kind: 'not_found' });
     await expect(modern.deleteAuxiliaryState!({ lease, expectedRevision: 3 }))
       .resolves.toMatchObject({ kind: 'conflict', current: { stateKey: 'auxiliary::k', revision: 9 } });
+    await modern.close();
+  });
+
+  it('exposes readInboxStatus only when advertised by provider hello capabilities (#4070)', async () => {
+    const legacy = await ExternalDurableCoordinationStore.connect(providerCommand());
+    expect(legacy.readInboxStatus).toBeUndefined();
+    await legacy.close();
+
+    const modern = await ExternalDurableCoordinationStore.connect(
+      providerCommand(['--read-inbox-status-capability']),
+    );
+    expect(typeof modern.readInboxStatus).toBe('function');
+    await expect(modern.readInboxStatus!('evt-completed'))
+      .resolves.toEqual({ eventId: 'evt-completed', state: 'completed', updatedAt: 100, completedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-queued'))
+      .resolves.toEqual({ eventId: 'evt-queued', state: 'queued', updatedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-claimed'))
+      .resolves.toEqual({ eventId: 'evt-claimed', state: 'claimed', updatedAt: 100 });
+    await expect(modern.readInboxStatus!('evt-missing'))
+      .resolves.toBeUndefined();
+    await expect(modern.readInboxStatus!('evt-mismatched'))
+      .rejects.toThrow(/mismatched inbox status/);
     await modern.close();
   });
 });

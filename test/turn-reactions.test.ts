@@ -223,6 +223,23 @@ describe('two-phase turn reactions', () => {
     expect(ds.turnReceivedAtMs?.has('om_b')).toBe(false);
   });
 
+  it.each(['codex', 'codex-app'] as const)('records turn admission time for %s task-progress scoping without reply timing', async cliId => {
+    registerWith(false);
+    expect(getBot(APP).config.showReplyTiming).not.toBe(true);
+    const ds = makeDs();
+    (ds.session as any).cliId = cliId;
+    await noteTurnReceived(ds, 'om_codex_turn');
+    expect(ds.turnReceivedAtMs?.get('om_codex_turn')).toEqual(expect.any(Number));
+  });
+
+  it('does not record admission time for a non-Codex CLI when reply timing is off', async () => {
+    registerWith(false);
+    const ds = makeDs();
+    (ds.session as any).cliId = 'claude-code';
+    await noteTurnReceived(ds, 'om_claude_turn');
+    expect(ds.turnReceivedAtMs).toBeUndefined();
+  });
+
   it.each([true, false])('unified replies retain the independent status-card reaction gate (off=%s)', async statusOff => {
     registerWith(statusOff, { replyCardMode: 'unified' });
     const ds = makeDs();

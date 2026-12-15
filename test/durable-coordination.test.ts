@@ -1697,4 +1697,63 @@ describe('SQLite durable coordination contract', () => {
     expect(await store.readAuxiliaryState(key)).toMatchObject({ revision: 3, value: { v: 'recreated' } });
     await store.close();
   });
+
+  it('reports inbox row lifecycle states accurately via readInboxStatus (#4070)', async () => {
+    let now = 1_000;
+    const store = makeStore(() => now);
+    const eventId = 'evt-status-1';
+
+    expect(await store.readInboxStatus(eventId)).toBeUndefined();
+
+    expect(await store.enqueueInbox({
+      eventId,
+      partitionKey: 'part-1',
+      payload: { msg: 'hi' },
+      visibleAt: now,
+      createdAt: now,
+    })).toEqual({ kind: 'inserted' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'queued',
+      updatedAt: 1_000,
+    });
+
+    now = 2_000;
+    const claim = await store.claimNextInbox({
+      workerId: 'w1',
+      partitionKeys: ['part-1'],
+      leaseDurationMs: 10_000,
+    });
+    expect(claim?.event.eventId).toBe(eventId);
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'claimed',
+      updatedAt: 2_000,
+    });
+
+    now = 3_000;
+    expect(await store.retryInboxClaim({ claim: claim!, visibleAt: 3_500 })).toEqual({ kind: 'applied' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'queued',
+      updatedAt: 3_000,
+    });
+
+    now = 4_000;
+    const claim2 = await store.claimNextInbox({
+      workerId: 'w2',
+      partitionKeys: ['part-1'],
+      leaseDurationMs: 10_000,
+    });
+    now = 5_000;
+    expect(await store.completeInboxClaim(claim2!)).toEqual({ kind: 'applied' });
+    expect(await store.readInboxStatus(eventId)).toEqual({
+      eventId,
+      state: 'completed',
+      updatedAt: 5_000,
+      completedAt: 5_000,
+    });
+
+    await store.close();
+  });
 });

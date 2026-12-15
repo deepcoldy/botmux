@@ -21,6 +21,7 @@ import type {
   DurableCoordinationStore,
   DurableControlOperationRecord,
   DurableInboxEvent,
+  DurableInboxStatus,
   DurableInsertResult,
   DurableJson,
   DurableOutboxRecord,
@@ -327,6 +328,17 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
             'commitControlOperationCanonical', input,
           ) as unknown as CommitControlOperationCanonicalResult
         : undefined;
+      this.readInboxStatus = response.capabilities?.includes('readInboxStatus')
+        ? async eventId => {
+            const result = await this.call('readInboxStatus', eventId);
+            if (result === null) return undefined;
+            const status = result as unknown as DurableInboxStatus;
+            if (status.eventId !== eventId) {
+              throw new Error('provider returned a mismatched inbox status');
+            }
+            return status;
+          }
+        : undefined;
       this.connected = true;
       this.initialConnectDone = true;
     } catch (error) {
@@ -626,6 +638,8 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
     const result = await this.call('readInboxOrderingKey', eventId);
     return result === null ? undefined : result as unknown as { orderingKey: string | null };
   }
+
+  readInboxStatus?: (eventId: string) => Promise<DurableInboxStatus | undefined>;
 
   async enqueueOutbox(input: EnqueueOutboxInput): Promise<DurableInsertResult | { kind: 'stale_lease' }> {
     return await this.call('enqueueOutbox', input) as unknown as DurableInsertResult | { kind: 'stale_lease' };

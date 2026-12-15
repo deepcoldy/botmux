@@ -45,6 +45,7 @@ export async function resolveInternalToolIdentity(input: {
   const current = () => {
     try { const latest = input.sourceBot(origin.appId); return input.isCurrent()
       && latest.larkAppId === source.larkAppId && latest.larkAppSecret === source.larkAppSecret
+      && JSON.stringify(latest.clientAssertion ?? null) === JSON.stringify(source.clientAssertion ?? null)
       && JSON.stringify(policy()) === JSON.stringify(bot.triggerUserAuth)
       && epochs.every(([id, epoch]) => readCliAuthEpoch(id) === epoch); } catch { return false; }
   };

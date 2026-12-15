@@ -41,11 +41,19 @@ import type {
 } from '../services/schedule-authority-store.js';
 import type { ScheduledTask, ScheduleRunAsClaim } from '../types.js';
 import { parseScheduleRunAsClaim, scheduledTaskRunAs } from './schedule-run-as.js';
+import {
+  ScheduleTaskGenerationConflictError,
+  scheduleTaskAuthorizationFingerprint,
+  scheduleTaskAuthorizationRevision,
+} from './schedule-task-generation.js';
 import { isUntilDoneOpen } from '../services/schedule-until-done.js';
 import type { ClaimTaskRunAsResult } from './scheduler.js';
 
 /** Same shape the schedule mutation route accepts. */
 const TASK_ID = /^[0-9a-z_]{1,50}$/;
+const AUTHORIZATION_REV = /^[A-Za-z0-9_-]{43}$/;
+
+export type HostedScheduleRegistrationOutcome = 'registered' | 'not_required' | 'failed';
 
 export type ScheduledRunIdentity =
   | { ok: true; openId: string; unionId: string; source: 'claim' | 'creator' }
@@ -131,9 +139,15 @@ export interface ScheduleIdentityClaimDeps {
   getAuthority(appId: string, taskId: string): ScheduleAuthorityRecord | undefined;
   getCard(appId: string, taskId: string): ScheduleClaimCardRecord | undefined;
   putCard(record: Omit<ScheduleClaimCardRecord, 'createdAt' | 'updatedAt'>): void;
-  claimRunAs(appId: string, taskId: string, claim: ScheduleRunAsClaim, expectedClaimedAt: string | null): ClaimTaskRunAsResult;
+  claimRunAs(appId: string, taskId: string, claim: ScheduleRunAsClaim, expectedClaimedAt: string | null,
+    expectedFingerprint: string): ClaimTaskRunAsResult;
   /** Same entry as `/schedule run`; false when the task is already running. */
-  runTaskNow(appId: string, taskId: string): boolean;
+  runTaskNow(appId: string, taskId: string, expectedFingerprint: string): boolean;
+  /** Lets the task run as `unionId` on a platform-hosted Bot, proven by the
+   *  clicker's own card interaction `sourceRef`. `not_required` means a direct
+   *  Bot or an older platform; `registered` means the platform actually changed. */
+  registerHostedSchedule(appId: string, task: ScheduledTask, unionId: string,
+    sourceRef: string | undefined): Promise<HostedScheduleRegistrationOutcome>;
   canOperate(appId: string, chatId: string, openId: string, unionId: string): boolean;
   /** Lark-verified operator of a card callback (`resolveCardOperatorUnionId`). */
   resolveOperator(data: CardActionData, appId: string): Promise<{ openId?: string; unionId?: string }>;
@@ -165,6 +179,7 @@ function cardTask(task: ScheduledTask): ScheduleClaimCardTask {
     name: task.name,
     schedule: task.parsed?.display ?? task.schedule,
     prompt: task.prompt,
+    authorizationRev: scheduleTaskAuthorizationRevision(task),
   };
 }
 
@@ -224,6 +239,13 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       (openId, unionId) => deps.canOperate(appId, chatId, openId, unionId));
   }
 
+  /** The last fire found the task's person unregistered on the hosting
+   *  platform. Only a later fire or a registration from the card settles it. */
+  function hostedUnregistered(appId: string, taskId: string): boolean {
+    const record = deps.getCard(appId, taskId);
+    return record?.status === 'pending' && record.reason === 'hosted_unregistered';
+  }
+
   /** The card as it should look for the task's current state, and the card
    *  record status that goes with it. A task whose claimant or creator can act
    *  again is never rendered as asking for a claim. */
@@ -232,7 +254,10 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     status: ScheduleClaimCardRecord['status'];
     reason?: ScheduleIdentityGapReason;
   } {
-    const identity = identityOf(appId, chatId, task);
+    let identity = identityOf(appId, chatId, task);
+    if (identity.ok && hostedUnregistered(appId, task.id)) {
+      identity = { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId };
+    }
     if (identity.ok) {
       const claim = parseScheduleRunAsClaim(task.runAsClaim);
       if (identity.source === 'claim' && claim) return { card: claimedCard(appId, task, claim), status: 'claimed' };
@@ -265,6 +290,46 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     };
   }
 
+  function currentTaskSnapshot(appId: string, snapshot: ScheduledTask): ScheduledTask | undefined {
+    const authority = deps.getAuthority(appId, snapshot.id);
+    if (!authority || authority.state === 'revoked' || authority.kind === 'delegated') return undefined;
+    const current = authority.task;
+    if (scheduleTaskAuthorizationFingerprint(current) !== scheduleTaskAuthorizationFingerprint(snapshot)) return undefined;
+    if ((parseScheduleRunAsClaim(current.runAsClaim)?.claimedAt ?? null)
+      !== (parseScheduleRunAsClaim(snapshot.runAsClaim)?.claimedAt ?? null)) return undefined;
+    return current;
+  }
+
+  function currentGapSnapshot(input: ScheduleIdentityGapInput): {
+    task: ScheduledTask;
+    gap: Extract<ScheduledRunIdentity, { ok: false }>;
+  } | undefined {
+    const task = currentTaskSnapshot(input.appId, input.task);
+    if (!task) return undefined;
+    const live = identityOf(input.appId, input.fireChatId, task);
+    // hosted_unregistered is a platform observation, not a local access
+    // failure. It remains valid only for the same still-usable local person.
+    if (input.gap.reason === 'hosted_unregistered') {
+      if (!live.ok || live.openId !== input.gap.lapsedOpenId) return undefined;
+      return { task, gap: { ...input.gap, lapsedOpenId: live.openId } };
+    }
+    if (live.ok || live.reason !== input.gap.reason || live.lapsedOpenId !== input.gap.lapsedOpenId) return undefined;
+    return { task, gap: live };
+  }
+
+  function currentRestoredSnapshot(input: {
+    appId: string;
+    task: ScheduledTask;
+    identity: Extract<ScheduledRunIdentity, { ok: true }>;
+  }): { task: ScheduledTask; identity: Extract<ScheduledRunIdentity, { ok: true }> } | undefined {
+    const task = currentTaskSnapshot(input.appId, input.task);
+    if (!task) return undefined;
+    const identity = identityOf(input.appId, task.chatId, task);
+    if (!identity.ok || identity.openId !== input.identity.openId
+      || identity.unionId !== input.identity.unionId || identity.source !== input.identity.source) return undefined;
+    return { task, identity };
+  }
+
   /** A scheduled turn of `task` found no usable identity: post the task's card,
    *  or refresh the pending one. A refresh that fails for any reason other than
    *  the card being gone is left for the next fire (no duplicate card); a
@@ -281,17 +346,21 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     return serialized(`${appId}:${task.id}`, async () => {
       const record = deps.getCard(appId, task.id);
       if (record?.lastTurnId === turnId) return;
+      const current = currentGapSnapshot(input);
+      if (!current) return;
+      const { task: currentTask, gap } = current;
       const firedAt = deps.now().toISOString();
-      const card = JSON.stringify(pendingCard(appId, task, input.gap, firedAt));
+      const card = JSON.stringify(pendingCard(appId, currentTask, gap, firedAt));
       // Only a still-pending card is refreshed in place. A card showing a claim
       // whose claimant has since lost access is history; that lapse is news
       // and gets a card of its own.
       if (record?.status === 'pending') {
         try {
           await deps.updateCard(appId, record.messageId, card);
+          if (!currentGapSnapshot(input)) return;
           deps.putCard({
-            appId, taskId: task.id, messageId: record.messageId, chatId: record.chatId,
-            status: 'pending', reason: input.gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
+            appId, taskId: currentTask.id, messageId: record.messageId, chatId: record.chatId,
+            status: 'pending', reason: gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
           });
           return;
         } catch (error) {
@@ -315,11 +384,12 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
         chatId = input.location.chatId;
         messageId = await deps.sendCard(appId, chatId, card);
       }
+      if (!currentGapSnapshot(input)) return;
       deps.putCard({
-        appId, taskId: task.id, messageId, chatId,
-        status: 'pending', reason: input.gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
+        appId, taskId: currentTask.id, messageId, chatId,
+        status: 'pending', reason: gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
       });
-      deps.log.info(`[schedule-claim] card posted task=${task.id} chat=${chatId} message=${messageId} reason=${input.gap.reason}`);
+      deps.log.info(`[schedule-claim] card posted task=${currentTask.id} chat=${chatId} message=${messageId} reason=${gap.reason}`);
     });
   }
 
@@ -344,11 +414,14 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     return serialized(`${appId}:${task.id}`, async () => {
       const record = deps.getCard(appId, task.id);
       if (!stale(record)) return;
-      const claim = parseScheduleRunAsClaim(task.runAsClaim);
-      const resolved = identity.source === 'claim' && claim
-        ? { card: claimedCard(appId, task, claim), status: 'claimed' as const }
+      const current = currentRestoredSnapshot(input);
+      if (!current) return;
+      const { task: currentTask, identity: currentIdentity } = current;
+      const claim = parseScheduleRunAsClaim(currentTask.runAsClaim);
+      const resolved = currentIdentity.source === 'claim' && claim
+        ? { card: claimedCard(appId, currentTask, claim), status: 'claimed' as const }
         : {
-          card: buildScheduleIdentityClaimCard({ state: 'resolved', ...common(appId, task), creatorOpenId: identity.openId }),
+          card: buildScheduleIdentityClaimCard({ state: 'resolved', ...common(appId, currentTask), creatorOpenId: currentIdentity.openId }),
           status: 'resolved' as const,
         };
       try {
@@ -359,12 +432,13 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
           return;
         }
       }
+      if (!currentRestoredSnapshot(input)) return;
       deps.putCard({ ...recordFields(record), status: resolved.status, lastTurnId: turnId });
-      deps.log.info(`[schedule-claim] card settled task=${task.id} message=${record.messageId} status=${resolved.status}`);
+      deps.log.info(`[schedule-claim] card settled task=${currentTask.id} message=${record.messageId} status=${resolved.status}`);
     });
   }
 
-  async function handleCardAction(data: CardActionData, appId: string): Promise<any> {
+  async function handleCardAction(data: CardActionData, appId: string, sourceRef?: string): Promise<any> {
     const value = data.action?.value ?? {};
     const action = value.action;
     const taskId = typeof value.task_id === 'string' && TASK_ID.test(value.task_id) ? value.task_id : undefined;
@@ -373,6 +447,8 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return { toast: toast(appId, 'error', 'scheduler.claim.toast_unsupported') };
     }
     const expectedClaimedAt = typeof value.claim_rev === 'string' && value.claim_rev ? value.claim_rev : null;
+    const expectedAuthorizationRev = typeof value.auth_rev === 'string' && AUTHORIZATION_REV.test(value.auth_rev)
+      ? value.auth_rev : undefined;
     // Identity comes only from the Lark-verified operator. action.value is
     // round-tripped card content and is never consulted for who clicked.
     const operator = await deps.resolveOperator(data, appId);
@@ -380,7 +456,8 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return { toast: toast(appId, 'error', 'scheduler.claim.toast_identity_unverified') };
     }
     const { openId, unionId } = operator;
-    return serialized(`${appId}:${taskId}`, () => applyCardAction(data, appId, action, taskId, expectedClaimedAt, openId, unionId))
+    return serialized(`${appId}:${taskId}`,
+      () => applyCardAction(data, appId, action, taskId, expectedClaimedAt, expectedAuthorizationRev, openId, unionId, sourceRef))
       .catch(error => {
         deps.log.warn(`[schedule-claim] action=${action} task=${taskId} failed: ${errorText(error)}`);
         return { toast: toast(appId, 'error', 'scheduler.claim.toast_failed', { reason: errorText(error) }) };
@@ -393,8 +470,10 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     action: string,
     taskId: string,
     expectedClaimedAt: string | null,
+    expectedAuthorizationRev: string | undefined,
     openId: string,
     unionId: string,
+    sourceRef: string | undefined,
   ): Promise<any> {
     const authority = deps.getAuthority(appId, taskId);
     if (!authority || authority.state === 'revoked') return goneResponse(appId, taskId);
@@ -410,53 +489,137 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
       return { toast: toast(appId, 'error', 'scheduler.claim.toast_denied') };
     }
     const clickedMessageId = data.context?.open_message_id ?? data.open_message_id;
-    const refreshed = (key: string) => {
-      const now = renderCurrent(appId, chatId, task);
+    const refreshed = (key: string, currentTask = task) => {
+      const now = renderCurrent(appId, chatId, currentTask);
       syncRecord(appId, taskId, clickedMessageId, now.status, now.reason);
       return { toast: toast(appId, 'info', key), card: rawCard(now.card) };
     };
+    /** A platform registration cannot be rolled back safely by an unconditional
+     * revoke: a newer interaction may already have replaced it. If the local
+     * generation changed while registration was in flight, reconcile the card
+     * to the latest person instead. Their next fire still asks the platform for
+     * that exact person and fails closed until this card registers them. */
+    const refreshAfterRegistration = (key: string, outcome: HostedScheduleRegistrationOutcome) => {
+      const latestAuthority = deps.getAuthority(appId, taskId);
+      if (!latestAuthority || latestAuthority.state === 'revoked') return goneResponse(appId, taskId);
+      const latest = latestAuthority.task;
+      const latestIdentity = identityOf(appId, chatId, latest);
+      if (outcome === 'registered' && latestIdentity.ok && latestIdentity.unionId !== unionId) {
+        const gap = { ok: false as const, reason: 'hosted_unregistered' as const, lapsedOpenId: latestIdentity.openId };
+        const record = deps.getCard(appId, taskId);
+        const messageId = record?.messageId ?? clickedMessageId;
+        const lastFiredAt = record?.lastFiredAt ?? latest.lastRunAt ?? deps.now().toISOString();
+        if (messageId) {
+          deps.putCard({
+            ...(record ? recordFields(record) : { appId, taskId, messageId, chatId, lastFiredAt }),
+            status: 'pending', reason: 'hosted_unregistered', lastFiredAt,
+          });
+        }
+        return {
+          toast: toast(appId, 'info', key),
+          card: rawCard(pendingCard(appId, latest, gap, lastFiredAt)),
+        };
+      }
+      return refreshed(key, latest);
+    };
     const current = parseScheduleRunAsClaim(task.runAsClaim);
-    if ((current?.claimedAt ?? null) !== expectedClaimedAt) {
+    const expectedFingerprint = scheduleTaskAuthorizationFingerprint(task);
+    // Cards rendered before auth_rev existed have no way to prove their task
+    // generation. Refresh them before any rerun or platform registration.
+    if (!expectedAuthorizationRev || scheduleTaskAuthorizationRevision(task) !== expectedAuthorizationRev
+      || (current?.claimedAt ?? null) !== expectedClaimedAt) {
       audit('stale');
       return refreshed('scheduler.claim.toast_stale');
     }
     const identity = identityOf(appId, chatId, task);
+    const hostedGap = identity.ok && hostedUnregistered(appId, taskId);
+    const registerFailed = () => {
+      audit('register_failed');
+      return { toast: toast(appId, 'error', 'scheduler.claim.toast_register_failed') };
+    };
 
     if (action === SCHEDULE_IDENTITY_RERUN_ACTION) {
       if (!task.enabled) return { toast: toast(appId, 'error', 'scheduler.claim.toast_rerun_disabled') };
       // A run now would go out without anyone's identity and be refused.
-      if (!identity.ok) {
-        audit('no_identity');
-        const result = refreshed('scheduler.claim.toast_rerun_no_identity');
+      if (!identity.ok || hostedGap) {
+        audit(identity.ok ? 'hosted_unregistered' : 'no_identity');
+        const result = refreshed(identity.ok
+          ? 'scheduler.claim.toast_rerun_hosted_unregistered'
+          : 'scheduler.claim.toast_rerun_no_identity');
         return { ...result, toast: { ...result.toast, type: 'error' } };
       }
-      const queued = deps.runTaskNow(appId, taskId);
+      let queued: boolean;
+      try {
+        queued = deps.runTaskNow(appId, taskId, expectedFingerprint);
+      } catch (error) {
+        if (!(error instanceof ScheduleTaskGenerationConflictError)) throw error;
+        audit('stale');
+        return refreshed('scheduler.claim.toast_stale', deps.getAuthority(appId, taskId)?.task ?? task);
+      }
       audit(queued ? 'queued' : 'busy', ` run_as_union=${identity.unionId}`);
       return { toast: queued ? toast(appId, 'success', 'scheduler.claim.toast_rerun_ok') : toast(appId, 'info', 'scheduler.claim.toast_rerun_busy') };
     }
 
+    // The person the task already runs as only needs the platform to record it.
+    if (hostedGap && identity.ok && identity.openId === openId) {
+      const outcome = await deps.registerHostedSchedule(appId, task, unionId, sourceRef);
+      if (outcome === 'failed') return registerFailed();
+      const latestAuthority = deps.getAuthority(appId, taskId);
+      if (!latestAuthority || latestAuthority.state === 'revoked') return goneResponse(appId, taskId);
+      const latest = latestAuthority.task;
+      const latestIdentity = identityOf(appId, chatId, latest);
+      const latestCurrent = parseScheduleRunAsClaim(latest.runAsClaim);
+      const operatorAllowed = deps.canOperate(appId, chatId, openId, unionId);
+      if (scheduleTaskAuthorizationRevision(latest) !== expectedAuthorizationRev
+        || (latestCurrent?.claimedAt ?? null) !== expectedClaimedAt
+        || !latestIdentity.ok || latestIdentity.openId !== openId || latestIdentity.unionId !== unionId
+        || !operatorAllowed) {
+        audit(operatorAllowed ? 'stale' : 'denied');
+        const result = refreshAfterRegistration(operatorAllowed
+          ? 'scheduler.claim.toast_stale' : 'scheduler.claim.toast_denied', outcome);
+        return operatorAllowed ? result : { ...result, toast: { ...result.toast, type: 'error' } };
+      }
+      audit('registered');
+      const record = deps.getCard(appId, taskId);
+      if (record) deps.putCard({ ...recordFields(record), status: latestIdentity.source === 'claim' ? 'claimed' : 'resolved' });
+      const result = refreshed('scheduler.claim.toast_claimed', latest);
+      return { ...result, toast: { ...result.toast, type: 'success' } };
+    }
     // "Claim" answers a card that said the task has nobody to run as. If the
     // creator or the claimant can act again, that card is out of date: handing
     // the task to the clicker would silently move a working identity. Taking
     // over is what "claim it for me instead" on a claimed card is for (and
     // that button only exists while there is a claim).
-    if ((action === SCHEDULE_IDENTITY_CLAIM_ACTION || !current) && identity.ok) {
+    if ((action === SCHEDULE_IDENTITY_CLAIM_ACTION || !current) && identity.ok && !hostedGap) {
       audit('not_needed');
       return refreshed('scheduler.claim.toast_not_needed');
     }
+    const outcome = await deps.registerHostedSchedule(appId, task, unionId, sourceRef);
+    if (outcome === 'failed') return registerFailed();
+    const latestAuthority = deps.getAuthority(appId, taskId);
+    if (!latestAuthority || latestAuthority.state === 'revoked') return goneResponse(appId, taskId);
+    const latest = latestAuthority.task;
+    const latestIdentity = identityOf(appId, chatId, latest);
+    const latestCurrent = parseScheduleRunAsClaim(latest.runAsClaim);
+    if (!deps.canOperate(appId, chatId, openId, unionId)) {
+      audit('denied');
+      const result = refreshAfterRegistration('scheduler.claim.toast_denied', outcome);
+      return { ...result, toast: { ...result.toast, type: 'error' } };
+    }
+    const latestHostedGap = latestIdentity.ok && hostedUnregistered(appId, taskId);
+    // Live access can change without changing any task field. Re-evaluate this
+    // guard after the platform wait as well as before it.
+    if ((action === SCHEDULE_IDENTITY_CLAIM_ACTION || !latestCurrent) && latestIdentity.ok && !latestHostedGap) {
+      audit('stale');
+      return refreshAfterRegistration('scheduler.claim.toast_stale', outcome);
+    }
     const claim: ScheduleRunAsClaim = { openId, unionId, larkAppId: appId, claimedAt: deps.now().toISOString() };
-    const result = deps.claimRunAs(appId, taskId, claim, expectedClaimedAt);
+    const result = deps.claimRunAs(appId, taskId, claim, expectedClaimedAt, expectedFingerprint);
     if (!result.ok) {
       if (result.error === 'not_found') return goneResponse(appId, taskId);
-      const latest = deps.getAuthority(appId, taskId)?.task ?? task;
       audit(result.error);
-      const now = renderCurrent(appId, chatId, latest);
-      syncRecord(appId, taskId, clickedMessageId, now.status, now.reason);
-      return {
-        toast: toast(appId, 'info', result.error === 'already_claimant'
-          ? 'scheduler.claim.toast_already_claimant' : 'scheduler.claim.toast_stale'),
-        card: rawCard(now.card),
-      };
+      return refreshAfterRegistration(result.error === 'already_claimant'
+        ? 'scheduler.claim.toast_already_claimant' : 'scheduler.claim.toast_stale', outcome);
     }
     audit('claimed', ` previous_union=${result.previous?.unionId ?? 'none'}`);
     const claimed = claimedCard(appId, result.task, claim);
