@@ -978,6 +978,41 @@ describe('talker-owned schedule management', () => {
     expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
     expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
   });
+
+  it('denies when the same turn republishes a rotated capability during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.managedTurnOrigin.capability = 'd'.repeat(64);
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('denies when the worker generation advances during the admission waits', async () => {
+    const h = talkerOwnerHarness('update');
+    h.scope.resolveTargetAppOpenId = vi.fn(async () => {
+      h.ds.workerGeneration += 1;
+      return { status: 'resolved', openId: 'ou_talker' };
+    });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('run observes a pause that landed during the admission waits', async () => {
+    const h = talkerOwnerHarness('run');
+    const pausedRecord = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : pausedRecord;
+      }),
+    };
+    const result = await h.run();
+    expect(result).toMatchObject({ status: 409, value: { error: 'schedule_task_disabled' } });
+    expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
 });
 
 describe('message trigger updates through the managed route', () => {
