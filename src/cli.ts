@@ -10434,25 +10434,32 @@ async function detectAuthenticatedCurrentSession(purpose: 'create' | 'operate' =
         attest: attestCurrentOrigin,
       });
     } catch (operatorErr) {
-      let talkerCreator = false;
+      // The check above is the administrator allowlist verdict. A talker task
+      // creator is not an administrator, but the daemon route already authorizes
+      // the complete talker predicate against the host authority record (live
+      // switch, personal-assistant exception, union, chat, membership). Mirroring
+      // that predicate here cannot work in a Lark fs sandbox: the registry that
+      // carries scheduleCreateByTalkers is masked from this CLI, and the
+      // schedules.json projection is CLI-writable rather than the authority
+      // record. This preflight therefore applies only the cheap identity/chat
+      // filter and defers the rest to the daemon; a caller that does not match
+      // the task's talker identity keeps the local fail-closed refusal.
+      let talkerCandidate = false;
       if (purpose === 'operate' && targetTaskId) {
         try {
           const scheduleStore = await import('./services/schedule-store.js');
-          const { isTalkerScheduledTask, talkerSchedulePolicy } = await import('./core/schedule-talker.js');
+          const { isTalkerScheduledTask } = await import('./core/schedule-talker.js');
           const task = scheduleStore.getTask(targetTaskId, s.larkAppId);
-          const configuredBot = loadBotsJson().find(bot => bot?.larkAppId === s.larkAppId);
-          talkerCreator = !!task
+          talkerCandidate = !!task
             && isTalkerScheduledTask(task)
             && task.ownerOpenId === provenance.callerOpenId
             && !!task.ownerUnionId
-            && task.chatId === s.chatId
-            && !!configuredBot
-            && talkerSchedulePolicy(configuredBot).enabled;
+            && task.chatId === s.chatId;
         } catch {
-          talkerCreator = false;
+          talkerCandidate = false;
         }
       }
-      if (!talkerCreator) throw operatorErr;
+      if (!talkerCandidate) throw operatorErr;
     }
   }
   return {
