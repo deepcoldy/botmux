@@ -18184,6 +18184,23 @@ function unsentInputJournalPath(): string | undefined {
   return join(process.env.SESSION_DATA_DIR, 'turn-marks', `${sessionId}.unsent.json`);
 }
 
+/** A cancelled/discarded restored input was definitely not written by this
+ * worker. Retire only its exact journal lineages, leaving unrelated taken input
+ * evidence intact for the successor's unconfirmed report. */
+function discardRestoredUnsentInput(item: PendingCliInput): void {
+  if (!restoredUnsentInputs.delete(item)) return;
+  const path = unsentInputJournalPath();
+  const ids = item.unsentInputRecovery?.ids ?? [];
+  if (!path || ids.length === 0) return;
+  try {
+    removeTakenUnsentInputs(path, new Set(ids));
+  } catch (error) {
+    // Cleanup failure must not turn cancellation into a worker crash. A successor
+    // conservatively retains the unconfirmed evidence if this removal was lost.
+    log(`Discarding restored input recovery evidence failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /** Parent exit: hand the queue's unwritten inputs to the next worker of this
  *  session. Its CLI usually outlives us (persistent pane) and never saw them. */
 function saveUnsentInputsForSuccessor(reason: string): void {
@@ -18220,17 +18237,15 @@ function discardUnwrittenScheduledInput(item: PendingCliInput): void {
   if (item.turnId) send({ type: 'turn_input_rejected', turnId: item.turnId,
     ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
     reason: 'execution_reconciliation_required', rejectedBeforeAdmission: true });
-  if (restoredUnsentInputs.delete(item)) {
-    const path = unsentInputJournalPath();
-    if (path && item.turnId) removeTakenUnsentInputs(path, new Set([item.turnId]));
-  }
+  discardRestoredUnsentInput(item);
 }
 
 function coalescePendingScheduledInputs(pending: PendingCliInput[] = pendingMessages): void {
   const dropped = coalesceAutomaticScheduledInputs(pending);
   const restored = dropped.filter(item => restoredUnsentInputs.delete(item));
   const path = unsentInputJournalPath();
-  if (path && restored.length > 0) removeTakenUnsentInputs(path, new Set(restored.flatMap(item => item.turnId ? [item.turnId] : [])));
+  const recoveryIds = new Set(restored.flatMap(item => item.unsentInputRecovery?.ids ?? []));
+  if (path && recoveryIds.size > 0) removeTakenUnsentInputs(path, recoveryIds);
   for (const item of dropped) discardUnwrittenScheduledInput(item);
 }
 
@@ -32207,12 +32222,14 @@ function rpcTurnMayHaveBeenSubmitted(turnId: string): boolean {
 function handleQueuedTurnCancel(requestId: string, turnId: string): void {
   noteCancelledQueuedTurn(turnId);
   let removed = 0;
+  const removedPendingInputs: PendingCliInput[] = [];
   for (let index = pendingMessages.length - 1; index >= 0; index--) {
     const item = pendingMessages[index]!;
     if (item.turnId !== turnId) continue;
     pendingMessages.splice(index, 1);
     turnInputCommitDeferredForMaterialization.delete(item);
     if (item.queuedActivationToken) queuedActivationReceipts.cancel(item.queuedActivationToken);
+    removedPendingInputs.push(item);
     removed += 1;
   }
   for (let index = pendingRawInputs.length - 1; index >= 0; index--) {
@@ -32255,7 +32272,10 @@ function handleQueuedTurnCancel(requestId: string, turnId: string): void {
     : removed > 0 || openingPending
       ? 'queued_removed' as const
       : 'not_found' as const;
-  if (status === 'queued_removed') inflightInputs.retireTurn(turnId);
+  if (status === 'queued_removed') {
+    for (const item of removedPendingInputs) discardRestoredUnsentInput(item);
+    inflightInputs.retireTurn(turnId);
+  }
   send({ type: 'queued_turn_cancel_result', requestId, turnId, status });
   if (removed > 0 && isPromptReady) void flushPending();
 }
@@ -62365,12 +62385,14 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         const initialNativeSessionTitlePrompt = msg.nativeSessionTitlePrompt;
         // Keep the journal with its previous owner until these inputs can enter the queue.
         // A disconnect during native argv confirmation must not consume an unwritten turn.
-        const takePredecessorInputs = () => takeUnsentInputsFromPredecessor(msg).filter(entry => (
-          (!entry.turnId || !cancelledQueuedTurnIds.has(entry.turnId))
-          && !(msg.reconcileQueuedActivation
-            && entry.turnId === msg.reconcileQueuedActivation.turnId
-            && entry.dispatchAttempt === msg.reconcileQueuedActivation.dispatchAttempt)
-        ));
+        const takePredecessorInputs = () => takeUnsentInputsFromPredecessor(msg).filter(entry => {
+          const discarded = (entry.turnId !== undefined && cancelledQueuedTurnIds.has(entry.turnId))
+            || !!(msg.reconcileQueuedActivation
+              && entry.turnId === msg.reconcileQueuedActivation.turnId
+              && entry.dispatchAttempt === msg.reconcileQueuedActivation.dispatchAttempt);
+          if (discarded) discardRestoredUnsentInput(entry);
+          return !discarded;
+        });
         let initialInputCommitted = false;
         let initialInputQueued = false;
         const initialTurnCancelled = [msg.turnId, msg.reconcileQueuedActivation?.turnId]

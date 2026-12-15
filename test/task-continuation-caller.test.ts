@@ -168,15 +168,19 @@ describe('restored cross-chat continuation revalidation', () => {
     expect(restored.trustedCaller.taskContinuation).toEqual(input.trustedCaller.taskContinuation);
   });
 
-  it('carries exactly the registry evidence needed by the source-turn check', () => {
-    const registry = snapshotTaskContinuationSourceRegistry(sourceSession());
-    expect(taskContinuationSourceOpenId(registry, 'om_source_turn')).toBe(HUMAN);
-    registry.ordinaryTurnRecovery = {
-      logicalTurnId: 'om_before_recovery',
-      currentTurnId: 'om_source_turn',
-    };
-    expect(taskContinuationSourceOpenId(registry, 'om_source_turn')).toBeUndefined();
-  });
+  it.each(['ordinaryTurnRecovery', 'failedTurnRecovery', 'readonlyTaskContinuation'] as const)(
+    'carries a pre-existing %s fence in the registry snapshot',
+    fence => {
+      const source = sourceSession();
+      if (fence === 'failedTurnRecovery') source.failedTurnRecovery = { turnId: 'om_source_turn' };
+      else source[fence] = {
+        logicalTurnId: 'om_before_recovery',
+        currentTurnId: 'om_source_turn',
+      };
+      const registry = snapshotTaskContinuationSourceRegistry(source);
+      expect(taskContinuationSourceOpenId(registry, 'om_source_turn')).toBeUndefined();
+    },
+  );
 
   it.each([
     ['registry evidence is absent', () => ({ ...validContext(), sourceRegistry: undefined })],
@@ -208,6 +212,16 @@ describe('restored cross-chat continuation revalidation', () => {
       queueAfterActiveTurn: true,
       trustedCaller: botCaller,
     });
+  });
+
+  it('rejects a malformed continuation with no source human or valid sourceTurnId', () => {
+    const input = journaledInput();
+    delete (input.trustedCaller.taskContinuation as any).openId;
+    (input.trustedCaller.taskContinuation as any).sourceTurnId = 42;
+    const restored = revalidateRestoredTaskContinuation(input, validContext());
+    expect(restored.trustedCaller.taskContinuation).toBeUndefined();
+    expect(restored.content).toBe(input.content);
+    expect(restored.queueAfterActiveTurn).toBe(true);
   });
 
   it('does not honor a continuation attached to a human rather than the peer bot', () => {

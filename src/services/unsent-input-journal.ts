@@ -15,7 +15,8 @@
  * ({@link settleTakenUnsentInputs}). A `.taken` file found by a later worker
  * means its predecessor died part-way: which inputs reached the CLI is
  * unknown, so they are reported as unconfirmed — neither dropped silently nor
- * typed in twice.
+ * typed in twice. A newer main-file entry with the same recovery id has already
+ * taken that lineage over and therefore supersedes the stale `.taken` entry.
  *
  * Only plain inputs and caller-scoped cross-chat continuations are saved:
  * durable / meeting / Codex App / top-level continuation / queued-activation /
@@ -23,6 +24,7 @@
  * (see {@link isUnsentInputReplayable}). A restored caller-scoped continuation is
  * revalidated against the daemon's current source-turn registry before queueing.
  */
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -42,11 +44,15 @@ interface UnsentInputFile {
   /** When each input was first saved, aligned with `inputs`; only written when
    *  they differ, i.e. a worker appended behind an earlier one. */
   inputSavedAtMs?: number[];
+  /** Stable lineage ids aligned with `inputs`. Multiple ids represent inputs
+   *  coalesced after separate journal reads. Absent on pre-lineage files. */
+  inputIds?: string[][];
 }
 
 interface SavedUnsentInput {
   input: PendingCliInput;
   savedAtMs: number;
+  ids: string[];
 }
 
 export function isUnsentInputReplayable(item: PendingCliInput): boolean {
@@ -75,6 +81,23 @@ export function hasUnsentInputs(path: string): boolean {
   return (readUnsentInputFile(path)?.length ?? 0) > 0;
 }
 
+function validRecovery(value: PendingCliInput['unsentInputRecovery']): value is NonNullable<PendingCliInput['unsentInputRecovery']> {
+  return !!value && Number.isFinite(value.savedAtMs) && value.savedAtMs >= 0
+    && Array.isArray(value.ids) && value.ids.length > 0
+    && value.ids.every(id => typeof id === 'string' && id.length > 0);
+}
+
+function savedEntry(input: PendingCliInput, nowMs: number): SavedUnsentInput {
+  let recovery = validRecovery(input.unsentInputRecovery) ? input.unsentInputRecovery : undefined;
+  if (!recovery) {
+    recovery = { ids: [randomUUID()], savedAtMs: nowMs };
+    // Keep the first-save age and lineage on the live queue item too: repeated
+    // handoffs, including those after another worker restart, must not renew it.
+    input.unsentInputRecovery = recovery;
+  }
+  return { input, savedAtMs: recovery.savedAtMs, ids: [...recovery.ids] };
+}
+
 /** Save the replayable inputs (nothing to save removes any older file). */
 export function saveUnsentInputs(path: string, items: readonly PendingCliInput[], nowMs: number = Date.now()): number {
   const inputs = items.filter(isUnsentInputReplayable);
@@ -82,7 +105,7 @@ export function saveUnsentInputs(path: string, items: readonly PendingCliInput[]
     rmSync(path, { force: true });
     return 0;
   }
-  writeUnsentInputFile(path, inputs.map(input => ({ input, savedAtMs: nowMs })));
+  writeUnsentInputFile(path, inputs.map(input => savedEntry(input, nowMs)));
   return inputs.length;
 }
 
@@ -92,13 +115,28 @@ export function saveUnsentInputs(path: string, items: readonly PendingCliInput[]
 export function appendUnsentInputs(path: string, items: readonly PendingCliInput[], nowMs: number = Date.now()): number {
   const inputs = items.filter(isUnsentInputReplayable);
   if (inputs.length === 0) return 0;
-  writeUnsentInputFile(path, [...(readUnsentInputFile(path) ?? []), ...inputs.map(input => ({ input, savedAtMs: nowMs }))]);
+  writeUnsentInputFile(path, [
+    ...(readUnsentInputFile(path) ?? []),
+    ...inputs.map(input => savedEntry(input, nowMs)),
+  ]);
   return inputs.length;
 }
 
 function writeUnsentInputFile(path: string, entries: readonly SavedUnsentInput[]): void {
   const savedAtMs = Math.min(...entries.map(entry => entry.savedAtMs));
-  const payload: UnsentInputFile = { version: 1, savedAtMs, inputs: entries.map(entry => entry.input) };
+  const inputs = entries.map(entry => {
+    // Recovery lineage is aligned file metadata, not user input content. Keep it
+    // out of the input object itself so old readers see the original payload.
+    const input = { ...entry.input };
+    delete input.unsentInputRecovery;
+    return input;
+  });
+  const payload: UnsentInputFile = {
+    version: 1,
+    savedAtMs,
+    inputs,
+    inputIds: entries.map(entry => [...entry.ids]),
+  };
   if (entries.some(entry => entry.savedAtMs !== savedAtMs)) payload.inputSavedAtMs = entries.map(entry => entry.savedAtMs);
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false });
@@ -106,6 +144,14 @@ function writeUnsentInputFile(path: string, entries: readonly SavedUnsentInput[]
 
 function takenPath(path: string): string {
   return `${path}.taken`;
+}
+
+function legacyRecoveryId(item: object, savedAtMs: number, index: number): string {
+  // A pre-lineage entry needs the same id each time it is read. If its successor
+  // transforms and saves it, the id stored in the new main file then supersedes
+  // this exact old `.taken` evidence without comparing only a reusable turnId.
+  const digest = createHash('sha256').update(JSON.stringify([item, savedAtMs, index])).digest('hex');
+  return `legacy-${digest}`;
 }
 
 function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
@@ -118,9 +164,19 @@ function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
   if (!parsed) return null;
   const times = Array.isArray(parsed.inputSavedAtMs) && parsed.inputSavedAtMs.length === parsed.inputs.length
     ? parsed.inputSavedAtMs : undefined;
-  return parsed.inputs.flatMap((item, index) => isJsonObject(item) && isUnsentInputReplayable(item as PendingCliInput)
-    ? [{ input: item as PendingCliInput, savedAtMs: typeof times?.[index] === 'number' ? times[index] : parsed.savedAtMs }]
-    : []);
+  const ids = Array.isArray(parsed.inputIds) && parsed.inputIds.length === parsed.inputs.length
+    ? parsed.inputIds : undefined;
+  return parsed.inputs.flatMap((item, index) => {
+    if (!isJsonObject(item) || !isUnsentInputReplayable(item as PendingCliInput)) return [];
+    const savedAtMs = typeof times?.[index] === 'number' ? times[index] : parsed.savedAtMs;
+    const recordedIds = ids?.[index];
+    const entryIds = Array.isArray(recordedIds) && recordedIds.length > 0
+      && recordedIds.every(id => typeof id === 'string' && id.length > 0)
+      ? [...recordedIds] : [legacyRecoveryId(item, savedAtMs, index)];
+    const input = item as PendingCliInput;
+    input.unsentInputRecovery = { ids: [...entryIds], savedAtMs };
+    return [{ input, savedAtMs, ids: entryIds }];
+  });
 }
 
 /** Take the saved inputs back: `inputs` to deliver (they move aside until
@@ -133,8 +189,10 @@ export function takeUnsentInputs(
 ): { inputs: PendingCliInput[]; expired: PendingCliInput[]; unconfirmed: PendingCliInput[] } {
   const stale = readUnsentInputFile(takenPath(path));
   rmSync(takenPath(path), { force: true });
-  const unconfirmed = stale?.map(entry => entry.input) ?? [];
   const saved = readUnsentInputFile(path) ?? [];
+  const savedIds = new Set(saved.flatMap(entry => entry.ids));
+  const unconfirmed = stale?.filter(entry => !entry.ids.some(id => savedIds.has(id)))
+    .map(entry => entry.input) ?? [];
   const nowMs = opts.nowMs ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? UNSENT_INPUT_MAX_AGE_MS;
   const fresh = saved.filter(entry => nowMs - entry.savedAtMs <= maxAgeMs);
@@ -143,17 +201,18 @@ export function takeUnsentInputs(
     rmSync(path, { force: true });
     return { inputs: [], expired, unconfirmed };
   }
-  // A later taker reports what is set aside as unconfirmed: only the inputs handed out.
+  // A later taker reports what is set aside as unconfirmed: only inputs not
+  // already handed on in the newer main file remain ambiguous.
   if (expired.length > 0) writeUnsentInputFile(path, fresh);
   renameSync(path, takenPath(path));
   return { inputs: fresh.map(entry => entry.input), expired, unconfirmed };
 }
 
-/** Remove definitely unwritten, discarded inputs from crash recovery evidence. */
-export function removeTakenUnsentInputs(path: string, turnIds: ReadonlySet<string>): void {
+/** Remove definitely unwritten, discarded recovery lineages from crash evidence. */
+export function removeTakenUnsentInputs(path: string, entryIds: ReadonlySet<string>): void {
   const entries = readUnsentInputFile(takenPath(path));
   if (!entries) return;
-  const remaining = entries.filter(entry => !entry.input.turnId || !turnIds.has(entry.input.turnId));
+  const remaining = entries.filter(entry => !entry.ids.some(id => entryIds.has(id)));
   if (remaining.length === 0) rmSync(takenPath(path), { force: true });
   else writeUnsentInputFile(takenPath(path), remaining);
 }
