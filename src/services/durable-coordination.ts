@@ -651,6 +651,29 @@ export interface DurableCoordinationQueueStats {
   };
 }
 
+export interface PruneTerminalCoordinationRecordsInput {
+  /** Cluster-wide GC lease fencing this maintenance call (validated inside the store transaction). */
+  lease: SessionLease;
+  /** Delete `durable_inbox` rows in `completed` state whose `completed_at` and `updated_at` are `<= cutoff`. */
+  inboxCompletedBefore?: number;
+  /** Delete `durable_outbox` rows in `delivered` state whose `updated_at` is `<= cutoff`. */
+  outboxDeliveredBefore?: number;
+  /** Delete `durable_control_operations` rows in `completed` state whose `updated_at` is `<= cutoff`. */
+  controlCompletedBefore?: number;
+  /** Bounded maximum deletions per table per call (1..5000). */
+  limitPerTable: number;
+}
+
+export type PruneTerminalCoordinationRecordsResult =
+  | {
+      kind: 'pruned';
+      inboxDeleted: number;
+      outboxDeleted: number;
+      controlOperationsDeleted: number;
+      hasMore: boolean;
+    }
+  | { kind: 'stale_lease' };
+
 export interface DurableCoordinationStore
   extends DurableSessionLeaseStore,
     DurableSessionStateStore,
@@ -664,5 +687,14 @@ export interface DurableCoordinationStore
    * and Prometheus alerting. Negotiated via external provider `hello.capabilities`.
    */
   readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
+  /**
+   * Optional lease-fenced bounded retention compaction for terminal rows in
+   * `durable_inbox` (`completed` + order row), `durable_outbox` (`delivered` +
+   * order row), and `durable_control_operations` (`completed`). Negotiated via
+   * external provider `hello.capabilities`.
+   */
+  pruneTerminalCoordinationRecords?(
+    input: PruneTerminalCoordinationRecordsInput,
+  ): Promise<PruneTerminalCoordinationRecordsResult>;
   close(): Promise<void>;
 }

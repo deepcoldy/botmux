@@ -43,6 +43,8 @@ import type {
   OutboxAttempt,
   OutboxMutationResult,
   OutboxReservation,
+  PruneTerminalCoordinationRecordsInput,
+  PruneTerminalCoordinationRecordsResult,
   ReconcileControlOperationInput,
   ReconcileControlOperationResult,
   RenewInboxClaimInput,
@@ -1849,6 +1851,108 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         ...(controlRow.oldest_ambiguous_at !== null ? { oldestAmbiguousAt: Number(controlRow.oldest_ambiguous_at) } : {}),
       },
     };
+  }
+
+  async pruneTerminalCoordinationRecords(
+    input: PruneTerminalCoordinationRecordsInput,
+  ): Promise<PruneTerminalCoordinationRecordsResult> {
+    if (!Number.isSafeInteger(input.limitPerTable) || input.limitPerTable < 1 || input.limitPerTable > 5_000) {
+      throw new Error('limitPerTable must be a safe integer between 1 and 5000');
+    }
+    if (input.inboxCompletedBefore !== undefined) {
+      timestamp(input.inboxCompletedBefore, 'inboxCompletedBefore');
+    }
+    if (input.outboxDeliveredBefore !== undefined) {
+      timestamp(input.outboxDeliveredBefore, 'outboxDeliveredBefore');
+    }
+    if (input.controlCompletedBefore !== undefined) {
+      timestamp(input.controlCompletedBefore, 'controlCompletedBefore');
+    }
+    const probeLimit = input.limitPerTable + 1;
+    return this.transaction(() => {
+      // Sample clock inside BEGIN IMMEDIATE so lock-wait cannot extend an expired lease.
+      const now = this.now();
+      if (!this.leaseIsCurrent(input.lease, now)) {
+        return { kind: 'stale_lease' as const };
+      }
+      let inboxDeleted = 0;
+      let outboxDeleted = 0;
+      let controlOperationsDeleted = 0;
+      let hasMore = false;
+
+      if (input.inboxCompletedBefore !== undefined) {
+        const candidates = this.db.prepare(
+          `SELECT event_id FROM durable_inbox
+             WHERE state = 'completed'
+               AND completed_at IS NOT NULL
+               AND completed_at <= ?
+               AND updated_at <= ?
+             ORDER BY completed_at, event_id
+             LIMIT ?`,
+        ).all(input.inboxCompletedBefore, input.inboxCompletedBefore, probeLimit) as { event_id: string }[];
+        if (candidates.length > input.limitPerTable) hasMore = true;
+        const batch = candidates.slice(0, input.limitPerTable);
+        const delInbox = this.db.prepare("DELETE FROM durable_inbox WHERE event_id = ? AND state = 'completed'");
+        const delOrder = this.db.prepare('DELETE FROM durable_inbox_order WHERE event_id = ?');
+        for (const row of batch) {
+          const res = delInbox.run(row.event_id);
+          if (Number(res.changes) === 1) {
+            delOrder.run(row.event_id);
+            inboxDeleted += 1;
+          }
+        }
+      }
+
+      if (input.outboxDeliveredBefore !== undefined) {
+        const candidates = this.db.prepare(
+          `SELECT message_id FROM durable_outbox
+             WHERE state = 'delivered'
+               AND updated_at <= ?
+             ORDER BY updated_at, message_id
+             LIMIT ?`,
+        ).all(input.outboxDeliveredBefore, probeLimit) as { message_id: string }[];
+        if (candidates.length > input.limitPerTable) hasMore = true;
+        const batch = candidates.slice(0, input.limitPerTable);
+        const delOutbox = this.db.prepare("DELETE FROM durable_outbox WHERE message_id = ? AND state = 'delivered'");
+        const delOrder = this.db.prepare('DELETE FROM durable_outbox_order WHERE message_id = ?');
+        for (const row of batch) {
+          const res = delOutbox.run(row.message_id);
+          if (Number(res.changes) === 1) {
+            delOrder.run(row.message_id);
+            outboxDeleted += 1;
+          }
+        }
+      }
+
+      if (input.controlCompletedBefore !== undefined) {
+        const candidates = this.db.prepare(
+          `SELECT operation_id FROM durable_control_operations
+             WHERE state = 'completed'
+               AND updated_at <= ?
+             ORDER BY updated_at, operation_id
+             LIMIT ?`,
+        ).all(input.controlCompletedBefore, probeLimit) as { operation_id: string }[];
+        if (candidates.length > input.limitPerTable) hasMore = true;
+        const batch = candidates.slice(0, input.limitPerTable);
+        const delControl = this.db.prepare(
+          "DELETE FROM durable_control_operations WHERE operation_id = ? AND state = 'completed'",
+        );
+        for (const row of batch) {
+          const res = delControl.run(row.operation_id);
+          if (Number(res.changes) === 1) {
+            controlOperationsDeleted += 1;
+          }
+        }
+      }
+
+      return {
+        kind: 'pruned' as const,
+        inboxDeleted,
+        outboxDeleted,
+        controlOperationsDeleted,
+        hasMore,
+      };
+    });
   }
 
   async close(): Promise<void> {

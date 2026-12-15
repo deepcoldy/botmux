@@ -552,6 +552,11 @@ import {
   resolveDurableSessionRetentionConfig,
   startDurableSessionRetentionRuntime,
 } from './services/durable-session-retention.js';
+import {
+  createDurableQueueRetentionOwnerId,
+  resolveDurableQueueRetentionConfig,
+  startDurableQueueRetentionRuntime,
+} from './services/durable-queue-retention.js';
 import { createDurableWebhookIdempotency } from './services/durable-webhook-idempotency.js';
 import {
   createDurableApiTokenStore,
@@ -1360,6 +1365,22 @@ const sessionRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary'
       criticalRatio: sessionRetentionConfig.criticalRatio,
       intervalMs: sessionRetentionConfig.intervalMs,
       onWarn: message => logger.warn(`[session-retention] ${message}`),
+    })
+  : undefined;
+const queueRetentionConfig = resolveDurableQueueRetentionConfig(process.env);
+for (const warning of queueRetentionConfig.warnings) {
+  logger.warn(`[queue-retention] ${warning}`);
+}
+const queueRetentionRuntime = dashboardCoordinationRuntime?.mode === 'primary' && queueRetentionConfig.enabled
+  ? startDurableQueueRetentionRuntime({
+      store: dashboardCoordinationRuntime.store,
+      ownerId: createDurableQueueRetentionOwnerId(replicaPoolConfig.replicaId),
+      inboxRetentionMs: queueRetentionConfig.inboxRetentionMs,
+      outboxRetentionMs: queueRetentionConfig.outboxRetentionMs,
+      controlRetentionMs: queueRetentionConfig.controlRetentionMs,
+      intervalMs: queueRetentionConfig.intervalMs,
+      batchLimit: queueRetentionConfig.batchLimit,
+      onWarn: message => logger.warn(`[queue-retention] ${message}`),
     })
   : undefined;
 const durableWebhookIdempotency = dashboardCoordinationRuntime?.mode === 'primary'
@@ -10590,6 +10611,7 @@ async function shutdown(): Promise<void> {
   durableApiTokenStore?.stop();
   await auxiliaryGcRuntime?.stop();
   await sessionRetentionRuntime?.stop();
+  await queueRetentionRuntime?.stop();
   codexNotifierAbort.abort();
   stopAutoCleanup();
   for (const sub of subs.values()) sub.off();
