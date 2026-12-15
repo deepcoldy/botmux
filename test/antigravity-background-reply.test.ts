@@ -2100,3 +2100,54 @@ describe('Antigravity replies while background work is still running', () => {
   });
 
 });
+
+describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel guard (#5304)', () => {
+  it('does not suppress a longer pre-wakeup conclusion on a short dispatch_report marker without responseKind plus bare sentinel', () => {
+    const markedAt = 1_700_000_000_000;
+    const longConclusion = '已完成全部根因定位与修复验证：第一阶段重建了索引并确认 42 项回归用例全部通过，第二阶段验证了并发重试边界与日志落盘完整性。';
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      turnId: 'om_report_sentinel',
+      markTimeMs: markedAt,
+      candidateText: longConclusion,
+      turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
+      markers: [{
+        ts: markedAt + 500,
+        sessionId: 'sid-report',
+        turnId: 'om_report_sentinel',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        deliveryKind: 'dispatch_report',
+        textLen: 12,
+        textSnippet: '进度已上报',
+      }],
+      sessionId: 'sid-report',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+    })).toBe(false);
+  });
+
+  it('still suppresses when an explicit final marker or delivered flag is present', () => {
+    const markedAt = 1_700_000_000_000;
+    const longConclusion = '已完成全部根因定位与修复验证：第一阶段重建了索引并确认 42 项回归用例全部通过，第二阶段验证了并发重试边界与日志落盘完整性。';
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      turnId: 'om_explicit_final_sentinel',
+      markTimeMs: markedAt,
+      candidateText: longConclusion,
+      turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
+      markers: [{
+        ts: markedAt + 500,
+        sessionId: 'sid-report',
+        turnId: 'om_explicit_final_sentinel',
+        chatId: 'oc_test',
+        rootMessageId: 'om_root',
+        deliveryKind: 'current_session_send',
+        responseKind: 'final',
+        textLen: 12,
+        textSnippet: '最终答复已发',
+      }],
+      sessionId: 'sid-report',
+      chatId: 'oc_test',
+      rootMessageId: 'om_root',
+    })).toBe(true);
+  });
+});

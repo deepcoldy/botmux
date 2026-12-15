@@ -389,7 +389,8 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
     && input.turnFinalText !== undefined
     && hasTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.turnFinalText))) {
     const completedMarkers = input.markers.filter(marker =>
-      marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'
+      (marker.deliveryKind !== 'dispatch_report' || marker.responseKind === 'final')
+      && marker.responseKind !== 'progress' && marker.responseKind !== 'auxiliary'
       && marker.replyCardResponseKind !== 'progress' && marker.replyCardResponseKind !== 'auxiliary');
     if (completedMarkers.length > 0 && antigravityPreviewSuppressedByFinalSend({
       ...input,
