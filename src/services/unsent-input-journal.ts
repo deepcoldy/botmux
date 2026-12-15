@@ -53,6 +53,8 @@ interface SavedUnsentInput {
   input: PendingCliInput;
   savedAtMs: number;
   ids: string[];
+  /** Ids plus a stable raw-record alias used only to disambiguate corrupt files. */
+  keys: string[];
 }
 
 export function isUnsentInputReplayable(item: PendingCliInput): boolean {
@@ -95,7 +97,7 @@ function savedEntry(input: PendingCliInput, nowMs: number): SavedUnsentInput {
     // handoffs, including those after another worker restart, must not renew it.
     input.unsentInputRecovery = recovery;
   }
-  return { input, savedAtMs: recovery.savedAtMs, ids: [...recovery.ids] };
+  return { input, savedAtMs: recovery.savedAtMs, ids: [...recovery.ids], keys: [...recovery.ids] };
 }
 
 /** Save the replayable inputs (nothing to save removes any older file). */
@@ -166,16 +168,30 @@ function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
     ? parsed.inputSavedAtMs : undefined;
   const ids = Array.isArray(parsed.inputIds) && parsed.inputIds.length === parsed.inputs.length
     ? parsed.inputIds : undefined;
+  const idCounts = new Map<string, number>();
+  for (const entry of ids ?? []) {
+    if (!Array.isArray(entry)) continue;
+    for (const id of new Set(entry.filter((id): id is string => typeof id === 'string' && id.length > 0))) {
+      idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+    }
+  }
   return parsed.inputs.flatMap((item, index) => {
     if (!isJsonObject(item) || !isUnsentInputReplayable(item as PendingCliInput)) return [];
     const savedAtMs = typeof times?.[index] === 'number' ? times[index] : parsed.savedAtMs;
+    const legacyId = legacyRecoveryId(item, savedAtMs, index);
     const recordedIds = ids?.[index];
-    const entryIds = Array.isArray(recordedIds) && recordedIds.length > 0
-      && recordedIds.every(id => typeof id === 'string' && id.length > 0)
-      ? [...recordedIds] : [legacyRecoveryId(item, savedAtMs, index)];
+    const recordedIdsAreUnique = Array.isArray(recordedIds) && recordedIds.length > 0
+      && recordedIds.every(id => typeof id === 'string' && id.length > 0 && idCounts.get(id) === 1)
+      && new Set(recordedIds).size === recordedIds.length;
+    // A duplicated id is ambiguous rather than proof that two different records
+    // were handed on. Fall back to a stable per-record identity for this entry.
+    const entryIds = recordedIdsAreUnique ? [...recordedIds] : [legacyId];
     const input = item as PendingCliInput;
     input.unsentInputRecovery = { ids: [...entryIds], savedAtMs };
-    return [{ input, savedAtMs, ids: entryIds }];
+    // The raw-record alias also lets a well-formed new main entry supersede just
+    // the matching member of a corrupt duplicate-id taken file.
+    const keys = [...new Set([...entryIds, legacyId])];
+    return [{ input, savedAtMs, ids: entryIds, keys }];
   });
 }
 
@@ -190,8 +206,8 @@ export function takeUnsentInputs(
   const stale = readUnsentInputFile(takenPath(path));
   rmSync(takenPath(path), { force: true });
   const saved = readUnsentInputFile(path) ?? [];
-  const savedIds = new Set(saved.flatMap(entry => entry.ids));
-  const unconfirmed = stale?.filter(entry => !entry.ids.some(id => savedIds.has(id)))
+  const savedKeys = new Set(saved.flatMap(entry => entry.keys));
+  const unconfirmed = stale?.filter(entry => !entry.ids.every(id => savedKeys.has(id)))
     .map(entry => entry.input) ?? [];
   const nowMs = opts.nowMs ?? Date.now();
   const maxAgeMs = opts.maxAgeMs ?? UNSENT_INPUT_MAX_AGE_MS;
@@ -212,12 +228,28 @@ export function takeUnsentInputs(
 export function removeTakenUnsentInputs(path: string, entryIds: ReadonlySet<string>): void {
   const entries = readUnsentInputFile(takenPath(path));
   if (!entries) return;
-  const remaining = entries.filter(entry => !entry.ids.some(id => entryIds.has(id)));
+  const remaining = entries.filter(entry => !entry.ids.every(id => entryIds.has(id)));
   if (remaining.length === 0) rmSync(takenPath(path), { force: true });
   else writeUnsentInputFile(takenPath(path), remaining);
 }
 
-/** Every taken input reached the CLI (or was handed on again by a save). */
-export function settleTakenUnsentInputs(path: string): void {
-  rmSync(takenPath(path), { force: true });
+/** Settle inputs that reached the CLI or were handed on again by a save. When
+ * cancellation leaves an item possibly written, its lineages stay as evidence. */
+export function settleTakenUnsentInputs(
+  path: string,
+  opts: { preserveRecoveryIds?: ReadonlySet<string> } = {},
+): void {
+  const preserve = opts.preserveRecoveryIds;
+  if (!preserve || preserve.size === 0) {
+    rmSync(takenPath(path), { force: true });
+    return;
+  }
+  const entries = readUnsentInputFile(takenPath(path));
+  if (!entries) return;
+  // Preservation is deliberately any-overlap: corrupt metadata may produce an
+  // extra unconfirmed report, but must never erase an unresolved lineage.
+  const remaining = entries.filter(entry => entry.ids.some(id => preserve.has(id)));
+  if (remaining.length === entries.length) return;
+  if (remaining.length === 0) rmSync(takenPath(path), { force: true });
+  else writeUnsentInputFile(takenPath(path), remaining);
 }

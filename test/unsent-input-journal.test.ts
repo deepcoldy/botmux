@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { isHeldBotInput, type PendingCliInput } from '../src/utils/pending-input-queue.js';
+import { isHeldBotInput, mergeQueuedCliInput, type PendingCliInput } from '../src/utils/pending-input-queue.js';
 import type { TaskContinuationSourceRegistry } from '../src/core/task-continuation-caller.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
@@ -368,6 +368,26 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
     });
   });
 
+  it('retains restart_required evidence through the worker retirement handoff', () => {
+    const path = join(dir, 'continuation-restart-required-handoff.unsent.json');
+    const original = continuationItem();
+    saveUnsentInputs(path, [original], 1_000);
+    const { inputs, scope } = restore(path, sourceRegistry());
+    prepareCancelScope(scope, inputs, true);
+    loadWorkerFunction<(requestId: string, turnId: string) => void>('handleQueuedTurnCancel', scope)('cancel-3', 'om_report');
+    const unrelated = { content: 'unrelated pending input', turnId: 'om_next' };
+    scope.pendingMessages.push(unrelated);
+    scope.handOverFailedTurnRewind = () => {};
+    scope.saveUnsentInputs = saveUnsentInputs;
+
+    loadWorkerFunction<(reason: string) => void>('saveUnsentInputsForSuccessor', scope)('cancel retirement');
+
+    expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
+    expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
+      inputs: [unrelated], expired: [], unconfirmed: [original],
+    });
+  });
+
   it('a saved successor supersedes its old taken evidence even after continuation downgrade', () => {
     const path = join(dir, 'continuation-save-before-settle.unsent.json');
     saveUnsentInputs(path, [continuationItem()], 1_000);
@@ -396,6 +416,84 @@ describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () =>
 
     expect(next.inputs).toEqual([distinct]);
     expect(next.unconfirmed).toEqual([old]);
+  });
+
+  it('keeps the other record unconfirmed when corrupt taken entries share a recovery id', () => {
+    const path = join(dir, 'continuation-duplicate-id.unsent.json');
+    const first = { content: 'first old record', turnId: 'om_old_a' };
+    const second = { content: 'second old record', turnId: 'om_old_b' };
+    writeFileSync(`${path}.taken`, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [first, second], inputIds: [['shared-id'], ['shared-id']],
+    })}\n`);
+    writeFileSync(path, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [first], inputIds: [['shared-id']],
+    })}\n`);
+
+    const next = takeUnsentInputs(path, { nowMs: 2_000 });
+
+    expect(next.inputs.map(input => input.content)).toEqual(['first old record']);
+    expect(next.expired).toEqual([]);
+    expect(next.unconfirmed.map(input => input.content)).toEqual(['second old record']);
+  });
+
+  it('keeps a partially handed-on merged record unconfirmed', () => {
+    const path = join(dir, 'continuation-partial-id-overlap.unsent.json');
+    const oldMerged = { content: 'old merged record', turnId: 'om_old_merged' };
+    const newSingle = { content: 'new single record', turnId: 'om_new_single' };
+    writeFileSync(`${path}.taken`, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [oldMerged], inputIds: [['id-a', 'id-b']],
+    })}\n`);
+    writeFileSync(path, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [newSingle], inputIds: [['id-a']],
+    })}\n`);
+
+    const next = takeUnsentInputs(path, { nowMs: 2_000 });
+
+    expect(next.inputs.map(input => input.content)).toEqual(['new single record']);
+    expect(next.unconfirmed.map(input => input.content)).toEqual(['old merged record']);
+  });
+
+  it('resolves merged restore lineages across a confirmed write and a second handoff', () => {
+    const path = join(dir, 'merged-restore-two-handoffs.unsent.json');
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestLarkAppId: appId, senderType: 'user' as const,
+    };
+    saveUnsentInputs(path, [
+      { content: 'first restored input', turnId: 'om_first', trustedCaller },
+      { content: 'second restored input', turnId: 'om_second', trustedCaller },
+    ], 1_000);
+    const taken = takeUnsentInputs(path, { nowMs: 2_000 });
+    const restored = new Set(taken.inputs);
+    const pending = [...taken.inputs];
+    const absorbed = pending.pop()!;
+    expect(mergeQueuedCliInput(pending, absorbed)).toBe(true);
+    const merged = pending[0]!;
+    const scope: Record<string, any> = {
+      sessionId: sourceSessionId,
+      restoredUnsentInputs: restored,
+      pendingMessages: pending,
+      unsentInputJournalPath: () => path,
+      saveUnsentInputs,
+      settleTakenUnsentInputs,
+      takeUnsentInputs,
+      removeTakenUnsentInputs,
+      predecessorUnsentInputsTaken: true,
+      lastInitConfig: { cliId: 'claude-code' },
+      handOverFailedTurnRewind: () => {},
+      writtenInputs: { noteWritten: () => {} },
+      log: () => {},
+      send: () => {},
+      t: (key: string) => key,
+    };
+    const handoff = loadWorkerFunction<(reason: string) => void>('saveUnsentInputsForSuccessor', scope);
+
+    handoff('merged restored input handoff');
+    expect(restored.size).toBe(0);
+    pending.splice(0);
+    loadWorkerFunction<(item: PendingCliInput) => void>('noteCliInputWritten', scope)(merged);
+    handoff('after merged input was written');
+
+    expect(takeUnsentInputs(path, { nowMs: 5_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
   });
 
   it('preserves first-save age across repeated restore and graceful handoff', () => {

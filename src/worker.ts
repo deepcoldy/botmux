@@ -18216,9 +18216,24 @@ function saveUnsentInputsForSuccessor(reason: string): void {
       return;
     }
     const saved = saveUnsentInputs(path, pendingMessages);
-    // Restored inputs not written yet are in that save; the rest are written.
-    settleTakenUnsentInputs(path);
+    // Restored inputs now pending were handed on in the new main file; written
+    // ones already left this set. Coverage is by lineage as well as identity so
+    // absorbed merge members are resolved, while restart_required removal stays
+    // unresolved because no pending item carries its ids.
+    const handedOnItems = new Set(pendingMessages.filter(isUnsentInputReplayable));
+    const handedOnRecoveryIds = new Set(pendingMessages.flatMap(item =>
+      isUnsentInputReplayable(item) ? item.unsentInputRecovery?.ids ?? [] : []));
+    const unresolved = [...restoredUnsentInputs].filter(item => {
+      if (handedOnItems.has(item)) return false;
+      const ids = item.unsentInputRecovery?.ids ?? [];
+      // A queue merge may leave the absorbed object in this set while its ids
+      // have moved onto the merged pending item. That lineage was handed on too.
+      return ids.length === 0 || !ids.every(id => handedOnRecoveryIds.has(id));
+    });
+    const preserveRecoveryIds = new Set(unresolved.flatMap(item => item.unsentInputRecovery?.ids ?? []));
+    settleTakenUnsentInputs(path, { preserveRecoveryIds });
     restoredUnsentInputs.clear();
+    for (const item of unresolved) restoredUnsentInputs.add(item);
     if (saved > 0) log(`Saved ${saved} unwritten input(s) for this session's next worker (${reason})`);
   } catch (err) {
     log(`Saving unwritten inputs failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
