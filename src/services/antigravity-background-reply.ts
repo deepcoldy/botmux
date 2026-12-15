@@ -50,7 +50,10 @@ export class AntigravityBackgroundReplyPreview {
   take(owner: { turnId: string; dispatchAttempt?: number; isLocal?: boolean; markTimeMs?: number;
     supersededTurns?: ReadonlyArray<{ turnId: string; dispatchAttempt?: number }> }, candidate: CodexBridgeEvent,
     delivery: { sessionId?: string; chatId?: string; rootMessageId?: string; adoptMode?: boolean;
-      replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number } = {},
+      replyDelivery?: 'send' | 'transcript'; markers?: readonly BridgeSendMarker[]; nextBoundaryMs?: number;
+      /** Turn-settlement only: recover an expired last-chance carrier without
+       * weakening delivered/final-send suppression or changing its provider key. */
+      recoverExpiredPreservedFinal?: boolean } = {},
   ): BackgroundReply | undefined {
     if (owner.isLocal) return;
     const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), {
@@ -60,10 +63,12 @@ export class AntigravityBackgroundReplyPreview {
     // Only the transcript's last-chance preservation event may reopen that
     // skipped receipt; an ordinary preview remains durably suppressed.
     const preservedFinal = candidate.antigravityBackgroundProgress === true;
+    const recoverExpiredPreservedFinal = preservedFinal && delivery.recoverExpiredPreservedFinal === true;
     const retrySkippedPreservedFinal = preservedFinal
       && (receipt?.status === 'skipped' || this.skipped.has(candidate.uuid));
     if (receipt && receipt.status !== 'pending' && !retrySkippedPreservedFinal) return;
-    if (receipt?.status === 'pending' && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    if (!recoverExpiredPreservedFinal
+      && receipt?.status === 'pending' && Date.now() - receipt.at >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
     // A rebind may change the transcript UUID. An unconfirmed POST must retry
     // the original provider key instead of creating a second visible card.
     if (receipt) candidate = { ...candidate, uuid: receipt.replyUuid };
@@ -100,7 +105,17 @@ export class AntigravityBackgroundReplyPreview {
       this.seen.add(candidate.uuid);
       return;
     }
-    const previous = this.pending.get(candidate.uuid);
+    let previous = this.pending.get(candidate.uuid);
+    if (recoverExpiredPreservedFinal && previous === undefined) {
+      // A path-qualified rebind may give the same text a fresh transcript UUID.
+      // Continue the existing in-flight carrier instead of letting its 5s
+      // duplicate throttle consume the only scheduled settlement opportunity.
+      const pendingCarrier = [...this.pending].find(([, entry]) => entry.text === text);
+      if (pendingCarrier) {
+        candidate = { ...candidate, uuid: pendingCarrier[0] };
+        previous = pendingCarrier[1];
+      }
+    }
     // The same-uuid retry throttle exists for optional previews. A last-chance
     // preserved final must still reach the daemon while that exact preview is
     // pending; the shared UUID/journal/provider key deduplicates the POST.
@@ -111,7 +126,10 @@ export class AntigravityBackgroundReplyPreview {
     // uuid once the 5s unacked retry window elapses without an ack.
     if (previous === undefined && this.hasFreshPendingText(text, now)) return;
     const firstAt = previous?.firstAt ?? [...this.pending.values()].find(entry => entry.text === text)?.firstAt ?? now;
-    if (now - firstAt >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
+    // The age budget belongs to optional speculative previews. A deferred
+    // preservedFinal is the last loss-prevention carrier, so settlement may
+    // recover it after expiry while retaining the original UUID/provider key.
+    if (!recoverExpiredPreservedFinal && now - firstAt >= ANTIGRAVITY_PREVIEW_WAIT_MS) return;
     this.pending.set(candidate.uuid, { at: now, firstAt, text });
     return {
       type: 'absorbed_reply', turnId: owner.turnId,
@@ -223,6 +241,18 @@ export class AntigravityBackgroundReplyPreview {
     return this.acknowledgedTextHas(text, now);
   }
 
+  /** The daemon has transferred this exact text's original carrier into the
+   * authoritative final pipeline. That is a positive handoff, not a pending
+   * speculative preview, and lets turn settlement retire its deferred copy. */
+  hasFinalHandoffText(
+    owner: { turnId: string; dispatchAttempt?: number },
+    text: string,
+    scope: { chatId?: string; rootMessageId?: string } = {},
+  ): boolean {
+    const receipt = readAntigravityBackgroundDelivery(this.deliveryJournal?.(), { ...owner, ...scope, text });
+    return receipt?.status === 'final';
+  }
+
   /** Hold a wakeup/fold `preservedFinal` candidate until turn settlement in
    *  explicit `send` mode (`followUpReply` off). */
   deferPreservedFinal(
@@ -252,6 +282,19 @@ export class AntigravityBackgroundReplyPreview {
     owner: { turnId: string; dispatchAttempt?: number },
   ): readonly CodexBridgeEvent[] {
     return this.deferredPreserved.get(`${owner.turnId}:${owner.dispatchAttempt ?? 0}`) ?? [];
+  }
+
+  clearDeferredPreservedFinal(
+    owner: { turnId: string; dispatchAttempt?: number },
+    candidateUuid: string,
+  ): void {
+    const key = `${owner.turnId}:${owner.dispatchAttempt ?? 0}`;
+    const list = this.deferredPreserved.get(key);
+    if (!list) return;
+    const index = list.findIndex(candidate => candidate.uuid === candidateUuid);
+    if (index < 0) return;
+    list.splice(index, 1);
+    if (list.length === 0) this.deferredPreserved.delete(key);
   }
 
   clearDeferredPreservedFinals(

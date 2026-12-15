@@ -42,6 +42,32 @@ describe('Antigravity background delivery recovery', () => {
     expect(restarted.hasAcknowledgedText(owner, identity.text, Date.now(), scope)).toBe(true);
   });
 
+  it('recovers an expired preserved final with its original key while positive receipts stay terminal', () => {
+    vi.useFakeTimers({ now: 1000 });
+    const path = fixture();
+    beginAntigravityBackgroundDelivery(path, identity, candidate.uuid);
+    const preview = new AntigravityBackgroundReplyPreview(() => path);
+    const preserved = {
+      ...candidate, uuid: '/brain/rebound.jsonl:900', antigravityBackgroundProgress: true as const,
+    };
+    vi.advanceTimersByTime(ANTIGRAVITY_PREVIEW_WAIT_MS);
+    expect(preview.take(owner, preserved, scope)).toBeUndefined();
+    expect(preview.take(owner, preserved, { ...scope, recoverExpiredPreservedFinal: true }))
+      .toMatchObject({ answer: identity.text, replyUuid: candidate.uuid });
+
+    // Recovery never overrides a confirmed delivery or an authoritative-final
+    // handoff, including when the replay arrives under another transcript UUID.
+    completeAntigravityBackgroundDelivery(path, identity, 'om_delivered');
+    expect(preview.take(owner, preserved, { ...scope, recoverExpiredPreservedFinal: true })).toBeUndefined();
+    const handoffText = 'Answer already handed to the final pipeline';
+    const handoffIdentity = { ...identity, text: handoffText };
+    beginAntigravityBackgroundDelivery(path, handoffIdentity, 'handoff-uuid');
+    handoffAntigravityBackgroundDelivery(path, handoffIdentity, 'ignored-new-alias');
+    expect(preview.hasFinalHandoffText(owner, handoffText, scope)).toBe(true);
+    expect(preview.take(owner, { ...preserved, uuid: 'handoff-replay', text: handoffText },
+      { ...scope, recoverExpiredPreservedFinal: true })).toBeUndefined();
+  });
+
   it('does not refresh an in-memory preview budget when its IPC or receipt never arrives', () => {
     vi.useFakeTimers({ now: 1000 });
     const preview = new AntigravityBackgroundReplyPreview();

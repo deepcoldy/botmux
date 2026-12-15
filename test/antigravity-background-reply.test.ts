@@ -466,6 +466,12 @@ describe('Antigravity replies while background work is still running', () => {
       h.tick();
       vi.advanceTimersByTime(1000);
       h.tick();
+      h.scope.send.mockImplementationOnce(() => { throw new Error('final IPC lost'); });
+      expect(() => h.settle()).toThrow('final IPC lost');
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({
+        turnId: 'om_same_text_send_fallback',
+      })).toHaveLength(1);
+      h.scope.send.mockClear();
       h.settle();
       expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
         expect.objectContaining({
@@ -474,6 +480,157 @@ describe('Antigravity replies while background work is still running', () => {
           content: conclusion,
         }),
       ]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({
+        turnId: 'om_same_text_send_fallback',
+      })).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it.each([
+    { acknowledged: false, expected: 'recovers the expired pending carrier' },
+    { acknowledged: true, expected: 'does not duplicate an acknowledged carrier' },
+  ])('hot-off settlement across the preview budget $expected', ({ acknowledged }) => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
+      const turnId = `om_preview_budget_${acknowledged ? 'acked' : 'pending'}`;
+      const conclusion = '完整结论：长任务前的全部核验证据必须保留。';
+      const cleanup = '短收尾附言。';
+      h.queue.mark(turnId, '核验长任务', Date.now());
+      h.append(user('核验长任务'), running, answer(conclusion));
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+      const first = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .find((msg: any) => msg.type === 'absorbed_reply');
+      expect(first).toMatchObject({ turnId, answer: conclusion, backgroundProgress: true });
+      if (acknowledged) {
+        h.scope.antigravityBackgroundReplyPreview.acknowledge(turnId, first.dispatchAttempt, first.replyUuid);
+      }
+
+      // The wakeup itself is still inside the old 60s recovery budget, but the
+      // deferred turn settles after it expires. Only an actual ACK may suppress
+      // the last-chance retry; an expired unknown POST keeps its provider UUID.
+      h.scope.followUpReplyLive = false;
+      vi.advanceTimersByTime(58_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      vi.advanceTimersByTime(2000);
+      h.scope.screen = '? for shortcuts'; h.scope.newTask = false;
+      h.tick(); h.tick(); h.settle();
+
+      const frames = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply');
+      expect(frames).toHaveLength(acknowledged ? 1 : 2);
+      if (!acknowledged) {
+        expect(frames[1]).toMatchObject({
+          turnId,
+          answer: conclusion,
+          replyUuid: first.replyUuid,
+          antigravityPreservedFinal: true,
+        });
+      }
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'final_output'))
+        .toMatchObject([{ turnId, content: cleanup }]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals({
+        turnId, dispatchAttempt: first.dispatchAttempt,
+      })).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('hot-on settlement recovers expired pending and retains the candidate after IPC failure', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
+      const turnId = 'om_hot_on_expired_pending';
+      const conclusion = '完整结论：热开同样是防吞结算入口。';
+      h.queue.mark(turnId, '核验热开', Date.now());
+      h.append(user('核验热开'), running, answer(conclusion));
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+      const first = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .find((msg: any) => msg.type === 'absorbed_reply');
+      expect(first).toMatchObject({ turnId, answer: conclusion, backgroundProgress: true });
+      const liveTurn = h.queue.peek().find(turn => turn.turnId === turnId)!;
+
+      h.scope.followUpReplyLive = false;
+      vi.advanceTimersByTime(58_000);
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer('短收尾附言。'),
+      );
+      vi.advanceTimersByTime(2000);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals(liveTurn)).toHaveLength(1);
+
+      h.scope.send.mockImplementationOnce(() => { throw new Error('hot-on IPC lost'); });
+      expect(() => h.scope.setFollowUpReplyLive(true)).toThrow('hot-on IPC lost');
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals(liveTurn)).toHaveLength(1);
+
+      h.scope.send.mockClear();
+      h.scope.setFollowUpReplyLive(true);
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)).toEqual([
+        expect.objectContaining({
+          type: 'absorbed_reply', turnId, answer: conclusion,
+          replyUuid: first.replyUuid, antigravityPreservedFinal: true,
+        }),
+      ]);
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals(liveTurn)).toEqual([]);
+    } finally { h.close(); }
+  });
+
+  it('reuses a fresh pending carrier when rebind changes the deferred candidate UUID', () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const h = rig();
+    try {
+      h.scope.replyDeliveryMode = () => 'send';
+      h.scope.lastInitConfig.followUpReply = true;
+      const turnId = 'om_rebind_fresh_pending';
+      const conclusion = '完整结论：重绑前后必须继续使用同一投递载体。';
+      const cleanup = '短收尾附言。';
+      h.queue.mark(turnId, '核验重绑', Date.now());
+      h.append(user('核验重绑'), running, answer(conclusion));
+      h.tick(); vi.advanceTimersByTime(1000); h.tick();
+      const first = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .find((msg: any) => msg.type === 'absorbed_reply');
+      expect(first).toMatchObject({ turnId, answer: conclusion, backgroundProgress: true });
+
+      h.scope.followUpReplyLive = false;
+      const liveTurn = h.queue.peek().find(turn => turn.turnId === turnId)!;
+      h.append(
+        { type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] sender=native/task-watcher content=Task finished\n</SYSTEM_MESSAGE>' },
+        answer(cleanup),
+      );
+      const deferred = [...h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals(liveTurn)];
+      expect(deferred).toHaveLength(1);
+      // Model the authoritative path correction: the same preserved body is
+      // replayed under a new path-qualified UUID while the old POST is pending.
+      h.scope.antigravityBackgroundReplyPreview.clearDeferredPreservedFinals(liveTurn);
+      h.scope.antigravityBackgroundReplyPreview.deferPreservedFinal(liveTurn, {
+        ...deferred[0], uuid: '/brain/rebound/transcript.jsonl:900',
+      });
+
+      // Settle inside the old UUID's 5s in-flight dedup window. This is the one
+      // scheduled settlement opportunity; it must continue the original carrier.
+      vi.advanceTimersByTime(1000);
+      h.scope.screen = '? for shortcuts'; h.scope.newTask = false;
+      h.tick(); h.tick(); h.settle();
+      const frames = h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply');
+      expect(frames).toHaveLength(2);
+      expect(frames[1]).toMatchObject({
+        turnId, answer: conclusion, replyUuid: first.replyUuid, antigravityPreservedFinal: true,
+      });
+      expect(h.scope.antigravityBackgroundReplyPreview.peekDeferredPreservedFinals(liveTurn)).toEqual([]);
+
+      // The turn is already settled; no timer or later ACK may emit a third copy.
+      vi.advanceTimersByTime(10_000);
+      h.settle();
+      expect(h.scope.send.mock.calls.map(([msg]: any[]) => msg)
+        .filter((msg: any) => msg.type === 'absorbed_reply')).toHaveLength(2);
     } finally { h.close(); }
   });
 
