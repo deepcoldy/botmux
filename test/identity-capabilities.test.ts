@@ -910,3 +910,35 @@ describe('unattended turns (scheduled and background)', () => {
     });
   });
 });
+
+describe('multi-binding auto authorization entries (#5323)', () => {
+  afterEach(() => { __setPlatformCredentialDepsForTest(null); bytedcliJwts.clear(); });
+
+  it('offers a local device link for a hosted bot whose own platform is unbound while primary is bound', async () => {
+    const PRIMARY = 'https://platform-primary.example.test';
+    const HOSTED = 'https://platform-hosted.example.test';
+    bytedcliJwts.clear();
+    __setPlatformCredentialDepsForTest({
+      readBinding: (platformUrl?: string) => (
+        platformUrl === undefined
+          ? { platformUrl: PRIMARY, machineToken: 'mt-a', machineId: 'm-primary' }
+          : null
+      ),
+    });
+    const botConfig = {
+      larkAppId: 'cli_bot',
+      larkTransport: { mode: 'hosted', platformUrl: HOSTED },
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['bytecloud'], credentialSource: 'auto',
+      }),
+    } as any;
+
+    const entries = await missingAuthorizationEntries(botConfig, ALICE, { except: 'lark-cli' });
+    const byted = entries.find(e => e.provider === 'bytedcli');
+    expect(byted).toBeDefined();
+    // The bot's own platform B is unbound: fall back to the local device link,
+    // not a platform card addressed to the primary platform A.
+    expect(byted?.platform).toBeUndefined();
+    expect(byted?.url).toContain('cloud.example.test/auth');
+  });
+});

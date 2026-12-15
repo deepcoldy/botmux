@@ -331,7 +331,8 @@ async function publishToolIdentity(
         }, storageModel);
       } catch { clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, storageModel); }
       if (!delegated && senderOpenId && turnId && storageModel === 'proven'
-        && policy.capabilities.has('bytecloud') && localCredentialSourceAllowed(policy, tool)) {
+        && policy.capabilities.has('bytecloud')
+        && localCredentialSourceAllowed(policy, tool, platformBindingUrlForTransport(botConfig.larkTransport))) {
         rememberTransientRefusal({
           source: 'local', botConfig, tool, sessionDataDir, sessionId, senderOpenId, locale, turnId,
           validateBeforeWrite: args.validateBeforeWrite, kind: 'unavailable',
@@ -957,9 +958,14 @@ type RetryableRefusalKind = 'unavailable' | 'not_authorized';
  *  membership, unattended, and delegation denials are deliberately excluded. */
 const LOCAL_ADOPTABLE_BYTEDCLI_REASONS = ['not_authorized', 'provider_unavailable'] as const;
 
-function localCredentialSourceAllowed(policy: IdentityPolicy, tool: TriggerUserAuthTool): boolean {
+function localCredentialSourceAllowed(
+  policy: IdentityPolicy, tool: TriggerUserAuthTool, platformUrl?: string,
+): boolean {
   const source = policy.credentialSources[capabilityOfTool(tool)];
-  return source === 'local' || (source === 'auto' && !platformAuthorizeUrl());
+  // `auto` falls back to a local login only when the EXECUTING bot's selected
+  // platform is unbound. A different (primary) binding must not count for a
+  // hosted bot pointed at another platform.
+  return source === 'local' || (source === 'auto' && !platformAuthorizeUrl(platformUrl));
 }
 
 function stampedOpenIdOf(body: string | undefined): string | undefined {
@@ -1133,8 +1139,9 @@ function policyStillWants(
   const current = policyFromConfig(policy);
   const capability = capabilityOfTool(entry.tool);
   if (!current.capabilities.has(capability)) return undefined;
+  const platformUrl = platformBindingUrlForTransport((fallbackConfig ?? entry.botConfig).larkTransport);
   return entry.source === 'local'
-    ? (localCredentialSourceAllowed(current, entry.tool) ? current : undefined)
+    ? (localCredentialSourceAllowed(current, entry.tool, platformUrl) ? current : undefined)
     : (current.credentialSources[capability] !== 'local' ? current : undefined);
 }
 
@@ -1149,7 +1156,8 @@ function localBytedcliPolicy(
     policy = fallbackConfig.triggerUserAuth;
   }
   const current = policyFromConfig(policy);
-  return current.capabilities.has('bytecloud') && localCredentialSourceAllowed(current, 'bytedcli') ? current : undefined;
+  const platformUrl = platformBindingUrlForTransport(fallbackConfig.larkTransport);
+  return current.capabilities.has('bytecloud') && localCredentialSourceAllowed(current, 'bytedcli', platformUrl) ? current : undefined;
 }
 
 async function runLocalTransientRetry(

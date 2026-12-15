@@ -20,7 +20,7 @@ import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
 import { capabilityOn, credentialSourceOf, TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import type { ToolIdentityOutcome } from './turn-cli-identity.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { platformAuthorizeUrl } from './platform-credential-source.js';
+import { platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
 import { askPlatformToAuthorize } from './platform-authorization-request.js';
 import { userTokenAuthState } from '../utils/user-token.js';
 import * as scheduler from './scheduler.js';
@@ -67,7 +67,7 @@ export type UnattendedProvider = TriggerUserAuthTool | 'meego';
 function platformBacked(botConfig: BotConfig, provider: UnattendedProvider): boolean {
   return provider !== 'meego'
     && credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(provider)) !== 'local'
-    && !!platformAuthorizeUrl();
+    && !!platformAuthorizeUrl(platformBindingUrlForTransport(botConfig.larkTransport));
 }
 
 /**
@@ -94,7 +94,8 @@ async function localLoginState(tool: TriggerUserAuthTool, botConfig: BotConfig, 
 /** Whether the person definitely has no credentials. The platform has no read-only probe, so where credentials can come from it nothing is judged. */
 async function definitelyUnauthorized(tool: TriggerUserAuthTool, botConfig: BotConfig, openId: string): Promise<boolean> {
   const source = credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(tool));
-  if (source === 'platform' || (source === 'auto' && platformAuthorizeUrl())) return false;
+  if (source === 'platform'
+    || (source === 'auto' && platformAuthorizeUrl(platformBindingUrlForTransport(botConfig.larkTransport)))) return false;
   return await localLoginState(tool, botConfig, openId) === 'needs-login';
 }
 
@@ -165,7 +166,7 @@ async function deliverPlatformEntries(args: {
     botConfig: args.botConfig, openId: args.openId, scopes: args.scopes, isCurrent: args.isCurrent,
   });
   if (result.kind === 'legacy') {
-    const url = platformAuthorizeUrl() ?? undefined;
+    const url = platformAuthorizeUrl(platformBindingUrlForTransport(args.botConfig.larkTransport)) ?? undefined;
     return { rest: [...args.entries.filter(e => e.platform).map(({ provider }) => ({ provider, url })), ...rest], platform: 'none' };
   }
   if (result.kind === 'sent' || result.kind === 'ready') return { rest, platform: result.kind };
