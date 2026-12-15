@@ -300,7 +300,11 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
   }
   const title = result.kind === 'answered' ? t('card.ask.header.answered', undefined, locale)
     : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
-  return askHeader(title, result.kind === 'answered' ? 'green' : 'grey');
+  // `--timeout-default` without `--title`: the default title, plus the same status tag a titled card gets.
+  const defaultTag = result.kind === 'timedOut' && result.defaultApplied === true
+    ? [{ tag: 'text_tag', text: plain(t('card.ask.header.tag_timed_out_default', undefined, locale)), color: 'neutral' }]
+    : undefined;
+  return askHeader(title, result.kind === 'answered' ? 'green' : 'grey', undefined, defaultTag);
 }
 
 export function pendingHeader(ask: PendingAsk, locale: Locale, presentation: AskPresentation): El {
@@ -499,7 +503,7 @@ export function askActorName(
 
 /** A name or non-Feishu actor id as footer text: never markup, at most 28 characters. */
 export function askActorText(name: string): string {
-  return escapeAnswerText(name.length > 28 ? `${name.slice(0, 28)}…` : name);
+  return escapeAnswerText(name.length > 28 ? `${capChars(name, 28)}…` : name);
 }
 
 /** The display-only Feishu person tag (never notifies, unlike `<at>`). Kept as the fallback

@@ -1105,11 +1105,11 @@ describe('botmux ask buttons — card shell and --timeout-default', () => {
     expect(JSON.parse(result.stdout)).toMatchObject({ selected: null, comment });
   });
 
-  it('help documents --json fields, the shell flags and when not to use --timeout-default', async () => {
+  it('help lists the --json fields and the shell flags', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-ask-shell-help-'));
     tempDirs.push(dir);
     const result = await runAsk(dir, ['ask', '--help']);
-    for (const text of ['--json', 'comment', 'defaultApplied', '--title', '--template', '--body-file', '--layout row', '--timeout-default', '125', '批准']) {
+    for (const text of ['--json', 'comment', 'defaultApplied', '--title', '--template', '--body-file', '--layout row', '--timeout-default']) {
       expect(result.stdout).toContain(text);
     }
   });

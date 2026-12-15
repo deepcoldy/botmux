@@ -17,10 +17,15 @@ import {
   _allAskIds, _resetForTest, getAskSnapshot, registerAsk, registerHostAsk, restorePersistedAsks, setAskPersistStore, setCanTalkChecker,
   setCardDispatcher, submitCustomReply,
 } from '../src/core/ask-broker.js';
-import { createAskPersistStore } from '../src/core/ask-persist-store.js';
+import {
+  ASK_PERSIST_VERSION, ASK_PERSIST_VERSION_WITH_DIFF, ASK_PERSIST_VERSION_WITH_SHELL, askPersistVersionForQuestions, createAskPersistStore,
+} from '../src/core/ask-persist-store.js';
+import {
+  EXPLICIT_RECEIPT_VERSION, EXPLICIT_RECEIPT_VERSION_WITH_DIFF, EXPLICIT_RECEIPT_VERSION_WITH_SHELL, explicitReceiptVersionForInput,
+} from '../src/core/explicit-ask-continuation.js';
 import { isAskResult, type AskQuestion, type AskResult, type CreateAskInput, type PendingAsk } from '../src/core/ask-types.js';
 import { askCardBodyHasControls, buildAskCard, buildPermissionAutoApproveDisabledCard, handleAskCardAction } from '../src/im/lark/ask-card.js';
-import { quickRow, shellSettledFooterLine, submittedByLine } from '../src/im/lark/ask-card-look.js';
+import { askActorText, quickRow, shellSettledFooterLine, submittedByLine } from '../src/im/lark/ask-card-look.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 
 const all = (value: unknown): any[] => value && typeof value === 'object' ? [value, ...Object.values(value).flatMap(all)] : [];
@@ -298,6 +303,57 @@ describe('settled card shell', () => {
     expect(json).toContain(t('card.ask.invalidated_claimant_gone').slice(0, 10));
     expect(json).toContain(t('card.ask.footer.talk_members'));
   });
+
+  it('--timeout-default without --title: the default header title gets the 「按默认处理」 tag', () => {
+    const card = render(ask({ timeoutDefaultKey: 'a' }), defaulted);
+    expect(card.header).toMatchObject({ template: 'grey', title: { content: t('card.ask.header.timed_out') },
+      text_tag_list: tag(t('card.ask.header.tag_timed_out_default'), 'neutral') });
+    // A plain timeout of the same card has no tag.
+    expect(render(ask({ timeoutDefaultKey: 'a' }), plainTimeout).header).not.toHaveProperty('text_tag_list');
+  });
+});
+
+describe('input form with a card shell', () => {
+  const textQuestion = question({ prompt: '补充说明？', options: [], input: { type: 'text' } });
+  const formAsk = (over: Partial<PendingAsk> = {}) => ask({ questions: [textQuestion], ...over });
+  const formOf = (card: any) => card.body.elements.find((e: any) => e.tag === 'form');
+
+  it('pending: the question is bold with --body-file and the footer is the one shell line', () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 15, 14, 0).getTime() });
+    const deadlineAt = new Date(2026, 11, 15, 14, 30).getTime();
+    const card = render(formAsk({ bodyMarkdown: '正文', deadlineAt, createdAt: Date.now() }));
+    expect(all(formOf(card)).some(n => n.content === '**补充说明？**')).toBe(true);
+    const footer = card.body.elements.at(-1);
+    expect(footer.text_size).toBe('notation');
+    expect(footer.content).toBe(`<font color='grey'>${t('card.ask.footer.deadline', { deadline: '14:30' })}</font>`);
+    // Without any shell field the form keeps its regular question and its instruction lines.
+    const plainCard = render(formAsk({ deadlineAt, createdAt: Date.now() }));
+    expect(all(formOf(plainCard)).some(n => n.content === '补充说明？')).toBe(true);
+    expect(plainCard.body.elements.at(-1).content).not.toBe(footer.content);
+  });
+
+  it('settled: bold question, shell footer, no body detail line', () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 15, 9, 5).getTime() });
+    const done: AskResult = { kind: 'answered', answers: [['写好了']], by: 'desktop', comment: null, timedOut: false };
+    const card = render(formAsk({ title: '题', bodyMarkdown: '正文', deadlineAt: Date.now() + 60_000 }), done);
+    expect(all(card).some(n => n.content === '**补充说明？**')).toBe(true);
+    expect(card.body.elements.at(-1).content)
+      .toBe(`<font color='grey'>${t('card.ask.footer.answered_by_at', { by: 'desktop', time: '09:05' })}</font>`);
+    const plainTimeout: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
+    const timedOut = render(formAsk({ title: '题', deadlineAt: Date.now() + 60_000 }), plainTimeout);
+    expect(JSON.stringify(timedOut)).not.toContain('等待已超时，未获得确认。');
+    expect(timedOut.body.elements.at(-1).content).not.toContain('作答不代表具备业务批准权。');
+  });
+});
+
+describe('askActorText', () => {
+  it('cuts a long name on a code point, never leaving half an emoji', () => {
+    const text = askActorText(`${'a'.repeat(27)}😀tail`);
+    expect(text).toBe(`${'a'.repeat(27)}…`);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text)).toBe(false);
+    expect(askActorText(`${'a'.repeat(26)}😀tail`)).toBe(`${'a'.repeat(26)}😀…`);
+    expect(askActorText('短名')).toBe('短名');
+  });
 });
 
 describe('submitted-by and disabled-by footers name the actor', () => {
@@ -408,7 +464,8 @@ describe('broker: --timeout-default', () => {
     void registerHostAsk(input({ originKind: 'host_explicit', requestId: 'restart-1', timeoutMs: 60_000, timeoutDefaultKey: 'b',
       title: '[待确认] 范围', template: 'orange', bodyMarkdown: '正文', layout: 'row' }));
     await vi.waitFor(() => expect(sent?.cardMessageId ?? store.list()[0]?.cardMessageId).toBeDefined());
-    expect(store.list()[0]).toMatchObject({ timeoutDefaultKey: 'b', title: '[待确认] 范围', template: 'orange', bodyMarkdown: '正文', layout: 'row' });
+    expect(store.list()[0]).toMatchObject({ v: ASK_PERSIST_VERSION_WITH_SHELL, timeoutDefaultKey: 'b', title: '[待确认] 范围', template: 'orange',
+      bodyMarkdown: '正文', layout: 'row' });
 
     _resetForTest();
     setAskPersistStore(store);
@@ -420,6 +477,47 @@ describe('broker: --timeout-default', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(getAskSnapshot(askId)?.result).toEqual({ kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true,
       defaultApplied: true, answers: [['b']] });
+  });
+
+  it('picks the persisted and receipt schema version from diff and shell fields', () => {
+    const diff = question({ diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' });
+    const base = input();
+    expect([ASK_PERSIST_VERSION, ASK_PERSIST_VERSION_WITH_DIFF, ASK_PERSIST_VERSION_WITH_SHELL]).toEqual([2, 3, 4]);
+    expect([EXPLICIT_RECEIPT_VERSION, EXPLICIT_RECEIPT_VERSION_WITH_DIFF, EXPLICIT_RECEIPT_VERSION_WITH_SHELL]).toEqual([1, 2, 3]);
+    expect(askPersistVersionForQuestions([question()])).toBe(2);
+    expect(askPersistVersionForQuestions([question()], {})).toBe(2);
+    expect(askPersistVersionForQuestions([diff])).toBe(3);
+    for (const shell of [{ title: '题' }, { template: 'orange' as const }, { bodyMarkdown: '正文' }, { layout: 'row' as const }, { timeoutDefaultKey: 'a' }]) {
+      expect(askPersistVersionForQuestions([question()], shell)).toBe(4);
+      expect(askPersistVersionForQuestions([diff], shell)).toBe(4);
+      expect(explicitReceiptVersionForInput({ ...base, ...shell })).toBe(3);
+      expect(explicitReceiptVersionForInput({ ...base, ...shell, questions: [diff] })).toBe(3);
+    }
+    expect(explicitReceiptVersionForInput(base)).toBe(1);
+    expect(explicitReceiptVersionForInput({ ...base, questions: [diff] })).toBe(2);
+  });
+
+  it('stamps shell records v4 so a build reading only v2/v3 reaps them, while ordinary records stay v2', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ask-shell-version-')); dirs.push(dir);
+    const store = createAskPersistStore(dir);
+    setAskPersistStore(store);
+    void registerHostAsk(input({ originKind: 'host_explicit', requestId: 'shell-v', timeoutMs: 60_000, bodyMarkdown: '正文', timeoutDefaultKey: 'b' }));
+    void registerHostAsk(input({ originKind: 'host_explicit', requestId: 'plain-v', timeoutMs: 60_000 }));
+    await vi.waitFor(() => expect(store.list()).toHaveLength(2));
+    const onDisk = () => readdirSync(dir).filter(name => /^[0-9a-f]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(dir, name), 'utf8')) as { requestId: string; v: number });
+    const shellRecord = onDisk().find(r => r.requestId === 'shell-v')!;
+    expect(shellRecord.v).toBe(4);
+    expect(onDisk().find(r => r.requestId === 'plain-v')!.v).toBe(2);
+    // The restore gate of the build before this change accepts exactly v2 and v3.
+    const olderBuildRestores = (v: number) => v === 2 || v === 3;
+    expect(olderBuildRestores(shellRecord.v)).toBe(false);
+    // The same kind of gate in this build reaps a version it does not know (here a future v5).
+    const file = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.json$/.test(name))
+      .find(name => JSON.parse(readFileSync(join(dir, name), 'utf8')).requestId === 'shell-v')!;
+    writeFileSync(join(dir, file), JSON.stringify({ ...shellRecord, v: 5 }));
+    expect(store.list().map(r => r.requestId)).toEqual(['plain-v']);
+    expect(readdirSync(dir)).not.toContain(file);
   });
 
   it('a persisted record whose question lost its options falls back to a plain timeout instead of throwing', async () => {

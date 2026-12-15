@@ -1019,7 +1019,8 @@ function renderAskCardWithCap(
     descriptionsTruncated = body.descriptionsTruncated;
   } else if (presentation === 'input_form') {
     const capped = { ...ask, questions: ask.questions.map(q => ({ ...q, prompt: capPrompt(q.prompt, promptCap, locale) })) };
-    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap), { mention, descriptionCap, density });
+    const body = renderAskFormBody(capped, locale, result, Math.min(300, promptCap),
+      { mention, descriptionCap, density, boldQuestion, shell });
     header = result ? settledHeader(ask, result, locale) : pendingHeader(ask, locale, presentation);
     elements.push(...body.elements);
     descriptionsTruncated = body.descriptionsTruncated;

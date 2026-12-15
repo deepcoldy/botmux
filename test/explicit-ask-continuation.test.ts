@@ -1,5 +1,5 @@
 import { validateTriggerRequest } from '../src/services/trigger-types.js';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -73,6 +73,39 @@ describe('explicit Ask durable continuation', () => {
     // This build still reads both versions through the strict identity reader.
     expect(readExplicitAskReceipt(fixture.deps.dir, diffInput)?.version).toBe(2);
     expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
+  });
+
+  it('versions shell receipts at 3 so an older sweep cannot re-register them without the body and default', async () => {
+    const fixture = setup();
+    const shellInput = { ...input, requestId: 'shell-receipt', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' };
+    const diffShellInput = { ...shellInput, requestId: 'diff-shell-receipt',
+      questions: [{ ...input.questions[0]!, diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' }] };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(shellInput);
+    await manager.wait(diffShellInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    expect(receipts.find(r => r.input.requestId === 'shell-receipt')?.version).toBe(3);
+    expect(receipts.find(r => r.input.requestId === 'diff-shell-receipt')?.version).toBe(3);
+    expect(receipts.find(r => r.input.requestId === 'request')?.version).toBe(1);
+    // The sweep and reader of the build before this change accept exactly versions 1 and 2.
+    const olderBuildReads = (version: number) => version === 1 || version === 2;
+    expect(receipts.filter(r => r.input.requestId !== 'request').some(r => olderBuildReads(r.version))).toBe(false);
+    // This build reads all of them back through the strict identity reader.
+    expect(readExplicitAskReceipt(fixture.deps.dir, shellInput)).toMatchObject({ version: 3, input: { bodyMarkdown: '正文', timeoutDefaultKey: 'yes' } });
+    expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
+  });
+
+  it('a receipt version this build does not know is refused by the reader', async () => {
+    const fixture = setup();
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(input);
+    const file = readdirSync(fixture.deps.dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))!;
+    const receipt = JSON.parse(readFileSync(join(fixture.deps.dir, file), 'utf8'));
+    writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: 4 }));
+    expect(() => readExplicitAskReceipt(fixture.deps.dir, input)).toThrow('Invalid explicit Ask receipt identity');
   });
 
   it('recovers the first answer after strict retirement failure and a lost original caller', async () => {
@@ -781,7 +814,7 @@ describe('explicit Ask durable continuation', () => {
     expect(request.options!.allowChatMessages).toBe(chatType === 'group');
     expect(request.options!.steer).toBeUndefined();
     expect(request.instruction).toContain('solution revision');
-    expect(request.instruction).toContain('timeout or invalidation is not approval');
+    expect(request.instruction).toContain('timeout or invalidation is not human approval');
   });
 
   it('normal acknowledged result never dispatches; duplicate request returns same result', async () => {

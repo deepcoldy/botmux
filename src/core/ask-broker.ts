@@ -867,7 +867,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
   const persisted: PersistedAsk = {
-    v: askPersistVersionForQuestions(ask.questions),
+    v: askPersistVersionForQuestions(ask.questions, ask),
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
