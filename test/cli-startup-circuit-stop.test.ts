@@ -205,6 +205,7 @@ describe('startup circuit stops the exact failed input batch', () => {
     // retry stop in this generation or roll back the commit-unknown claim.
     for (const turnId of ['first', 'second', 'third']) {
       expect(h.scope.emittedTurnTerminals.statusOf('startup-test', turnId)).toBe('failed');
+      expect(h.scope.emittedTurnTerminals.retryPayload('startup-test', turnId, undefined, 'failed')).toBeUndefined();
     }
     expect(h.scope.inflightInputs.takeCarryOver()).toEqual([]);
     expect(h.scope.inflightInputs.takeStartedCarryOver()).toEqual([]);

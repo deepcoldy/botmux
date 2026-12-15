@@ -88,6 +88,11 @@ function harness(
   // real stop gate stays inert because no failed-turn rewind is modelled here.
   state.stopHeldFailedTurnRewind = loadWorkerFunction('stopHeldFailedTurnRewind', state);
   state.discardScheduledBacklogForStop = loadWorkerFunction('discardScheduledBacklogForStop', state);
+  // retireDoubaoBridgeTurnOnInterrupt now drops through the shared durable
+  // wrapper; that wrapper lives outside the extracted term-action slice, so the
+  // bespoke with(state) factory cannot see it. Wire the real one; without a
+  // journal path in this fixture its checkpoints are no-ops.
+  state.dropStructuredPendingTurn = loadWorkerFunction('dropStructuredPendingTurn', state);
   const factory = new Function('state', `with (state) { ${slice}; return { handleTermAction }; }`);
   const handler = factory(state) as { handleTermAction: (key: string) => Promise<void> };
   return {
