@@ -114,7 +114,10 @@ describe('controlled failed-turn recovery', () => {
         expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds,
           expect.objectContaining({ content: 'exact daemon-prepared input' }), expect.any(String),
           expect.objectContaining({ atMostOnce: true,
-            trustedCaller: { requestLarkAppId: 'cli_app', source: 'failed_turn_recovery' } }));
+            trustedCaller: {
+              requestLarkAppId: 'cli_app', source: 'failed_turn_recovery',
+              ...(turnId.startsWith('om_') ? { failedTurnOrigin: { messageId: turnId, chatId: 'oc_chat' } } : {}),
+            } }));
         expect(permissions.canTalk).not.toHaveBeenCalled();
         expect(failedTurnCaller(ds, ds.activeInteractiveTurn.turnId)).toBeUndefined();
       });

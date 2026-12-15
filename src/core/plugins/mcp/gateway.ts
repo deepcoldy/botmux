@@ -771,6 +771,9 @@ export class PluginMcpGateway {
       // HTTP-transport MCP server, and widening what they carry widens what an
       // unrelated (possibly remote) plugin learns about the caller.
       ...(caller?.source ? { source: caller.source } : {}),
+      ...(caller?.source === 'failed_turn_recovery' && caller.failedTurnOrigin
+        && (!identity?.identityTurnId || identity.identityTurnId === identity.turnId)
+        ? { failedTurnOrigin: { messageId: caller.failedTurnOrigin.messageId, chatId: caller.failedTurnOrigin.chatId } } : {}),
       ...(caller?.taskId ? { taskId: caller.taskId } : {}),
       // Whether a human or a bot opened this turn. Same local-only rule as the
       // two fields above: a plugin that maps the caller onto real access needs

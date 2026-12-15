@@ -93,6 +93,8 @@ export interface TrustedCaller {
    *  "someone's scheduled task is running" (audit trails, approval gates) read
    *  this instead of inferring it. */
   source?: 'schedule_creator' | 'failed_turn_recovery';
+  /** Native capacity replay's original IM source, for local domain checks only. */
+  failedTurnOrigin?: { messageId: string; chatId: string };
   /** Scheduled task id — set only alongside `source: 'schedule_creator'`. */
   taskId?: string;
   /** Type of the sender whose message opened this turn. Absent when no inbound

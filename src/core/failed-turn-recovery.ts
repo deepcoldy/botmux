@@ -635,6 +635,10 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         const recoveredCaller: TrustedCaller = caller ? { ...caller,
           source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' }
           : { requestLarkAppId: ds.larkAppId, source: 'failed_turn_recovery' };
+        if (replay && recoveredCaller.source === 'failed_turn_recovery'
+            && /^om_[A-Za-z0-9_-]{1,150}$/.test(transaction.originalTurnId)) {
+          recoveredCaller.failedTurnOrigin = { messageId: transaction.originalTurnId, chatId: replay.chatId };
+        }
         recoveryOutcomeStore().target(outcome.id, target.session.sessionId);
         target.session.failedTurnRecovery = { resultId: outcome.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
           originalTurnId: transaction.originalTurnId, turnId, caller: caller ? { ...caller } : recoveredCaller,
