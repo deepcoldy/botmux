@@ -607,6 +607,28 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     }
   });
 
+  it('续轮按 init 冻结的 custom XDG 回 send，即使 live 环境已恢复默认挂载', () => {
+    replyDeliveryMock.mockReturnValue('transcript');
+    getBotMock.mockReturnValue({
+      config: {
+        larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'opencode', sandbox: 'oncall',
+        env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` },
+      },
+    });
+    mockLiveWorker({
+      cliId: 'opencode', sandbox: 'oncall',
+      env: { XDG_DATA_HOME: '/custom/data' }, envUnset: [],
+    });
+    try {
+      const result = buildFollowUpCliInput('继续', SESSION_ID, followUpOpts({
+        cliId: 'opencode', whiteboardId: undefined, sessionBackendType: undefined,
+      }));
+      expect(result.content).toContain('<botmux_reminder>');
+    } finally {
+      replyDeliveryMock.mockReturnValue('send');
+    }
+  });
+
   it('未显式配置 + claude-code：缺省 send，与显式 send 的 PTY 相同且 reminder 进 sidecar', () => {
     replyDeliveryMock.mockReturnValue('send');
     let explicit: string;

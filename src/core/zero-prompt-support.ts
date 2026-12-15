@@ -119,6 +119,52 @@ export function supportsZeroPromptInjection(cliId: string | undefined, opts?: Ze
  *  time: "Export named 'resolveReplyDelivery' not found"). */
 export interface TranscriptDeliveryCapabilityOpts {
   sandbox?: ZeroPromptSandboxValue;
+  /** Effective CLI-child XDG plus the HOST HOME used for oncall mount aliases. */
+  xdgDataHome?: string;
+  homeDir?: string;
+}
+
+export interface OpenCodeTranscriptEnvOverrides {
+  env?: Record<string, string>;
+  envUnset?: readonly string[];
+}
+
+/** Resolve only the two values that decide whether OpenCode's host-side bridge
+ * and its oncall authPaths still name the same data root. Set wins over unset,
+ * matching session-env normalization; no other bot environment is consulted. */
+export function openCodeTranscriptEnvironment(
+  base: Record<string, string | undefined>,
+  overrides?: OpenCodeTranscriptEnvOverrides,
+): Pick<TranscriptDeliveryCapabilityOpts, 'xdgDataHome' | 'homeDir'> {
+  const readXdg = (): string | undefined => {
+    if (overrides?.env && Object.prototype.hasOwnProperty.call(overrides.env, 'XDG_DATA_HOME')) return overrides.env.XDG_DATA_HOME;
+    if (overrides?.envUnset?.includes('XDG_DATA_HOME')) return undefined;
+    return base.XDG_DATA_HOME;
+  };
+  // oncall replaces the child HOME with the canonical HOST home. A configured
+  // HOME=/other plus matching XDG=/other/.local/share is therefore NOT the
+  // adapter's declared ~/.local/share mount; only the host base HOME is a valid
+  // lexical alias here. Unknown symlink aliases conservatively fall back to send.
+  return { xdgDataHome: readXdg(), homeDir: base.HOME };
+}
+
+function oncallOpenCodeDataRootIsHostMounted(
+  cliId: string,
+  opts?: TranscriptDeliveryCapabilityOpts,
+): boolean {
+  if (cliId !== 'opencode' && cliId !== 'opencode2') return true;
+  const normalize = (value: string | undefined): string | undefined => {
+    const trimmed = value?.trim();
+    return trimmed ? trimmed.replace(/\/+$/, '') || '/' : trimmed;
+  };
+  const xdg = normalize(opts?.xdgDataHome);
+  if (!xdg) return true;
+  const normalizedHome = normalize(opts?.homeDir);
+  const home = normalizedHome === '/' ? '' : normalizedHome;
+  // These are lexical aliases of the adapter's declared ~/.local/share mount.
+  // Any other XDG root is a different host path: fail closed rather than tell
+  // the model not to send while the bridge polls a host file the CLI never wrote.
+  return xdg === '~/.local/share' || (home !== undefined && xdg === `${home}/.local/share`);
 }
 
 /** Whether `replyDelivery: transcript` works for this CLI under its sandbox
@@ -144,6 +190,8 @@ export function supportsTranscriptReplyDeliveryForBot(
   if (!supportsTranscriptReplyDelivery(cliId)) return false;
   if (isScratchSandbox(opts) && !SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) return false;
   if ((opts?.sandbox === true || opts?.sandbox === 'oncall') && !ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) return false;
+  if ((opts?.sandbox === true || opts?.sandbox === 'oncall')
+    && !oncallOpenCodeDataRootIsHostMounted(cliId!, opts)) return false;
   return true;
 }
 
@@ -156,7 +204,7 @@ export function supportsTranscriptReplyDeliveryForBot(
  * into the sandbox's private tmpfs. An allowlist makes a newly added transcript
  * CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode2',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode', 'opencode2',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only
