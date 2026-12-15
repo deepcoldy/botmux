@@ -129,6 +129,24 @@ it('binds a fresh opening only to a unique new session with the full prompt', ()
   }
 });
 
+it('counts distinct sessions, not text parts, when one opening message has several matches', () => {
+  const db = openDb();
+  const prompt = 'multi part prompt';
+  try {
+    seedSession(db, { id: 'ses_multi', timeUpdated: 301 });
+    const mid = 'msg_multi_1';
+    db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?,?,?,?)')
+      .run(mid, 'ses_multi', 301, JSON.stringify({ role: 'user' }));
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('prt_multi_1', mid, 'ses_multi', 301, JSON.stringify({ type: 'text', text: prompt }));
+    db.prepare('INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?,?,?,?,?)')
+      .run('prt_multi_2', mid, 'ses_multi', 301, JSON.stringify({ type: 'text', text: prompt }));
+    expect(findOpenCodeOpeningSession(300, prompt, tmpRoot)).toBe('ses_multi');
+  } finally {
+    db.close();
+  }
+});
+
 describe('opencode buildArgs resume', () => {
   it('falls back to the <session_id> text lookup when no cliSessionId persisted', () => {
     const db = openDb();

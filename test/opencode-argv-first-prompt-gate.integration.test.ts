@@ -75,6 +75,23 @@ async function delay(ms: number): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
 
+// Bun's test runner has no vitest `expect.poll` (the bun selector guard forbids
+// it in any test file); poll with the same short cadence and assert afterwards.
+async function waitFor<T>(read: () => T, predicate: (value: T) => boolean, timeoutMs: number, label: string): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let value = read();
+  while (!predicate(value)) {
+    if (Date.now() >= deadline) {
+      let snapshot = 'unserializable';
+      try { snapshot = JSON.stringify(value); } catch { /* keep default */ }
+      throw new Error(`timed out waiting for ${label}; last=${snapshot}`);
+    }
+    await delay(POLL_MS);
+    value = read();
+  }
+  return value;
+}
+
 // Minimal opencode v1 schema subset that detectNewSubmit / snapPartBaseline use.
 function createOpenCodeDb(dbPath: string): void {
   mkdirSync(join(dbPath, '..'), { recursive: true });
@@ -236,8 +253,12 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     if (scenario === 'interrupted') {
       await delay(450);
       child.send({ type: 'interrupt_turn', turnId: 'om_turn', requestId: 'stop' } satisfies DaemonToWorker);
-      await expect.poll(() => messages.find(m => m.type === 'turn_interrupt_result'), { timeout: 5_000 })
-        .toMatchObject({ delivered: true });
+      const interruptResult = await waitFor(
+        () => messages.find(m => m.type === 'turn_interrupt_result'),
+        m => m?.type === 'turn_interrupt_result',
+        5_000, 'turn_interrupt_result',
+      );
+      expect(interruptResult).toMatchObject({ delivered: true });
     }
     if (scenario === 'slow' || scenario === 'unmatched') {
       // Another process submitted a prefix while this CLI was still installing plugins.
@@ -256,8 +277,14 @@ describe('OpenCode argv-baked first prompt start gate', () => {
         await delay(4_200);
         expect(messages.some(m => m.type === 'turn_input_superseded' || m.type === 'turn_terminal')).toBe(false);
       } else {
-        await expect.poll(() => messages.filter(m => m.type === 'turn_terminal'), { timeout: 10_000 })
-          .toMatchObject([{ turnId: 'om_turn', status: 'ambiguous', errorCode: 'structured_start_timeout' }]);
+        const terminals = await waitFor(
+          () => messages.filter(m => m.type === 'turn_terminal'),
+          list => list.some(m => m.type === 'turn_terminal'
+            && m.turnId === 'om_turn' && m.status === 'ambiguous'
+            && m.errorCode === 'structured_start_timeout'),
+          10_000, 'structured_start_timeout terminal',
+        );
+        expect(terminals).toMatchObject([{ turnId: 'om_turn', status: 'ambiguous', errorCode: 'structured_start_timeout' }]);
       }
       expect(messages.some(m => m.type === 'cli_session_id')).toBe(false);
     }
@@ -297,8 +324,13 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       if (scenario === 'unmatched') expect(messages.filter(m => m.type === 'turn_terminal')).toHaveLength(1);
       return;
     }
-    await expect.poll(() => messages.filter(m => m.type === 'final_output'), { timeout: 8_000 })
-      .toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
+    const finals = await waitFor(
+      () => messages.filter(m => m.type === 'final_output'),
+      list => list.some(m => m.type === 'final_output'
+        && m.turnId === 'om_turn' && m.content === 'stored reply'),
+      8_000, 'final_output stored reply',
+    );
+    expect(finals).toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
 
     if (scenario === 'slow') {
       await delay(1_200);

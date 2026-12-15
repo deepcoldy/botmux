@@ -193,7 +193,10 @@ export function findOpenCodeOpeningSession(baseline: number, content: string, wo
       const text = normaliseText(row.text);
       return text === prompt || (text.startsWith('[Directory Context: ') && text.endsWith('\n' + prompt));
     });
-    return matches.length === 1 ? matches[0].sid : undefined;
+    // Count distinct sessions, not rows: one opening user message can carry
+    // several matching text parts, which must not look like two candidates.
+    const sids = new Set(matches.map(row => row.sid));
+    return sids.size === 1 ? [...sids][0] : undefined;
   }) ?? undefined;
 }
 

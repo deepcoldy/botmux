@@ -49,3 +49,42 @@ it('skips history and compaction, waits for the matching answer and drains it on
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('isolates an unreadable row or part instead of dropping the whole batch', () => {
+  const root = mkdtempSync(join(tmpdir(), 'oc-transcript-corrupt-'));
+  const source = { sessionId: 'ses_corrupt', dbPath: join(root, 'opencode.db') };
+  const db = openDatabaseSyncOrThrow(source.dbPath);
+  try {
+    db.exec(`CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT, session_id TEXT, message_id TEXT, data TEXT);`);
+    const message = db.prepare("INSERT INTO message VALUES (?, 'ses_corrupt', ?, ?)");
+    const part = db.prepare("INSERT INTO part VALUES (?, 'ses_corrupt', ?, ?)");
+    const user = JSON.stringify({ role: 'user' });
+    const answer = { role: 'assistant', parentID: 'u', finish: 'stop', time: { completed: 101 } };
+
+    message.run('u', 100, user);
+    part.run('pu', 'u', JSON.stringify({ type: 'text', text: 'hello' }));
+    message.run('a', 101, JSON.stringify(answer));
+    part.run('pa', 'a', JSON.stringify({ type: 'text', text: 'good answer' }));
+    // A permanently corrupt row after the good final must not discard it.
+    message.run('broken', 102, '{not-json');
+
+    const first = drainOpenCodeSession(source, -1);
+    expect(first.events).toMatchObject([
+      { kind: 'user', sourceMessageId: 'u' },
+      { kind: 'assistant_final', text: 'good answer', terminalStatus: 'completed' },
+    ]);
+
+    // A corrupt part on a later valid answer is skipped while the good part survives.
+    message.run('u2', 110, user);
+    part.run('pu2', 'u2', JSON.stringify({ type: 'text', text: 'again' }));
+    message.run('a2', 111, JSON.stringify({ ...answer, parentID: 'u2' }));
+    part.run('pa2-bad', 'a2', '{broken-part');
+    part.run('pa2-ok', 'a2', JSON.stringify({ type: 'text', text: 'kept' }));
+    const second = drainOpenCodeSession(source, first.newOffset);
+    expect(second.events.at(-1)).toMatchObject({ kind: 'assistant_final', text: 'kept' });
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
