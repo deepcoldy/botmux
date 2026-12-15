@@ -11,6 +11,7 @@ const closeStdinAfterHello = process.argv.includes('--close-stdin-after-hello');
 const readLeaseCapability = process.argv.includes('--read-lease-capability');
 const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
+const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
 const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
@@ -70,6 +71,7 @@ lines.on('line', line => {
       ...(readLeaseCapability ? ['readSessionLease'] : []),
       ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
+      ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
     ];
     send({
@@ -127,6 +129,23 @@ lines.on('line', line => {
         : rev === 2
           ? { kind: 'not_found' }
           : { kind: 'conflict', current: { stateKey: request.input.lease.sessionKey, revision: 9, value: {}, updatedAt: 10 } },
+    });
+    return;
+  }
+  if (request.method === 'readInboxStatus') {
+    const eventId = request.input;
+    send({
+      ...base,
+      type: 'result',
+      result: eventId === 'evt-completed'
+        ? { eventId, state: 'completed', updatedAt: 100, completedAt: 100 }
+        : eventId === 'evt-queued'
+          ? { eventId, state: 'queued', updatedAt: 100 }
+          : eventId === 'evt-claimed'
+            ? { eventId, state: 'claimed', updatedAt: 100 }
+            : eventId === 'evt-mismatched'
+              ? { eventId: 'evt-other', state: 'completed', updatedAt: 100, completedAt: 100 }
+              : null,
     });
     return;
   }

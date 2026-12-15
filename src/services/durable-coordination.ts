@@ -177,6 +177,15 @@ export type InboxClaimMutationResult =
   | { kind: 'applied'; claim?: InboxClaim }
   | { kind: 'stale' };
 
+export type DurableInboxState = 'queued' | 'claimed' | 'completed';
+
+export interface DurableInboxStatus {
+  eventId: string;
+  state: DurableInboxState;
+  updatedAt: number;
+  completedAt?: number;
+}
+
 export const DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND = 'lark-close-command' as const;
 export type DurableOutboxFifoLane = 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND;
 
@@ -481,6 +490,13 @@ export interface DurableInboxStore {
    *  or `undefined` when there is no such row. Optional: a store without it
    *  leaves every row that needs it a barrier. */
   readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null } | undefined>;
+  /**
+   * Optional read-only status probe for an Inbox row, used by admission-evidence
+   * TTL GC to verify that the corresponding Inbox event is terminal (`completed`)
+   * before pruning its auxiliary evidence record. Returns `undefined` when no
+   * Inbox row exists for `eventId`.
+   */
+  readInboxStatus?(eventId: string): Promise<DurableInboxStatus | undefined>;
 }
 
 export interface DurableFencedInboxStore extends DurableInboxStore {

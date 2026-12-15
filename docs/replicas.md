@@ -187,7 +187,7 @@ readinessProbe:
   - **CLI 用法与前提**：在已配置 `BOTMUX_COORDINATION_MODE=primary` 与 `BOTMUX_COORDINATION_PROVIDER_BIN` 的可信宿主 shell 中执行 `botmux token create --name <名称> [--scopes ...] [--ttl ...]` / `list` / `revoke <tokenId>`，直接读写集群持久存储并在 `revoke` 时广播集群撤销墓碑（若仅撤销成功但跨副本广播失败，可幂等重试 `botmux token revoke <tokenId>` 或在设置页点「重试同步」）。
   - **滚动升级迁移**：首次切入 `primary` 时自动将本机 `.api-tokens.json` 中尚未迁入的 token 迁移至持久存储，并通过永久 `seen` 台账记录历史 ID，避免已吊销/损坏行被 30 天保留 GC 清理后再次重启时复活旧凭据（详见 [`2026-12-08-durable-api-tokens.md`](design/2026-12-08-durable-api-tokens.md)）。
 - **Webhook 跨副本持久化幂等**：携带幂等键的 Webhook 请求在副本间共享 `in_flight / settled / released` 状态，避免重试落到另一副本导致重复触发（见 [`2026-12-05-durable-webhook-idempotency.md`](design/2026-12-05-durable-webhook-idempotency.md)）。
-- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Scoped API Token（吊销或过期记录保留 30 天）、Webhook 幂等与副本池历史记录；活跃记录严格保留，损坏记录（含损坏的 API Token 行）保留 24 小时取证窗口（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
+- **持久化辅助状态统一保留 GC**：后台由集群租约互斥执行，按公平预算与游标续扫清理过期终端路由、Peer 端点、Trigger 会话归属、Dashboard 会话、Scoped API Token（吊销或过期记录保留 30 天）、Webhook 幂等、Inbox 准入证据（`auxiliary::inbox-worker-accepted::`，按 7 天 TTL 且仅在对应 Inbox 行已 `completed` 并过完结宽限期后 fail-closed 清扫）与副本池历史记录；活跃记录严格保留，损坏记录（含损坏的 API Token 行）保留 24 小时取证窗口，损坏/未知状态的 Inbox 准入证据行永不误删（见 [`2026-12-05-durable-auxiliary-gc.md`](design/2026-12-05-durable-auxiliary-gc.md)）。
 - **端到端混沌与交接回归套件**：仓库内置 `test/durable-cluster-chaos.test.ts`，在单进程内确定性覆盖多副本认领、排空交接、崩溃恢复、定时防重、观测指标与 GC 闭环，可通过 `bun test test/durable-cluster-chaos.test.ts` 或 `bun run vitest run test/durable-cluster-chaos.test.ts` 运行。
 
 ## 跨副本 Trigger 转发（可选）
