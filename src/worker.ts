@@ -23252,9 +23252,10 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           mergedTurnMeta,
         );
       } catch (error) {
-        // Only this bridge loop restores the queue, so only here is the claim
-        // rolled back for a same-turn retry. Direct commit-unknown terminal
-        // paths deliberately retain their claim for daemon reconciliation.
+        // The bridge loop restores the queue for a same-turn retry. Direct send
+        // failures release their exact claim inside emitTurnTerminal; this outer
+        // status-guarded release also covers pre-send failures and is idempotent
+        // when the inner release already ran.
         const contractOutcome = contractTerminalStatus(terminalStatus, terminalErrorCode);
         const dedupStatus = contractOutcome === 'reconciling' ? 'ambiguous'
           : contractOutcome === 'succeeded' ? 'completed' : contractOutcome;
@@ -28258,6 +28259,7 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   let fenceCurrentRpcEngine = false;
   const settledByTerminal = new Set<CodexPendingTurn>();
   const displayRetirements: CodexPendingTurn[] = [];
+  let turnsNeedingNotice: CodexPendingTurn[] = [];
   const dropped = pruneExpiredPreStartHeadsAndEmit(
     codexBridgeQueue,
     emitReadyCodexTurns,
@@ -28341,32 +28343,35 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
         }
       }
       retireStructuredTurnAttribution(turns);
+      turnsNeedingNotice = uncollectedTurnsNeedingNotice(turns, {
+        settledByTerminal,
+        // NOTE: the notice suppression intentionally keeps the BROAD activity
+        // selector (progress/auxiliary/any send activity counts as "the turn was
+        // already noticed/answered enough to skip the uncollected warning"). The
+        // stricter final-only/own-thread predicate `structuredTurnHasFinalSendEvidence`
+        // is used only for the new `finalSendDelivered` state-projection gate.
+        hasOwnNotice: turn => structuredTurnsWithSubmitNotice.delete(turn.turnId)
+          || submitFailureChains.has({
+            turnId: turn.turnId,
+            dispatchAttempt: turn.dispatchAttempt,
+            cliGeneration: cliSpawnGeneration,
+          })
+          // A missing transcript head is not an undelivered reply when this exact
+          // input already sent one, including during the adapter's receipt wait.
+          || submitActivityEvidenceSince(inputDeliveryEvidence.writeStartedAtMs({
+            turnId: turn.turnId,
+            dispatchAttempt: turn.dispatchAttempt,
+            cliGeneration: cliSpawnGeneration,
+          }) ?? Date.now(), turn) === 'botmux-send',
+      });
+      // The helper replays buffered successors immediately after this callback.
+      // Notify first: a successor handoff failure must not strand an already
+      // checkpointed expiry without its only user-visible explanation.
+      notifyUncollectedStructuredTurns(turnsNeedingNotice);
     },
   );
   if (dropped.length === 0) return false;
   log(`${source}: expired ${dropped.length} structured head(s) without transcript start (${dropped.map(turn => turn.turnId).join(', ')})`);
-  const turnsNeedingNotice = uncollectedTurnsNeedingNotice(dropped, {
-    settledByTerminal,
-    // NOTE: the notice suppression intentionally keeps the BROAD activity
-    // selector (progress/auxiliary/any send activity counts as "the turn was
-    // already noticed/answered enough to skip the uncollected warning"). The
-    // stricter final-only/own-thread predicate `structuredTurnHasFinalSendEvidence`
-    // is used only for the new `finalSendDelivered` state-projection gate.
-    hasOwnNotice: turn => structuredTurnsWithSubmitNotice.delete(turn.turnId)
-      || submitFailureChains.has({
-        turnId: turn.turnId,
-        dispatchAttempt: turn.dispatchAttempt,
-        cliGeneration: cliSpawnGeneration,
-      })
-      // A missing transcript head is not an undelivered reply when this exact
-      // input already sent one, including during the adapter's receipt wait.
-      || submitActivityEvidenceSince(inputDeliveryEvidence.writeStartedAtMs({
-        turnId: turn.turnId,
-        dispatchAttempt: turn.dispatchAttempt,
-        cliGeneration: cliSpawnGeneration,
-      }) ?? Date.now(), turn) === 'botmux-send',
-  });
-  notifyUncollectedStructuredTurns(turnsNeedingNotice);
   // The notice handler already retires its reply card. Only emit a separate
   // display edge for inputs whose own prior notice suppressed this one.
   for (const turn of displayRetirements) {
@@ -28800,7 +28805,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   }
   checkpointCodexAdoptRecovery();
   checkpointStructuredBridgeRecovery();
-  for (const turn of ready) {
+  let terminalIndex = 0;
+  try {
+  for (let i = 0; i < ready.length; i++) {
+    terminalIndex = i;
+    const turn = ready[i]!;
     if (turn.isScheduled) continue;
     releaseInputDeliveryQuarantineForStructuredTerminal(
       turn.turnId,
@@ -28870,6 +28879,15 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // receipt; delete only the identity-matching entry so a delayed terminal
     // for an older attempt cannot remove a newer attempt's receipt.
     modelRemovalReceipts.delete(modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration));
+  }
+  } catch (error) {
+    // Final output checkpoints run before terminal publication. If a terminal
+    // IPC fails, put the unemitted suffix back and restore its journal owner;
+    // successful predecessors stay settled and are not replayed.
+    codexBridgeQueue.restoreDrained(ready.slice(terminalIndex));
+    checkpointCodexAdoptRecovery();
+    checkpointStructuredBridgeRecovery();
+    throw error;
   }
   retireStructuredTurnAttribution(
     ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), turn]),
@@ -59476,6 +59494,9 @@ function emitTurnTerminal(
     turnExecutionClock.forget(turnId, dispatchAttempt);
     return;
   }
+  const retryTerminal = emittedTurnTerminals.retryPayload?.<Extract<WorkerToDaemon, { type: 'turn_terminal' }>>(
+    sessionId, turnId, dispatchAttempt, dedupStatus,
+  );
   // A fast (<20s) completed turn cancels submitFailureChains above before its
   // deferred recheck ever runs. Probe read-only authoritative proof (full
   // transcript receipt or exact-turn botmux-send marker) now so a completed
@@ -59491,7 +59512,7 @@ function emitTurnTerminal(
   }
   if (status !== 'completed') lastTurnFailureSurfacedAtMs = Date.now();
   traexAutoModelController?.endTurn(turnId);
-  const timing = turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
+  const timing = retryTerminal ? undefined : turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
   const hasOtherQueuedTypeAhead = typeof queuedTypeAheadTurns !== 'undefined'
     && Array.isArray(queuedTypeAheadTurns) && queuedTypeAheadTurns.some(q =>
     q.turnId !== turnId
@@ -59507,12 +59528,6 @@ function emitTurnTerminal(
   if (authorityHeldForBackground) {
     if (typeof writeCliPidMarker === 'function') writeCliPidMarker();
     if (typeof scheduleBackgroundHoldTimer === 'function') scheduleBackgroundHoldTimer();
-  }
-  if (status !== 'completed') {
-    const dropped = dropStructuredPendingTurn(turnId, dispatchAttempt, true);
-    if (dropped) {
-      log(`Structured bridge retired terminal attempt turn=${turnId.slice(0, 12)} attempt=${dispatchAttempt ?? '-'} status=${status}`);
-    }
   }
   if (kimiActivityObserver) drainKimiActivityInto({ turnId, dispatchAttempt });
   if (thinkingTurn?.turnId === turnId && thinkingTurn.dispatchAttempt === dispatchAttempt) {
@@ -59533,10 +59548,10 @@ function emitTurnTerminal(
       ? (backgroundTaskTracker.pending?.() ?? 0)
       : 0;
   if (backgroundTasks > 0) daemonCotHoldMayBeActive = true;
-  const directSubmitId = typeof directSubmitBindingTracker !== 'undefined'
+  const directSubmitId = !retryTerminal && typeof directSubmitBindingTracker !== 'undefined'
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
-  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = {
+  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
     type: 'turn_terminal',
     sessionId,
     turnId,
@@ -59585,14 +59600,37 @@ function emitTurnTerminal(
     && typeof usageLimitTracker.noteTurnSettled === 'function') {
     usageLimitTracker.noteTurnSettled();
   }
+  const retireStructuredTerminal = (): void => {
+    if (status === 'completed') return;
+    const dropped = dropStructuredPendingTurn(turnId, dispatchAttempt, true);
+    if (dropped) {
+      log(`Structured bridge retired terminal attempt turn=${turnId.slice(0, 12)} attempt=${dispatchAttempt ?? '-'} status=${status}`);
+    }
+  };
   const scope = workerSessionEventScope;
   if (continuationFailure && scope) {
     scope.reportContinuationFailure(continuationFailure, () => {
       if (workerSessionEventScope !== scope) return false;
       send(terminal);
+      emittedTurnTerminals.clearRetryPayload?.(sessionId, turnId, dispatchAttempt);
+      retireStructuredTerminal();
       return true;
     });
-  } else send(terminal);
+  } else {
+    try {
+      send(terminal);
+    } catch (error) {
+      // No terminal reached the daemon. Keep both the queue and its journal as
+      // the recovery owner, and roll back only this exact claim so the same
+      // terminal can retry. A newer contradictory claim wins via the status
+      // guard; the bridge loop's outer release is consequently idempotent.
+      emittedTurnTerminals.release(sessionId, turnId, dispatchAttempt, dedupStatus);
+      emittedTurnTerminals.rememberRetryPayload?.(sessionId, turnId, dispatchAttempt, dedupStatus, terminal);
+      throw error;
+    }
+    emittedTurnTerminals.clearRetryPayload?.(sessionId, turnId, dispatchAttempt);
+    retireStructuredTerminal();
+  }
   const parkReceipt = internalParkNativeReceipts.get(internalParkReceiptKey(turnId, dispatchAttempt));
   if (parkReceipt && !codexRpcEngine && !isCodexAppCliId(lastInitConfig?.cliId)
     && workerSessionEventScope?.contextBinding()?.bindingId === parkReceipt.execution.runtimeBindingId
