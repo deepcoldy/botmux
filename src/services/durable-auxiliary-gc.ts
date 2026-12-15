@@ -16,6 +16,11 @@ import {
   durableDashboardSessionOutboxKey,
   parseDurableDashboardSessionRevocationIntent,
 } from './durable-dashboard-session.js';
+import {
+  DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX,
+  DURABLE_INBOX_ADMISSION_EVIDENCE_TTL_MS,
+  parseDurableInboxAdmissionEvidence,
+} from './durable-inbox-admission-evidence.js';
 import { normalizeReplicaId } from './durable-replica-pool.js';
 import {
   durableTerminalRouteSessionKey,
@@ -51,6 +56,8 @@ export const DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS = 24 * 60 * 60_000;
 export const WEBHOOK_IDEMPOTENCY_RETENTION_GRACE_MS = 10 * 60_000;
 export const TRIGGER_SESSION_RETENTION_GRACE_MS = 10 * 60_000;
 export const API_TOKEN_RETENTION_GRACE_MS = API_TOKEN_RETENTION_MS;
+export const INBOX_ADMISSION_EVIDENCE_RETENTION_MS = DURABLE_INBOX_ADMISSION_EVIDENCE_TTL_MS;
+export const INBOX_ADMISSION_EVIDENCE_POST_COMPLETION_GRACE_MS = 10 * 60_000;
 
 export const TERMINAL_ROUTE_GC_PREFIX = 'auxiliary::terminal-route::session::' as const;
 export const PEER_ENDPOINT_GC_PREFIX = 'auxiliary::replica-pool::peer::' as const;
@@ -60,6 +67,7 @@ export const DASHBOARD_SESSION_SID_GC_PREFIX = 'auxiliary::dashboard-session::si
 export const DASHBOARD_SESSION_OUTBOX_GC_PREFIX = DURABLE_DASHBOARD_SESSION_OUTBOX_PREFIX;
 export const WEBHOOK_IDEMPOTENCY_GC_PREFIX = 'auxiliary::webhook-idempotency::' as const;
 export const API_TOKEN_GC_PREFIX = DURABLE_API_TOKEN_PREFIX;
+export const INBOX_ADMISSION_EVIDENCE_GC_PREFIX = DURABLE_INBOX_ADMISSION_EVIDENCE_PREFIX;
 
 export type DeleteAuxiliaryStateFn = (input: {
   lease: SessionLease;
@@ -71,11 +79,27 @@ export interface DurableAuxiliaryGcNamespacePolicy {
   prefix: string;
   retentionGraceMs: number;
   corruptRetentionMs: number;
+  /**
+   * Optional store capability gate. When present and returning `false`, this
+   * namespace is skipped cleanly (retaining all records fail-closed) without
+   * consuming deletion budget or advancing its cursor.
+   */
+  isSupported?: (store: DurableCoordinationStore) => boolean;
   isExpired(
     record: DurableAuxiliaryStateRecord,
     now: number,
     policy: { retentionGraceMs: number; corruptRetentionMs: number },
   ): boolean;
+  /**
+   * Optional async safety predicate run under the per-key lease after
+   * re-reading the latest row and re-checking `isExpired`. Returning
+   * `'retain_live'` or `'retain_unknown'` (or throwing) keeps the row intact.
+   */
+  verifyDeletable?: (input: {
+    store: DurableCoordinationStore;
+    record: DurableAuxiliaryStateRecord;
+    now: number;
+  }) => Promise<'allow' | 'retain_live' | 'retain_unknown'>;
   /**
    * Optional safety step run after the expiry re-check and immediately before
    * deleting a row. If it throws, the deletion is skipped and retried on a later
@@ -382,19 +406,47 @@ function apiTokenExpiry(record: DurableAuxiliaryStateRecord, now: number, graceM
   return false;
 }
 
+/**
+ * Fail-closed retention expiry for inbox admission evidence rows
+ * (`auxiliary::inbox-worker-accepted::`). Requires BOTH the store row's
+ * `updatedAt` and the payload's `acceptedAt`/`startedAt` to be at least `ttlMs`
+ * old. Malformed or key-mismatched rows NEVER expire so `'unknown'` evidence
+ * can never be turned into `'absent'`.
+ */
+function inboxAdmissionEvidenceExpiry(
+  record: DurableAuxiliaryStateRecord,
+  now: number,
+  ttlMs: number,
+): boolean {
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs < 0) return false;
+  const parsed = parseDurableInboxAdmissionEvidence(record);
+  if (!parsed) return false;
+  return now - record.updatedAt >= ttlMs && now - parsed.timestamp >= ttlMs;
+}
+
 export function createDefaultAuxiliaryGcNamespaces(options?: {
   corruptRetentionMs?: number;
   dashboardSessionOutboxRetentionMs?: number;
+  inboxAdmissionEvidenceRetentionMs?: number;
 }): DurableAuxiliaryGcNamespacePolicy[] {
   const corruptRetentionMs = options?.corruptRetentionMs ?? DURABLE_AUXILIARY_GC_CORRUPT_RETENTION_DEFAULT_MS;
   const dashboardSessionOutboxRetentionMs = options?.dashboardSessionOutboxRetentionMs
     ?? DASHBOARD_SESSION_OUTBOX_RETENTION_GRACE_MS;
+  const inboxAdmissionEvidenceRetentionMs = options?.inboxAdmissionEvidenceRetentionMs
+    ?? INBOX_ADMISSION_EVIDENCE_RETENTION_MS;
   if (
     typeof dashboardSessionOutboxRetentionMs !== 'number'
     || !Number.isFinite(dashboardSessionOutboxRetentionMs)
     || dashboardSessionOutboxRetentionMs < 0
   ) {
     throw new Error('dashboardSessionOutboxRetentionMs must be a non-negative finite number');
+  }
+  if (
+    typeof inboxAdmissionEvidenceRetentionMs !== 'number'
+    || !Number.isFinite(inboxAdmissionEvidenceRetentionMs)
+    || inboxAdmissionEvidenceRetentionMs < 0
+  ) {
+    throw new Error('inboxAdmissionEvidenceRetentionMs must be a non-negative finite number');
   }
   return [
     {
@@ -459,6 +511,32 @@ export function createDefaultAuxiliaryGcNamespaces(options?: {
       beforeDelete: async ({ store, record, ownerId }) => {
         const tokenId = record.stateKey.slice(API_TOKEN_GC_PREFIX.length);
         await ensureApiTokenSeenEvidence(store, tokenId, `aux-gc-seen:${ownerId}`);
+      },
+    },
+    {
+      name: 'inbox-admission-evidence',
+      prefix: INBOX_ADMISSION_EVIDENCE_GC_PREFIX,
+      retentionGraceMs: inboxAdmissionEvidenceRetentionMs,
+      corruptRetentionMs,
+      isSupported: store => typeof store.readInboxStatus === 'function',
+      isExpired: (rec, now, policy) => inboxAdmissionEvidenceExpiry(rec, now, policy.retentionGraceMs),
+      verifyDeletable: async ({ store, record, now }) => {
+        if (typeof store.readInboxStatus !== 'function') return 'retain_unknown';
+        const parsed = parseDurableInboxAdmissionEvidence(record);
+        if (!parsed) return 'retain_unknown';
+        const status = await store.readInboxStatus(parsed.eventId);
+        if (!status) return 'retain_unknown';
+        if (status.state !== 'completed') return 'retain_live';
+        // Guard the exhaustClaim window between completeInboxClaim() and
+        // readWorkerAccepted(): retain freshly completed rows for a bounded
+        // post-completion grace (capped by the configured retention TTL).
+        const terminalAt = status.completedAt ?? status.updatedAt;
+        const postCompletionGraceMs = Math.min(
+          inboxAdmissionEvidenceRetentionMs,
+          INBOX_ADMISSION_EVIDENCE_POST_COMPLETION_GRACE_MS,
+        );
+        if (now - terminalAt < postCompletionGraceMs) return 'retain_live';
+        return 'allow';
       },
     },
   ];
@@ -699,6 +777,9 @@ export function createDurableAuxiliaryGc(input: {
           skippedOccupied: 0,
         };
         byNamespace[ns.name] = stats;
+        if (ns.isSupported && !ns.isSupported(input.store)) {
+          continue;
+        }
 
         let nsAttempted = 0;
         // Resume from this namespace's persisted high-water mark. Checkpoint
@@ -779,6 +860,27 @@ export function createDurableAuxiliaryGc(input: {
                 continue;
               }
               if (!(await ensureGcLease())) break;
+              if (ns.verifyDeletable) {
+                let verdict: 'allow' | 'retain_live' | 'retain_unknown';
+                try {
+                  verdict = await ns.verifyDeletable({ store: input.store, record: latest, now: now() });
+                } catch (verifyError) {
+                  input.onWarn?.(`gc verifyDeletable failed for ${latest.stateKey}: ${verifyError instanceof Error ? verifyError.message : String(verifyError)}`);
+                  verdict = 'retain_unknown';
+                }
+                if (!(await ensureGcLease())) break;
+                if (verdict !== 'allow') {
+                  if (verdict === 'retain_live') {
+                    stats.skippedLive += 1;
+                    totalSkippedLive += 1;
+                  } else {
+                    stats.skippedConflict += 1;
+                    totalSkippedConflict += 1;
+                  }
+                  lastHandledKey = rec.stateKey;
+                  continue;
+                }
+              }
               if (ns.beforeDelete) {
                 try {
                   await ns.beforeDelete({ store: input.store, record: latest, ownerId });
@@ -792,11 +894,21 @@ export function createDurableAuxiliaryGc(input: {
                   lastHandledKey = rec.stateKey;
                   continue;
                 }
+                if (!(await ensureGcLease())) break;
               }
-              const delRes = await deleteAuxiliaryState.call(input.store, {
-                lease: keyLease.lease,
-                expectedRevision: latest.revision,
-              });
+              let delRes: { kind: string };
+              try {
+                delRes = await deleteAuxiliaryState.call(input.store, {
+                  lease: keyLease.lease,
+                  expectedRevision: latest.revision,
+                });
+              } catch (deleteError) {
+                input.onWarn?.(`gc deleteAuxiliaryState failed for ${latest.stateKey}: ${deleteError instanceof Error ? deleteError.message : String(deleteError)}`);
+                stats.skippedConflict += 1;
+                totalSkippedConflict += 1;
+                lastHandledKey = rec.stateKey;
+                continue;
+              }
               if (delRes.kind === 'deleted') {
                 stats.deleted += 1;
                 totalDeleted += 1;

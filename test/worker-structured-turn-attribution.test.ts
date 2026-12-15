@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { readBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -221,12 +223,13 @@ describe('structured turn send attribution retirement', () => {
   });
 });
 
-describe('structured bridge terminal: the provider error summary goes with a failed turn', () => {
-  function emitOne(turn: CodexPendingTurn, overrides: Record<string, unknown> = {}) {
+describe('structured bridge terminal delivery', () => {
+  function emitOne(turn: CodexPendingTurn | CodexBridgeQueue, overrides: Record<string, unknown> = {}) {
     const scope: Record<string, any> = {
       sessionId: 'sid', universalOutputHandoff: false,
       bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
-      codexBridgeQueue: { drainEmittable: () => [turn], peek: () => [], restoreDrained: vi.fn() },
+      codexBridgeQueue: turn instanceof CodexBridgeQueue ? turn
+        : { drainEmittable: () => [turn], peek: () => [], restoreDrained: vi.fn() },
       checkpointCodexAdoptRecovery: vi.fn(), checkpointStructuredBridgeRecovery: vi.fn(),
       recoverTraexQuotaTurn: () => false,
       armPostTerminalInputFence: vi.fn(), lastInitConfig: { adoptMode: false },
@@ -245,6 +248,40 @@ describe('structured bridge terminal: the provider error summary goes with a fai
     loadWorkerFunction('emitReadyCodexTurns', scope)();
     return scope.emitTurnTerminal.mock.calls as unknown[][];
   }
+
+  it('keeps the structured mark through a failed v2 handoff and clears it only after retry succeeds', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'structured-handoff-'));
+    try {
+      const path = join(dir, 'sid.json.structured');
+      const queue = new CodexBridgeQueue(() => 1_000);
+      const checkpoint = () => checkpointCodexAdoptTurns(path, join(dir, 'transcript.jsonl'), queue);
+      const persistedIds = () => readBridgeTurnJournal(path).map(entry => entry.turnId);
+      queue.mark('om_final', 'question', 1_000);
+      checkpoint();
+      queue.ingest([
+        { uuid: 'u', kind: 'user', text: 'question', timestampMs: 1_001 },
+        { uuid: 'a', kind: 'assistant_final', text: 'answer', timestampMs: 1_002 },
+      ]);
+      const send = vi.fn((message: unknown) => {
+        expect(message).toMatchObject({ type: 'final_output', turnId: 'om_final', content: 'answer' });
+        expect(persistedIds()).toEqual(['om_final']);
+        if (send.mock.calls.length === 1) throw new Error('handoff failed');
+      });
+      const emit = () => emitOne(queue, {
+        lastInitConfig: { finalOutputHandoff: { version: 2 } }, universalOutputHandoff: {},
+        checkpointStructuredBridgeRecovery: checkpoint,
+        send, structuredFallbackKind: () => 'final', shouldSuppressStructuredFallback: () => false,
+        bridgePostText: (text: string) => text, deliveredFinalFailureNoticeSuppressed: () => false,
+      });
+      expect(emit).toThrow('handoff failed');
+      expect(queue.peek()).toMatchObject([{ turnId: 'om_final', finalText: 'answer' }]);
+      expect(persistedIds()).toEqual(['om_final']);
+      emit();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(queue.peek()).toEqual([]);
+      expect(persistedIds()).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 
   it('hands an admitted native answer to the durable path even when the legacy marker gate would suppress it', () => {
     const send = vi.fn();

@@ -1724,12 +1724,12 @@ describe('EXISTING_SESSION_ONLY_DAEMON_COMMANDS set', () => {
 });
 
 describe('/project status', () => {
-  it('shows the project title without the trailing task marker', async () => {
+  it.each(['终态刷新修复', '终'.repeat(41)])('群回复隐藏完整或截断的尾部任务标记，正文样例 %#', async body => {
     vi.mocked(getBot).mockImplementation(((id?: string) => ({ ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'] })) as any);
     vi.mocked(runProjectGroupSlashCommand).mockResolvedValueOnce({
       kind: 'status',
       config: { mode: 'project', coordinatorAppId: LARK_APP_ID, workerAppIds: [] },
-      project: { title: '终态刷新修复 [task:0917f0d4099c854321c8aca3f1459c31]', phase: 'executing' },
+      project: { title: (body + ' [task:0917f0d4099c854321c8aca3f1459c31]').slice(0, 80), phase: 'executing' },
     } as any);
     const deps = makeDeps();
     try {
@@ -1738,7 +1738,7 @@ describe('/project status', () => {
       vi.mocked(getBot).mockImplementation(defaultGetBot as any);
     }
     const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
-    expect(reply).toContain('终态刷新修复 · executing');
+    expect(reply).toContain(body + ' · executing');
     expect(reply).not.toContain('[task:');
   });
 });
@@ -9169,6 +9169,13 @@ describe('handleCommand', () => {
         pendingFollowUps: ['对了顺手看下 CI', '别忘了更新 changelog'],
       });
       const deps = makeDeps(ds);
+      // The real builder attaches displayText for freeloop from the joined raw
+      // texts (covered behaviourally in freeloop-display.test.ts); simulate that
+      // payload here so the staging copy into pendingFollowUpInput is pinned.
+      vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
+        content: 'WRAPPED:',
+        displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',
+      } as any);
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo'), deps, LARK_APP_ID);
 
@@ -9183,6 +9190,7 @@ describe('handleCommand', () => {
       expect(ds.pendingFollowUpInput).toEqual({
         userPrompt: '对了顺手看下 CI\n\n别忘了更新 changelog',
         cliInput: 'WRAPPED:',
+        displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',
         codexAppInputGateFrozen: true,
       });
       expect(ds.pendingRawInput).toBe('/goal 发布 onboarding');

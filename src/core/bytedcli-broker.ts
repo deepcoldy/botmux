@@ -16,7 +16,7 @@ import type { DaemonSession } from './types.js';
 import type { BytedcliAuthorityResult, BytedcliAuthorityRequestContext } from './bytedcli-broker-authority.js';
 import { resolveBytedcliAuthority } from './bytedcli-broker-authority.js';
 import { BytedcliExecutor, type BytedcliExecutionRequest } from './bytedcli-executor.js';
-import { createBytedcliHostCredentialResolver } from './bytedcli-broker-credentials.js';
+import { createBytedcliHostCredentialResolver, type BytedcliHostCredentialOptions } from './bytedcli-broker-credentials.js';
 import { BytedcliBrokerAudit, ensureBytedcliPrivateDirectory } from './bytedcli-broker-audit.js';
 import { BytedcliBrokerError, discoverBytedcliTrustedCli, reuseBytedcliTrustedCli, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
 import { bytedcliContainmentAvailable, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
@@ -249,6 +249,7 @@ import { freezeBytedcliHostLayout, type BytedcliHostLayout } from './bytedcli-ho
 /** The caller supplies only frozen daemon host dependencies. Task4 uses the
  * exact protectedRoots of this same layout when it compiles worker isolation. */
 export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-broker-authority.js').BytedcliAuthorityDependencies,'contains'>
+  & Pick<BytedcliHostCredentialOptions,'botConfig'>
   & Pick<BytedcliBrokerDependencies,'requestActorAuthorization'>,
   layout:BytedcliHostLayout=freezeBytedcliHostLayout()):BytedcliBroker{
   let executor:BytedcliExecutor|undefined,pending:Promise<BytedcliExecutor>|undefined,closed=false;
@@ -266,7 +267,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
     return discoverTrustedCli(signal);
   };
   let personalLeases: Promise<import('./bytedcli-broker-credentials.js').BytedcliLeaseResolver> | undefined;
-  const getLeases=()=>personalLeases??=createBytedcliHostCredentialResolver({machineHome:layout.machineHome,machineProfile:layout.machineProfile,privateRoot:layout.privateRoot,trustedCli,networkEnv:layout.networkEnv});
+  const getLeases=()=>personalLeases??=createBytedcliHostCredentialResolver({machineHome:layout.machineHome,machineProfile:layout.machineProfile,privateRoot:layout.privateRoot,trustedCli,networkEnv:layout.networkEnv,botConfig:host.botConfig});
   const getExecutor=()=>pending??=(async()=>{
     const leases=await getLeases();
     const httpApi = (() => {

@@ -1,7 +1,7 @@
 import type { CodexReasoningEffort } from './codex-reasoning-effort.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from './qoder-model-catalog.js';
 
-export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity' | 'atomcode' | 'qodercli';
+export type ObservedReasoningCli = 'codex' | 'traex' | 'grok' | 'antigravity' | 'atomcode' | 'qodercli' | 'freeloop';
 export type NativeReasoningSource = 'native-settings' | 'native-footer' | 'native-summary' | 'acp-config';
 interface NativeReasoningObservationBase {
   nativeSessionId: string;

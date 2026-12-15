@@ -75,10 +75,9 @@ function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>
   return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
 }
 
-export function platformBindingUrlForTransport(
-  larkTransport?: Pick<BotConfig, 'larkTransport'>['larkTransport'],
-): string | undefined {
-  return larkTransport?.mode === 'hosted' ? larkTransport.platformUrl : undefined;
+/** Only hosted transports select a URL-level binding; direct preserves the legacy primary lookup. */
+export function platformBindingUrlForTransport(transport: BotConfig['larkTransport']): string | undefined {
+  return transport?.mode === 'hosted' ? transport.platformUrl : undefined;
 }
 
 export function activePlatformCredentialBindingKey(platformUrl?: string): string | undefined {
@@ -275,7 +274,7 @@ function toIdentity(
   };
 }
 
-/** The platform page a refused person should open (null when unbound). */
+/** The platform page a refused person should open (null when the selected platform is unbound). */
 export function platformAuthorizeUrl(platformUrl?: string): string | null {
   const binding = deps.readBinding(platformUrl);
   return binding ? platformCredentialsUrl({ binding }) : null;
@@ -301,8 +300,7 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
   if (hostedTurn === null) {
     return { state: 'unavailable', detail: 'hosted turn source unavailable' };
   }
-  const binding = deps.readBinding(args.botConfig.larkTransport?.mode === 'hosted'
-    ? args.botConfig.larkTransport.platformUrl : undefined);
+  const binding = deps.readBinding(platformBindingUrlForTransport(args.botConfig.larkTransport));
   if (!binding) return { state: 'unbound' };
 
   const unionId = args.unionId !== undefined
