@@ -798,6 +798,109 @@ describeBatched('schedule chat-scope frozen-owner vs current administrator (#525
     });
   });
 
+  it('allows talker creator to update/resume/run in a chat-scope session frozen to another owner (#5281)', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      await attestationChatScope(f, talkerOpenId, false, observed);
+      const defaultBotsPath = join(f.root, '.botmux', 'bots.json');
+      mkdirSync(join(f.root, '.botmux'), { recursive: true });
+      writeFileSync(defaultBotsPath, JSON.stringify([{ larkAppId: app, larkAppSecret: 'test-secret', scheduleCreateByTalkers: true }]));
+      writeFileSync(f.path, JSON.stringify({
+        [f.task.id]: {
+          ...f.task,
+          chatId: 'oc_chat',
+          ownerOpenId: talkerOpenId,
+          ownerUnionId: 'on_talkerc',
+          ownerAccess: 'talk',
+        },
+      }));
+      const upd = await f.run(['update', f.task.id, '--prompt', 'talker update']);
+      expect(observed.some(r => r.action === 'update'), upd.output).toBe(true);
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      const run = await f.run(['run', f.task.id]);
+      expect(observed.some(r => r.action === 'run'), run.output).toBe(true);
+    });
+  });
+
+  it('still sends a matching talker candidate when the pinned registry is sandbox-masked (#5281)', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      await attestationChatScope(f, talkerOpenId, false, observed);
+      // A Lark fs-sandbox masks the pinned bots config (ENOENT inside bwrap).
+      // The CLI prefilter must not need the policy file: it defers to the
+      // authoritative daemon route.
+      f.env.BOTS_CONFIG = join(f.root, 'masked-bots.json');
+      writeFileSync(f.path, JSON.stringify({
+        [f.task.id]: {
+          ...f.task,
+          chatId: 'oc_chat',
+          ownerOpenId: talkerOpenId,
+          ownerUnionId: 'on_talkerc',
+          ownerAccess: 'talk',
+        },
+      }));
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      // The mock daemon still applies its own verdict and rejects the
+      // non-admin; the request reaching it is the behavior under test.
+      expect(res.code).not.toBe(0);
+    });
+  });
+
+  it('defers the talker policy switch (and personal-assistant exception) to the daemon', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      await attestationChatScope(f, talkerOpenId, false, observed);
+      // Readable registry with the bot switch explicitly off. The CLI must not
+      // locally enforce the bare switch (the daemon additionally admits the
+      // personal-assistant owner under effectiveTalkerSchedulePolicy); the
+      // daemon route owns the policy decision and its refusal is tested there.
+      writeFileSync(join(f.root, '.botmux', 'bots.json'), JSON.stringify([
+        { larkAppId: app, larkAppSecret: 'test-secret' },
+      ]));
+      writeFileSync(f.path, JSON.stringify({
+        [f.task.id]: {
+          ...f.task,
+          chatId: 'oc_chat',
+          ownerOpenId: talkerOpenId,
+          ownerUnionId: 'on_talkerc',
+          ownerAccess: 'talk',
+        },
+      }));
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      expect(res.code).not.toBe(0);
+      expect(res.output).toContain('not an allowed bot operator');
+    });
+  });
+
+  it('defers a proof-only confined talker whose assistant sandbox masks the projection (#5281 P2)', async () => {
+    await withFixture(async f => {
+      const observed: Array<Record<string, unknown>> = [];
+      const talkerOpenId = 'ou_talkerc';
+      // No persisted session row: personal-assistant confinement denies the
+      // session store, so `s` is built solely from the verified proof location.
+      await managed(f, proof => {
+        proof.callerOpenId = talkerOpenId;
+        proof.scheduleOperator = { ok: false, error: 'caller_not_allowed' };
+        proof.scheduleCreator = { ok: false, error: 'caller_not_allowed' };
+        proof.session = {
+          status: 'active', chatId: 'oc_chat', chatType: 'group', scope: 'chat',
+          rootMessageId: 'om_root', ownerOpenId: 'ou_membera', ownerUnionId: 'on_membera',
+        } as typeof proof.session;
+      }, 'om_live', observed);
+      // The bot-level schedules projection is masked by the assistant sandbox.
+      rmSync(f.path, { force: true });
+      const res = await f.run(['resume', f.task.id]);
+      expect(observed.some(r => r.action === 'resume'), res.output).toBe(true);
+      expect(res.code).not.toBe(0);
+    });
+  });
+
   it('lets administrator B add a task even though the frozen session owner is A', async () => {
     await withFixture(async f => {
       const observed: Array<Record<string, unknown>> = [];

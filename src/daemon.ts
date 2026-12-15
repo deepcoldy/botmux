@@ -1040,7 +1040,7 @@ import {
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
 import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
-import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
@@ -13288,7 +13288,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
   }
   const appId = ds?.larkAppId ?? selfDaemonLarkAppId;
   if (!appId) return jsonRes(res, 403, { ok: false, error: 'schedule_mutation_daemon_unbound' });
-  const authority = scheduleAuthorityStore.getRecord(appId, id);
+  let authority = scheduleAuthorityStore.getRecord(appId, id);
   // A talk-only person manages exactly the tasks they created under the
   // talker policy, from the chat those tasks post into, while the policy is
   // on. Administrators keep the ordinary path above.
@@ -13300,6 +13300,62 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     && authority.task.chatId === ds!.chatId
     && talkerSchedulePolicyFor(ds!.larkAppId,
       { chatId: ds!.chatId, chatType: ds!.chatType === 'p2p' ? 'p2p' : 'group', openId: caller!.requestUserOpenId }).enabled;
+  if (currentHumanTalkerOwner) {
+    // The static predicate above only proves identity and policy at entry. The
+    // creator's talk access can be revoked, they can leave the group, or the
+    // live turn can be replaced while the admission awaits network lookups.
+    // Re-run the same admission the execution path uses (live switch, union
+    // resolution, talk evaluation, group membership, with re-checks after the
+    // waits) before any management write. Any lookup failure fails closed. This
+    // covers update/resume/run as well as pause/remove through the single
+    // talker gate.
+    const talkerTarget = {
+      chatId: ds!.chatId,
+      chatType: ds!.chatType === 'p2p' ? 'p2p' as const : 'group' as const,
+      openId: caller!.requestUserOpenId,
+    };
+    // Snapshot the whole live-turn tuple: the same turnId can be republished
+    // with a rotated capability, and a worker replacement advances
+    // workerGeneration without changing turnId.
+    const entryTurnId = turnId;
+    const entryCapability = ds!.managedTurnOrigin?.capability;
+    const entryWorkerGeneration = ds!.workerGeneration;
+    let freshAuthority: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
+    let talkerAdmissionOk = false;
+    try {
+      await authorizeTalkerScheduleRun(
+        authority!.task, authority!, talkerScheduleRuntimeDeps(ds!.larkAppId, talkerTarget), talkerTarget,
+      );
+      // Re-read the authority row after the awaits so a pause/revocation/rewrite
+      // in the admission window is observed by the action below rather than
+      // committing against the stale snapshot.
+      freshAuthority = scheduleAuthorityStore.getRecord(appId, id);
+      // The fresh snapshot must be the same controller/task AND still satisfy
+      // every structural authorization invariant (owner/control union match,
+      // no claim, no delegated scopes/selfManage). A concurrent rewrite that
+      // swaps ownerUnionId etc. must not be adopted. enabled/state are
+      // intentionally not compared: a pause landing here must be observed.
+      const authorityUnchanged = !!freshAuthority
+        && freshAuthority.controlOpenId === authority!.controlOpenId
+        && freshAuthority.controlUnionId === authority!.controlUnionId
+        && freshAuthority.task.chatId === authority!.task.chatId
+        && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
+        && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
+        && talkerAuthorityIdentityIntact(freshAuthority.task, freshAuthority);
+      const turnTupleUnchanged = ds!.managedTurnOrigin?.turnId === entryTurnId
+        && ds!.managedTurnOrigin?.capability === entryCapability
+        && ds!.workerGeneration === entryWorkerGeneration;
+      talkerAdmissionOk = authorityUnchanged && turnTupleUnchanged;
+    } catch {
+      talkerAdmissionOk = false;
+    }
+    if (!talkerAdmissionOk || !freshAuthority) {
+      return jsonRes(res, 403, { ok: false, error: 'schedule_talker_manage_denied' });
+    }
+    // Adopt the fresh record so later enabled/state/scope checks (notably run's
+    // paused-task gate) see a pause that landed during the admission wait.
+    authority = freshAuthority;
+  }
   let providerActorAdmin = false;
   // A private result task stores the virtual execution anchor as chatId, while
   // its creator still manages it from the real source conversation recorded in
