@@ -13,6 +13,25 @@ import { ANTIGRAVITY_PREVIEW_WAIT_MS, readAntigravityBackgroundDelivery } from '
 
 type BackgroundReply = Extract<WorkerToDaemon, { type: 'absorbed_reply' }>;
 
+/**
+ * A classified `dispatch_report` is a status report, not proof that the turn's
+ * final answer was delivered. Well-formed report markers carry a content
+ * fingerprint so the coverage comparison can still credit a report that actually
+ * contained the whole conclusion. A parseable report row that has NO content
+ * proof is a half-written/corrupt journal entry: the shared gate's legacy
+ * "unstructured marker proves coverage" credit exists only for genuine
+ * pre-classification rows (`deliveryKind === undefined`), not for a modern
+ * classified report missing its fingerprint. Drop only those unprovable rows
+ * for the preserved-final decision; structured reports are retained so a
+ * full-body report still deduplicates instead of double-posting.
+ */
+function excludeUnprovableDispatchReports(markers: readonly BridgeSendMarker[]): BridgeSendMarker[] {
+  return markers.filter(marker =>
+    !(marker.deliveryKind === 'dispatch_report'
+      && marker.responseKind !== 'final'
+      && typeof marker.contentLength !== 'number'));
+}
+
 /** 展示普通进度或后台等待正文；是否完成仍由原有终态证据决定。 */
 export class AntigravityBackgroundReplyPreview {
   constructor(private readonly deliveryJournal?: () => string | undefined) {}
@@ -88,7 +107,8 @@ export class AntigravityBackgroundReplyPreview {
     if (this.seen.has(candidate.uuid)) return;
     const adoptMode = delivery.adoptMode === true;
     if (antigravityPreviewSuppressedByFinalSend({
-      ...owner, ...delivery, text: candidate.text, markers: delivery.markers ?? [],
+      ...owner, ...delivery, text: candidate.text,
+      markers: excludeUnprovableDispatchReports(delivery.markers ?? []),
     })) {
       this.pending.delete(candidate.uuid);
       this.seen.add(candidate.uuid);
@@ -382,6 +402,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
     text: input.candidateText,
+    markers: excludeUnprovableDispatchReports(input.markers),
   })) {
     return true;
   }

@@ -22,6 +22,7 @@ import {
   attributableSupersededFinalMarkers,
   bridgeGateInputForTurn,
   bridgePostText,
+  buildBridgeSendMarkerContent,
   composeFailedBridgeFallbackContent,
   isBridgeNothingToSendFinal,
   isFinalBridgeSendMarker,
@@ -2102,52 +2103,131 @@ describe('Antigravity replies while background work is still running', () => {
 });
 
 describe('antigravityDeferredPreservedFinalSuppressed dispatch_report sentinel guard (#5304)', () => {
-  it('does not suppress a longer pre-wakeup conclusion on a short dispatch_report marker without responseKind plus bare sentinel', () => {
-    const markedAt = 1_700_000_000_000;
-    const longConclusion = '已完成全部根因定位与修复验证：第一阶段重建了索引并确认 42 项回归用例全部通过，第二阶段验证了并发重试边界与日志落盘完整性。';
+  const markedAt = 1_700_000_000_000;
+  // Real `botmux report` markers are written by recordBridgeReplyMarker and carry
+  // the same routing + fingerprint fields as send markers (see cli.ts
+  // recordSuccessfulReportMarker). The candidate must clear the gate's
+  // "materially longer" bar (>=2x and >=120 extra normalized chars) so the
+  // first coverage call does not already suppress it: the sentinel branch is
+  // the path under test.
+  const reportText = '进度已上报';
+  const longConclusion = `已完成全部根因定位与修复验证：${'重建索引、补齐边界用例、核对并发重试边界与日志落盘完整性。'.repeat(8)}`;
+  const reportMarker: BridgeSendMarker = {
+    sentAtMs: markedAt + 500,
+    sessionId: 'sid-report',
+    turnId: 'om_report_sentinel',
+    messageId: 'om_report_msg',
+    deliveryKind: 'dispatch_report',
+    targetChatId: 'oc_test',
+    targetRootMessageId: 'om_root',
+    ...(buildBridgeSendMarkerContent(reportText) ?? {}),
+  };
+  const baseInput = {
+    turnId: 'om_report_sentinel',
+    markTimeMs: markedAt,
+    candidateText: longConclusion,
+    turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
+    sessionId: 'sid-report',
+    chatId: 'oc_test',
+    rootMessageId: 'om_root',
+  } as const;
+
+  it('does not suppress a longer pre-wakeup conclusion on a short dispatch_report marker plus bare sentinel', () => {
     expect(antigravityDeferredPreservedFinalSuppressed({
-      turnId: 'om_report_sentinel',
-      markTimeMs: markedAt,
-      candidateText: longConclusion,
-      turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
-      markers: [{
-        ts: markedAt + 500,
-        sessionId: 'sid-report',
-        turnId: 'om_report_sentinel',
-        chatId: 'oc_test',
-        rootMessageId: 'om_root',
-        deliveryKind: 'dispatch_report',
-        textLen: 12,
-        textSnippet: '进度已上报',
-      }],
-      sessionId: 'sid-report',
-      chatId: 'oc_test',
-      rootMessageId: 'om_root',
+      ...baseInput,
+      markers: [reportMarker],
     })).toBe(false);
   });
 
-  it('still suppresses when an explicit final marker or delivered flag is present', () => {
-    const markedAt = 1_700_000_000_000;
-    const longConclusion = '已完成全部根因定位与修复验证：第一阶段重建了索引并确认 42 项回归用例全部通过，第二阶段验证了并发重试边界与日志落盘完整性。';
+  it('still suppresses when the dispatch report itself carried the full conclusion', () => {
+    const fullReportMarker: BridgeSendMarker = {
+      ...reportMarker,
+      turnId: 'om_report_full',
+      ...(buildBridgeSendMarkerContent(longConclusion) ?? {}),
+    };
     expect(antigravityDeferredPreservedFinalSuppressed({
-      turnId: 'om_explicit_final_sentinel',
-      markTimeMs: markedAt,
-      candidateText: longConclusion,
-      turnFinalText: 'BOTMUX_NOTHING_TO_SEND',
-      markers: [{
-        ts: markedAt + 500,
-        sessionId: 'sid-report',
-        turnId: 'om_explicit_final_sentinel',
-        chatId: 'oc_test',
-        rootMessageId: 'om_root',
-        deliveryKind: 'current_session_send',
-        responseKind: 'final',
-        textLen: 12,
-        textSnippet: '最终答复已发',
-      }],
-      sessionId: 'sid-report',
-      chatId: 'oc_test',
-      rootMessageId: 'om_root',
+      ...baseInput,
+      turnId: 'om_report_full',
+      markers: [fullReportMarker],
     })).toBe(true);
+  });
+
+  it('still suppresses when an explicit final marker is present', () => {
+    const explicitFinalMarker: BridgeSendMarker = {
+      sentAtMs: markedAt + 500,
+      sessionId: 'sid-report',
+      turnId: 'om_explicit_final_sentinel',
+      messageId: 'om_final_msg',
+      deliveryKind: 'current_session_send',
+      responseKind: 'final',
+      targetChatId: 'oc_test',
+      targetRootMessageId: 'om_root',
+      ...(buildBridgeSendMarkerContent('最终答复已发') ?? {}),
+    };
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      turnId: 'om_explicit_final_sentinel',
+      markers: [explicitFinalMarker],
+    })).toBe(true);
+  });
+
+  it('still credits a legacy kind-less send marker under the sentinel compatibility rule', () => {
+    // Markers from older releases predate responseKind and dispatch_report
+    // classification; they remain in completedMarkers and keep the historical
+    // sentinel suppression (rolling-upgrade compatibility).
+    const legacyMarker: BridgeSendMarker = {
+      sentAtMs: markedAt + 500,
+      sessionId: 'sid-report',
+      turnId: 'om_legacy_sentinel',
+      messageId: 'om_legacy_msg',
+      targetChatId: 'oc_test',
+      targetRootMessageId: 'om_root',
+      ...(buildBridgeSendMarkerContent('短回复') ?? {}),
+    };
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      turnId: 'om_legacy_sentinel',
+      markers: [legacyMarker],
+    })).toBe(true);
+  });
+
+  it('does not credit a content-less half-written dispatch_report via the legacy unstructured fallback', () => {
+    // A parseable dispatch_report row that is missing contentLength (a torn or
+    // corrupt journal entry) must not inherit the blanket "unstructured marker
+    // covers the final" credit that exists for genuine pre-classification rows.
+    const halfReport: BridgeSendMarker = {
+      sentAtMs: markedAt + 500,
+      sessionId: 'sid-report',
+      turnId: 'om_report_half',
+      messageId: 'om_half_msg',
+      deliveryKind: 'dispatch_report',
+      targetChatId: 'oc_test',
+      targetRootMessageId: 'om_root',
+    };
+    expect(antigravityDeferredPreservedFinalSuppressed({
+      ...baseInput,
+      turnId: 'om_report_half',
+      markers: [halfReport],
+    })).toBe(false);
+
+    // The same unprovable row must not be dropped inside take() at recovery,
+    // otherwise the last preserved carrier is stuck even though the outer
+    // settlement decision declined to clear it.
+    const preview = new AntigravityBackgroundReplyPreview();
+    const candidate = {
+      uuid: 'u-half-report',
+      text: longConclusion,
+      antigravityBackgroundProgress: true,
+    } as any;
+    preview.deferPreservedFinal({ turnId: 'om_report_half' }, candidate);
+    const taken = preview.take(
+      { turnId: 'om_report_half', markTimeMs: markedAt },
+      candidate,
+      {
+        sessionId: 'sid-report', chatId: 'oc_test', rootMessageId: 'om_root',
+        replyDelivery: 'send', markers: [halfReport], recoverExpiredPreservedFinal: true,
+      },
+    );
+    expect(taken).not.toBeUndefined();
   });
 });
