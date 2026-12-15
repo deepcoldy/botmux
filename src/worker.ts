@@ -30339,7 +30339,11 @@ function stopStartupFailedInputs(): void {
   for (const item of failed) {
     if (item.turnId && item.dispatchAttempt === undefined && !item.queuedActivationToken) {
       try {
-        emitTurnTerminal(item.turnId, 'failed', 'cli_startup_failed', undefined, undefined, false);
+        emitTurnTerminal(
+          item.turnId, 'failed', 'cli_startup_failed', undefined, undefined, false,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+          false, // Fatal worker-exit reconciliation retains the commit-unknown claim.
+        );
       } catch { terminalSendFailed = true; }
     }
   }
@@ -59465,6 +59469,9 @@ function emitTurnTerminal(
     recoveredRemoteTurn?: true;
     failureAfterFinalDelivered?: true;
   },
+  /** Structured drain retries own their failed publication. Fatal startup
+   * reconciliation instead retains the commit-unknown claim for worker exit. */
+  releaseClaimOnSendFailure = true,
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
@@ -59472,6 +59479,7 @@ function emitTurnTerminal(
     const resume = () => emitTurnTerminal(
       turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
       errorDetail, continuationFailure, providerTiming, composerRefusal, mergedTurnMeta, remoteMeta,
+      releaseClaimOnSendFailure,
     );
     if (status === 'completed' && protectedMcpTurnLifetime.deferTerminal(turnId, dispatchAttempt,
       workerSessionEventScope ? workerSessionEventScope.bind(resume) : resume)) return;
@@ -59621,11 +59629,14 @@ function emitTurnTerminal(
       send(terminal);
     } catch (error) {
       // No terminal reached the daemon. Keep both the queue and its journal as
-      // the recovery owner, and roll back only this exact claim so the same
-      // terminal can retry. A newer contradictory claim wins via the status
-      // guard; the bridge loop's outer release is consequently idempotent.
-      emittedTurnTerminals.release(sessionId, turnId, dispatchAttempt, dedupStatus);
-      emittedTurnTerminals.rememberRetryPayload?.(sessionId, turnId, dispatchAttempt, dedupStatus, terminal);
+      // the recovery owner. Structured callers roll back only this exact claim
+      // for a same-turn retry; fatal startup reconciliation keeps it instead.
+      // A newer contradictory claim wins via the status guard, and the bridge
+      // loop's outer release is consequently idempotent.
+      if (releaseClaimOnSendFailure) {
+        emittedTurnTerminals.release(sessionId, turnId, dispatchAttempt, dedupStatus);
+        emittedTurnTerminals.rememberRetryPayload?.(sessionId, turnId, dispatchAttempt, dedupStatus, terminal);
+      }
       throw error;
     }
     emittedTurnTerminals.clearRetryPayload?.(sessionId, turnId, dispatchAttempt);
