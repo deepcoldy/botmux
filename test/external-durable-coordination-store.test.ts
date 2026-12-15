@@ -43,6 +43,7 @@ describe('external durable coordination provider', () => {
     // Old providers do not advertise readStoreTime. Durable consumers must treat
     // that as unsupported rather than inferring time from lease arithmetic.
     expect(store.readStoreTime).toBeUndefined();
+    expect(store.commitControlOperationCanonical).toBeUndefined();
     const acquisition = await store.acquireSessionLease({
       sessionKey: 'session-a',
       ownerId: 'worker-a',
@@ -133,6 +134,26 @@ describe('external durable coordination provider', () => {
     await store.close();
   });
 
+  it('forwards an atomic canonical control commit when the provider advertises it', async () => {
+    const store = await ExternalDurableCoordinationStore.connect(providerCommand(['--atomic-control-capability']));
+    const commit = store.commitControlOperationCanonical;
+    expect(commit).toBeDefined();
+    if (!commit) throw new Error('expected atomic control capability');
+    await expect(commit({
+      lease: { sessionKey: 'session-a', ownerId: 'worker-a', epoch: 1, leaseUntil: 1234 },
+      operationId: 'fixture-control',
+      expectedRevision: 4,
+      value: { type: 'botmux.session.primary' },
+      outbox: [],
+    })).resolves.toEqual({
+      kind: 'written',
+      record: {
+        sessionKey: 'session-a', revision: 5, value: { type: 'botmux.session.primary' }, updatedAt: 2,
+      },
+    });
+    await store.close();
+  });
+
   it.each([
     ['readStoreTime', -1],
     ['enqueueControlOperation', { kind: 'applied' }],
@@ -145,6 +166,7 @@ describe('external durable coordination provider', () => {
     ['retryControlOperationAttempt', { kind: 'applied', record: {} }],
     ['markControlOperationAmbiguous', { kind: 'applied', record: {} }],
     ['reconcileControlOperation', { kind: 'applied', record: {} }],
+    ['commitControlOperationCanonical', { kind: 'written', record: { revision: 'wrong' } }],
     ['readControlOperation', { operationId: '', state: 'completed' }],
     ['listSessions', { records: [{ revision: 'wrong' }] }],
     ['readAuxiliaryState', { revision: 'wrong' }],

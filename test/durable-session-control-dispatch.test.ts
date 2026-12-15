@@ -5,10 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { InboxClaim } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import {
+  durableDirectSessionControlEvent,
   durableLarkSessionControlEvent,
   durableLarkSessionControlEventId,
   durableLarkSessionControlPartition,
   parseDurableLarkSessionControlClaim,
+  parseDurableSessionControlClaim,
 } from '../src/services/durable-lark-session-control.js';
 import { createDurableSessionControlDispatch } from '../src/services/durable-session-control-dispatch.js';
 import { DurableSessionControlOwnerHandoffError } from '../src/services/durable-session-control-errors.js';
@@ -128,6 +130,7 @@ describe('durable session control dispatch', () => {
     expect(commit).toHaveBeenCalledWith(
       { status: 'resumed', generation: 2 },
       input.context.signal,
+      expect.objectContaining({ sessionKey: 'om_root::cli_test' }),
     );
     await store.close();
   });
@@ -307,7 +310,11 @@ describe('durable session control dispatch', () => {
     await expect(dispatchB(input.control, input.context)).resolves.toEqual({ kind: 'settled' });
     expect(execute).not.toHaveBeenCalled();
     expect(reconcile).toHaveBeenCalledOnce();
-    expect(commit).toHaveBeenCalledWith({ status: 'closed' }, input.context.signal);
+    expect(commit).toHaveBeenCalledWith(
+      { status: 'closed' },
+      input.context.signal,
+      expect.objectContaining({ sessionKey: 'om_root::cli_test' }),
+    );
     expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
       state: 'completed',
       attempts: 1,
@@ -377,6 +384,65 @@ describe('durable session control dispatch', () => {
     await expect(dispatchB(input.control, input.context)).resolves.toEqual({ kind: 'settled' });
     expect(execute).toHaveBeenCalledOnce();
     expect(commit).toHaveBeenCalledOnce();
+    await store.close();
+  });
+
+  it('serializes close and resume across ordinary and interactive partitions on one store', async () => {
+    const store = makeStore(() => 10);
+    const close = controlInput();
+    const resumeEvent = durableDirectSessionControlEvent({
+      source: 'trusted-host', larkAppId: 'cli_test',
+      operationId: 'trusted-host.session-control:cli_test:session-1:1:resume',
+      action: 'resume', sessionId: 'session-1', rootId: 'om_root', cardMessageId: 'om_card', now: 2,
+    });
+    const resumeClaim: InboxClaim = {
+      event: resumeEvent, workerId: 'resume-worker', claimEpoch: 1, claimUntil: 100, attempts: 1,
+    };
+    const resume = {
+      control: parseDurableSessionControlClaim(resumeClaim),
+      context: { claim: resumeClaim, signal: new AbortController().signal },
+    };
+    expect(close.control.partitionKey).not.toBe(resume.control.partitionKey);
+    const events: string[] = [];
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
+    let markCloseStarted!: () => void;
+    const closeStarted = new Promise<void>(resolve => { markCloseStarted = resolve; });
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: 'shared-owner',
+      resolve: async control => ({
+        kind: 'target',
+        target: {
+          sessionKey: 'om_root::cli_test',
+          operationPayload: { action: control.action, sessionId: 'session-1' },
+          execute: async () => {
+            events.push(`execute:${control.action}`);
+            if (control.action === 'close') {
+              markCloseStarted();
+              await closeGate;
+            }
+            return {
+              kind: 'completed' as const,
+              result: { status: control.action === 'close' ? 'closed' : 'active' },
+            };
+          },
+          reconcile: async () => ({ kind: 'unknown', error: 'not expected' }),
+          commit: async () => { events.push(`commit:${control.action}`); },
+        },
+      }),
+    });
+
+    const closing = dispatch(close.control, close.context);
+    await closeStarted;
+    const resuming = dispatch(resume.control, resume.context);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(events).toEqual(['execute:close']);
+    releaseClose();
+    await expect(closing).resolves.toEqual({ kind: 'settled' });
+    await expect(resuming).resolves.toEqual({ kind: 'settled' });
+    expect(events).toEqual(['execute:close', 'commit:close', 'execute:resume', 'commit:resume']);
     await store.close();
   });
 });

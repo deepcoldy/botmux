@@ -12,6 +12,7 @@ const readLeaseCapability = process.argv.includes('--read-lease-capability');
 const deleteSessionCapability = process.argv.includes('--delete-session-capability');
 const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
+const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
 const delayArg = process.argv.find(arg => arg.startsWith('--delay-key='));
 const delaySpec = delayArg ? (() => {
@@ -71,6 +72,7 @@ lines.on('line', line => {
       ...(deleteSessionCapability ? ['deleteSession'] : []),
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
+      ...(atomicControlCapability ? ['commitControlOperationCanonical'] : []),
     ];
     send({
       ...base,
@@ -264,6 +266,22 @@ lines.on('line', line => {
             evidence: { source: 'fixture' },
           },
         }),
+      },
+    });
+    return;
+  }
+  if (request.method === 'commitControlOperationCanonical') {
+    send({
+      ...base,
+      type: 'result',
+      result: {
+        kind: 'written',
+        record: {
+          sessionKey: request.input.lease.sessionKey,
+          revision: request.input.expectedRevision + 1,
+          value: request.input.value,
+          updatedAt: 2,
+        },
       },
     });
     return;

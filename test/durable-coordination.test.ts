@@ -1126,6 +1126,111 @@ describe('SQLite durable coordination contract', () => {
     await store.close();
   });
 
+  it('atomically commits canonical control state, permanent proof and idempotent outbox', async () => {
+    let now = 10;
+    const store = makeStore(() => now);
+    const lease = acquired(await store.acquireSessionLease({
+      sessionKey: 'session-atomic', ownerId: 'worker-a', leaseDurationMs: 100,
+    }));
+    await store.writeSession({ lease, expectedRevision: null, value: { status: 'active' } });
+    const operation = {
+      operationId: 'control-atomic', sessionKey: 'session-atomic', payload: { action: 'close' }, createdAt: 1,
+    } as const;
+    await store.enqueueControlOperation({ lease, operation });
+    const begun = await store.beginControlOperationAttempt({ lease, operationId: operation.operationId });
+    if (begun.kind !== 'applied') throw new Error('expected control attempt');
+    await store.completeControlOperationAttempt({ attempt: begun.attempt, result: { status: 'closed' } });
+    await store.enqueueOutbox({
+      lease,
+      message: {
+        messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+        visibleAt: 10, createdAt: 1,
+      },
+    });
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [{
+        messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'conflict' },
+        visibleAt: 10, createdAt: 1,
+      }],
+    })).toEqual({ kind: 'outbox_conflict', messageId: 'control_update_atomic' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 1, value: { status: 'active' } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation).toBeUndefined();
+    expect(await store.readOutbox('control_update_atomic')).toMatchObject({ payload: { content: 'original' } });
+    expect(await store.readOutbox('control_notice_atomic')).toBeUndefined();
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [
+        { messageId: 'batch-duplicate', sessionKey: 'session-atomic', payload: { content: 'one' }, visibleAt: 10, createdAt: 1 },
+        { messageId: 'batch-duplicate', sessionKey: 'session-atomic', payload: { content: 'two' }, visibleAt: 10, createdAt: 1 },
+      ],
+    })).toEqual({ kind: 'outbox_conflict', messageId: 'batch-duplicate' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 1, value: { status: 'active' } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation).toBeUndefined();
+    expect(await store.readOutbox('batch-duplicate')).toBeUndefined();
+
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 1,
+      value: { status: 'closed' },
+      outbox: [
+        {
+          messageId: 'control_notice_atomic', sessionKey: 'session-atomic', payload: { content: 'closed' },
+          visibleAt: 10, createdAt: 1,
+        },
+        {
+          messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+          visibleAt: 10, createdAt: 1,
+        },
+      ],
+    })).toMatchObject({ kind: 'written', record: { revision: 2, value: { status: 'closed' } } });
+    expect((await store.readControlOperation(operation.operationId))?.reconciliation)
+      .toMatchObject({ kind: 'canonical_commit', canonicalRevision: 2 });
+    expect(await store.readOutbox('control_notice_atomic')).toMatchObject({ payload: { content: 'closed' } });
+    expect(await store.readOutbox('control_update_atomic')).toMatchObject({ payload: { content: 'original' } });
+
+    const committedRecord = await store.readSession('session-atomic');
+    const committedOperation = await store.readControlOperation(operation.operationId);
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 2,
+      value: { status: 'closed' },
+      outbox: [
+        {
+          messageId: 'control_notice_atomic', sessionKey: 'session-atomic', payload: { content: 'closed' },
+          visibleAt: 10, createdAt: 1,
+        },
+        {
+          messageId: 'control_update_atomic', sessionKey: 'session-atomic', payload: { content: 'original' },
+          visibleAt: 10, createdAt: 1,
+        },
+      ],
+    })).toEqual({ kind: 'written', record: committedRecord });
+    expect(await store.readSession('session-atomic')).toEqual(committedRecord);
+    expect(await store.readControlOperation(operation.operationId)).toEqual(committedOperation);
+
+    now = 111;
+    expect(await store.commitControlOperationCanonical({
+      lease,
+      operationId: operation.operationId,
+      expectedRevision: 2,
+      value: { status: 'active' },
+      outbox: [],
+    })).toEqual({ kind: 'stale_lease' });
+    expect(await store.readSession('session-atomic')).toMatchObject({ revision: 2, value: { status: 'closed' } });
+    await store.close();
+  });
+
   it('deduplicates stable control operation ids and only retries proven pre-effect failures', async () => {
     let now = 1;
     const store = makeStore(() => now);

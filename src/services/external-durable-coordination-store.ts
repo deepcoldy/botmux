@@ -8,6 +8,8 @@ import type {
   BeginOutboxAttemptInput,
   BeginOutboxAttemptResult,
   ClaimInboxInput,
+  CommitControlOperationCanonicalInput,
+  CommitControlOperationCanonicalResult,
   CompleteControlOperationAttemptInput,
   CompleteOutboxAttemptInput,
   ControlOperationMutationResult,
@@ -320,6 +322,11 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
       this.deleteAuxiliaryState = response.capabilities?.includes('deleteAuxiliaryState')
         ? async input => await this.call('deleteAuxiliaryState', input) as unknown as DeleteAuxiliaryStateResult
         : undefined;
+      this.commitControlOperationCanonical = response.capabilities?.includes('commitControlOperationCanonical')
+        ? async input => await this.call(
+            'commitControlOperationCanonical', input,
+          ) as unknown as CommitControlOperationCanonicalResult
+        : undefined;
       this.connected = true;
       this.initialConnectDone = true;
     } catch (error) {
@@ -524,6 +531,10 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
   }
 
   readStoreTime?: () => Promise<number>;
+
+  commitControlOperationCanonical?: (
+    input: CommitControlOperationCanonicalInput,
+  ) => Promise<CommitControlOperationCanonicalResult>;
 
   readSessionLease?: (sessionKey: string) => Promise<SessionLease | undefined>;
 

@@ -42,6 +42,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'markControlOperationAmbiguous',
   'reconcileControlOperation',
   'readControlOperation',
+  'commitControlOperationCanonical',
   'close',
 ] as const;
 
@@ -393,6 +394,17 @@ export function validateDurableCoordinationProviderResult(
     case 'readControlOperation':
       valid = value === null || controlOperationRecord(value);
       break;
+    case 'commitControlOperationCanonical': {
+      const item = oneOfKinds(value, ['written', 'conflict', 'stale_lease', 'outbox_conflict']);
+      valid = !!item && (item.kind === 'written'
+        ? sessionRecord(item.record)
+        : item.kind === 'conflict'
+          ? item.current === undefined || sessionRecord(item.current)
+          : item.kind === 'outbox_conflict'
+            ? nonempty(item.messageId)
+            : true);
+      break;
+    }
     case 'close':
       valid = value === null;
       break;
