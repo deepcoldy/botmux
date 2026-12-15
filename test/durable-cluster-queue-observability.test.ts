@@ -400,4 +400,82 @@ describe('durable coordination queue health observability', () => {
       ).toThrow(/invalid readCoordinationQueueStats result/);
     }
   });
+
+  it('keeps inbox buckets distinguishable with asymmetric counts and a strict active/expired split', async () => {
+    let now = 1_000_000;
+    const store = createStore(() => now);
+    const enqueue = async (eventId: string, partitionKey: string, visibleAt: number = now) => {
+      await store.enqueueInbox({ eventId, partitionKey, payload: { eventId }, visibleAt, createdAt: now });
+    };
+
+    // Four queued rows (one still in future backoff). Total claimed-state rows
+    // below is 3, so a queued/claimed predicate swap cannot hide behind equal counts.
+    await enqueue('q1', 'pq1');
+    await enqueue('q2', 'pq2');
+    await enqueue('q3-future', 'pq3', now + 100_000);
+    await enqueue('q4', 'pq4');
+
+    // Two live claims with long leases.
+    for (const [id, pk] of [['a1', 'pa1'], ['a2', 'pa2']] as const) {
+      await enqueue(id, pk);
+      const claim = await store.claimNextInbox({ workerId: 'w', partitionKeys: [pk], leaseDurationMs: 60_000 });
+      expect(claim?.event.eventId).toBe(id);
+    }
+
+    // One short claim that is expired by the sampling time, and one completed row.
+    await enqueue('e1', 'pe1');
+    const expiredClaim = await store.claimNextInbox({ workerId: 'w-dead', partitionKeys: ['pe1'], leaseDurationMs: 1_000 });
+    expect(expiredClaim?.event.eventId).toBe('e1');
+    await enqueue('c1', 'pc1');
+    const completedClaim = await store.claimNextInbox({ workerId: 'w-ok', partitionKeys: ['pc1'], leaseDurationMs: 60_000 });
+    await store.completeInboxClaim(completedClaim!);
+
+    now = 1_010_000;
+    const stats = await store.readCoordinationQueueStats();
+    expect(stats.inbox).toEqual({
+      queued: 4,
+      claimed: 2,
+      expiredClaims: 1,
+      completed: 1,
+      oldestQueuedAt: 1_000_000,
+    });
+    await store.close();
+  });
+
+  it('omits oldest timestamps and ages when all rows are still in future backoff', async () => {
+    const now = 2_000_000;
+    const store = createStore(() => now);
+
+    await store.enqueueInbox({
+      eventId: 'future-in',
+      partitionKey: 'pf-in',
+      payload: { msg: 1 },
+      visibleAt: now + 60_000,
+      createdAt: now,
+    });
+    const lease = await store.acquireSessionLease({ sessionKey: 's-future', ownerId: 'owner-1', leaseDurationMs: 60_000 });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueOutbox({
+      lease: lease.lease,
+      message: {
+        messageId: 'future-out',
+        sessionKey: 's-future',
+        payload: { text: 'later' },
+        visibleAt: now + 60_000,
+        createdAt: now,
+      },
+    });
+
+    const stats = await store.readCoordinationQueueStats();
+    expect(stats.inbox.queued).toBe(1);
+    expect(stats.inbox.oldestQueuedAt).toBeUndefined();
+    expect(stats.outbox.pending).toBe(1);
+    expect(stats.outbox.oldestPendingAt).toBeUndefined();
+
+    const summary = buildClusterQueuesSummary(stats);
+    expect(summary.inbox.oldestQueuedAgeMs).toBeUndefined();
+    expect(summary.outbox.oldestPendingAgeMs).toBeUndefined();
+    expect(summary.alertLevel).toBe('ok');
+    await store.close();
+  });
 });

@@ -1424,32 +1424,39 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
   white-space: nowrap;
 }
 
-.resource-pill.accent {
+.resource-pill.accent,
+.resource-pill.is-accent {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--accent);
 }
 
 .resource-pill.accent > b,
-.resource-pill.accent .resource-reasons {
+.resource-pill.accent .resource-reasons,
+.resource-pill.is-accent > b,
+.resource-pill.is-accent .resource-reasons {
   color: var(--accent);
 }
 
-.resource-pill.ok {
+.resource-pill.ok,
+.resource-pill.is-ok {
   border-color: color-mix(in srgb, var(--success) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--success) 9%, transparent);
 }
 
-.resource-pill.ok > b {
+.resource-pill.ok > b,
+.resource-pill.is-ok > b {
   color: var(--success);
 }
 
-.resource-pill.warn {
+.resource-pill.warn,
+.resource-pill.is-warn {
   border-color: color-mix(in srgb, var(--warning) 40%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
 
-.resource-pill.warn > b {
+.resource-pill.warn > b,
+.resource-pill.is-warn > b {
   color: var(--warning);
 }
 
