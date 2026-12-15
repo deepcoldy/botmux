@@ -15530,13 +15530,16 @@ function accountedAntigravityFooterDaemons(
   }
   const bridgeState = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
   const currentBridgeDaemons = bridgeState?.activeDaemonTaskIds ?? [];
-  const currentTurnBridgeDaemons = bridgeState?.currentTurnDaemonTaskIds ?? [];
+  // A kill awaiting confirmation may already have dropped the daemon's slot.
+  const pendingDaemonKillIds = new Set((bridgeState?.pendingDaemonKills ?? []).map(entry => entry.taskId));
+  const currentTurnBridgeDaemons = (bridgeState?.currentTurnDaemonTaskIds ?? [])
+    .filter(id => !pendingDaemonKillIds.has(id));
   const scheduledOwnerLiveDaemonIds = (): ReadonlySet<string> | undefined => {
     if (opts.allowScheduledOwnerCredit !== true || active?.started === true) return undefined;
     // Disk anchors prove only historical routing. Liveness comes from the
     // transcript's reconciled activeDaemonTaskIds (including the current wake),
     // never from the mere presence of an ID in the durable anchor store.
-    return new Set(currentBridgeDaemons);
+    return new Set(currentBridgeDaemons.filter(id => !pendingDaemonKillIds.has(id)));
   };
   if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
     // isReattach lasts for the worker's lifetime, so this branch also covers
@@ -15548,9 +15551,8 @@ function accountedAntigravityFooterDaemons(
     // Crediting those keeps one scheduled cron from holding every turn of a
     // reattached worker as working; any footer slot beyond them still holds.
     const scheduleDaemons = new Set(bridgeState?.scheduleDaemonTaskIds ?? []);
-    // A kill awaiting confirmation may already have dropped the cron's slot.
-    const killing = new Set((bridgeState?.pendingDaemonKills ?? []).map(entry => entry.taskId));
-    const liveCrons = new Set(currentBridgeDaemons.filter(id => scheduleDaemons.has(id) && !killing.has(id)));
+    const liveCrons = new Set(currentBridgeDaemons.filter(id =>
+      scheduleDaemons.has(id) && !pendingDaemonKillIds.has(id)));
     const scheduledLive = scheduledOwnerLiveDaemonIds();
     return Math.min(rawFooterTasks, Math.max(liveCrons.size, scheduledLive?.size ?? 0));
   }
@@ -15568,13 +15570,15 @@ function accountedAntigravityFooterDaemons(
     if (bridgeActive) {
       if (typeof syncAntigravityBaselineTurnDaemons === 'function') syncAntigravityBaselineTurnDaemons();
       const activeSet = new Set(currentBridgeDaemons);
-      const newIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id => activeSet.has(id)));
+      const newIds = new Set((baseline.observedTurnDaemonIds ?? []).filter(id =>
+        activeSet.has(id) && !pendingDaemonKillIds.has(id)));
       const survivingNewRaw = newIds.size;
       const survivingNew = baseline.newDaemonCap !== undefined
         ? Math.min(baseline.newDaemonCap, survivingNewRaw)
         : survivingNewRaw;
       const scheduledLive = scheduledOwnerLiveDaemonIds();
-      const preExistingIds = new Set(currentBridgeDaemons.filter(id => !newIds.has(id)));
+      const preExistingIds = new Set(currentBridgeDaemons.filter(id =>
+        !newIds.has(id) && !pendingDaemonKillIds.has(id)));
       if (scheduledLive) {
         for (const id of scheduledLive) {
           if (!newIds.has(id)) preExistingIds.add(id);

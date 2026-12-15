@@ -490,6 +490,65 @@ describe('Antigravity native scheduled turn forwarding', () => {
     // A started explicit turn loses the all-daemon arm: only the cron is credited.
     scope.activeTurnAuthority = { snapshot: () => ({ started: true }) };
     expect(accounted(2)).toBe(1);
+
+    // Pending kills are not liveness evidence for the autonomous all-daemon
+    // arm either. The other live dev server keeps its credit; once it also has
+    // a kill in flight, neither ID may cancel out an ordinary footer slot.
+    state.pendingDaemonKills = [{ taskId: cronId, stepIndex: 8, isSchedule: true }];
+    scope.activeTurnAuthority = { snapshot: () => ({ started: false }) };
+    expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(1);
+    state.pendingDaemonKills.push({ taskId: devId, stepIndex: 9 });
+    expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(0);
+
+    state.pendingDaemonKills = undefined;
+    expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(2);
+  });
+
+  it('excludes pending kills from same-process scheduled-owner baseline credit', () => {
+    const cronId = 'aaaaaaaa-1111-2222-3333-444444444444/task-cron';
+    const devId = 'aaaaaaaa-1111-2222-3333-444444444444/task-dev';
+    const state: AntigravityTranscriptState = {
+      activeDaemonTaskIds: [cronId, devId],
+      scheduleDaemonTaskIds: [cronId],
+      currentTurnDaemonTaskIds: [cronId, devId],
+      pendingDaemonKills: [
+        { taskId: cronId, stepIndex: 8, isSchedule: true },
+        { taskId: devId, stepIndex: 9 },
+      ],
+    };
+    const baseline = {
+      cliSpawnGeneration: 1,
+      turnId: 'om_prev',
+      count: 2,
+      preExistingDaemonCap: 1,
+      lastCount: 1,
+      sawIncrease: true,
+    };
+    const scope: Record<string, any> = {
+      backend: { isReattach: false },
+      lastInitConfig: { cliId: 'antigravity' },
+      cliSpawnGeneration: 1,
+      antigravityFooterTurnBaseline: baseline,
+      antigravityBridgeState: () => state,
+      activeTurnAuthority: { snapshot: () => ({ started: false }) },
+      codexBridgeFallbackActive: () => true,
+      codexBridgeQueue: { peek: () => [] },
+      antigravityPendingCommandCount: () => 0,
+    };
+    const accounted = loadWorkerFunction('accountedAntigravityFooterDaemons', scope);
+
+    // Cover both pre-existing and same-turn daemon IDs after the footer has
+    // already drained to the one untracked ordinary slot.
+    expect(accounted(1, { observe: false, allowScheduledOwnerCredit: true })).toBe(0);
+    scope.antigravityFooterTurnBaseline = { ...baseline, observedTurnDaemonIds: [cronId, devId] };
+    expect(accounted(1, { observe: false, allowScheduledOwnerCredit: true })).toBe(0);
+
+    // The no-matching-baseline arm must not reintroduce the same IDs through
+    // currentTurnDaemonTaskIds after the scheduled-owner set filtered them.
+    scope.antigravityFooterTurnBaseline = undefined;
+    expect(accounted(1, { observe: false, allowScheduledOwnerCredit: true })).toBe(0);
+    state.pendingDaemonKills = undefined;
+    expect(accounted(1, { observe: false, allowScheduledOwnerCredit: true })).toBe(1);
   });
 
   it('restores an unanchored cron on attach, but leaves daemon-free sessions and unanchored failures quiet', () => {
