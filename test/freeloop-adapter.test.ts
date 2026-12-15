@@ -118,6 +118,22 @@ describe('FreeLoop CLI adapter', () => {
     })).toThrow(/fork/i);
   });
 
+  it('uses the bot HOME for native sessions and auth paths when FREELOOP_HOME is unset', () => {
+    const home = makeTempDir('botmux-freeloop-per-bot-home-');
+    const adapter = createFreeLoopAdapter('/bin/true');
+    const args = adapter.buildArgs({
+      sessionId: 'S-per-bot-home', resume: false,
+      env: { HOME: home },
+    });
+
+    expect(args[args.indexOf('--sessions-dir') + 1]).toBe(join(home, '.freeloop', 'sessions'));
+    expect(existsSync(join(home, '.freeloop', 'sessions'))).toBe(true);
+    expect(adapter.authPaths).toEqual([join(home, '.freeloop')]);
+    // This is still FreeLoop's default per-HOME config, not a custom
+    // FREELOOP_HOME pin: preserve its user + project MCP merge behavior.
+    expect(args).not.toContain('--mcp-config');
+  });
+
   it('declares package root read-only and node runtime for @freeloop-ai/cli package-installed binaries', () => {
     const pkgRoot = makeTempDir('botmux-freeloop-pkg-');
     const home = makeTempDir('botmux-freeloop-home-');
@@ -185,6 +201,9 @@ describe('FreeLoop CLI adapter', () => {
 
   it('resolves freeloopDataDir and parses providers JSON models fail-soft', () => {
     expect(freeloopDataDir({ FREELOOP_HOME: '/tmp/custom-fl' })).toBe('/tmp/custom-fl');
+    expect(freeloopDataDir({ HOME: '/tmp/per-bot-home' })).toBe(join('/tmp/per-bot-home', '.freeloop'));
+    expect(freeloopDataDir({ USERPROFILE: 'C:\\bot-home' })).toBe(join('C:\\bot-home', '.freeloop'));
+    expect(freeloopDataDir({ HOME: '/tmp/per-bot-home', FREELOOP_HOME: '/tmp/custom-fl' })).toBe('/tmp/custom-fl');
     expect(parseFreeLoopProvidersModels('not json')).toEqual([]);
     expect(parseFreeLoopProvidersModels('{}')).toEqual([]);
 

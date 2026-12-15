@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,13 +5,48 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { createFreeLoopFrameReader, extractAttachmentImagePaths, extractFreeLoopUsage, FreeLoopAcpSession, loadLocalFreeLoopAcpImages, normalizeFreeLoopAcpMcpServers, runFreeLoopAcp, sniffFreeLoopImageMimeType, type FreeLoopAcpController } from '../src/services/freeloop-acp.js';
+import { createFreeLoopFrameReader, extractAttachmentImagePaths, extractFreeLoopUsage, FreeLoopAcpSession, loadLocalFreeLoopAcpImages, normalizeFreeLoopAcpMcpServers, sniffFreeLoopImageMimeType, type FreeLoopAcpController, type FreeLoopAcpImageBlock, type FreeLoopAcpSessionOptions, type FreeLoopAcpTurnCallbacks } from '../src/services/freeloop-acp.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const tempDirs: string[] = [];
+
+type OneTurnOptions = FreeLoopAcpSessionOptions & FreeLoopAcpTurnCallbacks & {
+  content: string;
+  images?: readonly FreeLoopAcpImageBlock[];
+};
+
+/** Test-local one-turn driver; production uses the persistent session directly. */
+async function runFreeLoopAcp(opts: OneTurnOptions, signal: AbortSignal) {
+  const session = new FreeLoopAcpSession({
+    executable: opts.executable,
+    cwd: opts.cwd,
+    env: opts.env,
+    sessionsDir: opts.sessionsDir,
+    nativeSessionId: opts.nativeSessionId,
+    forkFromSessionId: opts.forkFromSessionId,
+    model: opts.model,
+    reasoningEffort: opts.reasoningEffort,
+    mcpConfig: opts.mcpConfig,
+    mcpOAuthTokens: opts.mcpOAuthTokens,
+    mcpServers: opts.mcpServers,
+    onRuntimeState: opts.onRuntimeState,
+  });
+  try {
+    return await session.prompt(opts.content, {
+      onSession: opts.onSession,
+      onController: opts.onController,
+      onText: opts.onText,
+      onThought: opts.onThought,
+      onTool: opts.onTool,
+      onUpdate: opts.onUpdate,
+    }, signal, opts.images);
+  } finally {
+    await session.close();
+  }
+}
 
 function makeFakeFreeLoopBin(scriptBody: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-acp-'));
@@ -151,8 +185,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin, '--turn-timeout-ms', '400'], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin, '--turn-timeout-ms', '400'], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -312,8 +345,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -451,8 +483,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -672,32 +703,26 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(
-      tsxBin,
-      [
-        runnerEntry,
-        '--freeloop-bin', bin,
-        '--mcp-config', mcpCfgPath,
-        '--mcp-oauth-tokens', oauthPath,
-      ],
-      {
-        cwd: REPO_ROOT,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          BOTMUX_FREELOOP_MCP_SERVERS_JSON: JSON.stringify({
-            figma: { serverUrl: 'https://mcp.figma.com/mcp', headers: { Authorization: 'Bearer top_secret_val' } },
-          }),
-          BOTMUX_MCP_GATEWAY_REQUIRED: '1',
-          BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify({
-            command: '/usr/local/bin/botmux',
-            args: ['mcp', 'serve'],
-            maxToolTimeoutMs: 60_000,
-          }),
-        },
+    const child = spawnTsScript(runnerEntry, [
+      '--freeloop-bin', bin,
+      '--mcp-config', mcpCfgPath,
+      '--mcp-oauth-tokens', oauthPath,
+    ], {
+      cwd: REPO_ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        BOTMUX_FREELOOP_MCP_SERVERS_JSON: JSON.stringify({
+          figma: { serverUrl: 'https://mcp.figma.com/mcp', headers: { Authorization: 'Bearer top_secret_val' } },
+        }),
+        BOTMUX_MCP_GATEWAY_REQUIRED: '1',
+        BOTMUX_MCP_GATEWAY_INSTALL_ENTRY: JSON.stringify({
+          command: '/usr/local/bin/botmux',
+          args: ['mcp', 'serve'],
+          maxToolTimeoutMs: 60_000,
+        }),
       },
-    );
+    });
 
     const decoder = new RunnerControlDecoder();
     const records: Array<{ kind: string; payload: Record<string, unknown> }> = [];
@@ -945,8 +970,7 @@ describe('FreeLoop ACP transport', () => {
     ].join('\n'));
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
@@ -1041,6 +1065,107 @@ describe('FreeLoop ACP transport', () => {
     expect(steerRpc.params.prompt[0].text).toContain('PRIVATE_VIEW');
     expect(steerRpc.params.prompt).toHaveLength(2);
     expect(steerRpc.params.prompt[1]).toMatchObject({ type: 'image', mimeType: 'image/png', data: tinyPngB64 });
+  });
+
+  it('ignores a late response for an expired RPC without recycling the healthy ACP child', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-late-rpc-'));
+    tempDirs.push(dir);
+    const logPath = join(dir, 'rpc.jsonl');
+    const serverBin = makeFakeFreeLoopBin(`
+      import { appendFileSync } from 'node:fs';
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ type: 'spawn', pid: process.pid }) + '\\n');
+      setTimeout(() => process.exit(0), 5000).unref();
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { setConfigOption: true } } } });
+        } else if (msg.method === 'session/new') {
+          send({ id: msg.id, result: { sessionId: 'fl-late-rpc' } });
+        } else if (msg.method === 'session/set_config_option') {
+          setTimeout(() => send({ id: msg.id, result: { configOptions: [] } }), 80);
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt[0].text;
+          send({ method: 'session/update', params: { sessionId: 'fl-late-rpc', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `);
+    const session = new FreeLoopAcpSession({ executable: serverBin, cwd: dir, env: process.env });
+    try {
+      await session.prompt('before', {}, new AbortController().signal);
+      // Use the real connection with a short test deadline; the following
+      // prompt is the public behavior assertion, not a private-state snapshot.
+      const conn = (session as any).conn;
+      await expect(conn.rpc('session/set_config_option', {
+        sessionId: 'fl-late-rpc', configId: 'reasoning_effort', value: 'low',
+      }, 10)).rejects.toThrow('timed out');
+      await new Promise(r => setTimeout(r, 140));
+      expect((await session.prompt('after', {}, new AbortController().signal)).content).toBe('after');
+      const events = readFileSync(logPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      expect(events.filter(e => e.type === 'spawn')).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('rolls a rejected combined switch back to the resumed native model, including auto', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-resumed-rollback-'));
+    tempDirs.push(dir);
+    const serverBin = makeFakeFreeLoopBin(`
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+      let model = 'm-restored';
+      let effort = 'low';
+      const opts = () => [
+        { id: 'model', type: 'select', currentValue: model, options: [] },
+        { id: 'reasoning_effort', type: 'select', currentValue: effort, options: [] },
+      ];
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { setModel: true, setConfigOption: true } } } });
+        } else if (msg.method === 'session/load') {
+          model = 'm-restored';
+          send({ id: msg.id, result: { configOptions: opts() } });
+        } else if (msg.method === 'session/set_model') {
+          model = String(msg.params.modelId);
+          send({ id: msg.id, result: { modelId: model, configOptions: opts() } });
+        } else if (msg.method === 'session/set_config_option') {
+          if (msg.params.value === 'high' && model.startsWith('reject')) {
+            send({ id: msg.id, error: { code: -32602, message: 'Rejected' } });
+            return;
+          }
+          effort = String(msg.params.value);
+          send({ id: msg.id, result: { configOptions: opts() } });
+        } else if (msg.method === 'session/prompt') {
+          send({ method: 'session/update', params: { sessionId: 'fl-resumed-rollback', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: model + '|' + effort } } } });
+          send({ id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `);
+    // No launch model: only session/load reveals the native rollback baseline.
+    const session = new FreeLoopAcpSession({
+      executable: serverBin, cwd: dir, env: process.env, nativeSessionId: 'fl-resumed-rollback',
+    });
+    try {
+      await session.prompt('warm', {}, new AbortController().signal);
+      expect(await session.updateRuntimeConfig({ model: 'reject-first', effort: 'high' })).toEqual({
+        status: 'invalid', choices: ['low', 'medium', 'high'],
+      });
+      expect((await session.prompt('restored', {}, new AbortController().signal)).content).toBe('m-restored|low');
+
+      expect(await session.updateRuntimeConfig({ model: 'auto', effort: 'medium' })).toEqual({ status: 'applied' });
+      expect(await session.updateRuntimeConfig({ model: 'reject-second', effort: 'high' })).toEqual({
+        status: 'invalid', choices: ['low', 'medium', 'high'],
+      });
+      expect((await session.prompt('auto', {}, new AbortController().signal)).content).toBe('auto|medium');
+    } finally {
+      await session.close();
+    }
   });
 
   it('FreeLoopAcpSession hot-switches model and reasoning effort via ACP without respawning and handles busy/legacy fallbacks', async () => {

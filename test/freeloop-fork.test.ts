@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -146,8 +146,7 @@ describe('FreeLoop ACP session/fork support', () => {
     chmodSync(bin, 0o755);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin, '--fork-from', 'fl_parent_cli_1'], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin, '--fork-from', 'fl_parent_cli_1'], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

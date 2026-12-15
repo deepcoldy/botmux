@@ -377,36 +377,78 @@ describe('FreeLoop turn identity reconciliation and idle-prompt recovery', () =>
     expect(terminals).toEqual(['om_queued_b', 'om_steered_c']);
   });
 
-  it('clears stale queued turns and releases authority on FreeLoop idle screen prompt_ready', () => {
-    const { scope, syncFromDisk, advanceQueued, flushPending } = createMarkPromptReadyHarness();
+  it('reconciles a non-head queued final through OSC even when a stale runner host remains', async () => {
+    const { scope, sent } = createControlHarness();
+    scope.setCaptureIdentity('om_host_a', 1);
+    scope.markActiveTurnStarted({ turnId: 'om_host_a', dispatchAttempt: 1 });
+    // A reattached/replayed runner state can outlive the worker's current turn.
+    // It must not prevent the OSC owner gate from finding the exact queued final.
+    scope.freeloopRunnerState.activeTurn = {
+      turnId: 'om_stale_host', dispatchAttempt: 1, nativeSessionId: 'fl_sess_stale',
+    };
+    scope.queuedTypeAheadTurns.push(
+      { turnId: 'om_queued_b', dispatchAttempt: 1 },
+      { turnId: 'om_queued_c', dispatchAttempt: 1 },
+    );
+
+    scope.oscFinal({ turnId: 'om_queued_c', dispatchAttempt: 1, content: 'finished C' });
+    await Promise.resolve();
+
+    expect(sent.filter(m => m.type === 'turn_terminal').map(m => m.turnId)).toEqual(['om_queued_c']);
+    expect(sent.some(m => m.type === 'turn_terminal' && m.turnId === 'om_queued_c' && m.status === 'completed')).toBe(true);
+    expect(scope.currentBotmuxTurnId).toBe('om_queued_c');
+    expect(scope.queuedTypeAheadTurns).toEqual([]);
+    expect(scope.retiredTurnIds.has('om_queued_b')).toBe(true);
+  });
+
+  it('preserves live queued turns on screen-only idle without runner queue-drain evidence', () => {
+    const { scope, sent, syncFromDisk, advanceQueued, flushPending } = createMarkPromptReadyHarness();
     scope.markActiveTurnStarted({ turnId: 'om_stale_promoted' });
-    scope.queuedTypeAheadTurns.push({ turnId: 'om_zombie_1' }, { turnId: 'om_zombie_2' });
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_live_1' }, { turnId: 'om_live_2' });
 
     scope.markPromptReady('screen');
 
-    expect(scope.activeTurnAuthority.snapshot()).toBeUndefined();
-    expect(scope.queuedTypeAheadTurns).toEqual([]);
-    expect(scope.freeloopRunnerState.activeTurn).toBeUndefined();
+    // The runner prints the same prompt between queued turns. Screen evidence
+    // alone must not tombstone a turn whose final can still arrive.
+    expect(scope.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['om_live_1', 'om_live_2']);
+    expect(sent.filter(m => m.type === 'type_ahead_turn_dropped')).toEqual([]);
+    expect(scope.freeloopRunnerState.activeTurn).toEqual({ turnId: 'om_stale_host' });
     expect(scope.isPromptReady).toBe(true);
     expect(syncFromDisk).not.toHaveBeenCalled();
     expect(advanceQueued).not.toHaveBeenCalled();
     expect(flushPending).toHaveBeenCalled();
   });
 
-  it('also clears stale queued turns on the first idle prompt after warm reattach', () => {
-    const { scope, syncFromDisk, advanceQueued, flushPending } = createMarkPromptReadyHarness();
+  it('also preserves live queued turns on a screen-only prompt after warm reattach', () => {
+    const { scope, sent, syncFromDisk, advanceQueued, flushPending } = createMarkPromptReadyHarness();
     scope.awaitingFirstPrompt = true;
     scope.clearPostHookEvidenceFallback = vi.fn();
     scope.renderer = { markNewTurn: vi.fn() };
     scope.settleRestartAtFirstPrompt = vi.fn();
     scope.requeuedInflightAtSpawn = 0;
     scope.markActiveTurnStarted({ turnId: 'om_stale_promoted' });
-    scope.queuedTypeAheadTurns.push({ turnId: 'om_zombie_reattach' });
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_live_reattach' });
 
     scope.markPromptReady('screen');
 
+    expect(scope.queuedTypeAheadTurns.map((q: any) => q.turnId)).toEqual(['om_live_reattach']);
+    expect(sent.filter(m => m.type === 'type_ahead_turn_dropped')).toEqual([]);
+    expect(scope.isPromptReady).toBe(true);
+    expect(syncFromDisk).not.toHaveBeenCalled();
+    expect(advanceQueued).not.toHaveBeenCalled();
+    expect(flushPending).toHaveBeenCalled();
+  });
+
+  it('clears stale queued records only after deterministic runner queue-drain idle', () => {
+    const { scope, syncFromDisk, advanceQueued, flushPending } = createMarkPromptReadyHarness();
+    scope.markActiveTurnStarted({ turnId: 'om_stale_promoted' });
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_zombie_1' }, { turnId: 'om_zombie_2' });
+
+    scope.markPromptReady('program-status');
+
     expect(scope.activeTurnAuthority.snapshot()).toBeUndefined();
     expect(scope.queuedTypeAheadTurns).toEqual([]);
+    expect(scope.freeloopRunnerState.activeTurn).toBeUndefined();
     expect(scope.isPromptReady).toBe(true);
     expect(syncFromDisk).not.toHaveBeenCalled();
     expect(advanceQueued).not.toHaveBeenCalled();

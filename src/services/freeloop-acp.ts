@@ -117,12 +117,6 @@ export interface FreeLoopAcpTurnCallbacks {
   onUpdate?: (update: Record<string, unknown>) => void;
 }
 
-export interface FreeLoopAcpOptions extends FreeLoopAcpSessionOptions, FreeLoopAcpTurnCallbacks {
-  content: string;
-  images?: readonly FreeLoopAcpImageBlock[];
-  onSession: (id: string) => void;
-}
-
 export interface FreeLoopAcpResult {
   content: string;
   usage?: FreeLoopUsage;
@@ -143,6 +137,7 @@ const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 const CONTROL_RPC_TIMEOUT_MS = 30_000;
 const CONFIG_UPDATE_TIMEOUT_MS = 12_000;
+const EXPIRED_RPC_ID_CAP = 256;
 const EOF_GRACE_MS = 150;
 const SIGKILL_GRACE_MS = 1_000;
 
@@ -593,6 +588,8 @@ class AcpConnection {
   readonly child: ChildProcessWithoutNullStreams;
   readonly closed: Promise<void>;
   private readonly pending = new Map<number, PendingRpc>();
+  private readonly expiredRpcIds = new Set<number>();
+  private readonly expiredRpcOrder: number[] = [];
   private sequence = 0;
   capabilitiesKnown = false;
   steerCapabilityKnown = false;
@@ -602,6 +599,8 @@ class AcpConnection {
   setModelSupported = false;
   setConfigOptionSupported = false;
   sessionId?: string;
+  /** Latest native model selection, including an explicit `auto`. */
+  observedModel?: string;
   activeTurn?: ActiveTurnState;
   dead = false;
   closing = false;
@@ -611,7 +610,7 @@ class AcpConnection {
   constructor(
     child: ChildProcessWithoutNullStreams,
     private readonly onFatal: (conn: AcpConnection, error: Error) => void,
-    private readonly onConfigUpdate?: (payload: JsonObject, sessionId?: string) => void,
+    private readonly onConfigUpdate?: (payload: JsonObject, sessionId: string | undefined, conn: AcpConnection) => void,
   ) {
     this.child = child;
     this.closed = new Promise<void>(resolve => child.once('close', () => resolve()));
@@ -663,6 +662,15 @@ class AcpConnection {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
+  private rememberExpiredRpc(id: number): void {
+    this.expiredRpcIds.add(id);
+    this.expiredRpcOrder.push(id);
+    if (this.expiredRpcOrder.length > EXPIRED_RPC_ID_CAP) {
+      const oldest = this.expiredRpcOrder.shift();
+      if (oldest !== undefined) this.expiredRpcIds.delete(oldest);
+    }
+  }
+
   rpc(method: string, params: JsonObject, timeoutOption: boolean | number = true): Promise<JsonObject> {
     if (this.failure || this.closing || this.dead) {
       return Promise.reject(this.failure ?? new Error('FreeLoop ACP closed'));
@@ -677,6 +685,9 @@ class AcpConnection {
       const timer = timeoutMs !== undefined
         ? setTimeout(() => {
             if (!this.pending.delete(id)) return;
+            // A valid peer may still answer after the local deadline. Remember
+            // the id so that response is ignored instead of killing the wire.
+            this.rememberExpiredRpc(id);
             reject(new Error(`FreeLoop ACP ${method} timed out`));
           }, timeoutMs)
         : undefined;
@@ -733,7 +744,7 @@ class AcpConnection {
       if (!update) return;
       if (update.sessionUpdate === 'config_option_update') {
         const sid = typeof message.params.sessionId === 'string' ? message.params.sessionId : this.sessionId;
-        this.onConfigUpdate?.(update, sid);
+        this.onConfigUpdate?.(update, sid, this);
         return;
       }
       const turn = this.activeTurn;
@@ -771,7 +782,10 @@ class AcpConnection {
 
     if (typeof message.id !== 'number') throw new Error('FreeLoop ACP invalid response id');
     const request = this.pending.get(message.id);
-    if (!request) throw new Error('FreeLoop ACP unknown response id');
+    if (!request) {
+      if (this.expiredRpcIds.has(message.id)) return;
+      throw new Error('FreeLoop ACP unknown response id');
+    }
     this.pending.delete(message.id);
     clearTimeout(request.timer);
     if (isObject(message.error)) {
@@ -869,8 +883,27 @@ export class FreeLoopAcpSession {
     this.mcpServers = normalizeFreeLoopAcpMcpServers(opts.mcpServers);
   }
 
-  private emitRuntimeFromPayload(payload: JsonObject, sessionId?: string): void {
+  private emitRuntimeFromPayload(payload: JsonObject, sessionId?: string, conn?: AcpConnection): void {
     const state = extractFreeLoopRuntimeState(payload, sessionId ?? this.nativeSessionId);
+    if (conn) {
+      let observedModel = state?.model;
+      if (!observedModel && Array.isArray(payload.configOptions)) {
+        for (const raw of payload.configOptions) {
+          if (!isObject(raw) || raw.id !== 'model' || typeof raw.currentValue !== 'string') continue;
+          const value = raw.currentValue.trim();
+          if (value) observedModel = value;
+        }
+      }
+      if (!observedModel && isObject(payload.models) && typeof payload.models.currentModelId === 'string') {
+        const value = payload.models.currentModelId.trim();
+        if (value) observedModel = value;
+      }
+      if (!observedModel && typeof payload.modelId === 'string') {
+        const value = payload.modelId.trim();
+        if (value) observedModel = value;
+      }
+      if (observedModel) conn.observedModel = observedModel;
+    }
     if (state) this.opts.onRuntimeState?.(state);
   }
 
@@ -911,7 +944,7 @@ export class FreeLoopAcpSession {
       conn => {
         if (this.conn === conn) this.conn = undefined;
       },
-      (payload, sid) => this.emitRuntimeFromPayload(payload, sid),
+      (payload, sid, current) => this.emitRuntimeFromPayload(payload, sid, current),
     );
   }
 
@@ -983,7 +1016,7 @@ export class FreeLoopAcpSession {
         this.pendingConfig = undefined;
       }
       this.opts.onSession?.(sessionId);
-      this.emitRuntimeFromPayload(control, sessionId);
+      this.emitRuntimeFromPayload(control, sessionId, conn);
       return conn;
     } catch (error) {
       if (this.conn === conn) this.conn = undefined;
@@ -1135,7 +1168,7 @@ export class FreeLoopAcpSession {
         const res = conn.setModelSupported
           ? await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: pending.model }, remaining)
           : await conn.rpc('session/set_config_option', { sessionId: conn.sessionId, configId: 'model', value: pending.model }, remaining);
-        this.emitRuntimeFromPayload(res, conn.sessionId);
+        this.emitRuntimeFromPayload(res, conn.sessionId, conn);
       }
       if (pending.effort || pending.clearEffort) {
         const remaining = deadline - Date.now();
@@ -1145,7 +1178,7 @@ export class FreeLoopAcpSession {
           configId: 'reasoning_effort',
           value: pending.clearEffort ? 'default' : pending.effort!,
         }, remaining);
-        this.emitRuntimeFromPayload(res, conn.sessionId);
+        this.emitRuntimeFromPayload(res, conn.sessionId, conn);
       }
       if (this.configEpoch === flushEpoch) {
         this.pendingConfig = undefined;
@@ -1206,7 +1239,7 @@ export class FreeLoopAcpSession {
         return { status: 'unavailable' };
       }
       const deadline = Date.now() + CONFIG_UPDATE_TIMEOUT_MS;
-      const prevModel = this.desiredModel ?? 'auto';
+      const prevModel = conn.observedModel ?? this.desiredModel ?? 'auto';
       let usedModelSetter: 'set_model' | 'set_config_option' | undefined;
       try {
         if (nextModel) {
@@ -1216,7 +1249,7 @@ export class FreeLoopAcpSession {
           const modelRes = setter === 'set_model'
             ? await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: nextModel }, remaining)
             : await conn.rpc('session/set_config_option', { sessionId: conn.sessionId, configId: 'model', value: nextModel }, remaining);
-          this.emitRuntimeFromPayload(modelRes, conn.sessionId);
+          this.emitRuntimeFromPayload(modelRes, conn.sessionId, conn);
           usedModelSetter = setter;
         }
         if (nextEffort || clearEffort) {
@@ -1227,7 +1260,7 @@ export class FreeLoopAcpSession {
             configId: 'reasoning_effort',
             value: clearEffort ? 'default' : nextEffort!,
           }, remaining);
-          this.emitRuntimeFromPayload(effortRes, conn.sessionId);
+          this.emitRuntimeFromPayload(effortRes, conn.sessionId, conn);
         }
       } catch (err) {
         let rollbackFailed = false;
@@ -1239,7 +1272,7 @@ export class FreeLoopAcpSession {
               const rbRes = usedModelSetter === 'set_model'
                 ? await conn.rpc('session/set_model', { sessionId: conn.sessionId, modelId: prevModel }, remaining)
                 : await conn.rpc('session/set_config_option', { sessionId: conn.sessionId, configId: 'model', value: prevModel }, remaining);
-              this.emitRuntimeFromPayload(rbRes, conn.sessionId);
+              this.emitRuntimeFromPayload(rbRes, conn.sessionId, conn);
               rolledBack = true;
             } catch {
               rolledBack = false;
@@ -1316,36 +1349,5 @@ export class FreeLoopAcpSession {
     if (conn) {
       await conn.teardown(new Error('FreeLoop ACP closed'), true);
     }
-  }
-}
-
-/** Drive `freeloop acp` over NDJSON stdio for one turn; reap the owned process group on exit or abort. */
-export async function runFreeLoopAcp(opts: FreeLoopAcpOptions, signal: AbortSignal): Promise<FreeLoopAcpResult> {
-  const session = new FreeLoopAcpSession({
-    executable: opts.executable,
-    cwd: opts.cwd,
-    env: opts.env,
-    sessionsDir: opts.sessionsDir,
-    nativeSessionId: opts.nativeSessionId,
-    model: opts.model,
-    reasoningEffort: opts.reasoningEffort,
-    mcpConfig: opts.mcpConfig,
-    mcpOAuthTokens: opts.mcpOAuthTokens,
-    mcpServers: opts.mcpServers,
-  });
-  try {
-    return await session.prompt(
-      opts.content,
-      {
-        onSession: opts.onSession,
-        onController: opts.onController,
-        onText: opts.onText,
-        onTool: opts.onTool,
-      },
-      signal,
-      opts.images,
-    );
-  } finally {
-    await session.close();
   }
 }

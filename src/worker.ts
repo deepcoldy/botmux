@@ -35921,7 +35921,9 @@ function handleAppRunnerOscMarker(body: string): void {
   if (lastInitConfig?.cliId === 'freeloop' && kind === 'final' && typeof payload?.turnId === 'string'
     && payload.turnId !== currentBotmuxTurnId) {
     const host = freeloopRunnerState.activeTurn;
-    const next = queuedTypeAheadTurns[0];
+    const markerAttempt = typeof payload.dispatchAttempt === 'number'
+      && Number.isInteger(payload.dispatchAttempt) && payload.dispatchAttempt >= 0
+      ? payload.dispatchAttempt : undefined;
     if (host && host.turnId === payload.turnId && host.dispatchAttempt === payload.dispatchAttempt
       && currentBotmuxTurnId && Array.isArray(payload.steeredTurns)
       && payload.steeredTurns.some((member: unknown) => {
@@ -35929,10 +35931,16 @@ function handleAppRunnerOscMarker(body: string): void {
         return entry?.turnId === currentBotmuxTurnId && entry?.dispatchAttempt === currentBotmuxDispatchAttempt;
       })) {
       owner = { turnId: host.turnId, dispatchAttempt: host.dispatchAttempt };
-    } else if (!host && !durableTurnInFlight && next && next.turnId === payload.turnId
-      && next.dispatchAttempt === payload.dispatchAttempt && !retiredTurnIds.has(next.turnId)
-      && !turnTerminalEmitted(next.turnId, next.dispatchAttempt)) {
-      owner = { turnId: next.turnId, dispatchAttempt: next.dispatchAttempt };
+    } else if (!durableTurnInFlight) {
+      // Case 1 in handleTrustedCodexAppMarker searches the whole FIFO. Select
+      // the same exact live owner here, or the receiver swallows a non-head
+      // final before that reconciliation can run.
+      const matched = queuedTypeAheadTurns.find(q =>
+        q.turnId === payload.turnId
+        && (markerAttempt === undefined || q.dispatchAttempt === markerAttempt)
+        && !retiredTurnIds.has(q.turnId)
+        && !turnTerminalEmitted(q.turnId, q.dispatchAttempt));
+      if (matched) owner = { turnId: matched.turnId, dispatchAttempt: matched.dispatchAttempt };
     }
   }
   if ((lastInitConfig?.cliId === 'minimax' || lastInitConfig?.cliId === 'atomcode' || lastInitConfig?.cliId === 'qodercli' || lastInitConfig?.cliId === 'freeloop') && minimaxFinalReceiver.accept(kind,
@@ -38105,7 +38113,14 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   const freeloopIdleScreenConfirmed = lastInitConfig?.cliId === 'freeloop'
     && source === 'screen'
     && !durableTurnInFlight;
-  if ((beforeMarkerSync.releaseActiveTurnAuthority || freeloopIdleScreenConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
+  // A screen prompt is emitted between queued runner turns too; it cannot
+  // prove that their records are stale. OSC idle is emitted only after the
+  // runner has drained its local queue, so only that edge may retire leftovers.
+  const freeloopQueueDrainConfirmed = lastInitConfig?.cliId === 'freeloop'
+    && source === 'program-status'
+    && !durableTurnInFlight
+    && queuedTypeAheadTurns.length > 0;
+  if ((beforeMarkerSync.releaseActiveTurnAuthority || freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) && !readyContinuesTurn && !holdKeepsAuthority) {
     const activeBeforeRelease = typeof activeTurnAuthority !== 'undefined'
       && typeof activeTurnAuthority?.snapshot === 'function'
       ? activeTurnAuthority.snapshot()
@@ -38159,7 +38174,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (typeof settlePendingLocalPassthroughTurns === 'function') {
     settlePendingLocalPassthroughTurns();
   }
-  if (freeloopIdleScreenConfirmed) {
+  if (freeloopQueueDrainConfirmed) {
     if (typeof freeloopRunnerState !== 'undefined') {
       freeloopRunnerState.activeTurn = undefined;
     }
@@ -38171,15 +38186,15 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
         });
       }
       writeCliPidMarker();
-      log(`FreeLoop reached idle prompt with ${staleQueued.length} stale queued type-ahead turn(s) — cleared before ready`);
+      log(`FreeLoop reached drained idle with ${staleQueued.length} stale queued type-ahead turn(s) — cleared before ready`);
     }
   }
   const beforeSyncTurnId = currentBotmuxTurnId;
   const beforeSyncDispatchAttempt = currentBotmuxDispatchAttempt;
-  const syncedFromDisk = freeloopIdleScreenConfirmed ? false : syncQueuedTurnsFromMarkerDisk();
+  const syncedFromDisk = (freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) ? false : syncQueuedTurnsFromMarkerDisk();
   let advancedQueuedTurn = beforeSyncTurnId !== currentBotmuxTurnId
     || beforeSyncDispatchAttempt !== currentBotmuxDispatchAttempt;
-  if (!freeloopIdleScreenConfirmed && readyTransition(syncedFromDisk).advanceQueuedTurn) {
+  if (!(freeloopIdleScreenConfirmed || freeloopQueueDrainConfirmed) && readyTransition(syncedFromDisk).advanceQueuedTurn) {
     advancedQueuedTurn = true;
     advanceQueuedTypeAheadTurn('prompt_ready');
   }

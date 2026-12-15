@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawnTsScript } from './helpers/ts-runner.js';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -123,8 +123,7 @@ describe('FreeLoop ACP CoT collector & marker normalizer', () => {
     `);
 
     const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const tsxBin = resolve(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const child = spawn(tsxBin, [runnerEntry, '--freeloop-bin', bin], {
+    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

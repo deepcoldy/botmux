@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { FREELOOP_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
@@ -12,7 +11,7 @@ import { resolveRunnerPath } from './runner-path.js';
 import { locateExecutable } from '../../utils/executable.js';
 import type { CliAdapter } from './types.js';
 
-import { freeloopDataDir } from '../../services/freeloop-usage.js';
+import { freeloopDataDir, freeloopDefaultDataDir } from '../../services/freeloop-usage.js';
 export { freeloopDataDir };
 
 /** Find the enclosing `@freeloop-ai/cli` package root for read-only sandbox binding. */
@@ -146,7 +145,7 @@ export function createFreeLoopAdapter(pathOverride?: string): CliAdapter {
       const defaultMcpConfig = join(dataDir, 'mcp.json');
       if (explicitMcpConfig) {
         args.push('--mcp-config', resolve(explicitMcpConfig));
-      } else if (dataDir !== join(homedir(), '.freeloop') && existsSync(defaultMcpConfig)) {
+      } else if (dataDir !== freeloopDefaultDataDir(nativeEnv) && existsSync(defaultMcpConfig)) {
         // Only pin --mcp-config when FREELOOP_HOME diverges from ~/.freeloop,
         // preserving FreeLoop's default user + project (.freeloop/mcp.json) merge otherwise.
         args.push('--mcp-config', defaultMcpConfig);

@@ -5,9 +5,14 @@ import type { SessionUsageSnapshot } from '../core/cost-calculator.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import type { FreeLoopUsage } from './freeloop-acp.js';
 
+export function freeloopDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return join(home, '.freeloop');
+}
+
 export function freeloopDataDir(env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.FREELOOP_HOME?.trim();
-  return custom ? resolve(custom) : join(homedir(), '.freeloop');
+  return custom ? resolve(custom) : freeloopDefaultDataDir(env);
 }
 
 const summary = 'botmux-usage.json';
