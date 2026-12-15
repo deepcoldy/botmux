@@ -85,6 +85,11 @@ export function activePlatformCredentialBindingKey(platformUrl?: string): string
   return binding ? platformBindingKey(binding) : undefined;
 }
 
+/** Canonical URL shared by authorization and later identity selection. */
+export function activePlatformCredentialUrl(platformUrl?: string): string | undefined {
+  return deps.readBinding(platformUrl)?.platformUrl.replace(/\/+$/, '');
+}
+
 const realDeps: Deps = {
   readBinding: (platformUrl?: string) => {
     const b = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);

@@ -26,6 +26,7 @@ import { meegoAuthorizationContinuation } from '../src/core/meego-authorization-
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import { activePlatformScopeFallback, __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
@@ -43,6 +44,7 @@ let session: any;
 
 beforeEach(async () => {
   __resetPersonDirectoryForTest();
+  __resetPlatformScopeFallbackForTest();
   session = {
     session: { sessionId: 'auth-session', status: 'active', backendType: 'pty' },
     // A 1:1 chat with the requester: the only place auth request hands the
@@ -71,6 +73,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  __setPlatformCredentialDepsForTest(null);
+  __resetPlatformScopeFallbackForTest();
   clearLarkToolDelegations(config.session.dataDir, 'auth-session');
   await ipc.close();
   setIpcAuthSecret(null);
@@ -104,6 +108,38 @@ function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
     larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
   }, resolvedBlockedUsers: [] } as any);
 }
+
+describe('legacy auto scope revalidation', () => {
+  it('re-probes after memory loss and reuses a covering local grant without reauthorizing', async () => {
+    const required = 'im:chat:read';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
+    expect(body.message).toContain(required);
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({
+      sessionId: 'auth-session', turnId: 'om_turn', scopes: [required],
+    });
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(activePlatformScopeFallback({
+      platformUrl: 'https://platform.example.test', appId: 'cli_test', openId: 'ou_sender',
+    })?.requestedScopes).toEqual([required]);
+  });
+});
 
 describe('agent authorization in a group chat', () => {
   beforeEach(() => { session.chatType = 'group'; });

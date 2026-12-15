@@ -1221,7 +1221,7 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-): { authUrl: string; state: string } {
+): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
   if (hosted) requireHostedOAuthTransport(appId);
@@ -1271,7 +1271,7 @@ export function generateAuthUrl(
   }
   cleanupPendingLogins();
 
-  return { authUrl, state };
+  return { authUrl, state, expiresAt: pendingLogins.get(state)!.createdAt + 5 * 60_000 };
 }
 
 /** Structured callback outcome for programmatic receivers (dashboard IPC).

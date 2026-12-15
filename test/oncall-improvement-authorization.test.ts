@@ -6,6 +6,8 @@ import { checkOncallImprovementCredential, createOncallImprovementRuntime } from
 import { normalizeOncallSelfImprovementConfig, requiredScopes } from '../src/services/oncall-improvement/policy.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { BoundLarkUserCredential } from '../src/core/lark-tool-platform-credential.js';
+import * as platformAuthorization from '../src/core/platform-authorization-request.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 
 const appId = 'cli_fixture';
 const owner = 'ou_fixture';
@@ -103,6 +105,40 @@ it('lets the owner explicitly reauthorize without an Oncall group after app chec
     expect(url.searchParams.get('scope')?.split(' ')).not.toContain('im:chat:read');
   } finally {
     runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('falls back to the Bot app for an auto draft when the platform rejects a required scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-draft-scope-fallback-'));
+  const ask = vi.spyOn(platformAuthorization, 'askPlatformToAuthorize').mockResolvedValue({
+    kind: 'scope_not_enabled', notEnabledScopes: ['im:message.group_msg:get_as_user'],
+  });
+  const runtime = createOncallImprovementRuntime(appId, dir, {
+    bot: () => ({ ...bot, defaultOncall: { enabled: true, workingDir: dir },
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user'], credentialSource: 'auto' }) }),
+    owner: () => owner, groups: () => [], sessions: () => [], now: () => 10,
+    credential: async () => ({ readiness: { state: 'no_oncall_groups', source: 'platform', checkedAt: 10,
+      authorizeUrl: 'https://platform.example.test/credentials' } }),
+    diagnostics: async () => ({
+      appPermissions: { status: 'granted', scopes: [] },
+      redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+      publication: { status: 'published' },
+    }),
+    collect: async () => ({ coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [] }),
+    analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  });
+  try {
+    const result = await runtime.authorizeDraft(cfg);
+    if (!('authUrl' in result) || !result.authUrl) throw new Error('Expected local Bot OAuth');
+    const url = new URL(result.authUrl);
+    expect(url.searchParams.get('client_id')).toBe(appId);
+    expect(url.searchParams.get('scope')?.split(' ')).toContain('im:message.group_msg:get_as_user');
+    expect(ask).toHaveBeenCalledOnce();
+    expect(result).not.toHaveProperty('delivery');
+  } finally {
+    runtime.stop();
+    ask.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
 });

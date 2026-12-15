@@ -19,9 +19,15 @@ import { withHardTimeout } from '../platform/credential-grant-client.js';
 import { TRIGGER_USER_AUTH_TOOLS, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { logger } from '../utils/logger.js';
 import { capabilityOfTool, policyFromConfig } from './identity-policy.js';
-import { hostedTurnGrantSourceFor, platformUnionIdFor } from './platform-credential-source.js';
+import {
+  activePlatformCredentialBindingKey,
+  activePlatformCredentialUrl,
+  hostedTurnGrantSourceFor,
+  platformBindingUrlForTransport,
+  platformUnionIdFor,
+} from './platform-credential-source.js';
+import { rememberPlatformScopeFallback } from './lark-scope-fallback.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
-import { activePlatformCredentialBindingKey } from './platform-credential-source.js';
 import { LINK_RESEND_MS } from './provider-auth-request.js';
 import { frozenReplyContextForTurn } from './reply-target.js';
 
@@ -46,6 +52,9 @@ export type PlatformAuthorizationRequestResult =
   | { kind: 'legacy' }
   /** Several cards were already sent to the person today; nothing was sent. */
   | { kind: 'request_cap'; repeat?: true }
+  /** The platform app cannot enable these Lark scopes. A mixed-tool request was
+   * rejected atomically, so any non-Lark tools were retried without scopes. */
+  | { kind: 'scope_not_enabled'; notEnabledScopes: string[]; otherToolsResult?: PlatformAuthorizationRequestResult }
   /** The platform did not take the request; nothing was sent. `guardRefused`
    * distinguishes a caller's turn fence from a platform/lookup failure so a
    * different, still-valid caller sharing the request can try on its own. */
@@ -209,7 +218,7 @@ async function ask(
   if (liveTools.length !== tools.length || liveTools.some((tool, index) => tool !== tools[index])) {
     return { kind: 'unavailable' };
   }
-  const bindingKey=activePlatformCredentialBindingKey(),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
+  const bindingKey=activePlatformCredentialBindingKey(platformBindingUrlForTransport(args.botConfig.larkTransport)),epoch=readCliAuthEpoch(args.openId??''),unionEpoch=readCliAuthEpoch(unionId);
   onDispatch();
   const result = await d.request({
     unionId, appId: args.botConfig.larkAppId, tools,
@@ -247,6 +256,38 @@ async function ask(
   switch (result.reason) {
     case 'not_deployed': return { kind: 'legacy' };
     case 'request_cap': return { kind: 'request_cap' };
+    case 'scope_not_enabled': {
+      // Only a scoped Lark request has a meaningful fallback. In particular, a
+      // non-Lark-only response must never recurse into the identical tool set.
+      if (!tools.includes('lark-cli') || scopes.length === 0) return unavailable('invalid scope_not_enabled response');
+      const selectedPlatformUrl = platformBindingUrlForTransport(args.botConfig.larkTransport);
+      const authorityStillCurrent = () => (!bindingKey || bindingKey === activePlatformCredentialBindingKey(selectedPlatformUrl))
+        && epoch === readCliAuthEpoch(args.openId ?? '') && unionEpoch === readCliAuthEpoch(unionId);
+      if (!callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      const remember = () => rememberPlatformScopeFallback({
+        platformUrl: activePlatformCredentialUrl(selectedPlatformUrl),
+        appId: args.botConfig.larkAppId,
+        ...(args.openId ? { openId: args.openId } : {}),
+        unionId,
+      }, scopes, result.notEnabledScopes, d.now());
+      logger.info(`[platform-auth] platform app has not enabled Lark scopes: ${result.notEnabledScopes.join(' ')}`);
+      const otherTools = tools.filter(tool => tool !== 'lark-cli');
+      if (otherTools.length === 0) {
+        remember();
+        return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes };
+      }
+      // Phase 1 rejects the whole mixed request before storing it or sending any
+      // card. Preserve the other tools with a scope-free request under the same
+      // caller fence and hosted-turn provenance; never drop them with Lark's fallback.
+      const otherToolsResult = await ask(
+        { ...args, unionId, tools: otherTools, scopes: [] },
+        otherTools, [], hostedSource, d, onDispatch,
+      );
+      if ((otherToolsResult.kind === 'unavailable' && otherToolsResult.guardRefused)
+        || !callerAllowed(args) || !authorityStillCurrent()) return { kind: 'unavailable', guardRefused: true };
+      remember();
+      return { kind: 'scope_not_enabled', notEnabledScopes: result.notEnabledScopes, otherToolsResult };
+    }
     case 'unbound': return unavailable('machine is not bound to a platform');
     case 'failed': return unavailable(result.detail,!!result.writeOutcomeUnknown);
   }

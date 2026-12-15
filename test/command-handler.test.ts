@@ -676,6 +676,7 @@ vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(() => ({ authUrl: 'https://open.feishu.cn/auth/v1/test' })),
   getTokenStatus: vi.fn(() => 'User token: active'),
   resolveUserToken: vi.fn(async () => null),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   listAuthorizedUsers: vi.fn(() => []),
   isUsableOpenId: (x: unknown) => typeof x === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(x),
   resolveOAuthRedirectUri: vi.fn(() => 'http://127.0.0.1:9768/callback'),
