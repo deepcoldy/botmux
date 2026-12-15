@@ -12,6 +12,7 @@ import { botInjectedEnv, buildSessionChildEnv, type EnvPolicy } from '../src/cor
 import { applyGlobalSessionEnvOps, invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
 import { botOneShotEnv, botOneShotProbeEnv, resolveSessionEnv, sessionEnvLockContextForBot, sessionNetworkPolicyEnvView } from '../src/core/session-env-resolve.js';
 import { emptyEnvLayer } from '../src/core/session-env.js';
+import { openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../src/core/reply-delivery.js';
 import { readSessionEnvStamp, sessionEnvFingerprint, writeSessionEnvStamp } from '../src/services/session-env-stamp.js';
 
 let dir: string;
@@ -65,6 +66,20 @@ describe('legacy bots compose to exactly the old env', () => {
 });
 
 describe('resolveSessionEnv', () => {
+  it('feeds the global XDG layer into the oncall OpenCode capability decision', () => {
+    applyGlobalSessionEnvOps([{ op: 'set', key: 'XDG_DATA_HOME', value: '/custom/data' }]);
+    for (const cliId of ['opencode', 'opencode2']) {
+      const custom = openCodeTranscriptEnvironmentForBot({ backendType: 'pty' });
+      expect(custom.xdgDataHome).toBe('/custom/data');
+      expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', ...custom })).toBe(false);
+
+      const restoredDefault = openCodeTranscriptEnvironmentForBot({
+        backendType: 'pty', env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` },
+      });
+      expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', ...restoredDefault })).toBe(true);
+    }
+  });
+
   it('layers the global config under the bot config', () => {
     applyGlobalSessionEnvOps([
       { op: 'set', key: 'HTTPS_PROXY', value: 'http://global' },

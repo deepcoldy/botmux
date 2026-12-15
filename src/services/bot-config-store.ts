@@ -114,7 +114,7 @@ import {
 import { MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS } from './settled-reply-card-process.js';
 import { normalizeClaudeAdvisorButtonModel, parseHiddenStreamingCardButtonsInput, parseStreamingCardCommandButtonsConfig } from '../im/lark/streaming-card-buttons.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
-import { defaultReplyDeliveryFor, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
+import { defaultReplyDeliveryFor, openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import { supportsZeroPromptInjection } from '../core/prompt-injection.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
 import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
@@ -1035,7 +1035,10 @@ async function applyConfigFieldInternal(
     // transcript 依赖 CLI 有转写采集通道；没有的 CLI（或当前沙箱下采集不可用）拒绝
     // 写入，而不是落盘后运行时静默回落 send（会让模型以为不用 send 却没人转发）。
     if (spec.configKey === 'replyDelivery' && effective === 'transcript'
-        && !supportsTranscriptReplyDeliveryForBot(nextCliId, { sandbox: entry.sandbox })) {
+        && !supportsTranscriptReplyDeliveryForBot(nextCliId, {
+          sandbox: entry.sandbox,
+          ...openCodeTranscriptEnvironmentForBot(entry),
+        })) {
       return { write: false, result: 'reply_delivery_unsupported' };
     }
     if (cliSelection) {

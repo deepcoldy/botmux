@@ -1,5 +1,5 @@
 import { type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -134,6 +134,10 @@ function insertUserPart(dbPath: string, content: string, sessionId: string, dire
 const FAKE_OPENCODE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const phaseFile = process.env.FAKE_PHASE_FILE;
+const inputFile = process.env.FAKE_INPUT_FILE;
+fs.writeFileSync(process.env.FAKE_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
+fs.writeFileSync(inputFile, '');
+process.stdin.on('data', chunk => fs.appendFileSync(inputFile, chunk));
 const startup = [
   '                 █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█',
   '',
@@ -170,14 +174,16 @@ setInterval(() => {
 `;
 
 describe('OpenCode argv-baked first prompt start gate', () => {
-  it.each(['durable', 'normal', 'slow', 'unmatched', 'interrupted'])('attributes the --prompt reply once: %s', async scenario => {
-    const dispatchAttempt = scenario === 'durable' ? 1 : undefined;
+  it.each(['durable', 'normal', 'slow', 'same-text', 'unmatched', 'interrupted', 'long', 'long-durable'])('attributes the --prompt reply once: %s', async scenario => {
+    const dispatchAttempt = scenario === 'durable' || scenario === 'long-durable' ? 1 : undefined;
     const root = mkdtempSync(join(tmpdir(), 'opencode-argv-gate-'));
     tempDirs.add(root);
     const dataDir = join(root, 'session');
     const xdg = join(root, 'xdg-data');
     const dbPath = join(xdg, 'opencode', 'opencode.db');
     const phaseFile = join(root, 'paint-phase');
+    const argvFile = join(root, 'argv.json');
+    const inputFile = join(root, 'stdin.txt');
     const fakeBin = join(root, 'fake-opencode');
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(join(xdg, 'opencode'), { recursive: true });
@@ -185,7 +191,9 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     writeFileSync(fakeBin, FAKE_OPENCODE);
     chmodSync(fakeBin, 0o755);
 
-    const prompt = 'hello from argv';
+    const longOpening = scenario === 'long' || scenario === 'long-durable';
+    const prompt = '<session_id>sid-opencode-argv-gate</session_id>\n\n'
+      + (longOpening ? '长'.repeat(4_100) : 'hello from argv');
     const messages: WorkerToDaemon[] = [];
     const logs: string[] = [];
     const child = spawnWorker({
@@ -197,9 +205,11 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       LARK_APP_ID: 'app_test',
       LARK_APP_SECRET: 'secret',
       FAKE_PHASE_FILE: phaseFile,
-      ...(scenario === 'slow' || scenario === 'unmatched' ? {
+      FAKE_ARGV_FILE: argvFile,
+      FAKE_INPUT_FILE: inputFile,
+      ...(scenario === 'slow' || scenario === 'same-text' || scenario === 'unmatched' ? {
         BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '1800',
-        BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS: scenario === 'slow' ? '12000' : '2500',
+        BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS: scenario === 'unmatched' ? '2500' : '12000',
       } : {}),
       BOTMUX_TEST_SCREEN_UPDATE_INTERVAL_MS: '500',
       BOTMUX_TEST_IDLE_QUIESCENCE_MS: '700',
@@ -227,12 +237,25 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       larkAppSecret: 'secret',
       turnId: 'om_turn',
       dispatchAttempt,
-      apiOnly: scenario !== 'durable',
+      apiOnly: scenario !== 'durable' && scenario !== 'long-durable',
       cliVersion: '1.19.3',
     } satisfies DaemonToWorker);
 
     // Let the fake paint the cold-start composer as soon as the CLI spawns.
     await waitForLog(logs, child, 'Spawning fresh CLI', BOOT_TIMEOUT_MS);
+    await waitFor(() => existsSync(argvFile), Boolean, 5_000, 'fake opencode argv');
+    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    const promptArgIndex = argv.indexOf('--prompt');
+    if (longOpening) {
+      expect(promptArgIndex).toBe(-1);
+      writeFileSync(phaseFile, 'startup');
+      const queued = await waitFor(() => readFileSync(inputFile, 'utf8'),
+        input => input.includes(prompt.slice(0, 1_000)), 15_000, 'deferred original prompt prefix');
+      expect(queued).not.toContain('<botmux_opening_attempt>');
+      return;
+    }
+    const submittedPrompt = argv[promptArgIndex + 1]!;
+    expect(submittedPrompt.startsWith(`${prompt}\n\n<botmux_opening_attempt>`)).toBe(true);
     writeFileSync(phaseFile, 'startup');
 
     if (dispatchAttempt !== undefined) {
@@ -260,8 +283,10 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       );
       expect(interruptResult).toMatchObject({ delivered: true });
     }
-    if (scenario === 'slow' || scenario === 'unmatched') {
-      // Another process submitted a prefix while this CLI was still installing plugins.
+    if (scenario === 'slow' || scenario === 'same-text' || scenario === 'unmatched') {
+      // Same-text models the old generation writing the same logical envelope
+      // before this spawn's marked --prompt lands. It must never steal attach.
+      const siblingText = scenario === 'same-text' ? prompt : 'hello';
       const sibling = openDatabaseSyncNow(dbPath)!;
       try {
         const now = Date.now();
@@ -269,11 +294,11 @@ describe('OpenCode argv-baked first prompt start gate', () => {
         sibling.prepare('INSERT INTO message VALUES (?, ?, ?, ?)').run('other', 'ses_other', now,
           JSON.stringify({ role: 'user' }));
         sibling.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('other-part', 'other', 'ses_other', now,
-          JSON.stringify({ type: 'text', text: 'hello' }));
+          JSON.stringify({ type: 'text', text: siblingText }));
       } finally {
         sibling.close();
       }
-      if (scenario === 'slow') {
+      if (scenario === 'slow' || scenario === 'same-text') {
         await delay(4_200);
         expect(messages.some(m => m.type === 'turn_input_superseded' || m.type === 'turn_terminal')).toBe(false);
       } else {
@@ -291,7 +316,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
 
     // OpenCode finally consumes --prompt: the user row + session exist, and the
     // TUI redraws into the running frame.
-    insertUserPart(dbPath, prompt, 'ses_test_opencode_1', dataDir);
+    insertUserPart(dbPath, submittedPrompt, 'ses_test_opencode_1', dataDir);
     writeFileSync(phaseFile, 'running');
 
     if (scenario !== 'interrupted') {
@@ -332,7 +357,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
     );
     expect(finals).toMatchObject([{ turnId: 'om_turn', content: 'stored reply' }]);
 
-    if (scenario === 'slow') {
+    if (scenario === 'slow' || scenario === 'same-text') {
       await delay(1_200);
       expect(messages.filter(m => m.type === 'final_output')).toHaveLength(1);
       expect(messages.filter(m => m.type === 'turn_terminal')).toMatchObject([{ turnId: 'om_turn', status: 'completed' }]);

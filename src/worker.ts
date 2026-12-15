@@ -97,7 +97,7 @@ import { secureAtomcodeHome, seedIsolatedAtomcodeHome } from './services/atomcod
 import { atomcodeDataDir } from './services/atomcode-models.js';
 import { supportsZeroPromptInjection } from './core/prompt-injection.js';
 import { SCHEDULE_PROMPT_UNDELIVERED_ERROR_CODE } from './core/deferred-schedule-settlement.js';
-import { supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
+import { openCodeTranscriptEnvironment, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
 import { TurnProgressNotice, progressNoticeIntervalMinutes } from './utils/turn-progress-notice.js';
 import { traexActiveEmptyComposerReady, traexComposerHoldsInput, traexDimSuggestionMasksDraft, traexDimSuggestionMayExist, traexRestoredComposerReady } from './adapters/cli/traex-footer.js';
 import { clearBotmuxPromptEnv } from './skills/zero-injection.js';
@@ -18021,7 +18021,7 @@ let openCodeBridgeOffset = -1;
 // An empty HOME can spend over two minutes installing OpenCode plugins
 // before its first user row. After this bound the normal submit grace applies.
 const OPENCODE_OPENING_HOLD_MS = parseTestMsEnv('BOTMUX_TEST_OPENCODE_OPENING_HOLD_MS') ?? 180_000;
-let openCodeOpeningPrompt: { baseline: number; content: string; workingDir: string; owner?: CodexPendingTurn } | undefined;
+let openCodeOpeningPrompt: { baseline: number; content: string; workingDir: string; botmuxSessionId: string; owner?: CodexPendingTurn } | undefined;
 /** Codex sessionId we received via writeInput but haven't yet resolved a
  *  rollout file for. The poller keeps retrying — the file appears on
  *  Codex's first user submit, but with some race delay after our submit
@@ -24780,12 +24780,12 @@ function openCodeBridgeAttach(nativeSessionId: string, baselineExisting = false)
 function openCodeBridgeIngest(): void {
   // API-only turns may pass --prompt without a durable dispatch receipt.
   if (!openCodeBridgeSource && openCodeOpeningPrompt?.owner) {
-    const { baseline, content, workingDir, owner } = openCodeOpeningPrompt;
+    const { baseline, content, workingDir, botmuxSessionId, owner } = openCodeOpeningPrompt;
     if (!backend || cliRestartInProgress || !codexBridgeQueue.peek().includes(owner) || owner.passedBySuccessor) {
       openCodeOpeningPrompt = undefined;
       return;
     }
-    const nativeId = findOpenCodeOpeningSession(baseline, content, workingDir);
+    const nativeId = findOpenCodeOpeningSession(baseline, content, workingDir, botmuxSessionId);
     if (nativeId) {
       openCodeBridgeAttach(nativeId);
       persistCliSessionId(nativeId);
@@ -47323,7 +47323,10 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
-      && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, { sandbox: sandboxMode })) {
+      && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
+        sandbox: sandboxMode,
+        ...openCodeTranscriptEnvironment(process.env, cfg),
+      })) {
     const warnKey = `${cfg.larkAppId}:${cfg.cliId ?? ''}`;
     if (!warnedTranscriptDeliveryDegraded.has(warnKey)) {
       warnedTranscriptDeliveryDegraded.add(warnKey);
@@ -49062,11 +49065,15 @@ async function spawnCliBody(
   if (cursorOpeningMarker) {
     cursorSpawnDiscovery = { generation: spawnGeneration, sessionId: cfg.sessionId, marker: cursorOpeningMarker };
   }
-  // The nonce counts toward Cursor's argv budget even when it tips an exactly-
-  // sized prompt into the queued transport; both transports are marked below.
-  const openingPromptForArgLimit = cursorOpeningMarker && cfg.prompt
-    ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
-    : cfg.prompt;
+  // The nonce counts toward Cursor/OpenCode's argv budget even when it tips an
+  // exactly-sized prompt into the queued transport; both transports are marked below.
+  // OpenCode's prepare hook only APPENDS identity, so unlike an @file shrinking
+  // transform it must not bypass the length check merely because it changed text.
+  const openingPromptForArgLimit = cfg.cliId === 'opencode'
+    ? preparedInitialPrompt
+    : cursorOpeningMarker && cfg.prompt
+      ? appendCursorInputMarker(cfg.prompt, cursorOpeningMarker)
+      : cfg.prompt;
   const deferInitialPrompt = shouldDeferScheduledInitialPrompt(cfg) || traexAutoModelController?.config.trigger === 'quota' || shouldDeferInitialPromptForStartup({
     hasStartupCommands: spawnHasStartupWork(cfg.startupCommands, cfg.initialNativeRename),
     adoptMode: cfg.adoptMode === true,
@@ -49083,7 +49090,7 @@ async function spawnCliBody(
     adoptMode: cfg.adoptMode === true,
     passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
   }) || (effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume === true)
-    || (!promptArgPreparationChanged && shouldDeferInitialPromptForArgLimit({
+    || ((!promptArgPreparationChanged || cfg.cliId === 'opencode') && shouldDeferInitialPromptForArgLimit({
       passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
       prompt: openingPromptForArgLimit,
       maxInitialPromptArgBytes: cliAdapter.maxInitialPromptArgBytes,
@@ -49099,7 +49106,7 @@ async function spawnCliBody(
   preparedInitialPrompt = initialPromptDelivery.argvPrompt;
   lastSpawnStructuredArgvPrompt = preparedInitialPrompt;
   openCodeOpeningPrompt = cfg.cliId === 'opencode' && preparedInitialPrompt && !hasDurableInitialPrompt && !effectiveResume
-    ? { baseline: Date.now() - 1, content: preparedInitialPrompt, workingDir: cfg.workingDir }
+    ? { baseline: Date.now() - 1, content: preparedInitialPrompt, workingDir: cfg.workingDir, botmuxSessionId: cfg.sessionId }
     : undefined;
   lastSpawnQueuedInitialPrompt = initialPromptDelivery.queuedContent;
   lastSpawnQueuedInitialPromptLogicalContent = initialPromptDelivery.logicalContent;
@@ -62388,13 +62395,19 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             spawnMarker: currentSpawnMarker,
             backendType: effectiveBackendType,
           });
+          // OpenCode's per-spawn attempt marker is likewise part of the actual
+          // --prompt bytes. Keep the logical user prompt for display, but let the
+          // bridge's whole-input proof match the physical argv text.
+          const argvSubmittedMessage = msg.cliId === 'opencode'
+            ? lastSpawnStructuredArgvPrompt ?? argvMarkInput.submittedMessage
+            : argvMarkInput.submittedMessage;
           argvBridgeTurnId = codexBridgeMarkPendingTurn(
             effectiveInitialPrompt,
             preArgvTurnId,
             msg.dispatchAttempt,
             argvEvidenceStartedAtMs,
             undefined,
-            argvMarkInput.submittedMessage,
+            argvSubmittedMessage,
             argvMarkInput.cursorInputMarker,
           );
           if (argvBridgeTurnId) {

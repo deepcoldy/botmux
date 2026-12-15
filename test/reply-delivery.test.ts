@@ -317,6 +317,50 @@ describe('effectiveReplyDelivery', () => {
     expect(supportsTranscriptReplyDeliveryForBot('hermes')).toBe(true);
   });
 
+  it.each(['opencode', 'opencode2'])('%s：oncall 仅在 XDG 数据根仍是默认宿主挂载时允许 transcript', async cliId => {
+    const { supportsTranscriptReplyDeliveryForBot, openCodeTranscriptEnvironment } = await import('../src/core/reply-delivery.js');
+    const homeDir = '/home/u';
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall' })).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, {
+      sandbox: 'oncall', homeDir, xdgDataHome: '/home/u/.local/share/',
+    })).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, {
+      sandbox: 'oncall', homeDir, xdgDataHome: '/custom/data',
+    })).toBe(false);
+    // 非 oncall 不受此挂载限制；root XDG 也不能因去掉尾斜杠而被误认为未设置。
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'off', xdgDataHome: '/custom/data' })).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', homeDir, xdgDataHome: '/' })).toBe(false);
+
+    expect(openCodeTranscriptEnvironment(
+      { HOME: homeDir, XDG_DATA_HOME: '/custom/data' },
+      { env: { XDG_DATA_HOME: '/bot/data' } },
+    )).toEqual({ homeDir, xdgDataHome: '/bot/data' });
+    expect(openCodeTranscriptEnvironment(
+      { HOME: homeDir, XDG_DATA_HOME: '/custom/data' },
+      { envUnset: ['XDG_DATA_HOME'] },
+    )).toEqual({ homeDir, xdgDataHome: undefined });
+
+    const configuredHomePair = openCodeTranscriptEnvironment(
+      { HOME: '/host/home' },
+      { env: { HOME: '/configured/home', XDG_DATA_HOME: '/configured/home/.local/share' } },
+    );
+    expect(configuredHomePair).toEqual({
+      homeDir: '/host/home', xdgDataHome: '/configured/home/.local/share',
+    });
+    expect(supportsTranscriptReplyDeliveryForBot(cliId, { sandbox: 'oncall', ...configuredHomePair })).toBe(false);
+
+    vi.mocked(resolveReplyDelivery).mockReturnValue('transcript');
+    mockBotConfig({ sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
+    expect(effectiveReplyDelivery('app_a', cliId)).toBe('send');
+    mockBotConfig({ sandbox: 'oncall', env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` } });
+    expect(effectiveReplyDelivery('app_a', cliId)).toBe('transcript');
+    // 存活会话必须读 init 冻结环境，而不是后续编辑的 live bot env。
+    mockBotConfig({ sandbox: 'off', env: { XDG_DATA_HOME: `${process.env.HOME}/.local/share` } });
+    expect(effectiveReplyDelivery('app_a', cliId, undefined, {
+      sessionSandbox: 'oncall', sessionEnv: { env: { XDG_DATA_HOME: '/custom/data' } },
+    })).toBe('send');
+  });
+
   it('显式 transcript + hermes + oncall → 运行时回落 send，避免宿主采不到 state.db', () => {
     mockBotConfig({ sandbox: 'oncall' });
     expect(effectiveReplyDelivery('app_a', 'hermes')).toBe('send');
