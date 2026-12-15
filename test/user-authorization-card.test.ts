@@ -196,6 +196,26 @@ describe('user authorization Card 2.0', () => {
     expect(JSON.stringify(retried.card.data)).not.toContain('invalid_grant');
   });
 
+  it('keeps an actionable retry after the watcher settles a terminal expiry', async () => {
+    vi.useFakeTimers();
+    const auth = authorization(STATE, true);
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE, true);
+    const restart = vi.fn(async () => replacement);
+    await deliver(auth, restart);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(auth.poll).toHaveBeenCalled();
+
+    // The terminal card offers retry; the other mutating actions stay closed.
+    const loopback = await handleUserAuthorizationCardAction(action(USER_OAUTH_LOOPBACK_ACTION), APP);
+    expect(loopback.toast.type).toBe('error');
+    expect(reissueAuthorizationCodeWithLoopback).not.toHaveBeenCalled();
+
+    const retried = await handleUserAuthorizationCardAction(action(USER_OAUTH_RESTART_ACTION), APP);
+    expect(restart).toHaveBeenCalledOnce();
+    expect(JSON.stringify(retried.card.data)).toContain(NEXT_STATE);
+  });
+
   it('drops an old in-flight poll after loopback rebind and keeps the new watcher live', async () => {
     vi.useFakeTimers();
     let finishOld!: (result: { status: 'failed'; error: string; missingScopes: string[] }) => void;

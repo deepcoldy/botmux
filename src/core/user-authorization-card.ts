@@ -307,7 +307,13 @@ function rebind(record: CardRecord, authorization: UserAuthorizationRequest): vo
 export async function handleUserAuthorizationCardAction(data: CardActionData, larkAppId: string): Promise<any> {
   const { action, state, record, openId, messageId } = actionData(data);
   if (![USER_OAUTH_LOOPBACK_ACTION, USER_OAUTH_SUBMIT_ACTION, USER_OAUTH_RESTART_ACTION].includes(action)) return undefined;
-  if (!owns(record, larkAppId, openId, messageId) || record.terminal) return denied(record);
+  if (!owns(record, larkAppId, openId, messageId)) return denied(record);
+  // A settled card keeps only its restart control alive: the retry button is
+  // rendered on expired/failed terminals and must be reachable. Success is
+  // terminal with no retry button; reject a forged restart there too.
+  if (record.terminal && (action !== USER_OAUTH_RESTART_ACTION || record.terminal.kind === 'success')) {
+    return denied(record);
+  }
   const current = record;
   const L = TEXT[current.locale === 'en' ? 'en' : 'zh'];
   if (action === USER_OAUTH_LOOPBACK_ACTION) {
