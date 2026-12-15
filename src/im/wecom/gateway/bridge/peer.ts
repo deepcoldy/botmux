@@ -332,11 +332,7 @@ async function answerFromReceipt(
   if (input.operation === 'interrupt') {
     // A source revoking its own grant will not poll or ask a second time.
     // Keep result access for an ordinary /stop while retrying its interrupt.
-    if (!prior.finished) {
-      prior.interruptPending = true;
-      bridge.save();
-    }
-    await interruptFallback(bridge, prior, 'requested');
+    await beginFallbackInterrupt(bridge, prior, 'requested');
     return { ok: true };
   }
   const response = await bridge.options.core.result(prior.sessionId, prior.triggerId);
@@ -394,6 +390,18 @@ function fallbackAllowed(bridge: WecomBridge, id: string, receipt: PeerReceipt):
 // and back off transient failures without delaying a new gateway after restart.
 const interruptAfter = new WeakMap<PeerReceipt, number>();
 
+/** Persist the retry first, but never let a failed write strand a known live turn. */
+async function beginFallbackInterrupt(bridge: WecomBridge, receipt: PeerReceipt, mode: 'cleanup' | 'requested'): Promise<void> {
+  try {
+    if (!receipt.finished) {
+      receipt.interruptPending = true;
+      bridge.save();
+    }
+  } finally {
+    await interruptFallback(bridge, receipt, mode);
+  }
+}
+
 async function interruptFallback(bridge: WecomBridge, receipt: PeerReceipt, mode: 'cleanup' | 'requested' = 'cleanup'): Promise<void> {
   if (!receipt.sessionId || !receipt.triggerId) return;
   if ((interruptAfter.get(receipt) ?? 0) > Date.now()) {
@@ -406,18 +414,15 @@ async function interruptFallback(bridge: WecomBridge, receipt: PeerReceipt, mode
   } catch (error) {
     // A transfer may also return 409. Only a confirmed terminal or missing
     // turn ends cleanup. Never substitute a session-wide interrupt.
-    if (mode === 'requested') {
-      interruptAfter.set(receipt, Date.now() + 5000);
-      throw error;
-    }
     const gone = isTurnSessionGone(error) || (error instanceof CoreRejectedError &&
       ((error.status === 404 && error.errorCode === 'bad_request')
         || (error.status === 409 && (error.error === 'async trigger is already terminal'
           || error.error === 'async trigger completed before interrupt was recorded'))));
-    if (!gone) {
+    if (mode === 'requested' || !gone) {
       interruptAfter.set(receipt, Date.now() + 5000);
       // The first intent write may have failed just before this attempt.
       if (bridge.poisoned) bridge.save();
+      if (mode === 'requested') throw error;
       return;
     }
   }
@@ -514,13 +519,7 @@ async function acceptFallback(
     bridge.save();
   } catch (error) {
     receipt.status = 'cancelled';
-    receipt.interruptPending = true;
-    try {
-      bridge.save();
-    } finally {
-      // Even a failed intent write must not strand a known live turn.
-      await interruptFallback(bridge, receipt);
-    }
+    await beginFallbackInterrupt(bridge, receipt, 'cleanup');
     throw error;
   }
   return response as unknown as Record<string, unknown>;

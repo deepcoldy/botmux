@@ -15,10 +15,12 @@ import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
 import { wecomBotRoot } from '../src/im/wecom/config/runtime.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
+import { cleanupFallbacks } from '../src/im/wecom/gateway/bridge/peer.js';
 import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
 import type { NativePeerRequest } from '../src/im/wecom/gateway/native-peers.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
+import { blockWecomStateWrites } from './helpers/wecom-state-writes.js';
 
 const side = (allowedUsers: string[], extra: Partial<WecomPeerSide> = {}): WecomPeerSide => ({ allowedUsers, ...extra });
 const accepts = (target: WecomPeerSide | undefined, source: WecomPeerSide | undefined, operation: 'directory' | 'fallback' | 'result' | 'interrupt' = 'fallback', sameConnection = false) =>
@@ -425,6 +427,45 @@ describe('the quota-limit hand-over between two connections', () => {
     await new WecomBridge(target.options).tick();
     expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
     expect(targetCore.result).not.toHaveBeenCalled();
+  });
+
+  it('interrupts once on source-only revoke even when the target cannot save the intent', async () => {
+    await handOverGuestTurn();
+    const unblock = blockWecomStateWrites(target.options.stateFile);
+    try {
+      await source.receive(groupMessage('close-source', 'alice', '/revoke'));
+      await source.tick();
+      expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+      expect(targetCore.interrupt.mock.calls).toEqual([['peer-sid', 'peer-turn']]);
+    } finally {
+      unblock();
+    }
+    target = new WecomBridge(target.options);
+    await target.tick();
+    await source.tick();
+    expect(handovers().map(call => call.operation)).toEqual(['fallback', 'interrupt']);
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    expect(targetCore.result).not.toHaveBeenCalled();
+  });
+
+  it('recovers a source-only revoke when the target disk recovers during an interrupt timeout', async () => {
+    await handOverGuestTurn();
+    const unblock = blockWecomStateWrites(target.options.stateFile);
+    targetCore.interrupt.mockImplementationOnce(async () => {
+      unblock();
+      throw new Error('timeout');
+    });
+    await source.receive(groupMessage('close-source', 'alice', '/revoke'));
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+    expect(targetCore.interrupt.mock.calls).toEqual([['peer-sid', 'peer-turn']]);
+    // Restart immediately after cleanup, before the first tick's prune can
+    // mask a missing completion write by saving the state a second time.
+    await cleanupFallbacks(new WecomBridge(target.options));
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, 'peer-sid', 'peer-turn');
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+    expect(targetCore.trigger).toHaveBeenCalledTimes(1);
   });
 
   // Mutation: dropping nativeGatewayShowsAsks from wecomTurnRequest, or adding it to the peer request, turns this red.
