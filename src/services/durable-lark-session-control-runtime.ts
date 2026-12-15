@@ -1041,9 +1041,25 @@ export function createDurableLarkSessionControlRuntime(
               logger.warn(alertMessage);
               options.onWarn?.(alertMessage);
               const stillActive = options.findActiveSession(control.sessionId);
+              // Card serialization must not defeat the bounded terminal: a
+              // throwing active-card builder still leaves the notice and the
+              // refusal result, so the partition FIFO is released.
+              let timeoutCardJson: string | undefined;
+              if (stillActive) {
+                try {
+                  timeoutCardJson = options.buildActiveCard(stillActive);
+                } catch (cardError) {
+                  logger.warn(
+                    `[durable-control] close ${control.sessionId.substring(0, 8)} active card build failed during ambiguous timeout: ${
+                      cardError instanceof Error ? cardError.message : String(cardError)
+                    }`,
+                  );
+                  timeoutCardJson = undefined;
+                }
+              }
               return {
                 kind: 'completed',
-                result: result('active', stillActive ? options.buildActiveCard(stillActive) : undefined, {
+                result: result('active', timeoutCardJson, {
                   applied: false,
                   error: 'close_ambiguous_timeout',
                   noticeText: options.closeRefusedText('close_ambiguous_timeout'),
@@ -1101,6 +1117,22 @@ export function createDurableLarkSessionControlRuntime(
               || (parsed.cardJson !== undefined && typeof parsed.cardJson !== 'string')
               || (parsed.noticeText !== undefined && typeof parsed.noticeText !== 'string')) {
             throw new Error('durable lifecycle control result is invalid');
+          }
+          // A bounded close refusal (`status:'active', applied:false`, e.g. the
+          // ambiguous timeout) is a frozen replay result. If a newer lifecycle
+          // action has already advanced the canonical Session to closed, the
+          // stale active projection must neither resurrect it nor throw and
+          // poison the partition FIFO. The newer close owns the projection and
+          // output; the already-completed operation still lets its inbox claim
+          // finish. Re-read canonical because the resolve snapshot can predate
+          // the concurrent advance.
+          if (control.action === 'close'
+              && status === 'active'
+              && parsed.applied === false) {
+            const latestCanonicalRecord = await options.store.readSession(canonicalKey);
+            if (canonicalPrimarySession(latestCanonicalRecord)?.status === 'closed') {
+              return;
+            }
           }
           const persisted = options.getPersistedSession(control.sessionId);
           if (control.action === 'close' && status === 'closed'

@@ -983,4 +983,210 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
     await facade.stop();
     await store.close();
   });
+
+  it('treats a stale timeout refusal replay as superseded no-op once a newer close closed canonical', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    const initial = makeSession();
+    await admitDurableLarkSession({ facade, message: makeAdmissionMessage(), session: initial });
+
+    let persisted: Session | undefined = initial;
+    let active: DaemonSession | undefined = {
+      session: initial,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+    } as DaemonSession;
+    const closeSession = vi.fn(async () => {
+      persisted = { ...initial, status: 'closed', closedAt: '2026-12-15T00:05:00.000Z' };
+      active = undefined;
+      return { ok: true as const, outcome: 'closed' as const };
+    });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: v => { persisted = v; return v; },
+      canOperate: () => true,
+      closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed' }),
+      buildActiveCard: () => JSON.stringify({ card: 'active' }),
+      closeResidualText: () => 'residual',
+      closeRefusedText: err => `refused:${err}`,
+      resumeRefusedText: err => err,
+      ambiguousCloseTimeoutMs: 60_000,
+      now: () => now,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+
+    // op1: effect_entered crash shape -> bounded timeout refusal settles active/false.
+    const op1 = makeCloseControl('evt_stale_timeout_op1', now);
+    const resolved1 = await runtime.resolve(op1.control, {
+      claim: op1.claim,
+      signal: new AbortController().signal,
+    });
+    if (resolved1.kind !== 'target') throw new Error('expected target');
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test', ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: {
+        operationId: op1.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: resolved1.target.operationPayload,
+        createdAt: now,
+      },
+    });
+    await armDurableCloseBeforeEffect({
+      store, operationId: op1.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', now,
+    });
+    const begun = await store.beginControlOperationAttempt({
+      lease: lease.lease, operationId: op1.control.operationId,
+    });
+    if (begun.kind !== 'applied') throw new Error('expected begun');
+    await markDurableCloseEffectEntered({
+      store, operationId: op1.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', now,
+    });
+    await store.markControlOperationAmbiguous({ attempt: begun.attempt, error: 'crash' });
+    await store.releaseSessionLease(lease.lease);
+
+    now = 61_000;
+    await expect(dispatch(op1.control, {
+      claim: op1.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
+
+    // op2: user retries close and the canonical Session advances to closed.
+    now = 62_000;
+    const op2 = makeCloseControl('evt_stale_timeout_op2', now);
+    await expect(dispatch(op2.control, {
+      claim: op2.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('closed');
+
+    // op1's claim is redelivered (completion lost after its first settle): it must
+    // converge as a superseded no-op instead of throwing and poisoning the FIFO.
+    now = 67_000;
+    await expect(dispatch(op1.control, {
+      claim: op1.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('closed');
+    const op1Record = await store.readControlOperation(op1.control.operationId);
+    expect(op1Record?.state).toBe('completed');
+    const digest1 = createHash('sha256').update(op1.control.operationId).digest('hex');
+    const noticeRows = (store as unknown as {
+      db: { prepare: (sql: string) => { get: (...a: unknown[]) => { c: number } } };
+    }).db.prepare('SELECT COUNT(*) AS c FROM durable_outbox WHERE message_id = ?')
+      .get(`control_notice_${digest1}`);
+    expect(noticeRows.c).toBe(1);
+
+    await facade.stop();
+    await store.close();
+  });
+
+  it('still settles the bounded timeout with its notice when the active card builder throws', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    const initial = makeSession();
+    await admitDurableLarkSession({ facade, message: makeAdmissionMessage(), session: initial });
+
+    let persisted: Session | undefined = initial;
+    let active: DaemonSession | undefined = {
+      session: initial,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+    } as DaemonSession;
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: v => { persisted = v; return v; },
+      canOperate: () => true,
+      closeSession: async () => ({ ok: true as const, outcome: 'closed' as const }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed' }),
+      buildActiveCard: () => { throw new Error('active_card_serializer_boom'); },
+      closeResidualText: () => 'residual',
+      closeRefusedText: err => `refused:${err}`,
+      resumeRefusedText: err => err,
+      ambiguousCloseTimeoutMs: 60_000,
+      now: () => now,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    const input = makeCloseControl('evt_timeout_card_throw', now);
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected target');
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test', ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: resolved.target.operationPayload,
+        createdAt: now,
+      },
+    });
+    await armDurableCloseBeforeEffect({
+      store, operationId: input.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', now,
+    });
+    const begun = await store.beginControlOperationAttempt({
+      lease: lease.lease, operationId: input.control.operationId,
+    });
+    if (begun.kind !== 'applied') throw new Error('expected begun');
+    await markDurableCloseEffectEntered({
+      store, operationId: input.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', now,
+    });
+    await store.markControlOperationAmbiguous({ attempt: begun.attempt, error: 'crash' });
+    await store.releaseSessionLease(lease.lease);
+
+    now = 61_000;
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'completed',
+      result: expect.objectContaining({ status: 'active', applied: false, error: 'close_ambiguous_timeout' }),
+    });
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const notice = await store.readOutbox(`control_notice_${digest}`);
+    expect(notice).toBeDefined();
+    expect(parseDurableLarkOutboxRecord(notice!)).toMatchObject({ content: 'refused:close_ambiguous_timeout' });
+
+    await facade.stop();
+    await store.close();
+  });
 });
