@@ -1,0 +1,787 @@
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import {
+  countWikiLines,
+  WIKI_DIR_TO_PAGE_TYPE,
+  WIKI_INBOX_MAX_LINES,
+  WIKI_L1_HARD_MAX_LINES,
+  type WikiLintReport,
+  type WikiPageType,
+} from './types.js';
+
+export interface ParsedFrontmatterResult {
+  readonly ok: boolean;
+  readonly data?: Record<string, unknown>;
+  readonly body: string;
+  readonly error?: string;
+}
+
+export interface ExtractedMarkdownLink {
+  readonly rawTarget: string;
+  readonly line: number;
+  readonly isImage: boolean;
+}
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|cli)_[A-Za-z0-9]{12,}\b/g;
+
+interface SecretRule {
+  readonly id: string;
+  readonly pattern: RegExp;
+}
+
+const SECRET_RULES: readonly SecretRule[] = [
+  {
+    id: 'pem-private-key',
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+  },
+  {
+    id: 'sk-api-key',
+    pattern: /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    id: 'github-token',
+    pattern: /(?<![A-Za-z0-9_])(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/,
+  },
+  {
+    id: 'aws-access-key',
+    pattern: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/,
+  },
+  {
+    id: 'volc-access-key',
+    pattern: /(?<![A-Za-z0-9])AKLT[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    id: 'slack-token',
+    pattern: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  },
+  {
+    id: 'bearer-token',
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/i,
+  },
+  {
+    id: 'db-uri-password',
+    pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver):\/\/[^\s:@/]*:[^\s@/]+@[^\s/]+/i,
+  },
+  {
+    id: 'secret-assignment',
+    pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|private[_-]?key|token|secret)\s*[:=]\s*(['"`])(?![\s*]*\1)[^'"`\r\n]{6,}\1/i,
+  },
+  {
+    id: 'signed-url',
+    pattern: /https?:\/\/[^\s"'<>)]+[?&](?:X-Amz-Signature|X-Tos-Signature|X-Goog-Signature|Signature|token)=[^&\s"'<>)]+/i,
+  },
+];
+
+function toPosix(pathStr: string): string {
+  return pathStr.split(sep).join('/');
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPathInsideRoot(candidateAbs: string, rootAbs: string): boolean {
+  const rel = relative(rootAbs, candidateAbs);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) {
+    return false;
+  }
+  return !isAbsolute(rel);
+}
+
+function isValidCalendarIsoDate(value: string): boolean {
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+/**
+ * Parses leading YAML frontmatter (`---\n...\n---`) from Markdown text.
+ */
+export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResult {
+  const content = rawContent.startsWith('\uFEFF') ? rawContent.slice(1) : rawContent;
+  const lines = content.split(/\r?\n/);
+  if (lines.length === 0 || !/^---[ \t]*$/.test(lines[0] ?? '')) {
+    return { ok: false, body: content, error: 'missing opening YAML frontmatter delimiter (---)' };
+  }
+
+  let closingIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (/^---[ \t]*$/.test(lines[i] ?? '')) {
+      closingIdx = i;
+      break;
+    }
+  }
+  if (closingIdx === -1) {
+    return { ok: false, body: content, error: 'missing closing YAML frontmatter delimiter (---)' };
+  }
+
+  const yamlSource = lines.slice(1, closingIdx).join('\n');
+  const body = lines.slice(closingIdx + 1).join('\n');
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(yamlSource);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { ok: false, body, error: `invalid YAML frontmatter: ${detail}` };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, body, error: 'YAML frontmatter must be a mapping object' };
+  }
+
+  return {
+    ok: true,
+    data: parsed as Record<string, unknown>,
+    body,
+  };
+}
+
+/**
+ * Replaces fenced code block bodies with empty lines while keeping line numbers intact.
+ */
+function stripFencedCodeBlocksPreserveLines(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const output: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1] ?? '';
+        const info = openMatch[2] ?? '';
+        const char = marker[0] ?? '';
+        // CommonMark: backtick fence info strings cannot contain backticks.
+        if (char === '~' || !info.includes('`')) {
+          inFence = true;
+          fenceChar = char;
+          fenceLen = marker.length;
+          output.push('');
+          continue;
+        }
+      }
+      output.push(line);
+    } else {
+      const trimmed = line.replace(/^ {0,3}/, '');
+      const closeRe = fenceChar === '`'
+        ? new RegExp(`^\`{${fenceLen},}[ \\t]*$`)
+        : new RegExp(`^~{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(trimmed)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      output.push('');
+    }
+  }
+
+  return output.join('\n');
+}
+
+/**
+ * Linear-time inline Markdown link extractor that ignores fenced code blocks,
+ * inline code spans, and escaped brackets.
+ */
+export function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
+  const text = stripFencedCodeBlocksPreserveLines(markdown);
+  const links: ExtractedMarkdownLink[] = [];
+  const len = text.length;
+  let i = 0;
+  let line = 1;
+
+  const advance = (count: number): void => {
+    for (let k = 0; k < count && i < len; k += 1) {
+      if (text[i] === '\n') line += 1;
+      i += 1;
+    }
+  };
+
+  const skipCodeSpan = (start: number): { next: number; newlines: number } => {
+    let run = 0;
+    while (start + run < len && text[start + run] === '`') run += 1;
+    let cursor = start + run;
+    let newlines = 0;
+    while (cursor < len) {
+      if (text[cursor] === '\n') {
+        newlines += 1;
+        cursor += 1;
+        continue;
+      }
+      if (text[cursor] === '`') {
+        let closeRun = 0;
+        while (cursor + closeRun < len && text[cursor + closeRun] === '`') closeRun += 1;
+        if (closeRun === run) {
+          return { next: cursor + closeRun, newlines };
+        }
+        cursor += closeRun;
+        continue;
+      }
+      cursor += 1;
+    }
+    return { next: start + run, newlines: 0 };
+  };
+
+  while (i < len) {
+    const ch = text[i];
+
+    if (ch === '\\' && i + 1 < len && text[i + 1] !== '\n') {
+      advance(2);
+      continue;
+    }
+
+    if (ch === '`') {
+      const skipped = skipCodeSpan(i);
+      line += skipped.newlines;
+      i = skipped.next;
+      continue;
+    }
+
+    if (ch === '[') {
+      const isImage = i > 0 && text[i - 1] === '!' && !(i > 1 && text[i - 2] === '\\');
+      const startLine = line;
+      let cursor = i + 1;
+      let depth = 1;
+      let labelNewlines = 0;
+      let aborted = false;
+
+      while (cursor < len && depth > 0) {
+        const c = text[cursor];
+        if (c === '\\' && cursor + 1 < len && text[cursor + 1] !== '\n') {
+          cursor += 2;
+          continue;
+        }
+        if (c === '`') {
+          const skipped = skipCodeSpan(cursor);
+          labelNewlines += skipped.newlines;
+          cursor = skipped.next;
+          continue;
+        }
+        if (c === '\n') {
+          if (cursor + 1 < len && text[cursor + 1] === '\n') {
+            aborted = true;
+            break;
+          }
+          labelNewlines += 1;
+          cursor += 1;
+          continue;
+        }
+        if (c === '[') depth += 1;
+        else if (c === ']') depth -= 1;
+        cursor += 1;
+      }
+
+      if (!aborted && depth === 0 && cursor < len && text[cursor] === '(') {
+        let destCursor = cursor + 1;
+        while (
+          destCursor < len &&
+          (text[destCursor] === ' ' || text[destCursor] === '\t')
+        ) {
+          destCursor += 1;
+        }
+
+        let rawTarget = '';
+        let closed = false;
+
+        if (destCursor < len && text[destCursor] === '<') {
+          destCursor += 1;
+          const targetStart = destCursor;
+          while (destCursor < len && text[destCursor] !== '>' && text[destCursor] !== '\n') {
+            if (text[destCursor] === '\\' && destCursor + 1 < len) {
+              destCursor += 2;
+              continue;
+            }
+            destCursor += 1;
+          }
+          if (destCursor < len && text[destCursor] === '>') {
+            rawTarget = text.slice(targetStart, destCursor);
+            destCursor += 1;
+            while (destCursor < len && text[destCursor] !== ')' && text[destCursor] !== '\n') {
+              destCursor += 1;
+            }
+            if (destCursor < len && text[destCursor] === ')') {
+              closed = true;
+              destCursor += 1;
+            }
+          }
+        } else {
+          const targetStart = destCursor;
+          let parenDepth = 0;
+          while (destCursor < len) {
+            const dc = text[destCursor];
+            if (dc === '\\' && destCursor + 1 < len && text[destCursor + 1] !== '\n') {
+              destCursor += 2;
+              continue;
+            }
+            if (dc === '\n') {
+              break;
+            }
+            if (dc === '(') {
+              parenDepth += 1;
+              destCursor += 1;
+              continue;
+            }
+            if (dc === ')') {
+              if (parenDepth === 0) {
+                rawTarget = text.slice(targetStart, destCursor);
+                closed = true;
+                destCursor += 1;
+                break;
+              }
+              parenDepth -= 1;
+              destCursor += 1;
+              continue;
+            }
+            if (dc === ' ' || dc === '\t') {
+              rawTarget = text.slice(targetStart, destCursor);
+              // Skip optional title up to closing ')' on the same line.
+              while (destCursor < len && text[destCursor] !== ')' && text[destCursor] !== '\n') {
+                if (text[destCursor] === '\\' && destCursor + 1 < len) {
+                  destCursor += 2;
+                  continue;
+                }
+                destCursor += 1;
+              }
+              if (destCursor < len && text[destCursor] === ')') {
+                closed = true;
+                destCursor += 1;
+              }
+              break;
+            }
+            destCursor += 1;
+          }
+        }
+
+        if (closed) {
+          links.push({
+            rawTarget: rawTarget.trim(),
+            line: startLine,
+            isImage,
+          });
+          line += labelNewlines;
+          i = destCursor;
+          continue;
+        }
+      }
+    }
+
+    advance(1);
+  }
+
+  return links;
+}
+
+interface DiscoveredFile {
+  readonly absPath: string;
+  readonly relPath: string;
+}
+
+interface WalkOutcome {
+  readonly files: DiscoveredFile[];
+  readonly symlinkErrors: string[];
+}
+
+function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome {
+  const files: DiscoveredFile[] = [];
+  const symlinkErrors: string[] = [];
+  const visitedDirs = new Set<string>([canonicalRoot]);
+
+  const visit = (currentDir: string): void => {
+    const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
+      compareAscii(a.name, b.name),
+    );
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const absPath = join(currentDir, entry.name);
+      const relPath = toPosix(relative(canonicalRoot, absPath));
+      if (entry.isSymbolicLink()) {
+        symlinkErrors.push(`Gate 3: symlink is not allowed inside wiki: ${relPath}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        const realChild = realpathSync(absPath);
+        if (!visitedDirs.has(realChild)) {
+          visitedDirs.add(realChild);
+          visit(absPath);
+        }
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        files.push({ absPath, relPath });
+      }
+    }
+  };
+
+  visit(rootDir);
+  files.sort((a, b) => compareAscii(a.relPath, b.relPath));
+  return { files, symlinkErrors };
+}
+
+function getFormalPageExpectedType(relPath: string): WikiPageType | undefined {
+  const slashIdx = relPath.indexOf('/');
+  if (slashIdx <= 0) return undefined;
+  const topDir = relPath.slice(0, slashIdx);
+  return WIKI_DIR_TO_PAGE_TYPE[topDir];
+}
+
+function classifyLinkTarget(
+  rawTarget: string,
+): { kind: 'ignore' } | { kind: 'relative'; path: string } {
+  const trimmed = rawTarget.trim();
+  if (trimmed.length === 0) {
+    return { kind: 'relative', path: '' };
+  }
+  if (trimmed.startsWith('#')) {
+    return { kind: 'ignore' };
+  }
+  if (EXTERNAL_URL_RE.test(trimmed)) {
+    return { kind: 'ignore' };
+  }
+  const withoutFragment = trimmed.split('#')[0] ?? '';
+  const withoutQuery = withoutFragment.split('?')[0] ?? '';
+  if (withoutQuery.length === 0) {
+    return { kind: 'ignore' };
+  }
+  let decoded = withoutQuery;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    decoded = withoutQuery;
+  }
+  return { kind: 'relative', path: decoded };
+}
+
+/**
+ * Deterministic 5-gate zero-tolerance Compiled Wiki linter:
+ * - Gate 1: Frontmatter schema on formal pages + `index.md` <= 200 lines + `inbox/*.md` (except README.md) <= 50 lines
+ * - Gate 2: Exact bijection between formal `.md` pages and relative Markdown links in `index.md`
+ * - Gate 3: Zero broken/escaping relative Markdown links and zero symlinks inside wiki across formal pages, `index.md`, and `SCHEMA.md`
+ * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
+ * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
+ */
+export function lintCompiledWiki(
+  wikiDir: string,
+  opts?: { strictPrivacy?: boolean },
+): WikiLintReport {
+  const strictPrivacy = opts?.strictPrivacy !== false;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const resolvedInput = resolve(wikiDir);
+  if (!existsSync(resolvedInput)) {
+    return {
+      ok: false,
+      errors: [`Gate 1: wiki directory does not exist: ${resolvedInput}`],
+      warnings: [],
+      stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+    };
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(resolvedInput);
+    if (!statSync(canonicalRoot).isDirectory()) {
+      return {
+        ok: false,
+        errors: [`Gate 1: wiki root is not a directory: ${resolvedInput}`],
+        warnings: [],
+        stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+      };
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      errors: [`Gate 1: unable to inspect wiki directory: ${detail}`],
+      warnings: [],
+      stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+    };
+  }
+
+  const { files: allMdFiles, symlinkErrors } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
+  errors.push(...symlinkErrors);
+
+  const contentByRel = new Map<string, string>();
+  const absByRel = new Map<string, string>();
+  for (const file of allMdFiles) {
+    contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
+    absByRel.set(file.relPath, file.absPath);
+  }
+
+  const formalPages: DiscoveredFile[] = [];
+  const inboxNotes: DiscoveredFile[] = [];
+
+  for (const file of allMdFiles) {
+    if (getFormalPageExpectedType(file.relPath) !== undefined) {
+      formalPages.push(file);
+    } else if (file.relPath.startsWith('inbox/')) {
+      if (file.relPath.toLowerCase() !== 'inbox/readme.md') {
+        inboxNotes.push(file);
+      }
+    }
+  }
+
+  // ---- Gate 1: Frontmatter schema, index.md existence/budget, inbox note budget ----
+  const indexContent = contentByRel.get('index.md');
+  let indexLines = 0;
+  if (indexContent === undefined) {
+    errors.push('Gate 1: missing required index.md');
+  } else {
+    indexLines = countWikiLines(indexContent);
+    if (indexLines > WIKI_L1_HARD_MAX_LINES) {
+      errors.push(
+        `Gate 1: index.md exceeds ${WIKI_L1_HARD_MAX_LINES}-line budget (${indexLines} lines)`,
+      );
+    }
+  }
+
+  for (const page of formalPages) {
+    const expectedType = getFormalPageExpectedType(page.relPath)!;
+    const content = contentByRel.get(page.relPath) ?? '';
+    const parsed = parseWikiFrontmatter(content);
+    if (!parsed.ok || !parsed.data) {
+      errors.push(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`);
+      continue;
+    }
+
+    const fm = parsed.data;
+    if (typeof fm.title !== 'string' || fm.title.trim().length === 0) {
+      errors.push(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`);
+    }
+    if (fm.type !== expectedType) {
+      errors.push(
+        `Gate 1: ${page.relPath}: frontmatter "type" must be "${expectedType}" (got ${JSON.stringify(fm.type)})`,
+      );
+    }
+    if (typeof fm.updated !== 'string' || !isValidCalendarIsoDate(fm.updated.trim())) {
+      errors.push(
+        `Gate 1: ${page.relPath}: frontmatter "updated" must be a valid YYYY-MM-DD date`,
+      );
+    }
+    if (typeof fm.summary !== 'string' || fm.summary.trim().length === 0) {
+      errors.push(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`);
+    }
+    if (fm.sources !== undefined) {
+      const validSources =
+        Array.isArray(fm.sources) &&
+        fm.sources.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+      if (!validSources) {
+        errors.push(
+          `Gate 1: ${page.relPath}: optional frontmatter "sources" must be an array of non-empty strings`,
+        );
+      }
+    }
+  }
+
+  for (const note of inboxNotes) {
+    const content = contentByRel.get(note.relPath) ?? '';
+    const lineCount = countWikiLines(content);
+    if (lineCount > WIKI_INBOX_MAX_LINES) {
+      errors.push(
+        `Gate 1: ${note.relPath} exceeds ${WIKI_INBOX_MAX_LINES}-line inbox budget (${lineCount} lines)`,
+      );
+    }
+  }
+
+  // ---- Gate 2: Exact bijection between formal pages and relative Markdown links in index.md ----
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const indexedTargets = new Set<string>();
+
+  if (indexContent !== undefined) {
+    const indexLinks = extractMarkdownLinks(indexContent);
+    for (const link of indexLinks) {
+      if (link.isImage) continue;
+      const classified = classifyLinkTarget(link.rawTarget);
+      if (classified.kind === 'ignore') continue;
+
+      if (
+        classified.path.length === 0 ||
+        classified.path.startsWith('/') ||
+        WINDOWS_DRIVE_RE.test(classified.path) ||
+        CONTROL_CHAR_RE.test(classified.path)
+      ) {
+        errors.push(
+          `Gate 2: index.md:${link.line}: invalid or escaping index link "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const resolvedTarget = resolve(canonicalRoot, classified.path);
+      if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+        errors.push(
+          `Gate 2: index.md:${link.line}: index link escapes wiki root "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const relTarget = toPosix(relative(canonicalRoot, resolvedTarget));
+      if (indexedTargets.has(relTarget)) {
+        warnings.push(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`);
+      } else {
+        indexedTargets.add(relTarget);
+      }
+    }
+
+    for (const page of formalPages) {
+      if (!indexedTargets.has(page.relPath)) {
+        errors.push(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`);
+      }
+    }
+
+    const sortedIndexedTargets = [...indexedTargets].sort(compareAscii);
+    for (const target of sortedIndexedTargets) {
+      if (!formalPageSet.has(target)) {
+        errors.push(`Gate 2: stale or non-formal index link in index.md: ${target}`);
+      }
+    }
+  }
+
+  // ---- Gate 3: Zero broken or escaping relative Markdown links ----
+  const linkCheckFiles: string[] = [];
+  if (contentByRel.has('index.md')) linkCheckFiles.push('index.md');
+  if (contentByRel.has('SCHEMA.md')) linkCheckFiles.push('SCHEMA.md');
+  for (const page of formalPages) {
+    linkCheckFiles.push(page.relPath);
+  }
+
+  for (const relPath of linkCheckFiles) {
+    const content = contentByRel.get(relPath) ?? '';
+    const absPath = absByRel.get(relPath)!;
+    const baseDir = dirname(absPath);
+    const links = extractMarkdownLinks(content);
+
+    for (const link of links) {
+      const classified = classifyLinkTarget(link.rawTarget);
+      if (classified.kind === 'ignore') continue;
+
+      if (
+        classified.path.length === 0 ||
+        classified.path.startsWith('/') ||
+        WINDOWS_DRIVE_RE.test(classified.path) ||
+        CONTROL_CHAR_RE.test(classified.path)
+      ) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: invalid or absolute link target "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const resolvedTarget = resolve(baseDir, classified.path);
+      if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link escapes wiki root "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      let targetLstat: ReturnType<typeof lstatSync> | undefined;
+      try {
+        targetLstat = lstatSync(resolvedTarget);
+      } catch {
+        targetLstat = undefined;
+      }
+      if (!targetLstat) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: broken relative link "${link.rawTarget}"`,
+        );
+        continue;
+      }
+      if (targetLstat.isSymbolicLink()) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link points to symlink "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      try {
+        const realTarget = realpathSync(resolvedTarget);
+        if (!isPathInsideRoot(realTarget, canonicalRoot)) {
+          errors.push(
+            `Gate 3: ${relPath}:${link.line}: relative link resolves outside wiki root "${link.rawTarget}"`,
+          );
+        } else if (realTarget !== resolvedTarget) {
+          errors.push(
+            `Gate 3: ${relPath}:${link.line}: relative link traverses symlink or non-canonical path "${link.rawTarget}"`,
+          );
+        }
+      } catch {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link points to dangling symlink "${link.rawTarget}"`,
+        );
+      }
+    }
+  }
+
+  // ---- Gate 4: Zero secret leaks across ALL .md files (including inbox/) ----
+  for (const file of allMdFiles) {
+    const content = contentByRel.get(file.relPath) ?? '';
+    const lines = content.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const lineText = lines[idx] ?? '';
+      for (const rule of SECRET_RULES) {
+        if (rule.pattern.test(lineText)) {
+          errors.push(
+            `Gate 4: secret leak detected (${rule.id}) in ${file.relPath}:${idx + 1}`,
+          );
+        }
+      }
+    }
+  }
+
+  // ---- Gate 5: Zero raw private IM identifiers across ALL .md files ----
+  if (strictPrivacy) {
+    for (const file of allMdFiles) {
+      const content = contentByRel.get(file.relPath) ?? '';
+      const lines = content.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const lineText = lines[idx] ?? '';
+        PRIVATE_IM_ID_RE.lastIndex = 0;
+        const matchedPrefixes = new Set<string>();
+        let match: RegExpExecArray | null;
+        while ((match = PRIVATE_IM_ID_RE.exec(lineText)) !== null) {
+          const prefix = match[1] ?? 'im';
+          matchedPrefixes.add(prefix);
+        }
+        for (const prefix of [...matchedPrefixes].sort(compareAscii)) {
+          errors.push(
+            `Gate 5: raw private IM identifier (${prefix}_*) detected in ${file.relPath}:${idx + 1}`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    stats: {
+      formalPages: formalPages.length,
+      indexedLinks: indexedTargets.size,
+      inboxNotes: inboxNotes.length,
+      indexLines,
+    },
+  };
+}

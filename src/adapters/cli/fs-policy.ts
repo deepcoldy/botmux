@@ -172,6 +172,12 @@ export interface FsPolicyContext {
    *  sessionDataDir, with a segment equal to this session's id). Never put
    *  user-configured paths here — those belong in userPaths. */
   sessionOwnedReadonlyRoots?: readonly string[];
+  /** User-configured Compiled Wiki read-only roots. Gated against every covering
+   *  or covered deny boundary (baseline, botmux home/data, authority roots,
+   *  host-only roots, assistant-protected roots, lark-cli keystores, host
+   *  bytedcli masks, mandatory/user denies, and deny regexes) and emitted as
+   *  readOnly with source 'user' (never 'internal' / sessionOwnedReadonlyRoots). */
+  wikiReadonlyRoots?: readonly string[];
   /** The botmux install/checkout root (dir containing dist/ + node_modules).
    *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
    *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
@@ -1609,6 +1615,48 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     return assistantProtectedRoots.some(root => coversPath(root, p) || coversPath(p, root))
       || assistantProtectedFiles.some(file => coversPath(file, p) || coversPath(p, file));
   };
+  // User-configured Compiled Wiki read-only roots. Never route these through
+  // sessionOwnedReadonlyRoots (rank 'internal'): reject any candidate covered
+  // by OR ancestor of ANY deny boundary, then emit remaining safe roots strictly
+  // as readOnly at source 'user' so a wiki root can never re-open or outrank
+  // any deny rule.
+  const normalizedHomeForWiki = normalizeFsPath(ctx.homeDir);
+  const wikiDenyRoots = [
+    ...baseline.filter(r => r.access === 'deny').map(r => r.path),
+    ...botmuxRoots,
+    ...narrowedBotmuxDenies,
+    ...(configuredIsHome && configuredHome ? [configuredHome] : []),
+    ...(defaultHome ? [defaultHome] : []),
+    normalizeFsPath(ctx.sessionDataDir),
+    `${ctx.sessionDataDir}/schedule-result-routes`,
+    ...authorityRoots,
+    ...hostOnlyRoots,
+    ...assistantProtectedRoots,
+    ...assistantProtectedFiles,
+    ...withheldLarkStores,
+    ...(ctx.platform === 'linux'
+      ? [...linuxLarkCliStores(ctx)]
+      : [`${ctx.homeDir}/Library/Application Support/lark-cli`]),
+    `${ctx.homeDir}/.lark-cli-bots`,
+    ...maskedHostBytedcliRoots,
+    ...(ctx.mandatoryDenyPaths ?? []),
+    ...(resolvedUserPaths?.deny ?? []),
+    ...(ctx.protectedDenyPaths ?? []),
+    ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
+    ...(ctx.botmuxInstallRootMaskPaths ?? []),
+  ]
+    .map(d => (d ? normalizeFsPath(d) : null))
+    .filter((d): d is string => d !== null);
+  const safeWikiReadonlyRoots = (ctx.wikiReadonlyRoots ?? []).filter(raw => {
+    const p = normalizeFsPath(raw);
+    if (!p || p === '/' || (normalizedHomeForWiki && p === normalizedHomeForWiki)) return false;
+    if (wikiDenyRoots.some(d => coversPath(d, p) || coversPath(p, d))) return false;
+    for (const rx of ctx.mandatoryDenyRegexes ?? []) {
+      try { if (new RegExp(rx).test(p)) return false; } catch { /* unusable regex */ }
+    }
+    return true;
+  });
+  push(safeWikiReadonlyRoots, 'readOnly', 'user');
   const finalReadOnlyPaths = [...new Set([
     ...serviceCredentialReadOnlyPaths,
     ...(ctx.protectedResults === true ? [`${ctx.sessionDataDir}/protected-results-v1`] : []),

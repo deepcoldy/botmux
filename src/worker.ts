@@ -204,7 +204,7 @@ import {
   wrapperSandboxExitHint,
   type SandboxWrapperLaunch,
 } from './core/sandbox-wrapper-launch.js';
-import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
+import { buildFsPolicy, accessForPath, cleanPosixAbsPath, compileToSeatbelt, existingHostBytedcliNativeReadOnlyPaths, hostBytedcliCredentialPaths, hostBytedcliNativeCarvesForDenyPaths, migrateLegacySandboxFields, resolveRedirectedAdapterAuthPaths, resolveLarkCliLinuxStoreDir, resolveSandboxLarkCliDataDirPin, allowsLarkCliOwnKeys, FsPolicyConfigError, type FsPolicy, type FsPolicyContext, type HostBytedcliMaskOptions } from './adapters/cli/fs-policy.js';
 import { botmuxInstallRootMaskPaths } from './adapters/cli/install-root-masks.js';
 import { plausibleConfiguredBotmuxHome } from './core/skills/snapshot.js';
 import { skillStoreDir } from './core/skills/registry-paths.js';
@@ -538,6 +538,7 @@ import {
   type SessionMcpRuntimeManifest,
 } from './core/plugins/mcp/session-runtime.js';
 import { prepareCliPluginGeneration } from './core/plugins/cli-generation.js';
+import { prepareSessionWikiPointer } from './core/wiki/index.js';
 import { sessionSkillManifestPath } from './core/skills/manifest-store.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import {
@@ -2386,6 +2387,13 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // matching every other backend and preventing stale owner resurrection.
     applySessionOwnerEnv(engineEnv, cfg.ownerOpenId);
     applyOncallTraceDirEnv(engineEnv, cfg.oncallTraceDir);
+    if (cfg.promptInjection !== 'none' && cfg.wikiRoot && cfg.wikiIndexPath) {
+      engineEnv.BOTMUX_WIKI_ROOT = cfg.wikiRoot;
+      engineEnv.BOTMUX_WIKI_INDEX = cfg.wikiIndexPath;
+    } else {
+      delete engineEnv.BOTMUX_WIKI_ROOT;
+      delete engineEnv.BOTMUX_WIKI_INDEX;
+    }
     // RPC shell tools execute here, before the viewer CLI is even spawned.
     const boundLark = !!process.env.SESSION_DATA_DIR && usesLarkToolBinding(cfg, process.env.SESSION_DATA_DIR, isWorkflowWorker());
     if (!boundLark && process.env.SESSION_DATA_DIR) {
@@ -2543,8 +2551,10 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       // back to paste, which must still write the self-contained prompt.
       const firstTurnCatalog = cfg.cliId === 'traex' ? deferredPluginSkillCatalog : null;
       const firstTurnPendingFingerprint = pendingInitialSkillCatalogFingerprint;
+      const firstTurnWikiIndex = cfg.cliId === 'traex' ? cfg.deferredWikiIndex : undefined;
+      const firstTurnPendingWikiFingerprint = cfg.pendingWikiIndexFingerprint;
       const initialTraexContext = cfg.cliId === 'traex'
-        ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt)
+        ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt, firstTurnWikiIndex)
         : undefined;
       const firstTurnPrompt = initialTraexContext?.content ?? cfg.prompt;
       const firstIdentity: CodexRpcTurnIdentity = {
@@ -2593,6 +2603,19 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && pendingInitialSkillCatalogFingerprint === firstTurnPendingFingerprint) {
         deliveredPluginSkillCatalogFingerprint = firstTurnPendingFingerprint;
         pendingInitialSkillCatalogFingerprint = undefined;
+      }
+      if (firstTurnWikiIndex && deferredWikiIndex === firstTurnWikiIndex) {
+        if (deferredWikiIndexFingerprint !== undefined) {
+          deliveredWikiIndexFingerprint = deferredWikiIndexFingerprint;
+        }
+        deferredWikiIndex = null;
+        deferredWikiIndexFingerprint = undefined;
+        delete cfg.deferredWikiIndex;
+      } else if (firstTurnPendingWikiFingerprint !== undefined
+        && pendingInitialWikiIndexFingerprint === firstTurnPendingWikiFingerprint) {
+        deliveredWikiIndexFingerprint = firstTurnPendingWikiFingerprint;
+        pendingInitialWikiIndexFingerprint = undefined;
+        delete cfg.pendingWikiIndexFingerprint;
       }
       if (first.outcome === 'accepted') {
         // Acknowledged (or rollout-evidenced) first turn on the fresh thread.
@@ -3606,6 +3629,19 @@ let deferredPluginSkillCatalogFingerprint: string | undefined;
  *  prompt (not deferred) and awaiting actual CLI delivery confirmation. */
 let pendingInitialSkillCatalogFingerprint: string | undefined;
 
+/** Compiled Wiki L1 pointer deferred to the first user turn after a prompt-less CLI restart or TraeX RPC launch. */
+let deferredWikiIndex: string | null = null;
+let deliveredWikiIndexFingerprint: string | undefined;
+let deferredWikiIndexFingerprint: string | undefined;
+/** Fingerprint of a Compiled Wiki L1 pointer embedded directly into the opening
+ *  prompt (not deferred) and awaiting actual CLI delivery confirmation. */
+let pendingInitialWikiIndexFingerprint: string | undefined;
+let wikiIndexWriteSequence = 0;
+let deliveredWikiIndexWriteSequence = 0;
+const pendingItemWikiIndexFingerprints = new WeakMap<object, string>();
+const pendingItemWikiIndexWriteSequences = new WeakMap<object, number>();
+const parkedTraexWikiIndex = new WeakMap<object, string>();
+
 // Deferred receipts can finish after a later write has already succeeded. Keep
 // process-local write ordering outside the wire payload so an older receipt may
 // fill an accounting gap, but can never roll back a newer delivered catalog.
@@ -3617,6 +3653,9 @@ function notePluginSkillCatalogWrite(item: PendingCliInput): void {
   if (item.skillCatalogFingerprint) {
     pluginSkillCatalogWriteSequences.set(item, ++pluginSkillCatalogWriteSequence);
   }
+  if (pendingItemWikiIndexFingerprints?.has(item)) {
+    pendingItemWikiIndexWriteSequences?.set(item, ++wikiIndexWriteSequence);
+  }
 }
 
 /** Promote exactly the catalog carried by this submitted item. Every caller
@@ -3627,20 +3666,38 @@ function promoteDeliveredPluginSkillCatalog(
   item: Pick<PendingCliInput, 'skillCatalogFingerprint'>,
   isCurrent: () => boolean,
 ): void {
-  const fingerprint = item.skillCatalogFingerprint;
-  if (!fingerprint || !isCurrent()) return;
-  const writeSequence = pluginSkillCatalogWriteSequences.get(item);
-  if (writeSequence === undefined) return;
-  if (writeSequence < deliveredPluginSkillCatalogWriteSequence) {
-    // A newer catalog is already recorded. Consume this older receipt without
-    // changing either the fingerprint or its persisted runtime snapshot.
-    delete item.skillCatalogFingerprint;
-    return;
+  if (!isCurrent()) return;
+  let promoted = false;
+  const wikiFingerprint = pendingItemWikiIndexFingerprints?.get(item);
+  if (wikiFingerprint) {
+    const wikiWriteSeq = pendingItemWikiIndexWriteSequences?.get(item);
+    if (wikiWriteSeq !== undefined) {
+      if (wikiWriteSeq >= (deliveredWikiIndexWriteSequence ?? 0)) {
+        deliveredWikiIndexFingerprint = wikiFingerprint;
+        deliveredWikiIndexWriteSequence = wikiWriteSeq;
+        promoted = true;
+      }
+      pendingItemWikiIndexFingerprints.delete(item);
+    }
   }
-  deliveredPluginSkillCatalogFingerprint = fingerprint;
-  deliveredPluginSkillCatalogWriteSequence = writeSequence;
-  delete item.skillCatalogFingerprint;
-  if (typeof traexAutoModelRuntimeEligible === 'function'
+  const fingerprint = item.skillCatalogFingerprint;
+  if (fingerprint) {
+    const writeSequence = pluginSkillCatalogWriteSequences.get(item);
+    if (writeSequence !== undefined) {
+      if (writeSequence < deliveredPluginSkillCatalogWriteSequence) {
+        // A newer catalog is already recorded. Consume this older receipt without
+        // changing either the fingerprint or its persisted runtime snapshot.
+        delete item.skillCatalogFingerprint;
+      } else {
+        deliveredPluginSkillCatalogFingerprint = fingerprint;
+        deliveredPluginSkillCatalogWriteSequence = writeSequence;
+        delete item.skillCatalogFingerprint;
+        promoted = true;
+      }
+    }
+  }
+  if (promoted
+    && typeof traexAutoModelRuntimeEligible === 'function'
     && traexAutoModelRuntimeEligible()
     && typeof publishActiveRuntime === 'function') {
     publishActiveRuntime({
@@ -3654,11 +3711,19 @@ function promoteDeliveredPluginSkillCatalog(
  * is later written through a plain-text transport (paste fallback after the
  * app-server went away), fold it back in instead of silently dropping it. */
 function inlineParkedTraexSkillCatalog(item: PendingCliInput): void {
-  if (!item.traexSkillCatalog || (lastInitConfig?.cliId === 'traex' && codexRpcEngine)) return;
-  item.logicalContent ??= item.content;
-  item.content = `${item.content}\n\n${item.traexSkillCatalog}`;
-  delete item.traexSkillCatalog;
-  delete item.traexSkillCatalogDigest;
+  if (lastInitConfig?.cliId === 'traex' && codexRpcEngine) return;
+  if (item.traexSkillCatalog) {
+    item.logicalContent ??= item.content;
+    item.content = `${item.content}\n\n${item.traexSkillCatalog}`;
+    delete item.traexSkillCatalog;
+    delete item.traexSkillCatalogDigest;
+  }
+  const parkedWiki = parkedTraexWikiIndex?.get(item);
+  if (parkedWiki) {
+    item.logicalContent ??= item.content;
+    item.content = `${item.content}\n\n${parkedWiki}`;
+    parkedTraexWikiIndex.delete(item);
+  }
 }
 
 /** Budget the fresh first RPC turn and attach the pending refreshed catalog to
@@ -3669,47 +3734,82 @@ function prepareFreshTraexFirstTurn(
   prompt: string,
   threadId: string,
   receipt: TraexNativeContextReceipt | undefined,
+  extraWikiIndex?: string,
 ): PreparedTraexNativeContext {
   const prepared = prepareTraexNativeContext(prompt, threadId, receipt);
-  return deferredPluginSkillCatalog
+  const withSkills = deferredPluginSkillCatalog
     ? appendTraexSkillCatalog(prepared, deferredPluginSkillCatalog, receipt, deferredPluginSkillCatalogDigest)
     : prepared;
+  return extraWikiIndex
+    ? { ...withSkills, content: `${withSkills.content}\n\n${extraWikiIndex}` }
+    : withSkills;
 }
 
 function attachDeferredPluginSkillCatalog(item: PendingCliInput): void {
-  if (!deferredPluginSkillCatalog || lastInitConfig?.adoptMode) return;
-  item.logicalContent ??= item.content;
-  if (lastInitConfig?.cliId === 'traex' && codexRpcEngine) {
-    item.traexSkillCatalog = deferredPluginSkillCatalog;
-    item.traexSkillCatalogDigest = deferredPluginSkillCatalogDigest;
-  } else {
-    const previousContent = item.content;
-    item.content = `${item.content}\n\n${deferredPluginSkillCatalog}`;
-    if (typeof sessionId === 'string' && sessionId && item.turnId) {
-      item.content = rekeyPromptContextWithFallback({
-        sessionId,
-        turnId: item.turnId,
-        previousPtyText: previousContent,
-        nextPtyText: item.content,
-      }).content;
+  if ((!deferredPluginSkillCatalog && !deferredWikiIndex) || lastInitConfig?.adoptMode) return;
+  if (deferredPluginSkillCatalog) {
+    item.logicalContent ??= item.content;
+    if (lastInitConfig?.cliId === 'traex' && codexRpcEngine) {
+      item.traexSkillCatalog = deferredPluginSkillCatalog;
+      item.traexSkillCatalogDigest = deferredPluginSkillCatalogDigest;
+    } else {
+      const previousContent = item.content;
+      item.content = `${item.content}\n\n${deferredPluginSkillCatalog}`;
+      if (typeof sessionId === 'string' && sessionId && item.turnId) {
+        item.content = rekeyPromptContextWithFallback({
+          sessionId,
+          turnId: item.turnId,
+          previousPtyText: previousContent,
+          nextPtyText: item.content,
+        }).content;
+      }
     }
+    if (item.codexAppInput) {
+      item.codexAppInput = withCodexAppContext(item.codexAppInput,
+        'botmux_plugin_skills', deferredPluginSkillCatalog, 'application');
+    }
+    // Stage the refreshed catalog fingerprint on the item itself so flushPending
+    // promotes it only after submission succeeds (and any older opening-prompt
+    // fingerprint already on `item` cannot clobber this newer catalog).
+    if (deferredPluginSkillCatalogFingerprint !== undefined) {
+      item.skillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
+    } else {
+      delete item.skillCatalogFingerprint;
+    }
+    deferredPluginSkillCatalog = null;
+    deferredPluginSkillCatalogDigest = undefined;
+    deferredPluginSkillCatalogFingerprint = undefined;
+    log('Attached refreshed plugin Skill catalog at the CLI write edge');
   }
-  if (item.codexAppInput) {
-    item.codexAppInput = withCodexAppContext(item.codexAppInput,
-      'botmux_plugin_skills', deferredPluginSkillCatalog, 'application');
+  if (deferredWikiIndex) {
+    item.logicalContent ??= item.content;
+    if (lastInitConfig?.cliId === 'traex' && codexRpcEngine && parkedTraexWikiIndex) {
+      parkedTraexWikiIndex.set(item, deferredWikiIndex);
+    } else {
+      const previousContent = item.content;
+      item.content = `${item.content}\n\n${deferredWikiIndex}`;
+      if (typeof sessionId === 'string' && sessionId && item.turnId) {
+        item.content = rekeyPromptContextWithFallback({
+          sessionId,
+          turnId: item.turnId,
+          previousPtyText: previousContent,
+          nextPtyText: item.content,
+        }).content;
+      }
+    }
+    if (item.codexAppInput) {
+      item.codexAppInput = withCodexAppContext(item.codexAppInput,
+        'botmux_wiki_index', deferredWikiIndex, 'application');
+    }
+    if (deferredWikiIndexFingerprint !== undefined) {
+      pendingItemWikiIndexFingerprints?.set(item, deferredWikiIndexFingerprint);
+    } else {
+      pendingItemWikiIndexFingerprints?.delete(item);
+    }
+    deferredWikiIndex = null;
+    deferredWikiIndexFingerprint = undefined;
+    log('Attached deferred Compiled Wiki index pointer at the CLI write edge');
   }
-  // Stage the refreshed catalog fingerprint on the item itself so flushPending
-  // promotes it only after submission succeeds (and any older opening-prompt
-  // fingerprint already on `item` cannot clobber this newer catalog).
-  if (deferredPluginSkillCatalogFingerprint !== undefined) {
-    item.skillCatalogFingerprint = deferredPluginSkillCatalogFingerprint;
-  } else {
-    delete item.skillCatalogFingerprint;
-  }
-  deferredPluginSkillCatalog = null;
-  deferredPluginSkillCatalogDigest = undefined;
-  deferredPluginSkillCatalogFingerprint = undefined;
-  log('Attached refreshed plugin Skill catalog at the CLI write edge');
 }
 
 function stopSessionProtectedHttpEgressHost(): void {
@@ -3736,13 +3836,156 @@ function stopSessionMcpGatewayHost(): void {
   });
 }
 
+function resolveWorkerWikiExtraDenyRoots(
+  dataDir: string | undefined,
+  loadedBotsConfigPath?: string,
+  homeDir: string = homedir(),
+): string[] {
+  const norm = (p: string): string => {
+    try { return realpathSync(p); } catch { return resolve(p); }
+  };
+  const resolvedHome = resolve(homeDir);
+  const canonicalHome = norm(resolvedHome);
+  const isHomeOrRootOrAncestor = (candidate: string): boolean => {
+    const abs = resolve(candidate);
+    const canon = norm(abs);
+    for (const target of [abs, canon]) {
+      if (target === '/' || target === resolvedHome || target === canonicalHome) return true;
+      for (const h of [resolvedHome, canonicalHome]) {
+        if (h.startsWith(target === '/' ? '/' : `${target}/`)) return true;
+      }
+    }
+    return false;
+  };
+  const roots = new Set<string>([join(resolvedHome, '.botmux')]);
+  if (dataDir) {
+    roots.add(dataDir);
+    const botmuxHomeDir = dirname(dataDir);
+    if (!isHomeOrRootOrAncestor(botmuxHomeDir)) {
+      roots.add(botmuxHomeDir);
+    } else {
+      roots.add(join(botmuxHomeDir, 'bots'));
+    }
+  }
+  if (loadedBotsConfigPath) {
+    roots.add(loadedBotsConfigPath);
+    const cfgDir = dirname(loadedBotsConfigPath);
+    if (!isHomeOrRootOrAncestor(cfgDir)) {
+      roots.add(cfgDir);
+    }
+  }
+  return [...roots];
+}
+
+function applyWorkerWikiChildEnv(
+  env: Record<string, string | undefined>,
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'promptInjection' | 'wikiRoot' | 'wikiIndexPath'>,
+): void {
+  if (cfg.promptInjection !== 'none' && cfg.wikiRoot && cfg.wikiIndexPath) {
+    env.BOTMUX_WIKI_ROOT = cfg.wikiRoot;
+    env.BOTMUX_WIKI_INDEX = cfg.wikiIndexPath;
+  } else {
+    delete env.BOTMUX_WIKI_ROOT;
+    delete env.BOTMUX_WIKI_INDEX;
+  }
+}
+
+function resolveWorkerDarwinWikiReadonlyRoots(
+  cfg: Pick<
+    Extract<DaemonToWorker, { type: 'init' }>,
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath'
+  >,
+  dataDir: string | undefined,
+  pluginGenerationPrepared = false,
+): string[] {
+  if (cfg.promptInjection === 'none') return [];
+  if (pluginGenerationPrepared && cfg.wikiReadonlyRoots?.length) {
+    return [...cfg.wikiReadonlyRoots];
+  }
+  const bot = typeof resolvePluginGenerationBot === 'function'
+    ? resolvePluginGenerationBot(cfg as Extract<DaemonToWorker, { type: 'init' }>)
+    : { larkAppId: cfg.larkAppId, compiledWiki: cfg.compiledWiki };
+  const globalCfg = typeof readGlobalConfig === 'function' ? readGlobalConfig() : undefined;
+  const effectiveConfig = bot.compiledWiki ?? globalCfg?.compiledWiki;
+  if (!effectiveConfig) return [];
+  const extraDenyRoots = typeof resolveWorkerWikiExtraDenyRoots === 'function'
+    ? resolveWorkerWikiExtraDenyRoots(dataDir, cfg.loadedBotsConfigPath)
+    : undefined;
+  const pointer = prepareSessionWikiPointer({
+    config: effectiveConfig,
+    promptInjection: cfg.promptInjection,
+    extraDenyRoots,
+  }).pointer;
+  return pointer ? [pointer.readonlyRoot] : [];
+}
+
+function buildWorkerDarwinIsolationPolicyDigest(opts: {
+  cfg: Pick<
+    Extract<DaemonToWorker, { type: 'init' }>,
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'workingDir' | 'cliId'
+  >;
+  dataDir: string | undefined;
+  pluginGenerationPrepared?: boolean;
+  readIsolation: boolean;
+  writeSandbox: boolean;
+  writeAllowExtraPaths: string[];
+  homeDir: string;
+  osUserHomeDir: string;
+  botmuxHome: string;
+  sessionDataDir: string;
+  resolvedBin: string;
+  canonicalPolicyPath: (p: string | undefined) => string;
+}): string {
+  const wikiReadonlyRoots = typeof resolveWorkerDarwinWikiReadonlyRoots === 'function'
+    ? resolveWorkerDarwinWikiReadonlyRoots(
+        opts.cfg,
+        opts.dataDir,
+        opts.pluginGenerationPrepared === true,
+      )
+    : (opts.pluginGenerationPrepared === true ? (opts.cfg.wikiReadonlyRoots ?? []) : []);
+  return isolationPanePolicyDigest({
+    readIsolation: opts.readIsolation,
+    writeSandbox: opts.writeSandbox,
+    readDenyExtraPaths: [
+      ...(opts.cfg.readDenyExtraPaths ?? []),
+      ...(opts.cfg.sandboxPaths?.deny ?? []),
+    ].map(opts.canonicalPolicyPath),
+    readOnlyExtraPaths: [
+      ...(opts.cfg.sandboxPaths?.readOnly ?? []),
+      ...wikiReadonlyRoots,
+    ].map(opts.canonicalPolicyPath),
+    readWriteExtraPaths: (opts.cfg.sandboxPaths?.readWrite ?? []).map(opts.canonicalPolicyPath),
+    writeAllowExtraPaths: opts.writeAllowExtraPaths,
+    workingDir: opts.canonicalPolicyPath(opts.cfg.workingDir),
+    homeDir: opts.canonicalPolicyPath(opts.homeDir),
+    osUserHomeDir: opts.canonicalPolicyPath(opts.osUserHomeDir),
+    botmuxHome: opts.canonicalPolicyPath(opts.botmuxHome),
+    sessionDataDir: opts.canonicalPolicyPath(opts.sessionDataDir),
+    currentAppId: opts.cfg.larkAppId,
+    cliId: opts.cfg.cliId,
+    resolvedBin: opts.canonicalPolicyPath(opts.resolvedBin),
+  });
+}
+
+function buildWorkerSandboxFsPolicy(
+  baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots'>,
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'wikiReadonlyRoots'>,
+  keepExistingFn: (paths: (string | undefined)[]) => string[],
+): FsPolicy {
+  return buildFsPolicy({
+    ...baseCtx,
+    wikiReadonlyRoots: keepExistingFn(cfg.wikiReadonlyRoots ?? []),
+  });
+}
+
 function resolvePluginGenerationBot(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
-): Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills'> {
-  let bot: Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills'> = {
+): Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills' | 'compiledWiki'> {
+  let bot: Pick<BotConfig, 'larkAppId' | 'name' | 'plugins' | 'skills' | 'compiledWiki'> = {
     larkAppId: cfg.larkAppId,
     plugins: cfg.pluginBindings,
     skills: cfg.skillPolicy,
+    compiledWiki: cfg.compiledWiki,
   };
   try {
     bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId) ?? bot;
@@ -3804,6 +4047,11 @@ function refreshCliPluginGeneration(
       && codexRpcEligible(cfg, { sandboxForced: sandboxEnabled() }),
     previousSkillCatalogFingerprint: preserveUnchangedCatalog || sameAutoSession
       ? deliveredPluginSkillCatalogFingerprint : undefined,
+    previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
+      ? deliveredWikiIndexFingerprint : undefined,
+    wikiExtraDenyRoots: typeof resolveWorkerWikiExtraDenyRoots === 'function'
+      ? resolveWorkerWikiExtraDenyRoots(config.session.dataDir, cfg.loadedBotsConfigPath)
+      : undefined,
     locale: cfg.locale,
   });
   for (const diagnostic of generation.diagnostics) log(`Plugin generation: ${diagnostic}`);
@@ -3829,8 +4077,20 @@ function refreshCliPluginGeneration(
       'application',
     );
   }
+  if (cfg.promptCodexAppInput && generation.wikiIndex) {
+    cfg.promptCodexAppInput = withCodexAppContext(
+      cfg.promptCodexAppInput,
+      'botmux_wiki_index',
+      generation.wikiIndex,
+      'application',
+    );
+  }
   cfg.skillPluginDir = generation.skillPluginDir;
   cfg.skillReadonlyRoots = generation.skillReadonlyRoots;
+  cfg.wikiReadonlyRoots = generation.wikiReadonlyRoots;
+  cfg.wikiRoot = generation.wikiRoot;
+  cfg.wikiIndexPath = generation.wikiIndexPath;
+  cfg.deferredWikiIndex = generation.deferredWikiIndex;
   deferredPluginSkillCatalog = generation.deferredSkillCatalog ?? null;
   deferredPluginSkillCatalogDigest = generation.skillCatalogDigest;
   deferredPluginSkillCatalogFingerprint = generation.deferredSkillCatalog ? generation.skillCatalogFingerprint : undefined;
@@ -3844,6 +4104,19 @@ function refreshCliPluginGeneration(
   } else {
     pendingInitialSkillCatalogFingerprint = undefined;
     deliveredPluginSkillCatalogFingerprint = generation.skillCatalogFingerprint;
+  }
+  deferredWikiIndex = generation.deferredWikiIndex ?? null;
+  deferredWikiIndexFingerprint = generation.deferredWikiIndex ? generation.wikiIndexFingerprint : undefined;
+  if (generation.deferredWikiIndex) {
+    pendingInitialWikiIndexFingerprint = undefined;
+    cfg.pendingWikiIndexFingerprint = undefined;
+  } else if (generation.wikiIndex) {
+    pendingInitialWikiIndexFingerprint = generation.wikiIndexFingerprint;
+    cfg.pendingWikiIndexFingerprint = generation.wikiIndexFingerprint;
+  } else {
+    pendingInitialWikiIndexFingerprint = undefined;
+    cfg.pendingWikiIndexFingerprint = undefined;
+    deliveredWikiIndexFingerprint = generation.wikiIndexFingerprint;
   }
   log(`Plugin generation refreshed: ${generation.pluginManifest.pluginIds.join(', ') || '(none)'}`);
 }
@@ -4524,6 +4797,7 @@ let lastSpawnQueuedInitialPromptLogicalContent: string | undefined;
 let lastSpawnEffectiveInitialPrompt: string | undefined;
 let lastSpawnEffectivePromptCodexAppInput: CodexAppTurnInput | undefined;
 let lastSpawnInitialSkillCatalogFingerprint: string | undefined;
+let lastSpawnInitialWikiIndexFingerprint: string | undefined;
 
 function watchArgvDurableInitialPromptCompletion(opts: {
   baseline: number;
@@ -10679,8 +10953,12 @@ function configureTraexAutoModel(
   const sharedSettings = traexAutoModelController?.sharedSettings
     ?? { reasoningEffort: cfg.reasoningEffort, modelBackendVariant: cfg.modelBackendVariant };
   const previousRuntime = traexAutoModelController && cfg.cliSessionId
-    ? { ...traexAutoModelController.runtimeState(cfg.cliSessionId),
-      skillCatalogFingerprint: deliveredPluginSkillCatalogFingerprint } : undefined;
+    ? {
+        ...traexAutoModelController.runtimeState(cfg.cliSessionId),
+        skillCatalogFingerprint: deliveredPluginSkillCatalogFingerprint,
+        ...(deliveredWikiIndexFingerprint ? { wikiIndexFingerprint: deliveredWikiIndexFingerprint } : {}),
+      }
+    : undefined;
   // Native-session identity and policy validate recovery. The original init's
   // resume flag describes that launch, not a later in-worker restart.
   const restoreRuntime = cfg.traexAutoModel
@@ -10716,6 +10994,7 @@ function configureTraexAutoModel(
   if (traexAutoModelController) {
     if (restoreRuntime) {
       deliveredPluginSkillCatalogFingerprint = restoreRuntime.skillCatalogFingerprint;
+      deliveredWikiIndexFingerprint = restoreRuntime.wikiIndexFingerprint;
     }
     const model = traexAutoModelController.currentModel();
     applyTraexAutoModelSettings(cfg, traexAutoModelController, model);
@@ -17966,8 +18245,11 @@ function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string },
     }
   }
   const autoState = traexAutoModelRuntimeEligible() && lastInitConfig?.cliSessionId
-    ? { ...traexAutoModelController!.runtimeState(lastInitConfig.cliSessionId),
-      ...(deliveredPluginSkillCatalogFingerprint ? { skillCatalogFingerprint: deliveredPluginSkillCatalogFingerprint } : {}) }
+    ? {
+        ...traexAutoModelController!.runtimeState(lastInitConfig.cliSessionId),
+        ...(deliveredPluginSkillCatalogFingerprint ? { skillCatalogFingerprint: deliveredPluginSkillCatalogFingerprint } : {}),
+        ...(deliveredWikiIndexFingerprint ? { wikiIndexFingerprint: deliveredWikiIndexFingerprint } : {}),
+      }
     : undefined;
   const autoStateKey = JSON.stringify(autoState);
   if (autoState && lastInitConfig) lastInitConfig.traexAutoModelRuntime = autoState;
@@ -39265,7 +39547,7 @@ function scheduleSubmitFailureNotify(
     && lateStartupFirstInputReplay?.generation !== cliGenerationAtSchedule
   );
   const confirmDeferredSkillCatalogDelivery = (): void => {
-    if (turnIdentity?.skillCatalogFingerprint) {
+    if (turnIdentity?.skillCatalogFingerprint || (turnIdentity && pendingItemWikiIndexFingerprints?.has(turnIdentity))) {
       promoteDeliveredPluginSkillCatalog(turnIdentity, deferredAttemptIsCurrent);
     }
   };
@@ -40152,7 +40434,7 @@ function observeQueuedActivationReceipt(
           const proofOwnsCurrentSession = proof.ownershipProven === true
             || proof.source === 'structured-transcript' || proof.source === 'botmux-send'
             || (!!proof.cliSessionId && proof.cliSessionId === observedCliSessionIdBeforeProof);
-          if (item.skillCatalogFingerprint && proofOwnsCurrentSession) {
+          if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item)) && proofOwnsCurrentSession) {
             // Runtime persistence must see the native session id learned from
             // this same authoritative proof, not the previous init snapshot.
             // Bare adapter-recheck success remains warning evidence only: its
@@ -42386,6 +42668,10 @@ async function flushPending(): Promise<void> {
                 item.traexSkillCatalogDigest,
               );
             }
+            const parkedWiki = parkedTraexWikiIndex?.get(item);
+            if (parkedWiki && rpcContext) {
+              rpcContext = { ...rpcContext, content: `${rpcContext.content}\n\n${parkedWiki}` };
+            }
           }
           installAwaitingRpcActivation(
             rpcTurnIdentity,
@@ -43198,7 +43484,7 @@ async function flushPending(): Promise<void> {
           turnId: item.turnId, bridgeTurnId, dispatchAttempt: item.dispatchAttempt,
         });
       }
-      if (item.skillCatalogFingerprint && result?.submitted !== false) {
+      if ((item.skillCatalogFingerprint || pendingItemWikiIndexFingerprints?.has(item)) && result?.submitted !== false) {
         promoteDeliveredPluginSkillCatalog(item, writeContinuationIsCurrent);
       }
       // Exact owned history match: the model's own log holds this input.
@@ -45940,6 +46226,7 @@ async function spawnCli(
     if (rejectionSettlement !== 'observe_only') {
       cfg.prompt = '';
       pendingInitialSkillCatalogFingerprint = undefined;
+      pendingInitialWikiIndexFingerprint = undefined;
       initialInputOwnershipPending = false;
     }
   }
@@ -46065,8 +46352,12 @@ async function spawnCliBody(
   lastSpawnPersistentReattach = false;
   lastSpawnEffectiveInitialPrompt = cfg.prompt;
   lastSpawnEffectivePromptCodexAppInput = cfg.promptCodexAppInput;
-  if (!opts.pluginGenerationPrepared) pendingInitialSkillCatalogFingerprint = undefined;
+  if (!opts.pluginGenerationPrepared) {
+    pendingInitialSkillCatalogFingerprint = undefined;
+    pendingInitialWikiIndexFingerprint = undefined;
+  }
   lastSpawnInitialSkillCatalogFingerprint = pendingInitialSkillCatalogFingerprint;
+  lastSpawnInitialWikiIndexFingerprint = pendingInitialWikiIndexFingerprint;
   // Probed once at the early gate and reused at the final child-env gate so a
   // launch runs --version/--help only once; profile FILES are re-read at both
   // gates (the late scan still catches a deletion mid-setup).
@@ -47103,6 +47394,8 @@ async function spawnCliBody(
     applySessionOwnerEnv(mergedEnv, cfg.ownerOpenId);
     // Riff executes remotely. Only locally executed host tools can use this path.
     applyOncallTraceDirEnv(mergedEnv, undefined);
+    delete mergedEnv.BOTMUX_WIKI_ROOT;
+    delete mergedEnv.BOTMUX_WIKI_INDEX;
     // Session attribution path is likewise host-owned: project the nonce-free
     // JSON path after the raw riff env merge so a stale/forged backendConfig.env
     // cannot drop or forge BOTMUX_SESSION_TAG_PATH in the remote sandbox.
@@ -47436,29 +47729,49 @@ async function spawnCliBody(
     ? 'native-subagent-runtime-hook.v1'
     : '';
   const darwinIsolationPolicyDigest = process.platform === 'darwin'
-    ? isolationPanePolicyDigest({
-        readIsolation: willReadIsolate,
-        writeSandbox: willWriteSandbox,
-        readDenyExtraPaths: [
-          ...(cfg.readDenyExtraPaths ?? []),
-          ...(cfg.sandboxPaths?.deny ?? []),
-        ].map(canonicalPolicyPath),
-        readOnlyExtraPaths: (cfg.sandboxPaths?.readOnly ?? []).map(canonicalPolicyPath),
-        readWriteExtraPaths: (cfg.sandboxPaths?.readWrite ?? []).map(canonicalPolicyPath),
-        writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
-        workingDir: canonicalPolicyPath(cfg.workingDir),
-        homeDir: canonicalPolicyPath(homedir()),
-        osUserHomeDir: canonicalPolicyPath(userInfo().homedir),
-        botmuxHome: canonicalPolicyPath(dirname(isolationRuntimeDataDir)),
-        sessionDataDir: canonicalPolicyPath(isolationRuntimeDataDir),
-        currentAppId: cfg.larkAppId,
-        cliId: cfg.cliId,
-        resolvedBin: canonicalPolicyPath(
-          cfg.cliId === 'qodercli'
+    ? (typeof buildWorkerDarwinIsolationPolicyDigest === 'function'
+      ? buildWorkerDarwinIsolationPolicyDigest({
+          cfg,
+          dataDir: config.session.dataDir,
+          pluginGenerationPrepared: opts.pluginGenerationPrepared === true,
+          readIsolation: willReadIsolate,
+          writeSandbox: willWriteSandbox,
+          writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
+          homeDir: homedir(),
+          osUserHomeDir: userInfo().homedir,
+          botmuxHome: dirname(isolationRuntimeDataDir),
+          sessionDataDir: isolationRuntimeDataDir,
+          resolvedBin: cfg.cliId === 'qodercli'
             ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
             : cliAdapter.resolvedBin,
-        ),
-      })
+          canonicalPolicyPath,
+        })
+      : isolationPanePolicyDigest({
+          readIsolation: willReadIsolate,
+          writeSandbox: willWriteSandbox,
+          readDenyExtraPaths: [
+            ...(cfg.readDenyExtraPaths ?? []),
+            ...(cfg.sandboxPaths?.deny ?? []),
+          ].map(canonicalPolicyPath),
+          readOnlyExtraPaths: [
+            ...(cfg.sandboxPaths?.readOnly ?? []),
+            ...(cfg.wikiReadonlyRoots ?? []),
+          ].map(canonicalPolicyPath),
+          readWriteExtraPaths: (cfg.sandboxPaths?.readWrite ?? []).map(canonicalPolicyPath),
+          writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
+          workingDir: canonicalPolicyPath(cfg.workingDir),
+          homeDir: canonicalPolicyPath(homedir()),
+          osUserHomeDir: canonicalPolicyPath(userInfo().homedir),
+          botmuxHome: canonicalPolicyPath(dirname(isolationRuntimeDataDir)),
+          sessionDataDir: canonicalPolicyPath(isolationRuntimeDataDir),
+          currentAppId: cfg.larkAppId,
+          cliId: cfg.cliId,
+          resolvedBin: canonicalPolicyPath(
+            cfg.cliId === 'qodercli'
+              ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
+              : cliAdapter.resolvedBin,
+          ),
+        }))
     : undefined;
   const managedOriginChannelRequired = willReadIsolate
     || credentialOnlySeatbelt
@@ -48621,6 +48934,7 @@ async function spawnCliBody(
   lastSpawnEffectiveInitialPrompt = cfg.prompt;
   lastSpawnEffectivePromptCodexAppInput = cfg.promptCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint = willReattachPersistent ? undefined : pendingInitialSkillCatalogFingerprint;
+  lastSpawnInitialWikiIndexFingerprint = willReattachPersistent ? undefined : pendingInitialWikiIndexFingerprint;
   promptReadyEdgesAtFreshCliStart = willReattachPersistent ? -1 : promptReadyEdges;
 
   // Re-arm the startup-commands one-shot ONLY for a genuinely fresh CLI process.
@@ -49934,6 +50248,15 @@ async function spawnCliBody(
   childEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
   applySessionOwnerEnv(childEnv, cfg.ownerOpenId);
   applyOncallTraceDirEnv(childEnv, cfg.oncallTraceDir);
+  if (typeof applyWorkerWikiChildEnv === 'function') {
+    applyWorkerWikiChildEnv(childEnv, cfg);
+  } else if (cfg.promptInjection !== 'none' && cfg.wikiRoot && cfg.wikiIndexPath) {
+    childEnv.BOTMUX_WIKI_ROOT = cfg.wikiRoot;
+    childEnv.BOTMUX_WIKI_INDEX = cfg.wikiIndexPath;
+  } else {
+    delete childEnv.BOTMUX_WIKI_ROOT;
+    delete childEnv.BOTMUX_WIKI_INDEX;
+  }
   // SessionStart local ready channel (workflow worker, Claude family, no
   // sandbox / credential boundary: an isolated CLI cannot write the worker's
   // private directory, so it keeps the daemon route and the gate's fallback).
@@ -51223,6 +51546,8 @@ async function spawnCliBody(
       ]),
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
+      // User-configured Compiled Wiki roots NEVER enter here — they pass through
+      // `buildWorkerSandboxFsPolicy` -> `FsPolicyContext.wikiReadonlyRoots` instead.
       sessionOwnedReadonlyRoots: keepExisting([
         ...(cfg.skillReadonlyRoots ?? []),
         ...piInitialPromptReadonlyRoots,
@@ -51249,7 +51574,7 @@ async function spawnCliBody(
     };
     const policy = (() => {
       try {
-        return buildFsPolicy(fsPolicyCtx);
+        return buildWorkerSandboxFsPolicy(fsPolicyCtx, cfg, keepExisting);
       } catch (err) {
         // A no-transport layout that cannot be safely confined (external
         // bots-config, or workingDir that IS a Feishu-authority root) fails the
@@ -55833,6 +56158,7 @@ async function spawnCliBody(
     effectiveInitialPrompt: cfg.prompt,
     effectivePromptCodexAppInput: cfg.promptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: lastSpawnInitialSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: lastSpawnInitialWikiIndexFingerprint,
   };
 }
 
@@ -62231,16 +62557,20 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           effectiveInitialPrompt,
           effectivePromptCodexAppInput,
           effectiveInitialSkillCatalogFingerprint,
+          effectiveInitialWikiIndexFingerprint,
         } = resolveInitEffectivePrompt({
           spawnResult,
           lastSpawnEffectiveInitialPrompt,
           lastSpawnEffectivePromptCodexAppInput,
           lastSpawnInitialSkillCatalogFingerprint,
+          lastSpawnInitialWikiIndexFingerprint,
           fallbackPrompt: msg.prompt,
           fallbackPromptCodexAppInput: msg.promptCodexAppInput,
           fallbackPendingSkillCatalogFingerprint: pendingInitialSkillCatalogFingerprint,
+          fallbackPendingWikiIndexFingerprint: pendingInitialWikiIndexFingerprint,
         });
         pendingInitialSkillCatalogFingerprint = undefined;
+        pendingInitialWikiIndexFingerprint = undefined;
         if (traexAutoModelRuntimeEligible()) publishActiveRuntime({ model: msg.model, reasoningEffort: msg.reasoningEffort });
         await prepareCodexNativeTitleGeneration(msg, codexRpcEngine);
         if (codexRpcEngine) armRpcStartupDialogDismiss(); // boundary #4: keep the --remote pane from freezing on a startup dialog
@@ -62507,7 +62837,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           // prepared/write boundary are replayable payload, not runner
           // attribution — queue them BEFORE this fork's new prompt while prepared
           // predecessors stay preloaded in the exact final FIFO above.
-          pendingMessages.unshift(...recoveredAcceptedInputs, ...takePredecessorInputs(), {
+          const initialPendingItem: PendingCliInput = {
             scheduledRun: msg.scheduledRun,
             content: lastSpawnQueuedInitialPrompt ?? effectiveInitialPrompt,
             ...(lastSpawnQueuedInitialPromptLogicalContent
@@ -62548,7 +62878,11 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             // later plain follow-up turn on the same http_async_ session intact
             // (codex #776 round-8: per-item, not per-session).
             ...(msg.atMostOnce ? { noReplay: true } : {}),
-          });
+          };
+          if (effectiveInitialWikiIndexFingerprint) {
+            pendingItemWikiIndexFingerprints?.set(initialPendingItem, effectiveInitialWikiIndexFingerprint);
+          }
+          pendingMessages.unshift(...recoveredAcceptedInputs, ...takePredecessorInputs(), initialPendingItem);
           initialInputCommitted = true;
           coalescePendingScheduledInputs();
           initialInputQueued = true;
@@ -62569,6 +62903,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           if (!codexRpcEngine && cliAdapter?.passesInitialPromptViaArgs === true) {
             if (effectiveInitialSkillCatalogFingerprint) {
               deliveredPluginSkillCatalogFingerprint = effectiveInitialSkillCatalogFingerprint;
+            }
+            if (effectiveInitialWikiIndexFingerprint) {
+              deliveredWikiIndexFingerprint = effectiveInitialWikiIndexFingerprint;
             }
             const argvInput: PendingCliInput = {
               content: effectiveInitialPrompt,
