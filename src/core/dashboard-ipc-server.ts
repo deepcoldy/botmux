@@ -17807,6 +17807,9 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       authorized = result.status === 'resolved' && result.unionId === union;
     }
   }
+  // This browser proof protects the Dashboard control plane. It is independent
+  // of Feishu OAuth: the runtime returns tenant history permissions separately
+  // from the minimal user scopes needed by expansion or optional auto-follow.
   if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   if (req.method === 'GET') {
     const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;
