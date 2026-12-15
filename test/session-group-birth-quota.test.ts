@@ -17,8 +17,8 @@
  * 「任务是否落地（forkWorker）」始终一致。
  *
  * 后半部分守的是出生**之后**那条缺口（复审 P1-4）：会话群不能靠出生时那条纯粹用来
- * 承载 workingDir 的 oncall 绑定重新获得放行，必须沿用来源授权的额度键 / reason /
- * 到期与撤销；以及绑定没落地时要回退，不留半残会话群。
+ * 承载 workingDir 的 oncall 绑定重新获得放行，必须绑定到来源 DM 的授权域并实时复查
+ * 当前授权；以及绑定没落地时要回退，不留半残会话群。
  *
  * Run:  pnpm vitest run test/session-group-birth-quota.test.ts
  */
@@ -435,8 +435,9 @@ describe('OAuth callback 新话题入口', () => {
  *     这把**全新**的计数器，与私聊那把不共享 → 额度上限被放大成「N 个群 × 每群一份」；
  *   • 群里任何被拉进来的人都直接过 canTalk；
  *   • reason 从 chatGrant 变成 oncall → restrictGrantCommands 静默失效。
- * 修法：会话群走专用腿（排在 oncall 之前），只放行群主，并沿用出生时持久化的原
- * quotaKey / reason / 来源 chat；oncall 在会话群里退回只解析 workingDir。
+ * 修法：会话群走专用腿（排在 oncall 之前），只放行群主，并把授权判定绑定到出生时
+ * 持久化的来源 DM；chat/global 每条消息按当前优先级实时重查，oncall 在会话群里退回
+ * 只解析 workingDir。
  */
 describe('会话群继承来源授权（堵 oncall 腿的额度与权限绕过）', () => {
   it('出生后的第二条消息仍扣**来源私聊授权**那把额度，不在新群另起一份', async () => {

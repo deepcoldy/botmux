@@ -1,4 +1,5 @@
 import type {
+  ControlOperationAttempt,
   DurableControlOperationRecord,
   DurableCoordinationStore,
   DurableJson,
@@ -27,8 +28,18 @@ export type DurableSessionControlReconcileResult =
 export interface DurableSessionControlTarget {
   sessionKey: string;
   operationPayload: DurableJson;
-  execute(signal: AbortSignal): Promise<DurableSessionControlEffectResult>;
-  reconcile(signal: AbortSignal): Promise<DurableSessionControlReconcileResult>;
+  /**
+   * Optional durable pre-effect fence armed immediately before
+   * `beginControlOperationAttempt` moves a `pending` operation into
+   * `attempting`, allowing a crash before the side-effect boundary to be
+   * safely proven `not_applied` during reconciliation.
+   */
+  prepareAttempt?(nextAttempt: number, signal: AbortSignal, lease: SessionLease): Promise<void>;
+  execute(signal: AbortSignal, attempt: ControlOperationAttempt): Promise<DurableSessionControlEffectResult>;
+  reconcile(
+    signal: AbortSignal,
+    operation: DurableControlOperationRecord,
+  ): Promise<DurableSessionControlReconcileResult>;
   /**
    * 把 completed result 投影到 canonical Session，并持久化任何用户可见输出。
    * 它必须幂等；只有返回后 Inbox 才会 complete。
@@ -259,7 +270,7 @@ export function createDurableSessionControlDispatch(
     const reconcile = async (
       ambiguous: DurableControlOperationRecord,
     ): Promise<DurableControlOperationRecord> => {
-      const reconciled = await target.reconcile(context.signal);
+      const reconciled = await target.reconcile(context.signal, ambiguous);
       if (context.signal.aborted) throw abortError(context.signal);
       if (reconciled.kind === 'unknown') throw new Error(reconciled.error);
       const mutation = await options.store.reconcileControlOperation({
@@ -296,6 +307,10 @@ export function createDurableSessionControlDispatch(
     // the stale attempt into `ambiguous` for reconciliation, while a still-live
     // same-owner/same-epoch attempt remains `attempting` and throws below.
     if (record.state === 'pending' || record.state === 'attempting') {
+      if (record.state === 'pending' && target.prepareAttempt) {
+        await target.prepareAttempt(record.attempts + 1, context.signal, acquired.lease);
+        if (context.signal.aborted) throw abortError(context.signal);
+      }
       const begun = await options.store.beginControlOperationAttempt({
         lease: acquired.lease,
         operationId: control.operationId,
@@ -309,7 +324,7 @@ export function createDurableSessionControlDispatch(
       } else {
         let effect: DurableSessionControlEffectResult;
         try {
-          effect = await target.execute(context.signal);
+          effect = await target.execute(context.signal, begun.attempt);
         } catch (error) {
           await options.store.markControlOperationAmbiguous({
             attempt: begun.attempt,

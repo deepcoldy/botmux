@@ -16657,7 +16657,7 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
   // Per-bot dsh / MiniMax runner timeout (`--turn-timeout-ms`). The
   // field is optional in the body, so distinguish absent (preserve) from
   // present-but-empty (clear → watchdog disabled) like reasoningEffort does.
-  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax' || selected.cliId === 'atomcode' || selected.cliId === 'qodercli' || selected.cliId === 'freeloop';
+  const supportsTurnTimeout = selected.cliId === 'dsh' || selected.cliId === 'minimax' || selected.cliId === 'atomcode' || selected.cliId === 'qodercli' || selected.cliId === 'onlyloops';
   const turnTimeoutFieldPresent = Object.prototype.hasOwnProperty.call(body, 'turnTimeoutMs');
   let nextTurnTimeoutMs: number | undefined;
   if (turnTimeoutFieldPresent && body.turnTimeoutMs !== null && body.turnTimeoutMs !== '') {
@@ -17863,6 +17863,9 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       authorized = result.status === 'resolved' && result.unionId === union;
     }
   }
+  // This browser proof protects the Dashboard control plane. It is independent
+  // of Feishu OAuth: the runtime returns tenant history permissions separately
+  // from the minimal user scopes needed by expansion or optional auto-follow.
   if (!authorized || getStrictOwnerOpenId(appId) !== owner) return jsonRes(res, 403, { ok: false, error: 'owner_required' });
   if (req.method === 'GET') {
     const before = new URL(req.url ?? '/', 'http://localhost').searchParams.get('before') ?? undefined;

@@ -1022,10 +1022,11 @@ function authorizationScopes(
   brand: Brand,
   extraScopes: string[],
   openId: string,
+  includeDefaultScopes = true,
 ): string[] {
   const existing = loadTokenForApp(appId, brand, openId);
   return [...new Set([
-    ...DEFAULT_SCOPES.split(' '),
+    ...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []),
     ...extraScopes,
     // 按需权限只延续本人显式授权过的（onDemandScopes），默认集带来的不再连带申请。
     ...splitScopes(existing?.token.scope).filter(scope => !ON_DEMAND_USER_SCOPES.includes(scope)
@@ -1322,7 +1323,7 @@ export function generateAuthUrl(
   openId?: string,
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
-  options?: { redirectUri?: string },
+  options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
 ): { authUrl: string; state: string } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
@@ -1330,11 +1331,13 @@ export function generateAuthUrl(
   const state = randomBytes(32).toString('hex');
   const redirectUri = options?.redirectUri ?? resolveOAuthRedirectUri();
 
-  // 基础 scope + 调用方按需追加 + 这个用户已有的 scope（去重）。旧 scope 必须
-  // 一起申请，否则新 token 覆盖同一用户的旧文件时会造成静默降权。
+  // By default, retain the ordinary login scopes and all existing user scopes.
+  // A specialized flow may omit only the default bundle; existing scopes still
+  // need to be carried forward to avoid silently downgrading its replacement token.
+  const includeDefaultScopes = options.includeDefaultScopes !== false;
   const scopes = isUsableOpenId(openId)
-    ? authorizationScopes(appId, brand, extraScopes, openId)
-    : [...new Set([...DEFAULT_SCOPES.split(' '), ...extraScopes])];
+    ? authorizationScopes(appId, brand, extraScopes, openId, includeDefaultScopes)
+    : [...new Set([...(includeDefaultScopes ? DEFAULT_SCOPES.split(' ') : []), ...extraScopes])];
   const scope = scopes.join(' ');
   const params = new URLSearchParams({
     client_id: appId,

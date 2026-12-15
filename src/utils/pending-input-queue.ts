@@ -108,6 +108,10 @@ export interface PendingCliInput {
    *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
    *  persistence. */
   enqueuedAt?: number;
+  /** Internal unsent-journal lineage and first-save age. The journal stores these
+   *  in aligned file metadata rather than as user-input content; queue transforms
+   *  preserve them so repeated handoffs cannot renew an expired input. */
+  unsentInputRecovery?: { ids: string[]; savedAtMs: number };
 }
 
 export function isValidEnqueuedAt(value: unknown): value is number {
@@ -307,6 +311,14 @@ export function mergeQueuedCliInput(
     tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
   } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
     tail.enqueuedAt = nextEnqueuedAt;
+  }
+  const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
+    .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
+  if (recoveries.length > 0) {
+    tail.unsentInputRecovery = {
+      ids: [...new Set(recoveries.flatMap(recovery => recovery.ids))],
+      savedAtMs: Math.min(...recoveries.map(recovery => recovery.savedAtMs)),
+    };
   }
   return true;
 }

@@ -1,7 +1,7 @@
 interface Target { cliSessionId?: string; forkSession?: boolean; adoptMode?: boolean }
 
 /** Worker-local intent. A startup thread hint is not proof of a loaded ACP session. */
-export class FreeLoopRename {
+export class OnlyLoopsRename {
   private intent?: { title: string; id?: string; fork: boolean };
   private binding?: { id: string; generation: number };
 

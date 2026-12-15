@@ -36,9 +36,11 @@ export interface OncallSelfImprovementConfig {
   expansion?: { kind: 'all' } | { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
 }
 
-export const ONCALL_BASE_SCOPES = ['im:message:readonly', 'im:message.group_msg:get_as_user', 'offline_access'] as const;
+/** Bot-owned history reads need the existing tenant scope, never owner OAuth. */
+export const ONCALL_APP_SCOPES = ['im:message.group_msg'] as const;
+/** Only expansion needs owner consent, and only to enumerate the owner's groups. */
 export function requiredScopes(config: OncallSelfImprovementConfig): string[] {
-  return [...ONCALL_BASE_SCOPES, ...(config.expansion ? ['im:chat:read'] : [])];
+  return config.expansion ? ['im:chat:read', 'offline_access'] : [];
 }
 
 /** Consent can cover both enabled features. Running a review never requires invitation rights. */

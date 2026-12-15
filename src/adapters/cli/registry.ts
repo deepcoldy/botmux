@@ -47,7 +47,7 @@ import { codebuddyBridgeSpec, createCodebuddyAdapter } from './codebuddy.js';
 import { createNcaAdapter, ncaBridgeSpec } from './nca.js';
 import { createAtomcodeAdapter } from './atomcode.js';
 import { createQodercliAdapter } from './qodercli.js';
-import { createFreeLoopAdapter } from './freeloop.js';
+import { createOnlyLoopsAdapter } from './onlyloops.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -115,8 +115,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   codebuddy: 'codebuddy',
   // Qoder CLI — native ACP over stdio, wrapped by qoder-runner.
   qodercli: 'qodercli',
-  // FreeLoop — generic ACP v1 stdio server (`freeloop acp`), wrapped by freeloop-runner.
-  freeloop: 'freeloop',
+  // OnlyLoops — generic ACP v1 stdio server (`onlyloops acp`), wrapped by onlyloops-runner.
+  onlyloops: 'onlyloops',
 };
 
 /**
@@ -190,7 +190,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   atomcode: [],
   codebuddy: ['cbc'],
   qodercli: ['qoder'],
-  freeloop: [],
+  onlyloops: [],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -485,7 +485,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'atomcode': return createAtomcodeAdapter(pathOverride);
     case 'codebuddy': return createCodebuddyAdapter(pathOverride);
     case 'qodercli': return createQodercliAdapter(pathOverride);
-    case 'freeloop': return createFreeLoopAdapter(pathOverride);
+    case 'onlyloops': return createOnlyLoopsAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".

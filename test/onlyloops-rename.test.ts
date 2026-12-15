@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
-import { createFreeLoopAdapter } from '../src/adapters/cli/freeloop.js';
+import { createOnlyLoopsAdapter } from '../src/adapters/cli/onlyloops.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
@@ -24,9 +24,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     : { stopReason: 'end_turn' };
   console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
 });`, { mode: 0o755 });
-  const child = spawnTsScript(resolve('src/freeloop-runner.ts'), ['--freeloop-bin', bin], { stdio: ['pipe','pipe','pipe'] });
+  const child = spawnTsScript(resolve('src/onlyloops-runner.ts'), ['--onlyloops-bin', bin], { stdio: ['pipe','pipe','pipe'] });
   const decoder = new RunnerControlDecoder();
-  const frame = createFreeLoopAdapter().buildSessionRenameFrame!;
+  const frame = createOnlyLoopsAdapter().buildSessionRenameFrame!;
   const title = '示例 title /stop';
   const statuses = new Map<string, string>();
   try {
@@ -44,7 +44,7 @@ createInterface({ input: process.stdin }).on('line', line => {
           if (statuses.size === 2) done();
         }
       }));
-      child.stdin!.write(`::botmux-freeloop:${encodeRunnerInput('hello', undefined, 'turn1')}\n`);
+      child.stdin!.write(`::botmux-onlyloops:${encodeRunnerInput('hello', undefined, 'turn1')}\n`);
     });
     expect(statuses.get('stale')).toBe('unavailable');
     expect(statuses.get('current')).toBe(supported ? 'applied' : 'unavailable');
@@ -58,10 +58,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
 }, 15000);
 
-import { FreeLoopRename } from '../src/core/freeloop-rename.js';
+import { OnlyLoopsRename } from '../src/core/onlyloops-rename.js';
 
 it('holds the latest busy rename through restart until exact restore, without consuming the first input', () => {
-  const state = new FreeLoopRename();
+  const state = new OnlyLoopsRename();
   const a = { cliSessionId: 'A' };
   state.thread('A', a, 1, true);
   state.queue('old', a);
@@ -79,7 +79,7 @@ it('holds the latest busy rename through restart until exact restore, without co
 });
 
 it('targets only a fork child and waits for the actual binding', () => {
-  const state = new FreeLoopRename();
+  const state = new OnlyLoopsRename();
   const parent = { cliSessionId: 'P', forkSession: true };
   state.queue('child', parent);
   state.thread('P', parent, 1, false);

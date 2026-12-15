@@ -546,6 +546,15 @@ describe('carrying the note to the resumed CLI', () => {
     expect(restartNoteMayPrefix({ content: 'x', dispatchAttempt: 1 })).toBe(false);
     expect(restartNoteMayPrefix({ content: 'x', durablePrimaryInbox: true })).toBe(false);
     expect(restartNoteMayPrefix({ content: 'x', codexAppDispatchId: 'd' })).toBe(false);
+    expect(restartNoteMayPrefix({
+      content: 'x',
+      trustedCaller: {
+        requestUserOpenId: 'ou_peer_bot', senderType: 'bot',
+        taskContinuation: {
+          appId: 'app', openId: 'ou_human', sourceSessionId: 'source', sourceTurnId: 'om_source',
+        },
+      },
+    })).toBe(false);
   });
 
   it('a standalone note continues the last turn with its caller identity only', () => {

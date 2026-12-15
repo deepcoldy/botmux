@@ -317,6 +317,10 @@ export interface DurableControlOperationRecord extends DurableControlOperation {
   state: ControlOperationState;
   originEpoch: number;
   attempts: number;
+  /** Exact Session-lease identity that began the current attempt. Used to bind a
+   *  close effect fence to the precise attempt generation (not just its number). */
+  attemptOwnerId?: string;
+  attemptEpoch?: number;
   result?: DurableJson;
   /** 最近一次 backend 对账的结论与证据。 */
   reconciliation?: DurableJson;
@@ -488,6 +492,20 @@ export interface DurableAuxiliaryStateStore {
     nextStateKey?: string;
   }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
+  /**
+   * Atomically write an auxiliary row at `stateKey` while validating a
+   * *different* lease (`lease.sessionKey`, e.g. the real Session lease) inside
+   * the same transaction. This linearizes the generation/lease check with the
+   * commit so a read-then-write TOCTOU cannot let a stale attempt write a
+   * fence after takeover. Optional capability: stores without it use the
+   * best-effort snapshot path and rely on reconcile identity/timeout safety.
+   */
+  writeAuxiliaryStateConditionalOnLease?(input: {
+    lease: SessionLease;
+    stateKey: string;
+    expectedRevision: number | null;
+    value: DurableJson;
+  }): Promise<WriteAuxiliaryStateResult>;
   /**
    * 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。
    * 实现必须保证同一 stateKey 删除后重建时不会复用历史 revision（revision 单调递增），
