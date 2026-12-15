@@ -10,6 +10,25 @@ let server:Server|undefined;const roots:string[]=[];
 afterEach(async()=>{server?.closeAllConnections();await new Promise<void>(resolve=>server?server.close(()=>resolve()):resolve());server=undefined;for(const dir of roots.splice(0))rmSync(dir,{recursive:true,force:true});});
 async function host(handler:Parameters<typeof createServer>[0]){server=createServer(handler as any);await new Promise<void>(r=>server!.listen(0,'127.0.0.1',r));return (server.address() as any).port;}
 describe('sandbox broker client',()=>{
+  it('shows upstream diagnostics while retaining the failed write exit status', async () => {
+    let calls = 0;
+    const port = await host((req: any, res: any) => {
+      let body = ''; req.on('data', (b: Buffer) => body += b);
+      req.on('end', () => {
+        calls++; const request = JSON.parse(body);
+        res.end(JSON.stringify({ schema: 'botmux.bytedcli-exec.v1', requestId: request.requestId,
+          operationId: 'skill-api.bits.release.owner.update', operationEffect: 'write', effectiveIdentity: { kind: 'actor' },
+          outcome: 'write_outcome_unknown', stdoutBase64: '', stderrBase64: '', exitCode: 77, errorCode: 'write_outcome_unknown',
+          failureCode: 'upstream_failed', upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } }));
+      });
+    });
+    let stdout = '', stderr = '';
+    const code = await runBytedcliExecClient({ sessionId: 's', port, requestId: 'local-request',
+      argv: ['--json', 'skill-api', 'bits.release.owner.update', '--request', '{"ticketId":"123","version":"1","releaseApprovers":["alice"]}'],
+      stdout: b => stdout += b, stderr: b => stderr += b });
+    expect(code).toBe(77); expect(stdout).toBe(''); expect(calls).toBe(1);
+    for (const value of ['write_outcome_unknown', 'local-request', 'upstream_failed', '200', 'RESOURCE_FORBIDDEN', 'upstream-request-123']) expect(stderr).toContain(value);
+  });
   it.each([
     ['codebase', 'repo', 'branch', 'create', '--help'],
     ['codebase', 'repo', 'branch', 'get', '--help'],
