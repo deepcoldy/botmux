@@ -13320,7 +13320,7 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
     const entryTurnId = turnId;
     const entryCapability = ds!.managedTurnOrigin?.capability;
     const entryWorkerGeneration = ds!.workerGeneration;
-    let freshAuthority: ScheduleAuthorityRecord | undefined;
+    let freshAuthority: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
     let talkerAdmissionOk = false;
     try {
       await authorizeTalkerScheduleRun(
