@@ -210,15 +210,46 @@ describe('WeCom onboarding time and authority boundaries', () => {
   it('does not mark launch completed with only a running process: authenticated connection and core health are both required', async () => {
     vi.useFakeTimers();
     let connection = 'unknown', gateway = 'running', coreReady = false;
-    const f = fixture({ waitForReady: undefined, manager: connections(async () => ({}), async () => ({}), async () => [{ id: f.service.list(actor)[0]?.connectionId, gateway, connection, ownership: 'fleet' }]) });
-    const probe = vi.spyOn(WecomDashboardSessions.prototype, 'coreReady').mockImplementation(async () => coreReady);
+    const sendOnboardingTips = vi.fn(async () => true);
+    const f = fixture({ waitForReady: undefined, sendOnboardingTips, manager: connections(async () => ({}), async () => ({}), async () => [{ id: f.service.list(actor)[0]?.connectionId, gateway, connection, ownership: 'fleet' }]) });
+    const probe = vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockImplementation(async () =>
+      coreReady ? { instanceId: 'current', coreIdentity: 'core', port: 12345 } : undefined);
     const job = await f.service.start({}, actor); await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
     // Each step runs exactly one 300 ms readiness poll; the I/O turn lets that poll finish before the check.
     const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
     coreReady = true; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'); expect(probe).not.toHaveBeenCalled();
     connection = 'connected'; coreReady = false; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
     gateway = 'starting'; coreReady = true; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    // The HTTP health result is already in flight when a stop starts in the connection list.
+    probe.mockImplementationOnce(async () => {
+      gateway = 'stopping';
+      return { instanceId: 'old', coreIdentity: 'core', port: 12344 };
+    });
+    gateway = 'running'; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    expect(sendOnboardingTips).not.toHaveBeenCalled();
     gateway = 'running'; await poll(); expect(f.service.get(job.id, actor)).toMatchObject({ status: 'completed', liveStarted: true });
+    expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
+  });
+
+  it('does not complete while desired state is stopped even if the process row is still connected', async () => {
+    vi.useFakeTimers();
+    let desired: 'running' | 'stopped' = 'stopped';
+    const sendOnboardingTips = vi.fn(async () => true);
+    const f = fixture({ waitForReady: undefined, sendOnboardingTips, manager: connections(async () => ({}), async () => ({}), async () => [{
+      id: f.service.list(actor)[0]?.connectionId, gateway: 'running', connection: 'connected', ownership: 'fleet', desired,
+    }]) });
+    vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockResolvedValue({ instanceId: 'current', coreIdentity: 'core', port: 12345 });
+    const job = await f.service.start({}, actor);
+    await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
+    const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
+    await poll();
+    await poll();
+    expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    expect(sendOnboardingTips).not.toHaveBeenCalled();
+    desired = 'running';
+    await poll();
+    expect(f.service.get(job.id, actor)).toMatchObject({ status: 'completed', liveStarted: true });
+    expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
   });
 
   it('never turns invalid or interrupted manual binding into a platform QR creation', async () => {

@@ -45,7 +45,7 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   atomcode: 'AtomCode',
   codebuddy: 'CodeBuddy',
   qodercli: 'Qoder CLI',
-  freeloop: 'FreeLoop',
+  onlyloops: 'OnlyLoops',
 };
 
 /** Display name for a possibly-unknown id (persisted / runtime-supplied). */

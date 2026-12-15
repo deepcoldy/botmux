@@ -1666,7 +1666,12 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
 
     // A pre-ready cancellation tombstone also covers a reconciled opening whose
     // init envelope carries the exact turn only in reconcileQueuedActivation.
-    const hCancelled = buildInitScope({ cancelledQueuedTurnIds: new Set(['om_turn_cancelled']) });
+    const discardedRestored = vi.fn();
+    const hCancelled = buildInitScope({
+      cancelledQueuedTurnIds: new Set(['om_turn_cancelled']),
+      takeUnsentInputsFromPredecessor: () => [{ content: 'cancelled restored input', turnId: 'om_turn_cancelled' }],
+      discardRestoredUnsentInput: discardedRestored,
+    });
     await hCancelled.handleInit({
       type: 'init',
       sessionId: 'sess-init-1',
@@ -1683,6 +1688,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
       reconcileQueuedActivation: { turnId: 'om_turn_cancelled', phase: 'succeeded' },
     });
     expect(hCancelled.pendingMessages).toEqual([]);
+    expect(discardedRestored).toHaveBeenCalledWith({ content: 'cancelled restored input', turnId: 'om_turn_cancelled' });
     expect(hCancelled.acked).toEqual([]);
     expect(hCancelled.scope.acknowledgeTurnInputCommitted).not.toHaveBeenCalled();
     expect(hCancelled.sent.map(m => m.type)).toEqual(['ready']);
@@ -2632,8 +2638,8 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
 });
 
 describe('raw_input bundled follow-up image forwarding (skip already-submitted branch)', () => {
-  it.each(['qodercli', 'freeloop'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
-    const displayText = cliId === 'freeloop' ? 'original question' : undefined;
+  it.each(['qodercli', 'onlyloops'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
+    const displayText = cliId === 'onlyloops' ? 'original question' : undefined;
     const sendToPty = vi.fn(() => true);
     const acknowledgeQueuedActivationToken = vi.fn();
     const scope: Record<string, any> = {
@@ -2677,7 +2683,7 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       opts.onSettledExtra?.(undefined, () => {});
     });
     const scope: Record<string, any> = {
-      lastInitConfig: { cliId: 'freeloop' },
+      lastInitConfig: { cliId: 'onlyloops' },
       isCodexAppCliId: () => false,
       decideRawInputSubmissionReconciliation,
       observeUnconfirmedQueuedActivation,

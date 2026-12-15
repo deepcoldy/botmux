@@ -4,6 +4,19 @@
 
 大请求使用 `--body-file <Agent文件>` 或 `--body-file -`。现有 CLI client 在 Agent 内快照文件/标准输入，host 只消费有界字节，不读取调用方提供的宿主路径。总输入上限 2 MiB（附件 base64 和 JSON 合计），小请求 argv 上限 64 KiB；提供的 helper 自动写入私有临时 JSON 并清理。host 重解析输入，复用 lease、authority/current 检查、写前 intent、输出限额、脱敏、重复请求缓存和写入结果未知语义；未知结果不自动重试。
 
+## 失败诊断
+
+托管 HTTP 失败的响应和结果审计可携带 `upstream`，仅包含经过长度、字符和凭据检查的 `httpStatus`、`businessCode`、`logId`。业务错误码优先取 `error.code`，兼容顶层 `code` / `error_code`；日志标识取 `x-tt-logid` 或 `x-request-id`。HTTP 200 的业务失败仍然是失败。非 JSON 响应也保留已收到的状态码和日志标识，响应正文、错误消息和任意 headers 不进入这些字段。
+
+派发后的写操作失败继续返回 `write_outcome_unknown`，并用 `failureCode` 保留转换前的 Broker 错误。CLI 保持原有错误行和退出码，另输出诊断行，例如：
+
+```text
+bytedcli: write_outcome_unknown (requestId=local-request)
+bytedcli: failureCode=upstream_failed httpStatus=200 businessCode=RESOURCE_FORBIDDEN logId=upstream-request
+```
+
+这些字段解释失败原因，不证明写入未发生，也不授权自动重试。旧宿主响应可省略这些字段；历史审计中已丢弃的上游详情无法补回。
+
 ## 插件权限模板
 
 业务权限模板通过外部插件的 `dist/bytedcli/operation-presets.json` 注入。Botmux 负责严格校验、按当前机器人启用的插件发现模板，并提供通用 Dashboard 应用入口；插件启用不会自动授权。配置格式、版本检查和安装更新语义见 [插件 ByteCLI 权限预设](plugin-bytedcli-operation-presets.md)。
@@ -15,7 +28,7 @@ Skill 名称仅作来源归档，不能声明权限；同一规范命令被多�
 - BITS、Argos、SelfDo、MindAI 使用被选择的 ByteCloud lease。release GET、关联研发单 POST list 和 PUT approvers 分别计为 read/read/write。SelfDo `GET /quest/draft/creation/<jobId>` 会推进建单，计为 write。MindAI create/resume/upload 为 write，auth/events 为 read；events 每次最多收集 15 秒完整 SSE 帧，helper 通过 Last-Event-ID 继续监听，原 watch 总超时仍生效。
 - Picko ES 的固定 psm/index/lf/GET DSL 进入 GDPR realm：实际 HTTP POST 是 Kibana console proxy 携带只读搜索 DSL。宿主启动前显式设置 `BOTMUX_BYTEDCLI_GDPR_MACHINE_FILE` 指向已有平台登录缓存中的纯 GDPR JWT；文件须为当前用户持有、私有权限、普通文件、单 hardlink、无 symlink，且有效期超过 60 秒。没有默认路径扫描、交互登录、安装 DoAs 或自动刷新。指纹绑定 GDPR realm、受保护文件和凭据，不把 JWT 自述 subject 伪装为已核验 ByteCloud 账号。actor GDPR 尚无已验证个人来源，直接拒绝，绝不借用 machine cookie。
 - Oncall retrieval 需要启动时显式设置 `BOTMUX_BYTEDCLI_MCP_PROXY_ROOT` 指向已安装的 `@byted/mcp-proxy@1.3.21`。固定 Node/包树完整性，bwrap 最小环境只注入被选 lease 的 `USER_JWT_TOKEN`；固定 PSM、CN、retrieval 工具、space 12、目录 69/71。代理自身可在启动时发现该固定服务的工具，caller 不能改服务器或工具。没有 npx 下载、Agent JWT 导出或继承宿主 secrets。
-- HTTP 只使用冻结的启动网络环境与 CA 内容，强制 TLS 校验，不跟随 redirect，不回传上游日志。`SSL_CERT_DIR` 暂不支持且 HTTP fail closed；不影响原生操作。`SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS` 支持。没有使用 live 认证或业务网络证明实际账号权限。
+- HTTP 只使用冻结的启动网络环境与 CA 内容，强制 TLS 校验，不跟随 redirect，不回传上游日志正文。`SSL_CERT_DIR` 暂不支持且 HTTP fail closed；不影响原生操作。`SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS` 支持。没有使用 live 认证或业务网络证明实际账号权限。
 
 ## 源码与安装交付
 

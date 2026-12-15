@@ -38,7 +38,7 @@ describe('requestAgentSessionRename', () => {
   it.each([
     ['codex', '/bin/codex'],
     ['traex', '/bin/traex'],
-    ['freeloop', '/bin/freeloop'],
+    ['onlyloops', '/bin/onlyloops'],
     ['claude-code', '/bin/claude'],
   ] as const)('sends the dedicated IPC for live %s sessions', (cliId, cliPathOverride) => {
     const send = vi.fn();

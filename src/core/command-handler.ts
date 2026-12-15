@@ -46,7 +46,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -112,7 +112,7 @@ import {
 } from './schedule-task-generation.js';
 import { effectiveTalkerSchedulePolicy, talkerSchedulePolicy } from './schedule-talker.js';
 import { isAssistantOwnerOfChat } from './assistant-spawn.js';
-import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateFreeLoopEffort, updateFreeLoopRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
+import { scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, sessionSupportsIdleAutoCompact, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, adoptSandboxBlocked, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo, closeSession as closeWorkerPoolSession, withActiveSessionKeyLock, isResumeRecoveryPlaceholder, forkClosedSession, requestSessionRestart, isSessionTransferring, updateCodexAppEffort, updateCodexCliEffort, updateQoderConfig, updateQoderEffort, updateQoderMode, updateOnlyLoopsEffort, updateOnlyLoopsRuntimeConfig, rollbackSessionModelPin, interruptCodexAppTurn, getCodexAppBtwWorker, sendCodexAppBtw, sendWorkerInput, sendWorkerSessionInput, type WorkerSessionReplyOptions, resumeProbeEnvForSession, updateAtomcodeEffort, updateAtomcodeRuntimeConfig } from './worker-pool.js';
 import {
   expandHome,
   getSessionWorkingDir,
@@ -135,9 +135,10 @@ import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
-import { generateAuthUrl, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
+import { deliverUserAuthorizationCard } from './user-authorization-card.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { platformUnionIdFor } from './platform-credential-source.js';
+import { platformUnionIdFor, hostedTurnGrantSourceFromIngressRef } from './platform-credential-source.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
@@ -173,6 +174,7 @@ import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
 import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { hostedIngressTurnSourceRef } from '../im/lark/transport/hosted-connection.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -2636,7 +2638,7 @@ export async function reconcileRetiredEffortTaskInput(
   const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
-    && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
+    && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
     && ds.session.status === 'active';
   if (confirmation.terminal && confirmation.inputHash === replay.inputHash) {
     try { await replay.checkpoint(ds.session, current); }
@@ -2646,7 +2648,7 @@ export async function reconcileRetiredEffortTaskInput(
   }
   if (confirmation.inputHash === replay.inputHash && confirmation.effort === command?.effort
     && (committed || (confirmation.cliId === cliId
-      && (!((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
+      && (!((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && confirmation.nativeId === undefined) && confirmation.nativeId === nativeId)
       && confirmation.workerGeneration === workerGeneration && confirmation.sessionWorkerGeneration === generation))) return false;
   const auditedSenderFlip = recordEffortTaskSenderFlip(confirmation, message, nativeAudit);
   if (auditedSenderFlip) logger.warn(`[${larkAppId}] retired effort sender flip ${message.messageId}: ${JSON.stringify(confirmation.senderFlipAudit)}`);
@@ -3381,10 +3383,10 @@ export async function handleCommand(
           const applyNow = ds.worker && !ds.worker.killed && sessionAcceptsDirectCommand(ds)
             && !ds.adoptedFrom && !isRemoteBackendSession(ds);
           const sessionCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
-          if (applyNow && (sessionCliId === 'atomcode' || sessionCliId === 'freeloop')) {
-            const liveLabel = sessionCliId === 'freeloop' ? 'FreeLoop' : 'AtomCode';
-            const live = sessionCliId === 'freeloop'
-              ? await updateFreeLoopRuntimeConfig(ds)
+          if (applyNow && (sessionCliId === 'atomcode' || sessionCliId === 'onlyloops')) {
+            const liveLabel = sessionCliId === 'onlyloops' ? 'OnlyLoops' : 'AtomCode';
+            const live = sessionCliId === 'onlyloops'
+              ? await updateOnlyLoopsRuntimeConfig(ds)
               : await updateAtomcodeRuntimeConfig(ds);
             if (live.status === 'applied' || live.status === 'future_only') {
               const suffix = live.status === 'applied'
@@ -3567,8 +3569,8 @@ export async function handleCommand(
         if (!effortCommand) {
           const usageKey = cliId === 'atomcode'
             ? 'cmd.effort.atomcode_usage'
-            : cliId === 'freeloop'
-              ? 'cmd.effort.freeloop_usage'
+            : cliId === 'onlyloops'
+              ? 'cmd.effort.onlyloops_usage'
               : cliId === 'qodercli'
                 ? 'cmd.effort.qoder_usage'
                 : 'cmd.effort.usage';
@@ -3585,7 +3587,7 @@ export async function handleCommand(
         const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
-          && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
+          && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
         // Unconfirmed commands keep their original first-await/native IPC order.
         if (confirmation && await reconcileRetiredEffortTaskInput(ds, rootId, message, deps, larkAppId!)) break;
         if (replay && !confirmation && (ds.session.codexEffortTaskConfirmations?.length ?? 0) >= 64
@@ -3602,7 +3604,7 @@ export async function handleCommand(
           ? new Promise<import('../types.js').QoderConfigResult>(resolve => { resolveQoderDeferred = resolve; })
           : undefined;
         let result: import('../types.js').CodexAppEffortResult = confirmation
-          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'freeloop' ? 'cli_next_turn' : undefined }
+          ? { status: 'future_only', reason: cliId === 'codex' || cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops' ? 'cli_next_turn' : undefined }
           : cliId === 'qodercli'
             ? await updateQoderEffort(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message),
               { source: 'command', setBy: message.senderId }, async deferred => {
@@ -3620,8 +3622,8 @@ export async function handleCommand(
               ? updateCodexCliEffort
               : cliId === 'atomcode'
                 ? updateAtomcodeEffort
-                : cliId === 'freeloop'
-                  ? updateFreeLoopEffort
+                : cliId === 'onlyloops'
+                  ? updateOnlyLoopsEffort
                   : updateCodexAppEffort)(ds, effort, undefined, () => current() && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message), { source: 'command', setBy: message.senderId });
         const selectionAtConfirmation = JSON.stringify([
           ds.session.modelPin, ds.session.reasoningEffort, ds.session.qoderEffortIntent,
@@ -3672,8 +3674,8 @@ export async function handleCommand(
             ? 'cmd.effort.invalid_without_choices'
             : result.status === 'unavailable' && cliId === 'atomcode'
               ? 'cmd.effort.atomcode_unavailable'
-              : result.status === 'unavailable' && cliId === 'freeloop'
-                ? 'cmd.effort.freeloop_unavailable'
+              : result.status === 'unavailable' && cliId === 'onlyloops'
+                ? 'cmd.effort.onlyloops_unavailable'
                 : result.status === 'unavailable' && cliId === 'qodercli'
                   ? 'cmd.effort.qoder_unavailable'
                   : `cmd.effort.${result.status}`;
@@ -5039,7 +5041,7 @@ export async function handleCommand(
         const agentSync = requestAgentSessionRename(ds, updated.title);
         const cliName = sessionCliDisplayName(ds);
         if (agentSync.status === 'requested') {
-          await sessionReply(rootId, t(agentSync.cliId === 'freeloop' ? 'cmd.rename.updated_queued' : 'cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
+          await sessionReply(rootId, t(agentSync.cliId === 'onlyloops' ? 'cmd.rename.updated_queued' : 'cmd.rename.updated_requested', { title: updated.title, cliName }, loc));
         } else if (agentSync.status === 'not_running') {
           await sessionReply(rootId, t('cmd.rename.updated_not_running', { title: updated.title }, loc));
         } else if (agentSync.status === 'unsupported') {
@@ -6549,6 +6551,51 @@ export async function handleCommand(
           locale: loc,
           privateCommand,
         });
+        const localOAuthCardReply = async (
+          authUrl: string,
+          state: string,
+          requested: string[],
+          titleKey: 'cmd.login.title' | 'cmd.login.scope_title' | 'cmd.login.tags_title' = 'cmd.login.title',
+        ) => {
+          // Without a verified sender there is no safe interactive-card owner.
+          // Keep the legacy per-app flow and its existing paste-back instructions.
+          if (!isUsableOpenId(loginOpenId)) {
+            await authLinkReply(loginPromptLines(authUrl, loc, titleKey).join('\n'));
+            return;
+          }
+          const openId = loginOpenId;
+          const track = (url: string, oauthState: string) => trackAuthorizationCodeRequest({
+            appId: botCfg2.larkAppId,
+            appSecret: botCfg2.larkAppSecret,
+            brand: normalizeBrand(botCfg2.brand),
+            openId,
+            state: oauthState,
+            authUrl: url,
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            ...(botCfg2.openApiBaseUrl ? { openApiBaseUrl: botCfg2.openApiBaseUrl } : {}),
+            ...(botCfg2.clientAssertion ? { clientAssertion: botCfg2.clientAssertion } : {}),
+          });
+          await deliverUserAuthorizationCard({
+            appId: botCfg2.larkAppId,
+            botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
+            openId,
+            locale: loc,
+            privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+            authorization: track(authUrl, state),
+            ...(loginChatId ? { chatId: loginChatId } : {}),
+            replyText: content => sessionReply(rootId, content),
+            replyCard: card => sessionReply(rootId, card, 'interactive'),
+            outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
+            restart: async () => {
+              const next = generateAuthUrl(
+                botCfg2.larkAppId, botCfg2.larkAppSecret, normalizeBrand(botCfg2.brand),
+                requested, openId, botCfg2.openApiBaseUrl, botCfg2.clientAssertion,
+              );
+              return track(next.authUrl, next.state);
+            },
+          });
+        };
         // Sessions on the managed lark-cli binding authorize the receiving app;
         // legacy sessions keep the original login flow below. Decided from
         // configuration, so a new topic's first /login (no worker yet) gets the
@@ -6661,13 +6708,38 @@ export async function handleCommand(
             const platformLoginCurrent = () =>
               (!includePlatformLark || loginSourceStillCurrent('lark-user'))
               && (!includePlatformBytedcli || loginSourceStillCurrent('bytecloud'));
+            // Hosted /login is a daemon slash command handled before the
+            // dispatch-time turn binding (and may run with no live ds on a
+            // brand-new DM/topic). The hosted ingress layer captured this exact
+            // message's authoritative TurnAuth in ALS; consume it here and bind
+            // the digest to the wire session/turn ids actually sent. The
+            // resolver strict-checks app + message identity and fails closed.
+            const loginTurnId = message.messageId;
+            // When no live ds exists (e.g. a fresh-thread /login on the
+            // reply-entry path that does not pre-create a 'default' command
+            // session), the platform still requires a non-empty sessionId and
+            // first-writer-binds it to this turn grant. The inbound message id
+            // is the stable, redelivery-consistent anchor. This grant is
+            // consumed by the terminal daemon command and is never re-bound by a
+            // later CLI dispatch (the /login message is not submitted to a CLI),
+            // so the synthetic session cannot collide with a canonical bind.
+            const loginSessionId = ds?.session.sessionId
+              ?? (botCfg2.larkTransport?.mode === 'hosted' ? loginTurnId : undefined);
+            const loginHostedTurn = botCfg2.larkTransport?.mode === 'hosted'
+              ? hostedTurnGrantSourceFromIngressRef(
+                botCfg2,
+                hostedIngressTurnSourceRef(),
+                { messageId: loginTurnId, sessionId: loginSessionId ?? loginTurnId, turnId: loginTurnId },
+              )
+              : undefined;
             const asked = await askPlatformToAuthorize({
               botConfig: botCfg2,
-              ...(ds ? {
-                sessionId: ds.session.sessionId,
-                replyAnchor: platformAuthorizationReplyAnchorFor(ds, message.messageId),
-              } : {}),
-              turnId: message.messageId,
+              ...(loginSessionId ? { sessionId: loginSessionId } : {}),
+              turnId: loginTurnId,
+              ...(ds
+                ? { replyAnchor: platformAuthorizationReplyAnchorFor(ds, loginTurnId) }
+                : { replyAnchor: { replyToMessageId: loginTurnId, rootMessageId: message.rootId } }),
+              ...(loginHostedTurn !== undefined ? { hostedTurn: loginHostedTurn } : {}),
               ...(isUsableOpenId(loginOpenId) ? { openId: loginOpenId } : {}),
               ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
               isCurrent: platformLoginCurrent,
@@ -6698,9 +6770,9 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
+          const { authUrl, state } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
-          await authLinkReply(loginPromptLines(authUrl, loc).join('\n'));
+          await localOAuthCardReply(authUrl, state, []);
           break;
         }
 
@@ -6839,7 +6911,7 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl } = generateAuthUrl(
+          const { authUrl: scopedUrl, state: scopedState } = generateAuthUrl(
             botCfg2.larkAppId,
             botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand),
@@ -6847,11 +6919,7 @@ export async function handleCommand(
             loginOpenId,
             botCfg2.openApiBaseUrl,
           );
-          await authLinkReply([
-            ...loginPromptLines(scopedUrl, loc, 'cmd.login.scope_title'),
-            '',
-            t('cmd.login.scope_footer', { scopes: requested.join(' ') }, loc),
-          ].join('\n'));
+          await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
           break;
         }
 
@@ -6914,7 +6982,7 @@ export async function handleCommand(
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl } = generateAuthUrl(
+          const { authUrl: tagAuthUrl, state: tagAuthState } = generateAuthUrl(
             botCfg2.larkAppId,
             botCfg2.larkAppSecret,
             normalizeBrand(botCfg2.brand),
@@ -6922,18 +6990,14 @@ export async function handleCommand(
             loginOpenId,
             botCfg2.openApiBaseUrl,
           );
-          await authLinkReply([
-            ...loginPromptLines(tagAuthUrl, loc, 'cmd.login.tags_title'),
-            '',
-            t('cmd.login.tags_footer', undefined, loc),
-          ].join('\n'));
+          await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
         }
         if (larkPlatformOnly) {
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl } = generateAuthUrl(
+        const { authUrl, state } = generateAuthUrl(
           botCfg2.larkAppId,
           botCfg2.larkAppSecret,
           normalizeBrand(botCfg2.brand),
@@ -6941,12 +7005,7 @@ export async function handleCommand(
           loginOpenId,
           botCfg2.openApiBaseUrl,
         );
-        await authLinkReply([
-          ...loginPromptLines(authUrl, loc),
-          '',
-          t('cmd.login.footer', undefined, loc),
-          t('cmd.login.status_hint', undefined, loc),
-        ].join('\n'));
+        await localOAuthCardReply(authUrl, state, []);
         break;
       }
 
@@ -9516,7 +9575,7 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : helpCliId === 'freeloop' ? [t('cmd.effort.freeloop_usage', undefined, loc)]
+            : helpCliId === 'onlyloops' ? [t('cmd.effort.onlyloops_usage', undefined, loc)]
             : helpCliId === 'qodercli'
               ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
               : helpCliId === 'codex-app'

@@ -144,6 +144,31 @@ export function talkerScheduleChatType(task: Pick<ScheduledTask, 'chatType'>): '
 }
 
 /**
+ * Pure structural authorization invariants a talker direct record must keep.
+ * These are exactly the identity/delegation checks {@link authorizeTalkerScheduleRun}
+ * performs before its network admission. The management route re-runs this on a
+ * freshly re-read authority snapshot after an admission await so a concurrent
+ * rewrite cannot be adopted with a swapped creator union, a claim marker, or
+ * delegated authority. Deliberately excludes live policy/talk/membership and
+ * the mutable `enabled`/`state` fields (a pause must remain observable, not
+ * reject the snapshot).
+ */
+export function talkerAuthorityIdentityIntact(
+  task: Pick<ScheduledTask, 'ownerOpenId' | 'ownerUnionId' | 'runAsClaim'>,
+  authority: ScheduleAuthorityRecord,
+): boolean {
+  if (authority.kind !== 'direct' || !isTalkerScheduledTask(authority.task)) return false;
+  const openId = authority.controlOpenId;
+  const unionId = authority.controlUnionId;
+  if (!openId || !unionId) return false;
+  if (authority.task.ownerOpenId !== openId || authority.task.ownerUnionId !== unionId) return false;
+  if (task.ownerOpenId !== openId || task.ownerUnionId !== unionId) return false;
+  if (authority.task.runAsClaim !== undefined || task.runAsClaim !== undefined) return false;
+  if (authority.runScopes.length > 0 || authority.selfManage) return false;
+  return true;
+}
+
+/**
  * Re-admit a talker task at a daemon-controlled boundary: before it enters a
  * worker queue, and again when its scheduled turn's identity is published.
  * Throws (fail-closed) when the bot-level switch is off, the recorded creator

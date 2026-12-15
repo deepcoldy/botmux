@@ -522,18 +522,18 @@ describe('daemon current actor attestation', () => {
     expect(resolveIdentity).not.toHaveBeenCalled();
   });
 
-  it('binds later FreeLoop tools to the exact guarded ACP child and rejects retained tasks', () => {
-    const procRoot = mkdtempSync(join(tmpdir(), 'actor-freeloop-'));
+  it('binds later OnlyLoops tools to the exact guarded ACP child and rejects retained tasks', () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'actor-onlyloops-'));
     try {
       const ds = activeSession();
-      ds.session.cliId = 'freeloop';
+      ds.session.cliId = 'onlyloops';
       writeProc(procRoot, 90, 1, '900');
       for (let pid = 100; pid <= 104; pid++) writeProc(procRoot, pid, pid - 1, String(pid * 10));
       const prior = ds.managedTurnOrigin.preexistingProcessIdentities;
       prior.push('101:1010', '102:1020');
       const cmd = (pid: number, args: string[]) => writeFileSync(join(procRoot, String(pid), 'cmdline'), args.join('\0') + '\0');
       const args = ['/native/cli.js', 'acp', '--sessions-dir', '/sessions', '--model', 'm'];
-      cmd(100, ['/node', 'freeloop-runner.js', '--freeloop-bin', args[0], '--sessions-dir', '/sessions', '--node-bin', '/native/node']);
+      cmd(100, ['/node', 'onlyloops-runner.js', '--onlyloops-bin', args[0], '--sessions-dir', '/sessions', '--node-bin', '/native/node']);
       cmd(101, ['/bin/sh', '-c', OWNER_GUARD, 'botmux-model-only', ...args]);
       cmd(102, ['node', ...args]);
       symlinkSync('/native/node', join(procRoot, '102', 'exe'));
@@ -549,7 +549,7 @@ describe('daemon current actor attestation', () => {
       prior.pop();
       ds.session.cliId = 'codex';
       expect(check(103)).toBe('blocked');
-      ds.session.cliId = 'freeloop';
+      ds.session.cliId = 'onlyloops';
       cmd(102, ['node', ...args, 'other']);
       expect(check(103)).toBe('blocked');
       cmd(102, ['node', ...args]);

@@ -195,6 +195,8 @@
   "test/git-worktree-restore-race.test.ts",
   "test/grant-command.test.ts",
   "test/grant-pending-persist-failure.test.ts",
+  "test/grant-precedence-admission-persisted.test.ts",
+  "test/grant-precedence-global-over-chat.test.ts",
   "test/grant-request-dm-route.test.ts",
   "test/grant-request-throttle-notice.test.ts",
   "test/group-auto-title-daemon.test.ts",

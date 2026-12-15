@@ -416,7 +416,7 @@ function exitHarness(cliId = 'pi') {
   const h = harness(cliId);
   Object.assign(h.scope, {
     backend: {}, actuallyReattachedPersistent: false,
-    freeloopRunnerState: {},
+    onlyloopsRunnerState: {},
     spawnStartedAtMs: Date.now(), startupNativeInputSeen: false,
     // The quiet screen was heuristically accepted as ready, but has not
     // produced a single native user/final record.

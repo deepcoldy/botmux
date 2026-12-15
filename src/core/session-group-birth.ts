@@ -127,11 +127,11 @@ export async function maybeBirthSessionGroup(
   const workingDir = sg.workingDir?.trim() || undefined;
 
   // Provenance snapshot, taken in the DM context BEFORE the new chat exists:
-  // WHICH authorization is paying for this group. The dispatcher replays it for
-  // every later message in the group (same quota counter, same reason, same
-  // expiry/revocation) instead of re-judging against a brand-new chat id that
-  // no grant has ever seen — see evaluateSessionGroupTalk. This is the same
-  // verdict the caller's pre-birth quota charge was made on (chatType is 'p2p'
+  // WHICH authorization source paid for this group and WHERE its chat grant lives.
+  // Later messages recheck current chat/global grants on that source DM and apply
+  // the shared precedence instead of minting a fresh per-group allowance or freezing
+  // this birth-time key forever. Other reasons retain their birth verdict. This is
+  // the same verdict the caller's pre-birth quota charge used (chatType is 'p2p'
   // by construction here, which the p2pOpen leg needs).
   const originEv = evaluateTalk(larkAppId, dmChatId, senderOpenId, undefined, undefined, ctx.chatType);
   const sourceOptions = botCfg.topicUnavailablePolicy === 'stop' ? { beforeWrite: async () => {
@@ -186,7 +186,8 @@ export async function maybeBirthSessionGroup(
       autoTitleBaseName: placeholder,
       ownerOpenId: senderOpenId,
       lastSessionId: '',
-      // Persisted provenance — the group's talk/quota identity for its whole life.
+      // Persisted source binding — later chat/global decisions revalidate current
+      // grants against this DM instead of looking them up on the new group id.
       originReason: originEv.reason,
       originQuotaKey: originEv.quotaKey,
       originChatId: dmChatId,
