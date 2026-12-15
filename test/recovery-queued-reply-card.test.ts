@@ -247,13 +247,14 @@ it.each([
       queuedActivationTurnId: 'om_replay_previous_head',
       queuedActivationResume: false,
     });
-    return realFork(target, input, resume, options);
+    return realFork(target, { ...(typeof input === 'string' ? { content: input } : input), displayText: 'original task' }, resume, options);
   });
   const recovery = await recoverFailedTurn(session.sessionId, {
     turnId: ORIGINAL_TURN, failedAt, requestId: 'replayed-recovery', mode: 'retry',
   });
   if (!recovery.ok) throw new Error('expected deferred recovery receipt');
   coldFork.mockRestore();
+  expect(session.queuedActivationTail?.[0]?.cliInput.displayText).toBe('original task');
 
   settlePreviousHead(ds);
   firstWorker.send.mockImplementation(() => {
@@ -283,9 +284,10 @@ it.each([
   }, { reattachLiveBackend: true })).toBe(true);
   await vi.waitFor(() => {
     expect(replayMessages).toEqual(expect.arrayContaining([expect.objectContaining({
-      type: 'init', turnId: recovery.turnId, prompt: 'original wrapped input', enqueuedAt,
+      type: 'init', turnId: recovery.turnId, prompt: 'original wrapped input', enqueuedAt, promptDisplayText: 'original task',
     })]));
   });
+  expect(session.queuedActivationInput?.displayText).toBe('original task');
   expect(replayMessages.filter(message => message.type === 'init' && message.turnId === recovery.turnId)).toHaveLength(1);
   expect(currentReplyCardTurnId(ds)).toBe(recovery.turnId);
   expect((await recoveryCardOutput(ds, recovery.turnId)).next).toBe(1);
