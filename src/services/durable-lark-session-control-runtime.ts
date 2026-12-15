@@ -985,17 +985,23 @@ export function createDurableLarkSessionControlRuntime(
           };
         },
         reconcile: async (signal, ambiguous): Promise<DurableSessionControlReconcileResult> => {
-          // Card construction is best-effort output. A throwing closed-card
-          // builder must not prevent the fence/clock reconciliation or the
-          // bounded ambiguity terminal (which releases the partition FIFO).
-          try {
+          // For close, card construction is best-effort output: a throwing
+          // closed-card builder must not prevent the fence/clock reconciliation
+          // or the bounded ambiguity terminal (which releases the FIFO). Resume
+          // keeps the original fail-and-retry behavior so its recovery card can
+          // still be produced on a later attempt.
+          if (control.action === 'close') {
+            try {
+              await ensureLifecycleCards();
+            } catch (cardError) {
+              logger.warn(
+                `[durable-control] close ${control.sessionId.substring(0, 8)} lifecycle card build failed during reconcile: ${
+                  cardError instanceof Error ? cardError.message : String(cardError)
+                }`,
+              );
+            }
+          } else {
             await ensureLifecycleCards();
-          } catch (cardError) {
-            logger.warn(
-              `[durable-control] ${control.action} ${control.sessionId.substring(0, 8)} lifecycle card build failed during reconcile: ${
-                cardError instanceof Error ? cardError.message : String(cardError)
-              }`,
-            );
           }
           if (signal.aborted) throw signal.reason;
           if (control.action === 'toggle_display') {

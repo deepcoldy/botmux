@@ -108,6 +108,32 @@ function makeCloseControl(eventId = 'evt_close_1', createdAt = 10) {
   };
 }
 
+function makeResumeControl(eventId = 'evt_resume_1', createdAt = 10) {
+  const event = durableLarkSessionControlEvent({
+    larkAppId: 'cli_test',
+    eventId: durableLarkSessionControlEventId('cli_test', eventId),
+    partitionKey: durableLarkSessionControlPartition('cli_test', 'session-1'),
+    data: {
+      event_id: eventId,
+      action: { value: { action: 'resume', session_id: 'session-1', root_id: 'om_root' } },
+      operator: { open_id: 'ou_operator' },
+      context: { open_message_id: 'om_card', open_chat_id: 'oc_chat' },
+    },
+    now: createdAt,
+  });
+  const claim: InboxClaim = {
+    event,
+    workerId: 'control-worker',
+    claimEpoch: 1,
+    claimUntil: createdAt + 60_000,
+    attempts: 1,
+  };
+  return {
+    claim,
+    control: parseDurableLarkSessionControlClaim(claim),
+  };
+}
+
 describe('durable close before-effect crash recovery and bounded ambiguity (#5284)', () => {
   it('proves not_applied via before_effect fence when owner A crashes before closeSession, reopens to pending, and closes on owner B', async () => {
     let now = 1_000;
@@ -597,13 +623,17 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
 
     let failEffectEnteredOnce = true;
     const flakyStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
-      writeAuxiliaryState: async (arg: Parameters<SqliteDurableCoordinationStore['writeAuxiliaryState']>[0]) => {
+      // The production fence commit uses the atomic session-lease conditional
+      // write; inject the transient failure at that seam.
+      writeAuxiliaryStateConditionalOnLease: async (
+        arg: Parameters<SqliteDurableCoordinationStore['writeAuxiliaryStateConditionalOnLease']>[0],
+      ) => {
         const val = arg.value as { phase?: string } | undefined;
         if (failEffectEnteredOnce && val?.phase === 'effect_entered') {
           failEffectEnteredOnce = false;
           throw new Error('aux_write_transient_error');
         }
-        return store.writeAuxiliaryState(arg);
+        return store.writeAuxiliaryStateConditionalOnLease(arg);
       },
     }) as DurableCoordinationStore;
 
@@ -1367,6 +1397,164 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
       state: 'completed',
       result: expect.objectContaining({ status: 'active', applied: false, error: 'close_ambiguous_timeout' }),
     });
+
+    await facade.stop();
+    await store.close();
+  });
+
+  it('commits a fence only when the Session lease is still current, atomically (TOCTOU P2-1)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const sessionKey = 'om_root::cli_test';
+    const stateKey = 'auxiliary::session-control-effect::toctou';
+
+    const leaseA = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-a', leaseDurationMs: 60_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected leaseA');
+    const tokenA = { sessionKey, ownerId: 'owner-a', epoch: leaseA.lease.epoch, leaseUntil: 0 };
+    const first = await store.writeAuxiliaryStateConditionalOnLease!({
+      lease: tokenA, stateKey, expectedRevision: null, value: { v: 1 },
+    });
+    expect(first.kind).toBe('written');
+
+    // A's lease expires and B takes the generation. A's delayed commit must be
+    // rejected inside the same transaction and must not overwrite the row.
+    await store.releaseSessionLease(leaseA.lease);
+    now = 5_000;
+    const leaseB = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (leaseB.kind !== 'acquired') throw new Error('expected leaseB');
+    const stale = await store.writeAuxiliaryStateConditionalOnLease!({
+      lease: tokenA, stateKey, expectedRevision: first.kind === 'written' ? first.record.revision : null,
+      value: { v: 2 },
+    });
+    expect(stale.kind).toBe('stale_lease');
+    const row = await store.readAuxiliaryState(stateKey);
+    expect(row?.value).toMatchObject({ v: 1 });
+
+    // B's own current generation commits.
+    const current = { sessionKey, ownerId: 'owner-b', epoch: leaseB.lease.epoch, leaseUntil: 0 };
+    const ok = await store.writeAuxiliaryStateConditionalOnLease!({
+      lease: current, stateKey, expectedRevision: first.kind === 'written' ? first.record.revision : null,
+      value: { v: 3 },
+    });
+    expect(ok.kind).toBe('written');
+    expect(await store.readAuxiliaryState(stateKey)).toMatchObject({ value: { v: 3 } });
+
+    await store.close();
+  });
+
+  it('does not strand prepare when the store lacks readSessionLease/atomic capability (external provider P2-2)', async () => {
+    let now = 1_000;
+    const real = createStore(() => now);
+    // Mask the capability methods as an old external provider would.
+    const masked = Object.create(Object.getPrototypeOf(real)) as SqliteDurableCoordinationStore;
+    Object.assign(masked, real);
+    (masked as { writeAuxiliaryStateConditionalOnLease?: unknown }).writeAuxiliaryStateConditionalOnLease = undefined;
+    (masked as { readSessionLease?: unknown }).readSessionLease = undefined;
+
+    await armDurableCloseBeforeEffect({
+      store: masked as unknown as DurableCoordinationStore,
+      operationId: 'op_legacy_cap', sessionKey: 'om_root::cli_test', attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: 1, now,
+    });
+    await markDurableCloseEffectEntered({
+      store: masked as unknown as DurableCoordinationStore,
+      operationId: 'op_legacy_cap', sessionKey: 'om_root::cli_test', attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: 1, now,
+    });
+    const fence = await readDurableCloseEffectFence(real, {
+      operationId: 'op_legacy_cap', sessionKey: 'om_root::cli_test',
+    });
+    expect(fence).toMatchObject({ kind: 'present', fence: { phase: 'effect_entered', attempt: 1 } });
+
+    await real.close();
+  });
+
+  it('rebinds a same-phase fence to the new attempt generation on takeover (P2-3)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const sessionKey = 'om_root::cli_test';
+    const opId = 'op_rebind';
+
+    const leaseA = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-a', leaseDurationMs: 60_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected leaseA');
+    await armDurableCloseBeforeEffect({
+      store, operationId: opId, sessionKey, attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: leaseA.lease.epoch, now,
+    });
+    await store.releaseSessionLease(leaseA.lease);
+
+    now = 5_000;
+    const leaseB = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (leaseB.kind !== 'acquired') throw new Error('expected leaseB');
+    // B re-arms the same attempt number/phase after A crashed before begin.
+    await armDurableCloseBeforeEffect({
+      store, operationId: opId, sessionKey, attempt: 1,
+      ownerId: 'owner-b', leaseEpoch: leaseB.lease.epoch, now,
+    });
+    const fence = await readDurableCloseEffectFence(store, { operationId: opId, sessionKey });
+    expect(fence).toMatchObject({
+      kind: 'present',
+      fence: { phase: 'before_effect', attempt: 1, attemptOwnerId: 'owner-b', attemptEpoch: leaseB.lease.epoch },
+    });
+
+    await store.close();
+  });
+
+  it('does not swallow closed-card build failures for resume reconciliation (catch scoped to close)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    // Resume only reaches reconciliation for a closed canonical Session.
+    const closedSession = makeSession({ status: 'closed' });
+    await admitDurableLarkSession({ facade, message: makeAdmissionMessage(), session: closedSession });
+
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => [], findActiveSession: () => undefined,
+      listPersistedSessions: () => [closedSession], getPersistedSession: () => closedSession,
+      materializeClosedSession: v => v, canOperate: () => true,
+      closeSession: async () => ({ ok: true as const, outcome: 'closed' as const }),
+      resumeSession: async () => ({ ok: true as const }),
+      // The global reconcile catch must NOT cover resume: this must propagate.
+      buildClosedCard: () => { throw new Error('resume_card_serializer_boom'); },
+      buildActiveCard: () => JSON.stringify({ card: 'active' }),
+      closeResidualText: () => 'residual', closeRefusedText: e => e, resumeRefusedText: e => e,
+      now: () => now,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: runtime.resolve,
+    });
+    const input = makeResumeControl('evt_resume_card_throw', now);
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected target');
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test', ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: { operationId: input.control.operationId, sessionKey: 'om_root::cli_test', payload: resolved.target.operationPayload, createdAt: now },
+    });
+    const begun = await store.beginControlOperationAttempt({ lease: lease.lease, operationId: input.control.operationId });
+    if (begun.kind !== 'applied') throw new Error('expected begun');
+    await store.markControlOperationAmbiguous({ attempt: begun.attempt, error: 'crash' });
+    await store.releaseSessionLease(lease.lease);
+
+    // Resume reconciliation keeps the fail-and-retry behavior; it must not settle
+    // a card-less completed closed result under the close-only tolerance.
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).rejects.toThrow('resume_card_serializer_boom');
 
     await facade.stop();
     await store.close();

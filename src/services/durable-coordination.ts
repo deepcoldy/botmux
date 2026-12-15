@@ -493,6 +493,20 @@ export interface DurableAuxiliaryStateStore {
   }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
   /**
+   * Atomically write an auxiliary row at `stateKey` while validating a
+   * *different* lease (`lease.sessionKey`, e.g. the real Session lease) inside
+   * the same transaction. This linearizes the generation/lease check with the
+   * commit so a read-then-write TOCTOU cannot let a stale attempt write a
+   * fence after takeover. Optional capability: stores without it use the
+   * best-effort snapshot path and rely on reconcile identity/timeout safety.
+   */
+  writeAuxiliaryStateConditionalOnLease?(input: {
+    lease: SessionLease;
+    stateKey: string;
+    expectedRevision: number | null;
+    value: DurableJson;
+  }): Promise<WriteAuxiliaryStateResult>;
+  /**
    * 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。
    * 实现必须保证同一 stateKey 删除后重建时不会复用历史 revision（revision 单调递增），
    * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。

@@ -4,6 +4,7 @@ import type {
   DurableAuxiliaryStateStore,
   DurableJson,
   DurableSessionLeaseStore,
+  SessionLease,
 } from './durable-coordination.js';
 
 export type DurableSessionControlEffectFenceStore =
@@ -145,14 +146,24 @@ async function writeCloseEffectFence(input: {
     throw new Error('close effect fence lease epoch must be a positive safe integer');
   }
   const key = durableSessionControlEffectFenceKey(input.operationId);
-  if (input.leaseEpoch !== undefined) {
-    // Fence the write to the exact Session-lease generation. A takeover that
-    // bumped the lease owner/epoch (or expired it without renewal) rejects the
-    // stale attempt before it can record entry into the side effect. Fail closed
-    // if the store cannot read the current lease rather than assume ownership.
-    if (typeof input.store.readSessionLease !== 'function') {
-      throw new Error('durable close effect fence requires the readSessionLease capability');
-    }
+  const supportsAtomicLeaseWrite
+    = typeof input.store.writeAuxiliaryStateConditionalOnLease === 'function';
+  const sessionLeaseToken: SessionLease | undefined = input.leaseEpoch !== undefined
+    ? {
+        sessionKey: input.sessionKey,
+        ownerId: input.ownerId,
+        epoch: input.leaseEpoch,
+        // leaseIsCurrent re-reads the live row's TTL; this token's own TTL is unused.
+        leaseUntil: 0,
+      }
+    : undefined;
+  // Stores without the atomic conditional commit can only do a best-effort
+  // snapshot check. Never hard-fail when readSessionLease is absent (legacy
+  // external providers): that would strand the operation in `pending` before
+  // begin and never reach the ambiguity timeout. Reconcile identity/timeout
+  // remains the safety net there.
+  if (!supportsAtomicLeaseWrite && sessionLeaseToken
+      && typeof input.store.readSessionLease === 'function') {
     const currentLease = await input.store.readSessionLease(input.sessionKey);
     if (!currentLease
         || currentLease.ownerId !== input.ownerId
@@ -188,7 +199,18 @@ async function writeCloseEffectFence(input: {
         if (parsed.phase === 'effect_entered' && input.phase === 'before_effect') {
           throw new Error('durable close effect fence already crossed the side-effect boundary');
         }
-        if (parsed.phase === input.phase) return;
+        if (parsed.phase === input.phase) {
+          // Idempotent only for the same generation. A takeover that re-arms the
+          // same attempt number (e.g. owner A armed before begin and crashed;
+          // owner B begins attempt 1) must REBIND the identity to the current
+          // owner/epoch, otherwise B's later pre-effect failure loses the instant
+          // not_applied proof and degrades to the bounded timeout. The atomic
+          // session-lease check below authorizes the rebind to the live owner.
+          const sameGeneration = parsed.attemptOwnerId === input.ownerId
+            && parsed.attemptEpoch === input.leaseEpoch
+            && (parsed.attemptOwnerId !== undefined || input.leaseEpoch === undefined);
+          if (sameGeneration) return;
+        }
       }
     }
     const value = {
@@ -204,13 +226,31 @@ async function writeCloseEffectFence(input: {
         ? { attemptOwnerId: input.ownerId, attemptEpoch: input.leaseEpoch }
         : {}),
     } as unknown as DurableJson;
-    const written = await input.store.writeAuxiliaryState({
-      lease: acquired.lease,
-      expectedRevision: current?.revision ?? null,
-      value,
-    });
-    if (written.kind !== 'written') {
-      throw new Error(`durable close effect fence write failed: ${written.kind}`);
+    const expectedRevision = current?.revision ?? null;
+    if (supportsAtomicLeaseWrite && sessionLeaseToken) {
+      // Linearize the Session-generation check with the fence commit so a
+      // takeover cannot land between a snapshot read and the write (TOCTOU).
+      const written = await input.store.writeAuxiliaryStateConditionalOnLease!({
+        lease: sessionLeaseToken,
+        stateKey: key,
+        expectedRevision,
+        value,
+      });
+      if (written.kind === 'stale_lease') {
+        throw new Error('durable close effect fence attempt lease is no longer current');
+      }
+      if (written.kind !== 'written') {
+        throw new Error(`durable close effect fence write failed: ${written.kind}`);
+      }
+    } else {
+      const written = await input.store.writeAuxiliaryState({
+        lease: acquired.lease,
+        expectedRevision,
+        value,
+      });
+      if (written.kind !== 'written') {
+        throw new Error(`durable close effect fence write failed: ${written.kind}`);
+      }
     }
   } finally {
     await input.store.releaseSessionLease(acquired.lease).catch(() => undefined);
