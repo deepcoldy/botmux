@@ -927,6 +927,7 @@ import { createProductionBytedcliBroker, type BytedcliBroker, type BytedcliHostL
 import { bytedcliSessionWasStrict, markBytedcliStrictSession } from './bytedcli-broker-containment.js';
 import { resolveVerifiedUserIdentityByUnionId } from '../im/lark/identity-cache.js';
 import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl, platformBindingUrlForTransport } from './platform-credential-source.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
@@ -17374,6 +17375,11 @@ ipcRoute('POST', '/api/oauth-callback', async (req, res) => {
 ipcRoute('POST', '/api/session-group-tag-auth', requireBoundBot(async (_req, res) => {
   try {
     const cfg = getBot(cachedLarkAppId).config;
+    // Reconcile on demand like the standalone Dashboard auth-url route: a
+    // transport that failed at startup (missing/not-ready credential file) is
+    // retried when the user actually asks for the link, and a failure is
+    // logged with a sanitized classification inside syncHostedOAuthTransport.
+    syncHostedOAuthTransport(cfg);
     const { authUrl } = generateAuthUrl(
       cfg.larkAppId,
       cfg.larkAppSecret,
