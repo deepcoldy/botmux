@@ -26,6 +26,11 @@ import type {
   DurableSessionControlReconcileResult,
 } from './durable-session-control-dispatch.js';
 import {
+  armDurableCloseBeforeEffect,
+  markDurableCloseEffectEntered,
+  readDurableCloseEffectFence,
+} from './durable-session-control-effect-fence.js';
+import {
   DurableActiveTakeoverUnsupportedError,
   DurableSessionControlOwnerHandoffError,
 } from './durable-session-control-errors.js';
@@ -78,6 +83,14 @@ const CANONICAL_SESSION_ADMISSION_HORIZON_MS = 5 * 60_000;
  */
 const PRESENTATION_CONTROL_MAX_ATTEMPTS = 8;
 
+/**
+ * Maximum time a close operation may remain `ambiguous` with neither proof of
+ * closure nor proof that the side-effect boundary was never crossed. Past this
+ * horizon the control settles into a bounded refusal with a visible warning so
+ * the partition FIFO is unblocked and the user can safely retry.
+ */
+export const AMBIGUOUS_CLOSE_SETTLEMENT_HORIZON_MS = 5 * 60_000;
+
 export interface DurableLarkSessionControlRuntimeOptions {
   larkAppId: string;
   privateCard: boolean;
@@ -115,6 +128,8 @@ export interface DurableLarkSessionControlRuntimeOptions {
   resumeReadinessPollMs?: number;
   resumeReadinessStabilityMs?: number;
   resumeReadinessTimeoutMs?: number;
+  ambiguousCloseTimeoutMs?: number;
+  onWarn?: (message: string) => void;
   now?: () => number;
   wait?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -246,6 +261,12 @@ export function createDurableLarkSessionControlRuntime(
     'resumeReadinessTimeoutMs',
     100,
     300_000,
+  );
+  const ambiguousCloseTimeoutMs = boundedInteger(
+    options.ambiguousCloseTimeoutMs ?? AMBIGUOUS_CLOSE_SETTLEMENT_HORIZON_MS,
+    'ambiguousCloseTimeoutMs',
+    1_000,
+    86_400_000,
   );
 
   const ownedPartitionKeys = (): string[] => {
@@ -776,7 +797,22 @@ export function createDurableLarkSessionControlRuntime(
       target: {
         sessionKey: canonicalKey,
         operationPayload,
-        execute: async signal => {
+        ...(control.action === 'close'
+          ? {
+              prepareAttempt: async (nextAttempt, signal) => {
+                if (signal.aborted) throw signal.reason;
+                await armDurableCloseBeforeEffect({
+                  store: options.store,
+                  operationId: control.operationId,
+                  sessionKey: canonicalKey,
+                  attempt: nextAttempt,
+                  ownerId: options.facade().ownerId,
+                  now: now(),
+                });
+              },
+            }
+          : {}),
+        execute: async (signal, attempt) => {
           if (signal.aborted) {
             return { kind: 'not_applied', error: 'control claim aborted before effect' };
           }
@@ -842,6 +878,29 @@ export function createDurableLarkSessionControlRuntime(
             }
           }
           if (control.action === 'close') {
+            if (signal.aborted) {
+              return { kind: 'not_applied', error: 'control claim aborted before effect' };
+            }
+            try {
+              await markDurableCloseEffectEntered({
+                store: options.store,
+                operationId: control.operationId,
+                sessionKey: canonicalKey,
+                attempt: attempt.attempt,
+                ownerId: options.facade().ownerId,
+                now: now(),
+              });
+            } catch (error) {
+              return {
+                kind: 'not_applied',
+                error: `close effect boundary could not be recorded: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              };
+            }
+            if (signal.aborted) {
+              return { kind: 'not_applied', error: 'control claim aborted before effect' };
+            }
             const closed = await options.closeSession(control.sessionId);
             if (closed.ok) {
               const residual = closed.outcome === 'closed_with_residual'
@@ -923,7 +982,7 @@ export function createDurableLarkSessionControlRuntime(
             error: `resume result requires reconciliation: ${resumed.error}`,
           };
         },
-        reconcile: async (signal): Promise<DurableSessionControlReconcileResult> => {
+        reconcile: async (signal, ambiguous): Promise<DurableSessionControlReconcileResult> => {
           await ensureLifecycleCards();
           if (signal.aborted) throw signal.reason;
           if (control.action === 'toggle_display') {
@@ -938,9 +997,69 @@ export function createDurableLarkSessionControlRuntime(
           }
           if (control.action === 'close') {
             const reconciled = observed(true);
-            return reconciled
-              ? { kind: 'completed', ...reconciled }
-              : { kind: 'unknown', error: 'backend cannot yet prove the lifecycle outcome' };
+            if (reconciled) return { kind: 'completed', ...reconciled };
+            const fence = await readDurableCloseEffectFence(options.store, {
+              operationId: control.operationId,
+              sessionKey: canonicalKey,
+            });
+            if (signal.aborted) throw signal.reason;
+            if (fence.kind === 'present'
+                && fence.fence.attempt === ambiguous.attempts
+                && fence.fence.phase === 'before_effect') {
+              return {
+                kind: 'not_applied',
+                error: 'close attempt crashed before crossing the side-effect boundary',
+                evidence: {
+                  source: 'close-effect-fence',
+                  action: 'close',
+                  status: 'active',
+                  attempt: ambiguous.attempts,
+                  phase: 'before_effect',
+                },
+              };
+            }
+            let currentTime: number | undefined;
+            if (typeof options.store.readStoreTime === 'function') {
+              try {
+                currentTime = await options.store.readStoreTime();
+              } catch {
+                currentTime = undefined;
+              }
+            } else {
+              currentTime = now();
+            }
+            if (signal.aborted) throw signal.reason;
+            if (currentTime !== undefined
+                && Number.isSafeInteger(currentTime)
+                && Number.isSafeInteger(ambiguous.updatedAt)
+                && ambiguous.updatedAt > 0
+                && currentTime - ambiguous.updatedAt >= ambiguousCloseTimeoutMs) {
+              const fenceTag = fence.kind === 'present'
+                ? `${fence.fence.phase}@${fence.fence.attempt}`
+                : fence.kind;
+              const alertMessage = `[durable-control] close ${control.sessionId.substring(0, 8)} operation ${control.operationId} remained ambiguous for ${currentTime - ambiguous.updatedAt}ms (attempt=${ambiguous.attempts}, fence=${fenceTag}); settling as bounded refusal so user can retry`;
+              logger.warn(alertMessage);
+              options.onWarn?.(alertMessage);
+              const stillActive = options.findActiveSession(control.sessionId);
+              return {
+                kind: 'completed',
+                result: result('active', stillActive ? options.buildActiveCard(stillActive) : undefined, {
+                  applied: false,
+                  error: 'close_ambiguous_timeout',
+                  noticeText: options.closeRefusedText('close_ambiguous_timeout'),
+                }),
+                evidence: {
+                  source: 'ambiguous-timeout',
+                  action: 'close',
+                  status: 'active',
+                  attempt: ambiguous.attempts,
+                  ambiguousSince: ambiguous.updatedAt,
+                  timeoutMs: ambiguousCloseTimeoutMs,
+                  fence: fenceTag,
+                },
+              };
+            }
+            return { kind: 'unknown', error: 'backend cannot yet prove the lifecycle outcome' };
           }
           const reconciled = await waitForResumeReadiness(signal);
           if (reconciled.kind !== 'completed') {
@@ -1089,7 +1208,10 @@ export function createDurableLarkSessionControlRuntime(
             ? canonicalSession
             : control.action === 'close' && status === 'closed' && fallbackCloseCanonical.status === 'closed'
               ? fallbackCloseCanonical
-              : persisted;
+              : control.action === 'close' && status === 'active' && parsed.applied === false
+                  && canonicalSession.status === 'active'
+                ? (persisted?.status === 'active' ? persisted : canonicalSession)
+                : persisted;
           if (!current || current.status !== status) {
             throw new Error('local Session state does not match the completed control result');
           }
