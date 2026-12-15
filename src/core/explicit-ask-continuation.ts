@@ -588,6 +588,10 @@ export function explicitAskOriginIsLive(receipt: ExplicitAskReceipt, session: {
     && !session.terminal;
 }
 
+/** Appended to the recovery instruction when the Ask timed out and the broker applied the
+ *  caller's `--timeout-default` key. Without it the model would read the timeout as "no". */
+export const EXPLICIT_ASK_DEFAULT_APPLIED_NOTE = ' result.defaultApplied is true: nobody answered before the deadline, so the default option the caller preset with --timeout-default (result.answers[0][0]) was applied. It was applied on timeout, not chosen by the person; you may continue with that option as the caller planned, and say so when you report the decision.';
+
 /** Shared production builder: group-only chat permission must never leak into
  * private sessions. Recovery is a quiet append, never a new task or a steer. */
 export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: string, chatType?: 'group' | 'p2p'): TriggerRequest {
@@ -603,7 +607,8 @@ export function explicitAskRecoveryRequest(receipt: ExplicitAskReceipt, key: str
     target: { kind: 'turn', sessionId: receipt.input.sessionId },
     envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false,
       payload: { requestId: receipt.input.requestId, questions, result: receipt.result } },
-    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.',
+    instruction: 'Recover the result of this existing Ask in the original task and session. Read current task state and verify the question, scope and solution revision before consuming this decision. Do not ask it again, create a new task, or replay completed development, tests or deployment. A timeout or invalidation is not approval. Record the existing decision and continue only already-authorized pending work; if scope no longer matches, retain the evidence and report the conflict.'
+      + (receipt.result?.kind === 'timedOut' && receipt.result.defaultApplied === true ? EXPLICIT_ASK_DEFAULT_APPLIED_NOTE : ''),
     options: { asyncReturnSessionId: true, turnIdempotencyKey: key,
       allowChatMessages: chatType === 'group', suppressFinalOutput: true },
   };

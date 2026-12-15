@@ -6,6 +6,8 @@ import { isHookPermissionAsk, permissionAnswerAllows } from '../../core/ask-hook
 import { t, type Locale } from '../../i18n/index.js';
 import { parseLinkDestination } from 'markdown-it/lib/helpers/index.mjs';
 import { capChars, escapeOptionText } from './ask-option-descriptions.js';
+import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
+import { getIdentity } from './identity-cache.js';
 
 /**
  * The look shared by every Ask surface (standalone card, input form, Ask embedded in a reply card):
@@ -191,6 +193,38 @@ export function askForm(ask: Pick<PendingAsk, 'askId'>, elements: El[]): El {
   return { tag: 'form', name: `ask_${ask.askId.replace(/[^a-zA-Z0-9_]/g, '_')}`, vertical_spacing: '16px', elements };
 }
 
+/** `--layout row` shows at most this many buttons, each label at most this many characters;
+ *  anything larger keeps the vertical one-click rows. */
+export const ASK_ROW_MAX_OPTIONS = 4;
+export const ASK_ROW_MAX_LABEL_CHARS = 12;
+
+const rowLabel = (option: AskOption) => recommendedLabel(option.label || option.key).label.trim() || option.key;
+
+/**
+ * Whether `--layout row` is drawn as a bottom row of buttons: a one-click Ask (single question,
+ * single choice, no own-answer input) with 2–4 options whose shown labels are at most 12
+ * characters and carry no description (a button has nowhere to show one). Otherwise the Ask
+ * silently keeps the vertical one-click rows — same answers, same callbacks.
+ */
+export function askRowLayoutApplies(ask: Pick<PendingAsk, 'layout' | 'originKind' | 'questions'>): boolean {
+  if (ask.layout !== 'row' || askPresentation(ask) !== 'quick' || ask.questions.length !== 1) return false;
+  const { options } = ask.questions[0]!;
+  return options.length >= 2 && options.length <= ASK_ROW_MAX_OPTIONS
+    && options.every(o => !o.description && [...rowLabel(o)].length <= ASK_ROW_MAX_LABEL_CHARS);
+}
+
+/** One row of buttons, each answering with the same `ask_select` callback as a quick row. The
+ *  recommended option (a 「（推荐）」 label or the `--timeout-default` key) is the filled one. */
+export function askButtonRow(ask: Pick<PendingAsk, 'askId' | 'nonce' | 'timeoutDefaultKey'>, q: AskQuestion): El {
+  return { tag: 'column_set', flex_mode: 'flow', horizontal_spacing: '8px', columns: q.options.map(o => ({
+    tag: 'column', width: 'auto', elements: [{
+      tag: 'button', type: isRecommended(q, o) || o.key === ask.timeoutDefaultKey ? 'primary_filled' : 'default',
+      text: plain(rowLabel(o)),
+      behaviors: [{ type: 'callback', value: { action: 'ask_select', ask_id: ask.askId, nonce: ask.nonce, key: o.key } }],
+    }],
+  })) };
+}
+
 /** A one-click option: the whole row answers with the existing select action. */
 export function quickRow(content: string, value: Record<string, string>): El {
   return { tag: 'interactive_container', width: 'fill', height: 'auto', background_style: 'bg-white', has_border: true,
@@ -249,6 +283,13 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
     return permissionAnswerAllows(result) ? askHeader(t('card.ask.header.permission_allowed', undefined, locale), 'green')
       : askHeader(t('card.ask.header.permission_denied', undefined, locale), 'grey');
   }
+  // A caller title stays after settlement; only the colour (and a status suffix when
+  // nobody answered) changes.
+  if (ask.title !== undefined) {
+    if (result.kind === 'answered') return askHeader(ask.title, 'green');
+    const status = t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
+    return askHeader(t('card.ask.header.titled_status', { title: ask.title, status }, locale), 'grey');
+  }
   const title = result.kind === 'answered' ? t('card.ask.header.answered', undefined, locale)
     : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out' : 'card.ask.header.invalidated', undefined, locale);
   return askHeader(title, result.kind === 'answered' ? 'green' : 'grey');
@@ -256,11 +297,11 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
 
 export function pendingHeader(ask: PendingAsk, locale: Locale, presentation: AskPresentation): El {
   const n = ask.questions.length;
-  const title = t(n === 1 ? 'card.ask.header.pending_one' : 'card.ask.header.pending_many', { n }, locale);
+  const title = ask.title ?? t(n === 1 ? 'card.ask.header.pending_one' : 'card.ask.header.pending_many', { n }, locale);
   const subtitle = presentation === 'quick' ? undefined
     : t(presentation === 'text_reply' ? 'card.ask.header.subtitle_text_reply'
       : presentation === 'input_form' ? 'card.ask.header.subtitle_input' : 'card.ask.header.subtitle_form', undefined, locale);
-  return askHeader(title, 'blue', subtitle);
+  return askHeader(title, ask.template ?? 'blue', subtitle);
 }
 
 function askHeader(title: string, template: string, subtitle?: string): El {
@@ -304,6 +345,14 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
       return wrap([...head(q, i, 'card.ask.how.reply'),
         ...(lines.length ? [stamp('options', { tag: 'markdown', content: lines.join('\n') })] : [])]);
     }) };
+  }
+
+  if (presentation === 'quick' && (density === 'rows' || density === 'compact') && askRowLayoutApplies(ask)) {
+    const q = ask.questions[0]!;
+    return { descriptionsTruncated: false, elements: [
+      ...questionHeading(options.prompt(q.prompt), 0, 1).map(element => stamp('question', element)),
+      stamp('options', askButtonRow(ask, q)),
+    ] };
   }
 
   if (presentation === 'quick' && (density === 'rows' || density === 'compact')) {
@@ -414,19 +463,65 @@ export function buildAskSettledBody(ask: PendingAsk, result: AskResult, options:
 }
 
 /**
- * 「由 <who> 提交 · 截止 …」. A Feishu user id is shown as the person's name through the
- * display-only `<person>` tag (Feishu documents it as never notifying, unlike `<at>`, and an id it
- * cannot resolve shows as an unknown user instead of failing the card); any other actor
- * (Dashboard answers, …) as plain text.
+ * Display name of a Feishu user id, read without a network call (a terminal card is returned
+ * synchronously from the click): the caller's `--answerer-label` when the actor is the
+ * designated answerer, else the bot's local identity cache. Undefined when neither knows them.
  */
-export function submittedByLine(by: string, ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt'>, locale: Locale): string {
+export function askActorName(
+  by: string,
+  ask: Partial<Pick<PendingAsk, 'larkAppId' | 'answererOpenId' | 'answererLabel'>>,
+  lookup: (larkAppId: string, openId: string) => string | undefined = (appId, openId) => getIdentity(appId, openId)?.name,
+): string | undefined {
+  let raw = ask.answererOpenId === by ? ask.answererLabel : undefined;
+  if (!raw && ask.larkAppId) {
+    try { raw = lookup(ask.larkAppId, by); } catch { raw = undefined; }
+  }
+  return raw ? sanitizeAskAnswererLabel(raw) : undefined;
+}
+
+/** A name or non-Feishu actor id as footer text: never markup, at most 28 characters. */
+export function askActorText(name: string): string {
+  return escapeAnswerText(name.length > 28 ? `${name.slice(0, 28)}…` : name);
+}
+
+/**
+ * 「由 <who> 提交 · 截止 …」. A Feishu user id is shown by name (see `askActorName`); when no
+ * name is known the line is just 「已提交 · 截止 …」. No `<person>` tag: an id from another app
+ * or tenant (hosted / cross-principal answers) renders as an empty name, 「由  提交」.
+ * Any other actor (Dashboard answers, …) is shown as plain text.
+ */
+export function submittedByLine(
+  by: string,
+  ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt'> & Partial<Pick<PendingAsk, 'larkAppId' | 'answererOpenId' | 'answererLabel'>>,
+  locale: Locale,
+  lookup?: Parameters<typeof askActorName>[2],
+): string {
   const deadline = deadlineText(ask, locale);
   if (/^ou_[A-Za-z0-9_-]+$/.test(by)) {
-    const [before = '', after = ''] = t('card.ask.footer.submitted_by', { by: '\u0000' }, locale).split('\u0000');
-    return `${before ? grey(before) : ''}<person id='${by}' show_name=true show_avatar=false style='normal'></person>${grey(`${after} · ${deadline}`)}`;
+    const name = askActorName(by, ask, lookup);
+    return grey(`${name ? t('card.ask.footer.submitted_by', { by: askActorText(name) }, locale)
+      : t('card.ask.footer.submitted', undefined, locale)} · ${deadline}`);
   }
-  const who = escapeAnswerText(by.length > 28 ? `${by.slice(0, 28)}…` : by);
-  return grey(`${t('card.ask.footer.submitted_by', { by: who }, locale)} · ${deadline}`);
+  return grey(`${t('card.ask.footer.submitted_by', { by: askActorText(by) }, locale)} · ${deadline}`);
+}
+
+/** 「 · 超时按「…」处理」 after the deadline on an unsettled Ask with `--timeout-default`. */
+export function timeoutDefaultNote(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>, locale: Locale): string {
+  const option = timeoutDefaultOption(ask);
+  return option ? grey(` · ${t('card.ask.footer.timeout_default', { option: escapeOptionText(rowLabel(option)) }, locale)}`) : '';
+}
+
+/** The settled-card line for a deadline that applied `--timeout-default`. */
+export function timeoutDefaultDetail(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>, result: AskResult, locale: Locale): string | undefined {
+  if (result.kind !== 'timedOut' || result.defaultApplied !== true) return undefined;
+  const key = result.answers?.[0]?.[0];
+  const option = ask.questions[0]?.options.find(o => o.key === key);
+  return t('card.ask.timed_out_default', { option: option ? escapeOptionText(rowLabel(option)) : escapeAnswerText(key ?? '') }, locale);
+}
+
+function timeoutDefaultOption(ask: Pick<PendingAsk, 'timeoutDefaultKey' | 'questions'>): AskOption | undefined {
+  return ask.timeoutDefaultKey === undefined || ask.questions.length !== 1 ? undefined
+    : ask.questions[0]!.options.find(o => o.key === ask.timeoutDefaultKey);
 }
 
 /** Keep labelled web links usable without enabling arbitrary question markup. */

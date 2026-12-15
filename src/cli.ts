@@ -9810,7 +9810,17 @@ const ASK_HELP_BODY = [
   '  ask buttons --no-text-reply          仅允许点击卡片作答，禁止话题文字回复自动结算并隐藏文字回复提示',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
   '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
-  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡',
+  '  ask buttons --request-id <id>        显式稳定调用身份，重连同参数不创建第二张卡；参数（含下面的卡片外壳参数）变了会报 identity conflict',
+  '  ask buttons --json                   stdout 输出一行 JSON：selected / answers / by / comment（话题里文字作答的原文，可多行）/ timedOut；',
+  '                                       带 --timeout-default 时另有 defaultApplied。不加 --json 时 stdout 只有选项 key，文字作答时为空',
+  '  ask buttons --title <text>           换掉待答卡标题（≤60 字纯文本）；作答后标题保留，只换颜色',
+  '  ask buttons --template <color>       待答卡顶条颜色：blue/wathet/turquoise/green/yellow/orange/red/carmine/violet/purple/indigo/grey',
+  '  ask buttons --body-file <md>         问题上方的 Markdown 正文（UTF-8，≤8 KiB）；其中的 <at> 会被去掉，只有 --mention 能 @ 人；不能与 --diff 同用',
+  '  ask buttons --layout row             选项排成底部一排按钮，点一下即提交（自动打开 --quick）；仅单题单选，',
+  '                                       2–4 个选项且每个标签 ≤12 字，否则仍按竖排显示；不能与 --multi、--questions-file 同用',
+  '  ask buttons --timeout-default <key>  超时无人作答时按该 key 处理：stdout 照样给 key，但 timedOut=true、defaultApplied=true，退出码 125；',
+  '                                       key 须在 --options 里，不能配 --timeout 0 或 --multi。调用方必须看 defaultApplied 或退出码区分「本人选的」和',
+  '                                       「超时按默认」；默认项是「批准 / 发布 / 删除」这类动作时不要用自动超时',
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
   '                                       否则只丢掉 @，卡片照发',
@@ -22727,6 +22737,10 @@ export async function sendCliResolvedReport(
 
 const CLI_RESOLVED_UNKNOWN_ASK_RETRY_MS = 3_000;
 const CLI_RESOLVED_UNKNOWN_ASK_POLL_MS = 200;
+/** `botmux ask --timeout-default`: nobody answered and the preset key was applied. Not 0, so a
+ *  caller that only checks the exit code never mistakes the default for a person's answer;
+ *  not 124 (plain timeout) or 3 (ask errors). */
+const ASK_DEFAULT_APPLIED_EXIT_CODE = 125;
 
 async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   if (sub === '--help' || sub === '-h' || rest.includes('--help') || rest.includes('-h')) {
@@ -22803,10 +22817,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel, AskArgsError } =
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel,
+    parseAskTitle, parseAskTemplate, parseAskBodyMarkdown, parseAskLayout, parseAskTimeoutDefault, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
-  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES } = await import('./core/ask-types.js');
+  const { toLegacySelected, isCustomReply, MAX_ASK_DIFF_BYTES, MAX_ASK_BODY_MARKDOWN_BYTES } = await import('./core/ask-types.js');
 
   const missing = findMissingAskEnv(process.env);
   if (missing) {
@@ -22843,7 +22858,46 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   let mentionedOpenId;
   let answererLabel;
   let requestId;
+  let title;
+  let template;
+  let bodyMarkdown;
+  let layout;
+  let timeoutDefaultKey;
   try {
+    // Card shell flags take a value; the space form must not swallow the next flag
+    // (`--title --quick` would otherwise keep --quick active and also use it as the title).
+    const shellValue = (flag: string, code: ConstructorParameters<typeof AskArgsError>[0]): string | undefined => {
+      const eq = rest.find(arg => arg.startsWith(`${flag}=`));
+      if (eq !== undefined) return eq.slice(flag.length + 1);
+      const index = rest.indexOf(flag);
+      if (index < 0) return undefined;
+      const next = rest[index + 1];
+      if (next === undefined || next.startsWith('--')) throw new AskArgsError(code, `${flag} 缺少参数值`);
+      return next;
+    };
+    title = parseAskTitle(shellValue('--title', 'title_invalid'));
+    template = parseAskTemplate(shellValue('--template', 'template_invalid'));
+    layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
+    const bodyFile = shellValue('--body-file', 'body_invalid');
+    const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
+    if (layout && (multiSelect || hasQuestionsFile)) {
+      throw new AskArgsError('layout_invalid', '--layout row 只用于单题单选，不能与 --multi 或 --questions-file 混用');
+    }
+    if (bodyFile !== undefined) {
+      if (diff.path) throw new AskArgsError('body_invalid', '--body-file 不能与 --diff 混用');
+      const { readFileSync, statSync } = await import('node:fs');
+      let raw: string;
+      try {
+        if (statSync(bodyFile).size > MAX_ASK_BODY_MARKDOWN_BYTES) {
+          throw new AskArgsError('body_invalid', `--body-file 不能超过 ${MAX_ASK_BODY_MARKDOWN_BYTES / 1024} KiB`);
+        }
+        raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(bodyFile));
+      } catch (error) {
+        if (error instanceof AskArgsError) throw error;
+        throw new AskArgsError('body_invalid', '--body-file 无法读取，或不是 UTF-8 文本');
+      }
+      bodyMarkdown = parseAskBodyMarkdown(raw);
+    }
     if (rest.some(a => a === '--answerer' || a.startsWith('--answerer='))
       && (!answererOpenId || !/^ou_[A-Za-z0-9_-]{1,128}$/.test(answererOpenId))) {
       throw new AskArgsError('questions_invalid', '--answerer 需要当前应用下已核验的 ou_ 用户标识');
@@ -22885,6 +22939,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       throw new AskArgsError('questions_invalid', '--no-text-reply 不能用于纯文本回复问题（inputMode: "text"）');
     }
     timeoutMs = parseAskTimeoutSeconds(timeoutRaw);
+    timeoutDefaultKey = parseAskTimeoutDefault(timeoutDefaultRaw, { options: questions ? undefined : options, multiSelect, timeoutMs });
     mentionedOpenId = parseAskMention(mentionRaw);
     requestId = parseAskRequestId(argValue(rest, '--request-id'));
   } catch (err) {
@@ -22913,7 +22968,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     askRelayDir,
     process.env.BOTMUX_ORIGIN_CHANNEL_ID,
   )?.capability;
-  const disableCustom = noCustom || quickMode;
+  // `--layout row` is a one-click card: it turns on --quick.
+  const disableCustom = noCustom || quickMode || layout === 'row';
   const body = {
     sessionId: askSessionId,
     chatId: process.env.BOTMUX_CHAT_ID!,
@@ -22932,6 +22988,11 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     ...(answererOpenId ? { answererOpenId } : {}),
     ...(answererLabel ? { answererLabel } : {}),
     ...(noTextReply ? { allowTextReply: false } : {}),
+    ...(title ? { title } : {}),
+    ...(template ? { template } : {}),
+    ...(bodyMarkdown ? { bodyMarkdown } : {}),
+    ...(layout ? { layout } : {}),
+    ...(timeoutDefaultKey !== undefined ? { timeoutDefaultKey } : {}),
     requestId: requestId ?? randomUUID(),
     ...(liveAskOrigin?.turnId ? { originTurnId: liveAskOrigin.turnId } : {}),
     ...(liveAskOrigin?.dispatchAttempt !== undefined
@@ -23020,6 +23081,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
         await postAsk(ackBody);
       } catch { /* durable receipt + sweep handles ambiguous delivery */ }
       if (resultKind === 'answered') process.exit(0);
+      if (resultKind === 'timedOut' && (settledResult as { defaultApplied?: unknown } | null)?.defaultApplied === true) {
+        console.error('botmux ask: 已超时，无人作答；已按 --timeout-default 预设的默认选项处理（不是本人选择）');
+        process.exit(ASK_DEFAULT_APPLIED_EXIT_CODE);
+      }
       const noWaitFailureCode = (settledResult as { failureCode?: string } | null | undefined)?.failureCode;
       if (noWaitFailureCode === 'click_only_card_not_interactive') {
         console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
@@ -23046,7 +23111,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   }
 
   // result.kind==='answered' 时用 toLegacySelected 取回旧的 string（单问单选）
-  const selected = toLegacySelected(result);
+  // `--timeout-default`：超时按默认处理时 kind 仍是 timedOut，key 在 answers[0][0]。
+  const defaultApplied = result.kind === 'timedOut' && result.defaultApplied === true;
+  const defaultKey = defaultApplied && result.kind === 'timedOut' ? result.answers?.[0]?.[0] ?? null : null;
+  const selected = defaultApplied ? defaultKey : toLegacySelected(result);
 
   let stdoutPayload: string | undefined;
   if (useJson) {
@@ -23056,15 +23124,20 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       // 此时 `selected` 必须恒为 null——否则「多选恰好 1 项」会因形状巧合退化出一个
       // key，令 `selected` 的含义随选中数量漂移（违反公开契约）。
       selected: multiSelect || questions?.some(q => q.multiSelect) ? null : selected,
-      answers: result.kind === 'answered' ? (result.answers as string[][]) : null,
+      answers: result.kind === 'answered' ? (result.answers as string[][]) : defaultKey !== null ? [[defaultKey]] : null,
       ...(questions?.some(q => q.input) ? { inputs: result.kind === 'answered' ? [...result.inputs ?? questions.map(() => null)] : null } : {}),
       by: result.kind === 'answered' ? result.by : null,
       comment: result.kind === 'answered' ? result.comment : null,
       ...(result.kind === 'answered' && result.customAnswers ? { customAnswers: result.customAnswers } : {}),
       ...(result.kind === 'answered' && result.notes ? { notes: result.notes } : {}),
       timedOut: result.kind === 'timedOut',
+      // Only callers that asked for a default see the field, so other stdout stays byte-identical.
+      ...(timeoutDefaultKey !== undefined ? { defaultApplied } : {}),
     };
     stdoutPayload = JSON.stringify(out) + '\n';
+  } else if (defaultApplied) {
+    // Same single key line as a click on that option; the exit code (125) tells them apart.
+    stdoutPayload = `${defaultKey ?? ''}\n`;
   } else if (result.kind === 'answered') {
     // 非 JSON 模式：单选输出 key，多选输出逗号分隔的 keys。
     //
@@ -23108,6 +23181,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     case 'answered':
       process.exit(0);
     case 'timedOut':
+      if (defaultApplied) {
+        console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无人作答；已按 --timeout-default 预设的默认选项「${defaultKey}」处理（不是本人选择）`);
+        process.exit(ASK_DEFAULT_APPLIED_EXIT_CODE);
+      }
       console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无回复`);
       process.exit(124);
     case 'invalidated':

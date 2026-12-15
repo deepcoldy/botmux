@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
+import { EXPLICIT_ASK_DEFAULT_APPLIED_NOTE, createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, readExplicitAskReceipt, waitForExplicitAskResult, type ExplicitAskReceipt } from '../src/core/explicit-ask-continuation.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { registerHostAsk, setCardDispatcher, setAskPersistStore, setCanTalkChecker,
   restorePersistedAsks, tryResolveAsk, getAskSnapshot, releaseExplicitAskHandoff, invalidateExplicitAsk,
@@ -1121,5 +1121,59 @@ describe('explicit Ask no-wait registration', () => {
     await rebooted.sweep();
     expect(t.dispatch).toHaveBeenCalledTimes(1);
     expect(t.dispatch.mock.calls[0]![0].result).toEqual(answer);
+  });
+
+  describe('--timeout-default', () => {
+    const shellInput = { ...input, requestId: 'default-1', timeoutMs: 60, timeoutDefaultKey: 'yes', layout: 'row' as const,
+      title: '[待确认] revision 4', questions: [{ ...input.questions[0]!, allowCustom: false }] };
+    const defaulted: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true, defaultApplied: true, answers: [['yes']] };
+
+    /** Real broker behind the continuation: the card is delivered, then nobody answers. */
+    function brokerNoWait() {
+      const t = setup();
+      setCanTalkChecker(() => true);
+      setCardDispatcher({ send: async () => ({ messageId: 'om_card' }) });
+      const manager = createExplicitAskContinuation({ ...t.deps, register: registerHostAsk, snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), cardAckPollMs: 1 });
+      return { ...t, manager };
+    }
+
+    it('a no-wait Ask that defaults on timeout wakes the session once, with defaultApplied and the not-chosen note', async () => {
+      const t = brokerNoWait();
+      expect(await t.manager.registerPending(shellInput)).toMatchObject({ status: 'pending', cardMessageId: 'om_card' });
+      await vi.waitFor(() => expect(readExplicitAskReceipt(t.deps.dir, shellInput)?.result).toEqual(defaulted));
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).toHaveBeenCalledTimes(1);
+      const [receipt, key] = t.dispatch.mock.calls[0]! as unknown as [ExplicitAskReceipt, string];
+      const request = explicitAskRecoveryRequest(receipt, key, 'group');
+      expect((request.envelope.payload as { result: AskResult }).result).toEqual(defaulted);
+      expect(request.instruction).toContain(EXPLICIT_ASK_DEFAULT_APPLIED_NOTE);
+      expect(request.instruction).toContain('not chosen by the person');
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('a plain timeout keeps the old recovery instruction', () => {
+      const timeout: AskResult = { kind: 'timedOut', selected: null, by: null, comment: null, timedOut: true };
+      expect(explicitAskRecoveryRequest({ version: 1, input, result: timeout }, 'k', 'group').instruction)
+        .not.toContain(EXPLICIT_ASK_DEFAULT_APPLIED_NOTE);
+    });
+
+    it('a reconnect with the same arguments gets the recorded default and acknowledging stops the sweep; changed arguments conflict', async () => {
+      const t = setup();
+      t.register.mockResolvedValue(defaulted as typeof answer);
+      await t.manager.wait(shellInput);
+      expect(await t.manager.wait(shellInput)).toEqual(defaulted);
+      expect(t.register).toHaveBeenCalledTimes(1);
+      expect(t.manager.acknowledge(shellInput)).toEqual(defaulted);
+      t.tick();
+      await t.manager.sweep();
+      expect(t.dispatch).not.toHaveBeenCalled();
+      for (const changed of [{ title: '[待确认] revision 5' }, { timeoutDefaultKey: 'no' }, { layout: undefined }, { bodyMarkdown: '正文' }]) {
+        await expect(t.manager.wait({ ...shellInput, ...changed })).rejects.toThrow('identity conflict');
+      }
+    });
   });
 });

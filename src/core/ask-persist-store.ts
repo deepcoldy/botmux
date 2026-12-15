@@ -38,7 +38,7 @@ import {
   humanDecisionDispatchUuidForKey,
   humanDecisionKeyFor,
 } from './human-decision-store.js';
-import type { AskQuestion, AskResult, CreateAskInput } from './ask-types.js';
+import type { AskCardShell, AskQuestion, AskResult, CreateAskInput } from './ask-types.js';
 
 /** Sentinel file marking a directory as a botmux ask store. teardown/reset only
  *  ever touches a directory that contains this file — a guard against a missing
@@ -62,8 +62,10 @@ export function askPersistVersionForQuestions(questions: ReadonlyArray<AskQuesti
 
 /** Persisted shape — everything needed to re-hydrate a dormant ask, re-render or
  *  re-send its card, and hand off an answer that arrived before the hook
- *  reconnected. Excludes runtime-only fields (resolve fn, timers). */
-export interface PersistedAsk {
+ *  reconnected. Excludes runtime-only fields (resolve fn, timers). The explicit card shell
+ *  (`AskCardShell`) is kept so a restored card looks the same and a restored deadline still
+ *  applies the caller's `timeoutDefaultKey`. */
+export interface PersistedAsk extends AskCardShell {
   /** Schema version so a future field change can migrate/skip cleanly. */
   v: PersistedAskVersion;
   /** Stable cross-restart identity = `${originKind}.${requestId}` (see module doc). */
