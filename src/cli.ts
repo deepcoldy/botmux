@@ -12559,6 +12559,7 @@ import {
   effectiveDefaultWorkingDir,
   getBot,
   getBotBrand,
+  getOwnerOpenId,
   loadBotConfigs,
   resolveBrandLabel,
   resolveReplyStyleConfig,
@@ -17894,6 +17895,28 @@ async function cmdSend(
         const binding = getBinding(dataDir, appId);
         if (binding?.status === 'on') allowedHumanOpenIds.add(binding.ownerOpenId);
       } catch { /* no readable active binding → keep the original scrub */ }
+      // The enabled steward may address only its own app-scoped owner in a
+      // dispatched topic; other humans remain subject to the existing filter.
+      try {
+        const bot = getBot(appId);
+        if (bot.config.steward?.enabled === true) {
+          // A one-shot CLI registry starts with raw allowlist entries. Resolve
+          // email / union IDs as the daemon does before selecting the owner.
+          const raw = bot.config.allowedUsers ?? [];
+          if (raw.some(id => !id.startsWith('ou_'))) {
+            const { resolveAllowedUsersWithMap } = await import('./im/lark/client.js');
+            const { readAllowedUsersResolveCache } = await import('./utils/allowed-users-cache.js');
+            const { applyAllowedUsersResolve } = await import('./utils/allowed-users-apply.js');
+            const applied = applyAllowedUsersResolve({ rawEntries: raw,
+              previousResolvedMap: readAllowedUsersResolveCache(dataDir, appId),
+              resolveResult: await resolveAllowedUsersWithMap(appId, raw) });
+            bot.resolvedAllowedUsers = applied.resolved;
+            bot.rawAllowedUserResolution = applied.map;
+          }
+          const owner = getOwnerOpenId(appId);
+          if (owner) allowedHumanOpenIds.add(owner);
+        }
+      } catch { /* unresolved bot or owner: do not relax the filter */ }
     }
     const topicMentions = await resolveCoordinatorTopicMentions({ silent: !!topicRoot && coordinator,
       knownBotOpenIds: bodyBotOpenIds, allowedHumanOpenIds, mentions, text, card: customCard,
