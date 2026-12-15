@@ -865,6 +865,7 @@ import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import { renderWebhookToolCredential, webhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
 import { webhookCredentialProofHeader, webhookChatScopeHeader, isWebhookChatScope } from '../platform/webhook-user.js';
 import { parseEntryAgent, type EntryAgent } from './entry-agent.js';
@@ -919,7 +920,7 @@ import { executeHostLarkDocument, transferLarkDocumentOwner, verifyLarkDocumentO
 import { larkDocumentId, validateLarkDocumentRequest, LARK_DOCUMENT_REQUEST_LIMIT } from './lark-document-command.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
-import { resolveUserToken } from '../utils/user-token.js';
+import { resolveUserToken, resolveUserTokenWithScopes } from '../utils/user-token.js';
 import { currentLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
 import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
@@ -931,10 +932,11 @@ import { activePlatformCredentialBindingKey, reasonTag, platformAuthorizeUrl, pl
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { platformLarkAuthorization, refreshPlatformLarkGrant } from './platform-lark-identity-renewal.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor, type PlatformAuthorizationRequestResult } from './platform-authorization-request.js';
+import { scopesCover } from './lark-scope-fallback.js';
 import { hasReason, PLATFORM_WILL_NOT_ISSUE_REASONS } from './refusal-reasons.js';
-import { requestUnattendedAuthorization, noticeUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider } from './capability-authorization.js';
-import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication } from './turn-cli-identity.js';
-import { boundLarkPlatformPolicy, platformAuthRequestRedirect, resolveBoundLarkUserCredential } from './lark-tool-platform-credential.js';
+import { requestUnattendedAuthorization, noticeUnattendedLapse, deliverUnattendedLapse, clearUnattendedLapse, definitelyNotAuthorized, missingAuthorizationEntries, privateNoticeSender, privateCardSender, unattendedTask, unattendedRefusalText, type UnattendedNoticeOutcome, type UnattendedProvider, type AuthorizationEntry } from './capability-authorization.js';
+import { publishDelegationRefusal, adoptLocalBytedcliAuthorization, refreshExpiredPlatformBytedcli, hasExpiredPlatformBitscliCredential, retryMissingRegionalGrant, retryTransientTurnIdentity, awaitTurnIdentityPublication, publishTurnCliIdentity } from './turn-cli-identity.js';
+import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformAuthRequestRedirect, resolveBoundLarkUserCredential } from './lark-tool-platform-credential.js';
 import type { ReplyStyleConfig } from '../im/lark/reply-card-style.js';
 import {
   ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES,
@@ -7675,6 +7677,8 @@ export async function platformCardOutcome(
     case 'request_cap':
       if (!asked.repeat) await reply(t('auth_link.platform_request_cap', { url: selectedPlatformPage() ?? '' }, loc));
       return { status: 'unavailable', message: t('provider_auth.platform_request_cap', undefined, loc) };
+    case 'scope_not_enabled':
+      return { status: 'unavailable', message: t('provider_auth.platform_scope_not_enabled', { scopes: asked.notEnabledScopes.join(' ') }, loc) };
     case 'unavailable':
       return { status: 'unavailable', message: t('provider_auth.platform_unavailable', undefined, loc) };
   }
@@ -8172,6 +8176,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     }
     const appId = cfg.larkAppId;
     const brand = normalizeBrand(cfg.brand);
+    const loc = localeForBot(ds.larkAppId);
     const appSecret = cfg.larkAppSecret;
     const transportIdentity = JSON.stringify(cfg.larkTransport ?? { mode: 'direct' });
     const assertionKey = JSON.stringify(cfg.clientAssertion ?? null);
@@ -8195,26 +8200,102 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // A person with no grant to this bot's application usually cannot give one
     // (the app's availability range excludes them); their lark-cli identity
     // comes from the platform, so send them there instead of a dead link.
-    const platformRedirect = await platformAuthRequestRedirect({
+    let platformRedirect = await platformAuthRequestRedirect({
       bot: cfg, openId: callerOpenId, delegated: !!delegated, scopes,
+      forcePlatformCheck: !boundTool && scopes.length > 0,
       botAppToken: openId => resolveUserToken(appId, appSecret, brand, openId, undefined, cfg.openApiBaseUrl),
     });
+    let scopeFallbackNotice: string | undefined;
+    let scopeFallbackOtherToolsMessage: string | undefined;
+    let scopeFallbackOtherEntries: AuthorizationEntry[] = [];
+    let scopeFallbackOtherFailed = false;
+    let scopeFallbackScopes: string[] = [];
+    const withScopeFallbackNotice = (message?: string) =>
+      [scopeFallbackNotice, message, scopeFallbackOtherToolsMessage].filter(Boolean).join(' ');
+    let scopeFallbackAuthority: {
+      epochKeys: readonly string[];
+      epochsAtStart: ReadonlyMap<string, number>;
+      bindingKeyAtStart: string | undefined;
+    } | undefined;
+    // The frozen refusal authority governs the WHOLE local fallback, not only
+    // reuse: minting, tracking, polling, callback, loopback and restart all
+    // inherit this check. A non-fallback request has no extra authority fence.
+    const scopeFallbackAuthorityStillCurrent = () => {
+      const frozen = scopeFallbackAuthority;
+      if (!frozen) return true;
+      return authorizationPolicyStillCurrent()
+        && frozen.bindingKeyAtStart === activePlatformCredentialBindingKey(platformBindingUrlForTransport(cfg.larkTransport))
+        && frozen.epochKeys.every(key => readCliAuthEpoch(key) === frozen.epochsAtStart.get(key));
+    };
     if (!authorizationPolicyStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
     if (!isCurrent()) return denyCurrentActor('origin_changed_during_platform_lookup');
     // Nobody attends an unattended run: its authorization entry goes to the person
     // privately, once, and the request is answered at once, never waited on.
     const unattendedTurn = isUnattendedIdentityTurnId(identityTurnId) && triggerUserAuthApplies(cfg.triggerUserAuth, 'lark-cli');
-    const deliverUnattendedEntry = (url: string | null, current: () => boolean) => noticeUnattendedLapse({
-      appId: ds.larkAppId, openId: callerOpenId, locale: localeForBot(ds.larkAppId), botConfig: cfg, provider: 'lark-cli', url, scopes,
-      ...unattendedTask(ds.larkAppId, ds.session.sessionId, identityTurnId, localeForBot(ds.larkAppId)),
-      isCurrent: current,
-      sendDirect: privateNoticeSender(ds.larkAppId, ds, current),
-    });
+    const deliverUnattendedEntry = (url: string | null, current: () => boolean, localEntries?: AuthorizationEntry[]) => {
+      const base = {
+        appId: ds.larkAppId, openId: callerOpenId, locale: loc, botConfig: cfg, scopes,
+        ...unattendedTask(ds.larkAppId, ds.session.sessionId, identityTurnId, loc),
+        isCurrent: current,
+        sendDirect: privateNoticeSender(ds.larkAppId, ds, current),
+      };
+      // After scope fallback the exact tracked local request is already minted.
+      // Do not reassemble platform entries and request a second, different link.
+      if (localEntries) return deliverUnattendedLapse({ ...base, entries: localEntries });
+      return noticeUnattendedLapse({ ...base, provider: 'lark-cli', url });
+    };
     const unattendedRefused = (outcome?: UnattendedNoticeOutcome) => jsonRes(res, 409, {
       ok: false, status: 'refused', error: 'unattended_turn',
-      message: unattendedRefusalText(outcome, 'lark-user', localeForBot(ds.larkAppId)),
+      message: withScopeFallbackNotice(unattendedRefusalText(outcome, 'lark-user', loc)),
     });
-    if (platformRedirect && unattendedTurn) {
+    // The reuse-ready answer promises an immediate retry. On the legacy
+    // non-bound path the next lark-cli invocation reads this turn's proven/single
+    // snapshot through /current-execution-identity and does not recompute the
+    // scope fallback, so a stale narrow platform token would be served again.
+    // Adopt the covering bot-app grant into the current turn snapshot first.
+    // Bound lark-tool sessions resolve the local token live and need no write.
+    // The authority snapshot is frozen by the caller immediately after the
+    // platform answer passes its current check, BEFORE the mixed-tool receipt
+    // is delivered (that delivery awaits and can overlap a revocation/binding
+    // rotation). The write fence compares against that early baseline, not a
+    // value read only when this helper runs.
+    const adoptCoveringLocalLarkIdentity = async (): Promise<void> => {
+      if (boundTool) return;
+      const authoritative = () => isCurrent() && scopeFallbackAuthorityStillCurrent();
+      if (!authoritative()) return;
+      try {
+        const snapshot = await resolveUserTokenWithScopes(
+          appId, appSecret, brand, callerOpenId, undefined, cfg.openApiBaseUrl, cfg.clientAssertion,
+        );
+        if (!snapshot?.accessToken) return;
+        // This is a separate read from checkUserTokenScopes: re-prove coverage on
+        // the exact snapshot we are about to write (a concurrent refresh could
+        // carry a narrower scope set). Unknown metadata is not proof.
+        if (!scopesCover(scopes, snapshot.scopes)) return;
+        if (!authoritative()) return;
+        const storageModel = identityStorageModelForDaemonSession(ds);
+        // refreshSessionIdentity is synchronous, so the fence above holds to
+        // the write with no intervening await.
+        const written = refreshSessionIdentity(config.session.dataDir, params.sessionId, {
+          tool: 'lark-cli', appId, userAccessToken: snapshot.accessToken,
+          turnId: identityTurnId, openId: callerOpenId,
+        }, storageModel);
+        if (written) return;
+        // The turn material was collected or never published: republish so
+        // gatherCredentials reads the active scope-fallback memory and emits
+        // the covering local identity. The fence is checked at each write.
+        await publishTurnCliIdentity({
+          botConfig: cfg, sessionDataDir: config.session.dataDir, sessionId: params.sessionId,
+          senderOpenId: callerOpenId, turnId: identityTurnId, locale: loc, storageModel,
+          privateChat: ds.chatType === 'p2p' && !actingAsOwner,
+          currentPolicy: () => getBot(appId).config.triggerUserAuth,
+          validateBeforeWrite: authoritative, tools: ['lark-cli'],
+        });
+      } catch (error) {
+        logger.warn(`[platform-auth] could not adopt covering local lark identity for ${appId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    if (platformRedirect && unattendedTurn && (delegated || scopes.length === 0)) {
       return unattendedRefused(await deliverUnattendedEntry(platformRedirect.authorizeUrl ?? null, authorizationOriginStillCurrent));
     }
     if (platformRedirect) {
@@ -8225,11 +8306,122 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
           replyAnchor: platformAuthorizationReplyAnchorFor(ds, callerTurnId),
           isCurrent: authorizationOriginStillCurrent });
         if (!authorizationOriginStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
-        const page = platformRedirect.authorizeUrl;
-        result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, authorizationOriginStillCurrent)
-          : page ? await deliverPlatformAuthorization(ds, cfg, callerOpenId, page, 'lark-cli', undefined, authorizationOriginStillCurrent) : undefined;
+        if (asked.kind === 'scope_not_enabled') {
+          const rejected = asked.notEnabledScopes.join(' ');
+          // Freeze the authority baseline before any awaited mixed-tool receipt
+          // delivery below: a revocation epoch bump or binding rotation during
+          // that await must invalidate the later local-token adoption rather
+          // than being adopted as the new baseline.
+          const adoptionUnionId = personOf(callerOpenId)?.unionId;
+          const adoptionEpochKeys = [callerOpenId, ...(adoptionUnionId ? [adoptionUnionId] : [])];
+          const adoptionEpochsAtStart = new Map(adoptionEpochKeys.map(key => [key, readCliAuthEpoch(key)]));
+          const adoptionBindingKeyAtStart = activePlatformCredentialBindingKey(
+            platformBindingUrlForTransport(cfg.larkTransport),
+          );
+          scopeFallbackAuthority = {
+            epochKeys: adoptionEpochKeys,
+            epochsAtStart: adoptionEpochsAtStart,
+            bindingKeyAtStart: adoptionBindingKeyAtStart,
+          };
+          if (asked.otherToolsResult && asked.otherToolsResult.kind !== 'ready') {
+            const other = asked.otherToolsResult;
+            if (unattendedTurn) {
+              const page = platformAuthorizeUrl(platformBindingUrlForTransport(cfg.larkTransport));
+              if (other.kind === 'legacy') {
+                if (page) scopeFallbackOtherEntries = [{ provider: 'bytedcli', url: page }];
+              } else if (other.kind !== 'sent') {
+                scopeFallbackOtherFailed = true;
+                scopeFallbackOtherToolsMessage = t('provider_auth.platform_tool_unavailable',
+                  { tool: 'bytedcli', detail: other.kind }, loc);
+                scopeFallbackOtherEntries = [{
+                  provider: 'bytedcli',
+                  url: page ?? t('provider_auth.platform_unavailable', undefined, loc),
+                }];
+              }
+            } else if (other.kind !== 'legacy') {
+              scopeFallbackOtherToolsMessage = (await platformCardOutcome(ds, other, authorizationOriginStillCurrent)).message;
+            } else {
+              const page = platformAuthorizeUrl(platformBindingUrlForTransport(cfg.larkTransport));
+              if (page) {
+                scopeFallbackOtherToolsMessage = (await deliverPlatformAuthorization(
+                  ds, cfg, callerOpenId, page, 'bytedcli', undefined, authorizationOriginStillCurrent,
+                )).message;
+              }
+            }
+          }
+          if (larkPolicy === 'platform-only') {
+            if (unattendedTurn && scopeFallbackOtherEntries.length > 0) {
+              await deliverUnattendedEntry(null, authorizationOriginStillCurrent, scopeFallbackOtherEntries);
+            }
+            return jsonRes(res, 409, {
+              ok: false, error: 'platform_scope_not_enabled', notEnabledScopes: asked.notEnabledScopes,
+              message: withScopeFallbackNotice(t('provider_auth.platform_scope_required', { scopes: rejected }, loc)),
+            });
+          }
+          if (!botAppUserOAuthConfigured(cfg)) {
+            const message = t('auth_link.scope_fallback_unavailable', { scopes: rejected, detail: 'local OAuth is not configured' }, loc);
+            logger.warn(`[platform-auth] ${message}`);
+            if (unattendedTurn && scopeFallbackOtherEntries.length > 0) {
+              await deliverUnattendedEntry(null, authorizationOriginStillCurrent, scopeFallbackOtherEntries);
+            }
+            return jsonRes(res, 409, {
+              ok: false, error: 'local_oauth_unavailable', notEnabledScopes: asked.notEnabledScopes,
+              message: withScopeFallbackNotice(message),
+            });
+          }
+          // Keep the existing local request/tracking/delivery path below. Only
+          // this definite platform capability refusal may reach it in bound auto
+          // mode; outages, caps and all other failures retain their old behavior.
+          if (!authorizationOriginStillCurrent() || !scopeFallbackAuthorityStillCurrent()) {
+            return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+          }
+          const localCoverage = checkUserTokenScopes(appId, brand, callerOpenId, scopes);
+          if (localCoverage.state === 'ready') {
+            // Restart and TTL expiry deliberately probe the platform again. If it
+            // still refuses, an already-covering local grant proves the retry can
+            // proceed immediately; do not make the user authorize it again.
+            await adoptCoveringLocalLarkIdentity();
+            scopeFallbackNotice = t('auth_link.scope_fallback_reused', { scopes: rejected }, loc);
+            logger.info(`[platform-auth] auto credential source: reusing bot ${appId} OAuth covering scopes rejected by platform: ${rejected}`);
+            if (asked.otherToolsResult && asked.otherToolsResult.kind !== 'ready') {
+              if (unattendedTurn) {
+                const outcome = scopeFallbackOtherEntries.length > 0
+                  ? await deliverUnattendedEntry(null, authorizationOriginStillCurrent, scopeFallbackOtherEntries) : 'delivered' as const;
+                return unattendedRefused(scopeFallbackOtherFailed && outcome === 'delivered' ? 'platform_undelivered' : outcome);
+              }
+              return jsonRes(res, 409, {
+                ok: false, error: 'platform_authorization_required', credentialSource: 'local',
+                message: withScopeFallbackNotice(),
+              });
+            }
+            return jsonRes(res, 200, {
+              ok: true, status: 'ready', credentialSource: 'local', requestedScopes: scopes,
+              grantedScopes: localCoverage.grantedScopes, missingScopes: [],
+              ...(localCoverage.expiresAt ? { expiresAt: localCoverage.expiresAt } : {}),
+              ...(localCoverage.refreshExpiresAt ? { refreshExpiresAt: localCoverage.refreshExpiresAt } : {}),
+              message: withScopeFallbackNotice(),
+            });
+          }
+          scopeFallbackScopes = asked.notEnabledScopes;
+          scopeFallbackNotice = t('auth_link.scope_fallback_notice', { scopes: rejected }, loc);
+          logger.info(`[platform-auth] auto credential source: using bot ${appId} OAuth after platform rejected scopes: ${rejected}`);
+          if (!authorizationOriginStillCurrent() || !scopeFallbackAuthorityStillCurrent()) {
+            return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+          }
+          platformRedirect = null;
+        } else {
+          if (unattendedTurn) {
+            // A sent platform card is already the private entry. Do not send the
+            // legacy platform page as a second unattended notification.
+            if (asked.kind === 'sent') return unattendedRefused('delivered');
+            return unattendedRefused(await deliverUnattendedEntry(platformRedirect.authorizeUrl ?? null, authorizationOriginStillCurrent));
+          }
+          const page = platformRedirect.authorizeUrl;
+          result = asked.kind !== 'legacy' ? await platformCardOutcome(ds, asked, authorizationOriginStillCurrent)
+            : page ? await deliverPlatformAuthorization(ds, cfg, callerOpenId, page, 'lark-cli', undefined, authorizationOriginStillCurrent) : undefined;
+        }
       }
-      return jsonRes(res, 409, {
+      if (platformRedirect) return jsonRes(res, 409, {
         ok: false, error: 'platform_authorization_required',
         message: [result?.message, platformRedirect.error].filter(Boolean).join(' '),
       });
@@ -8251,12 +8443,13 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       return liveCaller === undefined || liveCaller === callerOpenId;
     };
     const trackedAuthorizationStillValid = (trackedRequestId: string) => {
-      if (!authorizationPolicyStillCurrent()) return false;
+      if (!authorizationPolicyStillCurrent() || !scopeFallbackAuthorityStillCurrent()) return false;
       const tracked = sessionAuthRequests.get(trackedRequestId);
       if (!tracked || tracked.expiresAt <= Date.now()) return false;
       return authorizationSessionStillValid();
     };
     const isAuthorizationValid = () => {
+      if (!scopeFallbackAuthorityStillCurrent()) return false;
       // During issuance the originating turn must still be the live one.
       if (!accepted) return authorizationPolicyStillCurrent() && isCurrent();
       return trackedAuthorizationStillValid(requestId);
@@ -8266,12 +8459,11 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // unchanged policy and the same frozen human — never from the expired
     // requestId. The card action itself still checks operator/app/message.
     const restartAuthorizationStillValid = () => accepted
-      && authorizationPolicyStillCurrent() && authorizationSessionStillValid();
+      && authorizationPolicyStillCurrent() && scopeFallbackAuthorityStillCurrent() && authorizationSessionStillValid();
     // Authorization links reach only the initiator. In anything but the 1:1
     // chat with the bot, botmux DMs the link itself and the agent never sees it:
     // a link posted to a group lets any member authorize as themselves.
     const privateChat = ds.chatType === 'p2p' && !actingAsOwner;
-    const loc = localeForBot(ds.larkAppId);
     const agentDeliveryKey = (delivery: string | undefined) => actingAsOwner
       ? (delivery === 'ephemeral' ? 'auth_link.owner_fallback_ephemeral_agent' : 'auth_link.owner_fallback_dm_agent')
       : (delivery === 'inline' ? 'auth_link.request_inline_agent'
@@ -8288,7 +8480,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         // repeated CLI calls never need to expose or repost its URL.
         if (!request.delivery) return jsonRes(res, 409, { ok: false, requestId, error: 'auth_link_delivery_pending' });
         return jsonRes(res, 200, { ok: true, requestId, delivery: request.delivery,
-          message: t(agentDeliveryKey(request.delivery), undefined, loc),
+          message: withScopeFallbackNotice(t(agentDeliveryKey(request.delivery), undefined, loc)),
           scopes: request.authorization.scopes, expiresIn: remaining, autoCallback: true });
       }
     }
@@ -8298,30 +8490,44 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         appId, appSecret, brand, scopes, callerOpenId, isAuthorizationValid, cfg.openApiBaseUrl,
       );
     } catch (error) {
-      if (!authorizationPolicyStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+      if (!authorizationPolicyStillCurrent() || !scopeFallbackAuthorityStillCurrent()) {
+        return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+      }
+      if (scopeFallbackScopes.length > 0) {
+        const detail = error instanceof HostedDeviceFlowUnsupportedError ? error.message : 'local authorization request failed';
+        const message = t('auth_link.scope_fallback_unavailable', { scopes: scopeFallbackScopes.join(' '), detail }, loc);
+        logger.warn(`[platform-auth] local scope fallback failed for ${appId}: ${error instanceof Error ? error.message : String(error)}`);
+        return jsonRes(res, 502, { ok: false, error: 'local_oauth_unavailable', notEnabledScopes: scopeFallbackScopes, message });
+      }
       if (error instanceof HostedDeviceFlowUnsupportedError) {
         return jsonRes(res, 501, { ok: false, error: 'device_flow_unsupported', message: error.message });
       }
       return jsonRes(res, 502, { ok: false, error: 'authorization_request_failed' });
     }
-    if (!authorizationPolicyStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+    if (!authorizationPolicyStillCurrent() || !scopeFallbackAuthorityStillCurrent()) {
+      return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
+    }
     if (!isCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_turn_changed' });
     accepted = true;
     trackSessionAuthorization(requestId, { sessionId: params.sessionId, appId: cfg.larkAppId,
       callerOpenId, identityTurnId, authorization, isCurrent, isValid: isAuthorizationValid });
     if (unattendedTurn) {
-      const outcome = await deliverUnattendedEntry(authorization.authUrl, isAuthorizationValid);
+      const localEntries = scopeFallbackScopes.length > 0
+        ? [{ provider: 'lark-cli' as const, url: authorization.authUrl, scopeFallback: true as const,
+          expiresAt: Date.now() + authorization.expiresIn * 1_000 }, ...scopeFallbackOtherEntries] : undefined;
+      const outcome = await deliverUnattendedEntry(authorization.authUrl, isAuthorizationValid, localEntries);
       if (outcome !== 'delivered') {
         sessionAuthRequests.get(requestId)?.dispose();
         sessionAuthRequests.delete(requestId);
       }
-      return unattendedRefused(outcome);
+      return unattendedRefused(scopeFallbackOtherFailed && outcome === 'delivered' ? 'platform_undelivered' : outcome);
     }
     const { delivery } = await deliverUserAuthorizationCard({
       appId,
       botName: effectiveBotDisplayName(getBot(ds.larkAppId)),
       openId: callerOpenId,
       locale: loc,
+      ...(scopeFallbackNotice ? { notice: scopeFallbackNotice } : {}),
       privateChat,
       authorization,
       chatId: ds.chatId,
@@ -8388,14 +8594,14 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       tracked?.dispose();
       sessionAuthRequests.delete(requestId);
       return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
-        message: t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
+        message: withScopeFallbackNotice(t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
           : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
-          { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc) });
+          { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc)) });
     }
     if (tracked) tracked.delivery = delivery;
     return jsonRes(res, 200, {
       ok: true, requestId, delivery,
-      message: t(agentDeliveryKey(delivery), undefined, loc),
+      message: withScopeFallbackNotice(t(agentDeliveryKey(delivery), undefined, loc)),
       scopes: authorization.scopes, expiresIn: authorization.expiresIn, autoCallback: true,
     });
   });

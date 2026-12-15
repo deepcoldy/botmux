@@ -1324,7 +1324,7 @@ export function generateAuthUrl(
   openApiBaseUrl?: string,
   clientAssertion?: LarkClientAssertionConfig,
   options: { redirectUri?: string; includeDefaultScopes?: boolean } = {},
-): { authUrl: string; state: string } {
+): { authUrl: string; state: string; expiresAt?: number } {
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hosted = hostedOAuthRequired(appId, appSecret, assertionConfig);
   if (hosted) requireHostedOAuthTransport(appId);
@@ -1377,7 +1377,7 @@ export function generateAuthUrl(
   cleanupPendingLogins();
   cleanupAuthorizationCancellations();
 
-  return { authUrl, state };
+  return { authUrl, state, expiresAt: pendingLogins.get(state)!.createdAt + 5 * 60_000 };
 }
 
 /** Watch the per-user token produced by one exact authorization_code state.

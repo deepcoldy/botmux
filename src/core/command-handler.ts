@@ -6751,7 +6751,8 @@ export async function handleCommand(
                 : asked.kind === 'ready' ? t('cmd.login.platform_ready', undefined, loc)
                   : asked.kind === 'undeliverable' ? t('cmd.login.platform_undeliverable', { url: platformCredsUrl }, loc)
                     : asked.kind === 'request_cap' ? t('cmd.login.platform_request_cap', { url: platformCredsUrl }, loc)
-                      : t('cmd.login.platform_unavailable', undefined, loc));
+                      : asked.kind === 'scope_not_enabled' ? t('provider_auth.platform_scope_not_enabled', { scopes: asked.notEnabledScopes.join(' ') }, loc)
+                        : t('cmd.login.platform_unavailable', undefined, loc));
             } else {
               const which = [includePlatformLark ? 'lark-cli' : '', includePlatformBytedcli ? 'bytedcli' : ''].filter(Boolean).join(' / ');
               const provider = [includePlatformLark ? t('trigger_user_auth.provider_lark', undefined, loc) : '',

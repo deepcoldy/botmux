@@ -26,11 +26,14 @@ import { meegoAuthorizationContinuation } from '../src/core/meego-authorization-
 import { __resetPersonDirectoryForTest } from '../src/services/person-directory.js';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import { activePlatformScopeFallback, __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
+import * as cliAuthEpoch from '../src/services/cli-auth-epoch.js';
+import * as personDirectory from '../src/services/person-directory.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
-import type { TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
+import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { t } from '../src/i18n/index.js';
 import { syncHostedOAuthApp, setHostedOAuthTransport, type HostedOAuthTransport } from '../src/utils/hosted-oauth-transport.js';
 import {
@@ -49,6 +52,7 @@ let session: any;
 
 beforeEach(async () => {
   __resetPersonDirectoryForTest();
+  __resetPlatformScopeFallbackForTest();
   session = {
     session: { sessionId: 'auth-session', status: 'active', backendType: 'pty', rootMessageId: 'om_root' },
     // A 1:1 chat with the requester: the interactive card is replied inline;
@@ -81,6 +85,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  __setPlatformCredentialDepsForTest(null);
+  __resetPlatformScopeFallbackForTest();
   clearLarkToolDelegations(config.session.dataDir, 'auth-session');
   await ipc.close();
   __testOnly_resetUserAuthorizationCards();
@@ -115,6 +121,315 @@ function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
     larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
   }, resolvedBlockedUsers: [] } as any);
 }
+
+describe('legacy auto scope revalidation', () => {
+  it('re-probes after memory loss and reuses a covering local grant without reauthorizing', async () => {
+    const required = 'im:chat:read';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: true, status: 'ready', credentialSource: 'local', missingScopes: [] });
+    expect(body.message).toContain(required);
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({
+      sessionId: 'auth-session', turnId: 'om_turn', scopes: [required],
+    });
+    expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    expect(activePlatformScopeFallback({
+      platformUrl: 'https://platform.example.test', appId: 'cli_test', openId: 'ou_sender',
+    })?.requestedScopes).toEqual([required]);
+  });
+
+  it('adopts the covering local grant into the current turn snapshot before the immediate retry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls[0]?.[1]).toBe('auth-session');
+    expect(refresh.mock.calls[0]?.[2]).toMatchObject({
+      tool: 'lark-cli', appId: 'cli_test', userAccessToken: 'local-covering-token',
+      turnId: 'om_turn', openId: 'ou_sender',
+    });
+    expect(refresh.mock.calls[0]?.[3]).toBe(process.platform === 'linux' ? 'proven' : 'single');
+  });
+
+  const setupReuseReady = (required: string) => {
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+  };
+
+  it('does not adopt a second snapshot whose scopes no longer cover the request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    setupReuseReady(required);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'narrower-replacement-token', scopes: ['im:chat:read'],
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('aborts the adoption write when the principal auth epoch advances during token resolution', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    let revoked = false;
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
+      .mockImplementation((openId: string) => (openId === 'ou_sender' && revoked ? 1 : 0));
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
+      revoked = true; // epoch advances while the async token read is in flight
+      return { accessToken: 'revoked-token', scopes: [required] };
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      expect(response.status).toBe(200);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      epochSpy.mockRestore();
+    }
+  });
+
+  it('passes a current-turn fence to the fallback republish and honors rotation', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    vi.mocked(cliIdentity.refreshSessionIdentity).mockReturnValue(false);
+    const publish = vi.spyOn(turnCliIdentity, 'publishTurnCliIdentity').mockResolvedValue([] as any);
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(publish).toHaveBeenCalledTimes(1);
+    const args = publish.mock.calls[0]?.[0] as any;
+    expect(args?.turnId).toBe('om_turn');
+    expect(typeof args?.validateBeforeWrite).toBe('function');
+    expect(args.validateBeforeWrite()).toBe(true);
+    // A worker generation rotation moves the live turn away from this request.
+    session.workerGeneration = 99;
+    expect(args.validateBeforeWrite()).toBe(false);
+    session.workerGeneration = 4;
+    publish.mockRestore();
+  });
+
+  it('aborts the adoption write when only the union-id epoch advances', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    const personSpy = vi.spyOn(personDirectory, 'personOf')
+      .mockReturnValue({ unionId: 'on_sender', appId: 'cli_test' } as any);
+    let revoked = false;
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch')
+      .mockImplementation((id: string) => (id === 'on_sender' && revoked ? 1 : 0));
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
+      revoked = true;
+      return { accessToken: 'union-revoked-token', scopes: [required] };
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      expect(response.status).toBe(200);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      epochSpy.mockRestore();
+      personSpy.mockRestore();
+    }
+  });
+
+  it('aborts the adoption write when the platform binding rotates during token resolution', async () => {
+    const required = 'im:chat:read';
+    let machineId = 'm-1';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockImplementation(async () => {
+      machineId = 'm-2'; // binding rotates while the async token read is in flight
+      return { accessToken: 'old-binding-token', scopes: [required] };
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-request', { scopes: [required] });
+    expect(response.status).toBe(200);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('freezes authority before the mixed-tool receipt await, not at adoption time', async () => {
+    const required = 'im:chat:read';
+    let machineId = 'm-1';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
+      }),
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    const requestSpy = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization');
+    requestSpy
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] } as any)
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_byted', deduped: false } as any);
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    // The mixed bytedcli 'sent' receipt is delivered via replyMessage; rotate
+    // the binding inside that awaited window (before the adoption helper runs).
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockImplementation(async () => {
+      machineId = 'm-2';
+      return 'om_reply';
+    });
+    const rootBefore = session.session.rootMessageId;
+    session.session.rootMessageId = 'om_root';
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      // The mixed bytedcli card is still pending, so the combined request is 409;
+      // the Lark adoption nevertheless ran and must have been fenced by rotation.
+      expect(response.status).toBe(409);
+      expect(replySpy).toHaveBeenCalled();
+      // Baseline was frozen at m-1 before the receipt await; the m-2 rotation
+      // must invalidate the adoption rather than become the new baseline.
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      replySpy.mockRestore();
+      if (rootBefore === undefined) delete session.session.rootMessageId;
+      else session.session.rootMessageId = rootBefore;
+    }
+  });
+  it.each(['open', 'union', 'binding'] as const)('does not mint a new fallback card when %s authority changes during the mixed receipt', async kind => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
+      }),
+    } } as any);
+    let machineId = 'm-1';
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.mocked(credentialRequestClient.requestCredentialAuthorization)
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_byted', deduped: false });
+    vi.mocked(tokens.checkUserTokenScopes).mockReturnValue({
+      state: 'needs_login', grantedScopes: [], missingScopes: [required],
+    });
+    let revoked = false;
+    // Simulated revocation must not write a real epoch floor that leaks into
+    // unrelated CLI login tests which run later in this file.
+    const epochSpy = vi.spyOn(cliAuthEpoch, 'readCliAuthEpoch').mockImplementation((id: string) =>
+      revoked && ((kind === 'open' && id === 'ou_sender') || (kind === 'union' && id === 'on_sender')) ? 1 : 0);
+    vi.mocked(larkClient.replyMessage).mockImplementation(async () => {
+      if (kind === 'open' || kind === 'union') revoked = true;
+      else machineId = 'm-2';
+      return 'om_reply';
+    });
+    vi.mocked(tokens.requestUserAuthorization).mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
+      expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
+    } finally {
+      epochSpy.mockRestore();
+    }
+  });
+
+  it('does not publish a completed fallback grant when binding rotates during the poll', async () => {
+    const required = 'im:chat:read';
+    setupReuseReady(required);
+    let machineId = 'm-1';
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    vi.mocked(tokens.checkUserTokenScopes).mockReturnValue({
+      state: 'needs_login', grantedScopes: [], missingScopes: [required],
+    });
+    const issued = await (await post('auth-request', { scopes: [required] })).json() as any;
+    expect(issued).toMatchObject({ ok: true, delivery: 'inline' });
+    poll.mockImplementation(async () => {
+      machineId = 'm-2';
+      return { status: 'ready', token: 'stale-binding-token' };
+    });
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    const response = await post('auth-status', { requestId: issued.requestId });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_request_expired' });
+    expect(refresh).not.toHaveBeenCalled();
+  });
+});
 
 describe('agent authorization in a group chat', () => {
   beforeEach(() => { session.chatType = 'group'; });

@@ -27,6 +27,7 @@ import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import { __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
 import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
@@ -1066,6 +1067,7 @@ describe('platform-issued user credentials in a bound session', () => {
   beforeEach(() => {
     grants = [];
     __resetPlatformAuthorizationRequestForTest();
+    __resetPlatformScopeFallbackForTest();
     platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
       .mockResolvedValue({ ok: true, status: 'sent', requestId: 'cr_1', deduped: false });
     __setPlatformCredentialDepsForTest({
@@ -1082,6 +1084,7 @@ describe('platform-issued user credentials in a bound session', () => {
   afterEach(() => {
     __setPlatformCredentialDepsForTest(null);
     __resetProviderAuthForTest();
+    __resetPlatformScopeFallbackForTest();
   });
   const runTool = (args: string[], port: number, extraEnv: Record<string, string> = {}) => new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
     const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), ['--binding', larkToolBindingPath(dir, 'tool-session'), '--', ...args], {
@@ -1096,6 +1099,10 @@ describe('platform-issued user credentials in a bound session', () => {
     binding.realBinary = real; delete (binding as any).ipcPort;
     writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
   };
+  const scopedAuthRequest = (scopes: string[]) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+    body: JSON.stringify({ scopes }),
+  });
 
   it('serves a person without a bot-app grant from the platform, under the platform application', async () => {
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
@@ -1384,6 +1391,217 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(dm).not.toHaveBeenCalled();
     expect(deviceFlow).not.toHaveBeenCalled();
   });
+  it('auto scope refusal completes local Bot OAuth and the retry uses that token without another platform request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const poll = vi.fn().mockResolvedValue({ status: 'pending' });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
+      scopes: [required, 'offline_access'], expiresIn: 600, poll,
+      flow: 'authorization_code', state: 'c'.repeat(64),
+    });
+    installFakeTool();
+    writeFileSync(binding.realBinary, '#!/usr/bin/env node\n' + fakeLarkHelpScript()
+      + `if (process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN === 'platform-user-token') { process.stderr.write(JSON.stringify({ code: 99991679, error: { missing_scopes: [${JSON.stringify(required)}] } }) + '\\n'); process.exit(1); }\n`
+      + 'process.stdout.write([process.env.LARKSUITE_CLI_APP_ID,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].join("|"));\n');
+    const first = await runTool(['docs', '+fetch', '--as=user'], ipc!.port);
+    expect(first.code).toBe(1);
+    expect(first.err).toContain('99991679');
+    expect(first.err).toContain(required);
+    expect(grants).toHaveLength(1);
+
+    session.session.rootMessageId = 'om_root';
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(200);
+    const issued = await response.json() as any;
+    expect(issued).toMatchObject({ ok: true, delivery: 'inline', scopes: [required, 'offline_access'] });
+    expect(typeof issued.requestId).toBe('string');
+    expect(issued.requestId.length).toBeGreaterThan(0);
+    expect(issued.authUrl).toBeUndefined();
+    expect(issued.message).toContain(required);
+    const card = vi.mocked(larkClient.replyMessage).mock.calls.at(-1)?.[2] as string;
+    expect(card).toContain('local-fallback');
+    expect(card).toContain(required);
+    expect(card).toContain('当前 Bot 自有应用');
+    expect(deviceFlow.mock.calls[0]?.slice(0, 5)).toEqual(['cli_bound', 'bound-secret', 'feishu', [required], 'ou_sender']);
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+
+    poll.mockResolvedValue({ status: 'ready', token: 'local-scoped-token' });
+    const completed = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-status`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ requestId: issued.requestId }),
+    });
+    expect(await completed.json()).toMatchObject({ ok: true, status: 'ready' });
+
+    // requestUserAuthorization persists this grant in production. Model the
+    // completed store at its existing seam, then exercise the real CLI retry.
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-scoped-token');
+    const retry = await runTool(['docs', '+fetch', '--as=user'], ipc!.port);
+    expect(retry.code, retry.err).toBe(0);
+    expect(retry.out).toBe('cli_bound|local-scoped-token|docs +fetch --as user');
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(grants).toHaveLength(1);
+  });
+
+  it('an auto mixed-tool scope refusal continues ByteCloud without scopes and issues local Lark OAuth', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'] }),
+    } } as any);
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', deduped: false, requestId: 'cr_byted' });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-fallback',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    session.session.rootMessageId = 'om_root';
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(200);
+    expect(platformRequest.mock.calls.map(call => call[0])).toMatchObject([
+      { tools: ['lark-cli', 'bytedcli'], scopes: [required] },
+      { tools: ['bytedcli'] },
+    ]);
+    expect(platformRequest.mock.calls[1][0].scopes).toBeUndefined();
+    expect((await response.json() as any).message).toContain(required);
+  });
+
+  it('explicit platform reports disabled scopes and never falls back to the local Bot app', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(bots.getBot).mockReturnValue({ config: platformBot('platform') } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'platform_scope_not_enabled', notEnabledScopes: [required] });
+    expect(body.message).toContain('auto / local');
+    expect(deviceFlow).not.toHaveBeenCalled();
+
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue('local-token-that-must-not-be-used');
+    expect(await (await request('user')).json()).toMatchObject({ appId: 'cli_platform', credential: 'platform-user-token' });
+    expect(grants).toHaveLength(1);
+  });
+
+  it('auto names the disabled scopes when the Bot has no local OAuth authority', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    vi.mocked(bots.getBot).mockReturnValue({ config: { ...platformBot(), larkAppSecret: '' } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'local_oauth_unavailable', notEnabledScopes: [required] });
+    expect(body.message).toContain(required);
+    expect(deviceFlow).not.toHaveBeenCalled();
+  });
+
+  it('local mode never asks the platform for a scoped authorization', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: platformBot('local') } as any);
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-only',
+      scopes: ['im:chat:read'], expiresIn: 600, poll: vi.fn(),
+    });
+    session.session.rootMessageId = 'om_root';
+    expect((await scopedAuthRequest(['im:chat:read'])).status).toBe(200);
+    expect(platformRequest).not.toHaveBeenCalled();
+    expect(deviceFlow).toHaveBeenCalledTimes(1);
+  });
+
+  it('a transient platform failure does not enter the local scope fallback', async () => {
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const response = await scopedAuthRequest(['im:chat:read']);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'platform_authorization_required' });
+    expect(deviceFlow).not.toHaveBeenCalled();
+  });
+
+  it('an unattended auto scope refusal privately delivers the local Bot OAuth entry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest.mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-unattended',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'unattended_turn' });
+    expect(body.message).toContain(required);
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('local-unattended');
+    expect(dm.mock.calls[0][2]).not.toContain('platform.example.test/credentials');
+  });
+
+  it('an unattended mixed-tool follow-up failure is visible beside the local Lark entry', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto' }),
+    } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=local-unattended-mixed',
+      scopes: [required], expiresIn: 600, poll: vi.fn(),
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    const body = await response.json() as any;
+    expect(body).toMatchObject({ ok: false, error: 'unattended_turn' });
+    expect(body.message).toContain('bytedcli');
+    expect(platformRequest).toHaveBeenCalledTimes(2);
+    expect(platformRequest.mock.calls[1][0]).toMatchObject({ tools: ['bytedcli'] });
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('local-unattended-mixed');
+    expect(dm.mock.calls[0][2]).toContain('bytecloud');
+    expect(dm.mock.calls[0][2]).toContain('https://platform.example.test/credentials');
+  });
+
+  it('local Lark readiness does not hide an unattended mixed-tool follow-up failure', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    session.chatType = 'group';
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    __resetUnattendedNoticesForTest();
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto' }),
+    } } as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({ state: 'ready', grantedScopes: [required], missingScopes: [] });
+    platformRequest
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: false, reason: 'failed', detail: 'http 503 store_unavailable', writeOutcomeUnknown: true });
+    const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const response = await scopedAuthRequest([required]);
+    expect(response.status).toBe(409);
+    expect((await response.json() as any).message).toContain('bytedcli');
+    expect(deviceFlow).not.toHaveBeenCalled();
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0][2]).toContain('bytecloud');
+    expect(dm.mock.calls[0][2]).toContain('https://platform.example.test/credentials');
+    expect(dm.mock.calls[0][2]).not.toContain('local-unattended');
+  });
+
   it('auth request on a platform without the endpoint DMs the incremental credentials page', async () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
@@ -1650,8 +1868,9 @@ describe('unattended lark-cli turn on a platform-bound host', () => {
     expect(await (await ask()).json()).toMatchObject({ error: 'unattended_turn' });
     expect(platformRequest).toHaveBeenCalledTimes(2);
     for (const [req] of platformRequest.mock.calls) {
-      expect(req).toEqual({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], scopes: ['im:chat:read'] });
+      expect(req).toMatchObject({ unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], scopes: ['im:chat:read'] });
     }
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({ sessionId: 'tool-session', turnId: 'trg_abc12345' });
     expect(dm).not.toHaveBeenCalled();
   });
 });

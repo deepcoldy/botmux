@@ -54,13 +54,14 @@ function authorization(state = STATE, loopback = false): UserAuthorizationReques
   };
 }
 
-async function deliver(auth = authorization(), restart?: () => Promise<UserAuthorizationRequest>) {
+async function deliver(auth = authorization(), restart?: () => Promise<UserAuthorizationRequest>, notice?: string) {
   const replyCard = vi.fn(async () => 'om_card');
   const replyText = vi.fn(async () => 'om_text');
   const result = await deliverUserAuthorizationCard({
     appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
     authorization: auth, replyText, replyCard,
     ...(restart ? { restart } : {}),
+    ...(notice ? { notice } : {}),
   });
   expect(result).toMatchObject({ delivery: 'inline', messageId: 'om_card' });
   return { replyCard, replyText };
@@ -205,6 +206,28 @@ describe('user authorization Card 2.0', () => {
     const retried = await handleUserAuthorizationCardAction(action(USER_OAUTH_RESTART_ACTION), APP);
     expect(restart).toHaveBeenCalledOnce();
     expect(JSON.stringify(retried.card.data)).toContain(NEXT_STATE);
+    expect(JSON.stringify(retried.card.data)).not.toContain('invalid_grant');
+  });
+
+  it('keeps a scope-fallback notice through callback failure and card restart', async () => {
+    const auth = authorization(STATE, true);
+    const replacement = authorization(NEXT_STATE, true);
+    const restart = vi.fn(async () => replacement);
+    const notice = '平台未开通所需 scope，本次改用当前 Bot 自有应用授权。';
+    vi.mocked(handleCallbackUrlDetailed).mockResolvedValue({ message: '❌ 授权失败：invalid_grant' });
+    const { replyCard } = await deliver(auth, restart, notice);
+    expect(replyCard.mock.calls[0]?.[0]).toContain(notice);
+
+    const failed = await handleUserAuthorizationCardAction(action(USER_OAUTH_SUBMIT_ACTION, STATE, USER, {
+      oauth_callback_url: `http://127.0.0.1:9768/callback?code=bad&state=${STATE}`,
+    }), APP);
+    expect(JSON.stringify(failed.card.data)).toContain(notice);
+    expect(JSON.stringify(failed.card.data)).toContain(USER_OAUTH_RESTART_ACTION);
+
+    const retried = await handleUserAuthorizationCardAction(action(USER_OAUTH_RESTART_ACTION), APP);
+    expect(restart).toHaveBeenCalledOnce();
+    expect(JSON.stringify(retried.card.data)).toContain(NEXT_STATE);
+    expect(JSON.stringify(retried.card.data)).toContain(notice);
     expect(JSON.stringify(retried.card.data)).not.toContain('invalid_grant');
   });
 

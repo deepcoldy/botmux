@@ -78,6 +78,8 @@ export function buildUserAuthorizationCard(input: {
   openId: string;
   authorization: UserAuthorizationRequest;
   locale?: Locale;
+  /** Why this local Bot-app authorization is being used after a platform refusal. */
+  notice?: string;
   terminal?: Terminal;
   error?: string;
   canRetry?: boolean;
@@ -91,6 +93,7 @@ export function buildUserAuthorizationCard(input: {
   const elements: unknown[] = [
     { tag: 'markdown', content: `${L.purpose(input.botName)}\n\n**${L.scopes}：**\n${input.authorization.scopes.map(scope => `- ${scopeLabel(scope, input.locale)}\n  \`${scope}\``).join('\n')}` },
   ];
+  if (input.notice) elements.push({ tag: 'markdown', content: `<font color='grey'>${input.notice}</font>` });
   if (terminal?.kind === 'success') {
     elements.push({ tag: 'markdown', content: `**${L.done}**\n${L.doneDetail}` });
     if (terminal.detail) elements.push({ tag: 'markdown', content: terminal.detail });
@@ -135,6 +138,7 @@ interface CardRecord {
   botName: string;
   openId: string;
   locale?: Locale;
+  notice?: string;
   authorization: UserAuthorizationRequest;
   delivery: AuthLinkDelivery;
   messageId: string;
@@ -153,6 +157,7 @@ const cards = new Map<string, CardRecord>();
 function cardJson(record: CardRecord): string {
   return JSON.stringify(buildUserAuthorizationCard({
     appId: record.appId, botName: record.botName, openId: record.openId, locale: record.locale,
+    ...(record.notice ? { notice: record.notice } : {}),
     authorization: record.authorization, ...(record.terminal ? { terminal: record.terminal } : {}),
     ...(record.error ? { error: record.error } : {}), canRetry: !!record.restart,
   }));
@@ -217,6 +222,7 @@ export interface DeliverUserAuthorizationCardInput {
   botName: string;
   openId: string;
   locale?: Locale;
+  notice?: string;
   privateChat: boolean;
   authorization: UserAuthorizationRequest;
   chatId?: string;
@@ -233,12 +239,14 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
 }> {
   const record: CardRecord = {
     appId: input.appId, botName: input.botName, openId: input.openId, ...(input.locale ? { locale: input.locale } : {}),
+    ...(input.notice ? { notice: input.notice } : {}),
     authorization: input.authorization, delivery: input.privateChat ? 'inline' : 'dm', messageId: '',
     ...(input.chatId ? { chatId: input.chatId } : {}), ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
     ...(input.restart ? { restart: input.restart } : {}),
   };
   const card = cardJson(record);
   const fallbackText = [
+    ...(input.notice ? [input.notice] : []),
     TEXT[input.locale === 'en' ? 'en' : 'zh'].title,
     input.authorization.authUrl,
     `${TEXT[input.locale === 'en' ? 'en' : 'zh'].scopes}: ${input.authorization.scopes.join(' ')}`,
