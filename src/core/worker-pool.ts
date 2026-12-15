@@ -12525,7 +12525,11 @@ export function latestModelForRespawn(
   return model ?? null;
 }
 
-export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: string): {
+export function latestPinEffortForRespawn(
+  ds: DaemonSession,
+  launchModel?: string,
+  opts?: { deferAntigravityReassertClear?: boolean },
+): {
   reasoningEffort?: import('../services/codex-reasoning-effort.js').CodexReasoningEffort | null;
   qoderReasoningEffort?: QoderReasoningEffort | null;
   reasoningEffortOptional?: boolean;
@@ -12558,7 +12562,9 @@ export function latestPinEffortForRespawn(ds: DaemonSession, launchModel?: strin
     const reassertClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true
       && !antigravityEffortRejected;
     if (antigravityEffortRejected) ds.antigravityEffortClearedForRespawn = true;
-    else if (reassertClearedAntigravityEffort) ds.antigravityEffortClearedForRespawn = false;
+    else if (reassertClearedAntigravityEffort && !opts?.deferAntigravityReassertClear) {
+      ds.antigravityEffortClearedForRespawn = false;
+    }
     if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)
       && !(qoder && ds.session.qoderEffortIntent) && !antigravityEffortRejected
       && !reassertClearedAntigravityEffort) return {};
@@ -13240,7 +13246,9 @@ export function requestSessionRestart(
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
         const model = opts.topicEffort?.model ?? latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
-        const pinEffort = latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined);
+        const hadClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true;
+        const pinEffort = latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
+        const reassertedAntigravityEffort = hadClearedAntigravityEffort && pinEffort.reasoningEffort !== undefined && pinEffort.reasoningEffort !== null;
         const codexModelPinApply = applyPin && model
           ? { model, ...pinEffort, setAt: applyPin.setAt } : null;
         const nextStatuslineLaunchGen = !opts.topicEffort ? randomUUID() : undefined;
@@ -13352,6 +13360,9 @@ export function requestSessionRestart(
             // send failure must not advance the generation (else stale quota/
             // statusline filtering hides the old CLI).
             if (nextStatuslineLaunchGen) speculateStatuslineLaunchGen(ds, nextStatuslineLaunchGen);
+            if (!opts.topicEffort && reassertedAntigravityEffort) {
+              ds.antigravityEffortClearedForRespawn = false;
+            }
           };
           // Order behind any init still queued in the standalone IPC-bootstrap
           // FIFO. Without this a restart could overtake the fork init, reach the
