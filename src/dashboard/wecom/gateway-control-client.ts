@@ -2,6 +2,7 @@ import { createDaemonClient } from '../daemon-internal-client.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
   type WecomControlResult,
+  type WecomOnboardingTipsRequest,
   type WecomSessionControlRequest,
 } from '../../im/wecom/contract/gateway-control.js';
 
@@ -11,14 +12,29 @@ import {
  * published in its runtime record; `secret` overrides the key in tests.
  */
 
+function gatewayClient(port: number, secret?: string) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('invalid_control_port');
+  }
+  return createDaemonClient({ dashboardUrl: `http://127.0.0.1:${port}`, appId: 'wecom-host-control', secret });
+}
+
 export async function requestWecomSessionControl(input: WecomSessionControlRequest & {
   port: number;
 }, secret?: string): Promise<WecomControlResult> {
-  if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) {
-    throw new Error('invalid_control_port');
-  }
-  const client = createDaemonClient({ dashboardUrl: `http://127.0.0.1:${input.port}`, appId: 'wecom-host-control', secret, timeoutMs: 30000 });
-  const { port: _port, ...body } = input;
-  const response = await client.request({ method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.sessionControl, body });
+  const { port, ...body } = input;
+  const response = await gatewayClient(port, secret).request({
+    method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.sessionControl, body, timeoutMs: 30000,
+  });
   return response.body as WecomControlResult;
+}
+
+export async function requestWecomOnboardingTips(input: WecomOnboardingTipsRequest & {
+  port: number;
+}, secret?: string): Promise<boolean> {
+  const { port, ...body } = input;
+  const response = await gatewayClient(port, secret).request({
+    method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.onboardingTips, body, retries: 0,
+  });
+  return response.status === 200 && (response.body as { ok?: boolean })?.ok === true;
 }

@@ -7,6 +7,16 @@ import { wecomPromptLine } from './prompt-lines.js';
 
 export type WecomProgress = CoreOnlyProgress;
 
+export const WECOM_ONBOARDING_TIPS = [
+  '🎉 **企业微信机器人已成功接入 Botmux！**',
+  '**1. 机器人名称**\n请将企微机器人名称与 Botmux 显示名设为一致，避免本机机器人重名。',
+  '**2. 机器人互相 @**\n仅支持同一台机器上互信的企微机器人。请在双方的「权限与安全 → 授权与额度」中开启「bot@bot 群内互 @」。',
+  '**3. 多人使用权限**\n多人协作时，建议先核对企微共享的应用权限，再将「可使用成员」设为「全公司」，由 Botmux 单独控制谁能使用机器人。',
+  '企微工作台 → 智能机器人 → 管理 → 选择机器人 → 编辑 → 使用方式 → 多人使用 → 可使用成员',
+  '在目标群发送 `@机器人 /grant` 开放本群对话，发送 `@机器人 /revoke` 关闭本群授权。',
+  '💡 私聊发送 `/help` 查看更多命令。',
+].join('\n\n');
+
 export function renderWecomProgress(progress: WecomProgress, policy: WecomMessageConfig): string {
   const goal = policy.goalStatusCard && progress.goal
     ? `目标：${progress.goal.objective}\n状态：${progress.goal.status} · CLI 累计 ${progress.goal.timeUsedSeconds} 秒`

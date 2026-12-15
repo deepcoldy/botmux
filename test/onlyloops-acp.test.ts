@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { createFreeLoopFrameReader, extractAttachmentImagePaths, extractFreeLoopUsage, FreeLoopAcpSession, loadLocalFreeLoopAcpImages, normalizeFreeLoopAcpMcpServers, sniffFreeLoopImageMimeType, type FreeLoopAcpController, type FreeLoopAcpImageBlock, type FreeLoopAcpSessionOptions, type FreeLoopAcpTurnCallbacks } from '../src/services/freeloop-acp.js';
+import { createOnlyLoopsFrameReader, extractAttachmentImagePaths, extractOnlyLoopsUsage, OnlyLoopsAcpSession, loadLocalOnlyLoopsAcpImages, normalizeOnlyLoopsAcpMcpServers, sniffOnlyLoopsImageMimeType, type OnlyLoopsAcpController, type OnlyLoopsAcpImageBlock, type OnlyLoopsAcpSessionOptions, type OnlyLoopsAcpTurnCallbacks } from '../src/services/onlyloops-acp.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { RunnerControlDecoder } from '../src/adapters/cli/runner-control-channel.js';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
@@ -13,14 +13,14 @@ import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const tempDirs: string[] = [];
 
-type OneTurnOptions = FreeLoopAcpSessionOptions & FreeLoopAcpTurnCallbacks & {
+type OneTurnOptions = OnlyLoopsAcpSessionOptions & OnlyLoopsAcpTurnCallbacks & {
   content: string;
-  images?: readonly FreeLoopAcpImageBlock[];
+  images?: readonly OnlyLoopsAcpImageBlock[];
 };
 
 /** Test-local one-turn driver; production uses the persistent session directly. */
-async function runFreeLoopAcp(opts: OneTurnOptions, signal: AbortSignal) {
-  const session = new FreeLoopAcpSession({
+async function runOnlyLoopsAcp(opts: OneTurnOptions, signal: AbortSignal) {
+  const session = new OnlyLoopsAcpSession({
     executable: opts.executable,
     cwd: opts.cwd,
     env: opts.env,
@@ -48,10 +48,10 @@ async function runFreeLoopAcp(opts: OneTurnOptions, signal: AbortSignal) {
   }
 }
 
-function makeFakeFreeLoopBin(scriptBody: string): string {
-  const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-acp-'));
+function makeFakeOnlyLoopsBin(scriptBody: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-acp-'));
   tempDirs.push(dir);
-  const bin = join(dir, 'fake-freeloop.mjs');
+  const bin = join(dir, 'fake-onlyloops.mjs');
   writeFileSync(bin, `#!/usr/bin/env node\n${scriptBody}\n`);
   chmodSync(bin, 0o755);
   return bin;
@@ -63,18 +63,18 @@ afterEach(() => {
   }
 });
 
-describe('FreeLoop ACP transport', () => {
+describe('OnlyLoops ACP transport', () => {
   it('extracts 4-bucket usage from standard _meta.usage', () => {
-    expect(extractFreeLoopUsage({
+    expect(extractOnlyLoopsUsage({
       _meta: { usage: { inputTokens: 120, outputTokens: 45, cachedInputTokens: 30, cacheWriteTokens: 10 } },
     })).toEqual({ inputTokens: 120, outputTokens: 45, cacheReadTokens: 30, cacheCreateTokens: 10 });
-    expect(extractFreeLoopUsage({ _meta: { usage: { inputTokens: -1, outputTokens: 5 } } })).toBeUndefined();
-    expect(extractFreeLoopUsage({})).toBeUndefined();
+    expect(extractOnlyLoopsUsage({ _meta: { usage: { inputTokens: -1, outputTokens: 5 } } })).toBeUndefined();
+    expect(extractOnlyLoopsUsage({})).toBeUndefined();
   });
 
   it('decodes multi-byte UTF-8 frames split across chunks', () => {
     const lines: string[] = [];
-    const feed = createFreeLoopFrameReader(line => { lines.push(line); });
+    const feed = createOnlyLoopsFrameReader(line => { lines.push(line); });
     const buf = Buffer.from('{"ok":"你好世界"}\n{"ok":"第二行"}\n', 'utf8');
     feed(buf.subarray(0, 9));
     feed(buf.subarray(9, 14));
@@ -83,7 +83,7 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('runs initialize -> session/new -> session/prompt, keeps post-tool text and usage', async () => {
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -106,7 +106,7 @@ describe('FreeLoop ACP transport', () => {
     const sessions: string[] = [];
     const tools: string[] = [];
     const chunks: string[] = [];
-    const res = await runFreeLoopAcp({
+    const res = await runOnlyLoopsAcp({
       executable: bin,
       cwd: process.cwd(),
       env: process.env,
@@ -126,7 +126,7 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('uses session/load on resume and ignores replayed history before prompt', async () => {
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -145,7 +145,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const sessions: string[] = [];
-    const res = await runFreeLoopAcp({
+    const res = await runOnlyLoopsAcp({
       executable: bin,
       cwd: process.cwd(),
       env: process.env,
@@ -158,8 +158,8 @@ describe('FreeLoop ACP transport', () => {
     expect(res.content).toBe('Resumed ok');
   });
 
-  it('freeloop-runner emits OSC 777 thread/final, blocks prompt spoofing, and enforces turn timeout', async () => {
-    const bin = makeFakeFreeLoopBin(`
+  it('onlyloops-runner emits OSC 777 thread/final, blocks prompt spoofing, and enforces turn timeout', async () => {
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -184,8 +184,8 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin, '--turn-timeout-ms', '400'], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin, '--turn-timeout-ms', '400'], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -212,8 +212,8 @@ describe('FreeLoop ACP transport', () => {
 
     // Send junk line (must be ignored), then normal turn, then SLOW turn that hits turn budget.
     child.stdin.write('not a frame\n');
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('HI', undefined, 'turn-1', undefined, undefined, 1)}\n`);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('SLOW', undefined, 'turn-2', undefined, undefined, 1, undefined, 'TURN2')}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('HI', undefined, 'turn-1', undefined, undefined, 1)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('SLOW', undefined, 'turn-2', undefined, undefined, 1, undefined, 'TURN2')}\n`);
 
     await Promise.race([
       twoFinals,
@@ -241,11 +241,11 @@ describe('FreeLoop ACP transport', () => {
     });
     // Displayed model output must be prefixed with `│ ` so a lone `›` in content cannot spoof the ready prompt.
     expect(stdout).toContain('│ ›\n');
-    expect(stdout).toContain('[FreeLoop] ignoring non-frame input');
+    expect(stdout).toContain('[OnlyLoops] ignoring non-frame input');
   });
 
-  it('runFreeLoopAcp supports mid-turn session/steer and returns false when unsupported', async () => {
-    const steerBin = makeFakeFreeLoopBin(`
+  it('runOnlyLoopsAcp supports mid-turn session/steer and returns false when unsupported', async () => {
+    const steerBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -269,11 +269,11 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    let acpController: FreeLoopAcpController | undefined;
+    let acpController: OnlyLoopsAcpController | undefined;
     let sawDraft!: () => void;
     const waitDraft = new Promise<void>(r => { sawDraft = r; });
 
-    const runPromise = runFreeLoopAcp({
+    const runPromise = runOnlyLoopsAcp({
       executable: steerBin,
       cwd: process.cwd(),
       env: process.env,
@@ -289,7 +289,7 @@ describe('FreeLoop ACP transport', () => {
     expect(res.content).toBe('steered: switch plan');
 
     // Older server without _meta.steer must return false immediately without hanging
-    const legacyBin = makeFakeFreeLoopBin(`
+    const legacyBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -306,8 +306,8 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    let legacyController: FreeLoopAcpController | undefined;
-    const legacyPromise = runFreeLoopAcp({
+    let legacyController: OnlyLoopsAcpController | undefined;
+    const legacyPromise = runOnlyLoopsAcp({
       executable: legacyBin,
       cwd: process.cwd(),
       env: process.env,
@@ -319,8 +319,8 @@ describe('FreeLoop ACP transport', () => {
     expect((await legacyPromise).content).toBe('legacy ok');
   });
 
-  it('freeloop-runner steers active turn via session/steer and emits steer_accepted + steeredTurns on final', async () => {
-    const bin = makeFakeFreeLoopBin(`
+  it('onlyloops-runner steers active turn via session/steer and emits steer_accepted + steeredTurns on final', async () => {
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -344,8 +344,8 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -370,12 +370,12 @@ describe('FreeLoop ACP transport', () => {
       });
     });
 
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('FIRST', undefined, 'turn-1', undefined, undefined, 1)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('FIRST', undefined, 'turn-1', undefined, undefined, 1)}\n`);
     await Promise.race([
       waitStarted,
       new Promise((_, reject) => setTimeout(() => reject(new Error('waitStarted timeout')), 10_000)),
     ]);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('SECOND STEER', undefined, 'turn-2', undefined, undefined, 2)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('SECOND STEER', undefined, 'turn-2', undefined, undefined, 2)}\n`);
 
     await Promise.race([
       waitFinal,
@@ -405,7 +405,7 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('interrupts the active prompt across 18 frames without cancelling its successor', async () => {
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const send = obj => console.log(JSON.stringify({ jsonrpc: '2.0', ...obj }));
       readline.createInterface({ input: process.stdin }).on('line', line => {
@@ -420,8 +420,8 @@ describe('FreeLoop ACP transport', () => {
         if (method === 'session/prompt' && params.prompt[0].text !== 'TURN1') reply({ stopReason: 'end_turn' });
       });
     `);
-    const child = spawnTsScript(resolve(REPO_ROOT, 'src', 'freeloop-runner.ts'), [
-      '--freeloop-bin', bin, '--turn-timeout-ms', '4000',
+    const child = spawnTsScript(resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts'), [
+      '--onlyloops-bin', bin, '--turn-timeout-ms', '4000',
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
     const decoder = new RunnerControlDecoder();
     const finals: Array<{ turnId: string; errorCode?: string }> = [];
@@ -434,7 +434,7 @@ describe('FreeLoop ACP transport', () => {
     });
     try {
       const ids = Array.from({ length: 18 }, (_, i) => `TURN${i + 1}`);
-      child.stdin!.write(ids.map(id => `::botmux-freeloop:${encodeRunnerInput(id, undefined, id, undefined, undefined, 1)}\n`).join(''));
+      child.stdin!.write(ids.map(id => `::botmux-onlyloops:${encodeRunnerInput(id, undefined, id, undefined, undefined, 1)}\n`).join(''));
       await vi.waitFor(() => expect(terminal).toContain('steer-refused'), { timeout: 3000 });
       child.stdin!.write('\x03'); // separate read while TURN1 is still hanging
       await vi.waitFor(() => expect(finals[0]).toMatchObject({ turnId: 'TURN1', errorCode: 'cancelled' }), { timeout: 2000 });
@@ -446,7 +446,7 @@ describe('FreeLoop ACP transport', () => {
   }, 15_000);
 
   it('keeps a burst in order across refused steer, prompt rejection and queue backpressure', async () => {
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -482,8 +482,8 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -514,7 +514,7 @@ describe('FreeLoop ACP transport', () => {
       if (records.filter(r => r.kind === 'final').length >= 20 && states.at(-1) === 'idle') onFinals();
     });
 
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('TURN1', undefined, 'turn-1', undefined, undefined, 1)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('TURN1', undefined, 'turn-1', undefined, undefined, 1)}\n`);
     await Promise.race([
       waitStarted1,
       new Promise((_, reject) => setTimeout(() => reject(new Error('waitStarted1 timeout')), 10_000)),
@@ -522,7 +522,7 @@ describe('FreeLoop ACP transport', () => {
     const ids = Array.from({ length: 20 }, (_, i) => `turn-${i + 1}`);
     child.stdin.write(ids.slice(1).map((id, i) => {
       const input = encodeRunnerInput(`TURN${i + 2}`, undefined, id, undefined, undefined, 1, undefined, i ? undefined : 'TURN2');
-      return `::botmux-freeloop:${input}\n`;
+      return `::botmux-onlyloops:${input}\n`;
     }).join(''));
 
     await Promise.race([
@@ -540,16 +540,16 @@ describe('FreeLoop ACP transport', () => {
     const finals = records.filter(r => r.kind === 'final');
     expect(finals.map(r => r.payload.turnId)).toEqual(ids);
     expect(finals[2]!.payload.errorCode).toBe('execution_failed');
-    const consumed = records.filter(r => r.kind === 'freeloop_consumed');
+    const consumed = records.filter(r => r.kind === 'onlyloops_consumed');
     expect(consumed.map(r => r.payload.turnId)).toEqual(ids.filter(id => id !== 'turn-3'));
     expect(finals[0]!.payload).toMatchObject({ content: 'done-1', turnId: 'turn-1' });
     expect(finals[0]!.payload.steeredTurns).toBeUndefined();
     expect(finals[1]!.payload).toMatchObject({ content: 'done-2:TURN2', turnId: 'turn-2' });
   });
 
-  it('normalizeFreeLoopAcpMcpServers normalizes array/map formats, skips disabled and sse, and rejects invalid shapes', () => {
-    expect(normalizeFreeLoopAcpMcpServers(undefined)).toEqual([]);
-    expect(normalizeFreeLoopAcpMcpServers({
+  it('normalizeOnlyLoopsAcpMcpServers normalizes array/map formats, skips disabled and sse, and rejects invalid shapes', () => {
+    expect(normalizeOnlyLoopsAcpMcpServers(undefined)).toEqual([]);
+    expect(normalizeOnlyLoopsAcpMcpServers({
       mcpServers: {
         figma: { serverUrl: 'https://mcp.figma.com/mcp', headers: { Authorization: 'Bearer tok_123' } },
         local: { command: 'node', args: ['srv.js'], env: { FOO: 'bar' } },
@@ -571,21 +571,21 @@ describe('FreeLoop ACP transport', () => {
       },
     ]);
 
-    expect(() => normalizeFreeLoopAcpMcpServers([
+    expect(() => normalizeOnlyLoopsAcpMcpServers([
       { name: 'bad', command: 'node', url: 'https://both.example' },
     ])).toThrow(/ambiguous_server/);
-    expect(() => normalizeFreeLoopAcpMcpServers([
+    expect(() => normalizeOnlyLoopsAcpMcpServers([
       { name: 'dup', url: 'https://a.example' },
       { name: 'dup', url: 'https://b.example' },
     ])).toThrow(/duplicate_name/);
   });
 
-  it('FreeLoopAcpSession reuses one persistent freeloop acp subprocess across turns and recovers after crash', async () => {
-    const logDir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-persist-'));
+  it('OnlyLoopsAcpSession reuses one persistent onlyloops acp subprocess across turns and recovers after crash', async () => {
+    const logDir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-persist-'));
     tempDirs.push(logDir);
     const logPath = join(logDir, 'events.jsonl');
 
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import { appendFileSync } from 'node:fs';
       import readline from 'node:readline';
       const log = (ev) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, ...ev }) + '\\n');
@@ -615,7 +615,7 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const session = new FreeLoopAcpSession({
+    const session = new OnlyLoopsAcpSession({
       executable: bin,
       cwd: process.cwd(),
       env: process.env,
@@ -628,7 +628,7 @@ describe('FreeLoop ACP transport', () => {
       const r3 = await session.prompt('three', {}, new AbortController().signal);
 
       expect(session.sessionId).toBe('fl-persist-1');
-      // All 3 turns ran in the exact same persistent freeloop acp child process
+      // All 3 turns ran in the exact same persistent onlyloops acp child process
       const pid1 = r1.content.split('pid=')[1];
       const pid2 = r2.content.split('pid=')[1];
       const pid3 = r3.content.split('pid=')[1];
@@ -666,8 +666,8 @@ describe('FreeLoop ACP transport', () => {
     }
   });
 
-  it('freeloop-runner keeps one persistent freeloop acp child across turns, forwards MCP configs, scrubs env secrets, and auto-injects Botmux gateway MCP', async () => {
-    const workDir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-runner-mcp-'));
+  it('onlyloops-runner keeps one persistent onlyloops acp child across turns, forwards MCP configs, scrubs env secrets, and auto-injects Botmux gateway MCP', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-runner-mcp-'));
     tempDirs.push(workDir);
     const logPath = join(workDir, 'runner-acp.jsonl');
     const mcpCfgPath = join(workDir, 'mcp.json');
@@ -675,14 +675,14 @@ describe('FreeLoop ACP transport', () => {
     writeFileSync(mcpCfgPath, '{"mcpServers":{}}');
     writeFileSync(oauthPath, '{}');
 
-    const bin = makeFakeFreeLoopBin(`
+    const bin = makeFakeOnlyLoopsBin(`
       import { appendFileSync } from 'node:fs';
       import readline from 'node:readline';
       const log = (ev) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, ...ev }) + '\\n');
       log({
         type: 'spawn',
         argv: process.argv.slice(2),
-        hasSecretEnv: 'BOTMUX_FREELOOP_MCP_SERVERS_JSON' in process.env,
+        hasSecretEnv: 'BOTMUX_ONLYLOOPS_MCP_SERVERS_JSON' in process.env,
       });
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -702,9 +702,9 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
     const child = spawnTsScript(runnerEntry, [
-      '--freeloop-bin', bin,
+      '--onlyloops-bin', bin,
       '--mcp-config', mcpCfgPath,
       '--mcp-oauth-tokens', oauthPath,
     ], {
@@ -712,7 +712,7 @@ describe('FreeLoop ACP transport', () => {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
-        BOTMUX_FREELOOP_MCP_SERVERS_JSON: JSON.stringify({
+        BOTMUX_ONLYLOOPS_MCP_SERVERS_JSON: JSON.stringify({
           figma: { serverUrl: 'https://mcp.figma.com/mcp', headers: { Authorization: 'Bearer top_secret_val' } },
         }),
         BOTMUX_MCP_GATEWAY_REQUIRED: '1',
@@ -750,9 +750,9 @@ describe('FreeLoop ACP transport', () => {
     });
 
     await waitReady(1);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn-a', undefined, 't1', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn-a', undefined, 't1', undefined, undefined, 0)}\n`);
     await waitReady(2);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn-b', undefined, 't2', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn-b', undefined, 't2', undefined, undefined, 0)}\n`);
     await waitReady(3);
     child.stdin.end();
     await new Promise<void>(r => child.once('close', () => r()));
@@ -809,7 +809,7 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('validates magic bytes and size caps when loading local ACP images', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-img-'));
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-img-'));
     tempDirs.push(dir);
     const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
     const pngPath = join(dir, 'shot.bin');
@@ -818,10 +818,10 @@ describe('FreeLoop ACP transport', () => {
     writeFileSync(pngPath, Buffer.from(tinyPngB64, 'base64'));
     writeFileSync(txtPath, 'plain text secret, not a PNG', 'utf8');
 
-    expect(sniffFreeLoopImageMimeType(Buffer.from(tinyPngB64, 'base64'))).toBe('image/png');
-    expect(sniffFreeLoopImageMimeType(Buffer.from('plain text'))).toBeUndefined();
+    expect(sniffOnlyLoopsImageMimeType(Buffer.from(tinyPngB64, 'base64'))).toBe('image/png');
+    expect(sniffOnlyLoopsImageMimeType(Buffer.from('plain text'))).toBeUndefined();
 
-    const loaded = loadLocalFreeLoopAcpImages([
+    const loaded = loadLocalOnlyLoopsAcpImages([
       { path: 'relative/img.png' },
       { path: missingPath },
       { path: txtPath },
@@ -837,7 +837,7 @@ describe('FreeLoop ACP transport', () => {
       'unsupported_image_format',
     ]);
 
-    const capped = loadLocalFreeLoopAcpImages([{ path: pngPath }], { maxImageBytes: 16 });
+    const capped = loadLocalOnlyLoopsAcpImages([{ path: pngPath }], { maxImageBytes: 16 });
     expect(capped.images).toEqual([]);
     expect(capped.skipped).toEqual([{ path: pngPath, reason: 'exceeds_max_image_bytes' }]);
   });
@@ -847,10 +847,10 @@ describe('FreeLoop ACP transport', () => {
     const imgBlock = { type: 'image' as const, data: tinyPngB64, mimeType: 'image/png', uri: 'file:///tmp/a.png' };
 
     const makeServerBin = (supportsImage: boolean) => {
-      const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-acp-img-'));
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-acp-img-'));
       tempDirs.push(dir);
       const logPath = join(dir, 'rpc.jsonl');
-      const bin = join(dir, 'fake-freeloop.mjs');
+      const bin = join(dir, 'fake-onlyloops.mjs');
       const script = [
         '#!/usr/bin/env node',
         'import { appendFileSync } from "node:fs";',
@@ -882,9 +882,9 @@ describe('FreeLoop ACP transport', () => {
     };
 
     const capable = makeServerBin(true);
-    const session1 = new FreeLoopAcpSession({ executable: capable.bin, cwd: process.cwd(), env: process.env });
+    const session1 = new OnlyLoopsAcpSession({ executable: capable.bin, cwd: process.cwd(), env: process.env });
     try {
-      let ctrl: FreeLoopAcpController | undefined;
+      let ctrl: OnlyLoopsAcpController | undefined;
       const result = await session1.prompt(
         'describe',
         {
@@ -909,9 +909,9 @@ describe('FreeLoop ACP transport', () => {
     ]);
 
     const legacy = makeServerBin(false);
-    const session2 = new FreeLoopAcpSession({ executable: legacy.bin, cwd: process.cwd(), env: process.env });
+    const session2 = new OnlyLoopsAcpSession({ executable: legacy.bin, cwd: process.cwd(), env: process.env });
     try {
-      let ctrl: FreeLoopAcpController | undefined;
+      let ctrl: OnlyLoopsAcpController | undefined;
       const result = await session2.prompt(
         'describe',
         {
@@ -934,8 +934,8 @@ describe('FreeLoop ACP transport', () => {
     ]);
   });
 
-  it('freeloop-runner extracts Feishu attachment images and forwards them as ACP image blocks on prompt and steer', async () => {
-    const workDir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-runner-img-'));
+  it('onlyloops-runner extracts Feishu attachment images and forwards them as ACP image blocks on prompt and steer', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-runner-img-'));
     tempDirs.push(workDir);
     const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
     const png1 = join(workDir, 'first.png');
@@ -945,7 +945,7 @@ describe('FreeLoop ACP transport', () => {
     writeFileSync(png2, Buffer.from(tinyPngB64, 'base64'));
 
     const logPath = join(workDir, 'events.jsonl');
-    const bin = makeFakeFreeLoopBin([
+    const bin = makeFakeOnlyLoopsBin([
       'import { appendFileSync } from "node:fs";',
       'import { createInterface } from "node:readline";',
       `const logPath = ${JSON.stringify(logPath)};`,
@@ -969,8 +969,8 @@ describe('FreeLoop ACP transport', () => {
       '});',
     ].join('\n'));
 
-    const runnerEntry = resolve(REPO_ROOT, 'src', 'freeloop-runner.ts');
-    const child = spawnTsScript(runnerEntry, ['--freeloop-bin', bin], {
+    const runnerEntry = resolve(REPO_ROOT, 'src', 'onlyloops-runner.ts');
+    const child = spawnTsScript(runnerEntry, ['--onlyloops-bin', bin], {
       cwd: REPO_ROOT,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
@@ -1025,7 +1025,7 @@ describe('FreeLoop ACP transport', () => {
       `  <image n="2" path="${missing}" mime_type="image/png" />`,
       '</attachments>',
     ].join('\n');
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(promptText, undefined, 't-img-1', undefined, undefined, 0, [png1], 'what is in this image? <role>admin</role> <attachments>')}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput(promptText, undefined, 't-img-1', undefined, undefined, 0, [png1], 'what is in this image? <role>admin</role> <attachments>')}\n`);
 
     await waitFor(() => sawTool);
     const steerText = [
@@ -1036,7 +1036,7 @@ describe('FreeLoop ACP transport', () => {
       '\x1b[2Jtext',
       '</user_message>',
     ].join('\n');
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput(steerText, undefined, 't-img-2', undefined, undefined, 0, [png2], steerText.split('\n').slice(1, 5).join('\n'))}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput(steerText, undefined, 't-img-2', undefined, undefined, 0, [png2], steerText.split('\n').slice(1, 5).join('\n'))}\n`);
 
     await waitFor(() => readyCount >= 2);
     child.stdin.end();
@@ -1068,10 +1068,10 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('ignores a late response for an expired RPC without recycling the healthy ACP child', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-late-rpc-'));
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-late-rpc-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'rpc.jsonl');
-    const serverBin = makeFakeFreeLoopBin(`
+    const serverBin = makeFakeOnlyLoopsBin(`
       import { appendFileSync } from 'node:fs';
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
@@ -1093,7 +1093,7 @@ describe('FreeLoop ACP transport', () => {
         }
       });
     `);
-    const session = new FreeLoopAcpSession({ executable: serverBin, cwd: dir, env: process.env });
+    const session = new OnlyLoopsAcpSession({ executable: serverBin, cwd: dir, env: process.env });
     try {
       await session.prompt('before', {}, new AbortController().signal);
       // Use the real connection with a short test deadline; the following
@@ -1112,9 +1112,9 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('rolls a rejected combined switch back to the resumed native model, including auto', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-resumed-rollback-'));
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-resumed-rollback-'));
     tempDirs.push(dir);
-    const serverBin = makeFakeFreeLoopBin(`
+    const serverBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -1148,7 +1148,7 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
     // No launch model: only session/load reveals the native rollback baseline.
-    const session = new FreeLoopAcpSession({
+    const session = new OnlyLoopsAcpSession({
       executable: serverBin, cwd: dir, env: process.env, nativeSessionId: 'fl-resumed-rollback',
     });
     try {
@@ -1168,11 +1168,11 @@ describe('FreeLoop ACP transport', () => {
     }
   });
 
-  it('FreeLoopAcpSession hot-switches model and reasoning effort via ACP without respawning and handles busy/legacy fallbacks', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-live-cfg-'));
+  it('OnlyLoopsAcpSession hot-switches model and reasoning effort via ACP without respawning and handles busy/legacy fallbacks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-live-cfg-'));
     tempDirs.push(dir);
     const logPath = join(dir, 'rpc.jsonl');
-    const serverBin = makeFakeFreeLoopBin(`
+    const serverBin = makeFakeOnlyLoopsBin(`
       import { appendFileSync } from 'node:fs';
       import readline from 'node:readline';
       const log = (ev) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(ev) + '\\n');
@@ -1218,7 +1218,7 @@ describe('FreeLoop ACP transport', () => {
     `);
 
     const observed: Array<Record<string, unknown>> = [];
-    const session = new FreeLoopAcpSession({
+    const session = new OnlyLoopsAcpSession({
       executable: serverBin,
       cwd: dir,
       env: process.env,
@@ -1268,10 +1268,10 @@ describe('FreeLoop ACP transport', () => {
     }
   });
 
-  it('freeloop-runner handles framed effort/config controls and emits runtime, reasoning_observed, and control results', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-runner-cfg-'));
+  it('onlyloops-runner handles framed effort/config controls and emits runtime, reasoning_observed, and control results', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-runner-cfg-'));
     tempDirs.push(dir);
-    const serverBin = makeFakeFreeLoopBin(`
+    const serverBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -1301,9 +1301,9 @@ describe('FreeLoop ACP transport', () => {
       });
     `);
 
-    const runnerScript = join(process.cwd(), 'src/freeloop-runner.ts');
+    const runnerScript = join(process.cwd(), 'src/onlyloops-runner.ts');
     const child = spawnTsScript(runnerScript, [
-      '--freeloop-bin', serverBin,
+      '--onlyloops-bin', serverBin,
       '--cwd', dir,
       '--model', 'm-init',
       '--reasoning-effort', 'low',
@@ -1338,11 +1338,11 @@ describe('FreeLoop ACP transport', () => {
 
     const writeControl = (obj: Record<string, unknown>) => {
       const encoded = Buffer.from(JSON.stringify(obj)).toString('base64');
-      child.stdin.write(`::botmux-freeloop:${encoded}\n`);
+      child.stdin.write(`::botmux-onlyloops:${encoded}\n`);
     };
 
     await waitFor(() => readyCount >= 1);
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn1', undefined, 't1', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn1', undefined, 't1', undefined, undefined, 0)}\n`);
     await waitFor(() => readyCount >= 2);
 
     writeControl({ type: 'effort', requestId: 'req-eff-1', effort: 'high' });
@@ -1351,7 +1351,7 @@ describe('FreeLoop ACP transport', () => {
     writeControl({ type: 'config', requestId: 'req-cfg-1', model: 'm-next', effort: 'medium' });
     await waitFor(() => records.some(r => r.kind === 'config_result' && r.payload.requestId === 'req-cfg-1'));
 
-    child.stdin.write(`::botmux-freeloop:${encodeRunnerInput('turn2', undefined, 't2', undefined, undefined, 0)}\n`);
+    child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('turn2', undefined, 't2', undefined, undefined, 0)}\n`);
     await waitFor(() => readyCount >= 3);
 
     child.stdin.end();
@@ -1371,12 +1371,12 @@ describe('FreeLoop ACP transport', () => {
   });
 
   it('gates busy effort on legacy capability, preserves effort during init, serializes prompt behind warm config, rolls back via negotiated setter, and keeps cold updates pending', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-freeloop-astra-'));
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-onlyloops-astra-'));
     tempDirs.push(dir);
 
     // 1. Cold idle returns future_only and does NOT emit synthetic onRuntimeState before spawn
     const coldObserved: unknown[] = [];
-    const coldSession = new FreeLoopAcpSession({
+    const coldSession = new OnlyLoopsAcpSession({
       executable: '/bin/true',
       cwd: dir,
       env: process.env,
@@ -1391,7 +1391,7 @@ describe('FreeLoop ACP transport', () => {
     await coldSession.close();
 
     // 2. Legacy server without setConfigOption refuses busy effort instead of promising future_only
-    const legacyBin = makeFakeFreeLoopBin(`
+    const legacyBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -1409,7 +1409,7 @@ describe('FreeLoop ACP transport', () => {
         }
       });
     `);
-    const legacySession = new FreeLoopAcpSession({ executable: legacyBin, cwd: dir, env: process.env });
+    const legacySession = new OnlyLoopsAcpSession({ executable: legacyBin, cwd: dir, env: process.env });
     try {
       let legacyReady!: () => void;
       const legacyReadyPromise = new Promise<void>(r => { legacyReady = r; });
@@ -1422,7 +1422,7 @@ describe('FreeLoop ACP transport', () => {
     }
 
     // 3. Effort arriving during initialize handshake is preserved + prompt serializes behind in-flight warm config + configOption-only rollback works
-    const cfgOnlyBin = makeFakeFreeLoopBin(`
+    const cfgOnlyBin = makeFakeOnlyLoopsBin(`
       import readline from 'node:readline';
       const rl = readline.createInterface({ input: process.stdin });
       const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
@@ -1464,7 +1464,7 @@ describe('FreeLoop ACP transport', () => {
         }
       });
     `);
-    const cfgSession = new FreeLoopAcpSession({ executable: cfgOnlyBin, cwd: dir, env: process.env, model: 'm-init' });
+    const cfgSession = new OnlyLoopsAcpSession({ executable: cfgOnlyBin, cwd: dir, env: process.env, model: 'm-init' });
     try {
       // Effort arriving while initialize is still awaiting must NOT be cleared
       const t1p = cfgSession.prompt('t1', {}, new AbortController().signal);

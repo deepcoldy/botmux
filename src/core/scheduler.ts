@@ -1714,7 +1714,18 @@ export function noteWorkerRuntimeAccepted(
   turnId: string,
   appId?: string,
 ): boolean {
-  return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  const deferred = runtimeTask(id, appId)?.deferredRun;
+  if (deferred?.runId !== runId) return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  // The receipt names the session's execution chat, which is not always the
+  // target key: a private result task runs in its virtual anchor
+  // (`schedule-private:<taskId>`) while its parked target is keyed by the task
+  // chat. Filed under the anchor, the acceptance leaves the real target held
+  // until the handoff timeout fails a run that actually executed. The exact
+  // turn id identifies its one target; a turn no target owns accepts nothing.
+  const targetChatId = Object.entries(deferred.targetTurnIds ?? {})
+    .find(([, parkedTurnId]) => parkedTurnId === turnId)?.[0];
+  if (!targetChatId) return false;
+  return markDeferredTargetAccepted(id, runId, targetChatId, turnId, appId);
 }
 
 /** Restart recovery: a `dispatching` target may or may not have reached the

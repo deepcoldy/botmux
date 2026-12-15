@@ -17,14 +17,30 @@ import type { NativeTerminalRequest } from './dashboard-routes.js';
  * Routes of the gateway control server. Every route is POST. Typed as plain
  * strings (not `as const`) so the server can test `req.url` against a list.
  */
-export const WECOM_GATEWAY_CONTROL_PATHS: Readonly<Record<'sessionControl' | 'peer' | 'terminalAuthorize', string>> = {
+export const WECOM_GATEWAY_CONTROL_PATHS: Readonly<Record<'sessionControl' | 'peer' | 'terminalAuthorize' | 'onboardingTips', string>> = {
   /** Dashboard: one session control operation (WecomSessionControlRequest). */
   sessionControl: '/__wecom/session-control',
   /** Another gateway: a native peer request. Not bound to a core identity. */
   peer: '/__wecom/peer',
   /** Dashboard: authorize one native terminal browser. Not bound to a core identity. */
   terminalAuthorize: '/__wecom/terminal-authorize',
+  /** Dashboard: one fixed private greeting after a new connection is ready. */
+  onboardingTips: '/__wecom/onboarding-tips',
 };
+
+/** The ready instance and managed core proven by the onboarding health check. */
+export interface WecomGatewayTarget {
+  port: number;
+  instanceId: string;
+  coreIdentity: string;
+}
+
+/** No free-form message or destination. The gateway checks its sole owner against the pairing proof. */
+export interface WecomOnboardingTipsRequest {
+  instanceId: string;
+  coreIdentity: string;
+  ownerHash: string;
+}
 
 /** Session control operations the gateway accepts on `sessionControl`. */
 export type WecomSessionOperation = 'interrupt' | 'close' | 'archive' | 'delete' | 'restart' | 'resume' | 'suspend';
