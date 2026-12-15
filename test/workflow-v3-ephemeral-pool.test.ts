@@ -6,7 +6,7 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import type { RuntimeIdentity } from '../src/services/session-contract.js';
 import { chmodSync, existsSync, mkdtempSync, truncateSync, statSync, rmSync, writeFileSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -2293,6 +2293,34 @@ describe('v3 ephemeral daemon-managed lark identity', () => {
     await expect(running).resolves.toMatchObject({ status: 'fail' });
     expect(findV3EphemeralLarkIdentity(sid)).toBeUndefined();
     expect(existsSync(identityDir)).toBe(false);
+  });
+
+  it('pins the resolved data dir into the worker env when the daemon lacks SESSION_DATA_DIR', async () => {
+    // A daemon launched without SESSION_DATA_DIR still resolves config.session.dataDir
+    // via its fallback getter, but the worker's workflowLarkBindingMode gate reads the
+    // literal env var. The pool must export the resolved root so both gates agree and
+    // the wrapper installs.
+    vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', '7950');
+    const previous = process.env.SESSION_DATA_DIR;
+    delete process.env.SESSION_DATA_DIR;
+    try {
+      const expectedDataDir = config.session.dataDir;
+      expect(isAbsolute(expectedDataDir)).toBe(true);
+      const worker = new ScriptedWorker();
+      const factory = factoryFor(worker);
+      const pool = createEphemeralPool({
+        factory, workerPath: '/tmp/worker.js', quiesceMs: 1,
+        resolveLarkAppSecret: () => 'secret', daemonManagedLarkIdentity: true,
+      });
+      const running = pool.runNode({ ...request() });
+      await worker.waitForInit();
+      expect(factory.lastOpts?.env?.SESSION_DATA_DIR).toBe(expectedDataDir);
+      worker.emitExit(0);
+      await running;
+    } finally {
+      if (previous === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previous;
+    }
   });
 
   it('does not propagate a source app owner into a different node app', async () => {

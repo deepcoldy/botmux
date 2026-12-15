@@ -432,7 +432,15 @@ async function runNodeWithLogs(
   // SESSION_DATA_DIR, i.e. config.session.dataDir unless req.env overrides it).
   const workerDataDir = workerEnv.SESSION_DATA_DIR || config.session.dataDir;
   const managedLarkIdentity = deps.daemonManagedLarkIdentity === true
-    && !!workerEnv.BOTMUX_DAEMON_IPC_PORT && !!workerDataDir;
+    && !!workerEnv.BOTMUX_DAEMON_IPC_PORT;
+  // The worker's workflowLarkBindingMode gate reads the literal
+  // process.env.SESSION_DATA_DIR; config.session.dataDir is only a getter that
+  // falls back to the canonical data dir without exporting it. A daemon launched
+  // without SESSION_DATA_DIR (e.g. `bun src/index-daemon.ts`) therefore passes
+  // the daemon-side gate above but would leave the worker unwrapped, silently
+  // falling back to the host lark login. Pin the resolved root into the spawn
+  // env so both gates agree; it is the same path the worker's own getter resolves.
+  if (managedLarkIdentity) workerEnv.SESSION_DATA_DIR = workerDataDir;
   let workerSessionEnv: ReturnType<typeof v3NodeLaunchConfig>;
   try {
     workerSessionEnv = v3NodeLaunchConfig(req.botSnapshot.larkAppId, deps.resolveBot, managedLarkIdentity);
