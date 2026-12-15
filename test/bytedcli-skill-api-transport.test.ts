@@ -74,6 +74,7 @@ it.each([
  { name: 'credential in metadata', status: 503, body: { error: { code: 'lease-secret' } }, logId: 'lease-secret', want: { httpStatus: 503 } },
  { name: 'untrusted metadata shapes', status: 503, body: { error: { code: 'ACCESS_DENIED\nBearer hidden' } }, logId: 'https://unsafe.invalid/token', want: { httpStatus: 503 } },
  { name: 'read operation failure', status: 403, body: { error: { code: 'ACCESS_DENIED' } }, logId: 'read-request', want: { httpStatus: 403, businessCode: 'ACCESS_DENIED', logId: 'read-request' }, read: true },
+ { name: 'error status with success-shaped body stays failed', status: 500, body: { ok: true, data: { ticketId: '123' } }, logId: 'status-success-shape', want: { httpStatus: 500, logId: 'status-success-shape' } },
 ])('retains safe upstream diagnostics through executor and audit: $name', async fixture => {
  let calls = 0;
  const audits: any[] = [];

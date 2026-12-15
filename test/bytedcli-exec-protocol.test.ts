@@ -11,8 +11,12 @@ describe('ByteCloud broker wire validation', () => {
       exitCode: 77, errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed',
       upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
     expect(protocol.parseBytedcliExecResponse(JSON.stringify(failed))).toEqual(failed);
+    // Dotted provider codes are legitimate; only JWT-shaped tokens are rejected.
+    expect(protocol.parseBytedcliUpstreamDiagnostics({ businessCode: 'Invalid.Parameter' }))
+      .toEqual({ businessCode: 'Invalid.Parameter' });
     for (const upstream of [{ httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '200' }, { businessCode: 'x'.repeat(129) },
-      { businessCode: 'Bearer secret' }, { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
+      { businessCode: 'Bearer secret' }, { businessCode: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef' },
+      { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
       { httpStatus: 200, message: 'secret' }, { httpStatus: 200, headers: { cookie: 'secret' } }]) {
       expect(() => protocol.parseBytedcliExecResponse({ ...failed, upstream })).toThrow();
     }
