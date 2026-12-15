@@ -2996,7 +2996,11 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
-        if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
+          toast(body.message, { kind: 'warning' });
+        } else if (r.status !== 401) {
+          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        }
         return false;
       }
       if (body?.archiveError) {
