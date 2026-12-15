@@ -2157,3 +2157,38 @@ it.each(['structured', 'raw'])('leaves %s adopted authority untouched after a la
   expect(scope.currentBotmuxTurnId).toBe(nextTurn);
   expect(scope.usageLimitTracker.currentTurn()).toBe(1);
 });
+
+describe('promotePendingHumanInterruption steeredBot fail-closed (#5269)', () => {
+  it('keeps FIFO when no activeTurnAuthority, !isPromptReady, and no heldBotVisibleTurnClosed evidence', () => {
+    const h = harness('claude');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(false);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
+  });
+
+  it('still allows steeredBot past heldBot when activeTurnAuthority is live', () => {
+    const h = harness('claude');
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(true);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
+  });
+});
