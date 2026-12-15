@@ -655,3 +655,38 @@ it('a pin already stored when a shared adopt begins stays on the row but is susp
   expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject({ model, reasoningEffort: 'medium' });
   expect(resolveSessionModelPinView(ds, bot)?.active).toBe(true);
 });
+
+it('#5300 preserves antigravityEffortClearedForRespawn when restart IPC fails and re-asserts effort on retry', () => {
+  const { ds, worker } = agyNoPinFixture('medium');
+  bot.model = 'gemini-3.1-pro-low-thinking';
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+    type: 'restart',
+    model: 'gemini-3.1-pro-low-thinking',
+    reasoningEffort: null,
+  });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(true);
+
+  // Simulate restart IPC failure when switching back to an effort-capable model.
+  __testOnly_resetRestartCoordinator();
+  ds.workerReady = true;
+  ds.cliReady = true;
+  bot.model = 'gemini-4-neon-high';
+  worker.send.mockImplementationOnce(() => {
+    throw new Error('ipc channel closed');
+  });
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(true);
+
+  // Retry succeeds and still re-asserts the durable row's reasoningEffort.
+  __testOnly_resetRestartCoordinator();
+  ds.workerReady = true;
+  ds.cliReady = true;
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+    type: 'restart',
+    model: 'gemini-4-neon-high',
+    reasoningEffort: 'medium',
+  });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(false);
+});
