@@ -1,13 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
-import {
-  createDaemonDispatchSourceCredentialResolver,
-  dispatchLaunchSourceSecret,
-  resolveCliDispatchSourceCredential,
-} from '../src/core/dispatch-launch-source-secret.js';
-import type { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
 
 import { describe, expect, it } from 'vitest';
@@ -16,8 +11,10 @@ import {
   DISPATCH_LAUNCH_IPC_DOMAIN,
   DISPATCH_LAUNCH_IPC_BODY_LIMIT_BYTES,
   DISPATCH_LAUNCH_IPC_HEADERS,
+  DISPATCH_LAUNCH_IPC_ROUTE_PREFIX,
   canonicalDispatchLaunchIpcMaterial,
   createDispatchLaunchIpcNonceStore,
+  dispatchLaunchIpcHeaders,
   dispatchLaunchIpcSourceAccepted,
   signDispatchLaunchIpcRequest,
   signDispatchLaunchIpcSourceProof,
@@ -25,9 +22,20 @@ import {
   verifyDispatchLaunchIpcRequestSignature,
   verifyDispatchLaunchIpcResponseSignature,
   verifyDispatchLaunchIpcRequest,
+  verifyDispatchLaunchIpcSourceProof,
   type DispatchLaunchIpcClock,
 } from '../src/core/dispatch-launch-ipc-auth.js';
+import type { DispatchLaunchTargetCoordinator } from '../src/core/dispatch-launch-target.js';
+import {
+  createDaemonDispatchSourceCredentialResolver,
+  dispatchLaunchSourceSecret,
+  resolveCliDispatchSourceCredential,
+} from '../src/core/dispatch-launch-source-secret.js';
+import { readSigningKey } from '../src/services/signed-chat-key.js';
+import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import { __resetLoopbackPeersCacheForTest } from '../src/utils/loopback-peers.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
 
 const target = {
   larkAppId: 'cli_target',
@@ -365,4 +373,236 @@ describe('CLI and daemon dispatch source credential wiring (#5272)', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+});
+
+describe('production CLI → loopback → daemon credential wiring (#5272)', () => {
+  it('uses the per-app hosted key at both production call sites and rejects AppSecret proof', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dispatch-production-wiring-'));
+    const home = join(root, 'home');
+    const dataDir = join(root, 'data');
+    const repo = join(root, 'repo');
+    const botmuxHome = join(home, '.botmux');
+    for (const dir of [home, dataDir, repo, botmuxHome]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+    const sourceAppId = 'cli_hostedwiring';
+    const missingSourceAppId = 'cli_hostedmissing';
+    const targetAppId = 'cli_targetwiring';
+    const sessionId = 'sess_hosted_wiring';
+    const turnId = 'om_current_turn';
+    const bootInstanceId = 'W'.repeat(43);
+    const dashboardSecret = 'S'.repeat(43);
+    const residualAppSecret = 'hosted-residual-app-secret';
+    const credentialRef = join(root, 'hosted-credential.json');
+    writeFileSync(credentialRef, JSON.stringify({
+      hbt: 'hbt-wiring-test', hostedBotId: 'hb_wiring', generation: 1, incarnation: 1,
+    }), { mode: 0o600 });
+    writeFileSync(join(botmuxHome, '.dashboard-secret'), dashboardSecret, { mode: 0o600 });
+
+    const hostedTransport = {
+      mode: 'hosted', platformUrl: 'https://platform.example.test', credentialRef, hostedBotId: 'hb_wiring',
+    };
+    const botsPath = join(root, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: sourceAppId, larkAppSecret: residualAppSecret, cliId: 'claude-code', larkTransport: hostedTransport },
+      { larkAppId: missingSourceAppId, larkAppSecret: residualAppSecret, cliId: 'claude-code', larkTransport: hostedTransport },
+      { larkAppId: targetAppId, larkAppSecret: 'target-app-secret', cliId: 'claude-code' },
+    ]), { mode: 0o600 });
+    const sourceSession = {
+      sessionId, larkAppId: sourceAppId, chatId: 'oc_source', rootMessageId: 'om_source_root',
+      scope: 'thread', status: 'active', createdAt: new Date(0).toISOString(), workingDir: repo,
+    };
+    seedPersistedSessionRows(dataDir, sourceAppId, { [sessionId]: sourceSession });
+
+    const envKeys = ['HOME', 'USERPROFILE', 'SESSION_DATA_DIR', 'BOTS_CONFIG', 'NODE_ENV'] as const;
+    const previousEnv = new Map<string, string | undefined>(envKeys.map(key => [key, process.env[key]]));
+    let daemon: typeof import('../src/daemon.js') | undefined;
+    let registry: typeof import('../src/bot-registry.js') | undefined;
+    let server: ReturnType<typeof createServer> | undefined;
+    try {
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      process.env.SESSION_DATA_DIR = dataDir;
+      process.env.BOTS_CONFIG = botsPath;
+      process.env.NODE_ENV = 'test';
+
+      // Import only after pinning the fenced fixture environment. The route below
+      // is the production function; no verifier/resolver is copied into the test.
+      daemon = await import('../src/daemon.js');
+      registry = await import('../src/bot-registry.js');
+      registry.registerBot({
+        larkAppId: targetAppId, larkAppSecret: 'target-app-secret', cliId: 'claude-code', allowedUsers: [],
+      });
+      const coordinator: DispatchLaunchTargetCoordinator = {
+        query: () => undefined,
+        prepare: async () => ({ ok: false, errorCode: 'BAD_REQUEST', message: 'authenticated wiring probe' }),
+        start: async () => { throw new Error('unexpected start beyond the auth probe'); },
+        cancel: async () => { throw new Error('unexpected cancel beyond the auth probe'); },
+        recover: async () => { throw new Error('unexpected recovery beyond the auth probe'); },
+      };
+      daemon.__testOnly_setDispatchLaunchIpcTarget({
+        larkAppId: targetAppId, bootInstanceId, coordinator,
+      });
+
+      const requests: Array<{
+        method: string;
+        url: string;
+        headers: IncomingMessage['headers'];
+        chunks: Buffer[];
+        bodyRaw?: string;
+      }> = [];
+      const serverErrors: unknown[] = [];
+      server = createServer(async (req, res) => {
+        try {
+          const url = req.url ?? '';
+          const match = new RegExp(`^${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/([^/]+)/(prepare|start|cancel)$`).exec(url);
+          if (req.method === 'POST' && match) {
+            const captured: (typeof requests)[number] = {
+              method: req.method, url, headers: req.headers, chunks: [],
+            };
+            requests.push(captured);
+            req.on('data', chunk => captured.chunks.push(Buffer.from(chunk)));
+            await daemon!.__testOnly_dispatchLaunchIpcRoute(req, res, {
+              dispatchId: decodeURIComponent(match[1]!),
+            }, match[2] as 'prepare' | 'start' | 'cancel');
+            captured.bodyRaw = Buffer.concat(captured.chunks).toString('utf8');
+            return;
+          }
+
+          // These are already-covered admission fixtures, not substitutes for the
+          // dispatch route. Consume every body so the real CLI can reuse its socket.
+          for await (const _chunk of req) { /* discard policy/grant fixture body */ }
+          if (req.method === 'GET' && url === `/api/sessions/${sessionId}`) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ session: sourceSession }));
+            return;
+          }
+          if (req.method === 'POST' && (url.endsWith('/project-dispatch-policy') || url === '/api/grants/chat')) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+          }
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'unexpected_fixture_route', url }));
+        } catch (error) {
+          serverErrors.push(error);
+          if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+          if (!res.writableEnded) res.end(JSON.stringify({ ok: false, error: 'fixture_error' }));
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        server!.once('error', reject);
+        server!.listen(0, '127.0.0.1', resolve);
+      });
+      const port = (server.address() as AddressInfo).port;
+      const descriptors = join(dataDir, 'dashboard-daemons');
+      mkdirSync(descriptors, { recursive: true });
+      for (const larkAppId of [sourceAppId, targetAppId]) {
+        writeFileSync(join(descriptors, `${larkAppId}.json`), JSON.stringify({
+          larkAppId, ipcPort: port, lastHeartbeat: Date.now(), bootInstanceId,
+          dispatchLaunchIpcProtocol: 'v1', dispatchLaunchTopicStartProtocol: 'v1', dispatchTopicDefaultsProtocol: 'v1',
+        }));
+      }
+
+      const childEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        !key.startsWith('BOTMUX_') && !['BOTS_CONFIG', 'SESSION_DATA_DIR'].includes(key)));
+      const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawnTsScript(join(__dirname, '..', 'src', 'cli.ts'), [
+          'dispatch', '--into', 'om_existing_topic', '--bot-app', targetAppId,
+          '--repo', repo, '--brief', 'exercise production credential wiring', '--session-id', sessionId,
+        ], {
+          env: {
+            ...childEnv, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
+            BOTMUX_SESSION_ID: sessionId, BOTMUX_TURN_ID: turnId, BOTMUX_LARK_APP_ID: sourceAppId,
+            BOTMUX_CHAT_ID: 'oc_source', BOTMUX_ROOT_MESSAGE_ID: 'om_source_root',
+            BOTMUX_DAEMON_IPC_PORT: String(port),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'], timeout: 45_000,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout!.setEncoding('utf8');
+        child.stderr!.setEncoding('utf8');
+        child.stdout!.on('data', chunk => { stdout += chunk; });
+        child.stderr!.on('data', chunk => { stderr += chunk; });
+        child.once('error', reject);
+        child.once('close', status => resolve({ status, stdout, stderr }));
+      });
+
+      // The controlled target refusal proves authentication reached the real
+      // coordinator without creating a topic, session or worker.
+      expect(result.status, JSON.stringify(result)).toBe(1);
+      expect(result.stdout, result.stderr).not.toBe('');
+      const receipt = JSON.parse(result.stdout.trim().split('\n').at(-1) ?? '');
+      expect(receipt, JSON.stringify({ result, serverErrors })).toMatchObject({
+        success: false, targetAppIds: [targetAppId], stage: 'prepare', errorCode: 'BAD_REQUEST',
+      });
+      expect(serverErrors).toEqual([]);
+      expect(requests).toHaveLength(1);
+      const captured = requests[0]!;
+      expect(captured.url).toMatch(/^\/__dispatch-launch-ipc\/v1\/operations\/dl_[0-9a-f]{32}\/prepare$/);
+      expect(captured.bodyRaw).toContain('"topicStart"');
+
+      const header = (name: string): string | undefined => {
+        const value = captured.headers[name];
+        return typeof value === 'string' ? value : undefined;
+      };
+      const keyPath = join(dataDir, '.dashboard-secret.dispatch-launch-keys', `${sourceAppId}.json`);
+      expect(existsSync(keyPath)).toBe(true);
+      const hostedKey = readSigningKey(keyPath)?.toString('base64url');
+      expect(hostedKey).toBeTruthy();
+      expect(hostedKey).not.toBe(residualAppSecret);
+      const proof = {
+        timestamp: header(DISPATCH_LAUNCH_IPC_HEADERS.timestamp),
+        nonce: header(DISPATCH_LAUNCH_IPC_HEADERS.nonce),
+        method: captured.method,
+        pathWithQuery: captured.url,
+        body: captured.bodyRaw!,
+        target: { larkAppId: targetAppId, ipcPort: port, bootInstanceId },
+        sourceLarkAppId: header(DISPATCH_LAUNCH_IPC_HEADERS.sourceAppId),
+        signature: header(DISPATCH_LAUNCH_IPC_HEADERS.sourceSignature),
+      };
+      expect(proof.sourceLarkAppId).toBe(sourceAppId);
+      expect(verifyDispatchLaunchIpcSourceProof({ ...proof, secret: hostedKey! } as Parameters<typeof verifyDispatchLaunchIpcSourceProof>[0])).toBe(true);
+      expect(verifyDispatchLaunchIpcSourceProof({ ...proof, secret: residualAppSecret } as Parameters<typeof verifyDispatchLaunchIpcSourceProof>[0])).toBe(false);
+
+      const postInvalidWithSourceSecret = async (appId: string, secret: string) => {
+        const pathWithQuery = `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/invalid/prepare`;
+        const bodyRaw = '{}';
+        const headers = dispatchLaunchIpcHeaders({
+          secret: dashboardSecret, method: 'POST', pathWithQuery, bodyRaw,
+          target: { larkAppId: targetAppId, ipcPort: port, bootInstanceId },
+          sourceCredential: { larkAppId: appId, secret },
+        });
+        const response = await loopbackFetch(`http://127.0.0.1:${port}${pathWithQuery}`, {
+          method: 'POST', headers, body: bodyRaw,
+        });
+        return { status: response.status, body: await response.json() as unknown };
+      };
+
+      // A residual AppSecret cannot impersonate the hosted source at the new
+      // daemon call site. An unknown hosted key remains absent after verification.
+      await expect(postInvalidWithSourceSecret(sourceAppId, residualAppSecret)).resolves.toEqual({
+        status: 401, body: { ok: false, error: 'dispatch_launch_ipc_unauthorized' },
+      });
+      const missingKeyPath = join(dataDir, '.dashboard-secret.dispatch-launch-keys', `${missingSourceAppId}.json`);
+      expect(existsSync(missingKeyPath)).toBe(false);
+      await expect(postInvalidWithSourceSecret(missingSourceAppId, 'not-the-generated-key')).resolves.toEqual({
+        status: 401, body: { ok: false, error: 'dispatch_launch_ipc_unauthorized' },
+      });
+      expect(existsSync(missingKeyPath)).toBe(false);
+    } finally {
+      if (server?.listening) {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server!.close(() => resolve()));
+      }
+      daemon?.__testOnly_setDispatchLaunchIpcTarget(undefined);
+      registry?.__testOnly_resetBotRegistry();
+      for (const key of envKeys) {
+        const value = previousEnv.get(key);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000);
 });

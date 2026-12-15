@@ -10570,6 +10570,20 @@ async function dispatchLaunchIpcRoute(
   }
 }
 
+/** Test-only executable seam for the production route. Keeping the original
+ * IncomingMessage lets loopback port binding, body reads, nonces and response
+ * signatures run unchanged without booting the rest of the daemon. */
+export const __testOnly_dispatchLaunchIpcRoute = dispatchLaunchIpcRoute;
+export function __testOnly_setDispatchLaunchIpcTarget(target: {
+  larkAppId: string;
+  bootInstanceId: string;
+  coordinator: DispatchLaunchTargetCoordinator;
+} | undefined): void {
+  selfV3LarkAppId = target?.larkAppId;
+  selfV3BootInstanceId = target?.bootInstanceId;
+  dispatchLaunchTargetCoordinator = target?.coordinator;
+}
+
 ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/prepare`,
   (req, res, params) => dispatchLaunchIpcRoute(req, res, params, 'prepare'));
 ipcRoute('POST', `${DISPATCH_LAUNCH_IPC_ROUTE_PREFIX}/:dispatchId/start`,
