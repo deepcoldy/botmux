@@ -85,6 +85,10 @@ describe('explicit topic launch choice', () => {
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'high')).toBe('medium');
     modelPin.model = 'gemini-4-hydrogen-xhigh';
     expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    modelPin.model = 'gemini-3.1-pro-low-thinking';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
+    modelPin.model = 'claude-opus-4-6-thinking';
+    expect(resolveSessionLaunchEffort(ds, agy, modelPin.model, 'medium')).toBeUndefined();
   });
   it('applies pin effort only to its matching model and gates levels its verified row refutes', () => {
     const ds = subject();

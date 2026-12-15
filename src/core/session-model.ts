@@ -240,6 +240,9 @@ export function resolveSessionLaunchEffort(
     // pin must derive the level from the id instead of inheriting the previous
     // session model's. Levels without a supported --effort value (xhigh/max in
     // the verified table) resolve to undefined so --model selects the tier.
+    // Models ending in -thinking encode the tier in the model id itself and
+    // agy rejects the standalone --effort flag for them.
+    if (/-thinking$/i.test(pin.model.trim())) return undefined;
     const variant = /-(low|medium|high|xhigh|max)$/.exec(pin.model.trim().toLowerCase())?.[1];
     if (!variant) return prior;
     return reasoningEffortsForCliModel(cliId, model).find(level => level === variant);
