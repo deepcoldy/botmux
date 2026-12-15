@@ -2796,7 +2796,12 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         return jsonRes(res, 403, blocked('lineage_unproven'));
       }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
-      const platformUrl = platformAuthorizeUrl() ?? undefined;
+      // The registry can drop a bot on reload paths; mirror the guarded read at
+      // the top of this route and fall back to the primary binding page.
+      let renewalPlatformUrl: string | undefined;
+      try { renewalPlatformUrl = platformBindingUrlForTransport(getBot(liveAppId).config.larkTransport); }
+      catch { /* bot missing: use the primary binding */ }
+      const platformUrl = platformAuthorizeUrl(renewalPlatformUrl) ?? undefined;
       if (renewals.includes('regional_authorization_required')) {
         return jsonRes(res, 403, blocked('bytecloud_region_authorization_required', { authorizeUrl: platformUrl }));
       }
@@ -7366,7 +7371,8 @@ async function handleProviderAuthRequest(
   // On a bound host the platform works out what the person lacks and sends them its own authorization card; a local device login is only for a local source or an unbound host.
   const source = provider === 'meego' ? 'local'
     : credentialSourceOf(cfg.triggerUserAuth, provider === 'lark-cli' ? 'lark-user' : 'bytecloud');
-  const platformUrl = platformAuthorizeUrl();
+  const platformBindingUrl = platformBindingUrlForTransport(cfg.larkTransport);
+  const platformUrl = platformAuthorizeUrl(platformBindingUrl);
   const bound = source !== 'local' && !!platformUrl;
   // The delivery helper can include a platform link for another capability.
   const platformHost = !!platformUrl && (['lark-user', 'bytecloud'] as const).some(capability =>
@@ -7441,13 +7447,13 @@ async function handleProviderAuthRequest(
       message: t(superseded ? 'provider_auth.ready_bytedcli_superseded' : 'provider_auth.ready_bytedcli_unavailable', undefined, loc) });
     const renewalDenied = () => jsonRes(res, 409, { ok: false, status: 'refused', error: 'platform_denied',
       message: t('provider_auth.platform_team_required', undefined, loc) });
-    const bindingKey = provider === 'bytedcli' && published ? activePlatformCredentialBindingKey() : undefined;
+    const bindingKey = provider === 'bytedcli' && published ? activePlatformCredentialBindingKey(platformBindingUrl) : undefined;
     const authEpoch = provider === 'bytedcli' && published ? readCliAuthEpoch(openId) : undefined;
     const publishedBytedcliSnapshot = () => recallProvenIdentitySnapshot(dataDir, sessionId, publishedTurnId, 'bytedcli');
     const originalSnapshot = provider === 'bytedcli' && published ? publishedBytedcliSnapshot() : undefined;
     const canRequestRenewalAuthorization = () => {
       try {
-        if (!executionStillCurrent() || activePlatformCredentialBindingKey() !== bindingKey
+        if (!executionStillCurrent() || activePlatformCredentialBindingKey(platformBindingUrl) !== bindingKey
           || readCliAuthEpoch(openId) !== authEpoch || publishedBytedcliSnapshot() !== originalSnapshot) return false;
         const policy = currentPolicy();
         return capabilityOn(policy, 'bytecloud') && credentialSourceOf(policy, 'bytecloud') !== 'local'
@@ -7511,7 +7517,7 @@ async function handleProviderAuthRequest(
       const live = currentPolicy();
       return botActorOwnerExecutionStillCurrent()
         && capabilityOn(live, 'bytecloud') && credentialSourceOf(live, 'bytecloud') === source
-        && (source === 'local' || !platformAuthorizeUrl());
+        && (source === 'local' || !platformAuthorizeUrl(platformBindingUrl));
     } catch { return false; }
   } : undefined;
   // The continuation is admitted as the turn principal, so only their own
