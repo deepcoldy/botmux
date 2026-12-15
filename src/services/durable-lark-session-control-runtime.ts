@@ -799,14 +799,15 @@ export function createDurableLarkSessionControlRuntime(
         operationPayload,
         ...(control.action === 'close'
           ? {
-              prepareAttempt: async (nextAttempt, signal) => {
+              prepareAttempt: async (nextAttempt, signal, lease) => {
                 if (signal.aborted) throw signal.reason;
                 await armDurableCloseBeforeEffect({
                   store: options.store,
                   operationId: control.operationId,
                   sessionKey: canonicalKey,
                   attempt: nextAttempt,
-                  ownerId: options.facade().ownerId,
+                  ownerId: lease.ownerId,
+                  leaseEpoch: lease.epoch,
                   now: now(),
                 });
               },
@@ -887,7 +888,8 @@ export function createDurableLarkSessionControlRuntime(
                 operationId: control.operationId,
                 sessionKey: canonicalKey,
                 attempt: attempt.attempt,
-                ownerId: options.facade().ownerId,
+                ownerId: attempt.ownerId,
+                leaseEpoch: attempt.leaseEpoch,
                 now: now(),
               });
             } catch (error) {
@@ -983,7 +985,18 @@ export function createDurableLarkSessionControlRuntime(
           };
         },
         reconcile: async (signal, ambiguous): Promise<DurableSessionControlReconcileResult> => {
-          await ensureLifecycleCards();
+          // Card construction is best-effort output. A throwing closed-card
+          // builder must not prevent the fence/clock reconciliation or the
+          // bounded ambiguity terminal (which releases the partition FIFO).
+          try {
+            await ensureLifecycleCards();
+          } catch (cardError) {
+            logger.warn(
+              `[durable-control] ${control.action} ${control.sessionId.substring(0, 8)} lifecycle card build failed during reconcile: ${
+                cardError instanceof Error ? cardError.message : String(cardError)
+              }`,
+            );
+          }
           if (signal.aborted) throw signal.reason;
           if (control.action === 'toggle_display') {
             const reconciled = observed();
@@ -1005,7 +1018,16 @@ export function createDurableLarkSessionControlRuntime(
             if (signal.aborted) throw signal.reason;
             if (fence.kind === 'present'
                 && fence.fence.attempt === ambiguous.attempts
-                && fence.fence.phase === 'before_effect') {
+                && fence.fence.phase === 'before_effect'
+                // The fence must have been written by the exact attempt generation
+                // that was fenced into `ambiguous`. Matching only the attempt number
+                // would let a same-numbered attempt on another owner/epoch (zombie
+                // continuation or rolling-upgrade mixed versions) be falsely proved
+                // not-applied and replayed into a second close.
+                && fence.fence.attemptOwnerId !== undefined
+                && fence.fence.attemptEpoch !== undefined
+                && fence.fence.attemptOwnerId === ambiguous.attemptOwnerId
+                && fence.fence.attemptEpoch === ambiguous.attemptEpoch) {
               return {
                 kind: 'not_applied',
                 error: 'close attempt crashed before crossing the side-effect boundary',
@@ -1131,6 +1153,13 @@ export function createDurableLarkSessionControlRuntime(
               && parsed.applied === false) {
             const latestCanonicalRecord = await options.store.readSession(canonicalKey);
             if (canonicalPrimarySession(latestCanonicalRecord)?.status === 'closed') {
+              // A newer lifecycle action has already advanced the canonical
+              // Session to closed. This stale replay must not project active or
+              // throw and poison the partition FIFO; release the leases this
+              // replay acquired so a later takeover is not blocked for the TTL.
+              // Mirror the closed-commit cleanup.
+              await options.facade().releaseLease(canonicalKey).catch(() => undefined);
+              await options.store.releaseSessionLease(lease).catch(() => undefined);
               return;
             }
           }

@@ -317,6 +317,10 @@ export interface DurableControlOperationRecord extends DurableControlOperation {
   state: ControlOperationState;
   originEpoch: number;
   attempts: number;
+  /** Exact Session-lease identity that began the current attempt. Used to bind a
+   *  close effect fence to the precise attempt generation (not just its number). */
+  attemptOwnerId?: string;
+  attemptEpoch?: number;
   result?: DurableJson;
   /** 最近一次 backend 对账的结论与证据。 */
   reconciliation?: DurableJson;

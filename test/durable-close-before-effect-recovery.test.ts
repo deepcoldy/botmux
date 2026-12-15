@@ -1086,6 +1086,9 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
       claim: op1.claim, signal: new AbortController().signal,
     })).resolves.toEqual({ kind: 'settled' });
     expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('closed');
+    // The superseded replay must release the Session lease it acquired so a
+    // later takeover is not blocked until the TTL (Kimi P2-3).
+    expect(await store.readSessionLease('om_root::cli_test')).toBeUndefined();
     const op1Record = await store.readControlOperation(op1.control.operationId);
     expect(op1Record?.state).toBe('completed');
     const digest1 = createHash('sha256').update(op1.control.operationId).digest('hex');
@@ -1185,6 +1188,185 @@ describe('durable close before-effect crash recovery and bounded ambiguity (#528
     const notice = await store.readOutbox(`control_notice_${digest}`);
     expect(notice).toBeDefined();
     expect(parseDurableLarkOutboxRecord(notice!)).toMatchObject({ content: 'refused:close_ambiguous_timeout' });
+
+    await facade.stop();
+    await store.close();
+  });
+
+  it('rejects a stale zombie attempt fence write after the Session lease was taken over (P2-1)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const sessionKey = 'om_root::cli_test';
+
+    const leaseA = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-a', leaseDurationMs: 60_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected leaseA');
+    await armDurableCloseBeforeEffect({
+      store, operationId: 'op_zombie', sessionKey, attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: leaseA.lease.epoch, now,
+    });
+    // A's lease expires and B takes over with a new epoch.
+    await store.releaseSessionLease(leaseA.lease);
+    now = 5_000;
+    const leaseB = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (leaseB.kind !== 'acquired') throw new Error('expected leaseB');
+    expect(leaseB.lease.epoch).not.toBe(leaseA.lease.epoch);
+
+    // The zombie A resumes with its stale exact attempt token: it must not be
+    // able to upgrade the fence to effect_entered (which would let it close).
+    await expect(markDurableCloseEffectEntered({
+      store, operationId: 'op_zombie', sessionKey, attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: leaseA.lease.epoch, now,
+    })).rejects.toThrow(/lease is no longer current/);
+
+    const fence = await readDurableCloseEffectFence(store, {
+      operationId: 'op_zombie', sessionKey,
+    });
+    expect(fence).toMatchObject({ kind: 'present', fence: { phase: 'before_effect', attempt: 1 } });
+
+    await store.close();
+  });
+
+  it('does not prove not_applied when the fence identity differs from the fenced attempt owner/epoch (P2-2)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const facadeA = createDurableSessionFacade({ store, ownerId: 'owner-a' });
+    const initial = makeSession();
+    await admitDurableLarkSession({ facade: facadeA, message: makeAdmissionMessage(), session: initial });
+    const sessionKey = 'om_root::cli_test';
+
+    let persisted: Session | undefined = initial;
+    let active: DaemonSession | undefined = {
+      session: initial, larkAppId: 'cli_test', chatId: 'oc_chat', streamCardId: 'om_card',
+    } as DaemonSession;
+    const closeC = vi.fn(async () => ({ ok: true as const, outcome: 'closed' as const }));
+    const facadeC = createDurableSessionFacade({ store, ownerId: 'owner-c' });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facadeC,
+      listActiveSessions: () => active ? [active] : [], findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: v => { persisted = v; return v; },
+      canOperate: () => true, closeSession: closeC, resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => JSON.stringify({ card: 'closed' }),
+      buildActiveCard: () => JSON.stringify({ card: 'active' }),
+      closeResidualText: () => 'residual', closeRefusedText: err => `refused:${err}`,
+      resumeRefusedText: err => err, ambiguousCloseTimeoutMs: 60_000, now: () => now,
+    });
+    const input = makeCloseControl('evt_p22_identity', now);
+    const opId = input.control.operationId;
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected target');
+
+    // New replica A armed before_effect@1 under its own lease generation, then
+    // crashed before begin.
+    const leaseA = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-a', leaseDurationMs: 60_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected leaseA');
+    await armDurableCloseBeforeEffect({
+      store, operationId: opId, sessionKey, attempt: 1,
+      ownerId: 'owner-a', leaseEpoch: leaseA.lease.epoch, now,
+    });
+    await store.releaseSessionLease(leaseA.lease);
+
+    // Legacy B begins the SAME attempt number 1 under a different owner/epoch,
+    // closes without writing effect_entered, and crashes before settling.
+    now = 5_000;
+    const leaseB = await store.acquireSessionLease({
+      sessionKey, ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (leaseB.kind !== 'acquired') throw new Error('expected leaseB');
+    await store.enqueueControlOperation({
+      lease: leaseB.lease,
+      operation: { operationId: opId, sessionKey, payload: resolved.target.operationPayload, createdAt: now },
+    });
+    const begunB = await store.beginControlOperationAttempt({ lease: leaseB.lease, operationId: opId });
+    if (begunB.kind !== 'applied') throw new Error('expected begunB');
+    await store.releaseSessionLease(leaseB.lease);
+    await facadeA.stop();
+
+    // C takes over and reconciles within the horizon: identity mismatch must NOT
+    // reopen as not_applied (which would replay close).
+    now = 6_000;
+    const dispatch = createDurableSessionControlDispatch({
+      store, sessionOwnerId: 'owner-c', resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).rejects.toThrow('backend cannot yet prove the lifecycle outcome');
+    expect(closeC).not.toHaveBeenCalled();
+    expect(await store.readControlOperation(opId)).toMatchObject({ state: 'ambiguous', attempts: 1 });
+
+    await facadeC.stop();
+    await store.close();
+  });
+
+  it('still reaches the bounded timeout when the closed-card builder throws during reconcile (#4)', async () => {
+    let now = 1_000;
+    const store = createStore(() => now);
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner-b' });
+    const initial = makeSession();
+    await admitDurableLarkSession({ facade, message: makeAdmissionMessage(), session: initial });
+
+    let persisted: Session | undefined = initial;
+    let active: DaemonSession | undefined = {
+      session: initial, larkAppId: 'cli_test', chatId: 'oc_chat', streamCardId: 'om_card',
+    } as DaemonSession;
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => active ? [active] : [], findActiveSession: () => active,
+      listPersistedSessions: () => persisted ? [persisted] : [], getPersistedSession: () => persisted,
+      materializeClosedSession: v => { persisted = v; return v; },
+      canOperate: () => true,
+      closeSession: async () => ({ ok: true as const, outcome: 'closed' as const }),
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => { throw new Error('closed_card_serializer_boom'); },
+      buildActiveCard: () => JSON.stringify({ card: 'active' }),
+      closeResidualText: () => 'residual', closeRefusedText: err => `refused:${err}`,
+      resumeRefusedText: err => err, ambiguousCloseTimeoutMs: 60_000, now: () => now,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: runtime.resolve,
+    });
+    const input = makeCloseControl('evt_closed_card_throw', now);
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    });
+    if (resolved.kind !== 'target') throw new Error('expected target');
+    const lease = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test', ownerId: 'owner-b', leaseDurationMs: 60_000,
+    });
+    if (lease.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: lease.lease,
+      operation: { operationId: input.control.operationId, sessionKey: 'om_root::cli_test', payload: resolved.target.operationPayload, createdAt: now },
+    });
+    await armDurableCloseBeforeEffect({
+      store, operationId: input.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', leaseEpoch: lease.lease.epoch, now,
+    });
+    const begun = await store.beginControlOperationAttempt({ lease: lease.lease, operationId: input.control.operationId });
+    if (begun.kind !== 'applied') throw new Error('expected begun');
+    await markDurableCloseEffectEntered({
+      store, operationId: input.control.operationId, sessionKey: 'om_root::cli_test',
+      attempt: 1, ownerId: 'owner-b', leaseEpoch: lease.lease.epoch, now,
+    });
+    await store.markControlOperationAmbiguous({ attempt: begun.attempt, error: 'crash' });
+    await store.releaseSessionLease(lease.lease);
+
+    now = 61_000;
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(await store.readControlOperation(input.control.operationId)).toMatchObject({
+      state: 'completed',
+      result: expect.objectContaining({ status: 'active', applied: false, error: 'close_ambiguous_timeout' }),
+    });
 
     await facade.stop();
     await store.close();

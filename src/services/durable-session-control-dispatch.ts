@@ -34,7 +34,7 @@ export interface DurableSessionControlTarget {
    * `attempting`, allowing a crash before the side-effect boundary to be
    * safely proven `not_applied` during reconciliation.
    */
-  prepareAttempt?(nextAttempt: number, signal: AbortSignal): Promise<void>;
+  prepareAttempt?(nextAttempt: number, signal: AbortSignal, lease: SessionLease): Promise<void>;
   execute(signal: AbortSignal, attempt: ControlOperationAttempt): Promise<DurableSessionControlEffectResult>;
   reconcile(
     signal: AbortSignal,
@@ -308,7 +308,7 @@ export function createDurableSessionControlDispatch(
     // same-owner/same-epoch attempt remains `attempting` and throws below.
     if (record.state === 'pending' || record.state === 'attempting') {
       if (record.state === 'pending' && target.prepareAttempt) {
-        await target.prepareAttempt(record.attempts + 1, context.signal);
+        await target.prepareAttempt(record.attempts + 1, context.signal, acquired.lease);
         if (context.signal.aborted) throw abortError(context.signal);
       }
       const begun = await options.store.beginControlOperationAttempt({

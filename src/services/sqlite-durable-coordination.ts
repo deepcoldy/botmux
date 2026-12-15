@@ -393,6 +393,10 @@ function controlOperationRecord(row: ControlOperationRow): DurableControlOperati
     state: row.state,
     originEpoch: Number(row.origin_epoch),
     attempts: Number(row.attempts),
+    ...(row.attempt_owner ? { attemptOwnerId: String(row.attempt_owner) } : {}),
+    ...(Number.isSafeInteger(Number(row.attempt_epoch)) && Number(row.attempt_epoch) >= 1
+      ? { attemptEpoch: Number(row.attempt_epoch) }
+      : {}),
     ...(row.result_json !== null ? { result: parseJson(row.result_json) } : {}),
     ...(row.reconciliation_json !== null
       ? { reconciliation: parseJson(row.reconciliation_json) }

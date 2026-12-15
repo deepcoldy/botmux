@@ -24,6 +24,11 @@ export interface ParsedDurableCloseEffectFence {
   attempt: number;
   phase: CloseEffectFencePhase;
   updatedAt: number;
+  /** Exact attempt generation that wrote the fence. Present for fences written
+   *  by the identity-binding runtime; absent on legacy/direct rows, which can
+   *  never serve as a positive `not_applied` proof. */
+  attemptOwnerId?: string;
+  attemptEpoch?: number;
 }
 
 export type DurableCloseEffectFenceRead =
@@ -65,6 +70,21 @@ export function parseDurableCloseEffectFence(
   if (typeof value.updatedAt !== 'number' || !Number.isSafeInteger(value.updatedAt) || value.updatedAt < 0) {
     return undefined;
   }
+  // Identity binding is optional for rows written before this field existed;
+  // such rows parse (so GC/expiry keep working) but can never prove not_applied.
+  let attemptOwnerId: string | undefined;
+  let attemptEpoch: number | undefined;
+  if (value.attemptOwnerId !== undefined) {
+    if (typeof value.attemptOwnerId !== 'string' || !value.attemptOwnerId.trim()) return undefined;
+    attemptOwnerId = value.attemptOwnerId;
+  }
+  if (value.attemptEpoch !== undefined) {
+    if (typeof value.attemptEpoch !== 'number' || !Number.isSafeInteger(value.attemptEpoch) || value.attemptEpoch < 1) {
+      return undefined;
+    }
+    attemptEpoch = value.attemptEpoch;
+  }
+  if ((attemptOwnerId === undefined) !== (attemptEpoch === undefined)) return undefined;
   return {
     operationId: value.operationId,
     sessionKey: value.sessionKey,
@@ -72,6 +92,7 @@ export function parseDurableCloseEffectFence(
     attempt: value.attempt,
     phase: value.phase,
     updatedAt: value.updatedAt,
+    ...(attemptOwnerId && attemptEpoch ? { attemptOwnerId, attemptEpoch } : {}),
   };
 }
 
@@ -103,6 +124,14 @@ async function writeCloseEffectFence(input: {
   attempt: number;
   phase: CloseEffectFencePhase;
   ownerId: string;
+  /**
+   * Exact Session-lease epoch that owns this attempt. When supplied (the
+   * production runtime always does), the write is fenced against the live
+   * Session lease: a stale zombie attempt whose lease was superseded by a
+   * takeover cannot upgrade the fence or cross the side-effect boundary.
+   * Omitted only by direct fence-level unit tests.
+   */
+  leaseEpoch?: number;
   now: number;
 }): Promise<void> {
   if (!Number.isSafeInteger(input.attempt) || input.attempt < 1) {
@@ -111,7 +140,26 @@ async function writeCloseEffectFence(input: {
   if (!Number.isSafeInteger(input.now) || input.now < 0) {
     throw new Error('close effect fence timestamp must be a non-negative safe integer');
   }
+  if (input.leaseEpoch !== undefined
+      && (!Number.isSafeInteger(input.leaseEpoch) || input.leaseEpoch < 1)) {
+    throw new Error('close effect fence lease epoch must be a positive safe integer');
+  }
   const key = durableSessionControlEffectFenceKey(input.operationId);
+  if (input.leaseEpoch !== undefined) {
+    // Fence the write to the exact Session-lease generation. A takeover that
+    // bumped the lease owner/epoch (or expired it without renewal) rejects the
+    // stale attempt before it can record entry into the side effect. Fail closed
+    // if the store cannot read the current lease rather than assume ownership.
+    if (typeof input.store.readSessionLease !== 'function') {
+      throw new Error('durable close effect fence requires the readSessionLease capability');
+    }
+    const currentLease = await input.store.readSessionLease(input.sessionKey);
+    if (!currentLease
+        || currentLease.ownerId !== input.ownerId
+        || currentLease.epoch !== input.leaseEpoch) {
+      throw new Error('durable close effect fence attempt lease is no longer current');
+    }
+  }
   const acquired = await input.store.acquireSessionLease({
     sessionKey: key,
     ownerId: input.ownerId,
@@ -152,6 +200,9 @@ async function writeCloseEffectFence(input: {
       attempt: input.attempt,
       phase: input.phase,
       updatedAt: input.now,
+      ...(input.leaseEpoch !== undefined
+        ? { attemptOwnerId: input.ownerId, attemptEpoch: input.leaseEpoch }
+        : {}),
     } as unknown as DurableJson;
     const written = await input.store.writeAuxiliaryState({
       lease: acquired.lease,
@@ -179,6 +230,7 @@ export async function armDurableCloseBeforeEffect(input: {
   sessionKey: string;
   attempt: number;
   ownerId: string;
+  leaseEpoch?: number;
   now: number;
 }): Promise<void> {
   await writeCloseEffectFence({ ...input, phase: 'before_effect' });
@@ -195,6 +247,7 @@ export async function markDurableCloseEffectEntered(input: {
   sessionKey: string;
   attempt: number;
   ownerId: string;
+  leaseEpoch?: number;
   now: number;
 }): Promise<void> {
   await writeCloseEffectFence({ ...input, phase: 'effect_entered' });
