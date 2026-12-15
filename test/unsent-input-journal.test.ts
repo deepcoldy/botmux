@@ -170,3 +170,26 @@ it('compacts 341 legacy scheduled inputs at worker restore and never resurrects 
   expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });
+
+describe('trustedCaller.taskContinuation unsent journal exclusion (#5261)', () => {
+  it('excludes inputs carrying trustedCaller.taskContinuation even without top-level taskContinuation', () => {
+    const continuationItem = {
+      content: 'cross-chat follow-up report',
+      trustedCaller: {
+        openId: 'ou_source',
+        taskContinuation: {
+          sourceChatId: 'oc_src',
+          sourceOpenId: 'ou_source',
+        },
+      },
+    } as any;
+    const plainTrustedItem = {
+      content: 'plain human follow-up',
+      trustedCaller: {
+        openId: 'ou_human',
+      },
+    } as any;
+    expect(isUnsentInputReplayable(continuationItem)).toBe(false);
+    expect(isUnsentInputReplayable(plainTrustedItem)).toBe(true);
+  });
+});

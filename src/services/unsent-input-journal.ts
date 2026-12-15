@@ -56,6 +56,7 @@ export function isUnsentInputReplayable(item: PendingCliInput): boolean {
     && !item.codexAppDispatchId
     && !item.queuedActivationToken
     && !item.taskContinuation
+    && !item.trustedCaller?.taskContinuation
     && !item.mojoLivePatch
     && typeof item.content === 'string'
     && item.content.length > 0;
