@@ -34,6 +34,7 @@ import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
+import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
 import { removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
@@ -366,6 +367,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'coalesceAutomaticScheduledInputs') return coalesceAutomaticScheduledInputs;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'isCriticalInterruptKey') return isCriticalInterruptKey;
+  if (key === 'revalidateRestoredTaskContinuation') return revalidateRestoredTaskContinuation;
   if (key === 'removeTakenUnsentInputs') return removeTakenUnsentInputs;
   if (key === 'pendingMessages') return (scope.pendingMessages ??= []);
   if (key === 'pluginSkillCatalogWriteSequence' || key === 'deliveredPluginSkillCatalogWriteSequence') {

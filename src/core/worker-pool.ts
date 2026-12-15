@@ -236,6 +236,7 @@ import { readGlobalConfig, readSessionTempConfig, configuredProtectedMcpEnvKeys 
 import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
+import { snapshotTaskContinuationSourceRegistry } from './task-continuation-caller.js';
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
@@ -30353,6 +30354,9 @@ function forkWorkerPrepared(
   initializeWorkerIpcBootstrap(worker);
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
+  // A journaled continuation carries a historical identity claim. Give its
+  // successor only the daemon's current registry evidence for revalidation.
+  initMsg.taskContinuationSourceRegistry = snapshotTaskContinuationSourceRegistry(ds.session);
   rememberScheduledTurnCaller(ds, initAttributionTurnId, initTrustedCaller);
   {
     const initCallerOpenId = turnCallerOpenIdFor(ds, initMsg.turnId);

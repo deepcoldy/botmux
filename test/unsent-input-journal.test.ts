@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { isHeldBotInput } from '../src/utils/pending-input-queue.js';
+import { isHeldBotInput, type PendingCliInput } from '../src/utils/pending-input-queue.js';
+import type { TaskContinuationSourceRegistry } from '../src/core/task-continuation-caller.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
@@ -171,25 +172,139 @@ it('compacts 341 legacy scheduled inputs at worker restore and never resurrects 
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
 });
 
-describe('trustedCaller.taskContinuation unsent journal exclusion (#5261)', () => {
-  it('excludes inputs carrying trustedCaller.taskContinuation even without top-level taskContinuation', () => {
-    const continuationItem = {
+describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () => {
+  const sourceTurnId = 'om_source_turn';
+  const sourceSessionId = 'sess_source';
+  const appId = 'cli_source';
+  const sourceHuman = 'ou_source_human';
+
+  function continuationItem(): PendingCliInput {
+    return {
       content: 'cross-chat follow-up report',
+      turnId: 'om_report',
+      foreignBotInput: true,
+      queueAfterActiveTurn: true,
       trustedCaller: {
-        openId: 'ou_source',
+        requestUserOpenId: 'ou_peer_bot',
+        requestLarkAppId: appId,
+        senderType: 'bot',
         taskContinuation: {
-          sourceChatId: 'oc_src',
-          sourceOpenId: 'ou_source',
+          appId,
+          openId: sourceHuman,
+          sourceSessionId,
+          sourceTurnId,
         },
       },
-    } as any;
-    const plainTrustedItem = {
-      content: 'plain human follow-up',
-      trustedCaller: {
-        openId: 'ou_human',
+    };
+  }
+
+  function sourceRegistry(): TaskContinuationSourceRegistry {
+    return {
+      status: 'active',
+      replyTargets: {
+        [sourceTurnId]: {
+          updatedAt: '2026-12-15T00:00:00.000Z',
+          senderOpenId: sourceHuman,
+          participants: [{ openId: sourceHuman, isBot: false }],
+        },
       },
-    } as any;
-    expect(isUnsentInputReplayable(continuationItem)).toBe(false);
-    expect(isUnsentInputReplayable(plainTrustedItem)).toBe(true);
+    };
+  }
+
+  function restore(path: string, registry?: TaskContinuationSourceRegistry): {
+    inputs: PendingCliInput[];
+    scope: Record<string, any>;
+  } {
+    const scope: Record<string, any> = {
+      sessionId: sourceSessionId,
+      restoredUnsentInputs: new Set(),
+      unsentInputJournalPath: () => path,
+      takeUnsentInputs: (journalPath: string) => takeUnsentInputs(journalPath, { nowMs: 2_000 }),
+      removeTakenUnsentInputs,
+      settleTakenUnsentInputs,
+      log: () => {},
+      send: () => {},
+      t: (key: string) => key,
+    };
+    const inputs = loadWorkerFunction<(cfg: any) => PendingCliInput[]>('takeUnsentInputsFromPredecessor', scope)({
+      cliId: 'claude-code', sessionId: sourceSessionId, larkAppId: appId,
+      taskContinuationSourceRegistry: registry,
+    });
+    return { inputs, scope };
+  }
+
+  it('saves and takes back the report together with a later human input', () => {
+    const path = join(dir, 'continuation-save-take.unsent.json');
+    const report = continuationItem();
+    const human: PendingCliInput = { content: 'plain human follow-up', turnId: 'om_human' };
+    expect(isUnsentInputReplayable(report)).toBe(true);
+    expect(saveUnsentInputs(path, [report, human], 1_000)).toBe(2);
+    expect(takeUnsentInputs(path, { nowMs: 2_000 })).toEqual({
+      inputs: [report, human], expired: [], unconfirmed: [],
+    });
+  });
+
+  it('keeps legacy continuation records in expired and unconfirmed recovery evidence', () => {
+    const expiredPath = join(dir, 'continuation-expired.unsent.json');
+    const expiredReport = continuationItem();
+    saveUnsentInputs(expiredPath, [expiredReport], 0);
+    expect(takeUnsentInputs(expiredPath, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
+      inputs: [], expired: [expiredReport], unconfirmed: [],
+    });
+
+    const takenPath = join(dir, 'continuation-unconfirmed.unsent.json');
+    const unconfirmedReport = continuationItem();
+    saveUnsentInputs(takenPath, [unconfirmedReport], 1_000);
+    expect(takeUnsentInputs(takenPath, { nowMs: 2_000 }).inputs).toEqual([unconfirmedReport]);
+    // The first taker died before settling: the next worker must still see the evidence.
+    expect(takeUnsentInputs(takenPath, { nowMs: 3_000 })).toEqual({
+      inputs: [], expired: [], unconfirmed: [unconfirmedReport],
+    });
+  });
+
+  it('revalidates a live continuation at the worker restore boundary', () => {
+    const path = join(dir, 'continuation-valid-restore.unsent.json');
+    const report = continuationItem();
+    delete report.queueAfterActiveTurn;
+    saveUnsentInputs(path, [report], 1_000);
+
+    const { inputs, scope } = restore(path, sourceRegistry());
+
+    expect(inputs).toEqual([{ ...report, queueAfterActiveTurn: true }]);
+    expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
+  });
+
+  it('downgrades a stale continuation without dropping its body or serial constraint', () => {
+    const path = join(dir, 'continuation-stale-restore.unsent.json');
+    const report = continuationItem();
+    saveUnsentInputs(path, [report], 1_000);
+    const registry = sourceRegistry();
+    registry.status = 'closed';
+
+    const { inputs } = restore(path, registry);
+
+    expect(inputs).toEqual([{
+      ...report,
+      trustedCaller: {
+        requestUserOpenId: 'ou_peer_bot',
+        requestLarkAppId: appId,
+        senderType: 'bot',
+      },
+    }]);
+    expect(inputs[0]?.content).toBe(report.content);
+    expect(inputs[0]?.queueAfterActiveTurn).toBe(true);
+    expect(isHeldBotInput(inputs[0]!)).toBe(true);
+  });
+
+  it('fails closed when an older worker supplied no registry evidence', () => {
+    const path = join(dir, 'continuation-no-registry.unsent.json');
+    const report = continuationItem();
+    saveUnsentInputs(path, [report], 1_000);
+
+    const { inputs } = restore(path);
+
+    expect(inputs[0]?.trustedCaller?.taskContinuation).toBeUndefined();
+    expect(inputs[0]?.trustedCaller?.requestUserOpenId).toBe('ou_peer_bot');
+    expect(inputs[0]?.queueAfterActiveTurn).toBe(true);
   });
 });

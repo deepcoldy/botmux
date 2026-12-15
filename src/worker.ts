@@ -282,6 +282,7 @@ import {
   type CliRestartCause,
   type InterruptedWork,
 } from './services/restart-interruption.js';
+import { revalidateRestoredTaskContinuation } from './core/task-continuation-caller.js';
 import { appendUnsentInputs, removeTakenUnsentInputs, isUnsentInputReplayable, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs } from './services/unsent-input-journal.js';
 import { reuseTMatesFinal, tmatesFinalAttempt } from './services/tmates-final-handoff.js';
 import { UniversalOutputHandoff } from './services/universal-output-handoff.js';
@@ -18329,8 +18330,19 @@ function takeUnsentInputsFromPredecessor(cfg: Extract<DaemonToWorker, { type: 'i
   const path = unsentInputJournalPath();
   if (!path || cfg.adoptMode || isCodexAppCliId(cfg.cliId)) return [];
   try {
-    const { inputs, expired, unconfirmed } = takeUnsentInputs(path);
+    const taken = takeUnsentInputs(path);
+    const inputs = taken.inputs.map(input => revalidateRestoredTaskContinuation(input, {
+      sessionId: cfg.sessionId,
+      larkAppId: cfg.larkAppId,
+      sourceRegistry: cfg.taskContinuationSourceRegistry,
+    }));
+    const downgradedContinuations = taken.inputs.filter((input, index) =>
+      input.trustedCaller?.taskContinuation && !inputs[index]?.trustedCaller?.taskContinuation).length;
+    const { expired, unconfirmed } = taken;
     predecessorUnsentInputsTaken = true;
+    if (downgradedContinuations > 0) {
+      log(`Re-queued ${downgradedContinuations} cross-chat input(s) as ordinary serial input because their source continuation is no longer valid`);
+    }
     for (const input of inputs) {
       const hostRun = input.turnId ? cfg.scheduledRuns?.[input.turnId]
         ?? (cfg.scheduledRun?.turnId === input.turnId ? cfg.scheduledRun : undefined) : undefined;

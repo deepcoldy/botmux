@@ -17,9 +17,11 @@
  * unknown, so they are reported as unconfirmed — neither dropped silently nor
  * typed in twice.
  *
- * Only plain inputs are saved: durable / meeting / Codex App / continuation /
- * queued-activation / at-most-once inputs have their own recovery owners or
- * must never be replayed (see {@link isUnsentInputReplayable}).
+ * Only plain inputs and caller-scoped cross-chat continuations are saved:
+ * durable / meeting / Codex App / top-level continuation / queued-activation /
+ * at-most-once inputs have their own recovery owners or must never be replayed
+ * (see {@link isUnsentInputReplayable}). A restored caller-scoped continuation is
+ * revalidated against the daemon's current source-turn registry before queueing.
  */
 import { mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -56,7 +58,6 @@ export function isUnsentInputReplayable(item: PendingCliInput): boolean {
     && !item.codexAppDispatchId
     && !item.queuedActivationToken
     && !item.taskContinuation
-    && !item.trustedCaller?.taskContinuation
     && !item.mojoLivePatch
     && typeof item.content === 'string'
     && item.content.length > 0;
