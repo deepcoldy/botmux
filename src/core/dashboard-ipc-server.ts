@@ -6615,7 +6615,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   let bot: ReturnType<typeof getBot>['config'];
   try { bot = larkToolBotConfig(targetLarkAppId!); }
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
-  if (ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
+  if (!ephemeralWorkflow && ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
     || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
     const live = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession }) : undefined;
     if (!live) return jsonRes(res, 403, { ok: false, error: 'internal_identity_unverified' });
@@ -7012,12 +7012,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // Under the owner fallback an owner-actor trigger is one more turn nobody
   // started: it acts as the owner it names (core/lark-user-owner-fallback).
   const ownerOpenId = getOwnerOpenId(bot.larkAppId);
-  const ownerActorFallback = !!liveOrigin && ownerActorTurnFallsBack({
+  // A v3 node id is an opaque DAG identifier, not an ordinary daemon turn
+  // namespace. Its daemon-frozen initiator is authoritative; never reclassify
+  // it as internal, runAs, owner-actor or unattended from a user-chosen prefix.
+  const ownerActorFallback = !ephemeralWorkflow && !!liveOrigin && ownerActorTurnFallsBack({
     bot, session: ds?.session, ownerOpenId, turnId: identityTurnId ?? turnId,
     principalOpenId: turnCaller, speakers: liveOrigin.speakers,
     provenanceIncomplete: liveOrigin.provenanceIncomplete,
   });
-  if (!allowsPersonalIdentityForTurn(identityTurnId ?? turnId, bot.triggerUserAuth) && !ownerActorFallback) {
+  if (!ephemeralWorkflow && !allowsPersonalIdentityForTurn(identityTurnId ?? turnId, bot.triggerUserAuth) && !ownerActorFallback) {
     return jsonRes(res, 403, { ok: false, error: 'unattended_turn' });
   }
   if (process.platform === 'linux' && !execution && !detachedForUser) {
@@ -7109,8 +7112,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // lark-cli bypasses publishTurnCliIdentity, so enforce that turn's live
   // permission fence here as well. Owner actors deliberately keep their old
   // static-owner semantics and never take this extra contact/allowlist path.
-  const requestedRunAsTurn = isRunAsTurnId(turnId);
-  const runAsTurn = requestedRunAsTurn || isRunAsTurnId(identityTurnId);
+  const requestedRunAsTurn = !ephemeralWorkflow && isRunAsTurnId(turnId);
+  const runAsTurn = !ephemeralWorkflow && (requestedRunAsTurn || isRunAsTurnId(identityTurnId));
   // A runAs envelope adopted over another active turn preserves that turn's
   // caller. It is not the person named by this runAs request; never authenticate
   // such an inherited principal as a successful runAs execution.
@@ -7226,7 +7229,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // or instruction to request scopes (when the platform could not send its card, it names
   // the generic platform credentials page), and the person gets the private notice.
   // A credential that resolves again ends the lapse, so the next one is a new notice.
-  if (isUnattendedIdentityTurnId(identityTurnId ?? turnId) && triggerUserAuthApplies(bot.triggerUserAuth, 'lark-cli')) {
+  if (!ephemeralWorkflow && isUnattendedIdentityTurnId(identityTurnId ?? turnId) && triggerUserAuthApplies(bot.triggerUserAuth, 'lark-cli')) {
     const locale = localeForBot(bot.larkAppId);
     const task = unattendedTask(bot.larkAppId, params.sessionId, identityTurnId ?? turnId, locale);
     if (resolved.ok) {

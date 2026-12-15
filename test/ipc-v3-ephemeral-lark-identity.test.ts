@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,10 @@ import {
 } from '../src/workflows/v3/ephemeral-lark-identity.js';
 import { nodeTsRunnerPrefix, spawnTsScript } from './helpers/ts-runner.js';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
+import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
+import { GOAL_ENV, type RunNodeRequest } from '../src/workflows/v3/contract.js';
+import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
+import { validateDag } from '../src/workflows/v3/dag.js';
 
 const runId = 'run-v3';
 const attemptId = 'research/attempts/001';
@@ -28,6 +33,7 @@ const cliProcStart = readProcessStartIdentity(process.pid)!;
 
 let dir: string;
 let previousDataDir: string;
+let requestSessionId = sessionId;
 let ipc: IpcServerHandle | undefined;
 let binding: LarkToolBinding;
 let registration: V3EphemeralLarkIdentityRegistration | undefined;
@@ -37,6 +43,7 @@ const botToken = vi.fn<() => Promise<unknown>>();
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'ipc-v3-ephemeral-lark-'));
+  requestSessionId = sessionId;
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dir;
   botConfig = {
@@ -66,6 +73,7 @@ afterEach(async () => {
   config.session.dataDir = previousDataDir;
   setIpcAuthSecret(null);
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   while (tokenFiles.length > 0) rmSync(tokenFiles.pop()!, { force: true });
   rmSync(dir, { recursive: true, force: true });
 });
@@ -96,6 +104,40 @@ function register(ownerOpenId?: string, attest = true, ids: { sourceAppId?: stri
   });
 }
 
+function registerNode(nodeId: string, initiatorOpenId = 'ou_sender'): void {
+  // Keep the fixture honest: these are valid DAG ids, not reserved turn names
+  // rejected by workflow validation.
+  validateDag({ runId: `validate-${nodeId}`, nodes: [{ id: nodeId, type: 'goal', goal: 'valid node' }] });
+  const nodeAttemptId = `${nodeId}/attempts/001`;
+  requestSessionId = syntheticSessionUuid(`v3-${runId}-${nodeAttemptId}`);
+  binding = prepareLarkToolEnv({
+    env: { PATH: '/usr/bin:/bin', BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
+    dataDir: dir, sessionId: requestSessionId, appId: 'cli_bound', brand: 'lark',
+  });
+  const worker = { pid: process.pid, send: vi.fn(), on: vi.fn(), kill: vi.fn() } as unknown as WorkerHandle;
+  registration = registerV3EphemeralLarkIdentity({
+    dataDir: dir, sessionId: requestSessionId, runId, attemptId: nodeAttemptId,
+    worker, workerGeneration: 1, backendType: 'pty',
+    botSnapshot: { larkAppId: 'cli_bound', cliId: 'traex', workingDir: dir },
+    chatBinding: {
+      larkAppId: 'cli_bound', chatId: 'oc_chat', chatType: 'group', rootMessageId: 'om_root',
+      ...(initiatorOpenId ? { ownerOpenId: initiatorOpenId } : {}),
+    },
+  });
+  registration.update({
+    type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+    cliPid: process.pid, cliProcStart, cliSpawnGeneration: 1,
+  });
+  registration.update({
+    type: 'managed_turn_origin', sessionId: requestSessionId, capability: `cap-${nodeId}`, turnId: nodeAttemptId,
+  });
+}
+
+function withAuthenticatedSequence<T extends object>(event: T, sequence: number): T {
+  Object.defineProperty(event, 'botmuxAuthenticatedContractSequence', { value: sequence, enumerable: false });
+  return event;
+}
+
 function rebind(appId: string): void {
   binding = prepareLarkToolEnv({
     env: { PATH: '/usr/bin:/bin', BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
@@ -104,7 +146,7 @@ function rebind(appId: string): void {
 }
 
 async function request(mode: 'bot' | 'user', options: { accessKey?: string; as?: string; machineCredential?: boolean } = {}) {
-  return fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${sessionId}/lark-tool-identity`, {
+  return fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${requestSessionId}/lark-tool-identity`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -112,6 +154,101 @@ async function request(mode: 'bot' | 'user', options: { accessKey?: string; as?:
     },
     body: JSON.stringify({ mode, ...(options.as ? { as: options.as } : {}), ...(options.machineCredential ? { machineCredential: true } : {}) }),
   });
+}
+
+class ManagedPoolWorker extends EventEmitter {
+  readonly pid = process.pid;
+  init: any;
+  rawInput: any;
+  scope?: WorkerSessionEventScope;
+  private initResolve!: () => void;
+  readonly initialized = new Promise<void>(resolve => { this.initResolve = resolve; });
+
+  send(message: any): void {
+    if (message.type === 'init') {
+      this.init = message;
+      const contract = message.sessionContract;
+      if (!contract) throw new Error('managed pool test requires an authenticated session contract');
+      this.scope = new WorkerSessionEventScope(contract.session, contract.worker);
+      const binding = this.scope.beginRuntime();
+      this.scope.enterRuntime(binding);
+      this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
+      this.emitMessage({
+        type: 'runtime_binding', bindingId: binding.bindingId,
+        identity: { backend: 'pty', physicalId: 'ipc-v3-real-pool', proof: 'opaque' },
+      });
+      this.initResolve();
+    } else if (message.type === 'runtime_contract_assigned') {
+      this.scope?.assign(message.bindingId, message.runtime);
+    } else if (message.type === 'raw_input') {
+      this.rawInput = message;
+    }
+  }
+
+  kill(): void { /* test controls the outer close edge */ }
+
+  prepareMessage(message: any): any {
+    const binding = this.scope?.currentBinding();
+    const execution = ['managed_turn_origin', 'managed_turn_origin_revoked'].includes(message.type)
+      ? this.rawInput?.sessionCommand?.execution : undefined;
+    const origin = binding
+      ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
+      : undefined;
+    return this.scope ? { ...message, sessionContract: this.scope.envelope(origin) } : message;
+  }
+
+  emitPrepared(message: any): void {
+    this.emit('message', message);
+  }
+
+  emitMessage(message: any): void {
+    this.emitPrepared(this.prepareMessage(message));
+  }
+}
+
+async function startManagedPoolAttempt() {
+  vi.stubEnv('BOTMUX_DAEMON_IPC_PORT', String(ipc!.port));
+  const worker = new ManagedPoolWorker();
+  const pool = createEphemeralPool({
+    factory: { spawn: () => worker as unknown as WorkerHandle }, workerPath: '/tmp/unused-worker.js',
+    quiesceMs: 1, cancelGraceMs: 100,
+    resolveLarkAppSecret: () => 'bound-secret', resolveBot: () => botConfig,
+    daemonManagedLarkIdentity: true,
+  });
+  const attemptDir = join(dir, 'research', 'attempts', '001');
+  const requestNode: RunNodeRequest = {
+    runId, attemptId,
+    node: { id: 'research', type: 'goal', goal: 'probe', bot: 'cli_bound', depends: [], inputs: [], humanGate: null },
+    botSnapshot: { larkAppId: 'cli_bound', cliId: 'traex', workingDir: dir },
+    runDir: dir, attemptDir, inputsPath: join(attemptDir, 'inputs.json'), outputDir: join(attemptDir, 'work'),
+    env: {
+      [GOAL_ENV.GOAL_PATH]: join(attemptDir, 'goal.txt'),
+      [GOAL_ENV.INPUTS_PATH]: join(attemptDir, 'inputs.json'),
+      [GOAL_ENV.OUTPUT_DIR]: join(attemptDir, 'work'),
+      [GOAL_ENV.MANIFEST_PATH]: join(attemptDir, 'manifest.json'),
+      [GOAL_ENV.ATTEMPT_DIR]: attemptDir,
+    },
+    timeoutMs: 60_000,
+    chatBinding: {
+      larkAppId: 'cli_bound', chatId: 'oc_chat', chatType: 'group', rootMessageId: 'om_root', ownerOpenId: 'ou_sender',
+    },
+  };
+  const running = pool.runNode(requestNode);
+  await worker.initialized;
+  expect(worker.init.sessionId).toBe(sessionId);
+  worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+  worker.emitMessage({ type: 'prompt_ready' });
+  expect(worker.rawInput).toBeDefined();
+  worker.emitMessage({
+    type: 'local_process_attestation', backendType: 'pty', credentialIsolated: false,
+    cliPid: process.pid, cliProcStart, cliSpawnGeneration: 1,
+  });
+  return { worker, running };
+}
+
+async function closeManagedPoolAttempt(worker: ManagedPoolWorker, running: Promise<unknown>): Promise<void> {
+  worker.emit('close', 1);
+  await running;
 }
 
 describe('v3 ephemeral lark-tool IPC identity', () => {
@@ -136,6 +273,111 @@ describe('v3 ephemeral lark-tool IPC identity', () => {
     expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin).toMatchObject({
       turnId: attemptId, callerOpenId: 'ou_sender',
     });
+  });
+
+  it.each(['research', 'trg_runas_demo', 'trg_runas_internal_demo', 'trg_owner_demo'])(
+    'treats the valid DAG node id %s as opaque for bot and user identity',
+    async nodeId => {
+      registerNode(nodeId);
+
+      const bot = await request('bot');
+      expect(bot.status).toBe(200);
+      expect(await bot.json()).toMatchObject({ ok: true, mode: 'bot', credential: 'bound-bot-token' });
+      const user = await request('user');
+      expect(user.status).toBe(200);
+      expect(await user.json()).toMatchObject({ ok: true, mode: 'user', credential: 'bound-user-token' });
+      expect(tokens.resolveUserToken).toHaveBeenCalledWith(
+        'cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined,
+      );
+    },
+  );
+
+  it('keeps ephemeral missing-grant guidance for a reserved-looking node id', async () => {
+    botConfig.triggerUserAuth = { enabled: true, tools: ['lark-cli'] };
+    registerNode('trg_runas_demo');
+    vi.mocked(tokens.resolveUserToken).mockResolvedValueOnce(null);
+
+    const response = await request('user');
+    expect(response.status).toBe(403);
+    const refusal = await response.json();
+    expect(refusal.error).toContain('/login');
+    expect(refusal.error).toContain('retry this workflow node');
+    expect(refusal.error).not.toContain('reason=unattended');
+  });
+
+  it('does not apply owner-actor fallback to an owner-named ephemeral node', async () => {
+    registerNode('trg_owner_demo', 'ou_owner');
+    vi.mocked(tokens.resolveUserToken).mockResolvedValueOnce(null);
+
+    const response = await request('user');
+    expect(response.status).toBe(403);
+    const refusal = await response.json();
+    expect(refusal.error).toContain('/login');
+    expect(refusal.error).toContain('retry this workflow node');
+    expect(refusal.error).not.toContain('Nobody started this turn');
+  });
+
+  it('drops non-increasing authenticated origin publications', () => {
+    register('ou_sender');
+    registration!.update(withAuthenticatedSequence({
+      type: 'managed_turn_origin', sessionId, capability: 'cap-new', turnId: attemptId,
+    }, 20));
+    registration!.update(withAuthenticatedSequence({
+      type: 'managed_turn_origin', sessionId, capability: 'cap-stale', turnId: attemptId,
+    }, 19));
+    registration!.update(withAuthenticatedSequence({
+      type: 'managed_turn_origin', sessionId, capability: 'cap-duplicate-sequence', turnId: attemptId,
+    }, 20));
+
+    expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.capability).toBe('cap-new');
+  });
+
+  it('fences a delayed older contract origin after a newer publication in the real pool', async () => {
+    const { worker, running } = await startManagedPoolAttempt();
+    try {
+      const delayed = worker.prepareMessage({
+        type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-delayed-old',
+      });
+      worker.emitMessage({ type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-new' });
+      worker.emitPrepared(delayed);
+
+      expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.capability).toBe('cap-new');
+    } finally {
+      await closeManagedPoolAttempt(worker, running);
+    }
+  });
+
+  it('keeps a rotated capability live through a stale revoke in the real pool and IPC path', async () => {
+    const { worker, running } = await startManagedPoolAttempt();
+    try {
+      worker.emitMessage({ type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-old' });
+      worker.emitMessage({ type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-new' });
+      worker.emitMessage({ type: 'managed_turn_origin_revoked', sessionId, turnId: attemptId, capability: 'cap-old' });
+
+      expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin?.capability).toBe('cap-new');
+      const user = await request('user');
+      expect(user.status).toBe(200);
+      expect(await user.json()).toMatchObject({ ok: true, credential: 'bound-user-token' });
+    } finally {
+      await closeManagedPoolAttempt(worker, running);
+    }
+  });
+
+  it('never returns a user token when a revoked capability is republished through the real pool', async () => {
+    const { worker, running } = await startManagedPoolAttempt();
+    try {
+      worker.emitMessage({ type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-old' });
+      worker.emitMessage({ type: 'managed_turn_origin_revoked', sessionId, turnId: attemptId, capability: 'cap-old' });
+      worker.emitMessage({ type: 'managed_turn_origin', sessionId, turnId: attemptId, capability: 'cap-old' });
+
+      expect(findV3EphemeralLarkIdentity(sessionId)?.managedTurnOrigin).toBeUndefined();
+      const user = await request('user');
+      expect(user.status).toBe(403);
+      expect(await user.json()).not.toHaveProperty('credential');
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    } finally {
+      await closeManagedPoolAttempt(worker, running);
+    }
   });
 
   it('explains /login after a missing grant or scopes and succeeds on the immediate node retry', async () => {

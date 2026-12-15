@@ -886,6 +886,14 @@ async function runNodeWithLogs(
         }
         const admission = controller.ingest(event as unknown as import('../../core/session-controller.js').ControlledWorkerMessage, bootstrap.worker);
         if (admission.kind === 'reject' || admission.kind === 'defer') return;
+        if (event.type === 'managed_turn_origin' || event.type === 'managed_turn_origin_revoked') {
+          // The registry must consume the gateway-authenticated order, never a
+          // worker-supplied wire field. Match ordinary worker-pool's private
+          // marker so delayed origin publications and revocations are fenced.
+          Object.defineProperty(event, 'botmuxAuthenticatedContractSequence', {
+            value: admission.context.sequence, enumerable: false,
+          });
+        }
         if (event.sessionContract) controller.store.acknowledgeDeferred(controller.ref, event.sessionContract.eventId);
         if (admission.kind === 'historical' && event.type !== 'final_output') return;
       }

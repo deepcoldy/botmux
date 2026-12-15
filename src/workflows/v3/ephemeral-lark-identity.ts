@@ -25,6 +25,15 @@ interface Entry {
 
 const attempts = new Map<string, Entry>();
 
+/** The contract gateway authenticates this sequence before the pool delivers an
+ * origin event. Like ordinary worker-pool, keep it off the worker wire shape. */
+function authenticatedEventSequence(event: WorkerToDaemon): number | undefined {
+  const descriptor = Object.getOwnPropertyDescriptor(event, 'botmuxAuthenticatedContractSequence');
+  return descriptor?.enumerable === false && typeof descriptor.value === 'number'
+    && Number.isSafeInteger(descriptor.value) && descriptor.value >= 1
+    ? descriptor.value : undefined;
+}
+
 /** The only principal an ephemeral attempt may inherit. open_id is app-scoped:
  * a source Bot's ou_ is never reused for a different node Bot. */
 export function v3EphemeralRunInitiatorOpenId(
@@ -122,6 +131,26 @@ export function registerV3EphemeralLarkIdentity(input: {
     return [...identities].sort();
   };
 
+  const revokedCapabilities = new Set<string>();
+  let highestAuthenticatedSequence = 0;
+  const rememberRevokedCapability = (capability: string): void => {
+    revokedCapabilities.add(capability);
+    // One registration belongs to exactly one worker generation. Bound the
+    // tombstones as ordinary worker-pool does; close drops the whole set.
+    if (revokedCapabilities.size > 256) {
+      revokedCapabilities.delete(revokedCapabilities.values().next().value!);
+    }
+  };
+  const advanceAuthenticatedSequence = (event: WorkerToDaemon): boolean => {
+    const sequence = authenticatedEventSequence(event);
+    if (sequence === undefined) return true;
+    if (sequence <= highestAuthenticatedSequence) return false;
+    // Advance before validation or process snapshot can fail. An older delayed
+    // publication must not refill an origin after a newer refused event.
+    highestAuthenticatedSequence = sequence;
+    return true;
+  };
+
   const update = (event: WorkerToDaemon): void => {
     if (closed) return;
     try {
@@ -144,8 +173,16 @@ export function registerV3EphemeralLarkIdentity(input: {
         }
         case 'managed_turn_origin': {
           if (event.sessionId !== input.sessionId) return;
+          if (!advanceAuthenticatedSequence(event)) return;
           if (event.turnId !== input.attemptId || !event.capability) {
             ds.managedTurnOrigin = undefined;
+            return;
+          }
+          if (revokedCapabilities.has(event.capability)) {
+            // A delayed publication must never reinstall a revoked token. If
+            // ambiguous ordering left that same token installed, fail closed;
+            // a replay of an older token must not clear its rotated successor.
+            if (ds.managedTurnOrigin?.capability === event.capability) ds.managedTurnOrigin = undefined;
             return;
           }
           const previous = ds.managedTurnOrigin;
@@ -164,10 +201,26 @@ export function registerV3EphemeralLarkIdentity(input: {
           };
           return;
         }
-        case 'managed_turn_origin_revoked':
-          if (event.sessionId === input.sessionId
-            && (event.turnId === undefined || event.turnId === input.attemptId)) ds.managedTurnOrigin = undefined;
+        case 'managed_turn_origin_revoked': {
+          if (event.sessionId !== input.sessionId
+            || (event.turnId !== undefined && event.turnId !== input.attemptId)) return;
+          if (event.capability) rememberRevokedCapability(event.capability);
+          const sequenceAdvanced = advanceAuthenticatedSequence(event);
+          if (!sequenceAdvanced) {
+            // Revocation fails closed even if its delivery was delayed, but an
+            // old token can only clear itself, never a rotated successor.
+            if (event.capability && ds.managedTurnOrigin?.capability === event.capability) {
+              ds.managedTurnOrigin = undefined;
+            }
+            return;
+          }
+          // An unbound revoke is the worker's conservative teardown/backstop.
+          // A capability-bearing revoke only clears that exact current token.
+          if (!event.capability || ds.managedTurnOrigin?.capability === event.capability) {
+            ds.managedTurnOrigin = undefined;
+          }
           return;
+        }
         case 'session_identity_decision':
           if (event.sessionId !== input.sessionId) return;
           ds.reportedIdentityModel = {
