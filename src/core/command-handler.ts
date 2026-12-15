@@ -4659,7 +4659,7 @@ export async function handleCommand(
           break;
         }
         const closedSessionId = ds.session.sessionId;
-        const detached = await withBotTurnMutation(ds.larkAppId, async () => {
+        const detachMutation = await tryWithBotTurnMutation(ds.larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, async () => {
           const current = [...activeSessions.values()].find(
             candidate => candidate.session.sessionId === closedSessionId,
           );
@@ -4672,6 +4672,11 @@ export async function handleCommand(
             return 'refused' as const;
           }
         });
+        if (!detachMutation.acquired) {
+          await sessionReply(rootId, t('cmd.close.admission_busy', undefined, loc));
+          break;
+        }
+        const detached = detachMutation.value;
         if (detached === 'missing') {
           await replyNoSession(replyHere, loc);
           break;

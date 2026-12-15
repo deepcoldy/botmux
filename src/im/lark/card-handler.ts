@@ -4769,7 +4769,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
         });
         const locDs = localeForBot(ds.larkAppId);
-        if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+        if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
         const disconnected = mutation.value;
         if (disconnected === 'missing') {
           return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
@@ -4854,7 +4854,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
         return { status: 'closed' as const, current, botCfg, card, patchClickedCardInPlace };
       });
-      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
       const closed = mutation.value;
       if (!closed) {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
@@ -5038,7 +5038,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         }
       });
       const locDs = localeForBot(ds.larkAppId);
-      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(larkAppId)) } };
+      if (!mutation.acquired) return { toast: { type: 'warning', content: t('cmd.close.admission_busy', undefined, localeForBot(ds.larkAppId)) } };
       const disconnected = mutation.value;
       if (disconnected === 'missing') {
         return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
