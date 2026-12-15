@@ -4,8 +4,8 @@ import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js'
 import type { GitPushHostRunner, GitPushHostResult } from './git-push-host.js';
 import { constants, closeSync, mkdtempSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ERROR_CODES, decodeBytedcliBase64,
-  type BytedcliExecResponse, type BytedcliExecErrorCode, type BytedcliEffectiveIdentity } from '../cli/bytedcli-exec-protocol.js';
+import { BYTEDCLI_EXEC_SCHEMA, BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ERROR_CODES, decodeBytedcliBase64, parseBytedcliUpstreamDiagnostics,
+  type BytedcliExecResponse, type BytedcliExecErrorCode, type BytedcliEffectiveIdentity, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import { parseBytedcliOperation, assertBytedcliAuditedRelease, isBytedcliWriteLike, type BytedcliOperation } from './bytedcli-operation-policy.js';
 import { ensureBytedcliPrivateDirectory, type BytedcliAuditRecord, type BytedcliAuditSink } from './bytedcli-broker-audit.js';
 import { bytedcliSafeFingerprint, type BytedcliAuthorityRecheck, type BytedcliVerifiedActor,
@@ -123,11 +123,12 @@ function errorCode(error: unknown): BytedcliExecErrorCode {
   return (BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(code) ? code as BytedcliExecErrorCode : 'internal_error';
 }
 function rejectResponse(request: BytedcliExecutionRequest, code: BytedcliExecErrorCode,
-  identity: BytedcliEffectiveIdentity = { kind: 'none' }, unknownWrite = false): BytedcliExecResponse {
+  identity: BytedcliEffectiveIdentity = { kind: 'none' }, unknownWrite = false, upstream?: BytedcliUpstreamDiagnostics): BytedcliExecResponse {
   return Object.freeze({ schema: BYTEDCLI_EXEC_SCHEMA, requestId: request.requestId, operationId: request.operation.id,
     operationEffect: request.operation.effect,
     effectiveIdentity: identity, outcome: unknownWrite ? 'write_outcome_unknown' : 'rejected',
-    stdoutBase64: '', stderrBase64: '', exitCode: 77, errorCode: unknownWrite ? 'write_outcome_unknown' : code });
+    stdoutBase64: '', stderrBase64: '', exitCode: 77, errorCode: unknownWrite ? 'write_outcome_unknown' : code,
+    ...(unknownWrite ? { failureCode: code } : {}), ...(upstream ? { upstream } : {}) });
 }
 function tupleOf(authority: BytedcliFrozenAuthority): string {
   return JSON.stringify([executionOf(authority), authority.policyFingerprint, authority.executionIdentity ?? null, authority.actor ?? null]);
@@ -534,10 +535,18 @@ export class BytedcliExecutor {
           stageDurationMs: Date.now() - stageStarted, dispatched });
       }
       const unknown = dispatched && isBytedcliWriteLike(request.operation.effect);
-      const response = rejectResponse(request, code, identity, unknown);
+      let upstream: BytedcliUpstreamDiagnostics | undefined;
+      if (error instanceof BytedcliBrokerError && error.upstream) {
+        try { upstream = parseBytedcliUpstreamDiagnostics(JSON.parse(redactBytedcliOutput(
+          Buffer.from(JSON.stringify(error.upstream)), [lease?.jwt ?? '']).toString('utf8'))); }
+        catch { /* invalid diagnostic metadata cannot change the failure outcome */ }
+      }
+      const response = rejectResponse(request, code, identity, unknown, upstream);
       if (auditBase) {
         try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
-          errorCode: response.errorCode, durationMs: Date.now() - started, exitCode: 77 })); } catch { /* persisted intent remains authoritative */ }
+          errorCode: response.errorCode, ...(response.failureCode ? { failureCode: response.failureCode } : {}),
+          ...(response.upstream ? { upstream: response.upstream } : {}),
+          durationMs: Date.now() - started, exitCode: 77 })); } catch { /* persisted intent remains authoritative */ }
       }
       return response;
     } finally {

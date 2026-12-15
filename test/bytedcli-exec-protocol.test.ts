@@ -6,6 +6,18 @@ const response = { schema: 'botmux.bytedcli-exec.v1', requestId: 'request-1', op
   effectiveIdentity: { kind: 'machine' }, outcome: 'completed', stdoutBase64: 'b2sK', stderrBase64: '', exitCode: 0 };
 
 describe('ByteCloud broker wire validation', () => {
+  it('preserves closed upstream metadata without changing uncertain-write semantics', () => {
+    const failed = { ...response, operationEffect: 'write', effectiveIdentity: { kind: 'actor' }, outcome: 'write_outcome_unknown',
+      exitCode: 77, errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed',
+      upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
+    expect(protocol.parseBytedcliExecResponse(JSON.stringify(failed))).toEqual(failed);
+    for (const upstream of [{ httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '200' }, { businessCode: 'x'.repeat(129) },
+      { businessCode: 'Bearer secret' }, { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
+      { httpStatus: 200, message: 'secret' }, { httpStatus: 200, headers: { cookie: 'secret' } }]) {
+      expect(() => protocol.parseBytedcliExecResponse({ ...failed, upstream })).toThrow();
+    }
+    expect(() => protocol.parseBytedcliExecResponse({ ...failed, failureCode: 'arbitrary-secret' })).toThrow();
+  });
   it('accepts legacy effect omission and projects only valid host effects and identities', () => {
     expect(protocol.parseBytedcliExecResponse(response)).not.toHaveProperty('operationEffect');
     expect(protocol.parseBytedcliExecResponse({ ...response, operationEffect: 'read' }).operationEffect).toBe('read');

@@ -7,6 +7,8 @@ import type { BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { SkillApiDescriptor } from './bytedcli-skill-api.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
 import { safeDutyPlan } from './bytedcli-duty-plan.js';
+import { parseBytedcliUpstreamDiagnostics, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
+import type { IncomingHttpHeaders } from 'node:http';
 export interface BytedcliHostApiInvocation {
   readonly requestRoot?: string; readonly home?: string; readonly cwd?: string;
   readonly descriptor: SkillApiDescriptor; readonly lease: BytedcliCredentialLease; readonly signal: AbortSignal;
@@ -16,6 +18,19 @@ export type BytedcliHostApiRunner = (input: BytedcliHostApiInvocation) => Promis
 const jsonResult = (data: unknown, exitCode = 0): BytedcliChildResult => ({ stdout: Buffer.from(JSON.stringify(data) + '\n'), stderr: Buffer.alloc(0), exitCode });
 const dutyFailure = (code: 'DUTY_PLAN_NOT_FOUND' | 'DUTY_API_INVALID_RESPONSE' | 'DUTY_API_ERROR') =>
   jsonResult({ status: 'error', data: null, error: { code } }, 1);
+function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHeaders, data: any, secret: string): BytedcliUpstreamDiagnostics | undefined {
+  const metadata: Record<string, unknown> = {};
+  const secrets = secret ? [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')] : [];
+  const add = (key: keyof BytedcliUpstreamDiagnostics, value: unknown) => {
+    if (value === undefined || typeof value === 'string' && secrets.some(secret => value.includes(secret))) return;
+    try { Object.assign(metadata, parseBytedcliUpstreamDiagnostics({ [key]: value })); } catch { /* untrusted metadata is omitted */ }
+  };
+  add('httpStatus', status);
+  add('logId', headers['x-tt-logid'] ?? headers['x-request-id']);
+  const code = data?.error?.code ?? data?.code ?? data?.error_code;
+  add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
+  return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
+}
 /** Frozen daemon networking only. Never consult Agent/process env at dispatch.
  * Node HTTPS does not follow redirects. A fresh agent prevents shared cookies. */
 export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest): BytedcliHostApiRunner {
@@ -43,17 +58,19 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
     const agent = new ProxyAgent({ getProxyForUrl: proxyFor, ca: [...ca], rejectUnauthorized: true });
     try {
       return await new Promise<BytedcliChildResult>((resolve, reject) => {
+        let upstream: BytedcliUpstreamDiagnostics | undefined;
+        const fail = (error: unknown) => reject(new BytedcliBrokerError(
+          error instanceof BytedcliBrokerError ? error.code : 'upstream_failed', upstream));
         const request = requestTransport(api.url, { method: api.method, headers, agent, ca: [...ca], rejectUnauthorized: true, signal: input.signal }, response => {
+          upstream = upstreamDiagnostics(response.statusCode, response.headers, undefined, lease.jwt);
           if (api.dutyPlan && response.statusCode === 404) {
             response.destroy();
             resolve(api.dutyPlan.format === 'results' ? jsonResult({ status: 'success', data: { results: [], count: 0 } }) : dutyFailure('DUTY_PLAN_NOT_FOUND'));
             return;
           }
-          if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-            response.destroy(); reject(new BytedcliBrokerError('upstream_failed')); return;
-          }
+          const httpOk = !!response.statusCode && response.statusCode >= 200 && response.statusCode < 300;
           const chunks: Buffer[] = []; let size = 0;
-          const sse = api.id === 'skill-api.mindai.tasks.events';
+          const sse = httpOk && api.id === 'skill-api.mindai.tasks.events';
           let sseTimer: ReturnType<typeof setTimeout> | undefined;
           const finishSse = (continued = false) => {
             if (!sse) return;
@@ -69,11 +86,12 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
           response.on('data', (chunk: Buffer) => {
             size += chunk.length;
             if (size > input.outputLimitBytes || !input.reserveOutput(chunk.length)) {
-              response.destroy(new BytedcliBrokerError('output_limit')); return;
+              const error = new BytedcliBrokerError('output_limit');
+              fail(error); response.destroy(error); return;
             }
             chunks.push(Buffer.from(chunk));
           });
-          response.once('error', reject);
+          response.once('error', fail);
           response.once('end', () => {
             if (sse) {finishSse();return;}
             try {
@@ -81,9 +99,11 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
               const text = Buffer.concat(chunks).toString('utf8');
               let data: any;
               try { data = JSON.parse(text); } catch {
-                if (api.dutyPlan) { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
+                if (httpOk && api.dutyPlan) { resolve(dutyFailure('DUTY_API_INVALID_RESPONSE')); return; }
                 throw new BytedcliBrokerError('upstream_failed');
               }
+              upstream = upstreamDiagnostics(response.statusCode, response.headers, data, lease.jwt);
+              if (!httpOk) throw new BytedcliBrokerError('upstream_failed');
               if (api.dutyPlan) {
                 if (data?.success === false || data?.error || data?.code !== undefined && ![0, 200].includes(data.code)
                   || data?.error_code !== undefined && data.error_code !== 0) { resolve(dutyFailure('DUTY_API_ERROR')); return; }
@@ -93,10 +113,10 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
                   : { results: [plan], count: 1 };
               } else if (data?.success === false || data?.error || typeof data?.code === 'number' && ![0, 200].includes(data.code)) throw new BytedcliBrokerError('upstream_failed');
               resolve({ stdout: Buffer.from(JSON.stringify({ status: 'success', data }) + '\n'), stderr: Buffer.alloc(0), exitCode: 0 });
-            } catch { reject(new BytedcliBrokerError('upstream_failed')); }
+            } catch (error) { fail(error); }
           });
         });
-        request.once('error', reject);
+        request.once('error', fail);
         // Fence conservatively before the first possible byte leaves the host.
         input.onDispatch(); request.end(body);
       });
