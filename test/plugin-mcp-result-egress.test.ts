@@ -375,6 +375,8 @@ describe('host-required MCP result isolation', () => {
     const forged = { botmuxTrustedCaller: { requestUserUnionId: 'on_author_a' } };
     await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'capture-caller', sql: 'SELECT 1' }, _meta: forged });
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).hostCapabilities)
+      .toEqual(expect.arrayContaining(['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1']));
     expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
     expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ identity: quoting }));
