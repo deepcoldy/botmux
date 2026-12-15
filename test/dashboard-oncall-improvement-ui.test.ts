@@ -600,6 +600,35 @@ it('repairs a bound-only tenant permission and rechecks without starting owner O
   expect(improvementButton(root, 'oncallV2RunOnce').props.disabled).toBe(false);
 });
 
+it('links a pending follow-only user permission to the user console instead of the tenant console', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const config: OncallSelfImprovementConfig = {
+    enabled: true, time: '18:00', timezone: 'UTC', analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+  };
+  const tenantUrl = 'https://example.test/auth?token_type=tenant';
+  const userUrl = 'https://example.test/auth?q=im%3Achat.members%3Awrite_only&token_type=user';
+  const diagnostics: AuthorizationDiagnostics = {
+    appPermissions: { status: 'granted', scopes: [{
+      scope: 'im:message.group_msg', status: 'granted', name: { zh: '机器人读取群历史', en: 'Bot history' }, url: tenantUrl,
+    }] },
+    userPermissions: { status: 'pending_publication', scopes: [{
+      scope: 'im:chat.members:write_only', status: 'pending_publication', followOnly: true,
+      name: { zh: '邀请机器人入群', en: 'Invite the bot' }, url: userUrl,
+    }] },
+    redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+    publication: { status: 'published' },
+  };
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    config, readiness: { state: 'ready', source: 'local', checkedAt: 1 }, diagnostics, candidates: [], proposals: [],
+  })));
+  await act(async () => { mounted = TestRenderer.create(createElement(OncallImprovementSection, {
+    bot: { ...bot, oncallSelfImprovement: config, ownerGroupFollow: { enabled: true } }, active: true, patchBot: vi.fn(),
+  })); });
+  const root = mounted!.root;
+  expect(root.findAllByProps({ href: userUrl }).some(node => node.props.target === '_blank')).toBe(true);
+  expect(root.findAllByProps({ href: tenantUrl })).toHaveLength(0);
+});
+
 it.each([true, false])('separates an empty collection from follow consent (missing invitation grant: %s)', async missing => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const readiness = { state: 'no_oncall_groups', source: 'local', missingFollowScopes: missing ? ['im:chat.members:write_only'] : [] };

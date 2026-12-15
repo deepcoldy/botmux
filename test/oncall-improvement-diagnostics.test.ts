@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improvement/authorization-diagnostics.js';
 import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
+import { canAuthorizeDraft } from '../src/services/oncall-improvement/runtime.js';
 
 const bot = { larkAppId: 'cli_fixture', larkAppSecret: 'secret' } as BotConfig;
 const noConsole = async () => undefined;
@@ -72,6 +73,22 @@ it('does not claim missing app permissions when readback fails or lacks identity
   const platform = await oncallAuthorizationDiagnostics(bot, expanded, 'platform', { ...failed, readConsole: noConsole });
   expect(platform.redirect.url).toBeNull();
   expect(platform.userPermissions.scopes.every(s => s.status === 'unknown' && s.url === null)).toBe(true);
+});
+
+it('keeps platform user authorization actionable instead of inferring it from the bound app user bucket', async () => {
+  const executor = executorStub({ code: 0, data: { scopes: [
+    { scope_name: 'im:message.group_msg', scope_type: 'tenant', grant_status: 1 },
+    { scope_name: 'im:chat:read', scope_type: 'tenant', grant_status: 1 },
+  ] } });
+  const result = await oncallAuthorizationDiagnostics(bot, expanded, 'platform', { ...executor, readConsole: noConsole });
+  expect(result.appPermissions.status).toBe('granted');
+  // Platform grants belong to a different Feishu application. Bound-app rows
+  // cannot prove either the presence or absence of the platform user's grant.
+  expect(result.userPermissions.status).toBe('unknown');
+  expect(result.userPermissions.scopes.map(scope => [scope.scope, scope.status])).toEqual([
+    ['im:chat:read', 'unknown'], ['offline_access', 'unknown'],
+  ]);
+  expect(canAuthorizeDraft({ state: 'user_authorization_required', source: 'platform', checkedAt: 10 }, result)).toBe(true);
 });
 
 it('separates a drafted tenant permission from owner grants and a missing redirect', async () => {

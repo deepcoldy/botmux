@@ -113,9 +113,12 @@ export async function oncallAuthorizationDiagnostics(bot: BotConfig, settings: O
   const buildScope = (scope: string, tokenType: 'user' | 'tenant'): AuthorizationScope => {
     const matching = rows?.filter(row => larkScopeSatisfies(scope, row.scope_name));
     let status = consoleScopeStatus(consoleSnapshot?.scopes, scope, tokenType);
-    if (matching?.some(row => row.scope_type === tokenType && (row.grant_status === 1 || row.grant_status === 2))) {
+    // A platform user grant belongs to the platform's own Feishu application,
+    // not this bound app. Its user bucket cannot prove either grant or absence.
+    const boundAppRowsApply = tokenType === 'tenant' || source === 'local';
+    if (boundAppRowsApply && matching?.some(row => row.scope_type === tokenType && (row.grant_status === 1 || row.grant_status === 2))) {
       status = 'granted';
-    } else if (status === 'unknown' && matching && matching.every(row => row.scope_type !== undefined)) {
+    } else if (boundAppRowsApply && status === 'unknown' && matching && matching.every(row => row.scope_type !== undefined)) {
       status = 'missing';
     }
     return { scope, ...(tokenType === 'user' && !requiredScopes(settings).includes(scope) ? { followOnly: true } : {}),

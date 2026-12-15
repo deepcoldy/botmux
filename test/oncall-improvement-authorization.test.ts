@@ -1,12 +1,14 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { checkOncallImprovementCredential, createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
-import { normalizeOncallSelfImprovementConfig, requiredScopes } from '../src/services/oncall-improvement/policy.js';
+import { normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from '../src/services/oncall-improvement/policy.js';
 import { collectImprovementEvidence } from '../src/services/oncall-improvement/collector.js';
+import { ImprovementStore, type ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { BoundLarkUserCredential } from '../src/core/lark-tool-platform-credential.js';
+import { withFileLock } from '../src/utils/file-lock.js';
 
 const appId = 'cli_fixture';
 const owner = 'ou_fixture';
@@ -619,6 +621,277 @@ it('gives an automatic launch its own long-lived probe instead of joining an abo
     await vi.waitFor(() => expect(runtime.status(owner).run?.state).toBe('done'));
     expect(collect).toHaveBeenCalledOnce();
   } finally {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const persistentCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
+type RuntimeCredential = Parameters<typeof createOncallImprovementRuntime>[2]['credential'];
+function persistentRuntime(dir: string, settings: OncallSelfImprovementConfig, credential: RuntimeCredential, now: () => number = () => 10) {
+  return createOncallImprovementRuntime(appId, dir, {
+    bot: () => ({ ...bot, defaultOncall: { enabled: true, workingDir: dir }, oncallSelfImprovement: settings }),
+    owner: () => owner, groups: () => ['oc_fixture'], sessions: () => [], now, credential,
+    collect: async () => ({ coverage: persistentCoverage, evidence: [] }),
+    analyzer: () => ({ analyze: async () => '[]' }), notify: async () => 'om_fixture',
+  });
+}
+function persistentProposal(id: string, state: ImprovementProposal['state'], epoch: number): ImprovementProposal {
+  return { id, version: 'v1', nonce: `nonce-${id}`, epoch, owner, createdAt: 1, state,
+    edits: [], coverage: persistentCoverage, evidence: [], notification: { state: 'sent', messageId: `om_${id}` } };
+}
+
+it('fences legacy user proposals once when bound-only history upgrades to the Bot authority', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-tenant-upgrade-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  const credential: RuntimeCredential = async () => ({
+    readiness: { state: 'ready', checkedAt: 10 }, read: async () => ({ code: 0 }),
+  });
+  const runtime = persistentRuntime(dir, cfg, credential);
+  try {
+    await runtime.check();
+    const epoch = store.read().configEpoch;
+    store.transaction(state => {
+      // Released versions recorded the user issuer here for every successful read.
+      state.readyEpoch = epoch;
+      state.readySource = 'local';
+      for (const [id, proposalState] of [['pending', 'pending'], ['approved', 'approved'], ['applied', 'applied']] as const) {
+        store.addProposal(state, persistentProposal(id, proposalState, epoch));
+      }
+      state.run = { id: 'legacy-running', key: 'legacy-running', date: '2026-07-14', epoch, owner, state: 'running', startedAt: 1 };
+      return { value: undefined };
+    });
+
+    // The Bot is a different evidence authority even for the same bound chat.
+    // Preserve the released fail-closed transition instead of silently treating
+    // the old user evidence and in-flight run as equivalent.
+    expect((await runtime.check()).state).toBe('ready');
+    const upgraded = store.read();
+    expect(upgraded.configEpoch).toBe(epoch + 1);
+    expect(upgraded.readySource).toBeUndefined();
+    expect(upgraded.proposals.map(proposal => [proposal.id, proposal.state])).toEqual([
+      ['pending', 'superseded'], ['approved', 'superseded'], ['applied', 'applied'],
+    ]);
+    expect(upgraded.run).toMatchObject({ id: 'legacy-running', state: 'superseded', error: 'authority_changed' });
+
+    await runtime.check();
+    expect(store.read().configEpoch).toBe(epoch + 1);
+  } finally {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('retains expansion proposals while a legacy fallback exists and fences them when it disappears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-expansion-fallback-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  let legacyFallback = true;
+  const credential: RuntimeCredential = async () => ({
+    readiness: { state: 'ready', source: 'local', checkedAt: 10 },
+    read: async () => ({ code: 0 }), readChats: async () => ({ code: 0 }),
+    ...(legacyFallback ? { readFallback: async () => ({ code: 0 }) } : {}),
+  });
+  const runtime = persistentRuntime(dir, expanded, credential);
+  try {
+    await runtime.check();
+    const epoch = store.read().configEpoch;
+    expect(store.read().readySource).toBe('local');
+    store.transaction(state => {
+      store.addProposal(state, persistentProposal('pending', 'pending', epoch));
+      store.addProposal(state, persistentProposal('approved', 'approved', epoch));
+      return { value: undefined };
+    });
+
+    await runtime.check();
+    expect(store.read()).toMatchObject({ configEpoch: epoch, readySource: 'local' });
+    expect(store.read().proposals.map(proposal => proposal.state)).toEqual(['pending', 'approved']);
+
+    legacyFallback = false;
+    await runtime.check();
+    expect(store.read().configEpoch).toBe(epoch + 1);
+    expect(store.read().readySource).toBeUndefined();
+    expect(store.read().proposals.map(proposal => proposal.state)).toEqual(['superseded', 'superseded']);
+  } finally {
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('does not apply a legacy approval before the first tenant authority check settles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-upgrade-apply-race-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  const readyCheck = { readiness: { state: 'ready' as const, checkedAt: 10 }, read: async () => ({ code: 0 }) };
+  const seed = persistentRuntime(dir, cfg, async () => readyCheck);
+  await seed.check();
+  seed.stop();
+  const epoch = store.read().configEpoch;
+  store.transaction(state => {
+    state.readyEpoch = epoch;
+    state.readySource = 'local';
+    store.addProposal(state, persistentProposal('approved', 'approved', epoch));
+    return { value: undefined };
+  });
+
+  let entered = false;
+  let release!: (check: typeof readyCheck) => void;
+  const probe = new Promise<typeof readyCheck>(resolve => { release = resolve; });
+  const runtime = persistentRuntime(dir, cfg, () => { entered = true; return probe; });
+  let ticking: Promise<void> | undefined;
+  try {
+    ticking = runtime.tick();
+    await vi.waitFor(() => expect(entered).toBe(true));
+    expect(store.read().proposals[0]?.state).toBe('approved');
+    release(readyCheck);
+    await ticking;
+    expect(store.read().proposals[0]?.state).toBe('superseded');
+  } finally {
+    release(readyCheck);
+    if (ticking) await ticking;
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('releases a legacy expansion approval only after its retained user fallback is confirmed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-expansion-apply-gate-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  const readyCheck = {
+    readiness: { state: 'ready' as const, source: 'local' as const, checkedAt: 10 },
+    read: async () => ({ code: 0 }), readChats: async () => ({ code: 0 }), readFallback: async () => ({ code: 0 }),
+  };
+  const seed = persistentRuntime(dir, expanded, async () => readyCheck);
+  await seed.check();
+  seed.stop();
+  const epoch = store.read().configEpoch;
+  store.transaction(state => {
+    store.addProposal(state, persistentProposal('approved', 'approved', epoch));
+    return { value: undefined };
+  });
+
+  let entered = false;
+  let release!: (check: typeof readyCheck) => void;
+  const probe = new Promise<typeof readyCheck>(resolve => { release = resolve; });
+  const runtime = persistentRuntime(dir, expanded, () => { entered = true; return probe; });
+  let checking: Promise<unknown> | undefined;
+  try {
+    checking = runtime.check();
+    await vi.waitFor(() => expect(entered).toBe(true));
+    runtime.processApplies();
+    expect(store.read().proposals[0]?.state).toBe('approved');
+    release(readyCheck);
+    await checking;
+    runtime.processApplies();
+    expect(store.read().proposals[0]?.state).toBe('applied');
+    expect(store.read()).toMatchObject({ configEpoch: epoch, readySource: 'local' });
+  } finally {
+    release(readyCheck);
+    if (checking) await checking;
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('constructs conservatively with a malformed store so the existing tick error path can retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-malformed-store-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  store.transaction(() => ({ value: undefined }));
+  writeFileSync(store.path, '{"version":2,');
+  let runtime: ReturnType<typeof persistentRuntime> | undefined;
+  try {
+    runtime = persistentRuntime(dir, cfg, async () => ({
+      readiness: { state: 'ready', checkedAt: 10 }, read: async () => ({ code: 0 }),
+    }));
+    await expect(runtime.tick()).rejects.toThrow(SyntaxError);
+  } finally {
+    runtime?.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('holds an approval while a later fallback-revocation probe is in flight', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-revocation-apply-race-'));
+  let now = 10;
+  const store = new ImprovementStore(dir, appId, () => now);
+  const readyCheck = {
+    readiness: { state: 'ready' as const, source: 'local' as const, checkedAt: now },
+    read: async () => ({ code: 0 }), readChats: async () => ({ code: 0 }), readFallback: async () => ({ code: 0 }),
+  };
+  const revokedCheck = {
+    readiness: { state: 'ready' as const, source: 'local' as const, checkedAt: now },
+    read: async () => ({ code: 0 }), readChats: async () => ({ code: 0 }),
+  };
+  let credential: RuntimeCredential = async () => readyCheck;
+  const runtime = persistentRuntime(dir, expanded, (...args) => credential(...args), () => now);
+  let release!: (check: typeof revokedCheck) => void;
+  const probe = new Promise<typeof revokedCheck>(resolve => { release = resolve; });
+  let ticking: Promise<void> | undefined;
+  try {
+    await runtime.check();
+    const epoch = store.read().configEpoch;
+    store.transaction(state => {
+      store.addProposal(state, persistentProposal('approved', 'approved', epoch));
+      return { value: undefined };
+    });
+
+    now += 120_001;
+    let entered = false;
+    credential = () => { entered = true; return probe; };
+    ticking = runtime.tick();
+    await vi.waitFor(() => expect(entered).toBe(true));
+    runtime.processApplies();
+    expect(store.read().proposals[0]?.state).toBe('approved');
+    release(revokedCheck);
+    await ticking;
+    expect(store.read().proposals[0]?.state).toBe('superseded');
+  } finally {
+    release(revokedCheck);
+    if (ticking) await ticking;
+    runtime.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('holds an approval while a manual launch is waiting for the run lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oncall-launch-lock-gate-'));
+  const store = new ImprovementStore(dir, appId, () => 10);
+  store.transaction(() => ({ value: undefined }));
+  const readyCheck = {
+    readiness: { state: 'ready' as const, source: 'local' as const, checkedAt: 10 },
+    read: async () => ({ code: 0 }), readChats: async () => ({ code: 0 }), readFallback: async () => ({ code: 0 }),
+  };
+  const runtime = persistentRuntime(dir, expanded, async () => readyCheck);
+  let releaseLock!: () => void;
+  const lockGate = new Promise<void>(resolve => { releaseLock = resolve; });
+  let lockEntered = false;
+  const lock = withFileLock(store.path + '.run', async () => {
+    lockEntered = true;
+    await lockGate;
+  });
+  let launching: Promise<unknown> | undefined;
+  try {
+    await vi.waitFor(() => expect(lockEntered).toBe(true));
+    await runtime.check();
+    const epoch = store.read().configEpoch;
+    store.transaction(state => {
+      store.addProposal(state, persistentProposal('approved', 'approved', epoch));
+      return { value: undefined };
+    });
+
+    launching = runtime.run('locked-launch', owner);
+    runtime.processApplies();
+    const duringLock = store.read().proposals[0]?.state;
+    expect(duringLock).toBe('approved');
+    releaseLock();
+    const outcome = await launching as { status?: string };
+    await runtime.check();
+    if (outcome.status === 'claimed') await vi.waitFor(() => expect(runtime.status(owner).run?.state).toBe('done'));
+    await lock;
+    runtime.processApplies();
+    expect(store.read().proposals[0]?.state).toBe('applied');
+  } finally {
+    releaseLock();
+    if (launching) await launching;
+    await lock;
     runtime.stop();
     rmSync(dir, { recursive: true, force: true });
   }

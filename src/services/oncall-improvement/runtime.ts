@@ -293,7 +293,7 @@ type RuntimeDeps = {
   notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
 
-function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
+export function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
   const userScopes = diagnostics.userPermissions.scopes;
   if (!userScopes.length || !readiness.source || diagnostics.appPermissions.status === 'missing'
     || diagnostics.appPermissions.status === 'pending_publication' || diagnostics.userPermissions.status === 'missing'
@@ -347,6 +347,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   const protection = new ProtectedResultStore(dataDir);
   let readiness: ImprovementReadiness | undefined;
   let readinessEpoch: number | undefined;
+  // A persisted user issuer may change when a probe settles. Hold its approvals
+  // during that probe; malformed stores retain the existing tick retry path.
+  let evidenceAuthoritySettled = false;
+  try { evidenceAuthoritySettled = store.read().readySource === undefined; } catch { /* retried by tick */ }
   let probeGeneration = 0;
   let checkedGroups: string[] | undefined;
   let checking: { epoch: number; groups: string[]; result: Promise<CredentialCheck> } | undefined;
@@ -603,6 +607,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
+    if (ctx.state.readySource) evidenceAuthoritySettled = false;
     // A joining launch needs its own long-lived probe: a cached entry may belong
     // to a 28s dashboard/tick check whose signal aborts mid-collection, and its
     // returned `read` is bound to that short signal.
@@ -641,7 +646,11 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           return { value: undefined };
         });
       }
-      readinessEpoch = store.read().configEpoch;
+      const settled = store.read();
+      readinessEpoch = settled.configEpoch;
+      if (ready && settled.readyEpoch === settled.configEpoch && settled.readySource === readySource) {
+        evidenceAuthoritySettled = true;
+      }
       return check;
     } finally { if (checking === entry) checking = undefined; }
   }
@@ -666,6 +675,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const started = new Promise<Start>(resolve => { respond = resolve; });
     const cancel = new AbortController();
     try {
+      if (store.read().readySource) evidenceAuthoritySettled = false;
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
         if (!eligible(deps.bot()) || !recoverInterrupted(applyOptions)) { respond({ status: 'paused' }); return; }
@@ -918,8 +928,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   }
 
   function processApproved(proposals: ImprovementState['proposals']): void {
-    for (const proposal of proposals) {
-      if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+    // A fallback loss may supersede approvals while its probe is in flight.
+    // Applied-proposal publications are independent and must keep progressing.
+    if (evidenceAuthoritySettled) {
+      for (const proposal of proposals) {
+        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+      }
     }
     void processPublications().catch(() => {});
   }
@@ -1100,7 +1114,6 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
       if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
-      processApproved(ctx.state.proposals);
       migratePendingFailure(ctx);
       migratePendingProposals(ctx.state);
       void deliverResults().catch(() => {});
@@ -1116,6 +1129,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           await permission(ctx, AbortSignal.timeout(28_000));
         }
       }
+      // Run after any probe started above so a pending authority transition
+      // cannot race an approval into the applied state.
+      processApproved(ctx.state.proposals);
     },
   };
 }

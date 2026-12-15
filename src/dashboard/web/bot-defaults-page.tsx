@@ -7357,6 +7357,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary, ren
     ?? (redirectRepair ? redirect?.settingsUrl : undefined)
     ?? appScopes.find(item => item.status === 'pending_publication' && item.url)?.url
     ?? requiredUserIssues.find(item => item.url)?.url
+    ?? userScopes.find(item => item.followOnly && item.status === 'pending_publication' && item.url)?.url
     ?? appScopes.find(item => item.url)?.url ?? (oauthOfferable ? redirect?.settingsUrl : undefined);
   const tV2 = (key: string, params?: Record<string, string | number>) => tr(`botDefaults.oncallV2${key}`, params);
   const heading = missing.length ? tV2('RepairTitle', { count: missing.length }) : redirectRepair
