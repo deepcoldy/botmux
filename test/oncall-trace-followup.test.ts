@@ -152,6 +152,7 @@ it('skips mismatched deliveries, disabled, protected, and missing archives', asy
   const item = revision('not published');
   const write = () => recordOncallTraceFeedback(app, delivery, item);
   await recordOncallTraceFeedback(app, { ...delivery, botAppId: 'another' }, item);
+  await recordOncallTraceFeedback(app, { ...delivery, platformAppId: 'another' }, item);
   await recordOncallTraceFeedback(app, { ...delivery, chatId: 'other' }, item);
   bot.defaultOncall!.enabled = false;
   await write();
