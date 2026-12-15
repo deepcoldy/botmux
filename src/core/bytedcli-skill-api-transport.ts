@@ -31,33 +31,41 @@ function upstreamDiagnostics(status: number | undefined, headers: IncomingHttpHe
   add('businessCode', typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : code);
   return Object.keys(metadata).length ? parseBytedcliUpstreamDiagnostics(metadata) : undefined;
 }
-/** Platform business codes are numeric or numeric strings; 0/200 are the
- * closed success set. The failure decision is value-based and fail-closed for
- * every other number (including non-integers and unsafe integers); the safe
- * integer check only governs converting the value into the diagnostic string.
- * Non-numeric top-level `code` is not a status signal — enum failures arrive
- * under `error.code` and are caught by `data.error`. */
+/** Parse a numeric business code, accepting numeric strings with signs and
+ * decimals and leading zeros (`"00"`→0, `"0200"`→200, `"-1"`→-1, `"1.5"`→1.5).
+ * Non-numeric enum strings return undefined and are handled via `data.error`. */
+function numericBusinessCode(code: unknown): number | undefined {
+  if (typeof code === 'number') return Number.isFinite(code) ? code : undefined;
+  if (typeof code === 'string') {
+    const trimmed = code.trim();
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed);
+  }
+  return undefined;
+}
+/** Platform business codes: 0/200 are the closed success set. Every other
+ * numeric value fails closed, including negatives, decimals and unsafe ints. */
 function isNonSuccessBusinessCode(code: unknown): boolean {
-  if (typeof code === 'number') return code !== 0 && code !== 200;
-  if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0' && code.trim() !== '200';
-  return false;
+  const value = numericBusinessCode(code);
+  return value !== undefined && value !== 0 && value !== 200;
 }
 function isNonZeroErrorCode(code: unknown): boolean {
-  if (typeof code === 'number') return code !== 0;
-  if (typeof code === 'string' && /^\d+$/.test(code.trim())) return code.trim() !== '0';
-  return false;
+  const value = numericBusinessCode(code);
+  return value !== undefined && value !== 0;
 }
 /** Pick the code that actually signals failure when several fields coexist
- * (e.g. `{code:0, error_code:600013}` must report 600013, not the success 0). */
+ * (e.g. `{error:{code:0},error_code:600013}` must report 600013, not 0). */
 function selectBusinessCode(data: any): unknown {
   const nested = data?.error?.code;
-  if (nested !== undefined && nested !== null) return nested;
   const topCode = data?.code;
   const errorCode = data?.error_code;
+  // A non-numeric nested enum code is an explicit provider error.
+  if (typeof nested === 'string' && nested.length > 0 && numericBusinessCode(nested) === undefined) return nested;
+  // Prefer a numeric field whose value fails its own success set.
   if (isNonZeroErrorCode(errorCode)) return errorCode;
   if (isNonSuccessBusinessCode(topCode)) return topCode;
-  if (errorCode !== undefined && errorCode !== null) return errorCode;
-  return topCode;
+  if (isNonSuccessBusinessCode(nested)) return nested;
+  // Nothing failing: report the most specific present code for diagnostics.
+  return nested ?? topCode ?? errorCode;
 }
 /** Error bodies are bounded metadata JSON normally delivered with the headers.
  * A stalled/partial non-2xx drain must not hold a broker slot until the full

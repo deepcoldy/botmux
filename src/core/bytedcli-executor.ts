@@ -13,7 +13,7 @@ import { bytedcliSafeFingerprint, type BytedcliAuthorityRecheck, type BytedcliVe
 import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild,
   type BytedcliChildRunner, type BytedcliTrustedCli, type BytedcliTrustedDbRuntime } from './bytedcli-broker-process.js';
 import { maskCredentialShapes } from './stuck-page-catalog.js';
-import { containsCredentialMaterial, CREDENTIAL_TOKEN_PATTERNS } from './credential-shapes.js';
+import { redactCredentialTokens } from './credential-shapes.js';
 import { logger } from '../utils/logger.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
@@ -61,15 +61,10 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
     }
   }
   text = maskCredentialShapes(text);
-  // Unanchored token prefixes: maskCredentialShapes uses `\b`, which does not
-  // fire after an underscore glued prefix (`ERR_ghp_…`).
-  for (const pattern of CREDENTIAL_TOKEN_PATTERNS) text = text.replace(pattern, '[REDACTED]');
+  // Linear, boundary-safe token/JWT redaction for arbitrary-length output.
+  text = redactCredentialTokens(text);
   text = text
     .replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, run => {
-      // Unified structural guard first: catches a prefix-glued header, empty
-      // segments and a whitespace-prefixed JSON header that the segment scan
-      // below decodes incorrectly when the prefix is glued to part[0].
-      if (containsCredentialMaterial(run)) return '[REDACTED]';
       // Dotted Duty names, PSMs and account names are also base64url-shaped.
       // Scan every segment so a dotted prefix cannot hide a token. JWS uses
       // three segments; encrypted JWTs use five (possibly an empty key).

@@ -82,7 +82,11 @@ it.each([
  { name: 'non-integer numeric code still fails closed', status: 200, body: { code: 1.5 }, logId: 'float-code-log', want: { httpStatus: 200, logId: 'float-code-log' } },
  { name: 'unsafe integer code still fails closed', status: 200, body: { code: 9007199254740992 }, logId: 'big-code-log', want: { httpStatus: 200, logId: 'big-code-log' } },
  { name: 'non-integer error_code still fails closed', status: 200, body: { error_code: 1.5 }, logId: 'float-ec-log', want: { httpStatus: 200, logId: 'float-ec-log' } },
+ { name: 'negative numeric-string code fails', status: 200, body: { code: '-1' }, logId: 'neg-code-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-code-log' } },
+ { name: 'decimal numeric-string code fails', status: 200, body: { code: '1.5' }, logId: 'dec-code-log', want: { httpStatus: 200, businessCode: '1.5', logId: 'dec-code-log' } },
+ { name: 'negative numeric-string error_code fails', status: 200, body: { error_code: '-1' }, logId: 'neg-ec-log', want: { httpStatus: 200, businessCode: '-1', logId: 'neg-ec-log' } },
  { name: 'nonzero error_code wins over success code 0', status: 200, body: { code: 0, error_code: 600013 }, logId: 'mixed-code-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-code-log' } },
+ { name: 'nonzero error_code wins over nested success code 0', status: 200, body: { error: { code: 0 }, error_code: 600013 }, logId: 'mixed-nested-log', want: { httpStatus: 200, businessCode: '600013', logId: 'mixed-nested-log' } },
  { name: 'prefixed JWT business code is stripped', status: 200, body: { success: false, error: { code: PREFIXED_JWT } }, logId: 'prefix-jwt-log', want: { httpStatus: 200, logId: 'prefix-jwt-log' } },
 ])('retains safe upstream diagnostics through executor and audit: $name', async fixture => {
  let calls = 0;
@@ -200,4 +204,41 @@ it('redacts a JWT even when a prefix is glued to the header segment', () => {
     expect(out).not.toContain(token);
     expect(out).toMatch(/\[REDACTED\]|‹hidden›/);
   }
+});
+
+it('normalizes leading-zero numeric-string success codes', async () => {
+  for (const code of ['00', '0200']) {
+    const server = createServer((_req, res) => { res.writeHead(200); res.end(JSON.stringify({ code })); });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    const transport: any = (_url: string, options: any, callback: any) => httpRequest({
+      hostname: '127.0.0.1', port, path: '/api', method: options.method, headers: options.headers, signal: options.signal,
+    }, callback);
+    const root = mkdtempSync(join(tmpdir(), 'skill-code-ok-')); roots.push(root);
+    const lease: any = { jwt: 'lease-secret', kind: 'actor', region: 'cn', source: 'local', accountFingerprint: 'sha256:actor', expiresAt: Date.now() + 120000, stillCurrent: async () => undefined };
+    const executor = new BytedcliExecutor({ privateRoot: root, trustedCli: async () => { throw new Error('native forbidden'); },
+      leases: { actor: async () => lease, machine: async () => lease }, audit: { append: async () => {} },
+      hostApi: createBytedcliHostApiRunner({}, () => true, transport) });
+    const operation = parseBytedcliOperation(['--json', 'skill-api', 'bits.release.owner.update', '--request', '{"ticketId":"123","version":"1","releaseApprovers":["alice"]}']);
+    const request: any = { requestId: `ok-${code}`, operation, authority: { daemonBootId: 'b', botAppId: 'a', sessionId: 's', turnId: 't', workerGeneration: 1, dispatchAttempt: 1, policyFingerprint: 'p', actor: { verifiedEmail: 'a@fake.test', credentialOpenId: 'ou_a', source: 'local' }, recheck: async () => undefined } };
+    try {
+      const result = parseBytedcliExecResponse(await executor.execute(request));
+      expect(result.outcome).toBe('completed');
+    } finally {
+      await executor.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }
+});
+
+it('redacts long prefixed JWTs without corrupting normal hyphenated text', () => {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', pad: 'a'.repeat(400) })).toString('base64url');
+  const token = `ERR_${header}.eyJzdWIiOiJ4In0.c2ln`;
+  const redacted = redactBytedcliOutput(Buffer.from(token), []).toString('utf8');
+  expect(redacted).not.toContain(header);
+  expect(redacted).toContain('[REDACTED]');
+  const phrase = 'disk-usage-analysis risk-assessment task-scheduler';
+  expect(redactBytedcliOutput(Buffer.from(phrase), []).toString('utf8')).toBe(phrase);
+  expect(redactBytedcliOutput(Buffer.from('ERR_ghp_1234567890'), []).toString('utf8')).toContain('[REDACTED]');
+  // A token prefix glued directly after a letter is part of a normal word.
+  expect(redactBytedcliOutput(Buffer.from('xsk-abcdefgh'), []).toString('utf8')).toBe('xsk-abcdefgh');
 });
