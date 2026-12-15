@@ -8220,22 +8220,22 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     // scope fallback, so a stale narrow platform token would be served again.
     // Adopt the covering bot-app grant into the current turn snapshot first.
     // Bound lark-tool sessions resolve the local token live and need no write.
-    const adoptCoveringLocalLarkIdentity = async (): Promise<void> => {
+    // The authority snapshot is frozen by the caller immediately after the
+    // platform answer passes its current check, BEFORE the mixed-tool receipt
+    // is delivered (that delivery awaits and can overlap a revocation/binding
+    // rotation). The write fence compares against that early baseline, not a
+    // value read only when this helper runs.
+    const adoptCoveringLocalLarkIdentity = async (frozen: {
+      epochKeys: readonly string[];
+      epochsAtStart: ReadonlyMap<string, number>;
+      bindingKeyAtStart: string | undefined;
+    }): Promise<void> => {
       if (boundTool) return;
-      // The token read below is async and may refresh the grant; fence the write
-      // against revocation epoch bumps, a platform binding rotation, or a
-      // turn/generation change in that window. This mirrors the publisher's
-      // authority surface: it covers both the app-scoped open_id epoch and the
-      // tenant-stable union_id epoch, plus the selected transport binding.
-      const unionId = personOf(callerOpenId)?.unionId;
-      const epochKeys = [callerOpenId, ...(unionId ? [unionId] : [])];
-      const epochsAtStart = new Map(epochKeys.map(key => [key, readCliAuthEpoch(key)]));
       const selectedPlatformUrl = platformBindingUrlForTransport(cfg.larkTransport);
-      const bindingKeyAtStart = activePlatformCredentialBindingKey(selectedPlatformUrl);
       const authoritative = () => authorizationPolicyStillCurrent()
         && isCurrent()
-        && bindingKeyAtStart === activePlatformCredentialBindingKey(selectedPlatformUrl)
-        && epochKeys.every(key => readCliAuthEpoch(key) === epochsAtStart.get(key));
+        && frozen.bindingKeyAtStart === activePlatformCredentialBindingKey(selectedPlatformUrl)
+        && frozen.epochKeys.every(key => readCliAuthEpoch(key) === frozen.epochsAtStart.get(key));
       if (!authoritative()) return;
       try {
         const snapshot = await resolveUserTokenWithScopes(
@@ -8282,6 +8282,21 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         if (!authorizationOriginStillCurrent()) return jsonRes(res, 409, { ok: false, error: 'auth_request_expired' });
         if (asked.kind === 'scope_not_enabled') {
           const rejected = asked.notEnabledScopes.join(' ');
+          // Freeze the authority baseline before any awaited mixed-tool receipt
+          // delivery below: a revocation epoch bump or binding rotation during
+          // that await must invalidate the later local-token adoption rather
+          // than being adopted as the new baseline.
+          const adoptionUnionId = personOf(callerOpenId)?.unionId;
+          const adoptionEpochKeys = [callerOpenId, ...(adoptionUnionId ? [adoptionUnionId] : [])];
+          const adoptionEpochsAtStart = new Map(adoptionEpochKeys.map(key => [key, readCliAuthEpoch(key)]));
+          const adoptionBindingKeyAtStart = activePlatformCredentialBindingKey(
+            platformBindingUrlForTransport(cfg.larkTransport),
+          );
+          const adoptionAuthority = {
+            epochKeys: adoptionEpochKeys,
+            epochsAtStart: adoptionEpochsAtStart,
+            bindingKeyAtStart: adoptionBindingKeyAtStart,
+          };
           if (asked.otherToolsResult && asked.otherToolsResult.kind !== 'ready') {
             const other = asked.otherToolsResult;
             if (unattendedTurn) {
@@ -8337,7 +8352,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
             // Restart and TTL expiry deliberately probe the platform again. If it
             // still refuses, an already-covering local grant proves the retry can
             // proceed immediately; do not make the user authorize it again.
-            await adoptCoveringLocalLarkIdentity();
+            await adoptCoveringLocalLarkIdentity(adoptionAuthority);
             scopeFallbackNotice = t('auth_link.scope_fallback_reused', { scopes: rejected }, loc);
             logger.info(`[platform-auth] auto credential source: reusing bot ${appId} OAuth covering scopes rejected by platform: ${rejected}`);
             if (asked.otherToolsResult && asked.otherToolsResult.kind !== 'ready') {

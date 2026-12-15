@@ -33,7 +33,7 @@ import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platf
 import { GRANT_WAIT_CAP_MS } from '../src/platform/credential-grant-budget.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
-import type { TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
+import { parseTriggerUserAuthConfig, type TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { t } from '../src/i18n/index.js';
 
 const CAP = 'ab'.repeat(32);
@@ -300,6 +300,56 @@ describe('legacy auto scope revalidation', () => {
     const response = await post('auth-request', { scopes: [required] });
     expect(response.status).toBe(200);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('freezes authority before the mixed-tool receipt await, not at adoption time', async () => {
+    const required = 'im:chat:read';
+    let machineId = 'm-1';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: parseTriggerUserAuthConfig({
+        enabled: true, capabilities: ['lark-user', 'bytecloud'], credentialSource: 'auto',
+      }),
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    const requestSpy = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization');
+    requestSpy
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] } as any)
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_byted', deduped: false } as any);
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'ready', grantedScopes: [required], missingScopes: [],
+    });
+    vi.spyOn(tokens, 'resolveUserTokenWithScopes').mockResolvedValue({
+      accessToken: 'local-covering-token', scopes: [required],
+    });
+    // The mixed bytedcli 'sent' receipt is delivered via replyMessage; rotate
+    // the binding inside that awaited window (before the adoption helper runs).
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockImplementation(async () => {
+      machineId = 'm-2';
+      return 'om_reply';
+    });
+    const rootBefore = session.session.rootMessageId;
+    session.session.rootMessageId = 'om_root';
+    const refresh = vi.mocked(cliIdentity.refreshSessionIdentity);
+    refresh.mockClear();
+
+    try {
+      const response = await post('auth-request', { scopes: [required] });
+      // The mixed bytedcli card is still pending, so the combined request is 409;
+      // the Lark adoption nevertheless ran and must have been fenced by rotation.
+      expect(response.status).toBe(409);
+      expect(replySpy).toHaveBeenCalled();
+      // Baseline was frozen at m-1 before the receipt await; the m-2 rotation
+      // must invalidate the adoption rather than become the new baseline.
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      replySpy.mockRestore();
+      if (rootBefore === undefined) delete session.session.rootMessageId;
+      else session.session.rootMessageId = rootBefore;
+    }
   });
 });
 
