@@ -952,7 +952,11 @@ async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: s
     const groups = state.openGroups ??= {};
     if (operation === 'grant') {
       groups[scope] ??= state.epoch;
-      return saveThenReply.call(this, ctx, '本群已开放对话，不限时、不限次数。发送 /revoke 可关闭。');
+      return saveThenReply.call(this, ctx, [
+        '✅ Botmux 已开放本群对话，不限时、不限次数。',
+        '⚠️ 群成员还需在企微机器人的「可使用的成员」名单中。',
+        '发送 /revoke 可关闭本群授权。',
+      ].join('\n'));
     }
     if (Object.hasOwn(groups, scope)) {
       delete groups[scope];
