@@ -15504,8 +15504,9 @@ function antigravityFooterTaskEvidenceForActiveTurn(): boolean {
  * (initialized to `baseline.count` and tightened whenever raw footer drops) so
  * a daemon that silently exited before or during this turn can never hide an
  * ordinary background task. Same-turn daemons are credited only when proven
- * launched in THIS turn (never historical late-attach replay). Reattach /
- * unbaselined active turns stay fail-closed (return 0).
+ * launched in THIS turn (never historical late-attach replay). Reattach credits
+ * only transcript-live standing crons (plus, for autonomous scheduled turns,
+ * every live daemon); other unbaselined active turns stay fail-closed.
  */
 function accountedAntigravityFooterDaemons(
   rawFooterTasks: number,
@@ -15538,8 +15539,18 @@ function accountedAntigravityFooterDaemons(
     return new Set(currentBridgeDaemons);
   };
   if ((backend as (SessionBackend & { isReattach?: boolean }) | undefined)?.isReattach === true) {
+    // isReattach lasts for the worker's lifetime, so this branch also covers
+    // every later turn written by this worker, not just the restored one.
+    // Without a turn baseline a recovered daemon ID may be stale (a dev server
+    // that exited silently), so ordinary daemons get no credit here. A standing
+    // `schedule(IsDaemon: true)` cron cannot exit on its own: it retires only
+    // through a confirmed kill, which the transcript-reconciled state tracks.
+    // Crediting those keeps one scheduled cron from holding every turn of a
+    // reattached worker as working; any footer slot beyond them still holds.
+    const scheduleDaemons = new Set(bridgeState?.scheduleDaemonTaskIds ?? []);
+    const liveCrons = new Set(currentBridgeDaemons.filter(id => scheduleDaemons.has(id)));
     const scheduledLive = scheduledOwnerLiveDaemonIds();
-    return scheduledLive ? Math.min(rawFooterTasks, scheduledLive.size) : 0;
+    return Math.min(rawFooterTasks, Math.max(liveCrons.size, scheduledLive?.size ?? 0));
   }
   if (baselineMatchesCurrent) {
     const bridgeActive = typeof codexBridgeFallbackActive === 'function' && codexBridgeFallbackActive();
@@ -18418,15 +18429,20 @@ function checkpointAntigravityScheduledRecovery(): void {
 /** One-time migration for anchors written before a scheduled frontier existed
  *  (and for a legacy daemon without V2). Rebuild daemon liveness from native
  *  creation/retirement evidence, never from the anchor IDs alone. Historical
- *  outputs are absorbed, not emitted; ordinary recovery state stays intact. */
+ *  outputs are absorbed, not emitted; ordinary recovery state stays intact.
+ *  Also runs without anchors (a cron created before anchors were persisted):
+ *  the baseline drain starts at EOF, so this scan is the only way a pre-attach
+ *  daemon stays live for the reattach footer accounting. */
 function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
-  if (!structuredBridgeIs('antigravity') || lastInitConfig?.adoptMode
-    || codexBridgeQueue.scheduledTaskIds().size === 0) return;
+  if (!structuredBridgeIs('antigravity') || lastInitConfig?.adoptMode) return;
+  const anchored = codexBridgeQueue.scheduledTaskIds().size > 0;
   try {
     const baseline = codexBridgeOffset;
     const reconciled = reconcileAntigravityDaemonHistory(
       rolloutPath, codexBridgeQueue.scheduledTaskIds(),
     );
+    // Nothing to restore: leave a daemon-free session's bridge state untouched.
+    if (!anchored && !reconciled.state.activeDaemonTaskIds?.length) return;
     // The scan can observe appends after the committed baseline. Absorb ONLY
     // the older prefix: post-baseline UUIDs must remain unseen so the normal
     // live drain can still open and deliver their scheduled turns.
@@ -18445,6 +18461,8 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
     log(`Antigravity daemon reconciliation restored ${reconciled.state.activeDaemonTaskIds?.length ?? 0} live daemon(s)`);
   } catch (error) {
     log(`Antigravity daemon reconciliation failed: ${String(error)}`);
+    // Unanchored sessions may never have had a cron; keep the failure in logs.
+    if (!anchored) return;
     send({
       type: 'user_notify',
       message: '⚠️ Antigravity 定时任务存活状态对账失败；常驻任务较多时回复可能暂缓，请核对终端。',

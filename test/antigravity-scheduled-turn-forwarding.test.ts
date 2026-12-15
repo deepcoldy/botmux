@@ -230,7 +230,7 @@ describe('Antigravity native scheduled turn forwarding', () => {
     expect(h.emittedTerminals).toEqual([]);
   });
 
-  it('flushes an autonomous scheduled turn on quiet tick after worker reattach even when the standing cron remains in the TUI footer, without relaxing the reattach guard for explicit Lark turns', () => {
+  it('flushes an autonomous scheduled turn on quiet tick after worker reattach even when the standing cron remains in the TUI footer, while extra footer tasks still hold', () => {
     const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-sched-quiet-'));
     dirs.push(dir);
     const transcriptPath = join(dir, 'transcript.jsonl');
@@ -332,8 +332,8 @@ describe('Antigravity native scheduled turn forwarding', () => {
     quietScope.accountedAntigravityFooterDaemons = loadWorkerFunction('accountedAntigravityFooterDaemons', quietScope);
     const maybeFlush = loadWorkerFunction('maybeFlushAntigravityTrailingFinalOnQuietTick', quietScope);
 
-    // Without allowScheduledOwnerCredit (explicit Lark turn / ready guard), reattach still fails closed (0).
-    expect(quietScope.accountedAntigravityFooterDaemons(1, { screenBusy: false })).toBe(0);
+    // Explicit Lark turn / ready guard: the transcript-live cron is credited on reattach.
+    expect(quietScope.accountedAntigravityFooterDaemons(1, { screenBusy: false })).toBe(1);
     // In same-process mode with a latched untrackedOrdinaryExcessFloor, even allowScheduledOwnerCredit honors the floor.
     quietScope.backend = { isReattach: false };
     quietScope.antigravityFooterTurnBaseline = {
@@ -464,6 +464,75 @@ describe('Antigravity native scheduled turn forwarding', () => {
     });
     const accounted = loadWorkerFunction('accountedAntigravityFooterDaemons', scope);
     expect(accounted(2, { allowScheduledOwnerCredit: true })).toBe(2);
+  });
+
+  it('restores an unanchored cron on attach, but leaves daemon-free sessions and unanchored failures quiet', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-unanchored-reconcile-'));
+    dirs.push(dir);
+    const path = join(dir, 'transcript.jsonl');
+    const cron = 'aaaaaaaa-1111-2222-3333-444444444444/task-2';
+    const at = (s: number) => new Date(10_000 + s * 1000).toISOString();
+    const userTurn = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(0), content: '<USER_REQUEST>\nhello\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(1), content: 'hi' },
+    ];
+    const cronTurn = [
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(2), content: '<USER_REQUEST>\n每天 10 点发日报\n</USER_REQUEST>' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(3), tool_calls: [{ name: 'schedule', args: { CronExpression: '0 10 * * *', IsDaemon: true, Prompt: 'daily report' } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: at(4), content: `Tool is running as a background task with task id: ${cron}\nTask Description: Cron: 0 10 * * *, Prompt: daily report\n` },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(5), content: '已设置。' },
+    ];
+    const attach = (records: any[], reconcileHistory: typeof reconcileAntigravityDaemonHistory = reconcileAntigravityDaemonHistory) => {
+      writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+      const queue = new CodexBridgeQueue(Date.now);
+      const scope: Record<string, any> = {
+        lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+        structuredBridgeIs: (id: string) => id === 'antigravity',
+        codexBridgeQueue: queue,
+        codexBridgeOffset: statSync(path).size,
+        structuredBridgeDriverState: undefined,
+        reconcileAntigravityDaemonHistory: reconcileHistory,
+        codexBridgeEventRolloutOffset,
+        send: vi.fn(),
+        log: vi.fn(),
+      };
+      loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', scope)(path);
+      return { scope, queue };
+    };
+
+    // No cron anchor was ever persisted (created before anchors existed).
+    const withCron = attach([...userTurn, ...cronTurn]);
+    expect(withCron.scope.structuredBridgeDriverState).toMatchObject({
+      activeDaemonTaskIds: [cron],
+      scheduleDaemonTaskIds: [cron],
+    });
+    expect([...withCron.queue.scheduledTaskIds()]).toEqual([cron]);
+
+    const daemonFree = attach(userTurn);
+    expect(daemonFree.scope.structuredBridgeDriverState).toBeUndefined();
+    expect(daemonFree.queue.scheduledTaskIds().size).toBe(0);
+
+    const failing = () => { throw new Error('antigravity_daemon_reconcile_identity_changed'); };
+    const unanchoredFailure = attach([...userTurn, ...cronTurn], failing as any);
+    expect(unanchoredFailure.scope.send).not.toHaveBeenCalled();
+    expect(unanchoredFailure.scope.structuredBridgeDriverState).toBeUndefined();
+
+    writeFileSync(path, [...userTurn, ...cronTurn].map(r => JSON.stringify(r)).join('\n') + '\n');
+    const anchoredQueue = new CodexBridgeQueue(Date.now);
+    anchoredQueue.restoreScheduledTaskAnchors(new Map([[cron, 'om_origin']]));
+    const anchoredScope: Record<string, any> = {
+      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
+      structuredBridgeIs: (id: string) => id === 'antigravity',
+      codexBridgeQueue: anchoredQueue,
+      codexBridgeOffset: statSync(path).size,
+      structuredBridgeDriverState: undefined,
+      reconcileAntigravityDaemonHistory: failing,
+      codexBridgeEventRolloutOffset,
+      send: vi.fn(),
+      log: vi.fn(),
+    };
+    loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', anchoredScope)(path);
+    expect(anchoredScope.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'user_notify' }));
   });
 
   it('leaves a wake appended during migration reconciliation eligible for live delivery', () => {
