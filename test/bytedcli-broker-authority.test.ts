@@ -307,6 +307,19 @@ it('help does not resolve personal contact identity',async()=>{
  const f=setup();delete f.ds.managedTurnOrigin.trustedCaller;
  expect((await resolve(f,parseBytedcliOperation(['--help']))).ok).toBe(true);expect(f.identities()).toBe(0);
 });
+it.each([
+ {name:'absent transport',transport:undefined,expected:undefined},
+ {name:'direct transport',transport:{mode:'direct' as const},expected:undefined},
+ {name:'hosted transport',transport:{mode:'hosted' as const,platformUrl:'https://hosted.example.test'},expected:'https://hosted.example.test'},
+])('selects the $name binding without changing the primary semantics',async({transport,expected})=>{
+ const f=setup(),seen:Array<string|undefined>=[];
+ const deps:BytedcliAuthorityDependencies={...f.deps,botConfig:()=>({larkAppId:f.ds.larkAppId,larkTransport:transport}),
+  bindingKey:(platformUrl?:string)=>{seen.push(platformUrl);return 'selected-binding';}};
+ const result=await resolveBytedcliAuthority(deps,'s-authority',{pid:process.pid,procStart:readProcessStartIdentity(process.pid)!},write);
+ expect(result.ok).toBe(true);if(!result.ok)return;
+ expect(await result.authority.recheck()).toBeUndefined();
+ expect(seen.length).toBeGreaterThan(0);expect(seen.every(url=>url===expected)).toBe(true);
+});
 
 describe('configured business execution identity', () => {
  const configured = (rules: Record<string,string>) => parseBytedcliOperationPolicy({schema:'botmux.bytedcli-operation-policy.v1',cliVersion:'0.199.0',catalogVersion:'2026-11-26.1',rules});
