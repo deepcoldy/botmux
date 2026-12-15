@@ -60,7 +60,7 @@ import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapte
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
-import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR } from '../src/adapters/cli/oh-my-pi.js';
+import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
 import { assertEbsdPerBotEnv, createEbsdAdapter, ebsdBotmuxSessionDir } from '../src/adapters/cli/ebsd.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
@@ -2959,6 +2959,31 @@ describe('pi buildArgs', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('oh-my-pi model catalog', () => {
+  it('accepts only launchable IDs from the native JSON catalog', () => {
+    expect(parseOmpModelsJson('not json')).toEqual([]);
+    expect(parseOmpModelsJson(JSON.stringify({ error: 'gateway unavailable' }))).toEqual([]);
+    expect(parseOmpModelsJson(JSON.stringify({ models: [
+      ' openai/gpt-6.1-sol ',
+      { id: 'anthropic/claude-opus-5', name: 'Claude Opus 5' },
+      { model: 'bytedance/seed-code' },
+      { slug: 'google/gemini-3.1-pro', label: 'Gemini' },
+      { name: 'not-a-launch-value' },
+      'openai/gpt-6.1-sol',
+      '',
+    ] }))).toEqual([
+      'openai/gpt-6.1-sol',
+      'anthropic/claude-opus-5',
+      'bytedance/seed-code',
+      'google/gemini-3.1-pro',
+    ]);
+  });
+
+  it('exposes a live catalog detector for the Dashboard picker', () => {
+    expect(createOhMyPiAdapter('/usr/bin/omp').detectModels).toEqual(expect.any(Function));
   });
 });
 
