@@ -2864,7 +2864,7 @@ type DaemonToWorkerBase =
    *  raw_input branch awaits 200ms between sendText and Enter, a window where
    *  a separate `message` IPC could write into the PTY first. */
   | { type: 'terminal_effort_writeback_ack'; nonce: string; preference: string }
-  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number }
+  | { type: 'raw_input'; content: string; turnId?: string; trustedController?: TrustedCaller; followUpContent?: string; followUpDisplayText?: string; followUpTurnId?: string; followUpCodexAppInput?: CodexAppTurnInput; followUpLocalImages?: string[]; queuedActivationToken?: string; mojoLivePatch?: MojoLivePatch; turnCallerOpenId?: string; requireSafeComposer?: true ; enqueuedAt?: number ; queueHandoffId?: string ; followUpEnqueuedAt?: number }
   | { type: 'antigravity_btw'; question: string; messageId: string; nativeSessionId: string }
   | { type: 'codex_app_btw'; question: string; messageId: string; nativeSessionId: string }
   /** Rename the current CLI-native interactive session. The worker queues this

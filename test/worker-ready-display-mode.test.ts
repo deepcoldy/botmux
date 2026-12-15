@@ -1856,6 +1856,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
       pendingFollowUpInput: {
         userPrompt: '另外帮我顺手看下 CI',
         cliInput: '<user_message>另外帮我顺手看下 CI</user_message>',
+        displayText: '另外帮我顺手看下 CI',
         enqueuedAt: 1_700_000_002_000,
         turnId: 'om_followup_turn',
       },
@@ -1875,6 +1876,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
       enqueuedAt: 1_700_000_001_000,
       turnId: 'om_goal_turn',
       followUpContent: '<user_message>另外帮我顺手看下 CI</user_message>',
+      followUpDisplayText: '另外帮我顺手看下 CI',
       followUpEnqueuedAt: 1_700_000_002_000,
       followUpTurnId: 'om_followup_turn',
     });

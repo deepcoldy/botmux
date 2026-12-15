@@ -9977,6 +9977,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
             sendToPty(msg.followUpContent!, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
               ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
+              ...(msg.followUpDisplayText ? { displayText: msg.followUpDisplayText } : {}),
               ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               ...(msg.turnCallerOpenId ? { turnCallerOpenId: msg.turnCallerOpenId } : {}),
             });
@@ -63688,6 +63689,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             sendToPty(msg.followUpContent, msg.followUpTurnId, {
               codexAppInput: msg.followUpCodexAppInput,
               ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
+              ...(msg.followUpDisplayText ? { displayText: msg.followUpDisplayText } : {}),
               ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
               trustedController: msg.trustedController,
               ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),
@@ -63724,6 +63726,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           sendToPty(msg.followUpContent, msg.followUpTurnId, {
             codexAppInput: msg.followUpCodexAppInput,
             ...(msg.followUpEnqueuedAt !== undefined ? { enqueuedAt: msg.followUpEnqueuedAt } : {}),
+            ...(msg.followUpDisplayText ? { displayText: msg.followUpDisplayText } : {}),
             ...(msg.followUpLocalImages?.length ? { localImages: msg.followUpLocalImages } : {}),
             trustedController: msg.trustedController,
             ...(msg.mojoLivePatch ? { mojoLivePatch: msg.mojoLivePatch } : {}),

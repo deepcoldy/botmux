@@ -9169,6 +9169,13 @@ describe('handleCommand', () => {
         pendingFollowUps: ['对了顺手看下 CI', '别忘了更新 changelog'],
       });
       const deps = makeDeps(ds);
+      // The real builder attaches displayText for freeloop from the joined raw
+      // texts (covered behaviourally in freeloop-display.test.ts); simulate that
+      // payload here so the staging copy into pendingFollowUpInput is pinned.
+      vi.mocked(buildNewTopicCliInput).mockReturnValueOnce({
+        content: 'WRAPPED:',
+        displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',
+      } as any);
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo'), deps, LARK_APP_ID);
 
@@ -9183,6 +9190,7 @@ describe('handleCommand', () => {
       expect(ds.pendingFollowUpInput).toEqual({
         userPrompt: '对了顺手看下 CI\n\n别忘了更新 changelog',
         cliInput: 'WRAPPED:',
+        displayText: '对了顺手看下 CI\n\n别忘了更新 changelog',
         codexAppInputGateFrozen: true,
       });
       expect(ds.pendingRawInput).toBe('/goal 发布 onboarding');
