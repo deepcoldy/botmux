@@ -33,8 +33,19 @@ describe('saved Bot and Agent prompt injection scope', () => {
     expect(f.proxy).toHaveBeenCalledTimes(1); expect(f.proxy.mock.calls[0][0]).toBe('offline');
     expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'none' }));
   });
-  it.each([{ mode: 'none' }, { botId: 'unknown' }, { botIds: [] }, { botId: 'offline', mode: 'default' }, null])('rejects invalid scope before any dispatch: %j', async body => {
+  it.each([{ botId: 'unknown' }, { botIds: [] }, { botId: 'offline', mode: 'default' }, null, { mode: 'bogus' }, { mode: 'none', botIds: ['ghost'] }])('rejects invalid scope before any dispatch: %j', async body => {
     const f = fixture(body); await f.invoke(); expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(400);
+  });
+  it('restores the published fleet contract: bare mode targets every configured bot', async () => {
+    const f = fixture({ mode: 'none' }); await f.invoke();
+    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['one', 'two', 'offline']);
+    expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'none' }));
+    expect(f.respond.mock.calls[0][1]).toBe(200);
+  });
+  it('restores multi-bot subset with an explicit per-operation mode', async () => {
+    const f = fixture({ mode: 'default', botIds: ['two', 'two', 'one'] }); await f.invoke();
+    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['two', 'one']);
+    expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'default' }));
   });
   it('rejects an unauthorized fleet-wide mutation', async () => {
     const f = fixture({ agentId: 'agent' }, false); await f.invoke(); expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(403);
@@ -60,15 +71,22 @@ describe('saved Bot and Agent prompt injection scope', () => {
   it('accepts the same confirmed targets in another order', () => {
     const bots = ['one', 'two'].map(larkAppId => ({ larkAppId, promptInjection: 'none' as const }));
     const doc = { version: 1 as const, agents: [{ id: 'agent', name: 'Agent', description: '', promptInjection: { mode: 'none' as const }, createdAt: 1, updatedAt: 1 }], links: { one: 'agent', two: 'agent' } };
-    expect(resolveSessionPromptScope({ agentId: 'agent', expected: { mode: 'none', botIds: ['two', 'one'] } }, bots, doc)).toEqual({ mode: 'none', botIds: ['one', 'two'] });
+    expect(resolveSessionPromptScope({ agentId: 'agent', expected: { mode: 'none', botIds: ['two', 'one'] } }, bots, doc)).toMatchObject({ mode: 'none', botIds: ['one', 'two'], kind: 'agent' });
   });
-  it('rejects status reads without an explicit scope', async () => {
+  it('defaults a status read to every configured bot when botIds is omitted', async () => {
     const f = fixture(undefined); await f.invoke('GET');
-    expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(400);
+    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['one', 'two', 'offline']);
   });
   it('reads status using GET without changing mode', async () => {
     const f = fixture(undefined); await f.invoke('GET', '?botIds=one');
     expect(f.proxy).toHaveBeenCalledWith('one', '/api/session-prompt-injection', { method: 'GET' });
+  });
+  it('tolerates an id removed mid-update on GET by returning a per-bot error', async () => {
+    const f = fixture(undefined); await f.invoke('GET', '?botIds=one,ghost');
+    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['one']);
+    const body = f.respond.mock.calls[0][2];
+    expect(body.results).toContainEqual({ botId: 'ghost', ok: false, error: 'bot_not_configured' });
+    expect(body.results.find((r: any) => r.botId === 'one')).toMatchObject({ ok: true });
   });
 });
 

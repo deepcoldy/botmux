@@ -200,7 +200,7 @@ import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabe
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
+import { SessionPromptInjectionBulk, SessionPromptInjectionFleet } from './session-prompt-injection.js';
 import {
   DEFAULT_GRANT_DURATION_MS,
   DEFAULT_GRANT_QUOTA,
@@ -1726,6 +1726,7 @@ export function BotDefaultsPage() {
       </div>
       <div className="bd-page-utilities">
         {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
+        {ui.authed ? <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} /> : null}
       </div>
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">

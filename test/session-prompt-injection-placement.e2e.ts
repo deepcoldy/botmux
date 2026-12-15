@@ -43,8 +43,14 @@ beforeEach(async () => {
     if (pathname === '/api/groups') return fulfill({ chats: [] });
     if (pathname === '/api/session-prompt-injection') {
       const post = route.request().method() === 'POST';
-      if (post) calls.push(route.request().postDataJSON());
-      const ids = post ? ('agentId' in route.request().postDataJSON() ? ['bot-beta', 'bot-gamma'] : ['bot-alpha'])
+      const data = post ? route.request().postDataJSON() : null;
+      if (post) calls.push(data);
+      const allIds = ['bot-alpha', 'bot-beta', 'bot-gamma'];
+      const ids = post
+        ? ('agentId' in data ? ['bot-beta', 'bot-gamma']
+          : 'botId' in data ? [data.botId]
+          : Array.isArray(data.botIds) ? data.botIds
+          : allIds)
         : new URL(route.request().url()).searchParams.get('botIds')!.split(',');
       return fulfill({ ok: true, results: ids.map(botId => ({ botId, ok: true, items: [{ sessionId: botId + '-one', title: '回归测试', mode: scenario === 'default' ? 'default' : 'none', status: post ? 'pending' : 'applied' }] })) });
     }
@@ -162,5 +168,35 @@ describe('existing-session updates inside prompt injection settings', () => {
     const buttons = update().getByRole('button');
     expect(await buttons.count() === 0 || await buttons.isDisabled()).toBe(true);
     await screenshot('agent-readonly'); expect(calls).toHaveLength(0);
+  });
+
+  const fleet = () => page.locator('[data-session-prompt-injection-fleet]');
+  async function openFleet() {
+    await page.goto(`${origin}/?scenario=${scenario}#/bot-defaults?bot=bot-alpha`);
+    await fleet().waitFor();
+  }
+  it('restores the fleet entry: all bots with the temporary mode and confirmation', async () => {
+    await openFleet();
+    expect(await fleet().locator('input[type="checkbox"]').first().isChecked()).toBe(true);
+    await fleet().getByRole('button').click();
+    const dialog = page.locator('dialog[open]'); await dialog.waitFor();
+    expect(await dialog.innerText()).toContain('所有 3 个 Bot');
+    expect(await dialog.innerText()).toContain('临时模式');
+    await screenshot('fleet-confirmation');
+    await dialog.locator('.btn-primary').click();
+    await expect.poll(() => calls).toEqual([{ mode: 'none' }]);
+    await expect.poll(() => fleet().locator('.session-injection-result').count()).toBe(3);
+    await screenshot('fleet-all-updated');
+  });
+  it('submits a fleet subset with the chosen mode', async () => {
+    await openFleet();
+    await fleet().locator('input[type="checkbox"]').first().uncheck();
+    await fleet().locator('.session-injection-fleet-bots input[type="checkbox"]').first().check();
+    await fleet().locator('select').selectOption('default');
+    await fleet().getByRole('button').click();
+    const dialog = page.locator('dialog[open]'); await dialog.waitFor();
+    expect(await dialog.innerText()).toContain('选中的 1 个 Bot');
+    await dialog.locator('.btn-primary').click();
+    await expect.poll(() => calls).toEqual([{ mode: 'default', botIds: ['bot-alpha'] }]);
   });
 });

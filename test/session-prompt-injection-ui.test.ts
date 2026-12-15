@@ -5,7 +5,7 @@ import { t } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async () => true) }));
 
-import { SessionPromptInjectionBulk } from '../src/dashboard/web/session-prompt-injection.js';
+import { SessionPromptInjectionBulk, SessionPromptInjectionFleet } from '../src/dashboard/web/session-prompt-injection.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 let renderer: TestRenderer.ReactTestRenderer;
@@ -132,5 +132,84 @@ describe('scoped existing-session mode control', () => {
     expect(renderer.root.findAllByType('strong')[0].children).toContain('Beta');
     await act(async () => renderer.unmount());
     await vi.advanceTimersByTimeAsync(6000); expect(calls).toHaveLength(2);
+  });
+
+  it('stops polling once every session is terminal even if one status read failed', async () => {
+    // P3①: a transient read failure on an already-finished bot must not retry to
+    // the cap and surface a global "retry the status query" error.
+    let reads = 0;
+    fetchWith(async call => {
+      if (call.method !== 'POST') reads += 1;
+      if (call.method === 'POST') return response([
+        { botId: 'a', ok: true, items: [{ sessionId: 'a1', title: 'A', mode: 'none', status: 'pending' }] },
+        { botId: 'b', ok: true, items: [{ sessionId: 'b1', title: 'B', mode: 'none', status: 'pending' }] },
+      ]);
+      if (reads === 1) return response([
+        { botId: 'a', ok: true, items: [{ sessionId: 'a1', title: 'A', mode: 'none', status: 'applied' }] },
+        { botId: 'b', ok: true, items: [{ sessionId: 'b1', title: 'B', mode: 'none', status: 'pending' }] },
+      ]);
+      return response([
+        { botId: 'a', ok: false, error: 'daemon_unavailable' },
+        { botId: 'b', ok: true, items: [{ sessionId: 'b1', title: 'B', mode: 'none', status: 'applied' }] },
+      ]);
+    });
+    await render({ bots, scope: { agentId: 'agent-a' }, mode: 'none' });
+    await click();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    // POST + two GETs; the final all-terminal poll must not schedule another retry.
+    expect(calls).toHaveLength(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    expect(calls).toHaveLength(3);
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => node.children.join(''));
+    expect(alerts.some(text => text.includes('daemon_unavailable'))).toBe(true);
+    expect(alerts.some(text => text.includes('请重试查询状态'))).toBe(false);
+  });
+
+  it('distinguishes a submission failure from a status-query failure', async () => {
+    fetchWith(async () => new Response(JSON.stringify({ ok: false, error: 'configuration_unavailable' }), { status: 503 }));
+    await render(); await click();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => node.children.join(''));
+    expect(alerts.some(text => text.includes('提交失败'))).toBe(true);
+    expect(alerts.some(text => text.includes('请重试查询状态'))).toBe(false);
+  });
+});
+
+describe('fleet multi-bot entry', () => {
+  async function renderFleet() {
+    await act(async () => { renderer = TestRenderer.create(createElement(SessionPromptInjectionFleet, { bots })); });
+  }
+  async function clickFleet() { await act(async () => { renderer.root.findByType('button').props.onClick(); }); }
+  it('defaults to all bots and sends the legacy bare mode body', async () => {
+    fetchWith(async () => response([]));
+    await renderFleet();
+    expect(renderer.root.findAllByType('select')).toHaveLength(1);
+    await clickFleet();
+    expect(calls[0]).toMatchObject({ method: 'POST', body: { mode: 'none' } });
+    expect(calls[0].body).not.toHaveProperty('botIds');
+  });
+  it('submits an explicit subset and the chosen temporary mode', async () => {
+    fetchWith(async () => response([]));
+    await renderFleet();
+    const inputs = renderer.root.findAllByType('input');
+    await act(async () => { inputs[0].props.onChange({ target: { checked: false } }); });
+    const boxes = renderer.root.findAllByType('input');
+    await act(async () => { boxes[1].props.onChange({ target: { checked: true } }); });
+    await act(async () => { boxes[2].props.onChange({ target: { checked: true } }); });
+    await act(async () => { renderer.root.findByType('select').props.onChange({ target: { value: 'default' } }); });
+    await clickFleet();
+    expect(calls[0].body).toEqual({ mode: 'default', botIds: ['a', 'b'] });
+  });
+  it('does not dispatch when the confirmation is cancelled', async () => {
+    vi.mocked(confirm).mockResolvedValue(false);
+    fetchWith(async () => response([]));
+    await renderFleet(); await clickFleet();
+    expect(calls).toHaveLength(0);
+  });
+  it('keeps the apply button disabled for an empty subset', async () => {
+    fetchWith(async () => response([]));
+    await renderFleet();
+    await act(async () => { renderer.root.findAllByType('input')[0].props.onChange({ target: { checked: false } }); });
+    expect(renderer.root.findByType('button').props.disabled).toBe(true);
   });
 });

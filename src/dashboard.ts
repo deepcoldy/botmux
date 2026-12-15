@@ -297,6 +297,7 @@ import {
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
 import { defaultAgentProfilesPath, readAgentProfiles } from './dashboard/agent-profiles-store.js';
+import type { AgentProfilesDoc } from './dashboard/agent-profiles-model.js';
 import { resolveSessionPromptScope, handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
@@ -5992,7 +5993,14 @@ const server = createServer(async (req, res) => {
         headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
       }).ok),
       bots: () => loadBotConfigs().map(bot => bot.larkAppId),
-      resolveScope: async body => resolveSessionPromptScope(body, loadBotConfigs(), await readAgentProfiles(defaultAgentProfilesPath())),
+      resolveScope: async body => {
+        // Fleet/multi-bot requests do not need the agent doc; a corrupt agent
+        // profiles file must not break the published fleet contract. Bot/Agent
+        // scopes fail closed inside the resolver when agents is null.
+        let agents: AgentProfilesDoc | null = null;
+        try { agents = await readAgentProfiles(defaultAgentProfilesPath()); } catch { agents = null; }
+        return resolveSessionPromptScope(body, loadBotConfigs(), agents);
+      },
       readBody: readJsonBody,
       proxy: proxyToDaemon,
       respond: jsonRes,
