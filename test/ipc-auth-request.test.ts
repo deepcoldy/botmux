@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
@@ -32,6 +32,8 @@ import * as credentialRequestClient from '../src/platform/credential-request-cli
 import * as turnCliIdentity from '../src/core/turn-cli-identity.js';
 import type { TriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
 import { t } from '../src/i18n/index.js';
+import { syncHostedOAuthApp, setHostedOAuthTransport, type HostedOAuthTransport } from '../src/utils/hosted-oauth-transport.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 
 const CAP = 'ab'.repeat(32);
 const SECRET = 'auth-request-test-secret';
@@ -44,9 +46,9 @@ let session: any;
 beforeEach(async () => {
   __resetPersonDirectoryForTest();
   session = {
-    session: { sessionId: 'auth-session', status: 'active', backendType: 'pty' },
-    // A 1:1 chat with the requester: the only place auth request hands the
-    // link to the agent (groups get it by DM — see the group describe below).
+    session: { sessionId: 'auth-session', status: 'active', backendType: 'pty', rootMessageId: 'om_root' },
+    // A 1:1 chat with the requester: the interactive card is replied inline;
+    // groups use DM/ephemeral delivery and the CLI never receives the URL.
     larkAppId: 'cli_test', chatId: 'oc_test', chatType: 'p2p',
     worker: { killed: false, pid: process.pid }, workerGeneration: 4,
     managedTurnOrigin: { capability: CAP, turnId: 'om_turn', callerOpenId: 'ou_sender' },
@@ -61,10 +63,14 @@ beforeEach(async () => {
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
   poll = vi.fn().mockResolvedValue({ status: 'pending' });
   vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
-    authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
+    authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
   });
   vi.spyOn(cliIdentity, 'refreshSessionIdentity').mockReturnValue(true);
   vi.spyOn(cliIdentity, 'sessionIdentityMaterialPresent').mockReturnValue(true);
+  vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
+  vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_sent');
+  vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
+  vi.spyOn(larkClient, 'deleteEphemeralCard').mockResolvedValue(true);
   setIpcAuthSecret(SECRET);
   ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
@@ -73,6 +79,7 @@ afterEach(async () => {
   vi.useRealTimers();
   clearLarkToolDelegations(config.session.dataDir, 'auth-session');
   await ipc.close();
+  __testOnly_resetUserAuthorizationCards();
   setIpcAuthSecret(null);
   vi.restoreAllMocks();
 });
@@ -188,7 +195,8 @@ describe('agent authorization in a group chat', () => {
     expect(ephemeral).toHaveBeenCalledTimes(1);
     expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
     expect(publicSend).not.toHaveBeenCalled();
-    expect(publicReply).not.toHaveBeenCalled();
+    expect(publicReply).toHaveBeenCalledOnce();
+    expect(publicReply.mock.calls[0]?.[2]).not.toContain(AUTH_URL);
     poll.mockResolvedValue({ status: 'ready', token: 'authorized-after-private-card' });
     expect(await (await post('auth-status', { requestId: body.requestId })).json()).toEqual({ ok: true, status: 'ready' });
   });
@@ -303,7 +311,8 @@ describe('agent authorization', () => {
   it('requests and completes target-app authorization for the verified delegated human', async () => {
     delegate();
     const request = await (await post()).json();
-    expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
+    expect(request).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(request).not.toHaveProperty('authUrl');
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
       'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
@@ -323,7 +332,8 @@ describe('agent authorization', () => {
     session.managedTurnOrigin.identityTurnId = 'om_turn';
     session.managedTurnOrigin.turnId = 'om_envelope';
     const request = await (await post('auth-request', { originTurnId: 'om_envelope' })).json();
-    expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
+    expect(request).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(request).not.toHaveProperty('authUrl');
     poll.mockResolvedValue({ status: 'ready', token: 'target-app-grant' });
     expect(await (await post('auth-status', { requestId: request.requestId, originTurnId: 'om_envelope' })).json())
       .toEqual({ ok: true, status: 'ready' });
@@ -361,7 +371,7 @@ describe('agent authorization', () => {
     const first = await firstResponse.json();
     expect(first).not.toHaveProperty('authUrl');
     expect(first).toMatchObject({ ok: true, requestId: expect.any(String), delivery: 'dm' });
-    expect(dm).toHaveBeenCalledExactlyOnceWith('cli_test', 'ou_boundowner', expect.stringContaining(AUTH_URL));
+    expect(dm).toHaveBeenCalledExactlyOnceWith('cli_test', 'ou_boundowner', expect.stringContaining(AUTH_URL), 'interactive');
     const reused = await (await post()).json();
     expect(reused).toMatchObject({ ok: true, requestId: first.requestId, delivery: 'dm' });
     expect(reused).not.toHaveProperty('authUrl');
@@ -381,7 +391,7 @@ describe('agent authorization', () => {
     delegate();
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async () => {
       delegate('ou_other_human');
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
+      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
     });
     expect((await post()).status).toBe(409);
   });
@@ -422,12 +432,66 @@ describe('agent authorization', () => {
     expect(stillAuthorized()).toBe(false);
   });
 
+  it('wakes the same auth-status request after a real hosted authorization_code callback', async () => {
+    const transport: HostedOAuthTransport = {
+      refresh: vi.fn(), pollDevice: vi.fn(),
+      beginDevice: vi.fn(async () => ({ ok: false, status: 501, body: {
+        error: 'device_flow_unsupported', error_description: 'use authorization_code',
+      } })),
+      exchangeCode: vi.fn(),
+    };
+    syncHostedOAuthApp('cli_test', true);
+    setHostedOAuthTransport('cli_test', transport);
+    // Restore only this spy: the rest of the IPC/identity fixtures remain faked,
+    // while user-token executes its real state, pending file and token storage.
+    vi.mocked(tokens.requestUserAuthorization).mockRestore();
+    const realFetch = globalThis.fetch;
+    try {
+      const response = await post();
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body).toMatchObject({ ok: true, delivery: 'inline' });
+      expect(body).not.toHaveProperty('authUrl');
+      const tracked = sessionAuthRequests.get(body.requestId);
+      expect(tracked?.authorization.flow).toBe('authorization_code');
+      const state = tracked!.authorization.state!;
+      vi.mocked(transport.exchangeCode).mockImplementation(async () => ({ ok: true, status: 200, body: {
+        access_token: 'real-callback-access', refresh_token: 'real-callback-refresh', token_type: 'Bearer',
+        expires_in: 3600, refresh_token_expires_in: 7200, scope: tracked!.authorization.scopes.join(' '),
+      } }));
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/open-apis/authen/v1/user_info')) {
+          return Response.json({ code: 0, data: { open_id: 'ou_sender', name: 'Requester' } });
+        }
+        return realFetch(input, init);
+      });
+      const callback = await tokens.handleCallbackUrlDetailed(
+        `https://m-machine.platform.example/oauth/callback?code=real-code&state=${state}`,
+        { expectedAppId: 'cli_test' },
+      );
+      expect(callback?.message).toContain('授权成功');
+      const ready = await post('auth-status', { requestId: body.requestId });
+      expect(ready.status).toBe(200);
+      const readyBody = await ready.json();
+      expect(readyBody).toEqual({ ok: true, status: 'ready' });
+      expect(JSON.stringify(readyBody)).not.toContain('real-callback-access');
+      expect(vi.mocked(transport.beginDevice)).toHaveBeenCalledOnce();
+      expect(vi.mocked(transport.pollDevice)).not.toHaveBeenCalled();
+    } finally {
+      syncHostedOAuthApp('cli_test', false);
+      rmSync(join(homedir(), '.botmux', 'data', 'user-token-cli_test-ou_sender.json'), { force: true });
+    }
+  });
+
   it.each([false, true])('binds the link to the daemon sender (signed=%s)', async signed => {
     const response = await post('auth-request', {}, signed);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
-      ok: true, authUrl: AUTH_URL, requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, autoCallback: true,
+    const body = await response.json();
+    expect(body).toMatchObject({
+      ok: true, delivery: 'inline', requestId: expect.any(String), scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, autoCallback: true,
     });
+    expect(body).not.toHaveProperty('authUrl');
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
       'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function), undefined,
     );
@@ -499,7 +563,7 @@ describe('agent authorization', () => {
   it('rejects a turn change while creating the device grant', async () => {
     vi.mocked(tokens.requestUserAuthorization).mockImplementation(async () => {
       session.managedTurnOrigin.turnId = 'om_next';
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
+      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
     });
     const response = await post();
     expect(response.status).toBe(409);
@@ -516,7 +580,7 @@ describe('agent authorization', () => {
       expect(args[5]()).toBe(true);
       source['lark-user'] = 'platform';
       expect(args[5]()).toBe(false);
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
+      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
     });
     const response = await post();
     expect(response.status).toBe(409);
@@ -537,7 +601,7 @@ describe('agent authorization', () => {
       expect(args[5]()).toBe(true);
       botConfig.larkTransport = { ...botConfig.larkTransport, credentialRef: '/private/hosted-new.json' };
       expect(args[5]()).toBe(false);
-      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, poll };
+      return { authUrl: AUTH_URL, scopes: [], expiresIn: 600, flow: 'device_code' as const, poll };
     });
     const response = await post();
     expect(response.status).toBe(409);
@@ -737,9 +801,61 @@ describe('agent authorization', () => {
       vi.setSystemTime(Date.now() + 30_000);
       session.managedTurnOrigin.turnId = 'om_next';
       const next = await (await post('auth-request', { originTurnId: 'om_next' })).json();
-      expect(next).toMatchObject({ requestId: first.requestId, authUrl: first.authUrl, expiresIn: 570 });
+      expect(next).toMatchObject({ requestId: first.requestId, delivery: 'inline', expiresIn: 570 });
+      expect(next).not.toHaveProperty('authUrl');
       expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('rebinding a loopback state re-arms expiry instead of letting the old deadline delete it', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const oldState = 'a'.repeat(64);
+    const newState = 'b'.repeat(64);
+    try {
+      vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+        authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 2,
+        flow: 'authorization_code', state: oldState, poll,
+      });
+      const body = await (await post()).json();
+      await vi.advanceTimersByTimeAsync(1_500);
+      const tracked = sessionAuthRequests.get(body.requestId);
+      expect(tracked).toBeDefined();
+      const replacement = {
+        ...tracked!.authorization, state: newState, expiresIn: 5,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      expect(sessionAuthRequests.rebindAuthorizationState(oldState, replacement)).toBe(1);
+      // Cross the original two-second deadline: the replacement is still alive.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sessionAuthRequests.get(body.requestId)?.authorization.state).toBe(newState);
+      // Its own five-second deadline still closes the request normally.
+      await vi.advanceTimersByTimeAsync(4_100);
+      expect(sessionAuthRequests.get(body.requestId)).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('ignores a late failure from the old state poll after rebinding', async () => {
+    const oldState = 'a'.repeat(64);
+    const newState = 'b'.repeat(64);
+    let finishOld!: (result: { status: 'failed'; error: string }) => void;
+    const oldPoll = vi.fn(() => new Promise<{ status: 'failed'; error: string }>(resolve => { finishOld = resolve; }));
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600,
+      flow: 'authorization_code', state: oldState, poll: oldPoll,
+    });
+    const body = await (await post()).json();
+    const tracked = sessionAuthRequests.get(body.requestId)!;
+    const slowPoll = tracked.poll();
+    expect(oldPoll).toHaveBeenCalledOnce();
+    const replacement = {
+      ...tracked.authorization, state: newState,
+      poll: vi.fn(async () => ({ status: 'pending' as const })),
+    };
+    expect(sessionAuthRequests.rebindAuthorizationState(oldState, replacement)).toBe(1);
+    finishOld({ status: 'failed', error: 'old_state_failed' });
+    await expect(slowPoll).resolves.toEqual({ status: 'pending' });
+    expect(tracked.status).toBe('pending');
+    expect(tracked.authorization.state).toBe(newState);
   });
 
   it('does not expose another speaker or application grant to the current turn', async () => {
@@ -796,7 +912,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
   function hostSession(): any {
     const start = readAttestedProcessStartIdentity(process.pid);
     return {
-      session: { sessionId: 'host-session', status: 'active', backendType: 'pty' },
+      session: { sessionId: 'host-session', status: 'active', backendType: 'pty', rootMessageId: 'om_host_root' },
       larkAppId: 'cli_test', chatId: 'oc_test', chatType: 'p2p',
       worker: { pid: process.pid, killed: false }, workerGeneration: 9,
       // F3: identity model comes from the worker spawn report.
@@ -822,7 +938,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
     poll = vi.fn().mockResolvedValue({ status: 'pending' });
     vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
-      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
+      authUrl: AUTH_URL, scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, flow: 'device_code' as const, poll,
     });
     vi.spyOn(cliIdentity, 'refreshSessionIdentity').mockReturnValue(true);
     setIpcAuthSecret(SECRET);
@@ -834,6 +950,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     unrelatedProcess?.kill();
     unrelatedProcess = undefined;
     await ipc.close();
+    __testOnly_resetUserAuthorizationCards();
     setIpcAuthSecret(null);
     vi.restoreAllMocks();
   });
@@ -850,7 +967,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
   it('authorizes without an origin tuple when the loopback peer proves the turn', async () => {
     const response = await hostPost('auth-request');
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ ok: true, authUrl: AUTH_URL, autoCallback: true });
+    expect(await response.json()).toMatchObject({ ok: true, delivery: 'inline', autoCallback: true });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
       'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_host', expect.any(Function), undefined,
     );
@@ -863,7 +980,8 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
       tools: ['lark-cli'], dispatchRoot: 'om_dispatch_root',
     });
     const request = await (await hostPost('auth-request')).json();
-    expect(request).toMatchObject({ ok: true, authUrl: AUTH_URL });
+    expect(request).toMatchObject({ ok: true, delivery: 'inline' });
+    expect(request).not.toHaveProperty('authUrl');
     expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
       'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
@@ -887,7 +1005,7 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
 
     const response = await hostPost('auth-request');
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ ok: true, authUrl: AUTH_URL });
+    expect(await response.json()).toMatchObject({ ok: true, delivery: 'inline' });
   });
 
   it('refuses a live engine identity outside the calling process lineage', async () => {

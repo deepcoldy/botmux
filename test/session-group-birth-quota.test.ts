@@ -39,6 +39,8 @@ const mocks = vi.hoisted(() => {
     // CreateGroupResult 一致，birth 的其余步骤（登记会话群、群内 intro、私聊回执、
     // 重写 RoutingContext、递归）全部跑真身。
     createGroupWithBots: vi.fn(),
+    handleCallbackUrl: vi.fn(),
+    hook: vi.fn(),
     replyMessage: vi.fn(async () => 'om_reply'),
     sendMessage: vi.fn(async () => 'om_intro'),
     getChatMode: vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p'),
@@ -107,6 +109,16 @@ vi.mock('../src/im/lark/client.js', async () => {
   };
 });
 
+vi.mock('../src/utils/user-token.js', async () => {
+  const actual = await vi.importActual<any>('../src/utils/user-token.js');
+  return { ...actual, handleCallbackUrl: (...args: any[]) => mocks.handleCallbackUrl(...args) };
+});
+
+vi.mock('../src/services/hook-runner.js', async () => {
+  const actual = await vi.importActual<any>('../src/services/hook-runner.js');
+  return { ...actual, emitHookEvent: (...args: any[]) => mocks.hook(...args) };
+});
+
 vi.mock('../src/services/session-store.js', async () => {
   const actual = await vi.importActual<any>('../src/services/session-store.js');
   return { ...actual, createSession: mocks.createSession, updateSession: mocks.updateSession, getSession: mocks.getSession };
@@ -139,6 +151,7 @@ import {
   enforceMessageQuotaForCliInput,
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleNewTopic as handleNewTopic,
+  __testOnly_handleThreadReply as handleThreadReply,
 } from '../src/daemon.js';
 import { addChatGrant, chatQuotaKey, removeChatGrant } from '../src/services/grant-store.js';
 import { initSessionGroups, isSessionGroup, getSessionGroup, registerSessionGroup } from '../src/services/session-groups-store.js';
@@ -296,6 +309,7 @@ beforeEach(async () => {
     openId ? { openId, type: 'user' as const } : undefined
   ));
   mocks.createGroupWithBots.mockResolvedValue(createGroupResult());
+  mocks.handleCallbackUrl.mockResolvedValue('callback-result');
 });
 
 describe('会话群出生：扣费与任务落地必须一致', () => {
@@ -362,6 +376,53 @@ describe('会话群出生：斜杠命令判定必须先剥 @mention 前缀', () 
     expect(chargedUnits()).toBe(1);
     expect(landedTurns()).toHaveLength(1);
     expect(landedTurns()[0][0].chatId).toBe(BORN_GROUP);
+  });
+});
+
+describe('OAuth callback 新话题入口', () => {
+  const callbackUrl = 'http://127.0.0.1:9768/callback?code=oauth-code&state=oauth-state';
+
+  it.each([
+    ['loopback URL', false],
+    ['@Bot 前缀的 loopback URL', true],
+  ])('%s 原地回复且不建群、不扣费、不启动 CLI', async (_name, withBotMention) => {
+    const messageId = withBotMention ? 'om_oauth_callback_mention' : 'om_oauth_callback';
+    await handleNewTopic(dmEvent(callbackUrl, messageId, withBotMention), dmCtx(messageId));
+
+    expect(mocks.handleCallbackUrl).toHaveBeenCalledTimes(1);
+    expect(mocks.handleCallbackUrl).toHaveBeenCalledWith(callbackUrl);
+    await vi.waitFor(() => expect(mocks.replyMessage).toHaveBeenCalledTimes(1));
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 4)).toEqual([APP, messageId, 'callback-result', 'text']);
+    expect(chargedUnits()).toBe(0);
+    expect(mocks.createGroupWithBots).not.toHaveBeenCalled();
+    expect(isSessionGroup(BORN_GROUP)).toBe(false);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(landedTurns()).toHaveLength(0);
+    expect(activeSessions.size).toBe(0);
+  });
+
+  it('已有话题回调在 thread.reply hook 前拦截，code/state 不外发', async () => {
+    await handleThreadReply(dmEvent(callbackUrl, 'om_oauth_thread_callback'), dmCtx('om_oauth_thread_callback'));
+    expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(callbackUrl);
+    expect(mocks.hook).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(landedTurns()).toHaveLength(0);
+    expect(activeSessions.size).toBe(0);
+  });
+
+  it('绑定的 m-* 回调 URL 同样只换票，不进入新话题路由', async () => {
+    const external = 'https://m-machine.platform.example/oauth/callback?code=oauth-code&state=oauth-state';
+    process.env.BOTMUX_PUBLIC_URL = 'https://m-machine.platform.example';
+    try {
+      await handleNewTopic(dmEvent(external, 'om_oauth_callback_platform'), dmCtx('om_oauth_callback_platform'));
+      expect(mocks.handleCallbackUrl).toHaveBeenCalledExactlyOnceWith(external);
+      expect(chargedUnits()).toBe(0);
+      expect(mocks.createGroupWithBots).not.toHaveBeenCalled();
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(activeSessions.size).toBe(0);
+    } finally {
+      delete process.env.BOTMUX_PUBLIC_URL;
+    }
   });
 });
 
