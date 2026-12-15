@@ -11,7 +11,7 @@ import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/co
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
-import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
 import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
@@ -94,6 +94,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
   // to an allowed, present creator; individual tests override these to revoke.
   scope.evaluateTalk = vi.fn(() => ({ allowed: true }));
   scope.authorizeTalkerScheduleRun = authorizeTalkerScheduleRun;
+  scope.talkerAuthorityIdentityIntact = talkerAuthorityIdentityIntact;
   scope.talkerScheduleRuntimeDeps = (appId: string, target: { chatId: string; chatType: 'group' | 'p2p'; openId?: string }) => ({
     policy: () => scope.talkerSchedulePolicyFor(appId, target),
     canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
@@ -1012,6 +1013,41 @@ describe('talker-owned schedule management', () => {
     const result = await h.run();
     expect(result).toMatchObject({ status: 409, value: { error: 'schedule_task_disabled' } });
     expect(h.scheduler.runTaskNow).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['swapped owner union', (r: any) => ({ ...r, task: { ...r.task, ownerUnionId: 'on_other' } })],
+    ['a claim marker', (r: any) => ({ ...r, task: { ...r.task, runAsClaim: { openId: 'ou_claimant' } } })],
+    ['delegated run scopes', (r: any) => ({ ...r, runScopes: ['bytedcli'] })],
+    ['self-manage flag', (r: any) => ({ ...r, selfManage: true })],
+  ])('rejects a fresh record with %s before adopting it', async (_label, mutate) => {
+    const h = talkerOwnerHarness('update');
+    const tampered = mutate(h.record);
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : tampered;
+      }),
+    };
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_manage_denied' } });
+    expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
+  });
+
+  it('still adopts a fresh record whose enabled state changed (pause observed, not rejected)', async () => {
+    // A pause must be observable: identity intact, only enabled flipped. The
+    // update verb is allowed through; the run verb path is covered separately.
+    const h = talkerOwnerHarness('update');
+    const paused = { ...h.record, task: { ...h.record.task, enabled: false } };
+    let reads = 0;
+    h.scope.scheduleAuthorityStore = {
+      getRecord: vi.fn(() => {
+        reads += 1;
+        return reads === 1 ? h.record : paused;
+      }),
+    };
+    expect((await h.run()).status).toBe(200);
+    expect(h.scope.applyManagedScheduleUpdate).toHaveBeenCalledOnce();
   });
 });
 

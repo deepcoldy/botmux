@@ -1040,7 +1040,7 @@ import {
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
 import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
-import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
@@ -13330,13 +13330,18 @@ ipcRoute('POST', SCHEDULE_MANAGED_MUTATE_ROUTE, async (req, res) => {
       // in the admission window is observed by the action below rather than
       // committing against the stale snapshot.
       freshAuthority = scheduleAuthorityStore.getRecord(appId, id);
+      // The fresh snapshot must be the same controller/task AND still satisfy
+      // every structural authorization invariant (owner/control union match,
+      // no claim, no delegated scopes/selfManage). A concurrent rewrite that
+      // swaps ownerUnionId etc. must not be adopted. enabled/state are
+      // intentionally not compared: a pause landing here must be observed.
       const authorityUnchanged = !!freshAuthority
-        && freshAuthority.kind === 'direct'
-        && isTalkerScheduledTask(freshAuthority.task)
         && freshAuthority.controlOpenId === authority!.controlOpenId
         && freshAuthority.controlUnionId === authority!.controlUnionId
+        && freshAuthority.task.chatId === authority!.task.chatId
         && freshAuthority.task.ownerOpenId === authority!.task.ownerOpenId
-        && freshAuthority.task.chatId === authority!.task.chatId;
+        && freshAuthority.task.ownerUnionId === authority!.task.ownerUnionId
+        && talkerAuthorityIdentityIntact(freshAuthority.task, freshAuthority);
       const turnTupleUnchanged = ds!.managedTurnOrigin?.turnId === entryTurnId
         && ds!.managedTurnOrigin?.capability === entryCapability
         && ds!.workerGeneration === entryWorkerGeneration;
