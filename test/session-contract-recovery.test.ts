@@ -341,6 +341,55 @@ describe('restart outcomes', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_reserved', bindingId: binding.bindingId, mayStart: true }));
     expect(s.controller.operation(old.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_restart' });
   });
+  /** A restart that started on a suspended session and timed out leaves
+   * `lifecycle: suspended` with an uncertain restart as the active operation. */
+  function uncertainRestartOnSuspended(phase: 'uncertain' | 'applying' = 'uncertain') {
+    const s = fixture();
+    const suspend = s.controller.beginControl('suspend').operation; s.controller.controlStarted(suspend.operationId);
+    s.controller.controlResult(suspend.operationId, 'confirmed');
+    const restart = s.controller.beginControl('restart').operation; s.controller.controlStarted(restart.operationId);
+    if (phase === 'uncertain') s.controller.controlResult(restart.operationId, 'uncertain');
+    expect(s.store.read(s.ref)).toMatchObject({ lifecycle: 'suspended', activeOperationId: restart.operationId });
+    return { s, restart };
+  }
+  it('lets a new worker resume a suspended session over a timed-out restart, also after the store is reopened', async () => {
+    const { s, restart } = uncertainRestartOnSuspended();
+    // A daemon restart reloads the same contract row; nothing in it changes.
+    const store = new SessionContractStore(s.data, s.appId); handles.push(store);
+    const controller = new SessionController(s.ds, store);
+    const attempt = controller.prepareWorkerStart();
+    expect(controller.operation()).toMatchObject({ operationId: attempt, kind: 'resume' });
+    expect(controller.operation(restart.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_resume' });
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'resuming', activeOperationId: attempt });
+    const next = controller.bindWorker(2).worker;
+    const workerScope = new WorkerSessionEventScope(s.ref, next); const binding = workerScope.beginRuntime(attempt);
+    const metadata = loadWorkerFunction<(message: any) => any>('sessionEventMetadata', { workerSessionEventScope: workerScope });
+    const worker = { send: vi.fn() }; s.ds.worker = worker as any;
+    const host = loadWorkerPoolClosure<(message: any) => Promise<void>>('handleWorkerMessage', { sessionController: controller, contractWorker: next, ds: s.ds, worker, sameWorker,
+      logger: { warn: vi.fn(), debug: vi.fn() }, t: 'test', handleLegacyWorkerMessage: vi.fn() });
+    await host(workerScope.run(binding, () => metadata({ type: 'runtime_binding_started', bindingId: binding.bindingId, operationId: attempt })));
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'runtime_contract_reserved', bindingId: binding.bindingId, mayStart: true }));
+    controller.controlResult(attempt!, 'confirmed');
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'active' });
+    expect(store.read(s.ref)!.activeOperationId).toBeUndefined();
+    // The superseded restart's late outcome cannot take the session back.
+    controller.controlResult(restart.operationId, 'confirmed');
+    expect(store.read(s.ref)).toMatchObject({ lifecycle: 'active' });
+    expect(store.read(s.ref)!.activeOperationId).toBeUndefined();
+  });
+  it('keeps refusing a resume while the restart on a suspended session is still applying', () => {
+    const { s, restart } = uncertainRestartOnSuspended('applying');
+    expect(() => s.controller.prepareWorkerStart()).toThrow('control_operation_in_progress');
+    expect(s.controller.operation()).toMatchObject({ operationId: restart.operationId, kind: 'restart', phase: 'applying' });
+    expect(s.store.read(s.ref)).toMatchObject({ lifecycle: 'suspended', activeOperationId: restart.operationId });
+  });
+  it('still joins an uncertain restart on an active session instead of resuming over it', () => {
+    const s = fixture();
+    const restart = s.controller.beginControl('restart').operation; s.controller.controlStarted(restart.operationId);
+    s.controller.controlResult(restart.operationId, 'uncertain');
+    expect(s.controller.prepareWorkerStart()).toBe(restart.operationId);
+    expect(s.controller.operation()).toMatchObject({ operationId: restart.operationId, kind: 'restart', phase: 'uncertain' });
+  });
 });
 
 describe('replacement reservations are always settled', () => {
