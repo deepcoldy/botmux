@@ -26,13 +26,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { readPersistedSessionRows } from './helpers/session-store-disk.js';
 
-const { getBotMock, cancelMojoMock } = vi.hoisted(() => ({
-  getBotMock: vi.fn(),
-  cancelMojoMock: vi.fn(async () => ({ kind: 'cancelled' as const })),
-}));
-
 vi.mock('../src/bot-registry.js', () => ({
-  getBot: getBotMock,
+  getBot: vi.fn(),
   getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   loadBotConfigs: vi.fn(),
@@ -40,7 +35,7 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 
 vi.mock('../src/adapters/backend/mojo-backend.js', () => ({
-  cancelMojoSessionById: cancelMojoMock,
+  cancelMojoSessionById: vi.fn(async () => ({ kind: 'cancelled' as const })),
   MojoBackend: class {},
 }));
 
@@ -71,6 +66,8 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
 }));
 
+import { getBot } from '../src/bot-registry.js';
+import { cancelMojoSessionById } from '../src/adapters/backend/mojo-backend.js';
 import { config } from '../src/config.js';
 import {
   __testOnly_setupWorkerHandlers,
@@ -79,6 +76,9 @@ import {
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
+
+const getBotMock = vi.mocked(getBot) as any;
+const cancelMojoMock = vi.mocked(cancelMojoSessionById) as any;
 
 let dataDir: string;
 let previousDataDir: string;

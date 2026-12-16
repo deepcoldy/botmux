@@ -21,59 +21,35 @@ import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 
-const {
-  tmuxKill,
-  tmuxList,
-  herdrKill,
-  herdrKillAgent,
-  herdrKillAgents,
-  herdrList,
-  zellijKill,
-  zmxKill,
-  zmxList,
-  getBotMock,
-} = vi.hoisted(() => ({
-  tmuxKill: vi.fn(),
-  tmuxList: vi.fn(() => [] as string[]),
-  herdrKill: vi.fn(),
-  herdrKillAgent: vi.fn(),
-  herdrKillAgents: vi.fn(),
-  herdrList: vi.fn(() => [] as string[]),
-  zellijKill: vi.fn(),
-  zmxKill: vi.fn(),
-  zmxList: vi.fn(() => [] as string[]),
-  getBotMock: vi.fn(() => ({ resolvedAllowedUsers: [], config: {} })),
-}));
-
 vi.mock('../src/adapters/backend/tmux-backend.js', () => ({
   TmuxBackend: {
     sessionName: (id: string) => `bmx-${id.slice(0, 8)}`,
-    killSession: tmuxKill,
-    listBotmuxSessions: tmuxList,
+    killSession: vi.fn(),
+    listBotmuxSessions: vi.fn(() => [] as string[]),
   },
 }));
 vi.mock('../src/adapters/backend/herdr-backend.js', () => ({
   HerdrBackend: {
     sessionName: (id: string) => `bmx-${id.slice(0, 8)}`,
-    killSession: herdrKill,
-    killAgent: herdrKillAgent,
-    killAgents: herdrKillAgents,
-    listBotmuxSessions: herdrList,
+    killSession: vi.fn(),
+    killAgent: vi.fn(),
+    killAgents: vi.fn(),
+    listBotmuxSessions: vi.fn(() => [] as string[]),
   },
 }));
 vi.mock('../src/adapters/backend/zellij-backend.js', () => ({
-  ZellijBackend: { sessionName: (id: string) => `bmx-${id.slice(0, 8)}`, killSession: zellijKill },
+  ZellijBackend: { sessionName: (id: string) => `bmx-${id.slice(0, 8)}`, killSession: vi.fn() },
 }));
 vi.mock('../src/adapters/backend/zmx-backend.js', () => ({
   ZmxBackend: {
     sessionName: (id: string) => `bmx-${id.slice(0, 8)}`,
-    killManagedSession: zmxKill,
-    listBotmuxSessions: zmxList,
+    killManagedSession: vi.fn(),
+    listBotmuxSessions: vi.fn(() => [] as string[]),
   },
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
-  getBot: getBotMock,
+  getBot: vi.fn(() => ({ resolvedAllowedUsers: [], config: {} })),
   getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   resolveBrandLabel: vi.fn(() => undefined),
@@ -99,6 +75,11 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 import { config } from '../src/config.js';
+import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
+import { HerdrBackend } from '../src/adapters/backend/herdr-backend.js';
+import { ZellijBackend } from '../src/adapters/backend/zellij-backend.js';
+import { ZmxBackend } from '../src/adapters/backend/zmx-backend.js';
+import { getBot } from '../src/bot-registry.js';
 import { managedHerdrAgentName } from '../src/adapters/backend/session-backend-selector.js';
 import type { SessionWorkerProcessRuntime } from '../src/core/session-worker-identity.js';
 import {
@@ -112,6 +93,17 @@ import {
 } from '../src/core/worker-pool.js';
 import { activeSessionKey } from '../src/core/types.js';
 import * as sessionStore from '../src/services/session-store.js';
+
+const tmuxKill = vi.mocked(TmuxBackend.killSession) as any;
+const tmuxList = vi.mocked(TmuxBackend.listBotmuxSessions) as any;
+const herdrKill = vi.mocked(HerdrBackend.killSession) as any;
+const herdrKillAgent = vi.mocked(HerdrBackend.killAgent) as any;
+const herdrKillAgents = vi.mocked(HerdrBackend.killAgents) as any;
+const herdrList = vi.mocked(HerdrBackend.listBotmuxSessions) as any;
+const zellijKill = vi.mocked(ZellijBackend.killSession) as any;
+const zmxKill = vi.mocked(ZmxBackend.killManagedSession) as any;
+const zmxList = vi.mocked(ZmxBackend.listBotmuxSessions) as any;
+const getBotMock = vi.mocked(getBot) as any;
 
 const SID = 'abcd1234-0000-0000-0000-000000000000';
 const EXPECTED_NAME = 'bmx-abcd1234';
