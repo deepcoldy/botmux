@@ -105,4 +105,40 @@ describe('send-cred transport/isolation transitions', () => {
     current(true, true);
     await expect(registerSelfFromCredFile()).rejects.toThrow('托管凭据不可用');
   });
+
+  it('refuses a stale direct cred when a non-isolated live registry is unavailable', async () => {
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
+    current(false, false);
+    await expect(registerSelfFromCredFile()).rejects.toThrow();
+    expect(() => getBot(APP_ID)).toThrow();
+  });
+
+  it('keeps hosted+relay available when the registry is unavailable and a stale direct cred exists', async () => {
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
+    current(true, false);
+    process.env.BOTMUX_SEND_RELAY = join(root, 'relay');
+    await expect(registerSelfFromCredFile()).resolves.toBeUndefined();
+    expect(() => getBot(APP_ID)).toThrow();
+  });
+
+  it('keeps hosted+relay available with a strict-unreadable host-sanitized registry', async () => {
+    // The redacted non-hosted sibling makes the STRICT registry loader reject
+    // the whole file; the early apiOnly gate deliberately reads raw identities.
+    writeFileSync(process.env.BOTS_CONFIG!, JSON.stringify([
+      { larkAppId: 'redacted_sibling', cliId: 'codex-app' },
+      { larkAppId: APP_ID, cliId: 'codex-app', apiOnly: false },
+    ]));
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
+    current(true, false);
+    process.env.BOTMUX_SEND_RELAY = join(root, 'relay');
+    await expect(registerSelfFromCredFile()).resolves.toBeUndefined();
+    expect(() => getBot(APP_ID)).toThrow();
+  });
+
+  it('keeps the current read-isolated direct cred channel available without a live registry', async () => {
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'current-isolated-secret' });
+    current(false, true);
+    await expect(registerSelfFromCredFile()).resolves.toBeUndefined();
+    expect(getBot(APP_ID).config.larkAppSecret).toBe('current-isolated-secret');
+  });
 });

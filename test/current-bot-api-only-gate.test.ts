@@ -8,12 +8,14 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   currentBotIsApiOnly,
   readBotIdentityEntries,
 } from '../src/cli/api-only-gate.js';
 import { sendCredFilePath } from '../src/adapters/cli/read-isolation.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
+import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 /**
  * Regression for #5372.
@@ -30,6 +32,7 @@ import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
 const APP = 'cli_gate_5372_app';
 const OTHER = 'cli_gate_5372_other';
+const captureFixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const ENV_KEYS = [
   'BOTS_CONFIG',
   'BOTMUX_READ_ISOLATION',
@@ -213,6 +216,7 @@ describe('cli subprocess — #5372 unreadable registry must not kill botmux', ()
     root: string,
     args: string[],
     overrides: Record<string, string | undefined>,
+    script = 'src/cli.ts',
   ): { code: number; out: string } {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
@@ -224,13 +228,19 @@ describe('cli subprocess — #5372 unreadable registry must not kill botmux', ()
     }
     env.HOME = join(root, 'home');
     env.SESSION_DATA_DIR = join(root, 'data');
+    // Keep every spawned CLI inside the test's OS-account fence. Without the
+    // marker, session-scope code derives /run/user/<uid>/bus after we removed
+    // the inherited bus and may touch the host user manager (or fail with
+    // "Failed to connect to bus" before reaching the command under test).
+    env.BOTMUX_FENCED_RUN = '1';
+    delete env.DBUS_SESSION_BUS_ADDRESS;
     mkdirSync(env.HOME, { recursive: true });
     mkdirSync(env.SESSION_DATA_DIR, { recursive: true });
     for (const [key, value] of Object.entries(overrides)) {
       if (value === undefined) delete env[key];
       else env[key] = value;
     }
-    const result = spawnSyncTsScript('src/cli.ts', args, {
+    const result = spawnSyncTsScript(script, args, {
       env,
       encoding: 'utf8',
       timeout: 90_000,
@@ -239,6 +249,30 @@ describe('cli subprocess — #5372 unreadable registry must not kill botmux', ()
       code: result.status ?? 1,
       out: `${String(result.stdout ?? '')}${String(result.stderr ?? '')}`,
     };
+  }
+
+  function runStaleCredSend(marker: 'present' | 'stripped'): { code: number; out: string } {
+    const root = tempRoot(`stale-cred-send-${marker}`);
+    const dataDir = join(root, 'data');
+    // Canonical #5372 denial shape: the default registry itself is unreadable.
+    mkdirSync(join(root, 'home', '.botmux', 'bots.json'), { recursive: true });
+    writeConfig(sendCredFilePath(dataDir, APP), {
+      larkAppId: APP, larkAppSecret: 'pre-apiOnly-direct-secret',
+    });
+    seedPersistedSessionRows(dataDir, APP, {
+      s_5372: {
+        sessionId: 's_5372', larkAppId: APP, status: 'active', cliId: 'codex-app',
+        chatId: 'oc_real_5372', rootMessageId: 'om_root_5372', scope: 'thread',
+        chatType: 'group', workingDir: root,
+      },
+    });
+    return runCli(root, ['send', '--no-mention', '--response-kind', 'final', 'must not send'], {
+      BOTMUX_LARK_APP_ID: APP,
+      BOTMUX_SESSION_ID: 's_5372',
+      BOTMUX_CHAT_ID: 'oc_real_5372',
+      BOTMUX_API_ONLY: marker === 'present' ? '1' : undefined,
+      BOTMUX_TEST_CAPTURE_HTTP: '1',
+    }, captureFixture);
   }
 
   it('survives an unreadable default ~/.botmux/bots.json (directory → EISDIR) and reaches the downstream gate', () => {
@@ -364,5 +398,20 @@ describe('cli subprocess — #5372 unreadable registry must not kill botmux', ()
     expect(r.out).toMatch(/无效 plugin id/);
     expect(r.out).not.toMatch(/EISDIR|illegal operation on a directory/);
     expect(r.out).not.toContain('❌');
+  }, 120_000);
+
+  it('refuses a stripped-env apiOnly send with a stale direct cred before any auth or message request', () => {
+    const r = runStaleCredSend('stripped');
+    expect(r.code).not.toBe(0);
+    expect(r.out).not.toContain('CAPTURE_HTTP=');
+    expect(r.out).not.toContain('CAPTURE_REPLY=');
+    expect(r.out).not.toMatch(/EISDIR|illegal operation on a directory/);
+  }, 120_000);
+
+  it('keeps the host-marker stale-cred control refused with zero network', () => {
+    const r = runStaleCredSend('present');
+    expect(r.code).toBe(2);
+    expect(r.out).not.toContain('CAPTURE_HTTP=');
+    expect(r.out).not.toContain('CAPTURE_REPLY=');
   }, 120_000);
 });
