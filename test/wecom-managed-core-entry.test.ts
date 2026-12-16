@@ -59,7 +59,9 @@ describe('WeCom managed core entry', () => {
 
     expect(resolveWecomCoreEntry(gatewayModule)).toEqual({
       command: process.execPath,
-      args: [join(root, 'dist', 'index-core-only.js')],
+      args: isBunRuntime()
+        ? [...BUN_CORE_BOUNDARY_ARGS, join(root, 'dist', 'index-core-only.js')]
+        : [join(root, 'dist', 'index-core-only.js')],
     });
   });
 
