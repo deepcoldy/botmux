@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
-import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
+import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapSupportsRoBindFd, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary, resolveEntrySpawn } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
@@ -1360,17 +1360,23 @@ export function prepareDirectSandbox(opts: {
     warnedUsernsFallbackPaths.add(bwrap);
     console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
   }
-  const pinnedLauncher = opts.pinnedReadOnlyDirectory
+  // --ro-bind-fd needs bwrap >= 0.10 (or the Debian 12 security backport). On
+  // older distro builds the fd-pinned launcher would make every traex/coco
+  // sandbox launch fail with "Unknown option". Degrade to the ordinary path
+  // bind for that one rule; the worker-side lstat/realpath/stat identity check
+  // still rejects symlink/non-directory replacements.
+  const useFdPinned = !!opts.pinnedReadOnlyDirectory && bwrapSupportsRoBindFd(bwrap);
+  const pinnedLauncher = useFdPinned
     ? resolveEntrySpawn('sandbox-mount-launcher', dirname(distCliJs()))
     : undefined;
   const launch = linuxIsolationLaunch(bwrap, [], {
     blockUserns,
     ...(pinnedLauncher ? { pinnedLauncher } : {}),
-    ...(opts.pinnedReadOnlyDirectory ? {
+    ...(useFdPinned ? {
       pinnedDirectory: {
-        source: opts.pinnedReadOnlyDirectory.path,
-        device: opts.pinnedReadOnlyDirectory.device,
-        inode: opts.pinnedReadOnlyDirectory.inode,
+        source: opts.pinnedReadOnlyDirectory!.path,
+        device: opts.pinnedReadOnlyDirectory!.device,
+        inode: opts.pinnedReadOnlyDirectory!.inode,
         fd: 6 as const,
       },
     } : {}),
@@ -1494,8 +1500,8 @@ export function prepareDirectSandbox(opts: {
     emptiesDir: empties,
     filePaths,
     chdir: opts.chdir,
-    ...(opts.pinnedReadOnlyDirectory ? {
-      pinnedReadOnlyDirectory: { path: opts.pinnedReadOnlyDirectory.path, fd: 6 },
+    ...(useFdPinned ? {
+      pinnedReadOnlyDirectory: { path: opts.pinnedReadOnlyDirectory!.path, fd: 6 },
     } : {}),
     skipPidNamespace: coreOnlyPidNamespaceDegrade({
       credentialBearingHostChannel: opts.bytedcliBroker === true || !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
@@ -1783,11 +1789,11 @@ export function prepareDirectSandbox(opts: {
       ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, {
           blockUserns,
           ...(pinnedLauncher ? { pinnedLauncher } : {}),
-          ...(opts.pinnedReadOnlyDirectory ? {
+          ...(useFdPinned ? {
             pinnedDirectory: {
-              source: opts.pinnedReadOnlyDirectory.path,
-              device: opts.pinnedReadOnlyDirectory.device,
-              inode: opts.pinnedReadOnlyDirectory.inode,
+              source: opts.pinnedReadOnlyDirectory!.path,
+              device: opts.pinnedReadOnlyDirectory!.device,
+              inode: opts.pinnedReadOnlyDirectory!.inode,
               fd: 6 as const,
             },
           } : {}),

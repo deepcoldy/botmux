@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { prepareDirectSandbox } from '../src/adapters/backend/sandbox.js';
+import * as systemBwrap from '../src/core/system-bwrap.js';
 import { hostBwrap } from './helpers/host-bwrap.js';
 
 const bwrapUsable = process.platform === 'linux'
@@ -119,6 +120,136 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
       expect(fifoResult.status, fifoResult.stderr).not.toBe(0);
     } finally {
       cleanupAll();
+    }
+  }, 20_000);
+
+  // The symlink/FIFO attacks are rejected by O_NOFOLLOW/O_DIRECTORY at open.
+  // A replacement that is itself a REAL directory passes those flags, so the
+  // helper's fstat dev/inode re-check is the only layer that stops it. This
+  // case must go red if that identity comparison is neutered.
+  it('rejects a real-directory replacement whose identity changed before exec', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-realdir-')));
+    const home = join(root, 'home');
+    const traeHome = join(home, '.trae');
+    const plugins = join(traeHome, 'plugins');
+    const heldOriginal = join(traeHome, 'plugins-held');
+    const replacement = join(root, 'replacement');
+    const project = join(root, 'project');
+    const dataDir = join(root, 'data');
+    for (const dir of [plugins, replacement, project]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(plugins, 'cache.txt'), 'original-plugin-cache\n');
+    writeFileSync(join(replacement, 'secret.txt'), 'real-dir-replacement-secret\n');
+    const previousTraeHome = process.env.TRAE_HOME;
+    process.env.TRAE_HOME = traeHome;
+    let launch: ReturnType<typeof prepareDirectSandbox> | null = null;
+    try {
+      const adapter = createTraexAdapter('/bin/true');
+      const env = { ...process.env, TRAE_HOME: traeHome };
+      const pinnedPath = adapter.sandboxPinnedReadonlyPath?.(env)!;
+      const identity = lstatSync(pinnedPath, { bigint: true });
+      const pin = {
+        path: realpathSync(pinnedPath),
+        device: identity.dev.toString(),
+        inode: identity.ino.toString(),
+      };
+      const readonlyRoots = [
+        ...(adapter.sandboxReadonlyPaths?.(env) ?? []),
+        pinnedPath,
+      ].filter(p => existsSync(p)).map(p => realpathSync(p));
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir: home,
+        botmuxHome: join(home, '.botmux'), sessionDataDir: dataDir,
+        sessionId: 'trae-plugin-realdir', workingDir: project,
+        currentAppId: 'cli_trae', botHome: join(home, '.botmux/bots/cli_trae'),
+        redirectedCliData: true, execPaths: [], authPaths: [],
+        readonlyRoots, net: true, writeRegexes: [],
+      });
+      policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
+      launch = prepareDirectSandbox({
+        sessionId: 'trae-plugin-realdir', dataDir, policy, chdir: project, home,
+        cliBin: '/bin/sh', cliArgs: ['-c', `cat ${JSON.stringify(join(plugins, 'secret.txt'))}`],
+        effectivePath: process.env.PATH,
+        pinnedReadOnlyDirectory: pin,
+      });
+      expect(launch).not.toBeNull();
+      // prepare has captured the original identity; swap in a different real dir.
+      renameSync(plugins, heldOriginal);
+      renameSync(replacement, plugins);
+      const result = spawnSync(launch!.bin, launch!.args, { encoding: 'utf8', timeout: 15_000 });
+      expect(result.status, result.stderr).not.toBe(0);
+      expect(result.stdout).not.toContain('real-dir-replacement-secret');
+    } finally {
+      try { launch?.cleanup(); } catch { /* best effort */ }
+      if (previousTraeHome === undefined) delete process.env.TRAE_HOME;
+      else process.env.TRAE_HOME = previousTraeHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  // On bwrap builds without --ro-bind-fd (pre-0.10 / un-backported 0.8/0.9)
+  // the launch must still work via the ordinary path bind, rather than die on
+  // "Unknown option". Both inline and tmux args-file shapes degrade.
+  it.each([false, true])('falls back to ordinary path bind without --ro-bind-fd (argsFile=%s)', useBwrapArgsFile => {
+    const probe = vi.spyOn(systemBwrap, 'bwrapSupportsRoBindFd').mockReturnValue(false);
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-fallback-')));
+    const home = join(root, 'home');
+    const traeHome = join(home, '.trae');
+    const plugins = join(traeHome, 'plugins');
+    const project = join(root, 'project');
+    const dataDir = join(root, 'data');
+    for (const dir of [plugins, project]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(plugins, 'cache.txt'), 'original-plugin-cache\n');
+    const previousTraeHome = process.env.TRAE_HOME;
+    process.env.TRAE_HOME = traeHome;
+    let launch: ReturnType<typeof prepareDirectSandbox> | null = null;
+    try {
+      const adapter = createTraexAdapter('/bin/true');
+      const env = { ...process.env, TRAE_HOME: traeHome };
+      const pinnedPath = adapter.sandboxPinnedReadonlyPath?.(env)!;
+      const identity = lstatSync(pinnedPath, { bigint: true });
+      const pin = {
+        path: realpathSync(pinnedPath),
+        device: identity.dev.toString(),
+        inode: identity.ino.toString(),
+      };
+      const readonlyRoots = [
+        ...(adapter.sandboxReadonlyPaths?.(env) ?? []),
+        pinnedPath,
+      ].filter(p => existsSync(p)).map(p => realpathSync(p));
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir: home,
+        botmuxHome: join(home, '.botmux'), sessionDataDir: dataDir,
+        sessionId: 'trae-plugin-fallback', workingDir: project,
+        currentAppId: 'cli_trae', botHome: join(home, '.botmux/bots/cli_trae'),
+        redirectedCliData: true, execPaths: [], authPaths: [],
+        readonlyRoots, net: true, writeRegexes: [],
+      });
+      policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
+      launch = prepareDirectSandbox({
+        sessionId: 'trae-plugin-fallback', dataDir, policy, chdir: project, home,
+        cliBin: '/bin/sh', cliArgs: ['-c', `cat ${JSON.stringify(join(plugins, 'cache.txt'))}`],
+        effectivePath: process.env.PATH, useBwrapArgsFile,
+        pinnedReadOnlyDirectory: pin,
+      });
+      expect(launch).not.toBeNull();
+      const argv = [launch!.bin, ...launch!.args];
+      expect(argv).not.toContain('--ro-bind-fd');
+      expect(argv).not.toContain('botmux-isolation-pinned');
+      const optionBytes = useBwrapArgsFile && (launch as { argsFile?: string }).argsFile
+        ? readFileSync((launch as { argsFile: string }).argsFile, 'utf8').split('\0')
+        : launch!.args;
+      expect(optionBytes).not.toContain('--ro-bind-fd');
+      expect(optionBytes.some((arg, i) =>
+        arg === '--ro-bind' && optionBytes[i + 1] === pin.path && optionBytes[i + 2] === pin.path)).toBe(true);
+      const result = spawnSync(launch!.bin, launch!.args, { encoding: 'utf8', timeout: 15_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe('original-plugin-cache\n');
+    } finally {
+      probe.mockRestore();
+      try { launch?.cleanup(); } catch { /* best effort */ }
+      if (previousTraeHome === undefined) delete process.env.TRAE_HOME;
+      else process.env.TRAE_HOME = previousTraeHome;
+      rmSync(root, { recursive: true, force: true });
     }
   }, 20_000);
 });
