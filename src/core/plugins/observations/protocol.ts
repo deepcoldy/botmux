@@ -39,12 +39,30 @@ const SECRET_PARAM_RE = /[?&#](?:code|state|access_token|id_token|token)=/gi;
 const LOOPBACK_HOST_PREFIX_RE = /(?:^|[^a-z0-9._-])(?:https?:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
 const CALLBACK_PATH_RE = /\/(?:oauth|auth|login)\/callback(?:[/?#]|$)/i;
 const TERMINAL_SESSION_PATH_RE = /\/s\/[^/?#\s]+(?:[/?#]|$)/i;
+// Direct worker terminal write links when the terminal proxy is unavailable
+// are root-URL capability links (`http://<host>:<workerPort>?token=...`),
+// including LAN/private hosts. Extracted only from an explicit scheme so a
+// non-root path such as `https://example.com/api?token=` cannot be mistaken.
+const ROOT_CAPABILITY_URL_RE = /https?:\/\/[^\s'"`<>）)】\]]+/i;
+
+function segmentHasRootCapabilityToken(segment: string): boolean {
+  const match = ROOT_CAPABILITY_URL_RE.exec(segment);
+  if (!match) return false;
+  let url: URL;
+  try {
+    url = new URL(match[0]);
+  } catch {
+    return false;
+  }
+  return (url.pathname === '/' || url.pathname === '') && url.searchParams.has('token');
+}
 
 /**
  * Strictly O(N) linear scan detecting OAuth callback secrets (`code`/`state`/
  * `access_token`/`id_token`/`token` on loopback or callback paths) and Botmux
- * live terminal capability tokens (`?viewToken=`, `?cardViewToken=`, and
- * `/s/<sessionId>?token=` on any host). Zero catastrophic backtracking.
+ * live terminal capability tokens (`?viewToken=`, `?cardViewToken=`,
+ * `/s/<sessionId>?token=` on any host, and root-path `?token=` direct worker
+ * links on loopback/LAN/public hosts). Zero catastrophic backtracking.
  */
 export function containsSensitiveCallbackSecret(raw: string | undefined): boolean {
   if (typeof raw !== 'string' || !raw) return false;
@@ -52,13 +70,14 @@ export function containsSensitiveCallbackSecret(raw: string | undefined): boolea
   SECRET_PARAM_RE.lastIndex = 0;
   let checkedTokenEnd = -1;
   let checkedTokenHasTerminalPath = false;
+  let checkedTokenHasRootCapability = false;
   let match: RegExpExecArray | null;
   while ((match = SECRET_PARAM_RE.exec(raw)) !== null) {
     const idx = match.index;
     const isTokenParam = match[0].toLowerCase().endsWith('token=');
     if (idx < checkedTokenEnd) {
       // Every whitespace-delimited token is scanned at most once (strict O(N)).
-      if (isTokenParam && checkedTokenHasTerminalPath) return true;
+      if (isTokenParam && (checkedTokenHasTerminalPath || checkedTokenHasRootCapability)) return true;
       continue;
     }
     let tokenStart = idx;
@@ -68,10 +87,11 @@ export function containsSensitiveCallbackSecret(raw: string | undefined): boolea
     checkedTokenEnd = tokenEnd;
     const token = raw.slice(tokenStart, tokenEnd);
     checkedTokenHasTerminalPath = TERMINAL_SESSION_PATH_RE.test(token);
+    checkedTokenHasRootCapability = segmentHasRootCapabilityToken(token);
     if (
       LOOPBACK_HOST_PREFIX_RE.test(token)
       || CALLBACK_PATH_RE.test(token)
-      || (isTokenParam && checkedTokenHasTerminalPath)
+      || (isTokenParam && (checkedTokenHasTerminalPath || checkedTokenHasRootCapability))
     ) {
       return true;
     }

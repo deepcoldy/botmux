@@ -482,6 +482,14 @@ describe('plugin observations protocol & host security boundaries', () => {
       'paste this: https://t-box.example.com/s/sess1?token=WRITE_SECRET please',
       'paste this: https://t-box.example.com/s/sess1?state=open&token=WRITE_SECRET please',
       'paste this: http://10.37.222.112:3000/s/sess1?token=WRITE_SECRET please',
+      // Direct worker terminal write links when the proxy is unavailable are
+      // root-URL capability links on LAN/private hosts (highest-privilege token).
+      'http://192.168.1.5:3456?token=WRITE_SECRET',
+      'http://10.0.0.7:3456/?token=WRITE_SECRET',
+      'http://172.16.0.9:3456?foo=1&token=WRITE_SECRET',
+      'paste this: http://192.168.1.5:3456?token=WRITE_SECRET please',
+      '"http://10.0.0.7:3456/?token=WRITE_SECRET"',
+      '[term](http://192.168.1.5:3456/?token=WRITE_SECRET)',
       '"http://127.0.0.1:9768?code=SECRET"',
       '[click](http://127.0.0.1:9768/cb?code=SECRET)',
       '`http://localhost:9768/?code=SECRET`',
@@ -507,6 +515,9 @@ describe('plugin observations protocol & host security boundaries', () => {
       'https://t-box.example.com/s/sess1?state=open',
       'https://notlocalhost.example.com/?code=1',
       'check https://github.com/org/repo/pull/42',
+      // Non-root query paths carrying a generic token are not terminal capability links.
+      'https://example.com/api?token=abc123',
+      'https://10.0.0.7:3456/health?token=abc123',
     ]) {
       expect(containsSensitiveCallbackSecret(benign)).toBe(false);
     }
