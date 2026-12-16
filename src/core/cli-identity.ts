@@ -2248,6 +2248,18 @@ export function renderIdentityWrapper(
       '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
       '      esac',
       '      exit 0 ;;',
+      // Native bytedcli treats an env JWT with <=60s left as expired and falls
+      // back to SSO, which cannot complete in an unattended webhook turn. The
+      // resolved caller JWT is already turn-bound and daemon-validated, so emit
+      // it directly like the Codebase branch; the whole daemon-valid window
+      // stays exportable instead of failing in the last 60 seconds.
+      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '      [ -n "$BYTEDCLI_USER_CLOUD_JWT" ] || exit 77',
+      '      case " $* " in',
+      '        *" -j "*|*" --json "*) printf \'{"status":"success","data":{"jwt":"%s"}}\n\' "$BYTEDCLI_USER_CLOUD_JWT" ;;',
+      '        *) printf \'%s\n\' "$BYTEDCLI_USER_CLOUD_JWT" ;;',
+      '      esac',
+      '      exit 0 ;;',
       '  esac',
       ...bytedcliRegionalSelection().map(line => `  ${line}`),
     ] : []),

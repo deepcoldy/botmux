@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -183,18 +183,53 @@ test('bytedcli wrapper handles a Webhook Git ticket without running native login
   }
 });
 
-test('bytedcli wrapper gives a Webhook turn its own ByteCloud JWT', () => {
+test('bytedcli wrapper emits a Webhook turn Cloud JWT directly even when near expiry', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-webhook-cli-test-'));
+  const resolver = join(dir, 'resolver');
+  const real = join(dir, 'real');
+  const marker = join(dir, 'real-invoked');
+  const wrapper = join(dir, 'bytedcli');
+  // Real bytedcli 0.218 rejects an env JWT with <=60s left and falls back to
+  // SSO ("Not authenticated"), which cannot run in an unattended webhook turn.
+  const exp = Math.floor(Date.now() / 1000) + 30;
+  const payload = Buffer.from(JSON.stringify({ sub: 'caller', exp, region: 'cn' })).toString('base64url');
+  const jwt = `header.${payload}.sig`;
+  try {
+    writeFileSync(resolver, `#!/bin/sh\nprintf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_a BOTMUX_IDENTITY_HOME=${dir}/home BYTEDCLI_USER_CLOUD_JWT=${jwt}\n`);
+    // Stand-in for the native selector: recording invocation and failing the
+    // way real bytedcli does for a near-expiry token. The fixed wrapper must
+    // emit the resolved JWT itself and never reach this binary.
+    writeFileSync(real, `#!/bin/sh\ntouch '${marker}'\necho 'native selector refused near-expiry token' >&2\nexit 1\n`, { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'proven', ['/bin/sh', resolver]));
+
+    const plain = spawnSync('/bin/sh', [wrapper, 'auth', 'get-bytecloud-jwt-token'], { encoding: 'utf8' });
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout.trim()).toBe(jwt);
+    expect(existsSync(marker)).toBe(false);
+
+    for (const flag of ['--json', '-j']) {
+      const json = spawnSync('/bin/sh', [wrapper, 'auth', 'get-bytecloud-jwt-token', flag], { encoding: 'utf8' });
+      expect(json.status, json.stderr).toBe(0);
+      expect(JSON.parse(json.stdout)).toEqual({ status: 'success', data: { jwt } });
+      expect(existsSync(marker)).toBe(false);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bytedcli wrapper refuses a Webhook Cloud JWT export when no credential was resolved', () => {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-webhook-cli-test-'));
   const resolver = join(dir, 'resolver');
   const real = join(dir, 'real');
   const wrapper = join(dir, 'bytedcli');
   try {
-    writeFileSync(resolver, '#!/bin/sh\nprintf \'%s\\n\' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_a BYTEDCLI_USER_CLOUD_JWT=cloud.person.token\n');
-    writeFileSync(real, '#!/bin/sh\nprintf \'%s %s\\n\' "$*" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o700 });
+    writeFileSync(resolver, '#!/bin/sh\nprintf \'%s\\n\' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_a\n');
+    writeFileSync(real, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
     writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'proven', ['/bin/sh', resolver]));
     const result = spawnSync('/bin/sh', [wrapper, 'auth', 'get-bytecloud-jwt-token'], { encoding: 'utf8' });
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe('auth get-bytecloud-jwt-token cloud.person.token');
+    expect(result.status).toBe(77);
+    expect(result.stdout).toBe('');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
