@@ -10,7 +10,7 @@ import { loopbackFetch } from './core/loopback-fetch.js';
 import { isHeadlessSessionChatId } from './core/types.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from './platform/credential-grant-budget.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from './utils/daemon-discovery.js';
-import { startLarkToolProxy, type LarkToolProxyRequest, type LarkToolProxyResponse } from './core/lark-tool-proxy.js';
+import { LARK_TOOL_PROXY_PORTS_ENV, parseLarkToolProxyPorts, startLarkToolProxy, type LarkToolProxyRequest, type LarkToolProxyResponse } from './core/lark-tool-proxy.js';
 
 const isLarkAppId = (value: string): boolean => /^cli_[A-Za-z0-9]{4,64}$/.test(value);
 
@@ -174,7 +174,8 @@ async function main(): Promise<void> {
   const childEnv = isPassthrough || native
     ? larkToolPassthroughEnv(process.env)
     : larkToolChildEnv(process.env, binding, identity);
-  const hostedProxy = hostedForward ? await startLarkToolProxy({ brand: binding.brand, forward: hostedForward }) : undefined;
+  const hostedProxy = hostedForward ? await startLarkToolProxy({ brand: binding.brand, forward: hostedForward,
+    ports: parseLarkToolProxyPorts(process.env[LARK_TOOL_PROXY_PORTS_ENV]) }) : undefined;
   Object.assign(childEnv, hostedProxy?.env);
   try {
     const child = spawn(binding.realBinary, args, {
