@@ -410,14 +410,15 @@ export function loadBunShardTimings() {
   return existsSync(BUN_SHARD_TIMINGS_PATH) ? loadShardTimings(BUN_SHARD_TIMINGS_PATH) : loadShardTimings();
 }
 
-export function selectBunShard(files, shard, timings = loadBunShardTimings()) {
+/** @param {{ serialAfterFiles?: ReadonlySet<string>; parallelism?: number }} [options] */
+export function selectBunShard(files, shard, timings = loadBunShardTimings(), options = {}) {
   if (!shard) return [...files];
   const { index, count } = shard;
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || index < 1 || count < 1 || index > count) {
     throw new Error(`invalid shard ${index}/${count}`);
   }
   // planShards keeps the heaviest files first within each slice, too.
-  return planShards(files, timings, count)[index - 1].files;
+  return planShards(files, timings, count, options)[index - 1].files;
 }
 
 export function bunSuiteHash(files) {
