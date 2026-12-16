@@ -468,6 +468,8 @@ export interface CliAdapter {
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -1689,7 +1691,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };

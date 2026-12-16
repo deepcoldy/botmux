@@ -17,6 +17,7 @@ export interface FileBridgePathOpts {
   cwd?: string;
   pid?: number;
   nativeSessionDir?: string;
+  adapterSessionId?: string;
 }
 
 /** Resolve a transcript/events path for a file-backed structured-bridge CLI. */
@@ -29,7 +30,7 @@ export function resolveFileBridgePath(
   const { sessionId, cwd, pid } = opts;
 
   if (sessionId) {
-    const bySid = spec.locate.bySessionId(sessionId, cwd, opts.nativeSessionDir);
+    const bySid = spec.locate.bySessionId(sessionId, cwd, opts.nativeSessionDir, opts.adapterSessionId);
     if (bySid) return bySid;
   }
   if (pid != null && Number.isInteger(pid) && pid > 0) {
