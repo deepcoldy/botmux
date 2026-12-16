@@ -4,6 +4,8 @@ import { normalizeReplyFooter, type ReplyFooterPreferences } from './reply-foote
 /** Display decisions and measured timing are separate from native usage facts. */
 export interface ReplyCardPresentation {
   footerPreferences: ReplyFooterPreferences;
+  /** 仅在开启时冻结 Botmux 会话短 ID，不依赖卡片操作菜单。 */
+  shortSessionId?: string;
   /** Host-selected, credential-free console entry, frozen for delivery retries. */
   consoleUrl?: string;
   timing?: ReplyCardTiming;
@@ -17,6 +19,14 @@ export interface ReplyCardTiming {
 /** Freeze this entire object for final-output retries. */
 export interface ReplyCardRenderSnapshot extends ReplyCardPresentation {
   usage: CardUsageSnapshot;
+}
+
+export function replyFooterPresentation(footerPreferences: ReplyFooterPreferences, sessionId: unknown): ReplyCardPresentation {
+  return {
+    footerPreferences,
+    ...(footerPreferences.replyFooterSession === true && typeof sessionId === 'string' && sessionId
+      ? { shortSessionId: sessionId.slice(0, 8) } : {}),
+  };
 }
 
 /** A console entry is a URL, never a credential-bearing operation link. */
@@ -42,7 +52,7 @@ export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresent
   }
   if (out.executionDurationMs !== undefined && timing.executionInProgress === true) out.executionInProgress = true;
   const consoleUrl = normalizeReplyConsoleUrl(raw.consoleUrl);
-  return { footerPreferences: normalizeReplyFooter(raw.footerPreferences),
+  return { ...replyFooterPresentation(normalizeReplyFooter(raw.footerPreferences), raw.shortSessionId),
     ...(consoleUrl ? { consoleUrl } : {}), ...(Object.keys(out).length ? { timing: out } : {}) };
 }
 

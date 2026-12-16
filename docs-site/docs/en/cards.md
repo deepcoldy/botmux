@@ -279,6 +279,7 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
+| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 

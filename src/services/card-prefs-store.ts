@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -220,7 +220,8 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   try {
     const c = getBot(larkAppId).config;
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, c[key] !== false])),
+      ...REPLY_FOOTER_DEFAULTS,
+      ...normalizeReplyFooter(c),
       showReplyTiming: c.showReplyTiming === true,
       usageDisplay: normalizeUsageDisplay(c),
       showUsageQuota: c.showUsageQuota !== false,
@@ -287,7 +288,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
     };
   } catch {
     return {
-      ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, true])),
+      ...REPLY_FOOTER_DEFAULTS,
       showReplyTiming: false,
       usageDisplay: DEFAULT_USAGE_DISPLAY,
       showUsageQuota: true,
@@ -458,7 +459,9 @@ async function updateBotCardPrefsInternal(
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
     }
-    for (const key of REPLY_FOOTER_KEYS) applyDefaultTrue(entry, key, patch[key]);
+    for (const key of REPLY_FOOTER_KEYS) {
+      (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
+    }
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -660,7 +663,7 @@ async function updateBotCardPrefsInternal(
 
   // Sync in-memory config so live card builders / routing react without a restart.
   for (const key of REPLY_FOOTER_KEYS) {
-    if (patch[key] !== undefined) bot.config[key] = patch[key] === false ? false : undefined;
+    if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
   }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {

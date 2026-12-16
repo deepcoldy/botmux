@@ -1166,6 +1166,8 @@ export function buildReplyCardFooter(opts: {
       + recipientOpenIds.map(id => `<at id=${id}></at>`).join(' '),
     );
   }
+  const shortSessionId = policy.session && opts.presentation?.shortSessionId;
+  if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
   if (parts.length === 0) return null;
 
   // The marker lets the parser identify a card's footer (and strip it before a
@@ -1180,7 +1182,7 @@ export function buildReplyCardFooter(opts: {
   // repo link as ordinary content, matching the long-standing "brand-only is
   // undecidable, keep it" contract). Any footer carrying usage, timing, or a recipient
   // is still signed.
-  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient;
+  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!shortSessionId;
   let signedContent: string;
   if (!signMarker) {
     signedContent = parts.join(' · '); // brand/console only — no marker
@@ -2167,6 +2169,7 @@ export function buildCanonicalFinalReplyCard(opts: {
 }
 
 export function buildBtwReplyCard(opts: {
+  presentation?: ReplyCardPresentation;
   question: string;
   answer: string;
   recipientOpenId?: string;
@@ -2221,6 +2224,7 @@ export function buildBtwReplyCard(opts: {
     ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem'),
   ];
   elements.push(...buildReplyCardFooterElements({
+    presentation: opts.presentation,
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
     locale: opts.locale,

@@ -73,7 +73,7 @@ import {
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
@@ -868,8 +868,9 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
 export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
   return {
     ...bot,
-    // The server omits default-true keys; overwrite old false values as well.
-    ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, body[key] !== false])),
+    // 服务端省略默认值，先重置旧偏好再覆盖显式项。
+    ...REPLY_FOOTER_DEFAULTS,
+    ...normalizeReplyFooter(body),
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
@@ -10675,7 +10676,7 @@ export function CardBehaviorSection(props: {
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
   const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
@@ -11183,7 +11184,7 @@ export function CardBehaviorSection(props: {
           <div className="bd-card-control-list">
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
-                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] !== false}
+                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
                 help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {

@@ -279,6 +279,7 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
+| `replyFooterSession` | 会话 ID 前 8 位，如 `sid: a1b2c3d4`。没有会话 ID 时省略 | 关 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |
 | `showReplyTiming` | 等待与执行耗时 | 关 |
 

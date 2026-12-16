@@ -7028,8 +7028,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'turn-observed' }).timing).toBeUndefined();
   });
 
-  it('freezes timing and its display setting across final reply retries', async () => {
+  it('freezes timing and the short session ID across final reply retries', async () => {
     const bot = getBot('app_test'); bot.config.showReplyTiming = true;
+    bot.config.replyFooterSession = true;
     vi.mocked(getBot).mockReturnValue(bot);
     const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
@@ -7040,8 +7041,10 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     __testOnly_deliverFinalOutput(ds, msg, 'tag', 0);
     await vi.advanceTimersByTimeAsync(0);
     bot.config.showReplyTiming = false;
+    bot.config.replyFooterSession = false;
     await vi.advanceTimersByTimeAsync(5000);
     expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply.mock.calls[0][1]).toContain(`sid: ${ds.session.sessionId.slice(0, 8)}`);
     expect(sessionReply.mock.calls[0][1]).toContain('5.0');
     expect(sessionReply.mock.calls[0][1]).toContain('2.0');
     expect(sessionReply.mock.calls[1][1]).toBe(sessionReply.mock.calls[0][1]);
