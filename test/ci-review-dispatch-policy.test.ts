@@ -1664,6 +1664,50 @@ describe('Superseded /ci dispatch cancellation', () => {
     expect(extractDispatchRunIdsFromReceipts({})).toEqual([]);
   });
 
+  it('ignores run ids smuggled through PR-controlled receipt fields such as sensitive file paths', () => {
+    // External-fork PRs echo attacker-controlled Compare filenames on the
+    // "Sensitive paths matched" line. A path containing an /actions/runs/<id>
+    // fragment must not become a cancellation target; only the canonical
+    // Workflow run line is trusted.
+    const poisoned = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/actions/runs/88888888888/step.sh' },
+        { file: 'scripts/ci-foo/actions/runs/77777777777/bar.mjs' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(poisoned).toContain('/actions/runs/88888888888');
+    const ids = extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ]);
+    // Positive control: the genuine run line is still extracted.
+    expect(ids).toEqual([5002]);
+
+    // A forged bot-shaped line inside a file path on another line is ignored.
+    const crlf = poisoned.replace(/\n/g, '\r\n');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: crlf },
+    ])).toEqual([5002]);
+
+    // A non-bot user can forge the whole receipt shape, including a canonical
+    // "Workflow run" line; the bot-author gate is what rejects that.
+    const forgedByUser = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'same-repo-pr',
+      runUrl: `https://github.com/${REPO}/actions/runs/99999999999`,
+    });
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'attacker' }, body: forgedByUser },
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ])).toEqual([5002]);
+  });
+
   it('cancels only receipt run ids strictly older than the current run after workflow-path verification', async () => {
     const cancelCalls: string[] = [];
     const fetchImpl = async (url: string, init?: { method?: string }) => {

@@ -816,12 +816,20 @@ export const DISPATCH_RECEIPT_MARKER = 'CI dispatched for `';
 export const DISPATCH_BOT_LOGIN = 'github-actions[bot]';
 export const CI_DISPATCH_WORKFLOW_PATH = '.github/workflows/ci-dispatch.yml';
 const ACTIONS_RUN_URL_PATTERN = /\/actions\/runs\/([1-9][0-9]*)/g;
+// The receipt's own run link is the only line the formatter builds from the
+// trusted GITHUB_RUN_ID. Other receipt lines echo PR-controlled data (e.g.
+// sensitive file paths), which may itself contain an `/actions/runs/<id>`
+// fragment; scanning the whole body would let a crafted filename smuggle an
+// arbitrary run id into the cancellation set.
+const RECEIPT_RUN_LINE_PATTERN = /Workflow run/i;
 
 /**
  * Collect unique numeric workflow-run ids from dispatch receipt comments.
  * Only receipts authored by the Actions bot are accepted: issue comments are
  * writable by anyone, so a user comment that quotes the receipt marker must
- * never become a cancellation target. Pure and defensive.
+ * never become a cancellation target. Within a receipt only the canonical
+ * "Workflow run" line is parsed, because the rest of the body contains
+ * attacker-influenced fields (file paths, SHAs). Pure and defensive.
  */
 export function extractDispatchRunIdsFromReceipts(comments) {
   const ids = new Set();
@@ -830,9 +838,12 @@ export function extractDispatchRunIdsFromReceipts(comments) {
     if (comment?.user?.login !== DISPATCH_BOT_LOGIN) continue;
     const body = typeof comment?.body === 'string' ? comment.body : '';
     if (!body.includes(DISPATCH_RECEIPT_MARKER)) continue;
-    for (const match of body.matchAll(ACTIONS_RUN_URL_PATTERN)) {
-      const runId = Number(match[1]);
-      if (Number.isSafeInteger(runId) && runId > 0) ids.add(runId);
+    for (const line of body.split(/\r?\n/)) {
+      if (!RECEIPT_RUN_LINE_PATTERN.test(line)) continue;
+      for (const match of line.matchAll(ACTIONS_RUN_URL_PATTERN)) {
+        const runId = Number(match[1]);
+        if (Number.isSafeInteger(runId) && runId > 0) ids.add(runId);
+      }
     }
   }
   return [...ids].sort((a, b) => a - b);
