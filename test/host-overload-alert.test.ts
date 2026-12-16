@@ -301,6 +301,39 @@ describe('evaluateOverload — min re-alert window', () => {
     expect(secondGap.action?.reasons).toEqual(['memory']);
   });
 
+  it('keeps the PSI latch across a silent enter so the next first gap defers', () => {
+    // A silent (suppressed) load enter sampled WITH valid PSI must preserve the
+    // latch. The very next missing sample is the first gap after valid PSI and
+    // must not fall back to usage-only; a second consecutive gap may.
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    let state = INITIAL_OVERLOAD_STATE;
+    const step = (min: number, reading: HostReading) => {
+      const r = evaluateOverload(state, reading, t, 1_000 + min * 60_000);
+      state = r.nextState;
+      return r.action;
+    };
+    const lowPsi = { someAvg60: 1, fullAvg60: 0.25 };
+    const memHigh = (psi: HostReading['memoryPsi']) => healthy({
+      load15: 10,
+      memFreeBytes: 1 * GB,
+      memAvailableBytes: 1 * GB,
+      ...(psi === undefined ? {} : { memoryPsi: psi }),
+    });
+    step(0, healthy({ load15: 20 })); // announced load
+    step(1, healthy({ load15: 5, memoryPsi: lowPsi })); // recover on valid PSI
+    // Silent load re-entry at min14, itself carrying valid low PSI.
+    const silentEnter = step(14, healthy({ load15: 20, memoryPsi: lowPsi }));
+    expect(silentEnter).toBeUndefined();
+    expect(state.hadMemoryPsi).toBe(true);
+    // Boundary min15: load at exit, memory high, FIRST gap → no action.
+    expect(step(15, memHigh(undefined))).toBeUndefined();
+    expect(state.hadMemoryPsi).toBe(false);
+    // Second consecutive gap → sustained loss → usage-only memory renotify.
+    const secondGap = step(16, memHigh(undefined));
+    expect(secondGap?.kind).toBe('entered');
+    expect(secondGap?.reasons).toEqual(['memory']);
+  });
+
   it('labels the renotify with the currently active confirmed dimension, not stale reasons', () => {
     // The saved entry reason is memory, but memory has recovered (low PSI) and
     // load is the sole blocker in the hysteresis band. Eligibility and the card

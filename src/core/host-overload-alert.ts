@@ -438,6 +438,10 @@ export function evaluateOverload(
       enterAnnounced: !suppressed,
       // Keep the confirmed dimensions for a possible cross-window renotify.
       episodeReasons: reasons,
+      // Carry the PSI latch from this sample: a silent enter on a valid-PSI
+      // reading must not reset it, otherwise the very next gap is wrongly
+      // treated as "never had PSI" and falls back to usage-only alerting.
+      hadMemoryPsi: reading.memoryPsi !== undefined,
     };
     if (suppressed) return { nextState };
     return {
