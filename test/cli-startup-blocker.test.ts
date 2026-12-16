@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { codexRestrictedGateOptionPresent, detectCliStartupBlocker, isCodexRestrictedFolderGateScreen, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
+import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm, detectCliStartupBlocker, isCodexRestrictedFolderGateScreen, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
 
 const fixture = (name: string) => readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers', name), 'utf-8');
 
@@ -159,5 +159,27 @@ describe('isCodexRestrictedFolderGateScreen', () => {
     expect(codexRestrictedGateOptionPresent('  › 1. Yes, continue\r\n')).toBe(false);
     // The label must be a dialog line start; mid-sentence prose does not match.
     expect(codexRestrictedGateOptionPresent('you can choose Open restricted later')).toBe(false);
+  });
+
+  it('authorises the Enter only when Open restricted is the highlighted default of the full gate', () => {
+    expect(codexRestrictedGateReadyToConfirm(fixture('codex-0.177-folder-access-restricted.txt'))).toBe(true);
+    expect(codexRestrictedGateReadyToConfirm(
+      '\x1b[36m›\x1b[0m \x1b[1m1. Open restricted\x1b[0m',
+    )).toBe(false); // missing title + trust assurance
+    // Dangerous variant: Open restricted is unhighlighted option 2; Enter would
+    // confirm the highlighted "Trust and continue" row.
+    const inverted = [
+      'Folder access',
+      '› 1. Trust and continue',
+      '  2. Open restricted',
+      'Opening will not change saved trust.',
+    ].join('\n');
+    expect(codexRestrictedGateReadyToConfirm(inverted)).toBe(false);
+    // Same for an unhighlighted option 1 without the selection marker.
+    expect(codexRestrictedGateReadyToConfirm([
+      'Folder access',
+      '1. Open restricted',
+      'Opening will not change saved trust.',
+    ].join('\n'))).toBe(false);
   });
 });

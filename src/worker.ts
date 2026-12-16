@@ -897,7 +897,7 @@ import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSessi
 import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
 import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
-import { codexRestrictedGateOptionPresent, detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
+import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm, detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
 import { lookupCliDisplayName } from './adapters/cli/display-names.js';
 import { strictInputHandle } from './adapters/cli/strict-input-handle.js';
 import { PtyBackend } from './adapters/backend/pty-backend.js';
@@ -34102,6 +34102,10 @@ let trustHandled = false;
 // untrusted cwd/git-root (the trust override is deliberately withheld). Its
 // default Enter opens restricted WITHOUT granting trust; handled once per gen.
 let restrictedFolderGateHandled = false;
+// A deferred confirmation timer is in flight; guards duplicate arms from
+// repeated chunks. Cleared when the timer fires (including a failed recheck,
+// which leaves the generation able to re-arm on a later authoritative gate).
+let restrictedGateConfirmPending = false;
 const codexUpdateDialogGuard = new CodexUpdateDialogGuard();
 const AIDEN_CODEX_UPDATE_RETRY_MS = 1_000;
 const AIDEN_CODEX_UPDATE_MAX_ATTEMPTS = 3;
@@ -34818,19 +34822,38 @@ function handleVisibleStartupInteraction(data: string): boolean {
   if (trustHandled) return false;
   const stripped = data.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
   // Explicit-untrusted Codex ≥0.177 folders show "Folder access / Open
-  // restricted" instead of the trust dialog. Enter takes the highlighted safe
-  // default, which opens restricted and never persists trust. This screen and
-  // the trust dialog are mutually exclusive for one cwd state, and this branch
-  // has its own once-per-generation latch (reset with trustHandled on teardown).
-  if (!restrictedFolderGateHandled && codexRestrictedGateOptionPresent(data)) {
-    restrictedFolderGateHandled = true;
-    log('Codex folder-access gate for an explicitly untrusted workspace detected; opening restricted (saved trust unchanged)');
+  // restricted" instead of the trust dialog. The chunk matcher is intentionally
+  // coarse (a frame can split across chunks), so it only ARMS a deferred key;
+  // the timer re-captures the authoritative viewport and requires the complete
+  // gate with "Open restricted" as the HIGHLIGHTED default before sending. That
+  // keeps a human who moved off the gate, a non-Codex menu that quotes the
+  // label, or a screen where "Open restricted" is an unhighlighted option 2
+  // (Enter would confirm "Trust and continue") from receiving a stray Enter.
+  if (
+    !restrictedFolderGateHandled
+    && !restrictedGateConfirmPending
+    && !lastInitConfig?.adoptMode
+    && isCodexFamilyCliId(lastInitConfig?.cliId)
+    && codexRestrictedGateOptionPresent(data)
+  ) {
+    restrictedGateConfirmPending = true;
+    log('Codex folder-access gate for an explicitly untrusted workspace detected; verifying default before Enter');
     const restrictedBackendAtSchedule = backend;
     const restrictedGenerationAtSchedule = cliSpawnGeneration;
     // Same short delay as the trust dialog: the TUI key handler is not ready in
     // the instant the frame first renders (upstream openai/codex#39487).
     setTimeout(() => {
+      restrictedGateConfirmPending = false;
       if (backend !== restrictedBackendAtSchedule || cliSpawnGeneration !== restrictedGenerationAtSchedule) return;
+      if (!backend) return;
+      let currentScreen = '';
+      try {
+        currentScreen = captureBackendScreen(backend);
+      } catch {
+        currentScreen = '';
+      }
+      if (!codexRestrictedGateReadyToConfirm(currentScreen)) return;
+      restrictedFolderGateHandled = true;
       try {
         if (backend) invalidatePromptReadinessEvidence();
         if (backend && 'sendSpecialKeys' in backend) {
@@ -56571,6 +56594,7 @@ function killCli(opts: {
   altBufferActive = false;
   trustHandled = false;
   restrictedFolderGateHandled = false;
+  restrictedGateConfirmPending = false;
   codexUpdateDialogGuard.reset();
   aidenCodexUpdateLastActionAt = 0;
   aidenCodexUpdateAttempts = 0;

@@ -15,18 +15,40 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { codexRestrictedGateOptionPresent } from '../src/core/cli-startup-blocker.js';
+import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm } from '../src/core/cli-startup-blocker.js';
+import { isCodexFamilyCliId } from '../src/adapters/cli/types.js';
 
 const workerSource = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 
 type TrustHandler = (data: string) => boolean;
 
+const RESTRICTED_GATE = [
+  '  Folder access',
+  '  /repo',
+  '  Config, hooks, and exec policies from untrusted folders stay disabled.',
+  '  Opening will not change saved trust.',
+  '› 1. Open restricted',
+  '  2. Back to Agent Command Center',
+  '  enter continue · esc back · ^c quit',
+].join('\n');
+
+// The dangerous variant Kimi flagged: "Open restricted" is option 2 and is NOT
+// highlighted, so Enter would confirm the highlighted trust row.
+const TRUST_WITH_RESTRICTED_OPTION = [
+  '  Folder access',
+  '  Do you trust the contents of this directory?',
+  '› 1. Trust and continue',
+  '  2. Open restricted',
+].join('\n');
+
 // The handler's free variables, injected as globals for the eval'd copy.
 let trustHandledValue = false;
 let restrictedGateHandledValue = false;
+let restrictedArmedValue = false;
+let authoritativeScreen = RESTRICTED_GATE;
 let invalidateEvidence: ReturnType<typeof vi.fn>;
 
-function installGlobals(backend: unknown, workflow = false): void {
+function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): void {
   const g = globalThis as Record<string, unknown>;
   Object.defineProperty(globalThis, 'trustHandled', {
     configurable: true,
@@ -38,12 +60,21 @@ function installGlobals(backend: unknown, workflow = false): void {
     get: () => restrictedGateHandledValue,
     set: (v: boolean) => { restrictedGateHandledValue = v; },
   });
-  // Use the real, tested screen matcher rather than a stub.
+  Object.defineProperty(globalThis, 'restrictedGateConfirmPending', {
+    configurable: true,
+    get: () => restrictedArmedValue,
+    set: (v: boolean) => { restrictedArmedValue = v; },
+  });
+  // Use the real, tested screen matchers / cli guard rather than stubs.
   g.codexRestrictedGateOptionPresent = codexRestrictedGateOptionPresent;
+  g.codexRestrictedGateReadyToConfirm = codexRestrictedGateReadyToConfirm;
+  g.isCodexFamilyCliId = isCodexFamilyCliId;
+  // The deferred Enter re-captures the authoritative viewport; tests drive it.
+  g.captureBackendScreen = () => authoritativeScreen;
   g.isWorkflowWorker = () => workflow;
   g.dismissAidenCodexUpdateDialog = () => false;
   g.noticeCodexModelMigrationDialog = () => {};
-  g.lastInitConfig = {};
+  g.lastInitConfig = { cliId };
   g.log = () => {};
   g.backend = backend;
   // handleVisibleStartupInteraction 的延迟 Enter 现在会先作废旧准入截图证据
@@ -87,6 +118,8 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     vi.useFakeTimers();
     trustHandledValue = false;
     restrictedGateHandledValue = false;
+    restrictedArmedValue = false;
+    authoritativeScreen = RESTRICTED_GATE;
   });
 
   afterEach(() => {
@@ -187,25 +220,18 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     expect(invalidateEvidence, 'respawn 围栏先返回，不得为未发生的写入作废证据').not.toHaveBeenCalled();
   });
 
-  it('chooses "Open restricted" on the Codex 0.177 explicit-untrusted gate without granting trust', () => {
+  it('arms on the gate but sends Enter only after the authoritative screen recheck confirms the highlighted default', () => {
     const sendSpecialKeys = vi.fn();
     installGlobals({ sendSpecialKeys });
     const handler = extractTrustHandler();
-    const gate = [
-      '  Folder access',
-      '  /repo',
-      '  Config, hooks, and exec policies from untrusted folders stay disabled.',
-      '  Opening will not change saved trust.',
-      '› 1. Open restricted',
-      '  2. Back to Agent Command Center',
-      '  enter continue · esc back · ^c quit',
-    ].join('\n');
 
-    expect(handler(gate)).toBe(true);
-    expect(restrictedGateHandledValue, 'latch set synchronously to block re-entry').toBe(true);
+    expect(handler(RESTRICTED_GATE)).toBe(true);
+    expect(restrictedArmedValue, 'a confirmation timer is pending').toBe(true);
+    expect(restrictedGateHandledValue, 'handled is set only once the key is sent').toBe(false);
     expect(trustHandledValue, 'must not take the trust-granting branch').toBe(false);
     expect(sendSpecialKeys).not.toHaveBeenCalled();
     vi.advanceTimersByTime(400);
+    expect(restrictedGateHandledValue).toBe(true);
     expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
     expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
   });
@@ -219,6 +245,100 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     expect(handler(optionChunk)).toBe(false);
     vi.advanceTimersByTime(1_000);
     expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not send Enter when a human moved off the gate within the 400 ms window', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    // Operator pressed a key / the screen redrew to the composer before the timer.
+    authoritativeScreen = '› Ask Codex to do anything\nGPT default · /repo';
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    expect(restrictedGateHandledValue).toBe(false);
+    expect(restrictedArmedValue, 'pending clears so a later real gate can re-arm').toBe(false);
+  });
+
+  it('does not send Enter when "Open restricted" is the unhighlighted option 2 (Enter would grant trust)', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    // The chunk merely quotes the label; the authoritative screen shows the
+    // highlighted default is "Trust and continue".
+    handler('2. Open restricted');
+    authoritativeScreen = TRUST_WITH_RESTRICTED_OPTION;
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not send Enter on an ordinary post-startup menu that lists Open restricted', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    handler('Here are the menu entries:\n1. Open restricted');
+    authoritativeScreen = 'Here are the menu entries:\n1. Open restricted';
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not arm for a non-Codex CLI even if its screen quotes the label', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys }, false, 'claude-code');
+    const handler = extractTrustHandler();
+    expect(handler(RESTRICTED_GATE)).toBe(false);
+    vi.runAllTimers();
+    expect(restrictedArmedValue).toBe(false);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not send keys on a user-owned adopted pane', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    (globalThis as Record<string, unknown>).lastInitConfig = { cliId: 'codex', adoptMode: true };
+    const handler = extractTrustHandler();
+    expect(handler(RESTRICTED_GATE)).toBe(false);
+    vi.runAllTimers();
+    expect(restrictedArmedValue).toBe(false);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not fire the deferred restricted Enter after a generation change', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    (globalThis as Record<string, unknown>).cliSpawnGeneration = 1;
+    vi.advanceTimersByTime(1_000);
+    expect(sendSpecialKeys, 'stale timer must not enter a newer generation').not.toHaveBeenCalled();
+  });
+
+  it('does not fire the deferred restricted Enter after the backend is replaced', () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    installGlobals({ sendSpecialKeys: first });
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    (globalThis as Record<string, unknown>).backend = { sendSpecialKeys: second };
+    vi.advanceTimersByTime(1_000);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it('can re-arm after a failed recheck and then confirm a later real gate', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    authoritativeScreen = '› Ask Codex to do anything';
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+
+    authoritativeScreen = RESTRICTED_GATE;
+    expect(handler(RESTRICTED_GATE)).toBe(true);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
+    expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
   });
 
   it('does not auto-answer the restricted gate in a workflow (reports it to the pool instead)', () => {

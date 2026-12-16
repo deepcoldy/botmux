@@ -257,9 +257,10 @@ export function detectCliStartupBlocker(rawScreen: string): CliStartupBlocker | 
  */
 const CODEX_RESTRICTED_GATE_OPTION = dialogLine(String.raw`Open restricted`);
 
-/** The gate's anchored default row alone. The PTY stream can split a frame
- * across chunks, so the live auto-accept matches just this unique option line
- * (same chunk granularity the existing trust-dialog matcher relies on). */
+/** The gate's anchored option row alone (any list position / highlight). The
+ * PTY stream can split a frame across chunks, so the live auto-accept uses
+ * this only as a coarse arming trigger; the actual Enter is authorised later by
+ * {@link codexRestrictedGateReadyToConfirm} on the authoritative viewport. */
 export function codexRestrictedGateOptionPresent(rawScreen: string): boolean {
   return CODEX_RESTRICTED_GATE_OPTION.test(stripAnsiScreenText(rawScreen ?? ''));
 }
@@ -269,6 +270,28 @@ export function isCodexRestrictedFolderGateScreen(rawScreen: string): boolean {
   if (!screen) return false;
   return /^[ \t]*Folder access[ \t]*$/m.test(screen)
     && CODEX_RESTRICTED_GATE_OPTION.test(screen);
+}
+
+/** The highlighted default row of the real gate: a selection marker followed
+ * by option `1. Open restricted`. Matching an unhighlighted `2. Open
+ * restricted` is unsafe — Enter would confirm whichever row IS highlighted
+ * (e.g. `1. Trust and continue`) and grant trust. */
+const CODEX_RESTRICTED_DEFAULT_ROW = /^[ \t│┃]*[❯›●○◉][ \t]*1[.)][ \t]*Open restricted\b/m;
+
+/**
+ * Send-time authorisation for the deferred Enter: the authoritative viewport
+ * must still show the complete restricted gate with "Open restricted" as the
+ * highlighted default and the "does not change saved trust" assurance. This is
+ * re-checked immediately before the key is sent so a human who moved off the
+ * gate inside the 400 ms window (or a non-gate menu that merely quotes the
+ * label) never receives a stray Enter.
+ */
+export function codexRestrictedGateReadyToConfirm(rawScreen: string): boolean {
+  const screen = stripAnsiScreenText(rawScreen ?? '');
+  if (!screen) return false;
+  return /^[ \t]*Folder access[ \t]*$/m.test(screen)
+    && CODEX_RESTRICTED_DEFAULT_ROW.test(screen)
+    && /Opening will not change saved trust\./.test(screen);
 }
 
 /** Identity of a blocker for "notify once" bookkeeping. */
