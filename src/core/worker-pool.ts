@@ -29167,6 +29167,12 @@ function forkWorkerPrepared(
       }
       return true;
     }
+    // The normal worker resolves Agent/Bot settings only after binding. Capture
+    // the same resolver's effective values before a fresh remote creation,
+    // including group defaults and one-turn overrides that are not in the row.
+    // Forks and received thread IDs retain their existing model selection.
+    const launchDefaults = !opening.sourceThreadId && !opening.threadId && !opening.phase
+      ? sessionAgentConfig(ds, botCfg) : undefined;
     const openingAttempt: PendingSharedThreadOpening = { owner: ds };
     pendingSharedThreadOpenings.set(ds.session.sessionId, openingAttempt);
     const generation = ds.session.workerGeneration;
@@ -29180,7 +29186,7 @@ function forkWorkerPrepared(
         await openSharedThread(change => sessionStore.mutateOwnedSessionsAtomically(
           [ds.session.sessionId], rows => change(rows.get(ds.session.sessionId)!),
           { nonblocking: true, sharedThreadOpeningWrite: true },
-        ).result, client);
+        ).result, client, launchDefaults);
         // The empty fork opener (/fork --create with no task) starts with no
         // activation token. If the user's first message lands while thread/fork
         // is in flight, the shared-opening guard promotes that head and stamps a
