@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SUPERAGENT_LIMITS, type SuperAgentConfig, type SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
+import { SUPERAGENT_LIMITS, truncateMarkdown, type SuperAgentConfig, type SuperAgentDiscoverableSession } from '../src/core/superagent/model.js';
 import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
 import type { SuperAgentInboundMessage } from '../src/core/superagent/router.js';
 import {
@@ -3249,6 +3249,13 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
           { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool' },
         )).rejects.toMatchObject({ status: 400, code: 'missing_message' } satisfies Partial<SuperAgentError>);
       }
+      // 超过字符上限的纯空白：截断会追加省略号，但必须在截断前按原始输入判空。
+      for (const ws of ['\u00a0', '\u3000']) {
+        await expect(h.service.handleCli(
+          { action: 'relay', ticketId, status: 'completed', message: ws.repeat(20_001) },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool' },
+        )).rejects.toMatchObject({ status: 400, code: 'missing_message' } satisfies Partial<SuperAgentError>);
+      }
       // 除路由回执卡外没有发出任何回传卡。
       expect(h.sentCards).toHaveLength(cardsAfterRoute);
     } finally {
@@ -3288,6 +3295,68 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       }
     } finally {
       h.service.close();
+    }
+  });
+
+  it('长中文 relay receipt 崩溃恢复后 replyText 与规范正文一致（不随半步崩溃变短/变长）', async () => {
+    const longText = '中'.repeat(20_001);
+    const canonical = truncateMarkdown(longText, SUPERAGENT_LIMITS.maxRelayContentChars);
+    const turnId = 'sa-ext:req_receipt_long_crash';
+    const h1 = setupHarness();
+    const dataDir = h1.dataDir;
+    let threadRoot = '';
+    const originalSettle = SuperAgentStore.prototype.settlePendingExternalTurnsForTicket;
+    let firstSettleText: string | undefined;
+    const spy = vi.spyOn(SuperAgentStore.prototype, 'settlePendingExternalTurnsForTicket').mockImplementation(function (
+      this: SuperAgentStore, appId: string, ticketId: string, replyText: string, workerTurnId: string, nowMs?: number,
+    ) {
+      if (workerTurnId === turnId) {
+        firstSettleText = replyText;
+        throw new Error('crash_after_receipt_commit');
+      }
+      return originalSettle.call(this, appId, ticketId, replyText, workerTurnId, nowMs);
+    });
+    try {
+      await h1.service.handleExternalInbound({ requestId: 'req_receipt_long_crash', externalChatId: 'ec', externalThreadId: 'et', text: '先发起外部问题' });
+      const routed = await h1.service.handleCli(
+        { action: 'route', isNew: true, title: '长文 receipt', brief: '长中文一致性', externalChatId: 'ec', externalRefId: 'et', externalRequestId: 'req_receipt_long_crash' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      threadRoot = String(routed.threadRoot);
+      await expect(h1.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'in_progress', message: longText, workerTurnId: turnId },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+      )).rejects.toThrow('crash_after_receipt_commit');
+      // 首轮实际发卡受 30KB 预算拟合，明显短于规范正文。
+      const card = h1.sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(card.cardJson, card.chatId)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      expect(firstSettleText).toBe(canonical);
+      spy.mockRestore();
+    } finally {
+      spy.mockRestore();
+      h1.service.close();
+    }
+
+    const h2 = setupHarness(undefined, dataDir);
+    try {
+      const result = await h2.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1', chatId: 'oc_worker_pool', rootMessageId: threadRoot,
+        turnId, outcome: 'delivered', finalText: longText,
+      });
+      expect(result).toMatchObject({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      expect(h2.sentCards).toHaveLength(0);
+      const store = h2.rawStore();
+      try {
+        const ext = store.getExternalTurn('cli_router', 'req_receipt_long_crash');
+        // 恢复路径与首轮结算都使用同一规范正文，而不是卡片拟合后的短正文。
+        expect(ext?.status).toBe('completed');
+        expect(ext?.replyText).toBe(canonical);
+        expect(ext?.replyText).toHaveLength(SUPERAGENT_LIMITS.maxRelayContentChars);
+      } finally {
+        store.close();
+      }
+    } finally {
+      h2.service.close();
     }
   });
 });

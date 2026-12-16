@@ -660,61 +660,80 @@ export function normalizeCardMarkdown(text: string | undefined): string {
   return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
 }
 
-// 顶层围栏只允许 0-3 空格缩进（CommonMark）；列表内容里的围栏可随列表缩进更深。
-const MARKDOWN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-// 扫描正文状态时用宽松版：任何缩进的围栏行都按围栏处理，以便跳过代码体内的 ` 和 *。
-const MARKDOWN_FENCE_RE_ANY_INDENT = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+// 任意缩进的围栏行；缩进是否构成列表容器由调用方结合 indent 判断。
+const FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 
 interface MarkdownFenceState {
   char: string;
   length: number;
-}
-
-function updateMarkdownFence(line: string, open: MarkdownFenceState | undefined): MarkdownFenceState | undefined {
-  const match = MARKDOWN_FENCE_RE.exec(line);
-  if (!match) return open;
-  const marker = match[1]!;
-  const rest = match[2] ?? '';
-  if (!open) return { char: marker[0]!, length: marker.length };
-  if (marker[0] === open.char && marker.length >= open.length && rest.trim() === '') return undefined;
-  return open;
-}
-
-function openFenceAtEnd(text: string): MarkdownFenceState | undefined {
-  let fence: MarkdownFenceState | undefined;
-  for (const line of text.split('\n')) fence = updateMarkdownFence(line, fence);
-  return fence;
-}
-
-interface DeepFenceOpen {
-  /** 开围栏行在文本中的起始偏移。 */
-  lineStart: number;
   indent: number;
+  lineStart: number;
 }
 
-/**
- * 若前缀结尾停在一个「深缩进（≥4 空格）且未闭合」的围栏里，返回该开围栏行的起始偏移。
- * 这种围栏可能是嵌套列表项内容（合法），也可能是顶层缩进代码块（按字面量），
- * 都无法用列 0 的闭合符安全收尾（闭合符可能落进代码正文），因此交给调用方整段截到开围栏之前。
- */
-function unclosedDeepFenceLineStart(text: string): DeepFenceOpen | undefined {
-  let fence: { char: string; length: number; lineStart: number; indent: number } | undefined;
+/** 候选闭合围栏是否成立：同字符、长度不短于开围栏、行尾无内容，且缩进不会比开围栏深超过 3 格。
+ *  最后一条是保守规则——代码体内过深的伪闭合（如开围栏缩进 4、正文缩进 8）不得被当成闭合，
+ *  误判闭合会让真正未闭合的围栏吞掉省略号；宁可把仍打开的围栏交给调用方保守回退。 */
+function isClosingFence(line: string, open: MarkdownFenceState): boolean {
+  const parsed = parseFenceMarker(line);
+  if (!parsed) return false;
+  return parsed.char === open.char
+    && parsed.length >= open.length
+    && parsed.rest.trim() === ''
+    && parsed.indent <= open.indent + 3;
+}
+
+/** 解析围栏标记行；非法 opener（反引号围栏的 info 含反引号，CommonMark 不承认）返回 undefined。 */
+function parseFenceMarker(line: string): { indent: number; char: string; length: number; rest: string } | undefined {
+  const match = FENCE_LINE_RE.exec(line);
+  if (!match) return undefined;
+  const marker = match[2]!;
+  const rest = match[3] ?? '';
+  if (marker[0] === '`' && rest.includes('`')) return undefined;
+  return {
+    indent: match[1]![0] === '\t' ? 1 : match[1]!.length,
+    char: marker[0]!,
+    length: marker.length,
+    rest,
+  };
+}
+
+/** 扫描全文，返回结尾仍未闭合的围栏（含缩进与开行行首偏移）；无则 undefined。 */
+function findOpenFence(text: string): MarkdownFenceState | undefined {
+  let fence: MarkdownFenceState | undefined;
   let offset = 0;
   for (const line of text.split('\n')) {
-    const match = MARKDOWN_FENCE_RE_ANY_INDENT.exec(line);
-    if (match) {
-      const marker = match[1]!;
-      const rest = match[2] ?? '';
-      const indent = line.length - line.trimStart().length;
+    const parsed = parseFenceMarker(line);
+    if (parsed) {
       if (!fence) {
-        fence = { char: marker[0]!, length: marker.length, lineStart: offset, indent };
-      } else if (marker[0] === fence.char && marker.length >= fence.length && rest.trim() === '') {
+        fence = { char: parsed.char, length: parsed.length, indent: parsed.indent, lineStart: offset };
+      } else if (isClosingFence(line, fence)) {
         fence = undefined;
       }
     }
     offset += line.length + 1;
   }
-  return fence && fence.indent >= 4 ? { lineStart: fence.lineStart, indent: fence.indent } : undefined;
+  return fence;
+}
+
+/** CommonMark 空行只含空格/制表符；NBSP、U+3000 等 Unicode 空白仍是文本行。 */
+function isAsciiBlankLine(line: string): boolean {
+  return /^[ \t]*$/.test(line);
+}
+
+function isHeadingLine(line: string): boolean {
+  return /^ {0,3}#{1,6}(?:[ \t]+|$)/.test(line);
+}
+
+function isThematicBreakLine(line: string): boolean {
+  return /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
+}
+
+function isListMarkerLine(line: string): boolean {
+  return /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line);
+}
+
+function isBlockquoteLine(line: string): boolean {
+  return /^ {0,3}>/.test(line);
 }
 
 function isLowSurrogate(code: number): boolean {
@@ -747,9 +766,13 @@ function safePrefix(text: string, max: number): string {
  * 未闭合 '[' 起整段切掉，正文开头一个孤立 '[' 就会让上万字报告塌缩成省略号。
  */
 function repairOpenMarkdown(head: string): string {
-  const openFence = openFenceAtEnd(head);
+  const openFence = findOpenFence(head);
   if (openFence) {
-    return `${head.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
+    // 只有顶层（indent 0）围栏能用列 0 闭合符安全收尾；更深的列表/容器围栏由 truncateMarkdown 保守回退。
+    if (openFence.indent === 0) {
+      return `${head.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
+    }
+    return head;
   }
 
   let inlineCodeMarker: string | undefined;
@@ -757,38 +780,54 @@ function repairOpenMarkdown(head: string): string {
   let fence: MarkdownFenceState | undefined;
   let i = 0;
   let atLineStart = true;
+  let clearInlineAtLineEnd = false;
+  const resetInline = (): void => {
+    inlineCodeMarker = undefined;
+    boldOpen = false;
+  };
   while (i < head.length) {
     if (atLineStart) {
       const nl = head.indexOf('\n', i);
       const line = head.slice(i, nl === -1 ? head.length : nl);
-      const match = MARKDOWN_FENCE_RE_ANY_INDENT.exec(line);
-      if (!fence && match) {
-        fence = { char: match[1]![0]!, length: match[1]!.length };
+      const fenceMarker = parseFenceMarker(line);
+      if (!fence && fenceMarker) {
+        fence = {
+          char: fenceMarker.char,
+          length: fenceMarker.length,
+          indent: fenceMarker.indent,
+          lineStart: i,
+        };
         i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
       }
-      if (fence && match && match[1]![0] === fence.char && match[1]!.length >= fence.length && (match[2] ?? '').trim() === '') {
+      if (fence && fenceMarker && isClosingFence(line, fence)) {
         fence = undefined;
         i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
       }
-      // 空行结束当前段落：行内标记不能跨段落闭合，否则会在无关末段追加可见的 ** 或反引号。
-      if (!fence && line.trim() === '') {
-        inlineCodeMarker = undefined;
-        boldOpen = false;
+      if (fence) {
+        const fenceNl = head.indexOf('\n', i);
+        i = fenceNl === -1 ? head.length : fenceNl + 1;
+        atLineStart = true;
+        continue;
+      }
+      // ASCII 空白行结束段落：行内标记不能跨段落闭合。NBSP/U+3000 等不是空白行。
+      if (isAsciiBlankLine(line)) {
+        resetInline();
         i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
       }
+      // 标题/分割线是单行块；列表项/引用是新块起点。进入这些行时清掉上一块残留的行内状态，
+      // 避免第一段未闭合的 ** 或反引号被补到无关的末段。
+      const singleLineBlock = isHeadingLine(line) || isThematicBreakLine(line);
+      if (singleLineBlock || isListMarkerLine(line) || isBlockquoteLine(line)) {
+        resetInline();
+      }
+      clearInlineAtLineEnd = singleLineBlock;
       atLineStart = false;
-    }
-    if (fence) {
-      const nl = head.indexOf('\n', i);
-      i = nl === -1 ? head.length : nl + 1;
-      atLineStart = true;
-      continue;
     }
     const ch = head[i]!;
     if (ch === '\\') {
@@ -798,6 +837,8 @@ function repairOpenMarkdown(head: string): string {
     if (ch === '\n') {
       i += 1;
       atLineStart = true;
+      if (clearInlineAtLineEnd) resetInline();
+      clearInlineAtLineEnd = false;
       continue;
     }
     if (ch === '`') {
@@ -865,20 +906,21 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
 
   const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
   const chooseCut = (budget: number): number => surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, budget));
-  // 深缩进/列表围栏无法可靠补闭合符时，把切点回退到该围栏开行行首，避免闭合标记落进代码正文。
-  const avoidDeepFence = (cut: number): number => {
-    const deep = unclosedDeepFenceLineStart(normalized.slice(0, cut));
-    return deep ? surrogateAwareCut(normalized, deep.lineStart) : cut;
+  // 列表/容器里的缩进围栏无法用列 0 闭合符可靠收尾（闭合符可能落进代码正文或让省略号变成新代码块），
+  // 统一把切点回退到该围栏开行行首；顶层 indent=0 围栏仍由 repairOpenMarkdown 补列 0 闭合符。
+  const avoidIndentedFence = (cut: number): number => {
+    const open = findOpenFence(normalized.slice(0, cut));
+    return open && open.indent > 0 ? surrogateAwareCut(normalized, open.lineStart) : cut;
   };
   const headOf = (cut: number): string =>
     repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t\n]+$/, ''));
 
-  let cut = avoidDeepFence(chooseCut(headBudget));
+  let cut = avoidIndentedFence(chooseCut(headBudget));
   let head = headOf(cut);
   while (head.length + CARD_TRUNCATE_SUFFIX.length > max) {
     const overflow = head.length + CARD_TRUNCATE_SUFFIX.length - max;
     // cut 每轮严格减小（overflow >= 1），cut=0 时修复结果为空、循环必然结束。
-    cut = avoidDeepFence(surrogateAwareCut(normalized, Math.max(0, cut - overflow)));
+    cut = avoidIndentedFence(surrogateAwareCut(normalized, Math.max(0, cut - overflow)));
     head = headOf(cut);
   }
   return `${head}${CARD_TRUNCATE_SUFFIX}`;

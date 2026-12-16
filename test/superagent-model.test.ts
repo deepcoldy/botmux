@@ -358,6 +358,47 @@ describe('superagent card markdown rendering', () => {
     expect(normalOut.endsWith('```\n\n…')).toBe(true);
   });
 
+  it('truncateMarkdown 无空行的标题/列表块边界也重置行内状态（R2 双向）', () => {
+    const heading = `**unclosed\n# heading\n${'plain text '.repeat(40)}`;
+    const headingOut = truncateMarkdown(heading, 100);
+    expect(headingOut).not.toMatch(/plain text\*\*/);
+    expect(headingOut).toContain('# heading');
+
+    const list = `**unclosed\n- item boundary\n${'plain text '.repeat(40)}`;
+    const listOut = truncateMarkdown(list, 100);
+    expect(listOut).not.toMatch(/plain text\*\*/);
+  });
+
+  it('truncateMarkdown NBSP 文本行不是空行，行内状态应跨它延续并补闭合', () => {
+    const bold = `**open\n\u00a0\n${'long body '.repeat(30)}**`;
+    const boldOut = truncateMarkdown(bold, 100);
+    expect(boldOut.endsWith('**\n\n…')).toBe(true);
+
+    const code = '`open\n\u00a0\n' + 'long body '.repeat(30) + '`';
+    const codeOut = truncateMarkdown(code, 100);
+    expect(codeOut.endsWith('`\n\n…')).toBe(true);
+  });
+
+  it('truncateMarkdown 2/3 空格列表围栏与过深伪关闭都不注入错误闭合符（R2）', () => {
+    const twoSpace = '- outer\n  - inner\n\n  ```ts\n' + 'x'.repeat(200) + '\n  ```\n';
+    const out2 = truncateMarkdown(twoSpace, 100);
+    expect(out2.length).toBeLessThanOrEqual(100);
+    expect(out2).not.toContain('```');
+    expect(out2).toContain('- outer');
+    expect(out2.endsWith('…')).toBe(true);
+
+    const threeSpace = '- a\n\n   ```ts\n' + 'z'.repeat(200) + '\n   ```\n';
+    const out3 = truncateMarkdown(threeSpace, 100);
+    expect(out3).not.toContain('```');
+
+    // 4 空格围栏内 8 空格的「伪关闭」仍是代码正文，不得据此闭合后再注入标记。
+    const pseudoClose = '- a\n  - b\n\n    ```ts\n' + 'x'.repeat(60) + '\n        ```\n' + 'y'.repeat(60) + '\n';
+    const out4 = truncateMarkdown(pseudoClose, 120);
+    expect(out4.length).toBeLessThanOrEqual(120);
+    expect(out4).not.toContain('…```');
+    expect(out4).not.toMatch(/\*\*literal-code\*\*/);
+  });
+
   it('normalizeCardMarkdown 不吞 Unicode 空白，但 trim 能判空', () => {
     // NBSP / U+3000 / VT / FF / EM SPACE / U+2028：归一化保留（不破坏排版），trim 后为空。
     const unicodeWhitespace = ['\u00a0', '\u3000', '\v', '\f', '\u2003', '\u2028'];
