@@ -12,6 +12,60 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const codexBin = process.env.BOTMUX_TEST_REAL_CODEX_BIN;
 
+it.skipIf(!codexBin)('preserves independent topic defaults on one real server across clients and retries', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'botmux-shared-defaults-'));
+  const socket = join(home, 'server.sock');
+  writeFileSync(join(home, 'config.toml'), 'model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n');
+  const server = spawn(codexBin!, ['app-server', '-c', 'features.plugins=false', '--listen', `unix://${socket}`], {
+    cwd: home, env: { ...process.env, CODEX_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let stderr = '';
+  server.stderr!.on('data', data => { stderr += String(data); });
+  const clients: SharedThreadClient[] = [];
+  try {
+    const deadline = Date.now() + 10000;
+    while (!existsSync(socket) && Date.now() < deadline && server.exitCode === null) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(existsSync(socket), stderr).toBe(true);
+    clients.push(new SharedThreadClient(`unix://${socket}`), new SharedThreadClient(`unix://${socket}`));
+    await Promise.all(clients.map(client => client.initialize()));
+    const before = await clients[0]!.request('config/read', { includeLayers: false });
+    for (const [index, model, reasoningEffort] of [[0, 'gpt-5.4', 'medium'], [1, 'gpt-5.3-codex', 'high']] as const) {
+      let session = { status: 'active', cliId: 'codex', model, reasoningEffort, sharedThreadOpening: {
+        endpoint: `unix://${socket}`, cwd: home, title: `Topic ${index + 1}`,
+      } } as Session;
+      const mutate = <T>(change: (row: Session) => T): T => {
+        const copy = structuredClone(session);
+        const result = change(copy);
+        session = copy;
+        return result;
+      };
+      const id = await openSharedThread(mutate, clients[index]!);
+      const resumed = await clients[1 - index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(resumed.model).toBe(model);
+      expect(resumed.reasoningEffort).toBe(reasoningEffort);
+      session.model = 'different-session-default';
+      session.reasoningEffort = 'low';
+      expect(await openSharedThread(mutate, clients[index]!)).toBe(id);
+      const retried = await clients[index]!.request('thread/resume', { threadId: id, excludeTurns: true });
+      expect(retried.model).toBe(model);
+      expect(retried.reasoningEffort).toBe(reasoningEffort);
+    }
+    const after = await clients[0]!.request('config/read', { includeLayers: false });
+    expect(after.config.model).toBe(before.config.model);
+    expect(after.config.model_reasoning_effort).toBe(before.config.model_reasoning_effort);
+  } finally {
+    clients.forEach(client => client.close());
+    if (server.exitCode === null) {
+      const exited = once(server, 'close');
+      server.kill();
+      await exited;
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30000);
+
 it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and exposes its completed turn to another client', async () => {
   const home = mkdtempSync(join(tmpdir(), 'botmux-shared-worker-'));
   const socket = join(home, 'server.sock');
