@@ -24,7 +24,7 @@ const ACTIVE_STATUSES = new Set(['pending', 'retiring', 'restarting']);
 
 /**
  * Submits an update and polls per-bot progress. Shared by the scoped Bot/Agent
- * actions and the fleet/multi-bot action so the completion and retry semantics
+ * actions so the completion and retry semantics
  * stay identical.
  */
 function usePromptInjectionProgress() {
@@ -233,94 +233,5 @@ export function SessionPromptInjectionBulk(props: SessionPromptInjectionScope) {
     {progress.submitError && <SubmitError code={progress.submitError} />}
     {progress.pollError && <p role="alert">{tr('sessionInjection.requestFailed')}</p>}
     <InjectionResults results={progress.results} bots={props.bots} />
-  </div>;
-}
-
-export interface SessionPromptInjectionFleetProps {
-  bots: BotRef[];
-}
-
-/**
- * Published v3.63 fleet entry: every bot or an arbitrary subset, with an explicit
- * per-operation mode that does not change each bot's saved default for new sessions.
- */
-export function SessionPromptInjectionFleet({ bots }: SessionPromptInjectionFleetProps) {
-  const tr = useT();
-  const [all, setAll] = useState(true);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [mode, setMode] = useState<PromptMode>('none');
-  const [confirming, setConfirming] = useState(false);
-  const confirmation = useRef<AbortController | null>(null);
-  const progress = usePromptInjectionProgress();
-
-  const effectiveIds = all ? bots.map(bot => bot.larkAppId) : selected;
-
-  useEffect(() => () => { confirmation.current?.abort(); }, []);
-
-  function toggleBot(id: string, checked: boolean) {
-    setSelected(current => checked ? [...new Set([...current, id])] : current.filter(value => value !== id));
-  }
-
-  async function apply() {
-    if (!ui.authed || confirmation.current || !effectiveIds.length) return;
-    // Pin the confirmed snapshot before the modal: a roster change while the
-    // dialog is open must not add/remove bots from the actual update. The server
-    // still accepts the legacy bare {mode} for old callers; the new UI sends ids.
-    const confirmedIds = [...effectiveIds];
-    const confirmedAll = all;
-    const controller = new AbortController();
-    confirmation.current = controller;
-    setConfirming(true);
-    const scopeText = confirmedAll
-      ? tr('sessionInjection.confirmFleetAll', { count: confirmedIds.length })
-      : tr('sessionInjection.confirmFleetSelected', { count: confirmedIds.length });
-    const accepted = await confirm({
-      title: tr('sessionInjection.confirmTitle'),
-      message: tr('sessionInjection.confirmMessage', {
-        scope: scopeText,
-        mode: tr(mode === 'none' ? 'sessionInjection.none' : 'sessionInjection.default'),
-        help: `${tr('sessionInjection.help')}\n${tr('sessionInjection.tempModeNote')}`,
-      }),
-      confirmLabel: tr('sessionInjection.confirmApply'),
-      cancelLabel: tr('sessionInjection.confirmCancel'),
-      signal: controller.signal,
-    });
-    if (confirmation.current === controller) confirmation.current = null;
-    setConfirming(false);
-    if (!accepted || controller.signal.aborted) return;
-    // Send the pinned snapshot explicitly. The server still accepts bare {mode}
-    // (every configured bot) for older Dashboard callers.
-    await progress.run({ mode, botIds: confirmedIds }, mode);
-  }
-
-  const blocked = progress.updating && !progress.submitError && !progress.pollError;
-  return <div className="session-injection-fleet" data-session-prompt-injection-fleet>
-    <p className="bd-section-note">{tr('sessionInjection.fleetIntro')}</p>
-    <label className="session-injection-fleet-all">
-      <input type="checkbox" checked={all} disabled={progress.busy} onChange={event => setAll(event.target.checked)} />
-      {tr('sessionInjection.allBots')}（{bots.length}）
-    </label>
-    {!all && <div className="session-injection-fleet-bots">
-      {bots.map(bot => <label key={bot.larkAppId}>
-        <input type="checkbox" checked={selected.includes(bot.larkAppId)} disabled={progress.busy}
-          onChange={event => toggleBot(bot.larkAppId, event.target.checked)} />
-        {bot.botName ?? bot.larkAppId}
-      </label>)}
-    </div>}
-    <label className="session-injection-fleet-mode">
-      {tr('sessionInjection.mode')}
-      <select value={mode} disabled={progress.busy} onChange={event => setMode(event.target.value as PromptMode)} aria-label={tr('sessionInjection.mode')}>
-        <option value="none">{tr('sessionInjection.none')}</option>
-        <option value="default">{tr('sessionInjection.default')}</option>
-      </select>
-    </label>
-    <div className="actions">
-      <button type="button" disabled={!ui.authed || confirming || progress.busy || blocked || !effectiveIds.length} onClick={() => void apply()}>
-        {tr(progress.busy ? 'sessionInjection.submitting' : blocked ? 'sessionInjection.updating' : 'sessionInjection.apply')}
-      </button>
-    </div>
-    {progress.submitError && <SubmitError code={progress.submitError} />}
-    {progress.pollError && <p role="alert">{tr('sessionInjection.requestFailed')}</p>}
-    <InjectionResults results={progress.results} bots={bots} />
   </div>;
 }

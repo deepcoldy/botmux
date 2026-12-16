@@ -6003,9 +6003,7 @@ const server = createServer(async (req, res) => {
       }).ok),
       bots: () => loadBotConfigs().map(bot => bot.larkAppId),
       resolveScope: async body => {
-        // Fleet/multi-bot requests do not need the agent doc; a corrupt agent
-        // profiles file must not break the published fleet contract. Bot/Agent
-        // scopes fail closed inside the resolver when agents is null.
+        // Bot and Agent updates require their saved configuration snapshot.
         let agents: AgentProfilesDoc | null = null;
         try { agents = await readAgentProfiles(defaultAgentProfilesPath()); } catch { agents = null; }
         return resolveSessionPromptScope(body, loadBotConfigs(), agents);
