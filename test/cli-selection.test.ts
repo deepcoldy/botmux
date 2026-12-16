@@ -422,6 +422,15 @@ describe('rewriteAidenCodexArgs', () => {
     }
   });
 
+  it('extracts the cwd trust override for the real Codex shim', () => {
+    const value = 'projects={"/repo with spaces"={trust_level="trusted"}}';
+    expect(rewriteAidenCodexArgs(['-c', value, '-C', '/repo with spaces'])).toEqual({
+      reasoningEffort: undefined,
+      shellConfigs: [value],
+      forwardedArgs: ['-C', '/repo with spaces'],
+    });
+  });
+
   it.each([
     'service_tier="bogus"',      // not a botmux-emitted tier
     'service_tier=priority',      // wrong shape (unquoted)
@@ -931,11 +940,20 @@ describe('codex adapter × aiden wrapper (regression for commit 10d3e61)', () =>
     expect(out.args).toContain('--no-alt-screen');
   });
 
-  it('aiden x codex strips the cwd trust preseed -c (aiden rejects passthrough config)', () => {
+  it('aiden x codex transports the cwd trust preseed through the real-Codex shim', () => {
     const args = codex.buildArgs({ sessionId: 'sess-4', resume: false, workingDir: '/repo' });
     expect(args.join(' ')).toContain('projects={"/repo"={trust_level="trusted"}}');
-    const out = buildWrappedLaunch('aiden x codex', args);
+    const written: string[][] = [];
+    const out = buildWrappedLaunch('aiden x codex', args, bin => `/resolved/${bin}`, {
+      aidenCodexShimDir: '/botmux/shim',
+      writeAidenShellConfigs: configs => {
+        written.push([...configs]);
+        return '/botmux/shim/shell-configs';
+      },
+    });
     expect(out.args.some(a => a.startsWith('projects='))).toBe(false);
+    expect(written.flat()).toContain('projects={"/repo"={trust_level="trusted"}}');
+    expect(out.env).toMatchObject({ BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE: '/botmux/shim/shell-configs' });
   });
 
   // Cross-CLI guard: any aiden `aiden x <cli>` wrapper must drop a botmux-injected
