@@ -26,9 +26,24 @@ import { readSessionTurns, stageSessionTurnInbound } from '../src/services/sessi
 const OWN_SID = '01a17500-0000-7000-8000-00000000a363';
 const FOREIGN_SID = '01a17500-0000-7000-8000-00000000f363';
 const PROMPT = 'lazy-rollout-task';
-/** Slack for one load-dependent step; deterministic sleeps are added on top. */
-const WAIT_MS = 15_000;
+/** Slack for one load-dependent step; deterministic sleeps are added on top.
+ *
+ * Hosted CI runs four isolated heavy real-worker files per 4-vCPU Bun shard.
+ * Measured worker -> fake-Codex readiness is ~2.6s idle but 11-12s under
+ * 4-core saturation with concurrent cold starts; the old shared 15s cap expired
+ * at 15.1-15.2s in CI (#5412). The caps follow the repo's real-worker
+ * convention (60s startup / 30s event, see worker-prompt-submitted #4513):
+ * every wait still returns as soon as its deterministic signal is observed, so
+ * the caps only bound a genuinely stuck chain. */
+const STARTUP_MS = 60_000;
+const EVENT_MS = 30_000;
 const SLOW_LAUNCH_MS = 8_000;
+/** Past writeInput's own polling; only the deferred recheck sees the line. */
+const DEFERRED_RECHECK_MS = 40_000;
+/** The 20s pre-start lease runs out first; this waits for that give-up log. */
+const GIVE_UP_WAIT_MS = 30_000;
+/** Outer case backstop: must outlast the sequential inner windows plus poll. */
+const CASE_SLACK_MS = 15_000;
 
 // The startup probe is a sleep renamed to `codex`; uutils' multicall /bin/sleep
 // (e.g. Ubuntu 26.04) refuses to run under that name.
@@ -218,7 +233,7 @@ setTimeout(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  const waitFor = async (what: string, condition: () => boolean, timeoutMs = WAIT_MS) => {
+  const waitFor = async (what: string, condition: () => boolean, timeoutMs = EVENT_MS) => {
     const deadline = Date.now() + timeoutMs;
     while (!condition()) {
       if (Date.now() >= deadline || child.exitCode != null) {
@@ -235,41 +250,45 @@ setTimeout(() => {
     prompt: PROMPT, turnId: 'om_lazy', larkAppId: 'app_test', larkAppSecret: 'secret',
   } satisfies DaemonToWorker);
   if (opts.startupProbe) {
-    await waitFor('the startup probe', () => existsSync(probePidFile) && !!readFileSync(probePidFile, 'utf8'));
+    await waitFor('the startup probe', () => existsSync(probePidFile) && !!readFileSync(probePidFile, 'utf8'), STARTUP_MS);
     const probePid = Number(readFileSync(probePidFile, 'utf8'));
     // Ensure the production resolver really selected this process before it
     // exits. Without that barrier the regression can pass by missing the race.
-    await waitFor('the probe ownership binding', () => logs.some(l => l.includes(`resolved real codex leaf pid ${probePid}`)));
+    await waitFor('the probe ownership binding', () => logs.some(l => l.includes(`resolved real codex leaf pid ${probePid}`)), EVENT_MS);
     process.kill(probePid, 'SIGTERM');
   }
   if (opts.startupDelayMs) {
     // The launcher's delay is deterministic and only starts once the worker has
-    // booted and spawned it; worker cold start is not (3.7–14.7s measured with
-    // 8 files on 4 oversubscribed CPUs, against ~0.4s idle). One window from
-    // spawn charged both to the same 15s, leaving cold start ~7s where every
-    // other case gets the full window (#2793/#2808/#2809). Give cold start its
-    // own window, then measure the delay from the launcher's own clock.
-    // writeFileSync creates the file before writing it: an empty read is "not yet".
+    // booted and spawned it; worker cold start is not (measured ~2.6s idle and
+    // 11-12s under 4-core saturation with concurrent cold starts, against a
+    // ~0.4s no-worker baseline; hosted CI breaches the old 15s window at
+    // 15.1-15.2s under 8-shard load, #5412). Give cold start its own STARTUP
+    // window, then measure the delay plus the lightweight fake-Codex boot from
+    // the launcher's own clock. writeFileSync creates the file before writing
+    // it: an empty read is "not yet".
     const readLauncherStart = () => existsSync(launcherStartedFile) ? Number(readFileSync(launcherStartedFile, 'utf8')) || 0 : 0;
-    await waitFor('the slow launcher', () => readLauncherStart() > 0);
+    await waitFor('the slow launcher', () => readLauncherStart() > 0, STARTUP_MS);
     const launcherStartedAt = readLauncherStart();
     await waitFor('fake Codex startup', () => existsSync(loaded),
-      launcherStartedAt + opts.startupDelayMs + WAIT_MS - Date.now());
+      launcherStartedAt + opts.startupDelayMs + EVENT_MS - Date.now());
   } else {
-    await waitFor('fake Codex startup', () => existsSync(loaded));
+    // This first readiness covers the heavy node+tsx worker cold start plus the
+    // fake CLI spawn, so it gets the startup budget. The startupProbe branch
+    // already paid worker boot and only respawns the lightweight fake here.
+    await waitFor('fake Codex startup', () => existsSync(loaded), opts.startupProbe ? EVENT_MS : STARTUP_MS);
   }
   writeFileSync(releaseStartup, 'loaded');
   // Barrier: the submit has already been settled without a proven session,
   // before any rollout exists, so the proof cannot have come from the match.
   if (opts.historyDelayMs) {
     // Past writeInput's own polling; only the deferred recheck sees the line.
-    await waitFor('the deferred recheck', () => logs.some(l => l.includes('Deferred recheck found submit')), 40_000);
+    await waitFor('the deferred recheck', () => logs.some(l => l.includes('Deferred recheck found submit')), DEFERRED_RECHECK_MS);
   } else {
     await waitFor('the unproven history match', () => logs.some(l => l.includes(`Codex history matched session ${historySid}`)));
   }
   if (opts.openAfterGivingUp) {
     // The 20s pre-start lease runs out first; only then does the rollout open.
-    await waitFor('the turn to be given up', () => logs.some(l => l.includes('Structured bridge could not collect turn om_lazy')), 30_000);
+    await waitFor('the turn to be given up', () => logs.some(l => l.includes('Structured bridge could not collect turn om_lazy')), GIVE_UP_WAIT_MS);
   }
   writeFileSync(openRollout, 'go');
   await waitFor('the fake rollout to open', () => existsSync(rolloutOpened));
@@ -291,10 +310,12 @@ describe('Codex history match that lands before the lazily-created rollout', () 
     expect(run.finals().filter(m => m.turnId === 'om_lazy')).toEqual([
       expect.objectContaining({ content: 'OWN ROLLOUT REPLY' }),
     ]);
-    // Cold start, the launcher's delay plus its slack, the history match and the
-    // reply each get their own window; the case must outlast all of them, or the
-    // runner's timeout fires first and hides which step was slow.
-  }, 4 * WAIT_MS + SLOW_LAUNCH_MS);
+    // Cold start (STARTUP), the launcher's deterministic delay plus its
+    // post-delay boot slack (SLOW_LAUNCH + EVENT), then the history match, the
+    // rollout-open and the reply (3 EVENT windows). The case timeout must outlast
+    // every sequential window on a slow pass, or the runner's timeout fires
+    // first and hides which step was slow.
+  }, STARTUP_MS + SLOW_LAUNCH_MS + EVENT_MS * 4 + CASE_SLACK_MS);
 
   it.skipIf(process.platform !== 'linux' || !sleepBin.path)('recovers a retired startup probe and collects both turns exactly once', async () => {
     const run = await startWorker(OWN_SID, { startupProbe: true });
@@ -309,7 +330,10 @@ describe('Codex history match that lands before the lazily-created rollout', () 
       expect.objectContaining({ content: 'OWN ROLLOUT REPLY 2' }),
     ]);
     expect(run.messages.filter(m => m.type === 'user_notify')).toEqual([]);
-  }, 40_000);
+    // One cold probe-pid window plus six sequential event windows (bind,
+    // fake restart, history, rollout, both replies); the outer timeout stays
+    // above their sum on a slow pass.
+  }, STARTUP_MS + EVENT_MS * 6 + CASE_SLACK_MS);
 
   it('collects the turn once the Codex process holds the matched rollout', async () => {
     const run = await startWorker(OWN_SID);
@@ -323,7 +347,8 @@ describe('Codex history match that lands before the lazily-created rollout', () 
       turnId: 'om_lazy', proofKind: 'codex_history_match', nativeSessionId: OWN_SID,
     })]);
     expect(run.messages).toContainEqual(expect.objectContaining({ type: 'cli_session_id', cliSessionId: OWN_SID }));
-  }, 40_000);
+    // Cold startup plus history/rollout/reply event windows.
+  }, STARTUP_MS + EVENT_MS * 3 + CASE_SLACK_MS);
 
   it('collects the turn when only the deferred recheck sees the history line', async () => {
     // The confirmation renews the turn's lease, so a candidate dropped here
@@ -349,7 +374,8 @@ describe('Codex history match that lands before the lazily-created rollout', () 
         inputSha256: createHash('sha256').update(PROMPT).digest('hex'),
       }),
     })]);
-  }, 80_000);
+    // Cold startup + the 6s-delayed deferred-recheck window + rollout/reply.
+  }, STARTUP_MS + DEFERRED_RECHECK_MS + EVENT_MS * 2 + CASE_SLACK_MS);
 
   it('never binds a deferred foreign-sid candidate even though that rollout is on disk', async () => {
     // The history line arrives only after the in-band budget, so the candidate
@@ -362,7 +388,8 @@ describe('Codex history match that lands before the lazily-created rollout', () 
     expect(run.finals().map(m => m.content)).not.toContain('FOREIGN ROLLOUT REPLY');
     expect(run.consumed()).toEqual([]);
     expect(run.messages).not.toContainEqual(expect.objectContaining({ type: 'cli_session_id', cliSessionId: FOREIGN_SID }));
-  }, 60_000);
+    // Cold startup + deferred-recheck window + rollout open + the fixed observe.
+  }, STARTUP_MS + DEFERRED_RECHECK_MS + EVENT_MS + 2_500 + CASE_SLACK_MS);
 
   it('never binds a history id the Codex process does not hold, even when its rollout exists', async () => {
     const run = await startWorker(FOREIGN_SID);
@@ -372,7 +399,8 @@ describe('Codex history match that lands before the lazily-created rollout', () 
     expect(run.finals().map(m => m.content)).not.toContain('FOREIGN ROLLOUT REPLY');
     expect(run.consumed()).toEqual([]);
     expect(run.messages).not.toContainEqual(expect.objectContaining({ type: 'cli_session_id', cliSessionId: FOREIGN_SID }));
-  }, 40_000);
+    // Cold startup + history/rollout windows + the fixed observe.
+  }, STARTUP_MS + EVENT_MS * 2 + 2_500 + CASE_SLACK_MS);
 
   it('drops the candidate with its turn, and the next submit binds through its own proof', async () => {
     const run = await startWorker(OWN_SID, { openAfterGivingUp: true });
@@ -387,7 +415,8 @@ describe('Codex history match that lands before the lazily-created rollout', () 
       expect.objectContaining({ content: 'OWN ROLLOUT REPLY 2' }),
     ]);
     expect(run.messages).toContainEqual(expect.objectContaining({ type: 'cli_session_id', cliSessionId: OWN_SID }));
-  }, 70_000);
+    // Cold startup + history/give-up/rollout windows + observe + next reply.
+  }, STARTUP_MS + EVENT_MS * 3 + GIVE_UP_WAIT_MS + 2_500 + CASE_SLACK_MS);
 });
 
 describe('ZMX submission journal settlement', () => {
