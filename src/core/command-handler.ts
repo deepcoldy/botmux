@@ -3284,7 +3284,9 @@ export async function handleCommand(
           await sessionReply(rootId, modelPinText(resolveSessionModelPinView(ds, getBot(ds.larkAppId).config)) ?? '未固定，跟随既有模型解析规则'); break;
         }
         if ((args[0] === '--follow-bot' && args.length !== 1) || args.length > 2) {
-          await sessionReply(rootId, '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
+          await sessionReply(rootId, cmd === '/model'
+            ? t('cmd.onlyloops.model_usage', undefined, loc)
+            : '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
@@ -5489,6 +5491,10 @@ export async function handleCommand(
                     }, (_, created) => {
                       setReplacementFields(created);
                       created.cliId = 'onlyloops';
+                      // Reset keeps the same topic and directory; keep the
+                      // current title (topic seed or manual rename) instead of
+                      // labeling the replacement with the CLI name.
+                      created.title = oldSession.title || displayName;
                       created.model = oldSession.model;
                       created.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
                       created.groupDefaultModels = oldSession.groupDefaultModels;

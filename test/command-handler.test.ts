@@ -8280,6 +8280,7 @@ describe('handleCommand', () => {
         expect(ds.session.sessionId).not.toBe(old.sessionId);
         expect(ds.session).toMatchObject({ cliId: 'onlyloops', rootMessageId: ROOT_ID, workingDir: '/work/a',
           modelPin: old.modelPin, reasoningEffort: 'medium', initialUserTurnPending: true });
+        expect(ds.session.title).toBe(old.title);
         expect(ds.session.cliSessionId).toBeUndefined();
         expect(old.cliSessionId).toBe('fl_previous');
         expect(ds.lastUserPrompt).toBeUndefined();
@@ -8378,6 +8379,31 @@ describe('handleCommand', () => {
         await handleCommand('/model', ROOT_ID, makeLarkMessage('/model unknown'), deps, LARK_APP_ID);
         expect(ds.session.modelPin?.model).toBe('group/model-b');
         expect(requestSessionRestart).not.toHaveBeenCalled();
+      });
+
+      it('serializes concurrent /new and /clear so the anchor is replaced exactly once', async () => {
+        const realLock = await import('../src/core/active-session-key-lock.js');
+        vi.mocked(withActiveSessionKeyLock).mockImplementation(realLock.withActiveSessionKeyLock as any);
+        vi.mocked(closeWorkerPoolSession).mockImplementation(async () => {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          return { ok: true, outcome: 'closed' } as CloseSessionResult;
+        });
+        for (let round = 0; round < 5; round++) {
+          vi.clearAllMocks();
+          const ds = live();
+          const deps = makeDeps(ds);
+          const oldId = ds.session.sessionId;
+          const outcomes = await Promise.allSettled([
+            handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID),
+            handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), deps, LARK_APP_ID),
+          ]);
+          expect(outcomes.every(o => o.status === 'fulfilled')).toBe(true);
+          expect(closeWorkerPoolSession).toHaveBeenCalledTimes(1);
+          expect(forkWorker).toHaveBeenCalledTimes(1);
+          expect(ds.session.sessionId).not.toBe(oldId);
+          expect(deps.activeSessions.size).toBe(1);
+          expect([...deps.activeSessions.values()][0]).toBe(ds);
+        }
       });
     });
 
