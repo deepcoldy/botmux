@@ -1047,7 +1047,10 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
   });
 
   it('releases bot admissions when a primary suspend checkpoint stalls', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    // Real timers: the sweep's bounded effect wait is a 1s setTimeout, and
+    // vitest fake-timer advancement does not flush the promise/gate chain the
+    // same way under Bun's runner. A bounded poll keeps this deterministic on
+    // both Node/vitest and Bun while still proving the gate is released.
     const appId = 'cli_limited_primary_stalled';
     const target = limited();
     target.larkAppId = appId;
@@ -1068,7 +1071,12 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
       const operationId = controller.operation()?.operationId;
       const onAdmitted = vi.fn();
       const admission = withBotTurnAdmission(appId, onAdmitted);
-      await vi.advanceTimersByTimeAsync(2_000);
+      // Wait for the 1s effect timeout to return the sweep and release the
+      // bot-turn mutation gate so the queued admission runs.
+      const deadline = Date.now() + 8_000;
+      while (onAdmitted.mock.calls.length === 0 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       expect(onAdmitted).toHaveBeenCalledTimes(1);
       await expect(pending).resolves.toEqual([]);
       await admission;
@@ -1082,9 +1090,8 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
       await pending;
       flush.mockRestore();
       controller.store.close();
-      vi.useRealTimers();
     }
-  });
+  }, 20_000);
 
   it('retries its own unverified local teardown using the original control operation', async () => {
     const target = limited();
