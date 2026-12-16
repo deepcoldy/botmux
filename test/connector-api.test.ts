@@ -243,7 +243,9 @@ describe('connector-api write routes', () => {
       .toEqual({ ...fixedTarget, workingDirRoot: root });
     expect((await json(await save(url, 'PUT', { name: 'Patrol dispatch' }))).connector.target.workingDirRoot).toBe(root);
     expect((await json(await save(url, 'PUT', { target: fixedTarget }))).connector.target.workingDirRoot).toBe(root);
-    for (const invalid of ['relative/dir', join(root, 'missing'), 7]) {
+    // `src` exists relative to the test cwd, so this case specifically proves
+    // the absolute-path contract rather than rejection by realpath failure.
+    for (const invalid of ['relative/dir', 'src', join(root, 'missing'), 7]) {
       const res = await save(url, 'PUT', { target: { workingDirRoot: invalid } });
       expect(res.status).toBe(400);
       expect((await json(res)).error).toBe('working_dir_root_invalid');

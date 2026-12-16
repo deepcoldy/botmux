@@ -613,7 +613,7 @@ import {
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
 } from './trigger-session.js';
-import { validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER, type TriggerResponse } from '../services/trigger-types.js';
+import { validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER, type DeferredWebhookWorkingDir, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
   readHeadlessSession,
@@ -13387,14 +13387,29 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'webhook-agent' | 'webhook-user-agent'): Promise<void> {
+function parseDeferredWebhookWorkingDir(raw: unknown): DeferredWebhookWorkingDir | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid webhook working-directory authority');
+  const value = raw as Record<string, unknown>;
+  if (value.deferred !== true || (value.root !== undefined && (typeof value.root !== 'string' || !value.root.trim()))) {
+    throw new Error('invalid webhook working-directory authority');
+  }
+  return {
+    deferred: true,
+    ...(value.root !== undefined ? { root: value.root as string } : {}),
+    ...(Object.hasOwn(value, 'candidate') ? { candidate: value.candidate } : {}),
+  };
+}
+
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'webhook-agent' | 'webhook-user-agent' | 'webhook-working-dir'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
   const webhookUser = endpoint === 'webhook-user' || endpoint === 'webhook-user-agent';
-  const connectorAgentEndpoint = endpoint === 'webhook-agent' || endpoint === 'webhook-user-agent';
+  const connectorAgentRoute = endpoint === 'webhook-agent' || endpoint === 'webhook-user-agent';
+  const webhookWorkingDirEndpoint = endpoint === 'webhook-working-dir';
   const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
-  if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
+  if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentRoute || webhookWorkingDirEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
   const webhookWorkingDir = isTrustedHostIpcRequest(req) && req.headers[WEBHOOK_WORKING_DIR_HEADER] === '1';
@@ -13418,16 +13433,40 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
   let connectorAgent: ConnectorAgent | undefined;
-  if (connectorAgentEndpoint) {
+  let deferredWebhookWorkingDir: DeferredWebhookWorkingDir | undefined;
+  let agentInput: unknown;
+  let hasAgentInput = false;
+  if (webhookWorkingDirEndpoint) {
+    try {
+      if (!body || typeof body !== 'object' || !('trigger' in body)) throw new Error('webhook trigger required');
+      deferredWebhookWorkingDir = parseDeferredWebhookWorkingDir('webhookWorkingDir' in body ? body.webhookWorkingDir : undefined);
+      if ('agent' in body) {
+        hasAgentInput = true;
+        agentInput = body.agent;
+      }
+      body = body.trigger;
+    } catch (error) {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
+    }
+  } else if (connectorAgentRoute) {
     try {
       if (!body || typeof body !== 'object' || !('agent' in body) || !('trigger' in body)) throw new Error('configured webhook agent required');
-      const agent = body.agent;
-      const kind = agent && typeof agent === 'object' && 'kind' in agent ? agent.kind : undefined;
-      if (kind === 'template-replay-only') connectorAgent = { kind };
-      else if (kind === 'explicit-template') connectorAgent = { kind, ...parseAlias(agent) };
-      else connectorAgent = parseEntryAgent(agent);
-      if (!connectorAgent) throw new Error('configured webhook agent required');
+      deferredWebhookWorkingDir = parseDeferredWebhookWorkingDir('webhookWorkingDir' in body ? body.webhookWorkingDir : undefined);
+      hasAgentInput = true;
+      agentInput = body.agent;
       body = body.trigger;
+    } catch (error) {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
+    }
+  }
+  const connectorAgentEndpoint = connectorAgentRoute || hasAgentInput;
+  if (hasAgentInput) {
+    try {
+      const kind = agentInput && typeof agentInput === 'object' && 'kind' in agentInput ? agentInput.kind : undefined;
+      if (kind === 'template-replay-only') connectorAgent = { kind };
+      else if (kind === 'explicit-template') connectorAgent = { kind, ...parseAlias(agentInput) };
+      else connectorAgent = parseEntryAgent(agentInput);
+      if (!connectorAgent) throw new Error('configured webhook agent required');
     } catch (error) {
       return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
     }
@@ -13449,7 +13488,13 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   // Host-only fields live on a distinct route so mixed-version fleets fail
   // closed in BOTH directions: an old daemon returns 404 for /api/trigger/host,
   // while an old Dashboard forwarding to this ordinary route gets 403 here.
-  if (valid.request.options?.workingDir !== undefined && !hostFieldsEndpoint && !webhookWorkingDir) {
+  // Verified-user routes already admit runAs, so a directory still requires
+  // the explicit webhook marker rather than inheriting that host authority.
+  if (deferredWebhookWorkingDir && !webhookWorkingDir) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'working_dir_not_allowed' });
+  }
+  const workingDirAllowed = webhookWorkingDir || (hostFieldsEndpoint && !webhookUser);
+  if (valid.request.options?.workingDir !== undefined && !workingDirAllowed) {
     return jsonRes(res, 403, { ok: false, errorCode: 'working_dir_not_allowed' });
   }
   if (valid.request.runAs !== undefined && !hostFieldsEndpoint) {
@@ -13491,7 +13536,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       verifiedUserWebhook: webhookUser,
       webhookChatScope,
       connectorAgent,
-      webhookWorkingDir,
+      webhookWorkingDir: deferredWebhookWorkingDir ?? webhookWorkingDir,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => webhookUser && webhookChatScope !== undefined
@@ -13532,6 +13577,7 @@ const unboundTriggerResponse = { ok: false, errorCode: 'bot_not_found', error: '
 ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'ordinary'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-working-dir', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-working-dir'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-template', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-agent'), unboundTriggerResponse));

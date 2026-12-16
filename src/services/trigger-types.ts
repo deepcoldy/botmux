@@ -34,6 +34,19 @@ export const LARK_UNION_ID_PATTERN = /^on_[A-Za-z0-9_-]{1,128}$/;
  *  runs in another directory is refused. */
 export const WEBHOOK_WORKING_DIR_HEADER = 'x-botmux-daemon-webhook-working-dir';
 
+export interface DeferredWebhookWorkingDir {
+  deferred: true;
+  /** Current connector root; absent preserves the no-root/event-data behavior on a lease miss. */
+  root?: string;
+  /** Out-of-band raw value for a pre-root lease whose options must stay legacy-shaped. */
+  candidate?: unknown;
+}
+
+/** Trusted Dashboard→daemon directory authority. `true` means the edge already
+ * resolved the directory; the object form asks the daemon to validate the raw
+ * absolute candidate only after its durable idempotency lookup. */
+export type WebhookWorkingDirAuthority = boolean | DeferredWebhookWorkingDir;
+
 export interface TriggerRequest {
   actor?: 'owner';
   /** With `actor: "owner"` only: the caller's tenant-stable `union_id`. The

@@ -162,6 +162,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
     allowOwnerActor: input.allowOwnerActor,
     ...(input.webhookUser ? { webhookUser: input.webhookUser } : {}),
     ...(input.connectorAgent !== undefined ? { connectorAgent: input.connectorAgent } : {}),
+    ...(input.webhookWorkingDir === true ? { webhookWorkingDir: true } : {}),
     ...(input.logContext ? { logContext: input.logContext } : {}),
   });
 

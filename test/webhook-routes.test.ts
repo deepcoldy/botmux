@@ -1,6 +1,6 @@
 import { createHash, createHmac, createPrivateKey, sign as signEd25519 } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1357,25 +1357,155 @@ describe('webhook working directory', () => {
     expect((await post(true, body, 'workdirInsideRoot00001')).status).toBe(200);
     expect((await post(false, body, '')).status).toBe(200);
     const [person, plain] = sent(dispatch);
-    expect([person!.path, plain!.path]).toEqual(['/api/trigger/webhook-user', '/api/trigger/host']);
+    expect([person!.path, plain!.path]).toEqual(['/api/trigger/webhook-user', '/api/trigger/webhook-working-dir']);
     for (const call of [person!, plain!]) {
-      expect(call.body.options.workingDir).toBe(realpathSync(inside));
+      const trigger = call.body.trigger ?? call.body;
+      expect(trigger.options.workingDir).toBe(realpathSync(inside));
       expect(call.headers[WEBHOOK_WORKING_DIR_HEADER]).toBe('1');
     }
     expect(person!.body.runAs).toBe('person@example.com');
-    expect(plain!.body.runAs).toBeUndefined();
+    expect(plain!.body.trigger.runAs).toBeUndefined();
     const { validateTriggerRequest } = await import('../src/services/trigger-types.js');
     expect(validateTriggerRequest(person!.body, true).ok).toBe(true);
   });
 
   it.each([true, false])('rejects a directory outside the root, a relative path, or a missing directory (person: %s)', async person => {
     const dispatch = await setup(root);
-    for (const [index, workingDir] of [outside, join(root, '..'), 'wt-patrol-1', join(root, 'missing'), 42].entries()) {
-      const res = await post(person, { prompt: 'patrol', workingDir }, `workdirRejected0000${index}`.padEnd(22, '0'));
-      expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ errorCode: 'bad_request' });
+    const previousCwd = process.cwd();
+    process.chdir(root);
+    try {
+      // `wt-patrol-1` really exists below the cwd: only the absolute-path
+      // contract may reject it, not a realpath failure for a missing fixture.
+      for (const [index, workingDir] of [outside, join(root, '..'), 'wt-patrol-1', join(root, 'missing'), 42].entries()) {
+        const res = await post(person, { prompt: 'patrol', workingDir }, `workdirRejected0000${index}`.padEnd(22, '0'));
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ errorCode: 'bad_request' });
+      }
+    } finally {
+      process.chdir(previousCwd);
     }
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps a durable candidate raw and sends deferred root authority outside the retry hash', async () => {
+    const dispatch = await setup(root);
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1', workingDirRoot: root } });
+    const response = await fetch(`${baseUrl}/webhook/${connector.id}/tok_plain_value?durable=1&async=1&idempotencyKey=workdir-durable`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'patrol', workingDir: inside }),
+    });
+    expect(response.status).toBe(200);
+    const [call] = sent(dispatch);
+    expect(call!.path).toBe('/api/trigger/webhook-working-dir');
+    expect(call!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBe('1');
+    expect(call!.body).toMatchObject({
+      trigger: { options: { workingDir: inside, idempotencyKey: expect.stringMatching(/^whapi:/) } },
+      webhookWorkingDir: { deferred: true, root },
+    });
+  });
+
+  it('preserves legacy event data on a no-root durable first dispatch', async () => {
+    const dispatch = await setup();
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1' } });
+    const response = await fetch(`${baseUrl}/webhook/${connector.id}/tok_plain_value?durable=1&async=1&idempotencyKey=workdir-no-root-first`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'patrol', workingDir: inside }),
+    });
+    expect(response.status).toBe(200);
+    const [call] = sent(dispatch);
+    expect(call!.path).toBe('/api/trigger');
+    expect(call!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBeUndefined();
+    expect(call!.body.options.workingDir).toBeUndefined();
+    expect(call!.body.envelope.payload.workingDir).toBe(inside);
+  });
+
+  it('rechecks a no-root durable conflict once with deferred authority for a cleared-root lease', async () => {
+    const dispatch = await setup();
+    dispatch
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, errorCode: 'idempotency_conflict' }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, idempotent: true, triggerId: 'trg_original', action: 'queued' })));
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1' } });
+    const response = await fetch(`${baseUrl}/webhook/${connector.id}/tok_plain_value?durable=1&async=1&idempotencyKey=workdir-cleared-root`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'patrol', workingDir: inside }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ idempotent: true, triggerId: 'trg_original' });
+    const [ordinary, replay] = sent(dispatch);
+    expect(ordinary!.path).toBe('/api/trigger');
+    expect(ordinary!.body.options.workingDir).toBeUndefined();
+    expect(ordinary!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBeUndefined();
+    expect(replay!.path).toBe('/api/trigger/webhook-working-dir');
+    expect(replay!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBe('1');
+    expect(replay!.body).toMatchObject({
+      trigger: { options: { workingDir: inside, idempotencyKey: ordinary!.body.options.idempotencyKey } },
+      webhookWorkingDir: { deferred: true },
+    });
+  });
+
+  it.each([true, false])('rechecks a root-configured durable conflict once without the directory for a pre-root lease (absolute: %s)', async absolute => {
+    const candidate = absolute ? inside : 'relative/project';
+    const dispatch = await setup(root);
+    dispatch
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: false, errorCode: 'idempotency_conflict' }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, idempotent: true, triggerId: 'trg_pre_root', action: 'queued' })));
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1', workingDirRoot: root } });
+    const response = await fetch(`${baseUrl}/webhook/${connector.id}/tok_plain_value?durable=1&async=1&idempotencyKey=workdir-added-root`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'patrol', workingDir: candidate }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ idempotent: true, triggerId: 'trg_pre_root' });
+    const [deferred, legacy] = sent(dispatch);
+    expect(deferred!.path).toBe('/api/trigger/webhook-working-dir');
+    expect(deferred!.body.trigger.options.workingDir).toBe(candidate);
+    expect(deferred!.body.webhookWorkingDir).toEqual({ deferred: true, root });
+    expect(legacy!.path).toBe('/api/trigger');
+    expect(legacy!.body.options.workingDir).toBeUndefined();
+    expect(legacy!.body.options.idempotencyKey).toBe(deferred!.body.trigger.options.idempotencyKey);
+    expect(legacy!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBeUndefined();
+  });
+
+  it('carries a non-string durable candidate out of band with Agent config on the versioned route', async () => {
+    const dispatch = await setup(root);
+    dispatch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, idempotent: true, triggerId: 'trg_pre_root_value' })));
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    const agent = { kind: 'cli' as const, selectionKey: 'codex' };
+    upsertConnector({ ...connector, target: { mode: 'dynamic', kind: 'turn', botId: 'app1', workingDirRoot: root, agent } });
+    const response = await fetch(`${baseUrl}/webhook/${connector.id}/tok_plain_value?durable=1&async=1&idempotencyKey=workdir-non-string-agent`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'patrol', workingDir: 42 }),
+    });
+    expect(response.status).toBe(200);
+    const [call] = sent(dispatch);
+    expect(call!.path).toBe('/api/trigger/webhook-working-dir');
+    expect(call!.headers[WEBHOOK_WORKING_DIR_HEADER]).toBe('1');
+    expect(call!.body).toMatchObject({
+      trigger: { options: { idempotencyKey: expect.stringMatching(/^whapi:/) } },
+      agent,
+      webhookWorkingDir: { deferred: true, root, candidate: 42 },
+    });
+    expect(call!.body.trigger.options.workingDir).toBeUndefined();
+  });
+
+  it('returns the recorded duplicate verdict after the selected directory is removed', async () => {
+    const dispatch = await setup(root);
+    const raw = JSON.stringify({ prompt: 'patrol', workingDir: inside });
+    const headers = { ...fixture.headers, 'idempotency-key': 'workdir-removed-retry' };
+    const retry = () => fetch(baseUrl + fixture.target, { method: 'POST', headers, body: raw });
+    const first = await retry();
+    expect(first.status).toBe(200);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    rmSync(inside, { recursive: true });
+    const duplicate = await retry();
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toMatchObject({ action: 'ignored', idempotency: { action: 'duplicate' } });
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it.each([true, false])('keeps workingDir as event data when the connector has no root (person: %s)', async person => {
@@ -1408,7 +1538,7 @@ describe('webhook working directory', () => {
     }
     expect((await postWebhook(newGroup.id, 'nonce_workdir', payload)).status).toBe(200);
     const calls = sent(dispatch);
-    expect(calls.map(call => call.path)).toEqual(['/api/trigger/webhook-agent', '/api/trigger/webhook-agent', '/api/trigger/host']);
+    expect(calls.map(call => call.path)).toEqual(['/api/trigger/webhook-agent', '/api/trigger/webhook-agent', '/api/trigger/webhook-working-dir']);
     for (const call of calls) {
       expect((call.body.trigger ?? call.body).options.workingDir).toBe(realpathSync(inside));
       expect(call.headers[WEBHOOK_WORKING_DIR_HEADER]).toBe('1');

@@ -7,7 +7,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { resolveNativeGatewayWorkingDirectory } from '../core/working-dir.js';
 import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
 import { getWebhookSecret } from '../services/webhook-key.js';
-import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
+import type { DeferredWebhookWorkingDir, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
 import { hasTriggerIdentityClaim } from '../services/trigger-types.js';
 import { isPlatformTunnelPeer } from '../platform/tunnel-peers.js';
 import { userWebhookPrefix, webhookAssertionHeader, webhookCredentialProofHeader, webhookChatScopeHeader, type VerifiedWebhookUser, verifyWebhookUserProof } from '../platform/webhook-user.js';
@@ -779,18 +779,9 @@ async function handleWebhookRouteImpl(
   }
   const workingDirRoot = connector.target.workingDirRoot;
   const requestedWorkingDir = payloadWorkingDir(parsed.payload);
+  const durableAsync = url.searchParams.get('durable') === '1';
   let workingDir: string | undefined;
-  if (workingDirRoot && requestedWorkingDir !== undefined) {
-    if (typeof requestedWorkingDir !== 'string' || !isAbsolute(requestedWorkingDir)) {
-      fail(400, 'bad_request', 'workingDir must be an absolute path');
-      return true;
-    }
-    workingDir = resolveNativeGatewayWorkingDirectory(workingDirRoot, requestedWorkingDir);
-    if (!workingDir) {
-      fail(400, 'bad_request', 'workingDir must be an existing directory inside the connector workingDirRoot');
-      return true;
-    }
-  }
+  let deferredWebhookWorkingDir: DeferredWebhookWorkingDir | undefined;
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──
   // Ordering matters in three ways:
@@ -811,7 +802,6 @@ async function handleWebhookRouteImpl(
     : idempotencyKeyOf(req, url, parsed.payload, connector);
   // Opt-in service contract: a fresh virtual async turn uses the daemon's
   // durable at-most-once lease, not the legacy process-local webhook window.
-  const durableAsync = url.searchParams.get('durable') === '1';
   if (durableAsync && (connector.verify.type !== 'token'
     || connector.target.kind !== 'turn' || connector.target.mode !== 'dynamic'
     || !responseOptions.asyncReturnSessionId || responseOptions.waitForFinalOutput || responseOptions.dryRun
@@ -937,6 +927,34 @@ async function handleWebhookRouteImpl(
     }
   }
 
+  // A recorded duplicate must not start failing just because its worktree was
+  // cleaned up. Ordinary requests resolve only after the idempotency gate;
+  // durable requests keep the raw absolute candidate stable for requestHash and
+  // let the daemon resolve it after its own lease lookup.
+  if (workingDirRoot && requestedWorkingDir !== undefined) {
+    if (durableAsync) {
+      if (typeof requestedWorkingDir === 'string') {
+        workingDir = requestedWorkingDir;
+        deferredWebhookWorkingDir = { deferred: true, root: workingDirRoot };
+      } else {
+        // A pre-root lease cannot contain this value in options without making
+        // validation reject it before the lookup. Keep the legacy trigger shape
+        // and carry the candidate as trusted out-of-band authority instead.
+        deferredWebhookWorkingDir = { deferred: true, root: workingDirRoot, candidate: requestedWorkingDir };
+      }
+    } else {
+      if (typeof requestedWorkingDir !== 'string' || !isAbsolute(requestedWorkingDir)) {
+        fail(400, 'bad_request', 'workingDir must be an absolute path');
+        return true;
+      }
+      workingDir = resolveNativeGatewayWorkingDirectory(workingDirRoot, requestedWorkingDir);
+      if (!workingDir) {
+        fail(400, 'bad_request', 'workingDir must be an existing directory inside the connector workingDirRoot');
+        return true;
+      }
+    }
+  }
+
   let connectorAgent: ConnectorAgent | undefined = connector.target.agent;
   if (connector.target.agentAliases?.length) {
     const alias = getJsonPathValue(parsed.payload, connector.target.agentAliasPath ?? 'botmux.agent');
@@ -973,10 +991,32 @@ async function handleWebhookRouteImpl(
     try {
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
-      const webhookWorkingDir = workingDir !== undefined;
-      const result = deps.peerRouter && !durableKey
-        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, webhookWorkingDir, logContext: auditMeta() })
-        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent, webhookWorkingDir);
+      let result = deps.peerRouter && !durableKey
+        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, webhookWorkingDir: workingDir !== undefined, logContext: auditMeta() })
+        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent, deferredWebhookWorkingDir ?? (workingDir !== undefined));
+      // A durable first dispatch without a root preserves legacy event data.
+      // Only a proven pre-dispatch hash conflict may trigger one alternate-shape
+      // lease lookup for a later root addition/removal; different bodies remain
+      // conflicts and no 404/error fallback can silently drop the new feature.
+      if (durableAsync && result.body.errorCode === 'idempotency_conflict') {
+        if (!workingDirRoot && typeof requestedWorkingDir === 'string' && isAbsolute(requestedWorkingDir)) {
+          const replayTrigger: TriggerRequest = {
+            ...trigger,
+            options: { ...trigger.options, workingDir: requestedWorkingDir },
+          };
+          result = await dispatchTriggerRequest(
+            replayTrigger, deps, auditMeta(), webhookUser, connectorAgent, { deferred: true },
+          );
+        } else if (workingDirRoot && deferredWebhookWorkingDir && workingDir !== undefined) {
+          // Symmetric case: the lease predates the root setting, so its hash
+          // has no options.workingDir. Only a proven pre-dispatch conflict may
+          // trigger this legacy-shape lookup; never fall back on a 404/error.
+          const { workingDir: _omitWorkingDir, ...legacyOptions } = trigger.options ?? {};
+          result = await dispatchTriggerRequest(
+            { ...trigger, options: legacyOptions }, deps, auditMeta(), webhookUser, connectorAgent,
+          );
+        }
+      }
       if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
         await settleIdempotency(
