@@ -35,6 +35,7 @@ import { BOT_ONBOARDING_COMPLETED_EVENT, BotOnboardingCreateButton, BotOnboardin
 import { normalizeRevertDirectLocation } from './revert-direct-model.js';
 import { startWecomRosterSync, type WecomRosterSync } from './wecom-roster-sync.js';
 import { startDingtalkRosterSync } from './dingtalk-roster-sync.js';
+import { startPluginDashboardSummarySync, type PluginDashboardSummarySync } from './plugin-dashboard-summaries.js';
 import { requestOpenCreateSession } from './create-session-entry.js';
 import { InfoTip } from './dashboard-components.js';
 import { PLUGIN_PINS_CHANGED_EVENT } from './plugin-events.js';
@@ -173,6 +174,7 @@ const AUTH_REPROBE_MS = 10_000;
 /** 企业微信名册同步；每次探明登录态之后告诉它一声（身份降级时清掉企业微信行）。 */
 let wecomRoster: WecomRosterSync | null = null;
 let dingtalkRoster: ReturnType<typeof startDingtalkRosterSync> | null = null;
+let pluginSummaryRoster: PluginDashboardSummarySync | null = null;
 let publicReadOnly = false;
 let activeHash = location.hash || '#/';
 let ownerAvatar: OwnerAvatar | null = null;
@@ -1791,6 +1793,7 @@ async function loadAuthState(): Promise<void> {
   } catch { /* keep defaults */ }
   dingtalkRoster?.onAuthStateLoaded();
   wecomRoster?.onAuthStateLoaded();
+  pluginSummaryRoster?.onAuthStateLoaded();
   await capabilitiesProbe;
 }
 
@@ -2067,6 +2070,12 @@ void (async () => {
   wecomRoster = roster;
   const dingRoster = startDingtalkRosterSync({ canRead: () => ui.authed && ui.hostTerminal, onUpdate: renderShell });
   dingtalkRoster = dingRoster;
+  // Plugin summaries and their provider roster belong to the SPA, not Overview:
+  // deep links and route changes must retain the same deployment capabilities.
+  pluginSummaryRoster = startPluginDashboardSummarySync({
+    canRead: () => ui.authed && ui.hostTerminal,
+    hidden: () => document.hidden,
+  });
   // Mount the selected page immediately. Its shell/skeleton and independent
   // Bot configuration reads must not wait for global session/schedule data.
   await runDashboardStartup({

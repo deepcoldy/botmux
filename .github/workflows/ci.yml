@@ -232,6 +232,8 @@ jobs:
         run: bun run build
       - if: steps.binary-gate.outputs.docs_only != 'true'
         run: bun run workflow-core:test
+      - if: steps.binary-gate.outputs.docs_only != 'true'
+        run: bun run native-gateway-sdk:test
       - name: Record build success
         id: status
         run: echo "result=success" >> "$GITHUB_OUTPUT"
