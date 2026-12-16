@@ -180,7 +180,7 @@ import {
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
-  isolationPanePolicyDigest,
+  isolationPanePolicyDigestSet,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
 import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
@@ -4072,7 +4072,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   resolvedBin: string;
   canonicalPolicyPath: (p: string | undefined) => string;
   cliCredentialSource?: CompiledWikiCliCredentialSource;
-}): string {
+}): { current: string; additional: readonly string[] } {
   const wikiReadonlyRoots = typeof resolveWorkerDarwinWikiReadonlyRoots === 'function'
     ? resolveWorkerDarwinWikiReadonlyRoots(
         opts.cfg,
@@ -4081,7 +4081,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
         opts.cliCredentialSource,
       )
     : (opts.pluginGenerationPrepared === true ? (opts.cfg.wikiReadonlyRoots ?? []) : []);
-  return isolationPanePolicyDigest({
+  return isolationPanePolicyDigestSet({
     readIsolation: opts.readIsolation,
     writeSandbox: opts.writeSandbox,
     scratchSandbox: opts.scratchSandbox,
@@ -48158,7 +48158,7 @@ async function spawnCliBody(
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
-  const darwinIsolationPolicyDigest = process.platform === 'darwin'
+  const darwinIsolationPolicyDigestSet = process.platform === 'darwin'
     ? (typeof buildWorkerDarwinIsolationPolicyDigest === 'function'
       ? buildWorkerDarwinIsolationPolicyDigest({
           cfg,
@@ -48178,7 +48178,7 @@ async function spawnCliBody(
           canonicalPolicyPath,
           cliCredentialSource: cliAdapter,
         })
-      : isolationPanePolicyDigest({
+      : isolationPanePolicyDigestSet({
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
           scratchSandbox: scratchRequested,
@@ -48206,6 +48206,8 @@ async function spawnCliBody(
           ),
         }))
     : undefined;
+  const darwinIsolationPolicyDigest = darwinIsolationPolicyDigestSet?.current;
+  const darwinIsolationAdditionalPolicyDigests = darwinIsolationPolicyDigestSet?.additional ?? [];
   const managedOriginChannelRequired = willReadIsolate
     || credentialOnlySeatbelt
     || credentialOnlyBwrap
@@ -48841,6 +48843,9 @@ async function spawnCliBody(
           writeSandbox: willWriteSandbox,
           requireOriginChannel: true,
           policyDigest: managedOriginChannelPolicyDigest,
+          ...(darwinIsolationAdditionalPolicyDigests.length > 0
+            ? { additionalPolicyDigests: darwinIsolationAdditionalPolicyDigests }
+            : {}),
         } : {}),
       });
     // Every Linux bwrap pane (oncall / scratch file sandbox, credential-only)

@@ -1226,6 +1226,24 @@ export function isolationPanePolicyDigest(input: IsolationPanePolicyInput): stri
   })).digest('hex');
 }
 
+/** Current digest plus exact historical values safe to accept for this input.
+ * #5410 briefly stamped scratch with the oncall plugin contract even though
+ * scratch never consumed that mount. Keep new scratch markers on the original
+ * digest while accepting that one released generation; oncall gets no alias. */
+export function isolationPanePolicyDigestSet(input: IsolationPanePolicyInput): {
+  current: string;
+  additional: readonly string[];
+} {
+  const current = isolationPanePolicyDigest(input);
+  if (input.writeSandbox && input.scratchSandbox && (input.cliId === 'traex' || input.cliId === 'coco')) {
+    return {
+      current,
+      additional: [isolationPanePolicyDigest({ ...input, scratchSandbox: false })],
+    };
+  }
+  return { current, additional: [] };
+}
+
 export function isolationPaneMarkerContent(
   bootId: string,
   capabilities: readonly IsolationCapability[],
@@ -1393,6 +1411,9 @@ export function isolatedPaneReattachSafe(
     requireOriginChannel?: boolean;
     larkHosted?: boolean;
     policyDigest?: string;
+    /** Exact historical digests accepted only for this explicitly supplied
+     * compatibility case (currently #5410-era traex/coco scratch). */
+    additionalPolicyDigests?: readonly string[];
   } = [],
 ): boolean {
   try {
@@ -1433,6 +1454,7 @@ export function isolatedPaneReattachSafe(
           requireOriginChannel?: boolean;
           larkHosted?: boolean;
           policyDigest?: string;
+          additionalPolicyDigests?: readonly string[];
         };
     const requiredCapabilities: readonly IsolationCapability[] = expectedPolicy
       ? expectedPolicy.requiredCapabilities
@@ -1447,7 +1469,9 @@ export function isolatedPaneReattachSafe(
     if (expectedPolicy.writeSandbox !== undefined
       && parsed.writeSandbox !== expectedPolicy.writeSandbox) return false;
     if (expectedPolicy.policyDigest !== undefined
-      && parsed.policyDigest !== expectedPolicy.policyDigest) return false;
+      && parsed.policyDigest !== expectedPolicy.policyDigest
+      && !(typeof parsed.policyDigest === 'string'
+        && expectedPolicy.additionalPolicyDigests?.includes(parsed.policyDigest))) return false;
     if (expectedPolicy.larkHosted !== undefined
       && parsed.larkHosted !== expectedPolicy.larkHosted) return false;
     return !expectedPolicy.requireOriginChannel

@@ -23,6 +23,7 @@ import {
   isolationPaneMarkerContent,
   ISOLATION_PANE_MARKER_VERSION,
   isolationPanePolicyDigest,
+  isolationPanePolicyDigestSet,
   botHomePath,
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
@@ -691,9 +692,10 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
     // consumes sandboxReadonlyPaths. Its pre-change digest and live pane must
     // remain valid instead of paying an oncall-only cold-spawn migration.
     for (const cliId of ['traex', 'coco']) {
-      const scratchDigest = isolationPanePolicyDigest({
+      const scratchDigestSet = isolationPanePolicyDigestSet({
         readIsolation: true, writeSandbox: true, scratchSandbox: true, cliId,
       });
+      const scratchDigest = scratchDigestSet.current;
       expect(scratchDigest, `${cliId} scratch digest`).toBe(legacyDarwinPolicyDigest(cliId, true));
       const oldScratchMarker = JSON.stringify({
         version: 27,
@@ -718,6 +720,33 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
         ...base, appliedIsolationCapabilities: CAPS_ON,
         isolationMarkerPresent: true, isolationMarkerReattachSafe: scratchReattachSafe,
       }), `${cliId} scratch migration`).toEqual({ action: 'reattach' });
+
+      // #5410 itself briefly stamped scratch with the oncall contract. Those
+      // live panes must also survive this follow-up; only the oncall path is
+      // allowed to require the new mount contract exclusively.
+      const expectedReleased5410ScratchDigest = isolationPanePolicyDigest({
+        readIsolation: true, writeSandbox: true, cliId,
+      });
+      expect(scratchDigestSet.additional).toEqual([expectedReleased5410ScratchDigest]);
+      const released5410ScratchDigest = scratchDigestSet.additional[0]!;
+      const released5410ScratchMarker = JSON.stringify({
+        ...JSON.parse(oldScratchMarker),
+        policyDigest: released5410ScratchDigest,
+      });
+      const released5410ScratchSafe = isolatedPaneReattachSafe(released5410ScratchMarker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: scratchDigest,
+        additionalPolicyDigests: [released5410ScratchDigest],
+      });
+      expect(released5410ScratchSafe, `${cliId} #5410 scratch marker`).toBe(true);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: released5410ScratchSafe,
+      }), `${cliId} #5410 scratch migration`).toEqual({ action: 'reattach' });
     }
   });
 
