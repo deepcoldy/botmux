@@ -415,6 +415,58 @@ describe('superagent card markdown rendering', () => {
     expect(out4).not.toMatch(/\*\*literal-code\*\*/);
   });
 
+  it('truncateMarkdown 已闭合围栏及其后长正文都保留，不被误判成未闭合而回退（R4 P2-1）', () => {
+    const md = new MarkdownIt();
+    const suffixIsParagraph = (s: string): boolean => {
+      const tokens = md.parse(s, {});
+      for (let i = tokens.length - 1; i >= 0; i -= 1) {
+        if (tokens[i]!.type === 'inline') return tokens[i]!.content === '…';
+      }
+      return false;
+    };
+    const input = 'intro\n\n```ts\ncode1\ncode2\n```\n\n' + 'x'.repeat(200);
+    const out = truncateMarkdown(input, 120);
+    expect(out.length).toBeLessThanOrEqual(120);
+    expect(out).toContain('intro');
+    expect(out).toContain('code1');
+    expect(out).toContain('code2');
+    expect(out).toMatch(/x{5,}/);
+    expect(suffixIsParagraph(out)).toBe(true);
+  });
+
+  it('truncateMarkdown 源文代码块里本来就有的省略号不会触发误回退（R4 P2-2）', () => {
+    const md = new MarkdownIt();
+    const suffixIsParagraph = (s: string): boolean => {
+      const tokens = md.parse(s, {});
+      for (let i = tokens.length - 1; i >= 0; i -= 1) {
+        if (tokens[i]!.type === 'inline') return tokens[i]!.content === '…';
+      }
+      return false;
+    };
+    // 合法 4 空格缩进代码块，正文含源文省略号，后接长正文。
+    const indented = '    …\n\n' + 'x'.repeat(2000);
+    const out1 = truncateMarkdown(indented, 120);
+    expect(out1.length).toBeLessThanOrEqual(120);
+    expect(out1).toMatch(/x{5,}/);
+    expect(suffixIsParagraph(out1)).toBe(true);
+
+    // 未闭合围栏正文开头自带省略号：补闭合后新增后缀仍须是独立段落。
+    const fenced = '```ts\n…\n' + 'x'.repeat(200);
+    const out2 = truncateMarkdown(fenced, 100);
+    expect(out2.length).toBeLessThanOrEqual(100);
+    expect(suffixIsParagraph(out2)).toBe(true);
+  });
+
+  it('truncateMarkdown 极端长围栏标记在同步路径上有时间防护（R4 P3）', () => {
+    const input = '`'.repeat(19_999) + '\n' + 'x'.repeat(300);
+    const start = performance.now();
+    const out = truncateMarkdown(input, 20_000);
+    const elapsed = performance.now() - start;
+    expect(out.length).toBeLessThanOrEqual(20_000);
+    // 病态输入也必须快速返回，不能在 daemon 同步路径上阻塞事件循环。
+    expect(elapsed).toBeLessThan(200);
+  });
+
   it('normalizeCardMarkdown 不吞 Unicode 空白，但 trim 能判空', () => {
     // NBSP / U+3000 / VT / FF / EM SPACE / U+2028：归一化保留（不破坏排版），trim 后为空。
     const unicodeWhitespace = ['\u00a0', '\u3000', '\v', '\f', '\u2003', '\u2028'];

@@ -721,14 +721,20 @@ function lineEndOffset(text: string, index: LineIndex, line: number): number {
   return nextStart === undefined ? text.length : nextStart - 1;
 }
 
-/** 结尾省略号是否落进了代码/围栏块（截断唯一会吞掉后缀的结构问题）。 */
-function ellipsisInsideCodeBlock(src: string): boolean {
+/** 本次追加的省略号标记（后缀 `\n\n…` 的最后一个码元）。 */
+const TRUNCATE_MARK = '…';
+
+/**
+ * 本次追加的后缀是否已是独立段落。
+ * 只看解析结果里「最后一个 inline token」是否恰为 `…`，不扫描代码内容——
+ * 源文代码块里本来就有的 `…` 不应被误当成新增后缀（否则会错误回退删掉正文）。
+ */
+function appendedSuffixIsSeparateParagraph(src: string): boolean {
   const tokens = cardMarkdownParser.parse(src, {});
-  return tokens.some(
-    token => (token.type === 'fence' || token.type === 'code_block')
-      && typeof token.content === 'string'
-      && token.content.includes('…'),
-  );
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    if (tokens[i]!.type === 'inline') return tokens[i]!.content === TRUNCATE_MARK;
+  }
+  return false;
 }
 
 interface OpenFenceInfo {
@@ -736,12 +742,20 @@ interface OpenFenceInfo {
   openOffset: number;
   /** 可直接追加的闭合围栏（复制开围栏缩进与标记长度）。 */
   closeSuffix: string;
+  /** 标记长度极端（远超合法围栏），不构造巨大闭合串，直接保守丢弃该围栏。 */
+  oversized?: boolean;
 }
+
+/** 合法围栏标记通常只有 3~几十个反引号；超过此值视为病态输入，避免同步路径上的高成本处理。 */
+const MAX_SANE_FENCE_MARKER = 10_000;
 
 /**
  * 若 prefix 结尾停在一个未闭合围栏里，返回开围栏位置与一个候选闭合串。
- * 用 markdown-it 的 block token + 行映射判定，容器（列表/引用）缩进规则交给解析器，
- * 不再用手写正则猜 CommonMark 容器。
+ * 用 markdown-it 的 block token + 行映射判定，容器（列表/引用）缩进规则交给解析器。
+ *
+ * 注意 token.map = [开围栏行, 独占端行]：闭合 fence 的 map[1] 是关闭行的下一行，
+ * 因此实际最后一行下标是 map[1] - 1；单行未闭合围栏的最后一行就是开围栏行本身
+ * （其内容恰为一串标记，不能据此误判成关闭），故还要求关闭行严格晚于开围栏行。
  */
 function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
   const lineIndex = buildLineIndex(prefix);
@@ -749,12 +763,13 @@ function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
   for (let ti = tokens.length - 1; ti >= 0; ti -= 1) {
     const token = tokens[ti]!;
     if (token.type !== 'fence' || !token.map) continue;
-    const [openLine, endLine] = token.map;
-    const lastLineStart = lineIndex.starts[endLine] ?? 0;
-    const lastLineEnd = lineEndOffset(prefix, lineIndex, endLine);
-    const lastLine = prefix.slice(lastLineStart, lastLineEnd);
+    const [openLine, exclusiveEndLine] = token.map;
+    const lastLine = exclusiveEndLine - 1;
+    const lastLineStart = lineIndex.starts[lastLine] ?? 0;
+    const lastLineEnd = lineEndOffset(prefix, lineIndex, lastLine);
+    const lastLineSrc = prefix.slice(lastLineStart, lastLineEnd);
     const closeMarkerRe = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
-    const closed = endLine > openLine && closeMarkerRe.test(lastLine);
+    const closed = lastLine > openLine && closeMarkerRe.test(lastLineSrc);
     if (closed) return undefined;
     const openStart = lineIndex.starts[openLine] ?? 0;
     const openEnd = lineEndOffset(prefix, lineIndex, openLine);
@@ -763,6 +778,9 @@ function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
     if (!openMatch) return undefined;
     const indent = openMatch[1]!;
     const marker = token.markup && token.markup.length >= openMatch[2]!.length ? token.markup : openMatch[2]!;
+    if (marker.length > MAX_SANE_FENCE_MARKER) {
+      return { openOffset: openStart, closeSuffix: '', oversized: true };
+    }
     return { openOffset: openStart, closeSuffix: `\n${indent}${marker}` };
   }
   return undefined;
@@ -792,6 +810,12 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
     const head = normalized.slice(0, cut).replace(/[ \t\n]+$/, '');
     const openFence = openFenceAtEnd(head);
 
+    // 病态超长标记：不构造等长闭合串，直接回退到开围栏行之前。
+    if (openFence?.oversized) {
+      cut = surrogateAwareCut(normalized, openFence.openOffset);
+      continue;
+    }
+
     let base = head;
     if (openFence && !dropFence) {
       base = head + openFence.closeSuffix;
@@ -809,7 +833,7 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
       cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
       continue;
     }
-    if (ellipsisInsideCodeBlock(result)) {
+    if (!appendedSuffixIsSeparateParagraph(result)) {
       if (openFence) {
         cut = surrogateAwareCut(normalized, openFence.openOffset);
         dropFence = true;
