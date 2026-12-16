@@ -567,6 +567,7 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from './session-owner-reminder.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-policy.js';
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
+import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import {
   selectIdleSuspendCandidates,
   suspendSelectedIdleCandidatesAfterTurnDrain,
@@ -16013,6 +16014,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sessionOwnerReminder,
     longTaskReminder,
     sessionTag: (() => { try { return getBot(cachedLarkAppId).config.sessionTag ?? null; } catch { return null; } })(),
+    compiledWiki: (() => { try { return getBot(cachedLarkAppId).config.compiledWiki ?? null; } catch { return null; } })(),
     logicalSessionCount,
     residentSessionCount,
     dormantSessionCount,
@@ -19213,6 +19215,14 @@ ipcRoute('PUT', '/api/bot-session-tag', requireBoundBot(async (req, res) => {
   const result = await updateSessionTagConfig(cachedLarkAppId, raw);
   if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
   return jsonRes(res, 200, { ok: true, sessionTag: result.config });
+}));
+
+ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
+  const raw = await readJsonBodyOrBadJson<unknown>(req, res);
+  if (raw === BAD_JSON) return;
+  const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
+  if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
+  return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
 }));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy

@@ -26,4 +26,7 @@ export {
 
 export { lintCompiledWiki } from './linter.js';
 
-export { prepareSessionWikiPointer } from './pointer.js';
+export {
+  prepareSessionWikiPointer,
+  validateCompiledWikiHostRoot,
+} from './pointer.js';

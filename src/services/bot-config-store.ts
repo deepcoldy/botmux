@@ -661,6 +661,7 @@ async function applyConfigFieldInternal(
   precondition?: ConfigSelectionPrecondition,
 ): Promise<ApplyFieldResult> {
   if (spec.kind === 'allowedUsers') return { ok: false, reason: 'use_setBotAllowedUsers' };
+  if ((spec.configKey as string) === 'compiledWiki') return { ok: false, reason: 'compiled_wiki_dashboard_only' };
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   if (spec.configKey === 'steward') {

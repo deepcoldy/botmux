@@ -28,6 +28,12 @@ import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
@@ -145,6 +151,7 @@ interface DashboardSettings {
   executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
+  compiledWiki: CompiledWikiConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
   taskRouting: import('../../core/task-routing/model.js').TaskRoutingGlobalConfig & {
     enabled: boolean;
@@ -384,6 +391,7 @@ export function parseSettings(s: any): DashboardSettings {
       ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(s?.compiledWiki) ?? null,
     multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
@@ -1560,6 +1568,14 @@ export function SettingsBody(props: {
             onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
           />
         </SettingsBlock>
+        <SettingsBlock id="settings-compiled-wiki" title={tr('settings.sectionCompiledWiki')}>
+          <p className="settings-help">{tr('settings.compiledWikiNote')}</p>
+          <CompiledWikiSettingsRow
+            value={settings.compiledWiki}
+            disabled={dis || savingKey === 'compiledWiki'}
+            onSave={next => props.onSave('compiledWiki', { compiledWiki: next }, s => ({ ...s, compiledWiki: next }))}
+          />
+        </SettingsBlock>
       </SettingsGroup>
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
@@ -2631,6 +2647,141 @@ export function WorktreeRootRow(props: {
         >
           {tr('settings.worktreeRootSave')}
         </button>
+      </div>
+    </div>
+  );
+}
+
+export function CompiledWikiSettingsRow(props: {
+  value: CompiledWikiConfig | null;
+  disabled: boolean;
+  onSave(value: CompiledWikiConfig | null): Promise<void> | void;
+}) {
+  const tr = useT();
+  const savedRoot = props.value?.root ?? '';
+  const savedMaxLines = props.value?.maxIndexLines != null ? String(props.value.maxIndexLines) : '';
+  const savedMaxBytes = props.value?.maxIndexBytes != null ? String(props.value.maxIndexBytes) : '';
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+    setLocalError(null);
+  }, [savedRoot, savedMaxLines, savedMaxBytes]);
+
+  const submit = () => {
+    if (props.disabled) return;
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedBytes = n;
+    }
+    const next: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(next, { strictBounds: true })) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    setLocalError(null);
+    void props.onSave(next);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiRootHelp')}>{tr('settings.compiledWikiRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.root"
+          type="text"
+          value={root}
+          placeholder={tr('settings.compiledWikiRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => { setRoot(event.currentTarget.value); setLocalError(null); }}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxLinesHelp')}>{tr('settings.compiledWikiMaxLines')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexLines"
+          type="number"
+          min={1}
+          max={WIKI_L1_HARD_MAX_LINES}
+          step={1}
+          value={maxLines}
+          placeholder={String(WIKI_L1_HARD_MAX_LINES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxLines(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxBytesHelp')}>{tr('settings.compiledWikiMaxBytes')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexBytes"
+          type="number"
+          min={1024}
+          max={WIKI_L1_HARD_MAX_BYTES}
+          step={1}
+          value={maxBytes}
+          placeholder={String(WIKI_L1_HARD_MAX_BYTES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxBytes(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-compiled-wiki-hint>
+        {props.value
+          ? tr('settings.compiledWikiCurrent', { path: props.value.root })
+          : tr('settings.compiledWikiDisabled')}
+      </p>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          data-action="compiled-wiki-save"
+          disabled={props.disabled || !root.trim()}
+          onClick={submit}
+        >
+          {tr('settings.compiledWikiSave')}
+        </button>
+        {props.value ? (
+          <button
+            type="button"
+            data-action="compiled-wiki-clear"
+            disabled={props.disabled}
+            onClick={() => { setLocalError(null); void props.onSave(null); }}
+          >
+            {tr('settings.compiledWikiClear')}
+          </button>
+        ) : null}
+        {localError ? <small className="is-error" data-compiled-wiki-error>{`✗ ${localError}`}</small> : null}
       </div>
     </div>
   );

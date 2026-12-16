@@ -37,6 +37,10 @@ import {
   normalizeQoderPermissionMode,
   type QoderPermissionMode,
 } from '../services/qoder-permission-mode.js';
+import {
+  normalizeCompiledWikiConfig,
+  type CompiledWikiConfig,
+} from '../core/wiki/index.js';
 
 /** Shared parser so a malformed payload can't reach the selector half-shaped;
  *  anything invalid degrades to the registry default (`inherit`). */
@@ -87,6 +91,9 @@ export interface DashboardBotDescriptor {
   /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
    *  because the daemon oncall payload (`j`) is unavailable. */
   promptInjection?: 'none' | 'default';
+  /** Saved Compiled Wiki L1 index configuration from bots.json (private admin
+   *  Bot Defaults payload only — never emitted on summary/status projections). */
+  compiledWiki?: CompiledWikiConfig;
 }
 
 /**
@@ -196,6 +203,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
   const resolvedPromptInjection: 'none' | 'default' = j?.promptInjection === 'none' || j?.promptInjection === 'default'
     ? j.promptInjection
     : bot.promptInjection === 'none' ? 'none' : 'default';
+  const resolvedCompiledWiki: CompiledWikiConfig | null = j && Object.prototype.hasOwnProperty.call(j, 'compiledWiki')
+    ? (normalizeCompiledWikiConfig(j.compiledWiki) ?? null)
+    : (normalizeCompiledWikiConfig(bot.compiledWiki) ?? null);
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
@@ -237,6 +247,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
     promptInjection: resolvedPromptInjection,
+    compiledWiki: resolvedCompiledWiki,
   };
   if (error) return { ...base, error };
   return {
@@ -555,6 +566,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   superAgent: unknown;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
+  compiledWiki: CompiledWikiConfig | null;
   herdr: HerdrBackendConfig | null;
 } {
   return {
@@ -629,6 +641,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
     sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(rawEntry?.compiledWiki) ?? null,
     // herdr 放置块同样要在 daemon 离线时从 bots.json 带回（#4994）：否则离线恢复行
     // 会把已保存的放置配置显示成空草稿，用户再保存即覆盖。走与注册表解析同一个归一器，
     // 手改的非法键/空白在这里被裁掉；缺省或全空 → null（与在线投影的缺省形状一致）。
@@ -704,5 +717,8 @@ export function mergeBotOncallFields(d: DashboardBotDescriptor, j: Record<string
       ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
       : d.qoderPermissionMode,
     disableCliBypass: own('disableCliBypass') ? j.disableCliBypass === true : d.disableCliBypass,
+    compiledWiki: own('compiledWiki')
+      ? normalizeCompiledWikiConfig(j.compiledWiki)
+      : d.compiledWiki,
   };
 }

@@ -365,6 +365,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
   { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript'] },
+  {
+    id: 'compiled-wiki',
+    tab: 'advanced',
+    titleKey: 'botDefaults.compiledWiki',
+    fieldKeys: ['botDefaults.compiledWikiRoot', 'botDefaults.compiledWikiMaxLines', 'botDefaults.compiledWikiMaxBytes'],
+  },
   { id: 'sender-tag', tab: 'advanced', titleKey: 'botDefaults.senderTag', fieldKeys: ['botDefaults.senderTagInject', 'botDefaults.senderTagHideEmail'] },
   {
     id: 'quota-fallback',
@@ -865,6 +871,8 @@ export type BotDefaultsRow = {
   topicUnavailablePolicy?: 'legacy' | 'stop';
   replyDelivery?: 'send' | 'transcript' | null;
   promptInjection?: 'default' | 'none';
+  /** Per-bot Compiled Wiki L1 index override; null/absent = inherit machine default. */
+  compiledWiki?: import('../../core/wiki/types.js').CompiledWikiConfig | null;
   /** 当前 cliId 的缺省投递方式（doubao 缺省 transcript，其余 CLI 缺省 send）。 */
   replyDeliveryDefault?: 'send' | 'transcript';
   /** 当前 cliId 是否有转写采集通道（claude-code / 结构化转写白名单）；false 时开关禁用。 */
@@ -1079,6 +1087,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['herdr', fields(bot.herdr)],
     ['codex-app-display', bot.codexAppCleanInput || bot.codexBrowser || bot.codexBrowserAutoApproveOrigins || fields(bot.noProgressNotify)],
     ['prompt-injection', bot.promptInjection === 'none'],
+    ['compiled-wiki', !!bot.compiledWiki],
     ['reply-delivery', bot.topicUnavailablePolicy === 'stop'
       || (bot.replyDelivery != null && bot.replyDelivery !== (bot.replyDeliveryDefault ?? 'send'))],
     ['sender-tag', bot.senderTag === false || bot.senderTagHideEmail],
@@ -1480,6 +1489,19 @@ export async function fetchGlobalExecutionConcurrency(): Promise<import('../../c
     const body = await response.json().catch(() => ({}));
     const { normalizeExecutionConcurrencyConfig } = await import('../../core/execution-capacity-policy.js');
     return normalizeExecutionConcurrencyConfig(body?.settings?.executionConcurrency) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Machine-wide Compiled Wiki default from GET /api/settings; null when unset or redacted. */
+export async function fetchGlobalCompiledWiki(): Promise<import('../../core/wiki/types.js').CompiledWikiConfig | null> {
+  try {
+    const response = await fetch('/api/settings');
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    const { normalizeCompiledWikiConfig } = await import('../../core/wiki/types.js');
+    return normalizeCompiledWikiConfig(body?.settings?.compiledWiki) ?? null;
   } catch {
     return null;
   }
