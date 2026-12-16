@@ -1176,7 +1176,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
 
     const bunShardIndexes = ci.jobs['bun-test-shards'].strategy?.matrix?.shard ?? [];
-    expect(bunShardIndexes).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(bunShardIndexes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
     // Docs-only PR skips every shard completely.
     for (const shard of bunShardIndexes) {
@@ -1310,7 +1310,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(10);
     expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(20);
-    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(10);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeLessThanOrEqual(25);
   });
