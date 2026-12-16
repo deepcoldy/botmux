@@ -2,15 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
-const mocks = vi.hoisted(() => ({
-  config: { larkAppId: 'cli_follow_auth', larkAppSecret: 'secret', brand: 'feishu',
-    triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' as TriggerUserAuthCredentialSourceConfig }, ownerGroupFollow: { enabled: true } },
-  owner: 'ou_owner',
-  notify: vi.fn(async (_app: string, _owner: string, _content: string) => {}),
-  grant: vi.fn(), request: vi.fn(), localToken: vi.fn(), botList: vi.fn(),
-  localAuth: vi.fn(() => ({ authUrl: 'https://local-bot.example.test/authorize', state: 'local-state' })),
-}));
+import { mocks } from './helpers/owner-group-follow-platform-auth-mocks.js';
 vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.config }), getOwnerOpenId: () => mocks.owner, getBotClient: () => ({}) }));
 vi.mock('../src/im/lark/client.js', () => ({ sendUserMessage: mocks.notify, resolveUnionIdFromOpenId: async () => 'on_owner' }));
 vi.mock('../src/im/lark/lark-get.js', () => ({ larkGet: mocks.botList }));

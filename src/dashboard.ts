@@ -544,7 +544,7 @@ import {
   startDurablePeerEndpointHeartbeat,
 } from './services/durable-peer-endpoint.js';
 import { createPeerTriggerForwardHandler } from './services/durable-peer-forward.js';
-import { createTriggerPeerRouter } from './dashboard/trigger-peer-routing.js';
+import { createTriggerPeerRouter, type TriggerPeerRouterDeps } from './dashboard/trigger-peer-routing.js';
 import {
   createDurableDashboardSessionSync,
   type DurableDashboardSessionSync,
@@ -1303,6 +1303,8 @@ const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
       ownerId: `terminal-route-dashboard:${terminalRouteInstanceId}:${process.pid}`,
     })
   : undefined;
+const dispatchLocalTrigger: TriggerPeerRouterDeps['dispatchLocal'] = (request, logContext, webhookUser, connectorAgent, webhookWorkingDir) =>
+  dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent, webhookWorkingDir);
 const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
   && peerForwardConfig.enabled
   && peerForwardConfig.secret
@@ -1317,8 +1319,7 @@ const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
       isShuttingDown: () => dashboardShuttingDown,
       hasLocalBot: larkAppId => registry.getByAppId(larkAppId) !== undefined,
       hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
-      dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
-        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+      dispatchLocal: dispatchLocalTrigger,
       onWarn: message => logger.warn(`[peer-forward] ${message}`),
     })
   : undefined;
@@ -1329,8 +1330,7 @@ const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
   isShuttingDown: () => dashboardShuttingDown,
   isDraining: () => triggerPeerRouter ? triggerPeerRouter.isLocalDraining() : false,
   hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
-  dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
-    dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+  dispatchLocal: dispatchLocalTrigger,
   queryLocalTriggerResult: async ({ sessionId, botId, triggerId }) => {
     const owner = aggregator.ownerOf(sessionId) ?? botId;
     if (!owner) {

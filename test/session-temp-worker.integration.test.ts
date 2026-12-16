@@ -21,7 +21,10 @@ function hasCompleteJson(path: string): boolean {
     return false;
   }
 }
-async function until(check: () => boolean, logs: string[], timeout = 15000): Promise<void> {
+// Real bun worker cold-start (loading the full worker module + deps) can exceed
+// 15s on a contended GitHub-hosted runner. This budget only waits for the init
+// observation files; the assertions cover temp-dir mapping, not startup speed.
+async function until(check: () => boolean, logs: string[], timeout = 60_000): Promise<void> {
   const deadline = Date.now() + timeout;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`Timed out: ${logs.join('')}`);
@@ -113,5 +116,5 @@ setInterval(() => {}, 1000);
       }
     }
     expect(existsSync(expected)).toBe(true);
-  }, 25000);
+  }, 120_000);
 });
