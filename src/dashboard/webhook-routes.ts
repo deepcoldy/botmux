@@ -181,6 +181,13 @@ function claimNonce(connectorId: string, nonce: string, ttlSeconds: number): boo
  *  gets rejected at the edge before its duplicate can be recognised and folded. */
 const rateBucketsAdmission = new Map<string, { windowStart: number; count: number }>();
 
+export function __testOnly_resetWebhookRouteState(): void {
+  replayNonces.clear();
+  rateBuckets.clear();
+  rateBucketsAdmission.clear();
+  lastRetentionPruneAt = 0;
+}
+
 function consumeBucket(
   buckets: Map<string, { windowStart: number; count: number }>,
   key: string,

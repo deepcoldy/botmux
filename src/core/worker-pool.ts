@@ -11715,6 +11715,10 @@ export const restartCounts = new Map<string, RestartCounter>();
 /** Track which CLI adapters have had skills installed this daemon lifecycle */
 const skillsInstalledCliIds = new Set<string>();
 
+export function __testOnly_resetCliSkillInstallations(): void {
+  skillsInstalledCliIds.clear();
+}
+
 /**
  * Ensure built-in skills are installed for a given CLI. Synchronous and
  * idempotent. Two cadences:

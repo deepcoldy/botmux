@@ -10,7 +10,9 @@ import {
   resolveConnectorTriggerPresentation,
   verifyWebhookSignature,
   verifyWebhookToken,
+  __testOnly_resetWebhookRouteState,
 } from '../src/dashboard/webhook-routes.js';
+import { __testOnly_resetWebhookIdempotency } from '../src/services/webhook-idempotency.js';
 import type { ConnectorDefinition } from '../src/services/connector-store.js';
 
 let server: Server | null = null;
@@ -24,7 +26,8 @@ async function startWebhookServer(opts: {
   proxyToDaemon?: any;
   resolveMentionIdentities?: any;
 } = {}): Promise<void> {
-  vi.resetModules();
+  __testOnly_resetWebhookRouteState();
+  __testOnly_resetWebhookIdempotency();
   const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
   const { registerPlatformTunnelBridge } = await import('../src/platform/tunnel-peers.js');
   const proxyToDaemon = opts.proxyToDaemon ?? vi.fn(async () => ({
