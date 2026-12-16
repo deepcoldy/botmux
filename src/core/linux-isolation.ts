@@ -1,6 +1,6 @@
 import { getPriority } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -90,8 +90,19 @@ function isolationFilter(blockUserns: boolean): Buffer {
   return bytes;
 }
 
+export interface LinuxPinnedDirectory {
+  /** Canonical directory to open in the FINAL shell (not the worker, whose fds
+   * do not cross a persistent terminal server). */
+  source: string;
+  device: string;
+  inode: string;
+  /** Reserved launcher descriptor passed to bwrap --ro-bind-fd. */
+  fd: 6;
+}
+
 export interface LinuxIsolationLaunchOptions {
   blockUserns?: boolean;
+  pinnedDirectory?: LinuxPinnedDirectory;
 }
 
 /** Feed bwrap a private anonymous filter pipe without consuming PTY stdin.
@@ -101,6 +112,18 @@ export interface LinuxIsolationLaunchOptions {
  * bwrap must install the filter before exec; failure never runs the CLI bare.
  */
 export function linuxIsolationLaunch(bin: string, args: string[], opts?: LinuxIsolationLaunchOptions): { bin: string; args: string[] } {
+  const pin = opts?.pinnedDirectory;
+  if (pin) {
+    assertPinnedDirectory(pin);
+    return {
+      bin: '/bin/sh',
+      args: [
+        '-c', pinnedInlineLauncherScript(opts?.blockUserns), 'botmux-isolation-pinned',
+        pin.source, pin.device, pin.inode, pinnedStatBinary(),
+        bin, '--seccomp', '3', ...args,
+      ],
+    };
+  }
   return {
     bin: '/bin/sh',
     args: [
@@ -125,6 +148,29 @@ function isolationFilterOctal(blockUserns: boolean): string {
 function inlineLauncherScript(blockUserns = false): string {
   const octal = isolationFilterOctal(blockUserns);
   return `exec 4<&0 || exit; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
+}
+
+function assertPinnedDirectory(pin: LinuxPinnedDirectory): void {
+  if (!pin.source.startsWith('/') || !/^\d+$/.test(pin.device) || !/^\d+$/.test(pin.inode) || pin.fd !== 6) {
+    throw new Error('invalid pinned Linux sandbox directory');
+  }
+}
+
+function pinnedStatBinary(): string {
+  for (const candidate of ['/usr/bin/stat', '/bin/stat']) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error('pinned Linux sandbox directories require stat');
+}
+
+function pinnedInlineLauncherScript(blockUserns = false): string {
+  const octal = isolationFilterOctal(blockUserns);
+  return `exec 4<&0 || exit; exec 6<"$1" || exit; actual=$("$4" -L -c '%d:%i' /proc/self/fd/6) || exit; [ "$actual" = "$2:$3" ] || { printf '%s\n' 'botmux sandbox: pinned directory identity changed before launch' >&2; exit 1; }; shift 4; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
+}
+
+function pinnedArgsFileLauncherScript(blockUserns = false): string {
+  const octal = isolationFilterOctal(blockUserns);
+  return `exec 4<&0 || exit; exec 5<"$1" || exit; rm -f -- "$1" || exit; shift; exec 6<"$1" || exit; actual=$("$4" -L -c '%d:%i' /proc/self/fd/6) || exit; [ "$actual" = "$2:$3" ] || { printf '%s\n' 'botmux sandbox: pinned directory identity changed before launch' >&2; exit 1; }; shift 4; printf '${octal}' | { exec "$@" 3<&0 0<&4 4<&-; }`;
 }
 
 function argsFileLauncherScript(blockUserns = false): string {
@@ -161,9 +207,15 @@ export function linuxIsolationLaunchViaArgsFile(
     try { unlinkSync(argsFile); } catch { /* preserve the chmod error */ }
     throw error;
   }
+  const pin = opts?.pinnedDirectory;
+  if (pin) assertPinnedDirectory(pin);
   return {
     bin: '/bin/sh',
-    args: [
+    args: pin ? [
+      '-c', pinnedArgsFileLauncherScript(opts?.blockUserns), 'botmux-isolation-args-file-pinned',
+      argsFile, pin.source, pin.device, pin.inode, pinnedStatBinary(),
+      bin, '--seccomp', '3', '--args', '5', '--', ...command,
+    ] : [
       '-c',
       argsFileLauncherScript(opts?.blockUserns),
       'botmux-isolation-args-file',
@@ -188,6 +240,28 @@ export function linuxIsolationLaunchViaArgsFile(
  */
 export function isLinuxIsolationLauncher(commandLine: readonly string[]): boolean {
   if (commandLine[0] !== '/bin/sh' || commandLine[1] !== '-c') return false;
+  const validPin = (source: string | undefined, device: string | undefined, inode: string | undefined, stat: string | undefined) =>
+    !!source?.startsWith('/') && !!device && /^\d+$/.test(device)
+    && !!inode && /^\d+$/.test(inode) && (stat === '/usr/bin/stat' || stat === '/bin/stat');
+  if (commandLine[3] === 'botmux-isolation-pinned') {
+    return (commandLine[2] === pinnedInlineLauncherScript() || commandLine[2] === pinnedInlineLauncherScript(true))
+      && validPin(commandLine[4], commandLine[5], commandLine[6], commandLine[7])
+      && !!commandLine[8]
+      && commandLine[9] === '--seccomp'
+      && commandLine[10] === '3';
+  }
+  if (commandLine[3] === 'botmux-isolation-args-file-pinned') {
+    return (commandLine[2] === pinnedArgsFileLauncherScript() || commandLine[2] === pinnedArgsFileLauncherScript(true))
+      && !!commandLine[4]
+      && validPin(commandLine[5], commandLine[6], commandLine[7], commandLine[8])
+      && !!commandLine[9]
+      && commandLine[10] === '--seccomp'
+      && commandLine[11] === '3'
+      && commandLine[12] === '--args'
+      && commandLine[13] === '5'
+      && commandLine[14] === '--'
+      && !!commandLine[15];
+  }
   if (commandLine[3] === 'botmux-isolation') {
     return (commandLine[2] === inlineLauncherScript() || commandLine[2] === inlineLauncherScript(true))
       && !!commandLine[4]

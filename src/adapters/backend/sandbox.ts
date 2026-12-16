@@ -580,6 +580,39 @@ function canonical(p: string): string {
   try { return realpathSync(p); } catch { return p; }
 }
 
+export interface SandboxPinnedReadonlyDirectory {
+  /** Canonical source and in-sandbox destination. */
+  path: string;
+  /** Exact decimal dev/inode identity captured before canonicalization. */
+  device: string;
+  inode: string;
+}
+
+/** Validate a real directory and prove realpath still names the same object.
+ * Linux subsequently reopens this identity in the final launch shell and mounts
+ * the resulting fd, so a replacement at any later check→exec boundary fails.
+ * Darwin uses the returned canonical path directly (avoiding another realpath),
+ * but Seatbelt has no fd equivalent: replacement after this check remains a
+ * documented same-user-writer boundary. */
+export function resolveSandboxPinnedReadonlyDirectory(path: string): SandboxPinnedReadonlyDirectory | undefined {
+  let expected: import('node:fs').BigIntStats;
+  try {
+    expected = lstatSync(path, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (!expected.isDirectory()) {
+    throw new Error(`[file-sandbox] pinned read-only path is not a real directory: ${path}`);
+  }
+  const canonicalPath = realpathSync(path);
+  const observed = statSync(canonicalPath, { bigint: true });
+  if (!observed.isDirectory() || observed.dev !== expected.dev || observed.ino !== expected.ino) {
+    throw new Error(`[file-sandbox] pinned read-only directory changed during canonicalization: ${path}`);
+  }
+  return { path: canonicalPath, device: expected.dev.toString(), inode: expected.ino.toString() };
+}
+
 /** Absolute path to this build's compiled cli.js (dist/cli.js), derived from
  *  this module's own location (dist/adapters/backend/sandbox.js → ../../cli.js).
  *
@@ -1246,6 +1279,9 @@ export function prepareDirectSandbox(opts: {
   dataDir: string;
   /** Compile-ready policy (canonical + existence-filtered by the worker). */
   policy: FsPolicy;
+  /** Exact read-only directory identity to reopen in the final shell and mount
+   * with `--ro-bind-fd` instead of resolving its source path again. */
+  pinnedReadOnlyDirectory?: SandboxPinnedReadonlyDirectory;
   /** Child chdir (the canonical project working dir). */
   chdir: string;
   /** Canonical $HOME to set for the child. */
@@ -1324,7 +1360,17 @@ export function prepareDirectSandbox(opts: {
     warnedUsernsFallbackPaths.add(bwrap);
     console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
   }
-  const launch = linuxIsolationLaunch(bwrap, [], { blockUserns });
+  const launch = linuxIsolationLaunch(bwrap, [], {
+    blockUserns,
+    ...(opts.pinnedReadOnlyDirectory ? {
+      pinnedDirectory: {
+        source: opts.pinnedReadOnlyDirectory.path,
+        device: opts.pinnedReadOnlyDirectory.device,
+        inode: opts.pinnedReadOnlyDirectory.inode,
+        fd: 6 as const,
+      },
+    } : {}),
+  });
   // --seccomp and --add-seccomp-fd are mutually exclusive. Stack both trusted
   // filters using the repeatable form for this opt-in path.
   if (opts.networkPolicy) launch.args = launch.args.map(arg => arg === '--seccomp' ? '--add-seccomp-fd' : arg);
@@ -1405,6 +1451,11 @@ export function prepareDirectSandbox(opts: {
   const policy: FsPolicy = { ...opts.policy, rules: mergeFsRules(resolvedRules.map(rule => ({
     ...rule, path: executableDirectoryPath(rule.path, directoryAliases),
   }))) };
+  if (opts.pinnedReadOnlyDirectory && !policy.rules.some(rule =>
+    rule.path === opts.pinnedReadOnlyDirectory!.path && rule.access === 'readOnly')) {
+    rollbackSandboxSetup(sessionRoot, []);
+    throw new Error('[file-sandbox] pinned read-only directory lost its exact canonical policy rule');
+  }
   if (opts.bytedcliBroker) {
     policy.rules = policy.rules.filter(rule => {
       if (rule.access !== 'readOnly' || !opts.policy.protectedReadOnlyPaths?.includes(rule.path)) return true;
@@ -1439,6 +1490,9 @@ export function prepareDirectSandbox(opts: {
     emptiesDir: empties,
     filePaths,
     chdir: opts.chdir,
+    ...(opts.pinnedReadOnlyDirectory ? {
+      pinnedReadOnlyDirectory: { path: opts.pinnedReadOnlyDirectory.path, fd: 6 },
+    } : {}),
     skipPidNamespace: coreOnlyPidNamespaceDegrade({
       credentialBearingHostChannel: opts.bytedcliBroker === true || !!opts.mcpGatewaySocketPath || !!opts.localServiceBridges?.length,
     }),
@@ -1722,7 +1776,17 @@ export function prepareDirectSandbox(opts: {
   let compactLaunch: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | null = null;
   try {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
-      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, { blockUserns })
+      ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, {
+          blockUserns,
+          ...(opts.pinnedReadOnlyDirectory ? {
+            pinnedDirectory: {
+              source: opts.pinnedReadOnlyDirectory.path,
+              device: opts.pinnedReadOnlyDirectory.device,
+              inode: opts.pinnedReadOnlyDirectory.inode,
+              fd: 6 as const,
+            },
+          } : {}),
+        })
       : null;
   } catch (error) {
     rollbackSandboxSetup(sessionRoot, createdMasks);

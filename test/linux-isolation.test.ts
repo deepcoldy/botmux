@@ -150,6 +150,33 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
     }
   });
 
+  it('recognizes pinned-directory inline and args-file launchers with strict argv', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-isolation-pinned-shape-'));
+    const pin = { source: root, device: '123', inode: '456', fd: 6 as const };
+    let file: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | undefined;
+    try {
+      const inline = linuxIsolationLaunch('bwrap', ['--ro-bind-fd', '6', root, '--', 'true'], {
+        pinnedDirectory: pin,
+      });
+      file = linuxIsolationLaunchViaArgsFile('bwrap', ['--ro-bind-fd', '6', root], ['true'], root, {
+        pinnedDirectory: pin,
+      });
+      for (const launch of [inline, file]) {
+        const argv = [launch.bin, ...launch.args];
+        expect(isLinuxIsolationLauncher(argv)).toBe(true);
+        for (let index = 0; index < (launch === file ? 16 : 11); index += 1) {
+          const altered = [...argv];
+          altered[index] = index === 2 ? argv[index] + ' ' : '';
+          expect(isLinuxIsolationLauncher(altered), `index ${index}`).toBe(false);
+        }
+      }
+      expect(filterBytes(inline)).toEqual(filterBytes(file));
+    } finally {
+      file?.cleanup();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('creates the args file with mode 0600 even under a restrictive process umask', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-isolation-args-file-mode-'));
     const previousUmask = process.umask(0o777);
