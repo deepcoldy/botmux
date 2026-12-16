@@ -481,6 +481,13 @@ describe('global dashboard config', () => {
       .toThrow('durable_config_coordinator_required');
   });
 
+  it('round-trips the shared title mode and drops invalid values without resetting other settings', () => {
+    writeFileSync(globalConfigPath(), JSON.stringify({ dashboard: { sessionTitleMode: 'invalid', enableLocalCliOpen: true } }));
+    expect(readGlobalConfig().dashboard).toEqual({ enableLocalCliOpen: true });
+    mergeDashboardConfig({ sessionTitleMode: 'summary' });
+    expect(readGlobalConfig({ fresh: true }).dashboard).toEqual({ enableLocalCliOpen: true, sessionTitleMode: 'summary' });
+  });
+
   it('drops invalid dashboard.localCliOpenMode values', () => {
     writeFileSync(globalConfigPath(), JSON.stringify({
       dashboard: {

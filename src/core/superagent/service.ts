@@ -26,6 +26,7 @@ import {
   normalizeTicketId,
   parseExplicitTicketTag,
   truncateField,
+  truncateMarkdown,
   type SuperAgentCliRequest,
   type SuperAgentConfig,
   type SuperAgentDiscoverableSession,
@@ -40,6 +41,7 @@ import {
   buildSuperAgentRelayCard,
   buildSuperAgentRelayMirrorCard,
   decideSuperAgentInboundRoute,
+  fitMarkdownToCardWire,
   formatConvergedRouterPrompt,
   formatExternalInboundRouterPrompt,
   formatHandbackRouterPrompt,
@@ -51,6 +53,7 @@ import {
   type SuperAgentRouteDecision,
 } from './router.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
+import { TURN_REPLY_CARD_MAX_BYTES } from '../../im/lark/turn-reply-card-size.js';
 import { SuperAgentStore, superAgentDbPath, type SuperAgentRouterState } from './store.js';
 
 export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
@@ -1545,8 +1548,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${req.ticketId ?? '(当前子线程)'}`);
     }
 
-    const content = (req.message ?? req.summary ?? '').trim();
-    if (!content) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
+    // 必须在截断前校验原始输入：超长纯 Unicode 空白（如 20001 个 NBSP）截断后会追加省略号，
+    // 再 trim 就变成非空，从而把纯空白工单误完成。trim 覆盖 NBSP/U+3000/VT/FF 等。
+    const rawMessage = req.message ?? req.summary ?? '';
+    if (!rawMessage.trim()) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
+    // answerText 是跨通道的规范正文（external reply_text / 摘要 / 文本兜底），各恢复路径必须一致，
+    // 只做字符上限与结构归一化；飞书卡片的 30KB 字节拟合在下方单独得到 cardContent。
+    const answerText = truncateMarkdown(rawMessage, SUPERAGENT_LIMITS.maxRelayContentChars);
 
     const mappedStatus = mapRelayStatusToTicketStatus(req.status);
     if (req.status && !mappedStatus) {
@@ -1558,7 +1566,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ? db.getRelayReceipt(deps.larkAppId, relaySessionId, relayTurnId)
       : undefined;
     if (priorReceipt) {
-      completeRelayDelivery(ticket, content, priorReceipt.globalMessageId, relayTurnId, ts);
+      // 恢复路径不重发卡，但必须用与首轮完全相同的规范正文结算 external，避免半步崩溃前后 reply_text 不一致。
+      completeRelayDelivery(ticket, answerText, priorReceipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket,
@@ -1576,7 +1585,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const application = db.applyRelayForTurn(deps.larkAppId, ticket.ticketId, {
       ...(relayTurnId ? { workerTurnId: relayTurnId } : {}),
       ...(mappedStatus ? { status: mappedStatus } : {}),
-      summary: truncateField(content, SUPERAGENT_LIMITS.maxSummaryChars),
+      summary: truncateField(answerText, SUPERAGENT_LIMITS.maxSummaryChars),
       ...(resolvedThreadId && !ticket.workerThreadId ? { workerThreadId: resolvedThreadId } : {}),
       now: ts,
     });
@@ -1595,9 +1604,31 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? '⏸ 需关注'
         : '🔄 进展';
 
+    const relayUuid = relayTurnId && relaySessionId
+      ? stableSuperAgentUuid(['relay', deps.larkAppId, relaySessionId, relayTurnId])
+      : undefined;
+    // 字符上限不等于飞书 30KB 请求体预算：中文/emoji/转义会让实际请求体翻倍，
+    // 超预算会被拒并降级纯文本、重新丢失 Markdown。用真实序列化尺子把「卡片正文」压到预算内。
+    // 注意这只影响卡片展示；external reply_text 仍用完整的 answerText，保证崩溃恢复一致。
+    const cardContent = fitMarkdownToCardWire({
+      content: answerText,
+      chatId: updated.originChatId,
+      uuid: relayUuid,
+      // 留 1KB 给子话题镜像卡与主卡的页脚/标题差异及信封波动，避免镜像卡贴顶超预算。
+      maxBytes: TURN_REPLY_CARD_MAX_BYTES - 1024,
+      renderCard: (fitted) => buildSuperAgentRelayCard({
+        ticket: updated,
+        status: req.status,
+        content: fitted,
+        brand: brand(),
+        autoRelay: req.autoRelay === true,
+        stale: staleTurn,
+      }),
+    });
+
     const fallbackText = [
       `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
-      content,
+      answerText,
       '',
       `（直接**引用本消息**或发送 \`#${updated.ticketId} ...\` 可直通回该子线程）`,
     ].join('\n');
@@ -1605,14 +1636,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const cardJson = buildSuperAgentRelayCard({
       ticket: updated,
       status: req.status,
-      content,
+      content: cardContent,
       brand: brand(),
       autoRelay: req.autoRelay === true,
       stale: staleTurn,
     });
-    const relayUuid = relayTurnId && relaySessionId
-      ? stableSuperAgentUuid(['relay', deps.larkAppId, relaySessionId, relayTurnId])
-      : undefined;
     const globalMessageId = await sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
     const recordedReceipt = relayTurnId && relaySessionId
       ? db.recordRelayReceipt({
@@ -1626,7 +1654,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         })
       : undefined;
     if (recordedReceipt && !recordedReceipt.created) {
-      completeRelayDelivery(updated, content, recordedReceipt.receipt.globalMessageId, relayTurnId, ts);
+      completeRelayDelivery(updated, answerText, recordedReceipt.receipt.globalMessageId, relayTurnId, ts);
       return {
         action: 'relay',
         ticket: updated,
@@ -1641,7 +1669,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       noteExplicitCallback(deps.larkAppId, updated.ticketId, ts);
     }
     // 闭环关键：回传消息立即登记为 anchor_msg，并按精确 Worker turn 结算 external 请求。
-    completeRelayDelivery(updated, content, globalMessageId, relayTurnId, ts);
+    completeRelayDelivery(updated, answerText, globalMessageId, relayTurnId, ts);
 
     // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
     let mirrorMessageId: string | undefined;
@@ -1649,11 +1677,11 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const mirrorCardJson = buildSuperAgentRelayMirrorCard({
         ticket: updated,
         status: req.status,
-        content,
+        content: cardContent,
         globalMessageId,
         stale: staleTurn,
       });
-      const mirrorFallbackText = `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${content}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
+      const mirrorFallbackText = `📤 [已回传主入口 · ${updated.ticketId}] ${statusBadge}\n${answerText}\n（主入口 ${updated.originChatId}，消息 ${globalMessageId}）`;
       mirrorMessageId = await replyCardWithTextFallback(
         updated.workerThreadRoot,
         mirrorCardJson,
@@ -2131,7 +2159,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (input.outcome !== 'delivered' && !input.blocked) {
       return { relayed: false, reason: 'outcome_not_relayable' };
     }
-    const cleanFinalText = (input.finalText ?? '').trim();
+    const rawFinalText = input.finalText ?? '';
+    const cleanFinalText = rawFinalText.trim();
     if (!cleanFinalText || cleanFinalText === 'BOTMUX_NOTHING_TO_SEND') {
       return { relayed: false, reason: 'empty_final_text' };
     }
@@ -2161,7 +2190,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     autoRelayInFlight.add(turnKey);
-    const content = truncateField(cleanFinalText, 2400);
+    const content = truncateMarkdown(rawFinalText, SUPERAGENT_LIMITS.maxRelayContentChars);
     const relayReq: SuperAgentCliRequest = {
       action: 'relay',
       ticketId: ticket.ticketId,

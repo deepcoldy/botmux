@@ -12,7 +12,7 @@ import {
   traexTerminalIdentityGeneration,
   traexTerminalInputBlocked,
 } from '../../services/traex-terminal-session.js';
-import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
+import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSandboxPluginsPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   resolveTraexResumeSessionId,
@@ -45,6 +45,7 @@ import {
 } from './traex-footer.js';
 export { TRAEX_SPINNER_LABELS, traexCapacityQueueVisible } from './traex-footer.js';
 import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION, TRAEX_PROGRAM_STATUS_MIN_VERSION } from './traex-version.js';
+import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 
 /**
  * TRAE CLI (a.k.a. traex / traecli) adapter.
@@ -358,9 +359,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Resolved at read time: TRAE_HOME may move it off ~/.trae (the worker pins
     // a sandboxed session's per-bot TRAE_HOME before building the policy).
     get authPaths(): string[] { return [traeCliStatePath()]; },
-    // The CLI must read the Gateway entry even when ~/.trae is not exposed.
-    // Keep the shared config read-only; hooks/plugins must not become writable.
-    sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    // The CLI must read the Gateway entry, its 0.210+ plugin cache, and the
+    // migration markers even when ~/.trae is not exposed. Keep all three
+    // read-only; plugins/hooks/skills must never enter authPaths or writable files.
+    sandboxReadonlyPaths: env => [traeConfigPath(env), traeSandboxPluginsPath(env), ...traeMigrationDoneMarkers(env)],
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.
@@ -444,16 +446,22 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       if (nativeSubagentRuntimeHookCommand) {
         baseArgs.push('-c', traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand));
       }
-      if (workingDir) baseArgs.push('-C', workingDir);
-      if (!resume) return baseArgs;
+      // Match Codex's launch boundary: fresh starts (including a missing-resume
+      // fallback) pre-trust the pinned cwd; native resume/fork reuses the trust
+      // already chosen for that thread. Keep -C itself unchanged for TraeX.
+      const freshArgs = workingDir
+        ? [...baseArgs, ...codexCwdTrustOverrideArgs(workingDir, { configPath: traeConfigPath() }), '-C', workingDir]
+        : baseArgs;
+      if (!resume) return freshArgs;
 
       const traeSessionId = resolveTraexResumeSessionId(sessionId, resumeSessionId);
-      if (!traeSessionId) return baseArgs;
+      if (!traeSessionId) return freshArgs;
       // Session fork: TraeX exposes the same native subcommand shape as Codex
       // (`traecli fork <id>`). It mints a new thread while leaving the source
       // untouched. The worker sets forkSession only for a fork child's first
       // spawn; later restarts use ordinary resume against the child's new id.
-      return [forkSession ? 'fork' : 'resume', ...baseArgs, traeSessionId];
+      const resumeArgs = workingDir ? [...baseArgs, '-C', workingDir] : baseArgs;
+      return [forkSession ? 'fork' : 'resume', ...resumeArgs, traeSessionId];
     },
 
     buildResumeCommand({ sessionId, cliSessionId }) {

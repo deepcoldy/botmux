@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
   parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from '../scripts/bun-test-batch.mjs';
 import {
@@ -112,12 +112,28 @@ describe('conservative Bun batch classification', () => {
 });
 
 describe('Bun batch execution evidence and timings', () => {
-  it('validates batch sizes and creates deterministic bounded groups', () => {
+  it('validates batch sizes', () => {
     expect(resolveBunTestBatchSize(undefined)).toBe(50);
     expect(resolveBunTestBatchSize('1')).toBe(1);
     expect(resolveBunTestBatchSize('60')).toBe(60);
     for (const invalid of ['0', '-1', '1.5', 'abc', '201']) expect(() => resolveBunTestBatchSize(invalid)).toThrow();
-    expect(chunkBunTestFiles(['a', 'b', 'c', 'd', 'e'], 2)).toEqual([['a', 'b'], ['c', 'd'], ['e']]);
+  });
+
+  it('caps batches by recorded duration without dropping files or splitting a heavy file', () => {
+    const durations: Record<string, number> = { a: 6, b: 4, c: 8, d: 2, e: 1, heavy: 20 };
+    const input = ['a', 'b', 'c', 'd', 'e', 'heavy'];
+    const groups = chunkBunTestFilesByDuration(input, 50, file => durations[file]!, 10);
+    expect(groups).toEqual([['a', 'b'], ['c', 'd'], ['e'], ['heavy']]);
+    expect(groups.flat()).toEqual(input);
+    for (const group of groups) {
+      const seconds = group.reduce((sum, file) => sum + durations[file]!, 0);
+      expect(seconds <= 10 || group.length === 1).toBe(true);
+    }
+    // The count cap still applies even when every file is tiny.
+    expect(chunkBunTestFilesByDuration(input, 2, () => 0.1, 100)).toEqual([['a', 'b'], ['c', 'd'], ['e', 'heavy']]);
+    expect(chunkBunTestFilesByDuration([], 50, () => 1)).toEqual([]);
+    expect(() => chunkBunTestFilesByDuration(['a'], 50, () => 0)).toThrow(/invalid Bun batch duration/);
+    expect(() => chunkBunTestFilesByDuration(['a'], 50, () => 1, 0)).toThrow(/duration target/);
   });
 
   it('requires collected tests per file while accepting legitimate conditional skips', () => {

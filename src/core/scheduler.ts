@@ -18,6 +18,8 @@ import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store
 import type { ScheduledTaskPreconditionOutcome } from '../services/schedule-precondition-gate.js';
 import { scheduleTimeZone, zonedTomorrowAt } from '../utils/timezone.js';
 import { emitHookEvent } from '../services/hook-runner.js';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildScheduleSettledObservation } from './plugins/observations/emitters.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import type {
@@ -749,7 +751,12 @@ const ONESHOT_GRACE_SECONDS = 120;        // one-shots fire even if <2min late
 const MIN_GRACE_SECONDS = 120;            // catch-up window lower bound
 const MAX_GRACE_SECONDS = 2 * 60 * 60;    // catch-up window upper bound (2h)
 
-function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'skipped', error?: unknown): void {
+function emitScheduleFiredHook(
+  task: ScheduledTask,
+  status: 'ok' | 'error' | 'skipped',
+  error?: unknown,
+  runId?: string,
+): void {
   const chatIds = task.chatIds
     ? scheduleStore.effectiveScheduleChatIds(task)
     : [task.chatId];
@@ -769,6 +776,11 @@ function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'sk
     larkAppId: task.larkAppId,
     runAt: Date.now(),
   });
+  const obsAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (obsAppId) {
+    emitPluginObservationLazy(obsAppId, 'schedule.run', () =>
+      buildScheduleSettledObservation({ task, status, runId, error }));
+  }
 }
 
 export function setExecuteCallback(
@@ -1237,7 +1249,7 @@ function recordDispatchOutcome(
     publishDurableSettlement(current, context.runId, 'error');
     dashboardEventBus.publish({ type: 'schedule.fired', body: {
       id: task.id, runAt: Date.now(), status: 'error', error: current.lastDeliveryError } });
-    emitScheduleFiredHook(task, 'error', current.lastDeliveryError);
+    emitScheduleFiredHook(task, 'error', current.lastDeliveryError, context.runId);
     return;
   }
   if (runHasTerminalOutcome(current, context.runId)) return;
@@ -1271,7 +1283,7 @@ function recordDispatchOutcome(
     type: 'schedule.fired',
     body: { id: task.id, runAt: Date.now(), status },
   });
-  emitScheduleFiredHook(task, status);
+  emitScheduleFiredHook(task, status, undefined, context.runId);
 }
 
 // ─── Deferred runs (managed-runtime handoff) ────────────────────────────────
@@ -1539,7 +1551,7 @@ export function settleParkedRunOnce(
     type: 'schedule.fired',
     body: { id, runAt: Date.now(), status: 'error', error: reason },
   });
-  emitScheduleFiredHook(settled, 'error', reason);
+  emitScheduleFiredHook(settled, 'error', reason, runId);
   return true;
 }
 
@@ -2691,7 +2703,7 @@ async function tick(): Promise<void> {
         id: claimedTask.id, runAt: Date.now(), status, calendarCheck,
         error: status === 'error' ? calendarCheck.reason : undefined,
       } });
-      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined);
+      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined, executionContext.runId);
       continue;
     }
     if (calendarCheck) {
@@ -2732,7 +2744,7 @@ function runClaimedExecution(
             error: err instanceof Error ? err.message : String(err),
           },
         });
-        emitScheduleFiredHook(claimedTask, 'error', err);
+        emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
       });
     inFlightScheduleAdmissions.add(admission);
     void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
@@ -3747,7 +3759,7 @@ function dispatchClaimedRun(
         type: 'schedule.fired',
         body: { id: claimedTask.id, runAt: Date.now(), status: 'error', error: msg },
       });
-      emitScheduleFiredHook(claimedTask, 'error', err);
+      emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
     },
   );
 }

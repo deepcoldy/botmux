@@ -1831,6 +1831,27 @@ describe('POST /api/session-origin/attest', () => {
     } finally { fixture.cleanup(); }
   });
 
+  it('attests the owning bot live transport and reflects an apiOnly flip', async () => {
+    const fixture = installManagedOriginFixture();
+    try {
+      registerBot({ larkAppId: 'app-managed-origin', larkAppSecret: 'test-secret' });
+      const bot = getBot('app-managed-origin');
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      for (const apiOnly of [false, true]) {
+        bot.config.apiOnly = apiOnly;
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+        });
+        expect(response.status).toBe(200);
+        const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+        expect(proof.larkTransportEnabled).toBe(!apiOnly);
+        expect(proof.larkAppId).toBe('app-managed-origin');
+      }
+    } finally { fixture.cleanup(); }
+  });
+
   it('separates same-app open-id operation from union-id creator ownership', async () => {
     const fixture = installManagedOriginFixture();
     try {
@@ -16267,9 +16288,11 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect((await save({ replyFooterSession: 'true' })).status).toBe(400);
+      expect((await save({ replyFooterSession: true })).status).toBe(200);
       const disabled = await save({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect((await save({ replyFooterConsole: 'false' })).status).toBe(400);
       expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
@@ -16278,8 +16301,10 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(readback).toMatchObject({ replyFooterSession: true, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterSession: false })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterSession');
       expect((await save({ replyFooterConsole: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);

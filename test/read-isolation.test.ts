@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripComments } from './helpers/bun-leg-selectors.js';
@@ -26,6 +27,7 @@ import {
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
   writeWorkerSendCred,
+  syncWorkerSendCredForSpawn,
   assertSafeAppId,
   normalizeIsolationPath,
   shouldRedirectCliData,
@@ -66,6 +68,29 @@ const POLICY1 = isolationPanePolicyDigest({
   writeSandbox: false,
   readDenyExtraPaths: ['/private/a'],
 });
+
+/** Frozen v27 wire digest, before the TRAE plugin-cache mount contract existed.
+ *  This deliberately does not call production code: a persisted old pane must
+ *  be compared against the digest its original worker actually wrote. */
+function legacyDarwinPolicyDigest(cliId: string, sandbox: boolean): string {
+  return createHash('sha256').update(JSON.stringify({
+    domain: 'botmux.darwin-seatbelt-policy.v7',
+    readIsolation: sandbox,
+    writeSandbox: sandbox,
+    readDenyExtraPaths: [],
+    writeAllowExtraPaths: [],
+    readOnlyExtraPaths: [],
+    readWriteExtraPaths: [],
+    workingDir: '',
+    homeDir: '',
+    osUserHomeDir: '',
+    botmuxHome: '',
+    sessionDataDir: '',
+    currentAppId: '',
+    cliId,
+    resolvedBin: '',
+  })).digest('hex');
+}
 
 describe('normalizeIsolationPath (path hardening)', () => {
   it('drops relative / traversal paths instead of silently keeping them', () => {
@@ -126,7 +151,7 @@ describe('worker send-cred write', () => {
   let root = '';
   afterEach(() => { if (root) rmSync(root, { recursive: true, force: true }); root = ''; });
 
-  it('keeps the live per-bot credential when a worker has no secret', () => {
+  it('keeps the live per-bot credential when a non-apiOnly worker has no secret', () => {
     root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
     const dataDir = join(root, 'data');
     const credential = { larkAppId: 'cli_test', larkAppSecret: 'test-only-secret', brand: 'feishu' as const };
@@ -134,9 +159,10 @@ describe('worker send-cred write', () => {
     const path = sendCredFilePath(dataDir, 'cli_test');
     const original = readFileSync(path, 'utf8');
     const inode = statSync(path).ino;
-    // A no-transport session of the same bot (HTTP virtual chat, apiOnly) gets no secret.
+    // An HTTP-virtual session of the same transport-enabled bot gets no secret;
+    // it must not erase the credential another live session still uses.
     for (const larkAppSecret of [undefined, '', '  ']) {
-      writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret, apiOnly: true });
+      writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret });
       expect(readFileSync(path, 'utf8')).toBe(original);
     }
     writeWorkerSendCred(dataDir, { ...credential, larkAppSecret: 'rotated-test-only-secret' });
@@ -144,6 +170,74 @@ describe('worker send-cred write', () => {
     // Still in place: a running Linux mask stays attached to this inode.
     expect(statSync(path).ino).toBe(inode);
     if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it('revokes a stale direct secret for apiOnly even when the new spawn is non-sandboxed', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const staleSecret = 'pre-apiOnly-direct-secret';
+    writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret: staleSecret });
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const inode = statSync(path).ino;
+
+    syncWorkerSendCredForSpawn({
+      sessionDataDir: dataDir,
+      sandboxRequested: false,
+      cred: {
+        larkAppId: 'cli_test', larkAppSecret: '',
+        apiOnly: true, brand: 'feishu', feedback: { enabled: true },
+      },
+    });
+
+    const raw = readFileSync(path, 'utf8');
+    expect(raw).not.toContain(staleSecret);
+    expect(raw).not.toContain('larkHosted');
+    expect(JSON.parse(raw)).toEqual({
+      larkAppId: 'cli_test', apiOnly: true, brand: 'feishu', feedback: { enabled: true },
+    });
+    // Revocation must preserve the inode used by a running sandbox mask.
+    expect(statSync(path).ino).toBe(inode);
+    if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it('leaves the credential untouched for a non-sandboxed transport-enabled spawn', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    writeWorkerSendCred(dataDir, { larkAppId: 'cli_test', larkAppSecret: 'existing-secret' });
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    const original = readFileSync(path, 'utf8');
+
+    syncWorkerSendCredForSpawn({
+      sessionDataDir: dataDir,
+      sandboxRequested: false,
+      cred: { larkAppId: 'cli_test', larkAppSecret: 'new-secret' },
+    });
+    expect(readFileSync(path, 'utf8')).toBe(original);
+  });
+
+  it('aborts an apiOnly spawn when revocation fails but keeps normal writes best-effort', () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-send-cred-'));
+    const dataDir = join(root, 'data');
+    const path = sendCredFilePath(dataDir, 'cli_test');
+    // A directory at the credential path makes the secure open fail for every uid.
+    mkdirSync(path, { recursive: true });
+    const warnings: string[] = [];
+
+    expect(() => syncWorkerSendCredForSpawn({
+      sessionDataDir: dataDir,
+      sandboxRequested: true,
+      cred: { larkAppId: 'cli_test', larkAppSecret: 'normal-secret' },
+      onWarning: error => warnings.push(error.message),
+    })).not.toThrow();
+    expect(warnings).toHaveLength(1);
+
+    expect(() => syncWorkerSendCredForSpawn({
+      sessionDataDir: dataDir,
+      sandboxRequested: false,
+      cred: { larkAppId: 'cli_test', apiOnly: true },
+      onWarning: error => warnings.push(error.message),
+    })).toThrow();
+    expect(warnings).toHaveLength(1);
   });
 
   it('creates no credential file for a worker without a secret', () => {
@@ -539,6 +633,73 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
       ...base, appliedIsolationCapabilities: CAPS_ON,
       isolationMarkerPresent: true, isolationMarkerReattachSafe: false,
     })).toEqual({ action: 'kill-then-cold-spawn', clearAfterKill: true });
+  });
+
+  it('policy ON + the plugin-cache contract cold-spawns only old traex/coco oncall panes', () => {
+    for (const cliId of ['traex', 'coco', 'codex', 'claude-code', 'pi']) {
+      const currentDigest = isolationPanePolicyDigest({ readIsolation: true, writeSandbox: true, cliId });
+      const marker = JSON.stringify({
+        version: 27,
+        bootId: `pre-trae-plugin-cache-${cliId}`,
+        capabilities: [...CAPS_ON],
+        state: 'committed',
+        originChannelId: G1,
+        readIsolation: true,
+        writeSandbox: true,
+        policyDigest: legacyDarwinPolicyDigest(cliId, true),
+      });
+      const reattachSafe = isolatedPaneReattachSafe(marker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: currentDigest,
+      });
+      const needsPluginMount = cliId === 'traex' || cliId === 'coco';
+      expect(reattachSafe, cliId).toBe(!needsPluginMount);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: reattachSafe,
+      }), cliId).toEqual(needsPluginMount
+        ? { action: 'kill-then-cold-spawn', clearAfterKill: true }
+        : { action: 'reattach' });
+      if (needsPluginMount) {
+        const freshMarker = isolationPaneMarkerContent(`plugin-cache-fresh-${cliId}`, CAPS_ON, {
+          originChannelId: G1,
+          readIsolation: true,
+          writeSandbox: true,
+          policyDigest: currentDigest,
+        });
+        expect(isolatedPaneReattachSafe(freshMarker, {
+          requiredCapabilities: CAPS_ON,
+          exactCapabilities: true,
+          readIsolation: true,
+          writeSandbox: true,
+          requireOriginChannel: true,
+          policyDigest: currentDigest,
+        }), `${cliId} fresh marker`).toBe(true);
+      }
+    }
+    // Credential-only/non-oncall TRAE panes did not gain a mount and retain
+    // their historical digest; the new contract is not a global version bump.
+    for (const cliId of ['traex', 'coco']) {
+      expect(isolationPanePolicyDigest({ readIsolation: false, writeSandbox: false, cliId }))
+        .toBe(legacyDarwinPolicyDigest(cliId, false));
+    }
+  });
+
+  it('keeps a committed v27 policy-off tombstone valid because its semantics did not change', () => {
+    const tombstone = JSON.stringify({
+      version: 27, policyOff: true, bootId: 'policy-off-v27', state: 'committed',
+    });
+    const valid = policyOffTombstoneValid(tombstone);
+    expect(valid).toBe(true);
+    expect(evaluatePersistentPaneMigration({
+      ...base, appliedIsolationCapabilities: CAPS_OFF,
+      isolationMarkerPresent: false, policyOffTombstonePresent: true,
+      policyOffTombstoneValid: valid,
+    })).toEqual({ action: 'reattach' });
   });
 
   it('policy ON credential-only on a NON-tmux backend + mismatched marker → kill (issue #2: not skipped)', () => {

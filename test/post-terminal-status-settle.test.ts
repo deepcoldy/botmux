@@ -63,7 +63,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Pi'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'pi' },
     resolvedAllowedUsers: [],

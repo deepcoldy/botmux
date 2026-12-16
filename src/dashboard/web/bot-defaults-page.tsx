@@ -59,6 +59,12 @@ import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
+import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
@@ -73,7 +79,7 @@ import {
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
@@ -114,6 +120,7 @@ import {
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
   fetchGlobalExecutionConcurrency,
+  fetchGlobalCompiledWiki,
   fetchDetectedModels,
   modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
@@ -866,13 +873,23 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
 }
 
 export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
+  const footer = normalizeReplyFooter(body);
+  // 旧响应只能回填本次提交的键；完整刷新才恢复所有省略的默认值。
+  for (const key of REPLY_FOOTER_KEYS) {
+    if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
+    else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
+  }
   return {
     ...bot,
-    // The server omits default-true keys; overwrite old false values as well.
-    ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, body[key] !== false])),
+    ...footer,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
+    // 无关保存的旧响应不得回滚费用选择器：本次 patch 不含 costDisplay 时保留当前值，
+    // 避免早发出的请求带着旧的 costDisplay:'off' 晚到把已选的 usd/cny 改回去。
+    costDisplay: submittedPatch && !Object.hasOwn(submittedPatch, 'costDisplay')
+      ? (bot.costDisplay ?? 'off')
+      : (body.costDisplay ?? bot.costDisplay ?? 'off'),
     disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
       ? bot.disableStreamingCard : body.disableStreamingCard,
     replyCardMode: body.replyCardMode,
@@ -2301,6 +2318,9 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
+            </section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <CompiledWikiSection bot={bot} patchBot={patchBot} />
             </section>
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
@@ -10675,9 +10695,10 @@ export function CardBehaviorSection(props: {
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
+  const [costDisplay, setCostDisplay] = useState<'off' | 'usd' | 'cny'>(bot.costDisplay ?? 'off');
   const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
   const [visibilityDraft, setVisibilityDraft] = useState<{ bot: BotDefaultsRow; patch: Partial<CardVisibilityValues> } | null>(null);
   const visibilityValues = {
@@ -10739,6 +10760,7 @@ export function CardBehaviorSection(props: {
   useEffect(() => {
     setUsageDisplay(bot.usageDisplay ?? 'streaming');
     setShowUsageQuota(bot.showUsageQuota !== false);
+    setCostDisplay(bot.costDisplay ?? 'off');
     setDisableStreaming(bot.disableStreamingCard === true);
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
@@ -10763,7 +10785,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -10804,6 +10826,34 @@ export function CardBehaviorSection(props: {
     { value: 'footer', label: tr('botDefaults.usageDisplayFooter') },
     { value: 'off', label: tr('botDefaults.usageDisplayOff') },
   ];
+  const costDisplayOptions: DropdownFieldOption<'off' | 'usd' | 'cny'>[] = [
+    { value: 'off', label: tr('botDefaults.costDisplayOff') },
+    { value: 'usd', label: tr('botDefaults.costDisplayUsd') },
+    { value: 'cny', label: tr('botDefaults.costDisplayCny') },
+  ];
+  // 费用开关独立于 usageDisplay 的 transcript 能力：remote-runner 没有原生 transcript
+  // 但能上报累计 token 费用；costDisplaySupported 由当前 daemon 下发，旧 daemon 缺省即隐藏。
+  const costDisplayField = (
+    <div className="bd-field">
+      <FieldTitle help={tr('botDefaults.costDisplayHelp')}>{tr('botDefaults.costDisplay')}</FieldTitle>
+      <DropdownField
+        dataInput="costDisplay"
+        ariaLabel={tr('botDefaults.costDisplay')}
+        value={costDisplay}
+        disabled={busy !== null}
+        options={costDisplayOptions}
+        onChange={next => {
+          const previous = costDisplay;
+          setCostDisplay(next);
+          void savePatch(
+            { costDisplay: next },
+            'costDisplay',
+            () => setCostDisplay(previous),
+          );
+        }}
+      />
+    </div>
+  );
   const globalTaskProgressState = tr(bot.taskProgressInCardDefault === true ? 'botDefaults.taskProgressStateOn' : 'botDefaults.taskProgressStateOff');
   const taskProgressOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
     { value: 'inherit', label: tr('botDefaults.taskProgressInherit', { state: globalTaskProgressState }) },
@@ -11183,7 +11233,7 @@ export function CardBehaviorSection(props: {
           <div className="bd-card-control-list">
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
-                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] !== false}
+                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
                 help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
@@ -11270,7 +11320,11 @@ export function CardBehaviorSection(props: {
                   }}
                 />
               </div>
+              {!props.supportedFields && bot.costDisplaySupported === true && costDisplayField}
             </div>
+          )}
+          {bot.usageSupported !== true && bot.costDisplaySupported === true && !props.supportedFields && (
+            <div className="bd-row">{costDisplayField}</div>
           )}
           <div className="bd-card-control-list">
             {(bot.usageQuotaSupported ?? (bot.usageSupported === true)) && (
@@ -11690,6 +11744,187 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
       </AgentManagedLock>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-prompt-injection-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Per-bot Compiled Wiki L1 index override (Dashboard-only; never editable via
+ * chat `/config set`). Clearing the override inherits the machine default in
+ * global settings.
+ */
+export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const sendJson = useContext(BotProfileRequestContext);
+  const tr = useT();
+  const savedRoot = props.bot.compiledWiki?.root ?? '';
+  const savedMaxLines = props.bot.compiledWiki?.maxIndexLines != null ? String(props.bot.compiledWiki.maxIndexLines) : '';
+  const savedMaxBytes = props.bot.compiledWiki?.maxIndexBytes != null ? String(props.bot.compiledWiki.maxIndexBytes) : '';
+  const [globalValue, setGlobalValue] = useState<CompiledWikiConfig | null>(null);
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchGlobalCompiledWiki().then(value => { if (alive) setGlobalValue(value); });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+  }, [props.bot.larkAppId, savedRoot, savedMaxLines, savedMaxBytes]);
+
+  useEffect(() => {
+    setStatus(null);
+  }, [props.bot.larkAppId]);
+
+  async function save(): Promise<void> {
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedBytes = n;
+    }
+    const payload: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(payload, { strictBounds: true })) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: payload }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: body => {
+        const next = normalizeCompiledWikiConfig(body.compiledWiki) ?? null;
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: next });
+      },
+    });
+  }
+
+  async function clearOverride(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: null }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: () => {
+        setRoot('');
+        setMaxLines('');
+        setMaxBytes('');
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: null });
+      },
+    });
+  }
+
+  const effectiveText = props.bot.compiledWiki
+    ? tr('botDefaults.compiledWikiStatusBot', { root: props.bot.compiledWiki.root })
+    : globalValue
+      ? tr('botDefaults.compiledWikiStatusGlobal', { root: globalValue.root })
+      : tr('botDefaults.compiledWikiStatusOff');
+
+  return (
+    <section className="bd-section" data-compiled-wiki>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
+      <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
+      {props.bot.promptInjection === 'none' ? (
+        <small className="bd-section-note" data-compiled-wiki-zero-injection-note>
+          {tr('botDefaults.compiledWikiZeroInjectionNote')}
+        </small>
+      ) : null}
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiRootHelp')}>{tr('botDefaults.compiledWikiRoot')}</FieldTitle></span>
+          <input
+            type="text"
+            data-input="compiledWikiRoot"
+            value={root}
+            placeholder={globalValue?.root ?? tr('botDefaults.compiledWikiRootPlaceholder')}
+            disabled={busy}
+            onChange={event => { setRoot(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxLinesHelp')}>{tr('botDefaults.compiledWikiMaxLines')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1}
+            max={WIKI_L1_HARD_MAX_LINES}
+            step={1}
+            data-input="compiledWikiMaxLines"
+            value={maxLines}
+            placeholder={String(globalValue?.maxIndexLines ?? WIKI_L1_HARD_MAX_LINES)}
+            disabled={busy}
+            onChange={event => { setMaxLines(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxBytesHelp')}>{tr('botDefaults.compiledWikiMaxBytes')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1024}
+            max={WIKI_L1_HARD_MAX_BYTES}
+            step={1}
+            data-input="compiledWikiMaxBytes"
+            value={maxBytes}
+            placeholder={String(globalValue?.maxIndexBytes ?? WIKI_L1_HARD_MAX_BYTES)}
+            disabled={busy}
+            onChange={event => { setMaxBytes(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="actions">
+        <button
+          type="button"
+          className="primary"
+          data-action="save-compiled-wiki"
+          disabled={busy || !root.trim()}
+          onClick={() => void save()}
+        >
+          {tr('botDefaults.compiledWikiSave')}
+        </button>
+        {props.bot.compiledWiki ? (
+          <button
+            type="button"
+            data-action="clear-compiled-wiki"
+            disabled={busy}
+            onClick={() => void clearOverride()}
+          >
+            {tr('botDefaults.compiledWikiClear')}
+          </button>
+        ) : null}
+        <StatusSpan status={status} attr={{ 'data-compiled-wiki-status': '' }} />
       </div>
     </section>
   );

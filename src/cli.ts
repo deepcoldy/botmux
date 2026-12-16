@@ -58,11 +58,12 @@ import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-updat
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
-import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
 import {
   canUseLiveHostedCredentialWithoutRelay,
   lookupCliLiveBotConfig,
   registerSelfFromCredFile,
+  DirectCredentialAttestationRequiredError,
   resolveCliHostedTransport,
   type CliLiveBotLookup,
 } from './cli/self-credential-registration.js';
@@ -119,7 +120,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -661,7 +662,10 @@ function loadBotsJson(): any[] {
   // (plugin dematerialize / uninstall dependency check) — degrading the read to
   // [] would turn a denied read into silent destructive action. Anything that
   // must survive an unreadable bots.json has to opt out explicitly, the way
-  // allBotAppIds() and currentBotIsApiOnly() do.
+  // allBotAppIds() (raw readFileSync + parseBotConfigsJson in try/catch) and
+  // the apiOnly transport gate (cli/api-only-gate.ts, BOTS_CONFIG-aware
+  // readBotIdentityEntries()) do. Never wrap loadBotsJson() in try/catch
+  // expecting a throw: it process.exit(1)s itself on read/parse failure.
   if (existsSync(BOTS_JSON_FILE)) {
     try {
       const revision = readFileSync(BOTS_JSON_FILE, 'utf-8');
@@ -8802,12 +8806,14 @@ async function readCardUsageSnapshotForSend(
     }
   }
 
-  // Old/offline daemon fallback. Sandboxed panes receive this per-bot value
+  // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
-  // This send path renders into the reply-card FOOTER, so only the 'footer'
-  // display mode surfaces usage here; 'streaming' shows it on the daemon's live
-  // card (absent on this offline fallback). Runtime identity remains visible.
-  if (resolveUsageDisplay(larkAppId) !== 'footer') {
+  // This send path renders into the reply-card FOOTER, so usage metrics only
+  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
+  // session cost still surfaces on the footer without leaking context/quota.
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+  if (!showFooterUsage && costDisplay === 'off') {
     return configuredRuntime;
   }
 
@@ -8825,6 +8831,7 @@ async function readCardUsageSnapshotForSend(
     const projectedTraeHome = session.traeHome || undefined;
     const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
     const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
+    const botPricing = larkAppId ? resolvePricingOverridesForCli(larkAppId) : undefined;
     const snapshot = getSessionUsageSnapshot({
       cliId: effectiveCliId,
       sessionId: session.sessionId,
@@ -8841,73 +8848,41 @@ async function readCardUsageSnapshotForSend(
           }
         : {}),
       fresh: true,
-      // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
-      pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
+      // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
+      // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      pricing: costDisplay !== 'off'
+        ? resolveCardPricingConfig(botPricing)
+        : resolvePricingConfig(botPricing),
     });
-    // Claude / Antigravity statusline 配额段（与 daemon 侧 getDaemonSessionUsageSnapshot 同口径）：
-    // 本地直接读 <DATA_DIR>/statusline/<sid>/latest.json；沙盒内该目录对本会话可读写。
-    // 严格按 CLI 门控（仅 claude-code / antigravity；unknown 失败闭合），并校验启动代际与模型兼容。
-    try {
-      let botCliId: CliId | undefined;
-      try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
-      const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
-      if (cliReportsStatuslineQuota(resolvedCliId)) {
-        const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
-        const snap = readStatuslineSnapshot(resolveDataDir(), session.sessionId, { launchGen });
-        const observedModel = snapshot.tokens?.model?.trim();
-        const expectedModel = observedModel || configuredRuntime.model || session.model;
-        if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
-          let staleTranscriptContext = false;
-          let compactConfirmedEmpty = false;
-          if (resolvedCliId === 'claude-code') {
-            let transcriptPath: string | undefined;
-            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
-              try {
-                transcriptPath = resolveSessionTranscriptPath({
-                  cliId: 'claude-code',
-                  sessionId: session.sessionId,
-                  cliSessionId,
-                  cwd,
-                  larkAppId: resolvedLarkAppId,
-                })?.path;
-              } catch { /* best-effort */ }
-            }
-            claudeIdentity = {
-              claudeSessionId: cliSessionId ?? session.sessionId,
-              ...(transcriptPath ? { transcriptPath } : {}),
-            };
-            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            // Same three stale-zero shapes as the daemon aggregation
-            // (worker-pool.ts): /clear rotation, unknown identity fail-closed,
-            // and the post-/compact all-zero window where the compact_boundary
-            // postdates the last context usage despite matching sid/path.
-            const compactResetPending = snapshot.contextCompactResetPending === true;
-            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
-            compactConfirmedEmpty = snap.contextPlaceholderZero === true
-              && snap.contextEmpty !== true
-              && compactResetPending
-              && relation === 'match';
-          }
-          const quota = toCardQuota(snap, {
-            includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
-            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
-              ? {
-                fallbackContext: {
-                  usedTokens: snapshot.context.usedTokens,
-                  ...claudeIdentity,
-                },
-              }
-              : {}),
-          });
-          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
-          if (quota) return { ...configuredRuntime, ...effectiveSnapshot, quota };
-          if (staleTranscriptContext) return { ...configuredRuntime, ...effectiveSnapshot };
-        }
-      }
-    } catch { /* best-effort */ }
-    return { ...configuredRuntime, ...snapshot };
+    let botCliId: CliId | undefined;
+    try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
+    const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
+    const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
+    const observedModel = snapshot.tokens?.model?.trim();
+    const expectedModel = observedModel || configuredRuntime.model || session.model;
+    const merged = mergeStatuslineAndCostIntoCardUsage({
+      snapshot,
+      cliId: resolvedCliId,
+      dataDir: resolveDataDir(),
+      sessionId: session.sessionId,
+      cliSessionId,
+      cwd,
+      larkAppId: resolvedLarkAppId,
+      expectedModel,
+      launchGen,
+      includeQuota: showFooterUsage,
+      includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
+      costDisplay,
+      pricing: botPricing,
+      preferTranscriptCost: true,
+    });
+    if (!showFooterUsage) {
+      return {
+        ...configuredRuntime,
+        ...(merged.cost ? { cost: merged.cost } : {}),
+      };
+    }
+    return { ...configuredRuntime, ...merged };
   } catch {
     return configuredRuntime;
   }
@@ -8954,7 +8929,7 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
-  return { usage, footerPreferences: resolveReplyFooterPreferences(larkAppId),
+  return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -12559,12 +12534,16 @@ import {
   resolveReplyStyleConfig,
   resolveUsageDisplay,
   resolveShowUsageQuota,
+  resolveCostDisplay,
+  DEFAULT_COST_DISPLAY,
+  parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
-import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
+import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
-import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
+import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
@@ -12572,16 +12551,8 @@ import { applyCompanionStartupOptions } from './cli/companion-startup-options.js
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
-import {
-  classifyStatuslineClaudeSession,
-  cliReportsStatuslineQuota,
-  isStatuslineModelCompatible,
-  readStatuslineSnapshot,
-  shouldSuppressStaleTranscriptContext,
-  toCardQuota,
-  type StatuslineClaudeSessionIdentity,
-} from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
+import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -13058,54 +13029,6 @@ async function persistDispatchLifecycle(input: {
   }
 }
 
-/** True if the running bot (by daemon-injected larkAppId) is core-only
- *  (apiOnly). Read-only + never throws: used by `botmux send` to refuse early
- *  with a clear message. Reads bots.json best-effort; an apiOnly bot runs
- *  non-isolated (no Feishu secret to protect), so bots.json is readable here. */
-function currentBotIsApiOnly(larkAppId: string): boolean {
-  // Under read isolation bots.json is denied ON PURPOSE, so loadBotsJson() below
-  // can only ever answer "no bots at all". Letting that stand would silently turn
-  // this check into a no-op for EVERY sandboxed bot — including the apiOnly ones
-  // it exists to catch — and resolveManagedOriginTransport() (which advertises
-  // itself as tamper-resistant) delegates its verdict here.
-  //
-  // The worker already hands this bot its OWN config through the designed private
-  // channel: <BOT_HOME>/send-cred.json, written host-side, carrying apiOnly. Take
-  // the verdict from there instead of degrading it away. Only valid for our own
-  // appId — a sandboxed bot cannot see (and must not answer for) its siblings.
-  // Absent key = not apiOnly: JSON.stringify drops `apiOnly: undefined`, which is
-  // exactly what the worker writes for a normal transport-enabled bot.
-  if (underReadIsolation()) {
-    // bots.json is denied in here and loadBotsJson() is FATAL on that — never
-    // reach it from the root dispatch gate. This bot's own apiOnly comes from the
-    // designed private channel instead: <BOT_HOME>/send-cred.json, written
-    // host-side by the worker, carrying apiOnly (worker.ts). Absent key = not
-    // apiOnly (JSON.stringify drops `apiOnly: undefined`, which is exactly what
-    // the worker writes for a normal transport-enabled bot).
-    if (process.env.BOTMUX_LARK_APP_ID !== larkAppId) return false; // can't see siblings
-    // Host-owned verdict first: a no-transport bot's own send-cred.json is denied
-    // by fs-policy (`!larkTransport` branch denies <BOT_HOME>/send-cred.json), so
-    // for exactly the bots this gate exists to catch the file read below cannot
-    // succeed. The worker therefore also states it in the env.
-    if (process.env.BOTMUX_API_ONLY === '1') return true;
-    try {
-      const credPath = sendCredFilePath(process.env.SESSION_DATA_DIR as string, larkAppId);
-      return readSendCredJsonWithRetry(credPath)?.apiOnly === true;
-    } catch {
-      // No readable cred file: we cannot tell. Say "not apiOnly" rather than
-      // crash — the transport boundary still fail-closes downstream
-      // (getBotClient throws for apiOnly, and an apiOnly bot has no secret to
-      // talk to Feishu with in the first place).
-      return false;
-    }
-  }
-  try {
-    return loadBotsJson().some((b: any) => b?.larkAppId === larkAppId && b?.apiOnly === true);
-  } catch {
-    return false;
-  }
-}
-
 /** Central CLI session-transport capability check. A turn has NO Feishu
  *  transport when either the running bot is core-only (apiOnly) OR the turn runs
  *  in a virtual session (BOTMUX_CHAT_ID starts with http_async_, http_wait_, or
@@ -13290,9 +13213,16 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置解析定价（bots.json pricing 块 → 内置表）。未配置时返回 undefined。 */
-function resolvePricingForCli(larkAppId: string): ResolvedModelPricing | undefined {
-  return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
+  try {
+    const fromRegistry = getBot(larkAppId)?.config?.pricing;
+    if (fromRegistry) return fromRegistry;
+  } catch { /* sandbox / unknown bot */ }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -13358,6 +13288,12 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
         ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
         : undefined,
     showUsageQuota: process.env.BOTMUX_SHOW_USAGE_QUOTA === 'false' ? false : undefined,
+    costDisplay: isCardCostCurrency(process.env.BOTMUX_COST_DISPLAY)
+      ? process.env.BOTMUX_COST_DISPLAY
+      : undefined,
+    // Preserve host custom pricing (rate / model prices) in the env-only riff bot
+    // so offline card rendering does not silently fall back to the default rate.
+    pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
@@ -14041,7 +13977,15 @@ async function cmdSend(
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   // Read isolation: the sandboxed CLI is denied bots.json → register this bot
   // from its own worker-written cred file instead (see registerSelfFromCredFile).
-  await registerSelfFromCredFile();
+  try {
+    await registerSelfFromCredFile(undefined, isolatedManagedOriginCtx);
+  } catch (error) {
+    if (error instanceof DirectCredentialAttestationRequiredError) {
+      console.error(error.message);
+      process.exit(2);
+    }
+    throw error;
+  }
   for (const flag of ['--video', '--videos', '--video-cover', '--video-covers']) {
     if (flagPresentButValueMissing(rest, flag, true)) {
       console.error(`botmux send: ${flag} 需要路径参数`);
@@ -14874,6 +14818,7 @@ async function cmdSend(
       || fresh.turnId !== isolatedManagedOriginCtx.turnId
       || fresh.dispatchAttempt !== isolatedManagedOriginCtx.dispatchAttempt
       || fresh.larkAppId !== isolatedManagedOriginCtx.larkAppId
+      || fresh.larkTransportEnabled !== isolatedManagedOriginCtx.larkTransportEnabled
       || fresh.requiresCodexAppLedger !== isolatedManagedOriginCtx.requiresCodexAppLedger) {
       throw new Error('managed origin changed before provider effect');
     }
@@ -15379,6 +15324,18 @@ async function cmdSend(
   const followedThreadRequester = replyingToFollowedThread && currentTurnId
     ? pickTurnReplyRequester(s, currentTurnId) : undefined;
   const defaultFollowedThreadMention = replyingToFollowedThread && !mentionBack && !noMention && mentionArgs.length === 0;
+  // The exact requester is also requester-only control authority. Keep the
+  // origin/turn predicate separate from `effectiveResponseKind`: a steer-
+  // promoted auxiliary becomes final only after the turn ledger is read below.
+  const defaultGroupFinalTurnOrigin = s.chatType === 'group'
+    && originSessionId === sid && originTurnId === currentTurnId && isHumanInboundTurnId(currentTurnId)
+    && sendingToOriginSessionChat && !sendTopLevel && !currentTurnCrossChatOrigin
+    && explicitQuote === undefined && explicitReplyTo === undefined
+    && !privateReplyEnabled(s, currentTurnId) && !isOriginDocCommentTurn && !scheduledResultTargets
+    && !vcMeetingManagedSendOrigin && !isSlashSend && !asChoice
+    && !mentionBack && !noMention && mentionArgs.length === 0;
+  const pickDefaultGroupFinalRequester = () => currentTurnId
+    ? pickTurnReplyRequester(s, currentTurnId) : undefined;
   // #750: legacySender is consulted only for a true no-turn send. A turn-scoped
   // map miss never borrows the mutable latest quote slot for mention-back.
   const replyTargetSenderOpenId = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
@@ -15399,13 +15356,19 @@ async function cmdSend(
       ?? s.turnReplyContexts?.[currentTurnId ?? '']?.replyTargetSenderIsBot
       ?? s.replyTargets?.[currentTurnId ?? '']?.participants?.find(p => p.openId === replyTargetSenderOpenId)?.isBot
       ?? (currentTurnId && s.quoteTargetId === currentTurnId ? s.quoteTargetSenderIsBot : undefined);
-  const proposalRequesterIsExactHuman = !!currentTurnId
-    && !!replyTargetSenderOpenId
-    && collectTurnWindowParticipants(s, currentTurnId).participants
-      .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false);
+  const defaultGroupFinalProposalRequester = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? pickDefaultGroupFinalRequester() : undefined;
+  const completionProposalRequesterOpenId = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? (defaultGroupFinalProposalRequester?.isBot === false ? defaultGroupFinalProposalRequester.openId : undefined)
+    : replyTargetSenderOpenId;
+  const proposalRequesterIsExactHuman = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? defaultGroupFinalProposalRequester?.isBot === false
+    : !!currentTurnId && !!replyTargetSenderOpenId
+      && collectTurnWindowParticipants(s, currentTurnId).participants
+        .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false);
   if (completionProposalVisible) {
     if (!currentTurnId) completionProposalOmittedReason = 'missing_origin_turn';
-    else if (!replyTargetSenderOpenId?.startsWith('ou_') || !proposalRequesterIsExactHuman) {
+    else if (!completionProposalRequesterOpenId?.startsWith('ou_') || !proposalRequesterIsExactHuman) {
       completionProposalOmittedReason = 'missing_exact_human_requester';
     }
     else if (!isSuspendableBackendType(s.backendType)) completionProposalOmittedReason = 'backend_not_restart_safe';
@@ -16794,11 +16757,48 @@ async function cmdSend(
   }
 
   let mentions: Array<{ open_id: string; name: string }> = [];
-  // @ hard-gate (config.send.requireMentionDecision, default on): force the
-  // model to make an explicit @ decision before sending. --top-level publish
-  // is exempt. The error text adapts to who is being replied to (人 / bot).
+  const defaultGroupFinalOrigin = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin;
+  const groupFinalRequester = defaultGroupFinalOrigin ? pickDefaultGroupFinalRequester() : undefined;
+  const collectConversationBotAppIds = (): Set<string> => {
+    const ids = new Set<string>();
+    for (const sess of loadSessions().values()) {
+      if (sess.status !== 'active' || !sess.larkAppId) continue;
+      const here = s.scope === 'chat'
+        ? sess.chatId === s.chatId
+        : (!!s.rootMessageId && sess.rootMessageId === s.rootMessageId);
+      if (here) ids.add(sess.larkAppId);
+    }
+    return ids;
+  };
+  let defaultGroupFinalProse: ReturnType<typeof resolveProseBotMentions> | undefined;
+  let defaultGroupFinalConvoBotAppIds: Set<string> | undefined;
+  let defaultGroupFinalProseFailed = false;
+  if (defaultGroupFinalOrigin && !customCard && !noAutoMention) {
+    try {
+      defaultGroupFinalConvoBotAppIds = collectConversationBotAppIds();
+      defaultGroupFinalProse = resolveProseBotMentions({
+        text: preparedText ?? extractCardText(content), botEntries, crossRef,
+        selfAppId: appId, convoBotAppIds: defaultGroupFinalConvoBotAppIds,
+      });
+    } catch {
+      // If another recipient cannot be ruled out, keep the explicit gate.
+      defaultGroupFinalProseFailed = true;
+    }
+  }
+  const defaultGroupFinalCardPayload = customCard ? JSON.stringify(customCard) : '';
+  const defaultGroupFinalHasOtherRecipient = containsLarkAtTag(content)
+    || containsLarkAtTag(preparedText ?? '') || containsLarkAtTag(defaultGroupFinalCardPayload)
+    || defaultGroupFinalProseFailed
+    || !!(defaultGroupFinalProse
+      && (defaultGroupFinalProse.mentions.length > 0 || defaultGroupFinalProse.unresolved.length > 0));
+  // A bare final is exempt only when its proven human requester is the sole
+  // recipient. Native tags and prose bot mentions remain explicit decisions.
+  const defaultGroupFinalRoute = defaultGroupFinalOrigin && !fileOnlyPrimaryRequested
+    && (customCardRequested || !shouldSendAsPureVideo(primaryShape));
+  const defaultGroupFinalMention = defaultGroupFinalRoute && groupFinalRequester?.isBot === false
+    && !defaultGroupFinalHasOtherRecipient;
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention,
+    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention && !defaultGroupFinalMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,
@@ -16842,6 +16842,11 @@ async function cmdSend(
 
     const nonOpenId = classified.toResolve;
     if (nonOpenId.length > 0) {
+      // Auth/contact/member reads are provider effects too. Revalidate the
+      // same managed origin BEFORE the first lookup, not only before the final
+      // message write: a transport flip after registration must produce zero
+      // provider traffic. The final write fence below remains in place.
+      await revalidateIsolatedOrigin();
       const { resolveAllowedUsersWithMap, listChatUserMembers } = await import('./im/lark/client.js');
       const { map, errored } = await resolveAllowedUsersWithMap(
         s.larkAppId, nonOpenId.map(r => r.identifier),
@@ -16936,7 +16941,9 @@ async function cmdSend(
   // A reused session's owner or last sender is not this automatic turn's
   // requester. Only the identity frozen on the host-written run may claim it.
   const feedbackRequesterSubjectId = scheduledOriginRun
-    ? scheduledOriginRun.requesterSubjectId : replyTargetSenderOpenId ?? s.ownerOpenId;
+    ? scheduledOriginRun.requesterSubjectId : defaultGroupFinalRoute
+      ? (groupFinalRequester?.isBot === false ? groupFinalRequester.openId : undefined)
+      : replyTargetSenderOpenId ?? s.ownerOpenId;
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
@@ -17050,7 +17057,7 @@ async function cmdSend(
 
   let completionProposalRecord: CompletionProposalRecord | undefined;
   let completionProposalStore: ReturnType<typeof createCompletionProposalStore> | undefined;
-  if (completionProposalVisible && currentTurnId && replyTargetSenderOpenId) {
+  if (completionProposalVisible && currentTurnId && completionProposalRequesterOpenId) {
     try {
       completionProposalStore = createCompletionProposalStore(dataDir);
       completionProposalRecord = completionProposalStore.prepare({
@@ -17063,7 +17070,7 @@ async function cmdSend(
         anchor: sendTarget.mode === 'thread' ? sendTarget.rootMessageId : targetChatId,
         originTurnId: currentTurnId,
         ...(originDispatchAttempt !== undefined ? { originDispatchAttempt } : {}),
-        requesterOpenId: replyTargetSenderOpenId,
+        requesterOpenId: completionProposalRequesterOpenId,
       });
     } catch (error) {
       console.error(`botmux send: Completion Proposal 初始化失败: ${error instanceof Error ? error.message : String(error)}`);
@@ -17725,26 +17732,11 @@ async function cmdSend(
       // 显式 --mention（下面的 slash 分支只用 explicit mentions 拼 <at> 前缀）。
       if (!noMention && !noAutoMention && !isSlashSend && !customCard && !vcMeetingManagedSendOrigin) {
       // Bots actively in THIS conversation (thread root for thread-scope, chat for
-      // chat-scope). Used to gate the type-generic `cliId` alias so prose "@codex"
-      // resolves to the codex bot collaborating HERE, not every same-type bot
-      // (the fan-out that pulled all Codex-named bots into a topic). See
-      // eligibleAutoMentionAliases.
-      const convoBotAppIds = new Set<string>();
-      for (const sess of loadSessions().values()) {
-        if (sess.status !== 'active' || !sess.larkAppId) continue;
-        const here = isChatScope
-          ? sess.chatId === s.chatId
-          : (!!s.rootMessageId && sess.rootMessageId === s.rootMessageId);
-        if (here) convoBotAppIds.add(sess.larkAppId);
-      }
-      // Code is not scanned, names match as whole words, and only the sender-
-      // scoped cross-ref id is used (see resolveProseBotMentions). A named bot with no
-      // cross-ref entry is skipped with a warning so the gap is observable.
-      // Prose `@OtherBot` injects normally. (The off-topic sub-bot guard used to
-      // DROP this; we now let the model @ freely and pick the destination with
-      // --into instead of being silently dropped.)
-      const prose = resolveProseBotMentions({
-        text, botEntries, crossRef, selfAppId: appId, convoBotAppIds,
+      // chat-scope) gate type-generic aliases. The default-final precheck above
+      // reuses the same result; other paths resolve them on demand here.
+      const prose = defaultGroupFinalProse ?? resolveProseBotMentions({
+        text, botEntries, crossRef, selfAppId: appId,
+        convoBotAppIds: defaultGroupFinalConvoBotAppIds ?? collectConversationBotAppIds(),
         alreadyMentioned: mentions.map(m => m.open_id),
       });
       for (const name of prose.unresolved) {
@@ -17949,7 +17941,12 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread || topicMentions.muteAddressing)
+    const defaultFinalRecipient = defaultGroupFinalMention && groupFinalRequester?.isBot === false && mentions.length === 0
+      && !topicMentions.muteAddressing && !containsLarkAtTag(text) && !containsLarkAtTag(customCardPayload)
+      ? groupFinalRequester.openId : undefined;
+    if (defaultFinalRecipient) mentions.push({ open_id: defaultFinalRecipient, name: '' });
+    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread
+      || defaultGroupFinalRoute || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17960,13 +17957,12 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-    // Hiding the footer must not discard the recipient of an exact cross-chat reply.
-    // The implicit/default recipient additionally needs confirmed-human evidence;
-    // explicit --mention/--mention-back directives keep their existing semantics.
-    const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
-      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
+    // Keep an exact requester's notification visible when recipient footers are hidden.
+    const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false);
+    const requesterMentionInBody = (hasFollowedThreadMentions || !!defaultFinalRecipient)
       && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
-    const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
+    const renderMentionInBody = (openId: string) => requesterMentionInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
@@ -18319,7 +18315,8 @@ async function cmdSend(
       // Peer bots, other recipients and unknown identities need a new message
       // so their notification/automation cannot be swallowed by a PATCH.
       const onlyRequesterMentions = !explicitKnownBotMention && mentions.every(mention =>
-        mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false);
+        mention.open_id === defaultFinalRecipient
+        || (mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
       // A restored record can remain readable (for example via the Linux host
       // relay). Match the daemon's sandbox exclusion instead of reviving it.
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'

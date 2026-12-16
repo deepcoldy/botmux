@@ -9,6 +9,7 @@ import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/servic
 import { RECOVERY_NOTICE_MAX_AGE_MS } from '../src/services/ordinary-recovery-notice.js';
 import { StructuredMissingFinalWatchdog } from '../src/services/structured-missing-final.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
+import { DoubaoTurnTools } from '../src/services/doubao-transcript.js';
 import { PtyOutputGeneration } from '../src/utils/runtime-screen-status.js';
 import {
   attributableBridgeReplyMarkers,
@@ -23,6 +24,8 @@ const rigDirs: string[] = [];
 function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' | 'transcript'; zeroPrompt?: boolean; nativeIdentity?: boolean; provisionalStart?: boolean; deferStart?: boolean; ack?: boolean } = {}) {
   let now = 0;
   const queue = new CodexBridgeQueue(() => now);
+  const doubaoTurnTools = new DoubaoTurnTools();
+  if (cliId === 'doubao') queue.setCotObserver((entries, turn) => doubaoTurnTools.observe(turn, entries));
   queue.mark('om_turn', 'question', now, opts.attempt);
   const rigDir = mkdtempSync(join(tmpdir(), 'missing-final-rig-'));
   rigDirs.push(rigDir);
@@ -41,6 +44,7 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
   const scope: Record<string, any> = {
     config: { session: { dataDir: rigDir } },
     commitDoubaoExportMode,
+    doubaoTurnTools,
     lastInitConfig: { cliId, replyDelivery: opts.delivery ?? 'transcript', adoptMode: false, chatId: 'oc_own', rootMessageId: 'om_root', larkAppId: 'app-own', ...(opts.ack === false ? {} : { structuredNoticeAck: true as const }) },
     replyDeliveryMode: () => opts.delivery ?? 'transcript',
     zeroPromptTerminalSync: () => opts.zeroPrompt === true,
@@ -55,6 +59,7 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     createHash,
     codexBridgeQueue: queue,
     codexBridgeRolloutPath: 'live-transcript',
+    structuredBridgeDriverState: undefined,
     codexBridgeBaselineDone: true,
     inputDeliveryObservedCliSessionId: undefined,
     backend: {},
@@ -142,6 +147,75 @@ afterEach(() => {
 });
 
 describe('worker: missing structured final timeout', () => {
+  const ask = { kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' } as const;
+
+  it.each(['answered', 'No response after 120s'])('waits through the native question and collects one final after %s', answer => {
+    const r = workerRig('doubao');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => true;
+    r.scope.isStructuredBridgeLifecycleBlockingCli = () => false;
+    const blocked = loadWorkerFunction<() => boolean>('hasStructuredLifecycleBlock', r.scope);
+    r.queue.ingest([{ uuid: 'ask', timestampMs: 0, kind: 'cot', text: '', cotEntries: [ask] }]);
+    r.settle();
+    expect(blocked()).toBe(true);
+    expect(r.scope.currentDoubaoExportRecoveryView()).toBeUndefined();
+    // A second tool finishes, and the composer stops looking exportable.
+    r.queue.ingest([{ uuid: 'other', timestampMs: 1, kind: 'cot', text: '',
+      cotEntries: [{ kind: 'tool_result', id: 'other', result: 'ok' }] }]);
+    r.scope.cliAdapter.screenShowsNoPendingInput = () => false;
+    clock.mockReturnValue(2_000);
+    r.settle();
+    clock.mockReturnValue(120_000);
+    r.settle();
+    expect(r.queue.peek()).toHaveLength(1);
+    expect(r.scope.send).not.toHaveBeenCalled();
+    expect(doubaoExportOwnsTerminals(r.rigDir, 'live-transcript')).toBe(false);
+    r.queue.ingest([{ uuid: 'answer', timestampMs: 120_000, kind: 'cot', text: '',
+      cotEntries: [{ kind: 'tool_result', id: ask.id, result: answer }] }]);
+    expect(blocked()).toBe(false);
+    r.settle();
+    clock.mockReturnValue(135_000);
+    r.settle();
+    r.queue.ingest([{ uuid: 'final', timestampMs: 135_000, kind: 'assistant_final', text: 'done' }]);
+    expect(r.queue.drainEmittable()).toMatchObject([{ turnId: 'om_turn', finalText: 'done' }]);
+    r.settle();
+    expect(r.queue.drainEmittable()).toEqual([]);
+    expect(r.scope.emitTurnTerminal).not.toHaveBeenCalled();
+  });
+
+  it('bounds a missing question result even when its call is replayed', () => {
+    const r = workerRig('doubao');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    r.queue.ingest([{ uuid: 'ask', timestampMs: 0, kind: 'cot', text: '', cotEntries: [ask] }]);
+    r.settle();
+    clock.mockReturnValue(119_000);
+    r.queue.ingest([{ uuid: 'repeat', timestampMs: 119_000, kind: 'cot', text: '', cotEntries: [ask] }]);
+    r.settle();
+    expect(r.scope.doubaoTurnTools.count(r.queue.peek()[0])).toBe(1);
+    clock.mockReturnValue(180_000);
+    r.settle();
+    expect(r.scope.send).not.toHaveBeenCalled();
+    clock.mockReturnValue(210_000);
+    r.settle();
+    expect(r.scope.send).toHaveBeenCalledOnce();
+    expect(r.queue.peek()).toEqual([]);
+  });
+
+  it('does not carry a stopped question into another attempt of the same turn', () => {
+    const r = workerRig('doubao', { attempt: 1 });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    r.queue.ingest([{ uuid: 'ask', timestampMs: 0, kind: 'cot', text: '', cotEntries: [ask] }]);
+    expect(r.scope.structuredMissingFinalTarget()).toBeUndefined();
+    r.queue.dropPendingTurn('om_turn', 1, true);
+    r.queue.mark('om_turn', 'retry', 0, 2);
+    r.queue.ingest([{ uuid: 'new', timestampMs: 0, kind: 'user', text: 'retry' }]);
+    r.settle();
+    clock.mockReturnValue(21_000);
+    r.settle();
+    expect(r.scope.emitTurnTerminal).toHaveBeenCalledWith('om_turn', 'ambiguous', 'doubao_reply_not_collected', 2);
+  });
+
   it('lets Doubao export recovery own the idle window only when its native evidence is available', () => {
     const r = workerRig('doubao');
     r.scope.inputDeliveryObservedCliSessionId = '38451111111111111';
@@ -239,6 +313,19 @@ describe('worker: missing structured final timeout', () => {
     expect(r.scope.retireStructuredTurnAttribution).toHaveBeenCalledOnce();
     expect(r.scope.emitReadyCodexTurns).toHaveBeenCalledOnce();
     expect(r.scope.redriveRejectedStructuredReady).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('gives an export-only Doubao owner a single recovery notice (ack=%s)', ack => {
+    const r = workerRig('doubao', { ack });
+    r.scope.structuredBridgeDriverState = { exportOnly: true, assignmentOffset: 70, trajectoryOffset: 50 };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    r.settle();
+    clock.mockReturnValue(20_000);
+    r.settle(); r.settle();
+    expect(r.scope.send.mock.calls.map(([msg]) => msg)).toEqual([expect.objectContaining({
+      type: 'user_notify', turnId: 'om_turn', message: 'worker.doubao_export_only_not_collected',
+    })]);
+    expect(r.scope.pendingMissingFinalNotices.size).toBe(ack ? 1 : 0);
   });
 
   it('uses an ambiguous exact-attempt terminal for durable delivery without a duplicate IM notice', () => {
