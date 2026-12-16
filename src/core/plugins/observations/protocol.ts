@@ -230,6 +230,7 @@ export function sanitizeObservationMeta(
     const cleanKey = sanitizeObservationTextPreview(key, 64);
     if (!cleanKey || FORBIDDEN_META_KEYS.has(cleanKey)) continue;
     if (typeof value === 'string') {
+      if (containsSensitiveCallbackSecret(value)) continue;
       const cleanVal = sanitizeObservationTextPreview(value, PLUGIN_OBSERVATIONS_META_STRING_MAX_CHARS);
       if (cleanVal !== undefined) {
         out[cleanKey] = cleanVal;

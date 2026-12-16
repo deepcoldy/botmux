@@ -430,6 +430,29 @@ describe('plugin observations end-to-end loopback integration', () => {
       ),
     ).toBe('superseded');
 
+    // Review follow-up: overwriting an already-terminal failed trigger with interrupted
+    // or completed (dispatch_unknown -> interrupted/completed, turn_terminal -> interrupted)
+    // must keep first-terminal-entry uniqueness and never emit a second contradictory eventId.
+    asyncTriggerStore.recordPending(asyncSessionId, 'trg_fail_to_int', 6700, appId);
+    asyncTriggerStore.recordFailedStrict(asyncSessionId, 'trg_fail_to_int', 6750, appId, 'dispatch_unknown');
+    asyncTriggerStore.recordInterruptedStrict(asyncSessionId, 'trg_fail_to_int', 6800, appId);
+
+    asyncTriggerStore.recordPending(asyncSessionId, 'trg_term_to_int', 6900, appId);
+    asyncTriggerStore.recordTerminalFailureStrict(asyncSessionId, 'trg_term_to_int', 6950, appId, 'provider_err');
+    asyncTriggerStore.recordInterruptedStrict(asyncSessionId, 'trg_term_to_int', 7000, appId);
+
+    asyncTriggerStore.recordPending(asyncSessionId, 'trg_fail_to_ok', 7100, appId);
+    asyncTriggerStore.recordFailedStrict(asyncSessionId, 'trg_fail_to_ok', 7150, appId, 'dispatch_unknown');
+    asyncTriggerStore.recordCompletedStrict(asyncSessionId, 'trg_fail_to_ok', 'late completion', 7200, appId);
+
+    asyncTriggerStore.recordPending(asyncSessionId, 'trg_fail_to_ok_soft', 7220, appId);
+    asyncTriggerStore.recordFailedStrict(asyncSessionId, 'trg_fail_to_ok_soft', 7250, appId, 'dispatch_unknown');
+    asyncTriggerStore.recordCompleted(asyncSessionId, 'trg_fail_to_ok_soft', 'late soft completion', 7280, appId);
+
+    asyncTriggerStore.recordPending(asyncSessionId, 'trg_fail_to_repair', 7300, appId);
+    asyncTriggerStore.recordFailedStrict(asyncSessionId, 'trg_fail_to_repair', 7350, appId, 'dispatch_unknown');
+    asyncTriggerStore.repairPendingCompletion(asyncSessionId, 'trg_fail_to_repair', appId, 7300, 'repaired');
+
     await dispatcher.waitForIdle();
     const emitted = requests.flatMap(r => r.body.events);
     expect(emitted.map(e => ({ id: e.eventId, state: e.state, asyncStatus: e.meta?.asyncStatus }))).toEqual([
@@ -441,6 +464,11 @@ describe('plugin observations end-to-end loopback integration', () => {
       { id: 'trigger.result:trg_sup_after_fail', state: 'failed', asyncStatus: 'failed' },
       { id: 'trigger.result:trg_succ', state: 'resolved', asyncStatus: 'completed' },
       { id: 'trigger.result:trg_sup_pending', state: 'failed', asyncStatus: 'failed' },
+      { id: 'trigger.result:trg_fail_to_int', state: 'failed', asyncStatus: 'failed' },
+      { id: 'trigger.result:trg_term_to_int', state: 'failed', asyncStatus: 'failed' },
+      { id: 'trigger.result:trg_fail_to_ok', state: 'failed', asyncStatus: 'failed' },
+      { id: 'trigger.result:trg_fail_to_ok_soft', state: 'failed', asyncStatus: 'failed' },
+      { id: 'trigger.result:trg_fail_to_repair', state: 'failed', asyncStatus: 'failed' },
     ]);
 
     // R3-P2-1 (pins M25): post-barrier async dispatch fault persists dispatch_unknown via

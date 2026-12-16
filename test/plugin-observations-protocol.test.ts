@@ -558,8 +558,10 @@ describe('plugin observations protocol & host security boundaries', () => {
     expect(Array.from(sanitizeObservationTextPreview(huge)!).length).toBe(PLUGIN_OBSERVATIONS_TEXT_PREVIEW_MAX_CHARS);
     expect(sanitizeObservationTextPreview(`a${' '.repeat(5_000)}hello`)).toBe('a hello');
 
-    // Prototype keys are ignored without consuming metadata key budget.
-    const rawMeta = JSON.parse('{"__proto__":"bad","constructor":"bad","safe":"ok"}') as Record<string, unknown>;
+    // Prototype keys are ignored without consuming metadata key budget, and secret-bearing values are dropped.
+    const rawMeta = JSON.parse(
+      '{"__proto__":"bad","constructor":"bad","oauth":"http://127.0.0.1:9768/callback?code=SECRET","term":"http://192.168.1.50:3456?token=SECRET","safe":"ok"}',
+    ) as Record<string, unknown>;
     const sanitizedMeta = sanitizeObservationMeta(rawMeta);
     expect(sanitizedMeta).toEqual({ safe: 'ok' });
     expect(Object.keys(sanitizedMeta!)).toEqual(['safe']);

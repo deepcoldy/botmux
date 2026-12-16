@@ -237,6 +237,10 @@ export function setAsyncTriggerSettlementObserver(
   settlementObserver = observer;
 }
 
+function isTerminalStatus(status: PersistedAsyncTriggerResult['status'] | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'interrupted';
+}
+
 function notifyAsyncTriggerSettlement(event: AsyncTriggerSettledTransition | undefined): void {
   if (!event || !settlementObserver) return;
   try {
@@ -272,7 +276,7 @@ export function recordCompleted(
     // with Ctrl+C, but must not rewrite the externally observed cancellation.
     if (prev?.status === 'interrupted'
       || (prev?.status === 'failed' && prev.reason === 'turn_terminal')) return;
-    const wasCompleted = prev?.status === 'completed';
+    const wasTerminal = isTerminalStatus(prev?.status);
     file.results[triggerId] = {
       status: 'completed',
       createdAt: prev?.createdAt ?? completedAt,
@@ -282,7 +286,7 @@ export function recordCompleted(
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
     save(sessionId, file);
-    if (!wasCompleted && file.ownerLarkAppId) {
+    if (!wasTerminal && file.ownerLarkAppId) {
       transition = {
         ownerLarkAppId: file.ownerLarkAppId,
         sessionId,
@@ -321,7 +325,7 @@ export function recordCompletedStrict(
     // with Ctrl+C, but must not rewrite the externally observed cancellation.
     if (prev?.status === 'interrupted'
       || (prev?.status === 'failed' && prev.reason === 'turn_terminal')) return 'terminal' as const;
-    const wasCompleted = prev?.status === 'completed';
+    const wasTerminal = isTerminalStatus(prev?.status);
     file.results[triggerId] = {
       status: 'completed',
       createdAt: prev?.createdAt ?? completedAt,
@@ -331,7 +335,7 @@ export function recordCompletedStrict(
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
     saveStrict(sessionId, file);
-    if (!wasCompleted && file.ownerLarkAppId) {
+    if (!wasTerminal && file.ownerLarkAppId) {
       transition = {
         ownerLarkAppId: file.ownerLarkAppId,
         sessionId,
@@ -364,17 +368,20 @@ export function repairPendingCompletion(
     const result = file.results[triggerId];
     if (!owner || file.ownerLarkAppId !== owner || !isValidPersistedResult(result)) return undefined;
     if (result.createdAt === createdAt && canRecoverCompletion(result)) {
+      const wasTerminal = isTerminalStatus(result.status);
       const completedAt = Date.now();
       file.results[triggerId] = { status: 'completed', createdAt, completedAt, content };
       saveStrict(sessionId, file);
-      transition = {
-        ownerLarkAppId: owner,
-        sessionId,
-        triggerId,
-        status: 'completed',
-        settledAtMs: completedAt,
-        content,
-      };
+      if (!wasTerminal) {
+        transition = {
+          ownerLarkAppId: owner,
+          sessionId,
+          triggerId,
+          status: 'completed',
+          settledAtMs: completedAt,
+          content,
+        };
+      }
     }
     return { triggerId, ownerLarkAppId: owner, result: file.results[triggerId] };
   });
@@ -665,6 +672,7 @@ export function recordInterruptedStrict(
     const prev = file.results[triggerId];
     if (prev?.status === 'completed') return 'already_completed' as const;
     if (prev?.status === 'interrupted') return 'written_failed' as const;
+    const wasTerminal = isTerminalStatus(prev?.status);
     file.ownerLarkAppId = ownerLarkAppId;
     file.results[triggerId] = {
       status: 'interrupted',
@@ -673,14 +681,16 @@ export function recordInterruptedStrict(
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
     saveStrict(sessionId, file);
-    transition = {
-      ownerLarkAppId,
-      sessionId,
-      triggerId,
-      status: 'interrupted',
-      settledAtMs: interruptedAt,
-      errorCode: 'interrupted',
-    };
+    if (!wasTerminal) {
+      transition = {
+        ownerLarkAppId,
+        sessionId,
+        triggerId,
+        status: 'interrupted',
+        settledAtMs: interruptedAt,
+        errorCode: 'interrupted',
+      };
+    }
     return 'written_failed' as const;
   });
   notifyAsyncTriggerSettlement(transition);
