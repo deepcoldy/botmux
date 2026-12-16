@@ -276,7 +276,8 @@ jobs:
   # Bun-compatible unit tests execute on `bun-test` alone; Vitest covers ONLY the
   # locked `test/vitest-only-allowlist.json` slice. On 2026-12-16 the remaining
   # allowlist moved to two duration-balanced shards to halve the ~11-minute
-  # single-shard wall, with a 15-minute bound for runner variance:
+  # single-shard wall. The job-wide 20-minute cap (setup/build included) keeps
+  # the same loaded-runner variance margin the Bun shards need:
   #   - `docs_only=true`: shard 1 runs every registered doc consistency test;
   #   - `vitest_mode=targeted-empty`: localized PRs with 0 affected allowlist
   #     files fast-pass in ~5s (all affected non-allowlist tests + canaries run
@@ -291,7 +292,7 @@ jobs:
   test:
     name: test (${{ matrix.shard }}/2)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -542,8 +543,11 @@ jobs:
   # full-suite slice inside the 10-minute wall target with default file concurrency.
   # Batchable files have both a 50-file cap and a 10-second recorded-duration cap,
   # preventing an otherwise balanced shard from ending with a multi-minute batch.
-  # The 15-minute limit still bounds a hung shard without turning ordinary setup
-  # or runner variance into a cancellation.
+  # The cap is job-wide and also covers checkout/install/build/self-check (~1–2.5
+  # min per shard). Healthy slots finish the test phase in 6.7–8.5 min, but run
+  # 49775511596 showed loaded pool slots needing 12.7–14.3 min with the shard at
+  # 97–99% when the old 15-minute job cap killed it; 25 minutes keeps a real hang
+  # bounded while absorbing that observed ~1.8x runner variance.
   # test/bun-shard-timings.json keeps heaviest files first on separate shards.
   # Dual-pool runner routing (shared by `build`, `test`, `test-ok`,
   # `bun-test-shards`, and `bun-test`; packaging jobs `bun-binary*` stay on
@@ -560,7 +564,7 @@ jobs:
   bun-test-shards:
     name: bun-test (${{ matrix.shard }}/8)
     runs-on: ${{ fromJSON(vars.SELF_HOSTED_TEST_RUNNERS == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == 'deepcoldy') || (github.event_name == 'issue_comment' && inputs.use_self_hosted == true)) && '["self-hosted","Linux","X64","botmux-ci"]' || '"ubuntu-latest"') }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

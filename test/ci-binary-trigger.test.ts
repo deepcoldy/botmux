@@ -1309,10 +1309,10 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
     expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(10);
-    expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(15);
+    expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(20);
     expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(10);
-    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeLessThanOrEqual(15);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeLessThanOrEqual(25);
   });
 
   it('keeps the test fan-out inside self-hosted and GitHub-hosted concurrency budgets', () => {
