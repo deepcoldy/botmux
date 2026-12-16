@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { freemem, loadavg, totalmem } from 'node:os';
-import type { HostReading } from './host-overload-alert.js';
+import type { HostReading, MemoryPsi } from './host-overload-alert.js';
 import { parseVmStat } from './resource-monitor/darwin.js';
 import { parseMeminfo } from './resource-monitor/procfs.js';
 
@@ -12,6 +12,29 @@ export interface OverloadHostReadingDeps {
   loadavg?: () => number[];
   readMeminfo?: () => string;
   readVmStat?: () => string;
+  includeMemoryPsi?: boolean;
+  readMemoryPressure?: () => string;
+}
+
+function readMemoryPsi(read: () => string): MemoryPsi | undefined {
+  let raw: string;
+  try {
+    raw = read();
+  } catch {
+    // PSI is optional on Linux. Keep the memory-usage check if unavailable.
+    return undefined;
+  }
+  const avg60 = new Map<string, number>();
+  for (const line of raw.split('\n')) {
+    const match = /^(some|full)[ \t]+(?:[^\s]+[ \t]+)*avg60=(\d+(?:\.\d+)?)(?:[ \t]|$)/.exec(line);
+    if (match) avg60.set(match[1], Number(match[2]));
+  }
+  const someAvg60 = avg60.get('some');
+  const fullAvg60 = avg60.get('full');
+  if (someAvg60 === undefined || fullAvg60 === undefined || someAvg60 > 100 || fullAvg60 > 100) {
+    return undefined;
+  }
+  return { someAvg60, fullAvg60 };
 }
 
 /** Cheap host counters only: reuse the dashboard's available-memory parsers,
@@ -38,6 +61,9 @@ export function readOverloadHostReading(deps: OverloadHostReadingDeps = {}): Hos
     const mem = parseMeminfo(raw);
     reading.memTotalBytes = mem.memTotalBytes;
     reading.memAvailableBytes = mem.memAvailableBytes;
+    if (deps.includeMemoryPsi) {
+      reading.memoryPsi = readMemoryPsi(deps.readMemoryPressure ?? (() => readFileSync('/proc/pressure/memory', 'utf8')));
+    }
   } else if (hostPlatform === 'darwin') {
     const raw = (deps.readVmStat ?? (() => execFileSync('/usr/bin/vm_stat', {
       encoding: 'utf8', timeout: 500, maxBuffer: 64 * 1024,
