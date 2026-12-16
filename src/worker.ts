@@ -61,6 +61,7 @@ import {
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { isMaintenanceTurnId } from './core/turn-outcome.js';
+import { IDLE_AUTO_COMPACT_TURN_PREFIX } from './core/idle-auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
 import { probeCodexProfileCapability, validateCodexProfile, type CodexProfileCapability } from './services/codex-profiles.js';
@@ -14064,6 +14065,9 @@ function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): 
     return;
   }
   emitTurnTerminal(pending.turnId, 'ambiguous', 'compact_unconfirmed');
+  // Idle auto-compact already owns a single daemon-side interrupted notice.
+  // A second worker warning here would post both for the same uncertain turn.
+  if (pending.turnId.startsWith(IDLE_AUTO_COMPACT_TURN_PREFIX)) return;
   if (isMaintenanceTurnId(pending.turnId)
     && maintenanceCompactWarnedGeneration === cliSpawnGeneration) {
     return;
@@ -14072,6 +14076,14 @@ function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): 
     maintenanceCompactWarnedGeneration = cliSpawnGeneration;
   }
   send({ type: 'user_notify', turnId: pending.turnId, message: t('worker.codex_app.compact_unconfirmed') });
+}
+
+/** A generation change revokes the old control socket. Settle its compact while
+ * the stored generation still matches; the later socket close then has no pending
+ * record to race with a replacement generation. */
+function settleCodexAppCompactBeforeGenerationChange(): void {
+  const pending = nativeCompact;
+  if (pending) finishCodexAppCompact(pending.socket, pending.requestId, false);
 }
 
 function requestCodexAppCompact(input: AppCompactInput): void {
@@ -14087,9 +14099,13 @@ function requestCodexAppCompact(input: AppCompactInput): void {
     if (input.queuedActivationToken) acknowledgeQueuedActivationToken(input.queuedActivationToken);
     if (input.followUpTurnId) emitTurnTerminal(input.followUpTurnId, 'failed', 'compact_unavailable');
     emitTurnTerminal(turnId, 'failed', 'compact_unavailable');
-    // Same maintenance-turn boundary as finishCodexAppCompact: unattended
-    // auto-compact retries must not post a repeated topic warning.
-    if (!isMaintenanceTurnId(turnId)) {
+    // Maintenance failures are visible once per CLI generation, except idle
+    // compact whose daemon sweep owns the sole interrupted notice.
+    const maintenance = isMaintenanceTurnId(turnId);
+    const idleMaintenance = turnId.startsWith(IDLE_AUTO_COMPACT_TURN_PREFIX);
+    const notify = !maintenance || (!idleMaintenance && maintenanceCompactWarnedGeneration !== cliSpawnGeneration);
+    if (notify) {
+      if (maintenance) maintenanceCompactWarnedGeneration = cliSpawnGeneration;
       send({ type: 'user_notify', turnId, message: t('worker.codex_app.compact_unavailable') });
     }
     if (isPromptReady && !nativeCompact) send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode });
@@ -14204,6 +14220,9 @@ function stopCodexAppControlChannel(
   opts: { preserveDispatchRecovery?: boolean } = {},
 ): void {
   codexAppControlStopping = true;
+  // Destroying the socket makes its close handler too late for a hard-exit or
+  // natural runner-exit path. Settle while the generation still matches.
+  settleCodexAppCompactBeforeGenerationChange();
   clearCodexAppInterruptTarget();
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
@@ -56466,6 +56485,7 @@ function killCli(opts: {
   // Invalidate an in-flight async spawn before any other teardown hook runs. The
   // remaining cleanup is synchronous today, but generation ownership must not
   // depend on that implementation detail.
+  settleCodexAppCompactBeforeGenerationChange();
   cliSpawnGeneration++;
   // A killed generation's submit-ready nonce must never release a replacement's
   // first prompt; the next spawn minting its own nonce re-arms from scratch.
@@ -56763,6 +56783,7 @@ async function restartCliProcess(
   // this begin→ready/settled sequence must share the same episode identity.
   const restartEpisode = ++restartEpisodeSeq;
   activeRestartEpisode = restartEpisode;
+  settleCodexAppCompactBeforeGenerationChange();
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
   failPendingOnlyLoopsControlRequests('unavailable');

@@ -921,7 +921,7 @@ function privateIntermediateOutput(turn: ActiveTurn | null | undefined): boolean
 }
 
 function emitRunnerState(
-  busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined,
+  busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined || compactBlocksNativeTurn(),
   tracksTurn = activeTurn !== null,
 ): void {
   const activeReplyTurnId = replyOwner(activeTurn)?.replyTurnId;
@@ -1010,7 +1010,7 @@ function cancelRunnerIdleSettle(): void {
  * started native turn cannot be overwritten by a stale busy:false callback. */
 function settleRunnerState(): void {
   if (generationFenced) return;
-  if (compactPending || nativeActiveTurnId !== undefined) {
+  if (compactBlocksNativeTurn() || nativeActiveTurnId !== undefined) {
     cancelRunnerIdleSettle();
     emitRunnerState(true, activeTurn !== null);
     return;
@@ -1019,7 +1019,7 @@ function settleRunnerState(): void {
   runnerIdleSettleTimer = setTimeout(() => {
     runnerIdleSettleTimer = undefined;
     if (generationFenced) return;
-    const busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined;
+    const busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined || compactBlocksNativeTurn();
     emitRunnerState(busy, activeTurn !== null);
     if (!busy) prompt();
   }, RUNNER_IDLE_SETTLE_MS);
@@ -1326,7 +1326,65 @@ const sideQuestion = new CodexAppSideQuestion();
 // A timeout releases the caller, never native ownership. Once an outcome is
 // ambiguous, forbid further maintenance/Goal steering in this process.
 let compactUncertain = false;
-let compactPending: { requestId: string; nativeId?: string; observed: boolean; timer: NodeJS.Timeout } | undefined;
+interface CompactNativeOwnership {
+  nativeId?: string;
+  startedNativeIds: Set<string>;
+}
+let compactPending: { requestId: string; timer: NodeJS.Timeout } & CompactNativeOwnership | undefined;
+interface UncertainCompactRecovery extends CompactNativeOwnership {
+  threadId: string;
+  nativeTerminal: boolean;
+  deadlineAtMs: number;
+}
+let compactRecovery: UncertainCompactRecovery | undefined;
+
+function compactRecoveryTimeoutMs(): number {
+  if (process.env.NODE_ENV === 'test') {
+    const override = Number(process.env.BOTMUX_TEST_COMPACT_RECOVERY_TIMEOUT_MS);
+    if (Number.isFinite(override) && override > 0) return override;
+  }
+  return CODEX_APP_NO_PROGRESS_TIMEOUT_MS;
+}
+
+/** A compact whose terminal notification may be lost still owns the native
+ * thread until its exact turn is proved terminal. A history-proven terminal
+ * recovery record remains only to consume a duplicate/late notification. */
+function compactBlocksNativeTurn(): boolean {
+  return compactPending !== undefined || (compactRecovery !== undefined && !compactRecovery.nativeTerminal);
+}
+
+function fenceCompactOwnership(reason: string): void {
+  if (generationFenced) return;
+  generationFenced = true;
+  cancelUserInputRequests();
+  cancelAsyncUserInputRequests();
+  emitLifecycle({ kind: 'fatal', operation: 'runner', category: 'protocol' });
+  writeLine(`[codex-app] fenced generation: ${reason}`);
+}
+
+/** Never infer compact identity from turn/started arrival order. A second
+ * distinct native turn is an ownership conflict even if it later completes. */
+function noteCompactNativeStarted(ownership: CompactNativeOwnership, nativeId: string): boolean {
+  if ((ownership.startedNativeIds.size > 0 && !ownership.startedNativeIds.has(nativeId))
+      || (ownership.nativeId !== undefined && ownership.nativeId !== nativeId)) {
+    fenceCompactOwnership(`conflicting native turns during compact (${[...ownership.startedNativeIds, nativeId].join(',')})`);
+    return false;
+  }
+  ownership.startedNativeIds.add(nativeId);
+  return true;
+}
+
+function noteCompactNativeEvidence(ownership: CompactNativeOwnership, nativeId: string): boolean {
+  // Evidence is causal only for a turn started during THIS compact attempt. An
+  // old compaction item can arrive while the current turn/started is delayed.
+  if (!ownership.startedNativeIds.has(nativeId)
+      || (ownership.nativeId !== undefined && ownership.nativeId !== nativeId)) {
+    fenceCompactOwnership(`compaction evidence does not match the current native turn (${nativeId})`);
+    return false;
+  }
+  ownership.nativeId = nativeId;
+  return true;
+}
 
 function finishNativeCompact(requestId: string, ok: boolean): void {
   if (compactPending?.requestId !== requestId) return;
@@ -1335,6 +1393,69 @@ function finishNativeCompact(requestId: string, ok: boolean): void {
   emitMarker('compact_result', { requestId, ok });
   settleRunnerState();
   if (queue.length && !nativeActiveTurnId) void drainQueue();
+}
+
+function settleUncertainCompact(recovery: UncertainCompactRecovery, nativeTurn: JsonObject): void {
+  if (compactRecovery !== recovery || recovery.nativeTerminal || !isProvenTerminalCompactTurn(nativeTurn)) return;
+  recovery.nativeTerminal = true;
+  if (recovery.nativeId && nativeActiveTurnId === recovery.nativeId) {
+    nativeActiveTurnId = undefined;
+    publishInterruptTarget();
+  }
+  settleRunnerState();
+  if (queue.length && nativeActiveTurnId === undefined) void drainQueue();
+}
+
+function fenceUncertainCompact(recovery: UncertainCompactRecovery): void {
+  if (compactRecovery !== recovery || recovery.nativeTerminal || generationFenced) return;
+  fenceCompactOwnership(`compact turn ${recovery.nativeId ?? '(not started)'} has no terminal proof`);
+}
+
+/** Reconcile only the exact native compact id. An inProgress/missing row keeps
+ * the pin; repeated bounded scans end in a signed fatal rather than either a
+ * permanent FIFO wedge or a concurrent business turn. */
+async function reconcileUncertainCompact(recovery: UncertainCompactRecovery): Promise<void> {
+  const owner = client;
+  while (compactRecovery === recovery && !recovery.nativeTerminal && !generationFenced
+      && client === owner && !owner.hasExited) {
+    if (Date.now() >= recovery.deadlineAtMs) {
+      fenceUncertainCompact(recovery);
+      return;
+    }
+    const nativeId = recovery.nativeId;
+    if (nativeId) {
+      const scanDeadlineAtMs = Math.min(Date.now() + RECONCILIATION_TIMEOUT_MS, recovery.deadlineAtMs);
+      let cursor: string | null | undefined;
+      try {
+        for (let page = 0; page < RECONCILIATION_PAGE_LIMIT; page++) {
+          const remaining = scanDeadlineAtMs - Date.now();
+          if (remaining <= 0) break;
+          const result = await owner.request('thread/turns/list', {
+            threadId: recovery.threadId,
+            ...(cursor ? { cursor } : {}),
+            limit: RECONCILIATION_PAGE_SIZE,
+            sortDirection: 'desc',
+            itemsView: 'full',
+          }, { timeoutMs: remaining });
+          const terminal = (Array.isArray(result?.data) ? result.data : []).find(
+            (candidate: JsonObject) => candidate?.id === nativeId && isProvenTerminalCompactTurn(candidate),
+          );
+          if (terminal) {
+            settleUncertainCompact(recovery, terminal);
+            return;
+          }
+          cursor = typeof result?.nextCursor === 'string' ? result.nextCursor : null;
+          if (!cursor) break;
+        }
+      } catch (error) {
+        if (compactRecovery === recovery && !recovery.nativeTerminal && !generationFenced) {
+          writeLine(`[codex-app] compact history reconciliation failed: ${asError(error).message}`);
+        }
+      }
+    }
+    const remaining = recovery.deadlineAtMs - Date.now();
+    if (remaining > 0) await delay(Math.min(RECONCILIATION_KEEP_PENDING_RETRY_MS, remaining));
+  }
 }
 
 async function runNativeCompact(action: { requestId: string; threadId: string }): Promise<void> {
@@ -1346,15 +1467,26 @@ async function runNativeCompact(action: { requestId: string; threadId: string })
     return;
   }
   const uncertain = () => {
-    if (compactPending?.requestId !== requestId) return;
+    if (generationFenced) return;
+    const pending = compactPending;
+    if (pending?.requestId !== requestId) return;
     compactUncertain = true;
+    const recovery: UncertainCompactRecovery = {
+      threadId: action.threadId,
+      nativeId: pending.nativeId,
+      startedNativeIds: new Set(pending.startedNativeIds),
+      nativeTerminal: false,
+      deadlineAtMs: Date.now() + compactRecoveryTimeoutMs(),
+    };
+    compactRecovery = recovery;
     finishNativeCompact(requestId, false);
+    void reconcileUncertainCompact(recovery);
   };
   const timeout = process.env.NODE_ENV === 'test' && Number(process.env.BOTMUX_TEST_COMPACT_MS) > 0
     ? Number(process.env.BOTMUX_TEST_COMPACT_MS) : 120_000;
   const timer = setTimeout(uncertain, timeout);
   timer.unref();
-  compactPending = { requestId, observed: false, timer };
+  compactPending = { requestId, startedNativeIds: new Set(), timer };
   cancelRunnerIdleSettle();
   emitRunnerState(true, false);
   try {
@@ -1450,6 +1582,12 @@ function isTerminalNativeTurn(turn: JsonObject): boolean {
     || turn.status === 'completed'
     || turn.status === 'failed'
     || turn.status === 'interrupted';
+}
+
+/** Compact recovery cannot reuse the legacy business-turn convention that a
+ * missing status is terminal. Only an explicit protocol terminal is proof. */
+function isProvenTerminalCompactTurn(turn: JsonObject): boolean {
+  return turn?.status === 'completed' || turn?.status === 'failed' || turn?.status === 'interrupted';
 }
 
 /** Rebuild only from content causally after the exact user item. Never reuse
@@ -1667,10 +1805,13 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     return;
   }
   const notificationTurnId = params.turnId ?? params.turn?.id;
-  if (compactPending && typeof notificationTurnId === 'string') {
-    if (msg.method === 'turn/started' && !compactPending.nativeId) compactPending.nativeId = notificationTurnId;
-    if (compactPending.nativeId === notificationTurnId && (msg.method === 'thread/compacted'
-      || (msg.method === 'item/completed' && params.item?.type === 'contextCompaction'))) compactPending.observed = true;
+  const compactOwnership = compactPending
+    ?? (compactRecovery && !compactRecovery.nativeTerminal ? compactRecovery : undefined);
+  if (compactOwnership && typeof notificationTurnId === 'string') {
+    if (msg.method === 'turn/started' && !noteCompactNativeStarted(compactOwnership, notificationTurnId)) return;
+    if ((msg.method === 'thread/compacted'
+        || (msg.method === 'item/completed' && params.item?.type === 'contextCompaction'))
+      && !noteCompactNativeEvidence(compactOwnership, notificationTurnId)) return;
   }
   if (args.disableCliBypass && activeTurn && activeTurn.nativeTurnId && activeTurn.nativeTurnId === notificationTurnId
     && !activeTurn.completed && !activeTurn.interruptRequested && !generationFenced) {
@@ -1778,7 +1919,13 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
       publishInterruptTarget();
     }
     if (compactPending && completedId && compactPending.nativeId === completedId) {
-      finishNativeCompact(compactPending.requestId, compactPending.observed && nativeTurn.status === 'completed');
+      finishNativeCompact(compactPending.requestId, nativeTurn.status === 'completed');
+      return;
+    }
+    if (compactRecovery && completedId && compactRecovery.nativeId === completedId) {
+      // A late/duplicate compact completion is never evidence about a business
+      // turn that may already have started after history proved this terminal.
+      settleUncertainCompact(compactRecovery, nativeTurn);
       return;
     }
     const turn = activeTurn;
@@ -2340,7 +2487,7 @@ function inGroupMode(turn: ActiveTurn): boolean {
  */
 function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined, privateTurn = false): boolean {
   // Autonomous Goal turns have no private owner. A merged turn shares one answer.
-  return !compactUncertain && !compactPending && isDutyTurn(head.replyTurnId) === privateTurn
+  return !compactUncertain && !compactBlocksNativeTurn() && isDutyTurn(head.replyTurnId) === privateTurn
     && head.codexAppSteerable === true
     && codexAsyncSteerTargetMatches(head.replyTurnId, head.codexAppInput, nativeTurnId)
     && (!head.codexAppInput?.steerTargetTurnId
@@ -3149,7 +3296,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
 }
 
 async function drainQueue(): Promise<void> {
-  if (processing || compactPending) return;
+  if (processing || compactBlocksNativeTurn()) return;
   processing = true;
   try {
     while (queue.length > 0) {

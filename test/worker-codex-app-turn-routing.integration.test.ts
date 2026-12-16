@@ -852,6 +852,165 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 40_000);
 
+  it('leaves an idle auto-compact uncertainty notice to the daemon sweep', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-idle-notify-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-idle-notify');
+    const turnId = 'auto-compact:idle:probe';
+    const child = spawnWorker(root, sessionId, fakeCodex, join(root, 'requests.jsonl'), 'success', logs, messages, undefined, {
+      BOTMUX_TEST_COMPACT_MS: '80',
+      BOTMUX_TEST_COMPACT_RECOVERY_TIMEOUT_MS: '2000',
+      FAKE_COMPACT_MODE: 'timeout',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId, content: '/compact' });
+      await waitFor(child, logs, () => messages.some(m => m.type === 'turn_terminal' && m.turnId === turnId));
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === turnId)).toEqual([
+        expect.objectContaining({ status: 'ambiguous', errorCode: 'compact_unconfirmed' }),
+      ]);
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === turnId)).toEqual([]);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
+  it('fails the worker generation closed when an uncertain compact terminal is permanently lost', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-lost-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-lost');
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages, undefined, {
+      BOTMUX_TEST_COMPACT_MS: '80',
+      BOTMUX_TEST_COMPACT_RECOVERY_TIMEOUT_MS: '500',
+      FAKE_COMPACT_MODE: 'lost-terminal',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      child.send({ type: 'raw_input', turnId: 'auto-compact:lost', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'user_notify' && m.turnId === 'auto-compact:lost',
+      ));
+      child.send({ type: 'raw_input', turnId: 'om_after_lost_compact', content: 'after' });
+      await waitForChildExit(child, logs, 20_000);
+      expect(messages.some(m => m.type === 'error'
+        && m.message.includes('runner/protocol'))).toBe(true);
+      expect(messages.filter(m => m.type === 'final_output' && m.turnId === 'om_after_lost_compact')).toEqual([]);
+      expect(readRequests(logPath).filter(request => request.method === 'turn/start')).toEqual([]);
+      expect(readRequests(logPath).some(request => request.method === 'thread/turns/list')).toBe(true);
+    } finally {
+      await stopChild(child);
+    }
+  }, 30_000);
+
+  it.each(['om_compact_early_fatal', 'auto-compact:idle:early_fatal'])('settles compact before an early runner fatal, %s', async turnId => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-early-fatal-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-early-fatal');
+    const child = spawnWorker(root, sessionId, fakeCodex, join(root, 'requests.jsonl'), 'success', logs, messages, undefined, {
+      FAKE_COMPACT_MODE: 'stale-evidence-after-start',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId, content: '/compact' });
+      await waitForChildExit(child, logs, 20_000);
+      expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === turnId)).toEqual([
+        expect.objectContaining({ status: 'ambiguous', errorCode: 'compact_unconfirmed' }),
+      ]);
+      expect(messages.some(m => m.type === 'error' && m.message.includes('runner/protocol'))).toBe(true);
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === turnId))
+        .toHaveLength(turnId.startsWith('auto-compact:idle:') ? 0 : 1);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
+  it('settles a pending native compact exactly once when the CLI generation restarts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-restart-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-restart');
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages, undefined, {
+      FAKE_COMPACT_MODE: 'lost-terminal',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      child.send({ type: 'raw_input', turnId: 'om_compact_restart', content: '/compact' });
+      await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
+      child.send({ type: 'restart', reason: 'operator', attemptId: 'restart-during-compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart',
+      ), 10_000);
+      expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_compact_restart')).toEqual([
+        expect.objectContaining({ status: 'ambiguous', errorCode: 'compact_unconfirmed' }),
+      ]);
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'om_compact_restart')).toHaveLength(1);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
+  it('does not spend the replacement generation warning budget on an old auto-compact close', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-restart-auto-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const compactModePath = join(root, 'compact-mode');
+    writeFileSync(compactModePath, 'lost-terminal');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-restart-auto');
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages, undefined, {
+      FAKE_COMPACT_MODE_PATH: compactModePath,
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'auto-compact:old-generation', content: '/compact' });
+      await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
+      child.send({ type: 'restart', reason: 'operator', attemptId: 'restart-auto-compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:old-generation',
+      ), 10_000);
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:old-generation')).toHaveLength(1);
+
+      writeFileSync(compactModePath, 'rpc-error');
+      child.send({ type: 'raw_input', turnId: 'auto-compact:new-generation', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:new-generation',
+      ));
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:new-generation')).toHaveLength(1);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
   it('warns once across repeated unattended compacts when the RPC keeps failing definitely', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-rpcerr-'));
     tempDirs.add(root);
@@ -885,6 +1044,45 @@ describe('Codex App worker queued-turn attribution', () => {
       ));
       await new Promise(resolve => setTimeout(resolve, 400));
       expect(messages.filter(m => m.type === 'user_notify')).toHaveLength(0);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
+  it('warns once per generation when an older runner has no compact capability', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-no-capability-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-no-capability');
+    const child = spawnWorker(root, sessionId, fakeCodex, join(root, 'requests.jsonl'), 'success', logs, messages, undefined, {
+      BOTMUX_TEST_CODEX_APP_RUNNER_PATH: resolve('test/fixtures/codex-app-identity-runner.ts'),
+      FAKE_CODEX_IDENTITY_MODE: 'same',
+      FAKE_CODEX_IDENTITY_REPORT: join(root, 'identity.jsonl'),
+      FAKE_CODEX_IDENTITY_TRIGGER: join(root, 'identity-trigger'),
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-1', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-1',
+      ));
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:no-capability-1')).toHaveLength(1);
+
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-2', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-2',
+      ));
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:no-capability-2')).toEqual([
+        expect.objectContaining({ status: 'failed', errorCode: 'compact_unavailable' }),
+      ]);
+      expect(messages.filter(m => m.type === 'user_notify')).toEqual([]);
     } finally {
       await stopChild(child);
     }
