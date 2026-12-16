@@ -687,6 +687,38 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
       expect(isolationPanePolicyDigest({ readIsolation: false, writeSandbox: false, cliId }))
         .toBe(legacyDarwinPolicyDigest(cliId, false));
     }
+    // Scratch already exposes the full filesystem through its COW view and never
+    // consumes sandboxReadonlyPaths. Its pre-change digest and live pane must
+    // remain valid instead of paying an oncall-only cold-spawn migration.
+    for (const cliId of ['traex', 'coco']) {
+      const scratchDigest = isolationPanePolicyDigest({
+        readIsolation: true, writeSandbox: true, scratchSandbox: true, cliId,
+      });
+      expect(scratchDigest, `${cliId} scratch digest`).toBe(legacyDarwinPolicyDigest(cliId, true));
+      const oldScratchMarker = JSON.stringify({
+        version: 27,
+        bootId: `pre-trae-plugin-cache-scratch-${cliId}`,
+        capabilities: [...CAPS_ON],
+        state: 'committed',
+        originChannelId: G1,
+        readIsolation: true,
+        writeSandbox: true,
+        policyDigest: legacyDarwinPolicyDigest(cliId, true),
+      });
+      const scratchReattachSafe = isolatedPaneReattachSafe(oldScratchMarker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: scratchDigest,
+      });
+      expect(scratchReattachSafe, `${cliId} scratch marker`).toBe(true);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: scratchReattachSafe,
+      }), `${cliId} scratch migration`).toEqual({ action: 'reattach' });
+    }
   });
 
   it('keeps a committed v27 policy-off tombstone valid because its semantics did not change', () => {

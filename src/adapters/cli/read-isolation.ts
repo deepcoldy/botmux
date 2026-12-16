@@ -1161,6 +1161,10 @@ function normalizeIsolationCapabilities(
 export interface IsolationPanePolicyInput {
   readIsolation: boolean;
   writeSandbox: boolean;
+  /** Darwin scratch uses a full-root COW view, not the oncall fs-policy mounts.
+   *  Adapter mount contracts must stay off this input so scratch digests retain
+   *  their historical bytes and live panes can reattach. */
+  scratchSandbox?: boolean;
   readDenyExtraPaths?: readonly string[];
   writeAllowExtraPaths?: readonly string[];
   readOnlyExtraPaths?: readonly string[];
@@ -1216,7 +1220,7 @@ export function isolationPanePolicyDigest(input: IsolationPanePolicyInput): stri
     // marker/tombstone version bump that would cold-spawn unrelated CLIs and
     // policy-off panes whose contracts did not change. Omit the key entirely
     // for every other input so their historical digests stay byte-identical.
-    ...(input.writeSandbox && (input.cliId === 'traex' || input.cliId === 'coco')
+    ...(input.writeSandbox && !input.scratchSandbox && (input.cliId === 'traex' || input.cliId === 'coco')
       ? { adapterMountContract: 'trae-plugin-cache-readonly-v1' }
       : {}),
   })).digest('hex');

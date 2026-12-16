@@ -4062,6 +4062,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   pluginGenerationPrepared?: boolean;
   readIsolation: boolean;
   writeSandbox: boolean;
+  scratchSandbox: boolean;
   writeAllowExtraPaths: string[];
   homeDir: string;
   osUserHomeDir: string;
@@ -4082,6 +4083,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   return isolationPanePolicyDigest({
     readIsolation: opts.readIsolation,
     writeSandbox: opts.writeSandbox,
+    scratchSandbox: opts.scratchSandbox,
     readDenyExtraPaths: [
       ...(opts.cfg.readDenyExtraPaths ?? []),
       ...(opts.cfg.sandboxPaths?.deny ?? []),
@@ -48163,6 +48165,7 @@ async function spawnCliBody(
           pluginGenerationPrepared: opts.pluginGenerationPrepared === true,
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
           homeDir: homedir(),
           osUserHomeDir: userInfo().homedir,
@@ -48177,6 +48180,7 @@ async function spawnCliBody(
       : isolationPanePolicyDigest({
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           readDenyExtraPaths: [
             ...(cfg.readDenyExtraPaths ?? []),
             ...(cfg.sandboxPaths?.deny ?? []),
