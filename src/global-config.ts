@@ -1,4 +1,5 @@
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { isSessionTitleMode, type SessionTitleMode } from './core/session-title-mode.js';
 import { detectSandboxContext } from './cli/sandbox-host-hint.js';
 import { parseBytedcliMachineProfile } from './core/bytedcli-broker-credentials.js';
 import { parseDeploymentValidationConfig, type DeploymentValidationConfig } from './core/deployment-validation-config.js';
@@ -669,6 +670,8 @@ export interface DashboardGlobalConfig {
    *  exact attach target is available. 'resume' keeps the prior direct CLI
    *  resume behavior for supported CLIs. */
   localCliOpenMode?: LocalCliOpenMode;
+  /** Shared across Dashboard views and clients, independent of per-session manual names. */
+  sessionTitleMode?: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default
    *  ON (absent ⇒ enabled); set false to disable from the dashboard. Read live
    *  by the daemon — see config.ts `resolveChatBotDiscoveryConfig`. */
@@ -953,6 +956,7 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.enableLocalCliOpen === 'boolean') out.enableLocalCliOpen = d.enableLocalCliOpen;
   const localCliOpenMode = readLocalCliOpenMode(d.localCliOpenMode);
   if (localCliOpenMode) out.localCliOpenMode = localCliOpenMode;
+  if (isSessionTitleMode(d.sessionTitleMode)) out.sessionTitleMode = d.sessionTitleMode;
   if (typeof d.chatBotDiscovery === 'boolean') out.chatBotDiscovery = d.chatBotDiscovery;
   const pinnedPlugins = normalizePluginIdList(d.pinnedPlugins);
   if (pinnedPlugins) out.pinnedPlugins = pinnedPlugins;

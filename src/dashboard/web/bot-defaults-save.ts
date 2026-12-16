@@ -46,6 +46,8 @@ export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCod
   read_isolation_teardown_unverified: 'botDefaults.readIsolationClearTeardownUnverified',
   invalid_qoder_permission_mode: 'botDefaults.qoderPermissionModeInvalid',
   qoder_permission_mode_blocked_by_disable_cli_bypass: 'botDefaults.qoderPermissionModeBypassDisabledNote',
+  invalid_compiled_wiki: 'botDefaults.compiledWikiInvalid',
+  compiled_wiki_denied_root: 'botDefaults.compiledWikiDeniedRoot',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */
