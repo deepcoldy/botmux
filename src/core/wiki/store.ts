@@ -416,6 +416,7 @@ export function initCompiledWiki(
 export function writeWikiInboxNote(
   wikiDir: string,
   input: WikiInboxNoteInput,
+  opts?: { publishLink?: (tmpPath: string, candidatePath: string) => void },
 ): WikiInboxNoteResult {
   const source = sanitizeSingleLine(input?.source);
   const entity = sanitizeSingleLine(input?.entity);
@@ -547,6 +548,7 @@ export function writeWikiInboxNote(
   }
   closeSync(tmpFd);
 
+  const publishLink = opts?.publishLink ?? linkSync;
   let lastError: unknown;
   try {
     for (let attempt = 0; attempt < MAX_COLLISION_ATTEMPTS; attempt += 1) {
@@ -557,7 +559,7 @@ export function writeWikiInboxNote(
       const candidatePath = join(inboxDir, filename);
 
       try {
-        linkSync(tmpPath, candidatePath);
+        publishLink(tmpPath, candidatePath);
         return {
           path: candidatePath,
           filename,

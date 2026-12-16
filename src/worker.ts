@@ -541,6 +541,11 @@ import {
 } from './core/plugins/mcp/session-runtime.js';
 import { prepareCliPluginGeneration } from './core/plugins/cli-generation.js';
 import { prepareSessionWikiPointer } from './core/wiki/index.js';
+import {
+  collectCompiledWikiCliCredentialRoots,
+  COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+  type CompiledWikiCliCredentialSource,
+} from './core/wiki/cli-credential-roots.js';
 import { sessionSkillManifestPath } from './core/skills/manifest-store.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import {
@@ -3844,56 +3849,94 @@ function stopSessionMcpGatewayHost(): void {
   });
 }
 
-function resolveWorkerWikiExtraDenyRoots(
+function resolveWorkerEffectiveWikiDenySnapshot(
   dataDir: string | undefined,
   loadedBotsConfigPath?: string,
   homeDir: string = homedir(),
   sessionCfg?: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
     'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
   >,
-): string[] {
-  const norm = (p: string): string => {
-    try { return realpathSync(p); } catch { return resolve(p); }
+  env: NodeJS.ProcessEnv = process.env,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
+): { readonly extraDenyRoots: readonly string[] } {
+  const canonicalizeNearest = (p: string): string => {
+    const abs = resolve(p);
+    try { return realpathSync(abs); } catch { /* walk up to nearest existing ancestor */ }
+    const trailing: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      trailing.unshift(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
+      cursor = parent;
+      try {
+        return join(realpathSync(cursor), ...trailing);
+      } catch {
+        // Keep walking up.
+      }
+    }
   };
   const resolvedHome = resolve(homeDir);
-  const canonicalHome = norm(resolvedHome);
+  const canonicalHome = canonicalizeNearest(resolvedHome);
+  const homeRoots = [...new Set([resolvedHome, canonicalHome])];
   const isHomeOrRootOrAncestor = (candidate: string): boolean => {
     const abs = resolve(candidate);
-    const canon = norm(abs);
+    const canon = canonicalizeNearest(abs);
     for (const target of [abs, canon]) {
       if (target === '/' || target === resolvedHome || target === canonicalHome) return true;
-      for (const h of [resolvedHome, canonicalHome]) {
+      for (const h of homeRoots) {
         if (h.startsWith(target === '/' ? '/' : `${target}/`)) return true;
       }
     }
     return false;
   };
-  const roots = new Set<string>([join(resolvedHome, '.botmux')]);
+  const roots = new Set<string>();
+  const addRoot = (rawPath: string): void => {
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0) return;
+    if (trimmed === '~') {
+      for (const h of homeRoots) roots.add(h);
+      return;
+    }
+    if (trimmed.startsWith('~/')) {
+      const sub = trimmed.slice(2);
+      for (const h of homeRoots) {
+        const joined = join(h, sub);
+        roots.add(resolve(joined));
+        roots.add(canonicalizeNearest(joined));
+      }
+      return;
+    }
+    const absolute = resolve(sessionCfg?.workingDir ?? process.cwd(), trimmed);
+    roots.add(absolute);
+    roots.add(canonicalizeNearest(absolute));
+  };
+
+  for (const h of homeRoots) {
+    addRoot(join(h, '.botmux'));
+  }
   if (dataDir) {
-    roots.add(dataDir);
+    addRoot(dataDir);
     const botmuxHomeDir = dirname(dataDir);
     if (!isHomeOrRootOrAncestor(botmuxHomeDir)) {
-      roots.add(botmuxHomeDir);
+      addRoot(botmuxHomeDir);
     } else {
-      roots.add(join(botmuxHomeDir, 'bots'));
+      addRoot(join(botmuxHomeDir, 'bots'));
     }
   }
   if (loadedBotsConfigPath) {
-    roots.add(loadedBotsConfigPath);
+    addRoot(loadedBotsConfigPath);
     const cfgDir = dirname(loadedBotsConfigPath);
     if (!isHomeOrRootOrAncestor(cfgDir)) {
-      roots.add(cfgDir);
+      addRoot(cfgDir);
     }
   }
   // Session-scoped deny boundaries (user sandbox denies, extra read-deny paths,
-  // bytedcli credential roots) must gate the pointer exactly as they gate
-  // buildFsPolicy; otherwise a wiki root overlapping one could still inject its
-  // index.md even though the sandbox mount fails closed.
-  // Protected MCP file-backed secret paths (each capability secret.path is
-  // normalized into protectedHomePaths). A secret file may legally live under a
-  // wiki root; the pointer must not host-read it into the prompt even though the
-  // sandbox denies the same file.
+  // bytedcli credential roots, protected MCP file-backed secret paths, and
+  // custom CLI/keystore env roots) feed ONE shared snapshot reused identically
+  // by the host pointer loader, Darwin digest resolution, and buildFsPolicy.
   const protectedMcpRoots = sessionCfg?.protectedMcpPolicy
     ? protectedMcpHomePaths(homeDir, sessionCfg.protectedMcpPolicy)
     : [];
@@ -3903,9 +3946,48 @@ function resolveWorkerWikiExtraDenyRoots(
     ...(sessionCfg?.bytedcliContainment?.credentialRoots ?? []),
     ...protectedMcpRoots,
   ]) {
-    if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) roots.add(denyRoot.trim());
+    if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) addRoot(denyRoot);
   }
-  return [...roots];
+  const rawLarkDataDir = env.LARKSUITE_CLI_DATA_DIR?.trim();
+  for (const h of homeRoots) {
+    const larkStore = typeof resolveLarkCliLinuxStoreDir === 'function'
+      ? resolveLarkCliLinuxStoreDir(rawLarkDataDir, h)
+      : (rawLarkDataDir && rawLarkDataDir.startsWith('/')
+          ? join(resolve(rawLarkDataDir), 'lark-cli')
+          : join(h, '.local', 'share', 'lark-cli'));
+    if (larkStore && !isHomeOrRootOrAncestor(larkStore)) {
+      addRoot(larkStore);
+    }
+  }
+  for (const envKey of COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS) {
+    const envRoot = env[envKey]?.trim();
+    if (envRoot) addRoot(envRoot);
+  }
+  for (const credentialRoot of collectCompiledWikiCliCredentialRoots({
+    cliConfigDir: sessionCfg?.cliConfigDir,
+    env: sessionCfg?.env,
+    claudeDataDir: cliCredentialSource?.claudeDataDir,
+    authPaths: cliCredentialSource?.authPaths,
+    spawnEnv: cliCredentialSource?.spawnEnv,
+  })) {
+    addRoot(credentialRoot);
+  }
+  return { extraDenyRoots: [...roots] };
+}
+
+function resolveWorkerWikiExtraDenyRoots(
+  dataDir: string | undefined,
+  loadedBotsConfigPath?: string,
+  homeDir: string = homedir(),
+  sessionCfg?: Pick<
+    Extract<DaemonToWorker, { type: 'init' }>,
+    'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
+): string[] {
+  return [...resolveWorkerEffectiveWikiDenySnapshot(dataDir, loadedBotsConfigPath, homeDir, sessionCfg, env, cliCredentialSource).extraDenyRoots];
 }
 
 function applyWorkerWikiChildEnv(
@@ -3924,11 +4006,13 @@ function applyWorkerWikiChildEnv(
 function resolveWorkerDarwinWikiReadonlyRoots(
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots' | 'loadedBotsConfigPath'
       | 'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
   >,
   dataDir: string | undefined,
   pluginGenerationPrepared = false,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
 ): string[] {
   if (cfg.promptInjection === 'none') return [];
   if (pluginGenerationPrepared && cfg.wikiReadonlyRoots?.length) {
@@ -3940,14 +4024,27 @@ function resolveWorkerDarwinWikiReadonlyRoots(
   const globalCfg = typeof readGlobalConfig === 'function' ? readGlobalConfig() : undefined;
   const effectiveConfig = bot.compiledWiki ?? globalCfg?.compiledWiki;
   if (!effectiveConfig) return [];
-  const extraDenyRoots = typeof resolveWorkerWikiExtraDenyRoots === 'function'
-    ? resolveWorkerWikiExtraDenyRoots(
-        dataDir,
-        cfg.loadedBotsConfigPath,
-        homedir(),
-        cfg,
-      )
-    : undefined;
+  const extraDenyRoots = pluginGenerationPrepared && cfg.wikiEffectiveDenyRoots
+    ? cfg.wikiEffectiveDenyRoots
+    : typeof resolveWorkerEffectiveWikiDenySnapshot === 'function'
+      ? resolveWorkerEffectiveWikiDenySnapshot(
+          dataDir,
+          cfg.loadedBotsConfigPath,
+          homedir(),
+          cfg,
+          process.env,
+          cliCredentialSource,
+        ).extraDenyRoots
+      : typeof resolveWorkerWikiExtraDenyRoots === 'function'
+        ? resolveWorkerWikiExtraDenyRoots(
+            dataDir,
+            cfg.loadedBotsConfigPath,
+            homedir(),
+            cfg,
+            process.env,
+            cliCredentialSource,
+          )
+        : undefined;
   const pointer = prepareSessionWikiPointer({
     config: effectiveConfig,
     promptInjection: cfg.promptInjection,
@@ -3959,7 +4056,7 @@ function resolveWorkerDarwinWikiReadonlyRoots(
 function buildWorkerDarwinIsolationPolicyDigest(opts: {
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'protectedMcpPolicy' | 'workingDir' | 'cliId'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'protectedMcpPolicy' | 'workingDir' | 'cliId' | 'cliConfigDir' | 'env'
   >;
   dataDir: string | undefined;
   pluginGenerationPrepared?: boolean;
@@ -3972,12 +4069,14 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   sessionDataDir: string;
   resolvedBin: string;
   canonicalPolicyPath: (p: string | undefined) => string;
+  cliCredentialSource?: CompiledWikiCliCredentialSource;
 }): string {
   const wikiReadonlyRoots = typeof resolveWorkerDarwinWikiReadonlyRoots === 'function'
     ? resolveWorkerDarwinWikiReadonlyRoots(
         opts.cfg,
         opts.dataDir,
         opts.pluginGenerationPrepared === true,
+        opts.cliCredentialSource,
       )
     : (opts.pluginGenerationPrepared === true ? (opts.cfg.wikiReadonlyRoots ?? []) : []);
   return isolationPanePolicyDigest({
@@ -4005,13 +4104,14 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
 }
 
 function buildWorkerSandboxFsPolicy(
-  baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots'>,
-  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'wikiReadonlyRoots'>,
+  baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots' | 'wikiExtraDenyRoots'>,
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots'>,
   keepExistingFn: (paths: (string | undefined)[]) => string[],
 ): FsPolicy {
   return buildFsPolicy({
     ...baseCtx,
     wikiReadonlyRoots: keepExistingFn(cfg.wikiReadonlyRoots ?? []),
+    ...(cfg.wikiEffectiveDenyRoots?.length ? { wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots } : {}),
   });
 }
 
@@ -4062,6 +4162,28 @@ function refreshCliPluginGeneration(
           envUnset: cfg.envUnset,
         })
       : adapter.skillsDir;
+  const wikiDenySnapshot = typeof resolveWorkerEffectiveWikiDenySnapshot === 'function'
+    ? resolveWorkerEffectiveWikiDenySnapshot(
+        config.session.dataDir,
+        cfg.loadedBotsConfigPath,
+        homedir(),
+        cfg,
+        process.env,
+        adapter,
+      )
+    : typeof resolveWorkerWikiExtraDenyRoots === 'function'
+      ? {
+          extraDenyRoots: resolveWorkerWikiExtraDenyRoots(
+            config.session.dataDir,
+            cfg.loadedBotsConfigPath,
+            homedir(),
+            cfg,
+            process.env,
+            adapter,
+          ),
+        }
+      : undefined;
+  cfg.wikiEffectiveDenyRoots = wikiDenySnapshot ? [...wikiDenySnapshot.extraDenyRoots] : undefined;
   const generation = prepareCliPluginGeneration({
     sessionId: cfg.sessionId,
     bot,
@@ -4086,14 +4208,7 @@ function refreshCliPluginGeneration(
       ? deliveredPluginSkillCatalogFingerprint : undefined,
     previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
       ? deliveredWikiIndexFingerprint : undefined,
-    wikiExtraDenyRoots: typeof resolveWorkerWikiExtraDenyRoots === 'function'
-      ? resolveWorkerWikiExtraDenyRoots(
-          config.session.dataDir,
-          cfg.loadedBotsConfigPath,
-          homedir(),
-          cfg,
-        )
-      : undefined,
+    wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots,
     locale: cfg.locale,
   });
   for (const diagnostic of generation.diagnostics) log(`Plugin generation: ${diagnostic}`);
@@ -48057,6 +48172,7 @@ async function spawnCliBody(
             ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
             : cliAdapter.resolvedBin,
           canonicalPolicyPath,
+          cliCredentialSource: cliAdapter,
         })
       : isolationPanePolicyDigest({
           readIsolation: willReadIsolate,

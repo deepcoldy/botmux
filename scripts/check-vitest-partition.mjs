@@ -20,6 +20,8 @@
  *      top-level test, never standalone suites).
  *   2. The partition guard suite still exists and is wired into the canary lists.
  *   3. ci.yml actually invokes this checker.
+ *   4. The allowlist stays at or below VITEST_ONLY_ALLOWLIST_MAX_FILES; shrinking
+ *      is encouraged, while growth beyond the ratchet fails the required build.
  *
  * The content-level invariant "allowlist == files the Bun selector defers" is
  * enforced by test/vitest-only-allowlist.test.ts on the Bun leg; this script
@@ -41,6 +43,28 @@ export const ALLOWLIST_REL = 'test/vitest-only-allowlist.json';
 export const CI_WORKFLOW_REL = '.github/workflows/ci.yml';
 export const TRIGGER_SCRIPT_REL = 'scripts/ci-binary-trigger.mjs';
 export const CHECKER_REL = 'scripts/check-vitest-partition.mjs';
+
+/**
+ * Hard ratchet for the Vitest-only partition. Reducing the list is always
+ * allowed; growing past the post-Wave-1 snapshot fails the required build gate.
+ * An intentional future exception must lower migration debt first or explicitly
+ * change this reviewed boundary together with its justification.
+ */
+export const VITEST_ONLY_ALLOWLIST_MAX_FILES = 468;
+
+/**
+ * @param {readonly string[]} allowlist
+ * @param {number} [maxFiles]
+ * @returns {string[]} human-readable ratchet violations
+ */
+export function checkAllowlistRatchet(allowlist, maxFiles = VITEST_ONLY_ALLOWLIST_MAX_FILES) {
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 0) {
+    throw new Error(`Vitest-only allowlist ratchet must be a non-negative integer, got ${maxFiles}`);
+  }
+  return allowlist.length > maxFiles
+    ? [`Vitest-only allowlist ratchet: ${allowlist.length} files exceeds the ${maxFiles}-file cap; migrate tests to Bun instead of growing the Vitest-only partition`]
+    : [];
+}
 
 /**
  * Child-process fixtures that match the Vitest unit glob but are not standalone
@@ -223,15 +247,16 @@ export function scanDeferredFilesWithBun(root = REPO_ROOT, files) {
 
 /**
  * Run all partition completeness checks against a repo root.
- * @param {{root?: string, allowlist?: string[], scanContentDeferral?: boolean}} [options]
+ * @param {{root?: string, allowlist?: string[], scanContentDeferral?: boolean, maxAllowlistFiles?: number}} [options]
  */
-export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist, scanContentDeferral = false } = {}) {
+export function checkPartitionCompleteness({ root = REPO_ROOT, allowlist, scanContentDeferral = false, maxAllowlistFiles = VITEST_ONLY_ALLOWLIST_MAX_FILES } = {}) {
   const vitestFiles = collectVitestUnitTestFiles(root);
   const bunFiles = collectBunTestFiles(join(root, 'test'))
     .map((file) => relative(root, file).split(sep).join('/'));
   const resolvedAllowlist = allowlist ?? loadVitestOnlyAllowlist(join(root, ALLOWLIST_REL));
 
   const violations = [
+    ...checkAllowlistRatchet(resolvedAllowlist, maxAllowlistFiles),
     ...reconcileTestUniverse({ vitestFiles, bunFiles, allowlist: resolvedAllowlist }),
     ...checkWiring(root),
   ];
@@ -282,7 +307,7 @@ function main() {
   const { vitestGlob, bunCollected, allowlist, registeredFixtures } = result.counts;
   console.log(
     `[vitest-partition] OK: ${vitestGlob} Vitest-unit files = ${bunCollected} Bun-collected + `
-    + `${registeredFixtures} registered child-process fixture(s); ${allowlist} allowlisted Vitest-only files; `
+    + `${registeredFixtures} registered child-process fixture(s); ${allowlist}/${VITEST_ONLY_ALLOWLIST_MAX_FILES} allowlisted Vitest-only files (ratchet cap); `
     + 'guard and CI wiring present.',
   );
 }

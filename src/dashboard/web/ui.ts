@@ -415,6 +415,19 @@ export function subscribeNameMaps(listener: () => void): () => void {
   return () => { nameMapListeners.delete(listener); };
 }
 
+/** Reset page-lifetime name/avatar state, then hydrate from the current storage. */
+export function __testOnly_resetNameMaps(): void {
+  botAvatarByAppId.clear();
+  botAvatarByName.clear();
+  botNameByAppId.clear();
+  registryBotAppIds.clear();
+  chatNameById.clear();
+  chatAvatarById.clear();
+  nameMapsPromise = null;
+  nameMapsGeneration = 0;
+  hydrateAvatarCache();
+}
+
 export function nameMapsVersion(): number {
   return nameMapsGeneration;
 }

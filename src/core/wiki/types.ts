@@ -190,7 +190,10 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): { text: strin
  * `..` traversal, control chars, or non-integer/negative/non-finite numeric limits.
  * Clamps valid non-negative integer `maxIndexLines` (`1..200`) and `maxIndexBytes` (`1024..16384`).
  */
-export function normalizeCompiledWikiConfig(raw: unknown): CompiledWikiConfig | undefined {
+export function normalizeCompiledWikiConfig(
+  raw: unknown,
+  opts?: { strictBounds?: boolean },
+): CompiledWikiConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;
   }
@@ -206,6 +209,7 @@ export function normalizeCompiledWikiConfig(raw: unknown): CompiledWikiConfig | 
     return undefined;
   }
 
+  const strictBounds = opts?.strictBounds === true;
   const normalized: CompiledWikiConfig = { root };
 
   if (record.maxIndexLines !== undefined) {
@@ -214,6 +218,13 @@ export function normalizeCompiledWikiConfig(raw: unknown): CompiledWikiConfig | 
       !Number.isFinite(record.maxIndexLines) ||
       !Number.isInteger(record.maxIndexLines) ||
       record.maxIndexLines < 0
+    ) {
+      return undefined;
+    }
+    if (
+      strictBounds &&
+      (record.maxIndexLines < WIKI_CONFIG_MIN_LINES ||
+        record.maxIndexLines > WIKI_L1_HARD_MAX_LINES)
     ) {
       return undefined;
     }
@@ -229,6 +240,13 @@ export function normalizeCompiledWikiConfig(raw: unknown): CompiledWikiConfig | 
       !Number.isFinite(record.maxIndexBytes) ||
       !Number.isInteger(record.maxIndexBytes) ||
       record.maxIndexBytes < 0
+    ) {
+      return undefined;
+    }
+    if (
+      strictBounds &&
+      (record.maxIndexBytes < WIKI_CONFIG_MIN_BYTES ||
+        record.maxIndexBytes > WIKI_L1_HARD_MAX_BYTES)
     ) {
       return undefined;
     }

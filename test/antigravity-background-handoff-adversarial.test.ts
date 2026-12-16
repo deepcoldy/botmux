@@ -225,6 +225,26 @@ afterEach(async () => {
 });
 
 describe('Background preview handoff', () => {
+  it('freezes the recovered background card during final retries', async () => {
+    const ds = agyDs();
+    const bot = getBot('app_test');
+    bot.config.replyFooterSession = true;
+    const sessionReply = vi.fn().mockRejectedValueOnce(new Error('transient')).mockResolvedValue('om_card');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { type: 'final_output', sessionId: ds.session.sessionId, turnId: identity.turnId,
+      lastUuid: 'retry-final', content: identity.text, antigravityBackgroundReplyUuid: originalUuid }, 'retry', 0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    bot.config.replyFooterEnabled = false;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    const [first, retry] = sessionReply.mock.calls;
+    expect(first[1]).toContain('sid: sid-fina');
+    expect(retry[5].uuid).toBe(first[5].uuid);
+    expect(retry[1]).toBe(first[1]);
+  });
+
   it('does not recreate a cleaned delivery journal from a late suppressed preview after close',async()=>{
     const ds=agyDs();
     vi.mocked(getBot).mockReturnValue({...getBot('app_test'),config:{...getBot('app_test').config,cliId:'antigravity',apiOnly:true}} as any);

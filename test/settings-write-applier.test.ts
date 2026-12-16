@@ -78,6 +78,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
+    compiledWiki: null,
     multiTopic: { enabled: true },
     taskRouting: { enabled: false },
     maintenance: {},

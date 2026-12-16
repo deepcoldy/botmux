@@ -1176,7 +1176,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     });
 
     const bunShardIndexes = ci.jobs['bun-test-shards'].strategy?.matrix?.shard ?? [];
-    expect(bunShardIndexes).toEqual([1, 2, 3]);
+    expect(bunShardIndexes).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 
     // Docs-only PR skips every shard completely.
     for (const shard of bunShardIndexes) {
@@ -1303,14 +1303,27 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     },
   );
 
-  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with single allowlist Vitest shard', () => {
+  it('keeps Ruleset required check names (`build`, `test`) and `bun-test` intact with bounded shard timeouts', () => {
     expect(ci.jobs.build.name ?? 'build').toBe('build');
     expect(ci.jobs['test-ok']?.name).toBe('test');
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
-    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1]);
-    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(30);
-    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3]);
-    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(55);
+    expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2]);
+    expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(10);
+    expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(20);
+    expect(ci.jobs['bun-test-shards'].strategy?.matrix?.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeGreaterThanOrEqual(10);
+    expect(ci.jobs['bun-test-shards']['timeout-minutes']).toBeLessThanOrEqual(25);
+  });
+
+  it('keeps the test fan-out inside self-hosted and GitHub-hosted concurrency budgets', () => {
+    const vitestShards = ci.jobs.test.strategy?.matrix?.shard?.length ?? 0;
+    const bunShards = ci.jobs['bun-test-shards'].strategy?.matrix?.shard?.length ?? 0;
+    // Build + both test matrices start together on the self-hosted pool.
+    // Aggregators need all their shards and therefore replace, rather than add
+    // to, that peak. The two Linux binary jobs start only after build finishes;
+    // with both test matrices still running, hosted Linux peaks at this sum.
+    expect(1 + vitestShards + bunShards).toBeLessThanOrEqual(32);
+    expect(vitestShards + bunShards + 2).toBeLessThanOrEqual(20);
   });
 
   it('runs the standalone partition completeness checker as a required build step (R2 coverage gate)', () => {

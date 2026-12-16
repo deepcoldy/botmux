@@ -1865,6 +1865,8 @@ interface ResolvedDashboardSettings {
   promptCache: import('./services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Machine-wide automatic continuation after provider failures; null = not configured (off). */
   providerRecovery: import('./services/provider-recovery-policy.js').ProviderRecoveryConfig | null;
+  /** Machine-wide Compiled Wiki L1 index defaults; null = not configured (off). */
+  compiledWiki: import('./core/wiki/index.js').CompiledWikiConfig | null;
   /** 定时自动清理空闲会话。默认关闭。olderThanHours/intervalMinutes 反映当前
    *  生效值（含默认回退）。 */
   sessionCleanup: {
@@ -2632,6 +2634,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     executionConcurrency: global.executionConcurrency ?? null,
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
+    compiledWiki: global.compiledWiki ?? null,
     multiTopic: {
       enabled: global.multiTopic?.enabled === true, // default OFF
       taskTreeCard: global.multiTopic?.taskTreeCard === true, // default OFF
@@ -4120,6 +4123,7 @@ async function configuredBotDefaultsRecoveryRows(
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
           promptInjection: bot.promptInjection,
+          compiledWiki: bot.compiledWiki,
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
@@ -9606,10 +9610,14 @@ const server = createServer(async (req, res) => {
       // 错误行走 botDefaultsPayload(d, undefined, error)，只能从 d 回退到磁盘值，
       // 否则前端把缺失值当 default，会把「已同步」误锁成「未同步」。
       const promptInjectionByAppId = new Map<string, 'none' | 'default'>();
+      const compiledWikiByAppId = new Map<string, import('./core/wiki/index.js').CompiledWikiConfig>();
       try {
         for (const cfg of loadBotConfigs()) {
           if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
             promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
+          }
+          if (cfg.compiledWiki) {
+            compiledWikiByAppId.set(cfg.larkAppId, cfg.compiledWiki);
           }
         }
       } catch { /* 配置不可读时退化为 default，与历史行为一致 */ }
@@ -9621,6 +9629,7 @@ const server = createServer(async (req, res) => {
           transportMode: transportModeByAppId.get(b.larkAppId),
           revertDirectPending: revertDirectPending.has(b.larkAppId),
           promptInjection: promptInjectionByAppId.get(b.larkAppId),
+          compiledWiki: compiledWikiByAppId.get(b.larkAppId),
         }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {

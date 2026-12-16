@@ -669,7 +669,7 @@ export const SSE_HIDDEN_SUSPEND_MS = 60_000;
 /** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
 const EVENT_SOURCE_OPEN = 1;
 
-export async function bootstrap(options: DashboardBootstrapOptions = {}) {
+export async function bootstrap(options: DashboardBootstrapOptions = {}, targetStore: Store = store) {
   const canReadSchedules = options.canReadSchedules ?? (() => true);
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
@@ -706,7 +706,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
-          store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
           options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
@@ -716,17 +716,17 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const scheduleEvents = [];
           for (const event of buffered.splice(0)) {
             if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
-            else store.applySse(event.type, event.body);
+            else targetStore.applySse(event.type, event.body);
           }
           buffered.push(...scheduleEvents);
           const sch = await schedules;
-          store.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
+          targetStore.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
         } finally {
           snapshotReady = true;
           sessionsReady = true;
           for (const event of buffered.splice(0)) {
-            store.applySse(event.type, event.body);
+            targetStore.applySse(event.type, event.body);
           }
         }
       }
@@ -756,7 +756,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const body = await response.json();
           if (!canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
-          store.replaceProviderRows(body.sessions, providerIds);
+          targetStore.replaceProviderRows(body.sessions, providerIds);
           options.onSessionSnapshot?.(body);
         } catch {
           // 下一次提示或对齐会再读。
@@ -790,7 +790,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let rosterDigest: string | null = null;
 
   const deliver = (type: string, body: any): void => {
-    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) store.applySse(type, body);
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) targetStore.applySse(type, body);
     else buffered.push({ type, body });
   };
 
@@ -844,7 +844,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       });
     }
     source.onerror = () => {
-      if (live === stream) store.setOnline(false);
+      if (live === stream) targetStore.setOnline(false);
     };
     source.onopen = () => {
       if (live !== stream) return;
@@ -855,7 +855,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       stream.realtime = false;
       stream.lastHeartbeat = null;
       stream.lastFrameAt = Date.now();
-      store.setOnline(true);
+      targetStore.setOnline(true);
       // Reconcile on EVERY open, first one included. Constructing an EventSource
       // does not mean the server-side listener exists yet, so a snapshot taken
       // before this point can miss whatever happened in that window; a reconnect
@@ -890,7 +890,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
     if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
     // close() 会中止那条挂死的请求、把连接还给浏览器。
     disconnect();
-    store.setOnline(false);
+    targetStore.setOnline(false);
     reconnect();
   }, SSE_WATCHDOG_TICK_MS);
 

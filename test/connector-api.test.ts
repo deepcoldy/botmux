@@ -11,7 +11,6 @@ let dataDir = '';
 let prevDataDir: string | undefined;
 
 async function startConnectorApi(): Promise<void> {
-  vi.resetModules();
   const { handleConnectorApi } = await import('../src/dashboard/connector-api.js');
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
