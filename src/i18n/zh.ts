@@ -148,6 +148,7 @@ export const messages: Record<string, string> = {
   'cmd.onlyloops.reset_usage': '/new 或 /clear — 在当前话题开始空白会话，保留目录、模型和旧会话记录。',
   'cmd.onlyloops.model_usage': '/model — 查看当前会话可选模型；/model <模型> [强度] — 固定到当前话题。',
   'cmd.onlyloops.reset_unavailable': '当前会话忙碌或不支持重置，请在本地 OnlyLoops 会话空闲后重试。',
+  'cmd.onlyloops.reset_failed': '旧会话已关闭，新会话保存失败。可通过恢复卡片找回旧会话。',
   'cmd.onlyloops.reset_done': '已在当前话题新建 OnlyLoops 会话，不继承旧对话上下文。',
   'cmd.onlyloops.reset_start_failed': '已创建空白会话，但工作进程未能启动，请使用 /restart。',
   'cmd.effort.onlyloops_usage': '/effort <low|medium|high> [任务] — 会中实时调整 OnlyLoops 推理强度（无需重启 CLI，从下一轮生效）；任务可同一行或换行附带，强度确认后再投递。',

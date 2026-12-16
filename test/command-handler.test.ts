@@ -245,6 +245,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  createSessionWithOwnedMutation: vi.fn(),
   createSession: vi.fn((_chatId: string, _rootId: string, title: string, chatType: string, scope?: 'thread' | 'chat') => ({
     sessionId: 'new-session-123',
     chatId: _chatId,
@@ -8248,6 +8249,13 @@ describe('handleCommand', () => {
 
     describe('OnlyLoops session commands', () => {
       beforeEach(() => {
+        vi.mocked(sessionStore.createSessionWithOwnedMutation).mockImplementation((args, mutate) => {
+          const session = sessionStore.createSession(args.chatId, args.rootMessageId, args.title, args.chatType, args.scope, args.intent);
+          const rows = new Map<string, Session>();
+          const result = mutate(rows, session);
+          // Capture exactly what would be committed, before worker startup.
+          return { session: structuredClone(session), rows, result };
+        });
         vi.mocked(getBot).mockImplementation(((id?: string) => ({
           ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'onlyloops' },
         })) as typeof getBot);
@@ -8266,10 +8274,6 @@ describe('handleCommand', () => {
       it.each(['/new', '/clear'])('%s replaces the session on the same anchor without resuming history', async cmd => {
         const ds = live();
         const old = ds.session;
-        // Mirror session-store's stale-write protection on the just-created row.
-        vi.mocked(sessionStore.updateSession).mockImplementationOnce((row, opts) => {
-          if (!opts?.modelPinWrite) delete row.modelPin;
-        });
         const deps = makeDeps(ds);
         await handleCommand(cmd, ROOT_ID, makeLarkMessage(cmd), deps, LARK_APP_ID);
         expect(closeWorkerPoolSession).toHaveBeenCalledWith(old.sessionId);
@@ -8280,7 +8284,8 @@ describe('handleCommand', () => {
         expect(old.cliSessionId).toBe('fl_previous');
         expect(ds.lastUserPrompt).toBeUndefined();
         expect(ds.hasHistory).toBe(false);
-        expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session, { modelPinWrite: true });
+        const persisted = vi.mocked(sessionStore.createSessionWithOwnedMutation).mock.results[0]?.value.session;
+        expect(persisted).toMatchObject({ workingDir: '/work/a', modelPin: old.modelPin, initialUserTurnPending: true });
         expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
         expect(requestSessionRestart).not.toHaveBeenCalled();
       });
@@ -8309,6 +8314,18 @@ describe('handleCommand', () => {
         expect(withActiveSessionKeyLock).toHaveBeenCalled();
         expect(closeWorkerPoolSession).not.toHaveBeenCalled();
         expect(teardownAuthoritativePersistentBackingBeforeClose).not.toHaveBeenCalled();
+      });
+
+      it('does not publish or start a partial replacement when its transaction fails', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(sessionStore.createSessionWithOwnedMutation).mockImplementationOnce(() => { throw new Error('write failed'); });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(deps.activeSessions.size).toBe(0);
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
       });
 
       it('reports a refused worker start without reattaching the old conversation', async () => {

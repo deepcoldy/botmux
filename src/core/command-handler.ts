@@ -5463,47 +5463,59 @@ export async function handleCommand(
                 current.repoCardMessageId = undefined;
 
                 const predecessorRevision = current.session.sessionRuntimeContract?.session.revision ?? 0;
-                const session = sessionStore.createSession(
-                  current.chatId,
-                  current.scope === 'chat' ? oldSession.rootMessageId : rootId,
-                  displayName,
-                  current.chatType,
-                  current.scope,
-                  { source: 'ordinary-feishu' },
-                );
+                const anchor = current.scope === 'chat' ? oldSession.rootMessageId : rootId;
+                const setReplacementFields = (session: DaemonSession['session']) => {
+                  session.workingDir = selectedPath;
+                  session.larkAppId = current.larkAppId;
+                  if (sessionContractPrimary(current.larkAppId)) {
+                    session.durablePrimaryPredecessor = {
+                      sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
+                    };
+                  }
+                  session.chatDisplayName = oldSession.chatDisplayName;
+                  session.ownerOpenId = oldSession.ownerOpenId;
+                  session.creatorOpenId = oldSession.creatorOpenId;
+                  session.lastCallerOpenId = oldSession.lastCallerOpenId;
+                };
+                let session: DaemonSession['session'];
                 if (resetOnlyLoops) {
-                  session.cliId = 'onlyloops';
-                  session.model = oldSession.model;
-                  session.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
-                  session.groupDefaultModels = oldSession.groupDefaultModels;
-                  session.modelPin = oldSession.modelPin && { ...oldSession.modelPin };
-                  session.reasoningEffort = oldSession.reasoningEffort;
+                  // Write the complete replacement in one transaction. A separate
+                  // update could leave a durable, unconfigured active row on failure.
+                  try {
+                    session = sessionStore.createSessionWithOwnedMutation({
+                      chatId: current.chatId, rootMessageId: anchor, title: displayName,
+                      chatType: current.chatType, scope: current.scope,
+                      intent: { source: 'ordinary-feishu' }, ownedSessionIds: [],
+                    }, (_, created) => {
+                      setReplacementFields(created);
+                      created.cliId = 'onlyloops';
+                      created.model = oldSession.model;
+                      created.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
+                      created.groupDefaultModels = oldSession.groupDefaultModels;
+                      created.modelPin = oldSession.modelPin && { ...oldSession.modelPin };
+                      created.reasoningEffort = oldSession.reasoningEffort;
+                      created.initialUserTurnPending = true;
+                    }).session;
+                  } catch (err) {
+                    logger.error(`[${logTag}] OnlyLoops reset failed after close: ${String(err)}`);
+                    return { ok: false as const, error: 'reset_failed' as const, closedCard };
+                  }
+                } else {
+                  session = sessionStore.createSession(current.chatId, anchor, displayName,
+                    current.chatType, current.scope, { source: 'ordinary-feishu' });
+                  setReplacementFields(session);
                 }
                 current.session = session;
                 current.lastUserPrompt = undefined;
                 current.lastCliInput = undefined;
                 current.lastCliInputTurnId = undefined;
                 current.workingDir = selectedPath;
-                session.workingDir = selectedPath;
-                session.larkAppId = current.larkAppId;
-                if (sessionContractPrimary(current.larkAppId)) {
-                  session.durablePrimaryPredecessor = {
-                    sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
-                  };
-                }
-                session.chatDisplayName = oldSession.chatDisplayName;
-                session.ownerOpenId = oldSession.ownerOpenId;
-                session.creatorOpenId = oldSession.creatorOpenId;
-                session.lastCallerOpenId = oldSession.lastCallerOpenId;
                 current.streamCardId = undefined;
                 current.streamCardNonce = undefined;
                 current.streamCardPending = undefined;
                 current.streamCardPendingTurnId = undefined;
                 rehomeReplyTargetState(current);
-                // Ordinary updates preserve the new row's (empty) durable pin, even
-                // when the in-memory copy has one. Carry the old explicit choice once.
-                if (resetOnlyLoops && session.modelPin) sessionStore.updateSession(session, { modelPinWrite: true });
-                else sessionStore.updateSession(session);
+                if (!resetOnlyLoops) sessionStore.updateSession(session);
                 current.hasHistory = false;
                 activeSessions.set(key, current);
                 const started = forkWorker(current, '', false) !== false;
@@ -5516,7 +5528,11 @@ export async function handleCommand(
               });
             });
             if (!switched.ok) {
-              if (resetOnlyLoops) {
+              if (switched.error === 'reset_failed') {
+                await replyHere(t('cmd.onlyloops.reset_failed', undefined, loc));
+                await deliverEphemeralOrReply(ds!, message.senderId, switched.closedCard, 'interactive',
+                  () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'), deps.invocationReplyTarget);
+              } else if (resetOnlyLoops) {
                 await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc));
               } else if (switched.error === 'dispatch_pending') {
                 await sessionReply(

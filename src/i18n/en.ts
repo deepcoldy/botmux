@@ -145,6 +145,7 @@ export const messages: Record<string, string> = {
   'cmd.onlyloops.reset_usage': '/new or /clear — Start fresh here, keeping the directory, model and previous session record.',
   'cmd.onlyloops.model_usage': '/model — Show session models. /model <model> [effort] — Pin a model to this topic.',
   'cmd.onlyloops.reset_unavailable': 'Reset requires an idle, locally managed OnlyLoops session.',
+  'cmd.onlyloops.reset_failed': 'The previous session closed, but the new session could not be saved. Use the recovery card to reopen the previous session.',
   'cmd.onlyloops.reset_done': 'Started a new OnlyLoops session here without the previous conversation context.',
   'cmd.onlyloops.reset_start_failed': 'Created a fresh session but the worker did not start. Use /restart.',
   'cmd.effort.onlyloops_usage': '/effort <low|medium|high> [task] — Live-switch OnlyLoops reasoning effort in-session without restarting the CLI (applies from the next turn); a task may follow on the same or subsequent lines and is submitted after confirmation.',
