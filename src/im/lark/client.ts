@@ -27,16 +27,19 @@ import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-ad
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
+import { getHostedProxyError } from './hosted/hosted-axios-adapter.js';
 import { readMessageWithinContext } from './message-read-context.js';
 import { ProtectedResultStore } from '../../services/protected-result-store.js';
 import {
   LARK_CODE_APP_SCOPE_MISSING,
+  LARK_CODE_CHAT_RATE_LIMITED,
   LARK_CODE_CONTACT_INVALID_PARAM,
   LARK_CODE_CONTACT_NO_SUCH_USER,
   LARK_CODE_CONTACT_NOT_VISIBLE,
   LARK_CODE_CROSS_APP_OPEN_ID,
   LARK_CODE_EPHEMERAL_DELETED,
   LARK_CODE_EPHEMERAL_NOT_GROUP,
+  LARK_CODE_FREQUENCY_LIMITED,
   LARK_CODE_MESSAGE_DELETED,
   LARK_CODE_MESSAGE_INVISIBLE,
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
@@ -2491,10 +2494,16 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // retry it with another message id or borrow a historical user's token.
       options?.signal?.throwIfAborted();
       if (appErr instanceof ResourceTooLargeError) throw appErr;
-      // SDK errors can contain a one-shot JSON stream. Decode it once for both
-      // ownership and size classification.
+      // Decode the SDK's one-shot error stream once for all classifications.
       const errorCode = await getResourceErrorCode(appErr);
       options?.signal?.throwIfAborted();
+      // Proxy refusals are not upstream Lark responses. Rate limits and gone
+      // messages cannot be resolved by asking the sender to authorize access.
+      if (getHostedProxyError(appErr)
+        || errorCode === LARK_CODE_FREQUENCY_LIMITED || errorCode === LARK_CODE_CHAT_RATE_LIMITED
+        || errorCode === LARK_CODE_MESSAGE_WITHDRAWN || errorCode === LARK_CODE_MESSAGE_DELETED) {
+        throw appErr;
+      }
       if (errorCode === 234003) {
         if (index + 1 < messageIds.length) continue;
         // "File not in msg." is not evidence that a personal token is missing.
@@ -2520,12 +2529,10 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // Passive history is only entitled to the observing app's visibility.
       // It must never borrow a historical sender's OAuth credentials.
       if (options?.allowUserTokenFallback === false) throw appErr;
-      // AxiosError status can be at various paths depending on SDK version
-      const status = appErr?.response?.status ?? appErr?.response?.statusCode
-        ?? appErr?.status ?? appErr?.statusCode;
-      // Only fall through to User Token for 400/403; other errors (network, etc.) re-throw
-      if (status && status !== 400 && status !== 403) throw appErr;
-      logger.debug(`App Token download failed (${status ?? 'unknown'}), trying User Token fallback...`);
+      // A missing status (e.g. timeout or local write failure) is not a refusal.
+      const status = resourceHttpStatus(appErr);
+      if (status !== 400 && status !== 403) throw appErr;
+      logger.debug(`App Token download failed (status=${status}, code=${errorCode ?? 'unknown'}), trying User Token fallback...`);
       break;
     }
   }
@@ -2579,19 +2586,34 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via User Token)`);
 }
 
+// Axios and SDK versions expose the HTTP status on different objects.
+function resourceHttpStatus(error: any): number | undefined {
+  return error?.response?.status ?? error?.response?.statusCode ?? error?.status ?? error?.statusCode;
+}
+
 async function downloadWithAppToken(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string, guard?: DownloadDirGuard, maxBytes?: number, signal?: AbortSignal): Promise<void> {
   const c = getBotClient(larkAppId);
   // Route through client.request() (empty-GET-body guard) instead of the
   // generated messageResource.get, which sends `{}` as a GET body and trips
   // gateway 411s. responseType:'stream' makes the interceptor resolve to the
   // raw readable stream; writeResourceToDisk drains it chunk-by-chunk.
-  const res = await (c as any).request({
+  const request = () => (c as any).request({
     method: 'GET',
     url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`,
     params: { type },
     responseType: 'stream',
     signal,
   });
+  // Retry the same app GET once on an Axios timeout, before consuming any bytes.
+  let res;
+  try {
+    res = await request();
+  } catch (err: any) {
+    signal?.throwIfAborted();
+    if (resourceHttpStatus(err) != null || (err?.code !== 'ECONNABORTED' && err?.code !== 'ETIMEDOUT')) throw err;
+    logger.debug(`App Token ${type} download timed out (code=${err.code}), retrying once...`);
+    res = await request();
+  }
   await writeResourceToDisk(res, savePath, guard, maxBytes, signal);
 }
 
