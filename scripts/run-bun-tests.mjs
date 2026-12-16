@@ -159,6 +159,15 @@ async function runDeferredSelectorChunk(files, probe) {
       const child = spawn('bun', ['-e', probe], { env, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
+      // A selector that fails at import/parse exits before reading the file
+      // list; writing the (possibly large) list then fails with EPIPE on stdin.
+      // That write error is secondary — the close handler below reports the
+      // child's real exit code and stderr. Swallow EPIPE so it cannot become an
+      // uncaught exception that replaces the actionable diagnostic; other stdin
+      // errors still reject.
+      child.stdin.on('error', error => {
+        if (error.code !== 'EPIPE') reject(error);
+      });
       child.stdout.on('data', chunk => { stdout += chunk; });
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', reject);

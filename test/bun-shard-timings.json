@@ -1,5 +1,5 @@
 {
-  "source": "GitHub Actions runs 49828355347 + 49837716909 (per-file max) + Wave 2 split measured ratios + Wave 2 split measured ratios",
+  "source": "GitHub Actions runs 49828355347 + 49837716909 (per-file max) + Wave 2 split measured ratios",
   "perFileOverhead": 0,
   "files": {
     "test/accept-slash-from-bots.test.ts": 0.341,
