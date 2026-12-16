@@ -657,7 +657,7 @@ import {
 } from './core/principal-lane-recovery.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId } from './core/pending-repo-journal.js';
 import { hasPendingSessionTurns, runSessionTurn } from './core/session-turn-queue.js';
-import { setTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
+import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
 import {
@@ -1518,6 +1518,20 @@ import {
   REMOTE_SHUTDOWN_MODE,
 } from './core/shutdown-budgets.js';
 import { evaluateVcMeetingConsumerIsolation } from './services/vc-meeting-consumer-isolation.js';
+import { setAsyncTriggerSettlementObserver } from './services/async-trigger-store.js';
+import { readDaemonDescriptors } from './services/bugfix-bot/liveness.js';
+import { safeSessionPreviewTarget } from './core/session-preview.js';
+import {
+  emitPluginObservationLazy,
+  setDefaultPluginObservationForbiddenPorts,
+  stopPluginObservationDispatcher,
+} from './core/plugins/observations/dispatcher.js';
+import {
+  buildAsyncTriggerSettledObservation,
+  buildImMessageObservation,
+  buildVcActivityObservation,
+  buildVcTranscriptObservation,
+} from './core/plugins/observations/emitters.js';
 import {
   markSessionActivity,
   announcePendingRepoSession,
@@ -21536,6 +21550,16 @@ function ingestVcMeetingNormalizedItems(
   beginVcIngestionPass(session.state);
   rememberVcMeetingActorNames(session, items);
   const ingest = ingestNormalizedVcMeetingItems(session.state, items);
+  for (const item of ingest.acceptedItems) {
+    if (item.type !== 'transcript_received') {
+      emitPluginObservationLazy(session.larkAppId, 'vc.meeting', () =>
+        buildVcActivityObservation(session.state.meeting.id, item));
+    }
+  }
+  for (const entry of ingest.changedTranscripts) {
+    emitPluginObservationLazy(session.larkAppId, 'vc.meeting', () =>
+      buildVcTranscriptObservation(session.state.meeting.id, entry));
+  }
   if (opts.queueListener !== false) queueVcMeetingPendingItems(session, ingest.acceptedItems);
   if (!vcMeetingConsumerEnabled(cfg) || session.consumerMode === 'listenOnly') return ingest;
 
@@ -31623,6 +31647,26 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   )) return;
   if (feedbackMaintenanceActive(config.session.dataDir)) throw new Error('feedback_storage_maintenance');
   if (handlePendingForkTopicInput(data, ctx)) return;
+  if (
+    !ctx.observationEmitted
+    && !ctx.sessionGroupBirth
+    && !ctx.effortTaskReentry
+    && !ctx.cascadeBodyReentry
+    && !ctx.completionProposalContinuation
+    && !(callbackPreview && isCallbackUrl(callbackPreview))
+  ) {
+    ctx.observationEmitted = true;
+    emitPluginObservationLazy(ctx.larkAppId, 'im.message', () => buildImMessageObservation({
+      messageId: ctx.messageId,
+      chatId: ctx.chatId,
+      chatType: ctx.chatType,
+      scope: ctx.scope,
+      msgType: data?.message?.message_type,
+      createTime: data?.message?.create_time,
+      sender: data?.sender,
+      textPreview: callbackPreview ?? undefined,
+    }));
+  }
   // Before any turn identity is published: the platform credential path keys on
   // union_id, and the event is the only source that works for senders outside
   // the bot app's contact range. Synchronous, so admission timing is unchanged.
@@ -34714,6 +34758,28 @@ async function handleThreadReplyAdmittedInner(
   // workflow side effects or thread.reply hooks can observe its code/state.
   if (!ctx.effortTaskReentry && !ctx.crossChatThreadFollowUp
     && await replyWithCallbackUrlResult(parsed.content, parsed.content, parsed.mentions, anchor, larkAppId)) return;
+
+  if (
+    !ctx.observationEmitted
+    && !prepared
+    && !replay
+    && !ctx.effortTaskReentry
+    && !ctx.cascadeBodyReentry
+    && !ctx.completionProposalContinuation
+    && !isCallbackUrl(parsed.content)
+  ) {
+    ctx.observationEmitted = true;
+    emitPluginObservationLazy(larkAppId, 'im.message', () => buildImMessageObservation({
+      messageId: parsed.messageId ?? ctx.messageId,
+      chatId: ctxChatId,
+      chatType: ctxChatType,
+      scope,
+      msgType: parsed.msgType ?? data?.message?.message_type,
+      createTime: data?.message?.create_time,
+      sender: data?.sender,
+      textPreview: parsed.content,
+    }));
+  }
 
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) learnFromMentions(larkAppId, parsed.mentions);
 
@@ -41641,6 +41707,51 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   (desc as typeof desc & { executionCapacityIpcProtocol?: 'v1' }).executionCapacityIpcProtocol = 'v1';
   process.env.BOTMUX_DAEMON_IPC_PORT = String(ipcHandle.port);
   logger.info(`[dashboard-ipc] listening on 127.0.0.1:${ipcHandle.port} (bot ${idx})`);
+  setDefaultPluginObservationForbiddenPorts(() => {
+    const ports = new Set<number>();
+    if (typeof config.dashboard.port === 'number' && Number.isInteger(config.dashboard.port) && config.dashboard.port > 0) {
+      ports.add(config.dashboard.port);
+    }
+    if (typeof ipcHandle.port === 'number' && Number.isInteger(ipcHandle.port) && ipcHandle.port > 0) {
+      ports.add(ipcHandle.port);
+    }
+    const activeTerminalProxyPort = getTerminalProxyPort();
+    if (Number.isInteger(activeTerminalProxyPort) && activeTerminalProxyPort > 0) {
+      ports.add(activeTerminalProxyPort);
+    }
+    const plannedProxyPort = config.web.proxyBasePort + idx;
+    if (Number.isInteger(plannedProxyPort) && plannedProxyPort > 0) {
+      ports.add(plannedProxyPort);
+    }
+    for (const descriptor of readDaemonDescriptors(config.session.dataDir)) {
+      if (Number.isInteger(descriptor.ipcPort) && descriptor.ipcPort > 0) {
+        ports.add(descriptor.ipcPort);
+      }
+    }
+    for (const ds of activeSessions.values()) {
+      if (typeof ds.workerPort === 'number' && Number.isInteger(ds.workerPort) && ds.workerPort > 0) {
+        ports.add(ds.workerPort);
+      }
+      const preview = safeSessionPreviewTarget(ds.session.previewTarget);
+      if (preview) ports.add(preview.port);
+    }
+    return ports;
+  });
+  setAsyncTriggerSettlementObserver(settled => {
+    if (!settled.ownerLarkAppId || isDutyTurn(settled.triggerId)) return;
+    emitPluginObservationLazy(settled.ownerLarkAppId, 'trigger.result', () => {
+      const active = findActiveBySessionId(settled.sessionId);
+      return buildAsyncTriggerSettledObservation({
+        triggerId: settled.triggerId,
+        sessionId: settled.sessionId,
+        chatId: active?.chatId,
+        status: settled.status,
+        settledAtMs: settled.settledAtMs,
+        content: settled.content,
+        errorCode: settled.errorCode,
+      });
+    });
+  });
   // NOTE: the core-only ready line + readiness release (setCoreOnlyReady) are
   // emitted LATER, AFTER restoreActiveSessions completes — until then BOTH
   // /healthz AND the public control routes (trigger/result/insight) return 503,
@@ -45929,6 +46040,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       logger.warn(`[scheduler] durable settlement flush failed during shutdown: ${String(error)}`);
     });
     scheduler.setDurableScheduleGate(null);
+    setAsyncTriggerSettlementObserver(undefined);
+    setDefaultPluginObservationForbiddenPorts(undefined);
+    stopPluginObservationDispatcher();
     for (const watcher of durableConfigReloadWatchers) {
       await watcher.stop().catch(() => watcher.terminate());
     }
@@ -46029,6 +46143,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopAllMeegoPollers();
     oncallImprovement?.stop();
     ownerGroupFollower?.stop();
+    setAsyncTriggerSettlementObserver(undefined);
+    setDefaultPluginObservationForbiddenPorts(undefined);
+    stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
