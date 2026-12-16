@@ -134,7 +134,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
     config: {

@@ -304,7 +304,11 @@ describe('worker progress observation independent of display cap', () => {
     ['traex', false, 'tool_call', 'tool_started'],
     ['traex', false, 'tool_result', 'tool_returned'],
     ['traex', false, 'thinking', 'model_output'],
-    ['codex-app', true, 'tool_call', null],
+    // PR #5370 feeds the Codex App card stage hint from the signed thinking
+    // marker's cot entries through the same turn_progress projection, so the
+    // generic stage is emitted even though codex-app keeps its own no-progress
+    // nudge. The old "never emits" expectation predates that card hint.
+    ['codex-app', true, 'tool_call', 'tool_started'],
   ])('%s opt-in %s: %s', (cliId, cliEnabled, kind, stage) => {
     const send = vi.fn();
     const scope = {

@@ -1,4 +1,5 @@
 import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import type { PluginObservationSource } from '../cognition/types.js';
 import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
 
 export type PluginRuntime = 'cli' | 'service';
@@ -131,6 +132,15 @@ export interface PluginImUserBridgeContribution {
   endpoints: PluginImUserBridgeEndpoints;
 }
 
+/** Public, install-time declaration of a read-only observation stream consumer. */
+export interface PluginObservationsContribution {
+  schemaVersion: 1;
+  endpoint: string;
+  sources: PluginObservationSource[];
+  includeTextPreview?: boolean;
+  maxBatchSize?: number;
+}
+
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
@@ -143,6 +153,7 @@ export interface PluginContributions {
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
+  observations?: PluginObservationsContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
 
@@ -246,4 +257,5 @@ export interface PluginMaterializedFile {
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
+  observations?: PluginObservationsContribution;
 }

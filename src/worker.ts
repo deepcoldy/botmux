@@ -60,6 +60,8 @@ import {
 } from './core/agent-runtime.js';
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
+import { isMaintenanceTurnId } from './core/turn-outcome.js';
+import { IDLE_AUTO_COMPACT_TURN_PREFIX } from './core/idle-auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
 import { probeCodexProfileCapability, validateCodexProfile, type CodexProfileCapability } from './services/codex-profiles.js';
@@ -551,6 +553,8 @@ import {
   resolveBrandLabel,
   resolveUsageDisplay,
   resolveShowUsageQuota,
+  resolveCostDisplay,
+  resolveBotPricingOverrides,
   resolveReplyFooterPreferences,
   type BotConfig,
 } from './bot-registry.js';
@@ -737,6 +741,7 @@ import { hasAntigravitySideQuestionComposer, isAntigravityIdleComposerScreen, is
 import {
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   antigravityPendingCommandCount,
+  recoverAntigravityFinal,
   antigravityTurnAnsweredInTranscript,
   antigravityTurnFailedWithoutOutput,
   clearAntigravityTranscriptTurnState,
@@ -1352,6 +1357,7 @@ import {
   encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
   encodeCodexAppControlSideQuestion,
+  encodeCodexAppControlCompact,
   ensureCodexAppControlDirectory,
   generateCodexAppControlEpoch,
   generateCodexAppControlChallenge,
@@ -10004,6 +10010,13 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     log(`Native dialog or unsubmitted draft owns the CLI input; deferred passthrough: ${msg.content}`);
     return;
   }
+  // The App runner has no raw slash surface. Never inject maintenance text
+  // into its PTY or submit it as a user turn on an older runner.
+  if (isCodexAppCliId(lastInitConfig?.cliId) && isCompactCommandContent(msg.content)) {
+    if (msg.turnId) requestCodexAppCompact(msg);
+    else send({ type: 'user_notify', message: t('worker.codex_app.compact_unavailable') });
+    return;
+  }
   // Daemon/card readiness can lag behind a committed ordinary input. MiniMax
   // queues native turns, so changing capture ownership while it is busy would
   // discard that ordinary turn's final. Keep ownership until the real prompt.
@@ -14029,8 +14042,91 @@ function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'erro
   }
 }
 
+type AppCompactInput = Extract<DaemonToWorker, { type: 'raw_input' }>;
+let nativeCompact: { input: AppCompactInput; requestId: string; socket: Socket; turnId: string; generation: number; timer: NodeJS.Timeout } | undefined;
+/**
+ * Daemon-maintained auto-compact turns must not repeat the same failure warning
+ * every cooldown: a definite RPC error keeps the runner capability true, so the
+ * coordinator re-dispatches and each attempt lands here. One warning per CLI
+ * generation per failure episode; a successful compact clears it. Manual
+ * `/compact` turns (`om_`/`compact-` ids) always warn per click and never touch
+ * this latch.
+ */
+let maintenanceCompactWarnedGeneration: number | undefined;
+
+function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): void {
+  const pending = nativeCompact;
+  if (!pending || pending.socket !== socket || pending.requestId !== requestId) return;
+  clearTimeout(pending.timer);
+  nativeCompact = undefined;
+  if (pending.generation !== cliSpawnGeneration) return;
+  if (pending.input.queuedActivationToken) acknowledgeQueuedActivationToken(pending.input.queuedActivationToken);
+  if (ok) {
+    maintenanceCompactWarnedGeneration = undefined;
+    emitTurnTerminal(pending.turnId, 'completed', undefined, undefined, 'nothing_to_send');
+    return;
+  }
+  emitTurnTerminal(pending.turnId, 'ambiguous', 'compact_unconfirmed');
+  // Idle auto-compact already owns a single daemon-side interrupted notice.
+  // A second worker warning here would post both for the same uncertain turn.
+  if (pending.turnId.startsWith(IDLE_AUTO_COMPACT_TURN_PREFIX)) return;
+  if (isMaintenanceTurnId(pending.turnId)
+    && maintenanceCompactWarnedGeneration === cliSpawnGeneration) {
+    return;
+  }
+  if (isMaintenanceTurnId(pending.turnId)) {
+    maintenanceCompactWarnedGeneration = cliSpawnGeneration;
+  }
+  send({ type: 'user_notify', turnId: pending.turnId, message: t('worker.codex_app.compact_unconfirmed') });
+}
+
+/** A generation change revokes the old control socket. Settle its compact while
+ * the stored generation still matches; the later socket close then has no pending
+ * record to race with a replacement generation. */
+function settleCodexAppCompactBeforeGenerationChange(): void {
+  const pending = nativeCompact;
+  if (pending) finishCodexAppCompact(pending.socket, pending.requestId, false);
+}
+
+function requestCodexAppCompact(input: AppCompactInput): void {
+  const { content, turnId } = input;
+  if (!turnId) return;
+  const socket = codexAppControlActiveSocket;
+  const connection = socket && codexAppControlConnections.get(socket);
+  const capability = codexAppBtwCapability;
+  if (input.followUpContent || content.trim().toLowerCase() !== '/compact' || !socket || socket.destroyed || !connection?.authenticated
+    || !connection.identity || !codexAppControlProven || codexAppControlFatal || codexAppControlStopping
+    || !capability?.supportsCompact || capability.socket !== socket || nativeCompact || !isPromptReady
+    || codexAppTurnLiveness.hasActiveTurn() || lastInitConfig?.adoptMode || cliRestartInProgress || closeRequested) {
+    if (input.queuedActivationToken) acknowledgeQueuedActivationToken(input.queuedActivationToken);
+    if (input.followUpTurnId) emitTurnTerminal(input.followUpTurnId, 'failed', 'compact_unavailable');
+    emitTurnTerminal(turnId, 'failed', 'compact_unavailable');
+    // Maintenance failures are visible once per CLI generation, except idle
+    // compact whose daemon sweep owns the sole interrupted notice.
+    const maintenance = isMaintenanceTurnId(turnId);
+    const idleMaintenance = turnId.startsWith(IDLE_AUTO_COMPACT_TURN_PREFIX);
+    const notify = !maintenance || (!idleMaintenance && maintenanceCompactWarnedGeneration !== cliSpawnGeneration);
+    if (notify) {
+      if (maintenance) maintenanceCompactWarnedGeneration = cliSpawnGeneration;
+      send({ type: 'user_notify', turnId, message: t('worker.codex_app.compact_unavailable') });
+    }
+    if (isPromptReady && !nativeCompact) send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode });
+    return;
+  }
+  const requestId = randomUUID();
+  const fail = () => finishCodexAppCompact(socket, requestId, false);
+  const timer = setTimeout(fail, 125_000);
+  timer.unref();
+  nativeCompact = { input, socket, requestId, turnId, timer, generation: cliSpawnGeneration };
+  const record = encodeCodexAppControlCompact({
+    sessionId: lastInitConfig!.sessionId, generation: connection.identity.generation, challenge: connection.challenge,
+    requestId, threadId: capability.threadId,
+  });
+  try { socket.write(record + '\n', error => { if (error) fail(); }); } catch { fail(); }
+}
+
 type CodexAppBtwInput = Extract<DaemonToWorker, { type: 'codex_app_btw' }>;
-let codexAppBtwCapability: { socket: Socket; threadId: string } | undefined;
+let codexAppBtwCapability: { socket: Socket; threadId: string; supportsCompact?: boolean } | undefined;
 let codexAppBtwPending: { socket: Socket; requestId: string; input: CodexAppBtwInput; timer: NodeJS.Timeout } | undefined;
 
 function sendCodexAppBtwResult(input: CodexAppBtwInput, result: CodexAppSideQuestionResult): void {
@@ -14126,6 +14222,9 @@ function stopCodexAppControlChannel(
   opts: { preserveDispatchRecovery?: boolean } = {},
 ): void {
   codexAppControlStopping = true;
+  // Destroying the socket makes its close handler too late for a hard-exit or
+  // natural runner-exit path. Settle while the generation still matches.
+  settleCodexAppCompactBeforeGenerationChange();
   clearCodexAppInterruptTarget();
   for (const request of codexAppInterruptRequests.values()) clearTimeout(request.timer);
   codexAppInterruptRequests.clear();
@@ -14593,6 +14692,7 @@ function acceptCodexAppControlSocket(
     clearTimeout(connection.authTimer);
     codexAppControlConnections.delete(socket);
     connection.pendingLines.length = 0;
+    if (nativeCompact?.socket === socket) finishCodexAppCompact(socket, nativeCompact.requestId, false);
     if (codexAppBtwCapability?.socket === socket) codexAppBtwCapability = undefined;
     if (codexAppBtwPending?.socket === socket) {
       finishCodexAppBtw(socket, codexAppBtwPending.requestId, { reason: 'unconfirmed' });
@@ -15072,6 +15172,8 @@ function zcodeProgressStatus(base: RuntimeScreenStatus, nowMs = Date.now()): Run
   return base;
 }
 
+let lastAppSignal: { turnId: string; attempt?: number; stage: 'tool' | 'returned' | 'output' } | undefined;
+
 function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): RuntimeScreenStatus {
   if (!isCodexAppCliId(lastInitConfig?.cliId)) return base;
   base = projectCodexAppControlReadinessStatus(base, {
@@ -15081,6 +15183,10 @@ function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): 
   });
   const liveness = codexAppTurnLiveness.poll(nowMs);
   if (liveness.shouldNotify) {
+    const stage = !codexAppControlProven || !codexAppControlActiveSocket || codexAppControlActiveSocket.destroyed
+      ? 'disconnected'
+      : lastAppSignal && lastAppSignal.turnId === liveness.turnId && lastAppSignal.attempt === currentBotmuxDispatchAttempt
+        ? lastAppSignal.stage : 'waiting';
     send({
       type: 'user_notify',
       // Lets the daemon apply the per-bot enabled mute against the LIVE
@@ -15093,7 +15199,7 @@ function codexAppLivenessStatus(base: RuntimeScreenStatus, nowMs = Date.now()): 
         : {}),
       message: t('worker.codex_app.no_progress', {
         seconds: Math.round(codexAppTurnLiveness.getTimeoutMs() / 1000),
-      }),
+      }) + ' ' + t(`worker.codex_app.stage_${stage}`),
     });
   }
   if (liveness.stalled) return 'stalled';
@@ -17467,6 +17573,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // Independent of the capped/display-only CoT buffer. No text, args or results
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
+    || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
     || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'onlyloops') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
     send({ type: 'turn_progress', turnId: turn.turnId,
@@ -19529,6 +19636,8 @@ async function deliverRemoteRunnerOutboundMessage(
     BOTMUX_REPLY_STYLE: JSON.stringify(lastInitConfig.replyStyle ?? {}),
     BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(lastInitConfig.larkAppId)),
     BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(lastInitConfig.larkAppId) ? 'true' : 'false',
+    BOTMUX_COST_DISPLAY: resolveCostDisplay(lastInitConfig.larkAppId),
+    BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(lastInitConfig.larkAppId) ?? {}),
   };
   const pinnedConfig = resolveChildBotsConfig(
     lastInitConfig.loadedBotsConfigPath,
@@ -19585,6 +19694,8 @@ async function deliverRemoteRunnerSessionTool(
     BOTMUX_REPLY_STYLE: JSON.stringify(lastInitConfig.replyStyle ?? {}),
     BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(lastInitConfig.larkAppId)),
     BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(lastInitConfig.larkAppId) ? 'true' : 'false',
+    BOTMUX_COST_DISPLAY: resolveCostDisplay(lastInitConfig.larkAppId),
+    BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(lastInitConfig.larkAppId) ?? {}),
   };
   const pinnedConfig = resolveChildBotsConfig(
     lastInitConfig.loadedBotsConfigPath,
@@ -29114,6 +29225,18 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const removalReceiptKey = modelRemovalReceiptKey(turn.turnId, turn.dispatchAttempt, cliSpawnGeneration);
     const removalAbort = isModelRemovalAbort(modelRemovalReceipts.get(removalReceiptKey), turn, cliSpawnGeneration);
     const noticeCode = removalAbort ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : turn.terminalErrorCode;
+    if (lastInitConfig?.cliId === 'antigravity' && !adoptMode && !turn.isLocal && !turn.isScheduled
+      && !removalAbort && !turn.terminalErrorCode && (turn.terminalStatus ?? 'completed') === 'completed'
+      && !turn.finalText?.trim() && nextBoundaryMs === undefined && turn.turnId
+      && typeof currentAntigravityWrittenInput === 'function' && turn.turnId === lastWrittenCliInput?.turnId
+      && turn.dispatchAttempt === lastWrittenCliInput.dispatchAttempt && lastWrittenAntigravityTranscriptAnchor) {
+      try {
+        const input = currentAntigravityWrittenInput();
+        const path = input && resolveAntigravityProofTranscriptPath();
+        const text = path && input && recoverAntigravityFinal(path, input, lastWrittenAntigravityTranscriptAnchor);
+        if (text) turn.finalText = text;
+      } catch { /* A missing or racing transcript leaves the original delivery gate in charge. */ }
+    }
     const gateInput = bridgeGateInputForTurn(sessionId, turn, {
       markTimeMs: turn.markTimeMs,
       isLocal: turn.isLocal,
@@ -35629,6 +35752,10 @@ async function handleTrustedCodexAppMarker(
     });
     return true;
   }
+  if (kind === 'compact_result' && control?.socket && isCodexAppCliId(lastInitConfig?.cliId)) {
+    if (typeof payload.requestId === 'string') finishCodexAppCompact(control.socket, payload.requestId, payload.ok === true);
+    return true;
+  }
   if (kind === 'thread' && typeof payload.threadId === 'string') {
     if (lastInitConfig?.cliId === 'onlyloops' && payload.threadId) {
       onlyLoopsRename.thread(payload.threadId, lastInitConfig, cliSpawnGeneration, false);
@@ -35733,6 +35860,11 @@ async function handleTrustedCodexAppMarker(
     if (!turn) {
       log(`${cliName()} dropped thinking marker for unknown turn ${marker.turnId.substring(0, 12)}`);
       return true;
+    }
+    const signal = marker.entries.filter(cotEntryWellFormed).at(-1);
+    if (signal && isCodexAppCliId(lastInitConfig?.cliId)) {
+      lastAppSignal = { turnId: turn.turnId, attempt: turn.dispatchAttempt,
+        stage: signal.kind === 'tool_call' ? 'tool' : signal.kind === 'tool_result' ? 'returned' : 'output' };
     }
     observeCotEntries(marker.entries, turn);
     return true;
@@ -35955,7 +36087,7 @@ async function handleTrustedCodexAppMarker(
     const sideThreadId = payload.sideQuestionThreadId;
     if (control?.socket && isCodexAppCliId(lastInitConfig?.cliId)
         && typeof sideThreadId === 'string' && sideThreadId && sideThreadId.length <= 128) {
-      codexAppBtwCapability = { socket: control.socket, threadId: sideThreadId };
+      codexAppBtwCapability = { socket: control.socket, threadId: sideThreadId, supportsCompact: payload.supportsCompact === true };
     }
     // This is the first actual readiness proof. Authentication alone cannot
     // clear startup/reconnect failure detection or release queued input.
@@ -47417,6 +47549,8 @@ async function spawnCliBody(
       BOTMUX_REPLY_STYLE: JSON.stringify(cfg.replyStyle ?? {}),
       BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
       BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false',
+      BOTMUX_COST_DISPLAY: resolveCostDisplay(cfg.larkAppId),
+      BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
       [PLUGIN_CARD_ACTION_CAPABILITIES_ENV]: cardActionCapabilities,
     };
@@ -47456,6 +47590,8 @@ async function spawnCliBody(
       BOTMUX_LARK_APP_ID: cfg.larkAppId,
       BOTMUX_USAGE_DISPLAY: resolveUsageDisplay(cfg.larkAppId),
       BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false',
+      BOTMUX_COST_DISPLAY: resolveCostDisplay(cfg.larkAppId),
+      BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {}),
       BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
       BOTMUX_REPLY_STYLE: JSON.stringify(cfg.replyStyle ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
@@ -47524,6 +47660,8 @@ async function spawnCliBody(
     mergedEnv.BOTMUX_REPLY_STYLE = JSON.stringify(cfg.replyStyle ?? {});
     mergedEnv.BOTMUX_REPLY_FOOTER = JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId));
     mergedEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
+    mergedEnv.BOTMUX_COST_DISPLAY = resolveCostDisplay(cfg.larkAppId);
+    mergedEnv.BOTMUX_CARD_PRICING = JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {});
     // The local-address snapshot is likewise host-resolved: a remote `botmux
     // send` reads it when bots.json is out of reach. Re-freeze after the raw
     // riff env merge so a stale/forged backendConfig.env cannot turn the bot's
@@ -49324,6 +49462,10 @@ async function spawnCliBody(
   if (fallBackToFresh && cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     throw new Error(`Codex instance ${cfg.cliInstanceBinding.instanceId}: exact resume target unavailable; refusing fresh-session fallback`);
   }
+  if (cfg.forkSession && isCodexAppCliId(cfg.cliId)
+    && (fallBackToFresh || !effectiveResume || !effectiveCliSessionId || effectiveCliSessionId !== cfg.cliSessionId)) {
+    throw new Error('Codex App fork requires the original source thread');
+  }
   if (cfg.forkSession && cliAdapter.forkSessionAfterReady
     && (fallBackToFresh || !effectiveResume || !effectiveCliSessionId)) {
     throw new Error('Antigravity fork source is unavailable; refusing to start an unrelated fresh conversation');
@@ -50488,6 +50630,8 @@ async function spawnCliBody(
   childEnv.BOTMUX_CARD_BRAND_ENABLED = readGlobalConfig().dashboard?.cardBrandLabel === false ? 'false' : 'true';
   childEnv.BOTMUX_USAGE_DISPLAY = resolveUsageDisplay(cfg.larkAppId);
   childEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
+  childEnv.BOTMUX_COST_DISPLAY = resolveCostDisplay(cfg.larkAppId);
+  childEnv.BOTMUX_CARD_PRICING = JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {});
   childEnv.BOTMUX_REPLY_FOOTER = JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId));
   // A sandboxed `botmux send` cannot read bots.json; it keeps this bot's
   // local-address policy from the snapshot taken when the worker was forked.
@@ -56438,6 +56582,7 @@ function killCli(opts: {
   // Invalidate an in-flight async spawn before any other teardown hook runs. The
   // remaining cleanup is synchronous today, but generation ownership must not
   // depend on that implementation detail.
+  settleCodexAppCompactBeforeGenerationChange();
   cliSpawnGeneration++;
   // A killed generation's submit-ready nonce must never release a replacement's
   // first prompt; the next spawn minting its own nonce re-arms from scratch.
@@ -56737,6 +56882,7 @@ async function restartCliProcess(
   // this begin→ready/settled sequence must share the same episode identity.
   const restartEpisode = ++restartEpisodeSeq;
   activeRestartEpisode = restartEpisode;
+  settleCodexAppCompactBeforeGenerationChange();
   cliSpawnGeneration += 1;
   failPendingAtomcodeControlRequests('unavailable');
   failPendingOnlyLoopsControlRequests('unavailable');
