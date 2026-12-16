@@ -304,7 +304,17 @@ describe('worker progress observation independent of display cap', () => {
     ['traex', false, 'tool_call', 'tool_started'],
     ['traex', false, 'tool_result', 'tool_returned'],
     ['traex', false, 'thinking', 'model_output'],
-    ['codex-app', true, 'tool_call', null],
+    // Codex App / Antigravity project redacted execution stages unconditionally
+    // (independent of the daemon-owned CLI notice opt-in). The stall notifier
+    // itself stays gated to codex/onlyloops + cliEnabled, so these signals never
+    // post App notices; they only feed the execution-stage card/dashboard.
+    ['codex-app', true, 'tool_call', 'tool_started'],
+    ['codex-app', false, 'tool_call', 'tool_started'],
+    ['codex-app', false, 'tool_result', 'tool_returned'],
+    ['codex-app', false, 'thinking', 'model_output'],
+    ['antigravity', false, 'tool_call', 'tool_started'],
+    ['antigravity', false, 'tool_result', 'tool_returned'],
+    ['antigravity', false, 'thinking', 'model_output'],
   ])('%s opt-in %s: %s', (cliId, cliEnabled, kind, stage) => {
     const send = vi.fn();
     const scope = {
