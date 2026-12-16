@@ -37,7 +37,15 @@ afterEach(async () => {
   root = undefined;
 });
 
-async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 20_000): Promise<void> {
+// Hosted 4-vCPU Bun shards run four heavy real-worker files concurrently; the
+// old shared 20s waitUntil budget expired at ~20.1s on a cold prompt_ready
+// under that load (#5407). Follow the repo's real-worker convention (60s
+// startup / 30s event, #4513 family): waits still return on their deterministic
+// signal, so the caps only bound a genuinely stuck chain.
+const STARTUP_MS = 60_000;
+const EVENT_MS = 30_000;
+
+async function waitUntil(check: () => boolean, logs: string[], timeoutMs = EVENT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -161,7 +169,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     // call) when the pane went away, twice.
     const env = setup('restart-started-turn', { recordTurns: true });
     const w = startWorker(env);
-    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'review PR 1650', turnId: 'om_turn1' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(env.transcript, 'utf8').includes('review PR 1650'), w.logs);
     // Let the bridge read that record back.
@@ -174,12 +182,12 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(w.notices()).toHaveLength(1);
     expect(w.notices()[0]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[0].message).toBe(piNotice(true));
-  }, 60_000);
+  }, 120_000);
 
   it('still re-delivers a started turn when the restart falls back to a fresh session', async () => {
     const env = setup('restart-started-fresh', { recordTurns: true });
     const w = startWorker(env);
-    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'review PR 1650', turnId: 'om_turn1' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(env.transcript, 'utf8').includes('review PR 1650'), w.logs);
     await new Promise(done => setTimeout(done, 1_500));
@@ -194,7 +202,8 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => w.logs.join('').includes('Resume fallback: dropping --resume'), w.logs);
     await waitUntil(() => !!env.processInput(2)?.includes(PASTE_END), w.logs);
     expect(env.processInput(2)).toContain('review PR 1650');
-  }, 60_000);
+    // Cold ready (60s) plus the second-crash/fresh-fallback event chain.
+  }, 150_000);
 
   it('once a resumed CLI is up on that turn, a later fresh fallback does not re-deliver it', async () => {
     const env = setup('restart-started-settled', { recordTurns: true });
@@ -223,14 +232,16 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => promptReadies() >= 3 && env.processInput(3) !== undefined, w.logs);
     await new Promise(done => setTimeout(done, 1_500));
     expect(env.processInput(3)).not.toContain('review PR 1650');
-  }, 90_000);
+    // Three crash/restart generations; keep the outer bound above the 60s
+    // cold-ready window plus the sequential fallback event waits.
+  }, 180_000);
 
   it('replays an input the CLI died before recording, with the note in front of it', async () => {
     // History ends mid-turn; this worker reports that once (notice only), then
     // a new message is typed in and the CLI dies before writing its record.
     const env = setup('restart-note-replay', { recordTurns: false, history: OPEN_TURN_ROWS });
     const w = startWorker(env, { resume: true });
-    await waitUntil(() => w.notices().length === 1 && w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.notices().length === 1 && w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'review PR 2072', turnId: 'om_turn1' } satisfies DaemonToWorker);
     await waitUntil(() => !!env.processInput(0)?.includes(PASTE_END), w.logs);
     await crashAndRestart(env, w);
@@ -244,14 +255,14 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(w.notices()).toHaveLength(2);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[1].message).toBe(piNotice(true));
-  }, 60_000);
+  }, 120_000);
 
   it('hands the note in alone, under the last turn, when nothing is left to replay', async () => {
     // The previous process was mid-turn (its transcript ends on a tool call);
     // the last input it got was consumed, so nothing is carried over.
     const env = setup('restart-note-alone', { recordTurns: false, history: OPEN_TURN_ROWS });
     const w = startWorker(env, { resume: true });
-    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     // This worker's first resume already reported the open turn (notice only:
     // it had written nothing yet).
     await waitUntil(() => w.notices().length === 1, w.logs);
@@ -269,27 +280,27 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(w.notices()).toHaveLength(2);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn2' });
     expect(w.notices()[1].message).toBe(piNotice(true));
-  }, 60_000);
+  }, 120_000);
 
   it('re-delivers an argv-baked first prompt the CLI died before starting (#1931 / #1841 / #2016 on 10-21)', async () => {
     // A message cold-starts the session; Pi takes it as a launch argument. The
     // pane is gone before Pi shows any sign of running it.
     const env = setup('restart-argv-prompt', { recordTurns: false });
     const w = startWorker(env, { resume: true, prompt: 'review PR 1931', turnId: 'om_cold' });
-    await waitUntil(() => env.processInput(0) !== undefined && w.logs.join('').includes('Argv-baked first prompt'), w.logs);
+    await waitUntil(() => env.processInput(0) !== undefined && w.logs.join('').includes('Argv-baked first prompt'), w.logs, STARTUP_MS);
     await crashAndRestart(env, w);
 
     await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), w.logs);
     expect(env.processInput(1)).toContain('review PR 1931');
     // Delivered, so nothing to report.
     expect(w.notices()).toHaveLength(0);
-  }, 60_000);
+  }, 120_000);
 
   it('a message still queued when the daemon stops the worker reaches the next worker\'s CLI', async () => {
     const env = setup('restart-unsent', { recordTurns: false });
     writeFileSync(env.busyFlag, '1');
     const first = startWorker(env, { resume: true });
-    await waitUntil(() => env.processInput(0) !== undefined, first.logs);
+    await waitUntil(() => env.processInput(0) !== undefined, first.logs, STARTUP_MS);
     // The CLI never reaches its prompt, so the message waits in the worker.
     child!.send({ type: 'message', content: 'check the deploy', turnId: 'om_queued' } satisfies DaemonToWorker);
     await new Promise(done => setTimeout(done, 500));
@@ -301,18 +312,18 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
 
     rmSync(env.busyFlag, { force: true });
     const second = startWorker(env, { resume: true });
-    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), second.logs);
+    await waitUntil(() => !!env.processInput(1)?.includes(PASTE_END), second.logs, STARTUP_MS);
     expect(env.processInput(1)).toContain('check the deploy');
     // Written to the CLI: nothing is left for a later worker to report.
     await waitUntil(() => !existsSync(`${env.unsentJournal}.taken`), second.logs);
     expect(existsSync(env.unsentJournal)).toBe(false);
-  }, 60_000);
+  }, 120_000);
 
   it('reports messages as unconfirmed when the worker delivering them died first', async () => {
     const env = setup('restart-unsent-unconfirmed', { recordTurns: false });
     writeFileSync(env.busyFlag, '1');
     const first = startWorker(env, { resume: true });
-    await waitUntil(() => env.processInput(0) !== undefined, first.logs);
+    await waitUntil(() => env.processInput(0) !== undefined, first.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'check the deploy', turnId: 'om_queued' } satisfies DaemonToWorker);
     await new Promise(done => setTimeout(done, 500));
     let exited = new Promise<void>(done => child!.once('exit', () => done()));
@@ -322,20 +333,21 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     // ready to receive them.
     const second = startWorker(env, { resume: true });
     await waitUntil(() => env.processInput(1) !== undefined
-      && existsSync(`${env.unsentJournal}.taken`), second.logs);
+      && existsSync(`${env.unsentJournal}.taken`), second.logs, STARTUP_MS);
     exited = new Promise<void>(done => child!.once('exit', () => done()));
     child!.kill('SIGKILL');
     await exited;
 
     rmSync(env.busyFlag, { force: true });
     const third = startWorker(env, { resume: true });
-    await waitUntil(() => third.notices().length > 0 && third.messages.some(msg => msg.type === 'prompt_ready'), third.logs);
+    await waitUntil(() => third.notices().length > 0 && third.messages.some(msg => msg.type === 'prompt_ready'), third.logs, STARTUP_MS);
     expect(third.notices()).toHaveLength(1);
     expect(third.notices()[0]).toMatchObject({ turnId: 'om_queued' });
     expect(third.notices()[0].message).toBe(t('worker.unsent_inputs_unconfirmed', { count: 1 }));
     await new Promise(done => setTimeout(done, 800));
     expect(env.processInput(2)).not.toContain('check the deploy');
-  }, 90_000);
+    // Three worker generations, each with a 60s cold-start gate.
+  }, 150_000);
 
   it('reports a message saved too long ago as not delivered instead of typing it in', async () => {
     const env = setup('restart-unsent-expired', { recordTurns: false });
@@ -344,12 +356,12 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
       version: 1, savedAtMs: Date.now() - 25 * 60 * 60 * 1000, inputs: [{ content: 'stale request', turnId: 'om_stale' }],
     }));
     const w = startWorker(env, { resume: true });
-    await waitUntil(() => w.notices().length > 0 && w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.notices().length > 0 && w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     expect(w.notices()[0]).toMatchObject({ turnId: 'om_stale' });
     expect(w.notices()[0].message).toBe(t('worker.unsent_inputs_expired', { count: 1 }));
     await new Promise(done => setTimeout(done, 800));
     expect(env.processInput(0)).not.toContain('stale request');
-  }, 60_000);
+  }, 120_000);
 
   it('a restart after a finished turn says nothing', async () => {
     const env = setup('restart-quiet', {
@@ -360,11 +372,11 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
       ],
     });
     const w = startWorker(env, { resume: true });
-    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs);
+    await waitUntil(() => w.messages.some(msg => msg.type === 'prompt_ready'), w.logs, STARTUP_MS);
     await new Promise(done => setTimeout(done, 800));
     expect(w.notices()).toHaveLength(0);
     expect(env.processInput(0)).not.toContain(TURN_NOTE);
-  }, 60_000);
+  }, 120_000);
 });
 
 const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
@@ -519,7 +531,7 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
   it('only notifies at a soft timeout when the previous input was consumed and no new input is queued', async () => {
     const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
     w.showPrompt();
-    await waitUntil(() => w.readies() > 0, w.logs);
+    await waitUntil(() => w.readies() > 0, w.logs, STARTUP_MS);
     const previous = 'summarize the changes';
     child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
@@ -542,7 +554,8 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.processInput(1)).not.toContain(TURN_NOTE);
     expect(w.processInput(1)).not.toContain(previous);
     expect(w.notices()).toHaveLength(1);
-  }, 70_000);
+    // The first ready gate now uses the 60s startup budget; keep outer above it.
+  }, 90_000);
 
   it('does not settle a replaced CLI timeout when the new session gate opens', async () => {
     const w = startClaudeWorker(claudeBackgroundTaskRows({ killedMinutesAgo: 1 }), { delayedPrompt: true, readyHook: true });
@@ -571,7 +584,7 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     // re-queue the carried input (worker.ts takeStartedCarryOver at spawn).
     const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
     w.showPrompt();
-    await waitUntil(() => w.readies() > 0, w.logs);
+    await waitUntil(() => w.readies() > 0, w.logs, STARTUP_MS);
     const previous = 'summarize the changes';
     child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
@@ -614,7 +627,7 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     // re-deliver it").
     const w = startClaudeWorker([], { delayedPrompt: true, recordTurns: true });
     w.showPrompt();
-    await waitUntil(() => w.readies() >= 1, w.logs);
+    await waitUntil(() => w.readies() >= 1, w.logs, STARTUP_MS);
     const previous = 'summarize the changes';
     child!.send({ type: 'message', content: previous, turnId: 'om_consumed' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
