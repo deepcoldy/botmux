@@ -26,8 +26,8 @@ import {
 // coarse-ctime tick and open-error cases can be injected deterministically.
 // The factory keeps every real implementation; only the two sync entry points
 // become spies that individual tests wrap.
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return {
     ...actual,
     openSync: vi.fn(actual.openSync),
