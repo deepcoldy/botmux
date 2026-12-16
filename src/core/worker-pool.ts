@@ -36836,6 +36836,7 @@ function setupWorkerHandlers(
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
                 ...usagePatch,
+                previewTaskTitle: dashboardRow.previewTaskTitle ?? null,
                 previewUserText: dashboardRow.previewUserText,
                 previewBotText: dashboardRow.previewBotText,
                 previewUserFullText: dashboardRow.previewUserFullText,

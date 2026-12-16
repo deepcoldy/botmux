@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
@@ -32,7 +33,7 @@ import {
   type WorkbenchStorage,
 } from './agent-workbench-storage.js';
 import { buildChatAppLink } from './agent-workbench-chat.js';
-import { botDisplayName, chatDisplayTitle, nameMapsVersion, sessionRuntimeLabel, t } from './ui.js';
+import { botDisplayName, chatDisplayTitle, nameMapsVersion, sessionRuntimeLabel, sessionTitleTooltip, subscribeNameMaps, t } from './ui.js';
 import { useStoreSelector } from './react-hooks.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { useDashboardStore } from './react-hooks.js';
@@ -179,7 +180,7 @@ export interface WorkbenchSessionListProps {
 // Both views keep the original store rows untouched, including their searchable titles.
 export function useWorkbenchRows(sessions: readonly WorkbenchSessionRow[]) {
   const titleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
-  const names = nameMapsVersion();
+  const names = useSyncExternalStore(subscribeNameMaps, nameMapsVersion, nameMapsVersion);
   return useMemo(() => sessions.map(session => ({
     ...session,
     titleMode,
@@ -588,7 +589,7 @@ export function WorkbenchSessionList(props: WorkbenchSessionListProps): React.JS
                   {(() => {
                     const copy = (
                       <>
-                        <span className="wb-session-title" title={session.title && title !== session.title ? `${title}\n原始标题 · ${session.title}` : title}>{title}</span>
+                        <span className="wb-session-title" title={sessionTitleTooltip(session, title)}>{title}</span>
                         <span className="wb-session-meta" title={details}>
                           {kind ? (
                             <span className={`wb-session-kind is-${kind}`} title={KIND_COPY[kind].title}>

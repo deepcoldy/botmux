@@ -41,6 +41,32 @@ function session(index: number, patch: Partial<WorkbenchSessionRow> = {}): Workb
 }
 
 describe('Agent Workbench pure model', () => {
+  it('hides automatic oncall prompts in every mode, including fixed sessions and missing names', () => {
+    const prompt = '你是本群的 oncall 协同助手。\n入群后先阅读群内可见的最近消息、卡片和转发内容';
+    for (const titleMode of ['original', 'summary', 'task'] as const) {
+      const row = session(1, { titleMode, title: prompt, creationSource: 'other', chatDisplayName: '值班群' });
+      expect(workbenchSessionTitle(row)).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, creationSource: 'schedule' })).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, chatDisplayName: undefined })).toBe(row.sessionId);
+      expect(workbenchSessionTitle({ ...row, previewCliTitle: prompt })).toBe('值班群');
+      expect(workbenchSessionTitle({ ...row, titleSource: 'dashboard' })).toBe(prompt);
+    }
+  });
+
+  it('follows interactive joins, dashboard sessions and forks while preserving fixed titles', () => {
+    for (const creationSource of ['other', 'fork', 'ordinary-feishu']) {
+      const row = session(1, { creationSource, title: '@Reviewer 项目介绍', titleMode: 'summary' });
+      expect(workbenchSessionTitle(row)).toBe('项目介绍');
+      expect(workbenchSessionTitle({ ...row, titleMode: 'original' })).toBe(row.title);
+      expect(workbenchSessionTitle({ ...row, previewCliTitle: '架构概览' })).toBe('架构概览');
+      expect(workbenchSessionTitle({ ...row, titleMode: 'task', previewTaskTitle: '定位通知链接' })).toBe('定位通知链接');
+    }
+    for (const creationSource of ['schedule', 'workflow', 'external', 'http']) {
+      const row = session(2, { creationSource, previewCliTitle: '自动摘要', previewTaskTitle: '最近一轮内容' });
+      expect(workbenchSessionTitle(row)).toBe(row.title);
+    }
+  });
+
   it('follows the task while keeping manual names, opening summaries and historical search intact', () => {
     const row = session(1, {
       title: '@Reviewer 项目介绍', previewCliTitle: '服务概览', previewTaskTitle: '排查重试超时',

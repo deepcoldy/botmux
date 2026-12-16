@@ -40,6 +40,16 @@ afterEach(() => {
 });
 
 describe('buildSessionMessagePreview', () => {
+  it('accepts interactive other/fork sessions but ignores the same chat queue for dedicated consumers', () => {
+    writeJsonl('queues/oc_chat.jsonl', [{ senderType: 'user', content: '查询本周成本', createTime: '1500' }]);
+    const chat = session({ scope: 'chat', creationSource: 'other' });
+    expect(buildSessionMessagePreview(chat).previewTaskTitle).toBe('查询本周成本');
+    expect(buildSessionMessagePreview({ ...chat, creationSource: 'fork' }).previewTaskTitle).toBe('查询本周成本');
+    const vcMeetingReceiver = { listenerAppId: 'app', meetingId: 'meet', memberId: 'user', memberEpoch: 1 };
+    expect(buildSessionMessagePreview({ ...chat, vcMeetingReceiver }).previewTaskTitle).toBeNull();
+    expect(buildSessionMessagePreview({ ...chat, chatId: 'doc:file', currentTurnTitle: '文档评论内容' }).previewTaskTitle).toBeNull();
+  });
+
   it('does not promote requests from before a native session change, even on cached reads', () => {
     const prior = session({ currentTurnTitle: '过去的任务' });
     const next = { ...prior, dashboardTaskSinceMs: 2200 };

@@ -117,6 +117,7 @@ import {
   loadNameMaps,
   relTime,
   sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
   ui,
 } from './ui.js';
@@ -1462,7 +1463,7 @@ export function HistoryModal(props: {
           <div className="term-modal-head">
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
-              <strong title={String(row.title ?? '')}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
+              <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
               <span className="history-scope-tag">{t('sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
@@ -1582,7 +1583,7 @@ export function TerminalNameEditor(props: { row: any; onRename: (row: any, title
   }
   return (
     <>
-      <strong className="term-modal-name" title={String(props.row.title ?? title)}>{String(title).slice(0, 60)}</strong>
+      <strong className="term-modal-name" title={sessionTitleTooltip(props.row, title)}>{String(title).slice(0, 60)}</strong>
       <IconActionButton
         id="term-modal-edit"
         icon={ICON.edit}
@@ -1821,7 +1822,7 @@ export function SessionDetailsDrawer(props: {
         <article>
           <header>
             <div className="drawer-title-row">
-              <h3 title={row.title}>{sessionDisplayTitle(row)}</h3>
+              <h3 title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row)}</h3>
               <IconActionButton id="drawer-close" className="card-act drawer-close-btn" icon={ICON.close} label={t('sessions.dismiss')} onClick={props.onClose} />
             </div>
             <span className="drawer-status-line">

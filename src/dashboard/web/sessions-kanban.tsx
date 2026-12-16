@@ -31,6 +31,7 @@ import {
   chatDisplayTitle,
   relTime,
   sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
@@ -707,7 +708,7 @@ function KanbanCardBase(props: {
         ) : (
           <p
             className="kanban-card-title"
-            title={String(row.title ?? title)}
+            title={sessionTitleTooltip(row, title)}
             onDoubleClick={(event) => {
               event.stopPropagation();
               if (!sessionSupports(row, 'rename')) return;

@@ -11,6 +11,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
+import { resolveSessionDisplayTitle } from '../src/core/session-display-title.js';
 import {
   composeRowFromActive,
   composeRowFromClosed,
@@ -99,6 +100,29 @@ describe('attention signals', () => {
       { patch: { previewCliTitle: null, previewTaskSince: ds.session.dashboardTaskSinceMs, previewTaskTitle: null } },
       { patch: { previewRuntime: { reasoningEffort: 'high' } } },
     ]);
+  });
+
+  it('takes launch model and effort from a single source even when one field is absent', () => {
+    const ds = makeDs({ initConfig: { reasoningEffort: 'high' } as DaemonSession['initConfig'] });
+    Object.assign(ds.session, { model: 'old-model', reasoningEffort: 'low', creationSource: 'other',
+      cliSessionId: 'now', cliTitleNativeSessionId: 'now', cliAutoTitle: '本周成本' });
+    const row = composeRowFromActive(ds);
+    expect(row.previewRuntime?.model).toBeUndefined();
+    expect(row.previewRuntime?.reasoningEffort).toBe('high');
+    expect(row.previewCliTitle).toBe('本周成本');
+    ds.initConfig = { model: 'new-model' } as DaemonSession['initConfig'];
+    expect(composeRowFromActive(ds).previewRuntime?.reasoningEffort).toBeUndefined();
+  });
+
+  it('keeps a meeting receiver from adopting the group title or a delivery summary', () => {
+    const ds = makeDs({});
+    Object.assign(ds.session, { title: '', creationSource: 'other', cliSessionId: 'now',
+      cliTitleNativeSessionId: 'now', cliAutoTitle: '群内自动标题',
+      vcMeetingReceiver: { listenerAppId: 'app', meetingId: 'meet', memberId: 'user', memberEpoch: 1 } });
+    const row = composeRowFromActive(ds);
+    expect(row.previewCliTitle).toBeNull();
+    expect(resolveSessionDisplayTitle({ ...row, title: '', lastMessageAt: 10,
+      lastTurn: { outcome: 'delivered', summary: '群内的最新回复', at: 11 } }, 'task', '会议群')).toBe('会议群');
   });
 
   it('projects current native titles and separates observed model/effort from saved settings', () => {

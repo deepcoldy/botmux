@@ -2,19 +2,25 @@ import { hasManualSessionTitle, isBootstrapDisplayTitle, stripLeadingKnownTitleM
 import { scrubSecrets } from '../services/insight/scrub.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './session-title-mode.js';
 
+function withoutLeadingMentions(raw: string, mentions?: readonly { name: string }[]): string {
+  return stripLeadingKnownTitleMentions(raw, mentions).replace(/^(?:@[^\s@]+(?:\s+|$))+/, '').trim();
+}
+
 // Display only. Keep the link label (often an IP or MR number), never its
 // Markdown destination. Bound the input before matching user-provided text.
 export function cleanDisplayTitle(raw: string, mentions?: readonly { name: string }[]): string {
-  const text = stripLeadingKnownTitleMentions(raw.slice(0, 512).trim(), mentions)
-    .replace(/^(?:@[^\s@]+(?:\s+|$))+/, '')
-    .replace(/^(?:你好|您好|大家好|早上好|hi|hello|hey)[!！,，。\s]+/i, '')
+  const source = withoutLeadingMentions(raw.slice(0, 512), mentions)
+    .replace(/^(?:你好|您好|大家好|早上好|hi|hello|hey)[!！,，。\s]+/i, '');
+  // Detect multi-line join prompts before taking just the first line.
+  if (isBootstrapDisplayTitle(source)) return '';
+  const text = source
     .split(/\r?\n/, 1)[0]
     .replace(/!?\[([^\]\n]{0,160})\]\(https?:\/\/[^)]*\)?/gi, '$1')
     .replace(/https?:\/\/[^\s]+/gi, url => {
       try { return new URL(url).hostname; } catch { return ''; }
     })
     .replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/g, ' ').trim();
-  return isBootstrapDisplayTitle(text) ? '' : scrubSecrets(text);
+  return scrubSecrets(text);
 }
 
 // A request is an extract, not an inferred topic. Be conservative about
@@ -47,32 +53,44 @@ export interface SessionDisplayFields {
   lastMessageAt?: number;
   lastTurn?: { outcome?: string; summary?: string; at?: number };
   previewCliTitle?: string | null;
+  previewFixedTitle?: boolean;
   previewTaskTitle?: string | null;
   previewTaskSince?: number;
   previewRuntime?: { model?: string; reasoningEffort?: string; source: 'observed' | 'saved' } | null;
 }
 
-/** Keep titles belonging to an explicit owner, a scheduled job or an adopted CLI intact. */
+/** 'other' includes interactive group joins and Dashboard sessions. Forks can also accept new tasks. */
 export function canFollowSessionTask(session: Pick<SessionDisplayFields,
-  'titleSource' | 'nativeSessionTitleUserDefined' | 'creationSource' | 'headless' | 'adopt'>): boolean {
+  'titleSource' | 'nativeSessionTitleUserDefined' | 'creationSource' | 'headless' | 'adopt' | 'previewFixedTitle'>): boolean {
   return !hasManualSessionTitle(session) && session.titleSource !== 'system' && !session.adopt && !session.headless
-    && (!session.creationSource || session.creationSource === 'ordinary-feishu');
+    && !session.previewFixedTitle && !['schedule', 'workflow', 'http', 'external'].includes(session.creationSource ?? '');
+}
+
+/** The display name and its tooltip must both hide automatic join prompts. */
+export function originalSessionDisplayTitle(session: SessionDisplayFields, stripMentions = false): string {
+  const raw = String(session.title ?? '').trim();
+  if (!raw || hasManualSessionTitle(session)) return raw;
+  const mentions = session.botName ? [{ name: session.botName }] : undefined;
+  const content = withoutLeadingMentions(raw, mentions);
+  if (isBootstrapDisplayTitle(content)) return '';
+  return stripMentions ? content : raw;
 }
 
 export function resolveSessionDisplayTitle(session: SessionDisplayFields, mode: SessionTitleMode = DEFAULT_SESSION_TITLE_MODE,
   chatName = session.chatDisplayName): string {
-  const original = String(session.title ?? '').trim();
   const chat = String(chatName ?? '').trim();
-  if (mode === 'original' || !canFollowSessionTask(session)) {
-    return original || chat || session.sessionId || '';
-  }
-  const summary = session.previewCliTitle?.trim();
-  if (mode === 'summary') return summary || original || chat || session.sessionId || '';
-  const initial = cleanDisplayTitle(original, session.botName ? [{ name: session.botName }] : []);
+  const fallback = chat || session.sessionId || '';
+  if (mode === 'original' || !canFollowSessionTask(session)) return originalSessionDisplayTitle(session) || fallback;
+  const mentions = session.botName ? [{ name: session.botName }] : undefined;
+  const cliTitle = session.previewCliTitle?.trim();
+  const summary = cliTitle && !isBootstrapDisplayTitle(withoutLeadingMentions(cliTitle, mentions)) ? cliTitle : '';
+  if (mode === 'summary') return summary || originalSessionDisplayTitle(session, true) || fallback;
+  const original = originalSessionDisplayTitle(session);
+  const initial = cleanDisplayTitle(original, mentions);
   if (session.status !== 'closed') {
     const task = session.previewTaskTitle;
     // The opening request can also appear in the queue. Keep its more concise CLI title.
-    if (task && task !== extractRequestTitle(initial)) return task;
+    if (task && !isBootstrapDisplayTitle(task) && task !== extractRequestTitle(initial)) return task;
     const turn = session.lastTurn;
     if (!summary && !initial && turn?.outcome === 'delivered' && turn.summary
       && (turn.at ?? 0) >= (session.lastMessageAt ?? 0) && (turn.at ?? 0) > (session.previewTaskSince ?? 0)) {

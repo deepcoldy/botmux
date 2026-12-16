@@ -31572,7 +31572,10 @@ button.skills-issue-badge:hover {
    内边距是关键：它把**裁切框**（padding box）撑得比行框大，净空不再取决于字体度量，
    换任何一套中文字体都还剩 ≥1px。改这些数之前先跑 glyphscan 逐像素体检。 */
 .wb-session-title { overflow: hidden; color: var(--wb-text); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.wb-session-meta { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.wb-session-meta { display: flex; align-items: center; min-width: 0; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.wb-session-meta > :is(.wb-session-kind, .wb-session-reason) { margin-inline-end: 8px; }
+.wb-session-meta > time { padding-inline-start: 8px; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent, .wb-session-runtime):has(+ .wb-unread-dot) { margin-inline-end: 8px; }
 /* meta 行每一格都是 flex 拉伸项，高度由行里最高的那个（徽标 18px）定；给它们加
    1px 上下内边距只是把行框在**既有高度内**往里缩，meta 行总高不变，不吃预算。 */
 .wb-session-meta > span:not(.wb-session-kind) {
@@ -31585,8 +31588,10 @@ button.skills-issue-badge:hover {
 .wb-session-reason { color: var(--wb-warning); max-width: 42%; }
 .wb-session-chat { color: var(--text-2); font-weight: 500; }
 .wb-session-meta .wb-session-runtime { flex-shrink: 0; max-width: 52%; }
-.wb-session-meta > .wb-session-agent + .wb-session-runtime::before,
-.wb-session-meta > .wb-session-chat + .wb-session-agent::before { content: '·'; margin-right: 8px; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent) + :is(.wb-session-agent, .wb-session-runtime)::before {
+  content: ' · ';
+  white-space: pre;
+}
 /* The virtualizer adds 18px when the rail is narrow. Share the two gaps. */
 .wb-session-row .wb-session-copy:has(.wb-session-extra) { gap: 2px; }
 .wb-session-meta.wb-session-extra { min-height: 18px; }

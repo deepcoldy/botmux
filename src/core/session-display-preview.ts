@@ -2,7 +2,7 @@ import type { Session } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { currentCliAutoTitle } from './cli-auto-title.js';
 import { dashboardEventBus } from './dashboard-events.js';
-import { buildSessionMessagePreview } from './session-message-preview.js';
+import { buildSessionMessagePreview, hasDedicatedTitle } from './session-message-preview.js';
 import { canFollowSessionTask, type SessionDisplayFields } from './session-display-title.js';
 
 /** Private display fields shared by live, restored and closed snapshots.
@@ -10,6 +10,7 @@ import { canFollowSessionTask, type SessionDisplayFields } from './session-displ
 export function sessionDisplayPreview(s: Session, ds?: DaemonSession) {
   return {
     previewCliTitle: sessionCliTitlePreview(s, ds),
+    previewFixedTitle: hasDedicatedTitle(s) || undefined,
     previewTaskSince: s.dashboardTaskSinceMs,
     nativeSessionTitleUserDefined: s.nativeSessionTitleUserDefined,
     previewRuntime: sessionRuntimePreview(s, ds),
@@ -17,7 +18,7 @@ export function sessionDisplayPreview(s: Session, ds?: DaemonSession) {
 }
 
 function sessionCliTitlePreview(s: Session, ds?: DaemonSession): string | null {
-  if (!canFollowSessionTask(s) || s.adoptedFrom || ds?.adoptedFrom || s.pendingSharedResumeImport) return null;
+  if (!canFollowSessionTask(s) || hasDedicatedTitle(s) || s.adoptedFrom || ds?.adoptedFrom || s.pendingSharedResumeImport) return null;
   return currentCliAutoTitle(s) ?? null;
 }
 
@@ -32,8 +33,7 @@ function sessionRuntimePreview(s: Session, ds?: DaemonSession): SessionDisplayFi
   if (observed && !ds?.statuslineActiveModelStale && observed.workerGeneration === (ds?.workerGeneration ?? s.workerGeneration)) {
     return { model: observed.model, reasoningEffort: observed.reasoningEffort, source: 'observed' };
   }
-  const model = ds?.initConfig?.model ?? s.model;
-  const reasoningEffort = ds?.initConfig ? ds.initConfig.reasoningEffort : s.reasoningEffort;
+  const { model, reasoningEffort } = ds?.initConfig ?? s;
   return model || reasoningEffort ? { model, reasoningEffort, source: 'saved' } : null;
 }
 

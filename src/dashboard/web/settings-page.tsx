@@ -1150,6 +1150,7 @@ export function SettingsBody(props: {
             />
           </div>
           <p className="hint">{tr('settings.sessionTitleModeHelp')}</p>
+          {settings.sessionTitleMode === 'summary' && <p className="hint">{tr('settings.sessionTitleSummaryHelp')}</p>}
         </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow

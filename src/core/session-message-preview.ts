@@ -4,6 +4,7 @@ import { config } from '../config.js';
 import type { Session } from '../types.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { canFollowSessionTask, cleanDisplayTitle, extractRequestTitle } from './session-display-title.js';
+import { isDocNativeSession, isHttpVirtualSession } from './types.js';
 
 const PREVIEW_TAIL_BYTES = 64 * 1024;
 const PREVIEW_TAIL_ROWS = 40;
@@ -94,8 +95,15 @@ function latestRequest(rows: JsonRow[]): RequestCandidate | undefined {
   }
 }
 
+// Dedicated consumers may have creationSource='other' and share a chat
+// with an interactive session. Its queue does not describe their task.
+export function hasDedicatedTitle(s: Session): boolean {
+  return !!(s.vcMeetingReceiver || s.messageListenerRun || s.workflowNode || isHttpVirtualSession(s.chatId)
+    || (s.scope && s.chatId && isDocNativeSession({ scope: s.scope, chatId: s.chatId })));
+}
+
 function taskTitle(session: Session, latest?: PreviewRow): string | null {
-  if (session.adoptedFrom || session.pendingSharedResumeImport || !canFollowSessionTask(session)) return null;
+  if (session.adoptedFrom || session.pendingSharedResumeImport || hasDedicatedTitle(session) || !canFollowSessionTask(session)) return null;
   const candidate = latest?.request;
   if (candidate) {
     if (!(candidate.at >= Date.parse(session.createdAt)) || candidate.at <= (session.dashboardTaskSinceMs ?? 0)) return null;

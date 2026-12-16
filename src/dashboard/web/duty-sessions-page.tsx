@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { sessionSearchText, type WorkbenchSessionRow } from './agent-workbench-model.js';
+import { useWorkbenchRows } from './agent-workbench-session-list.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
@@ -30,7 +31,7 @@ export function DutySessionsPage({ sessions }: { sessions: WorkbenchSessionRow[]
   const [selected, setSelected] = useState<WorkbenchSessionRow>();
   useClosedHistorySearch(query, undefined, 'duty-sessions');
   const search = query.trim().toLowerCase();
-  const rows = sessions.filter(row => supportsPrivateGuidance(row) && sessionSearchText(row).includes(search));
+  const rows = useWorkbenchRows(sessions).filter(row => supportsPrivateGuidance(row) && sessionSearchText(row).includes(search));
   const updated = (row: WorkbenchSessionRow) => row.lastMessageAt || row.closedAt || row.spawnedAt || 0;
   rows.sort((a, b) => updated(b) - updated(a));
 

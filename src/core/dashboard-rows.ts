@@ -57,6 +57,7 @@ import type { SessionDisplayFields } from './session-display-title.js';
 export interface SessionRow extends SessionMessagePreview {
   /** Authenticated display data. The anonymous projector drops preview* on both snapshots and SSE. */
   previewCliTitle?: string | null;
+  previewFixedTitle?: boolean;
   previewTaskSince?: number;
   nativeSessionTitleUserDefined?: boolean;
   previewRuntime?: SessionDisplayFields['previewRuntime'];
