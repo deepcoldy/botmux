@@ -1862,6 +1862,32 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     }
   });
 
+  it('never folds a preserved Antigravity final into the card while follow-up replies stay on', async () => {
+    vi.useFakeTimers();
+    const { ds, worker, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      // Real worker tags background loss-prevention carriers with
+      // antigravityPreservedFinal even when followUpReply is still on. Such a
+      // carrier must keep its normal POST/ACK path, not become card-only prose.
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Authoritative held answer', replyUuid: 'held-live', backgroundProgress: true,
+        antigravityPreservedFinal: true };
+      worker.emit('message', event);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_delivered', replyUuid: 'held-live',
+      }));
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', replyUuid: 'held-live',
+      }));
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
   it('is true for a working, initialized, streaming, native-usage session even with no worker port (ZMX port=0)', () => {
     const ds = workingDs();
     expect(ds.workerPort).toBeNull();

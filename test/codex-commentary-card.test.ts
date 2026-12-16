@@ -53,6 +53,22 @@ it('accepts the fresh root before beginNewTurn and fences a successor', () => {
   expect(snapshot().commentary).toBeUndefined();
 });
 
+it('rejects commentary whose authenticated execution source belongs to another turn or attempt', () => {
+  const { ds, add, snapshot } = fixture();
+  // The fixture's high-water says attempt 2 for om_turn; a managed origin that
+  // positively names a different turn is authoritative and must fence writes.
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_other', dispatchAttempt: 9 };
+  expect(add('from-other-origin')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 1 };
+  expect(add('stale-origin-attempt')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  // A matching source is accepted.
+  ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 2 };
+  expect(add('matched-origin')).toBe(true);
+  expect(snapshot().commentary).toEqual(['matched-origin']);
+});
+
 it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {
   const { ds, config, execution, snapshot, add } = fixture();
   expect(notePublicCommentary(ds, 'om_other', 2, 'other')).toBe(false);
