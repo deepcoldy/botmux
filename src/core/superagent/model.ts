@@ -12,6 +12,10 @@
  * 本模块纯函数、零 I/O，daemon / CLI / 单测共用。
  */
 
+import MarkdownIt from 'markdown-it';
+
+const cardMarkdownParser = new MarkdownIt();
+
 export const SUPERAGENT_TICKET_STATUSES = ['open', 'running', 'waiting', 'done', 'closed'] as const;
 export type SuperAgentTicketStatus = typeof SUPERAGENT_TICKET_STATUSES[number];
 
@@ -660,82 +664,6 @@ export function normalizeCardMarkdown(text: string | undefined): string {
   return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
 }
 
-// 任意缩进的围栏行；缩进是否构成列表容器由调用方结合 indent 判断。
-const FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
-
-interface MarkdownFenceState {
-  char: string;
-  length: number;
-  indent: number;
-  lineStart: number;
-}
-
-/** 候选闭合围栏是否成立：同字符、长度不短于开围栏、行尾无内容，且缩进不会比开围栏深超过 3 格。
- *  最后一条是保守规则——代码体内过深的伪闭合（如开围栏缩进 4、正文缩进 8）不得被当成闭合，
- *  误判闭合会让真正未闭合的围栏吞掉省略号；宁可把仍打开的围栏交给调用方保守回退。 */
-function isClosingFence(line: string, open: MarkdownFenceState): boolean {
-  const parsed = parseFenceMarker(line);
-  if (!parsed) return false;
-  return parsed.char === open.char
-    && parsed.length >= open.length
-    && parsed.rest.trim() === ''
-    && parsed.indent <= open.indent + 3;
-}
-
-/** 解析围栏标记行；非法 opener（反引号围栏的 info 含反引号，CommonMark 不承认）返回 undefined。 */
-function parseFenceMarker(line: string): { indent: number; char: string; length: number; rest: string } | undefined {
-  const match = FENCE_LINE_RE.exec(line);
-  if (!match) return undefined;
-  const marker = match[2]!;
-  const rest = match[3] ?? '';
-  if (marker[0] === '`' && rest.includes('`')) return undefined;
-  return {
-    indent: match[1]![0] === '\t' ? 1 : match[1]!.length,
-    char: marker[0]!,
-    length: marker.length,
-    rest,
-  };
-}
-
-/** 扫描全文，返回结尾仍未闭合的围栏（含缩进与开行行首偏移）；无则 undefined。 */
-function findOpenFence(text: string): MarkdownFenceState | undefined {
-  let fence: MarkdownFenceState | undefined;
-  let offset = 0;
-  for (const line of text.split('\n')) {
-    const parsed = parseFenceMarker(line);
-    if (parsed) {
-      if (!fence) {
-        fence = { char: parsed.char, length: parsed.length, indent: parsed.indent, lineStart: offset };
-      } else if (isClosingFence(line, fence)) {
-        fence = undefined;
-      }
-    }
-    offset += line.length + 1;
-  }
-  return fence;
-}
-
-/** CommonMark 空行只含空格/制表符；NBSP、U+3000 等 Unicode 空白仍是文本行。 */
-function isAsciiBlankLine(line: string): boolean {
-  return /^[ \t]*$/.test(line);
-}
-
-function isHeadingLine(line: string): boolean {
-  return /^ {0,3}#{1,6}(?:[ \t]+|$)/.test(line);
-}
-
-function isThematicBreakLine(line: string): boolean {
-  return /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
-}
-
-function isListMarkerLine(line: string): boolean {
-  return /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line);
-}
-
-function isBlockquoteLine(line: string): boolean {
-  return /^ {0,3}>/.test(line);
-}
-
 function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
@@ -760,120 +688,6 @@ function safePrefix(text: string, max: number): string {
   return text.slice(0, cut);
 }
 
-/**
- * 修复截断点留下的「会吞掉后续内容」的未闭合 Markdown 标记：代码块围栏、行内代码、加粗。
- * 未闭合的方括号在 Markdown 里按字面量渲染、不会吞掉后文，因此不做删除——早先实现从最早的
- * 未闭合 '[' 起整段切掉，正文开头一个孤立 '[' 就会让上万字报告塌缩成省略号。
- */
-function repairOpenMarkdown(head: string): string {
-  const openFence = findOpenFence(head);
-  if (openFence) {
-    // 只有顶层（indent 0）围栏能用列 0 闭合符安全收尾；更深的列表/容器围栏由 truncateMarkdown 保守回退。
-    if (openFence.indent === 0) {
-      return `${head.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
-    }
-    return head;
-  }
-
-  let inlineCodeMarker: string | undefined;
-  let boldOpen = false;
-  let fence: MarkdownFenceState | undefined;
-  let i = 0;
-  let atLineStart = true;
-  let clearInlineAtLineEnd = false;
-  const resetInline = (): void => {
-    inlineCodeMarker = undefined;
-    boldOpen = false;
-  };
-  while (i < head.length) {
-    if (atLineStart) {
-      const nl = head.indexOf('\n', i);
-      const line = head.slice(i, nl === -1 ? head.length : nl);
-      const fenceMarker = parseFenceMarker(line);
-      if (!fence && fenceMarker) {
-        fence = {
-          char: fenceMarker.char,
-          length: fenceMarker.length,
-          indent: fenceMarker.indent,
-          lineStart: i,
-        };
-        i = nl === -1 ? head.length : nl + 1;
-        atLineStart = true;
-        continue;
-      }
-      if (fence && fenceMarker && isClosingFence(line, fence)) {
-        fence = undefined;
-        i = nl === -1 ? head.length : nl + 1;
-        atLineStart = true;
-        continue;
-      }
-      if (fence) {
-        const fenceNl = head.indexOf('\n', i);
-        i = fenceNl === -1 ? head.length : fenceNl + 1;
-        atLineStart = true;
-        continue;
-      }
-      // ASCII 空白行结束段落：行内标记不能跨段落闭合。NBSP/U+3000 等不是空白行。
-      if (isAsciiBlankLine(line)) {
-        resetInline();
-        i = nl === -1 ? head.length : nl + 1;
-        atLineStart = true;
-        continue;
-      }
-      // 标题/分割线是单行块；列表项/引用是新块起点。进入这些行时清掉上一块残留的行内状态，
-      // 避免第一段未闭合的 ** 或反引号被补到无关的末段。
-      const singleLineBlock = isHeadingLine(line) || isThematicBreakLine(line);
-      if (singleLineBlock || isListMarkerLine(line) || isBlockquoteLine(line)) {
-        resetInline();
-      }
-      clearInlineAtLineEnd = singleLineBlock;
-      atLineStart = false;
-    }
-    const ch = head[i]!;
-    if (ch === '\\') {
-      i += 2;
-      continue;
-    }
-    if (ch === '\n') {
-      i += 1;
-      atLineStart = true;
-      if (clearInlineAtLineEnd) resetInline();
-      clearInlineAtLineEnd = false;
-      continue;
-    }
-    if (ch === '`') {
-      let run = 1;
-      while (head[i + run] === '`') run += 1;
-      const marker = '`'.repeat(run);
-      if (!inlineCodeMarker) inlineCodeMarker = marker;
-      else if (inlineCodeMarker === marker) inlineCodeMarker = undefined;
-      i += run;
-      continue;
-    }
-    if (!inlineCodeMarker) {
-      if (ch === '*') {
-        let run = 1;
-        while (head[i + run] === '*') run += 1;
-        if (run >= 2) boldOpen = !boldOpen;
-        i += run;
-        continue;
-      }
-      // 跳过完整链接的目标段，避免 URL 里的 ` 或 * 干扰标记计数；目标被截断时直接跳到末尾。
-      if (ch === ']' && head[i + 1] === '(') {
-        const closeParen = head.indexOf(')', i + 2);
-        i = closeParen !== -1 ? closeParen + 1 : head.length;
-        continue;
-      }
-    }
-    i += 1;
-  }
-
-  let closing = '';
-  if (inlineCodeMarker) closing += inlineCodeMarker;
-  if (boldOpen) closing += '**';
-  return `${head.replace(/[ \t]+$/, '')}${closing}`;
-}
-
 const CARD_TRUNCATE_SUFFIX = '\n\n…';
 
 /** 在预算内优先选段落/换行/空格边界；都不满足时退回硬切点。 */
@@ -889,39 +703,122 @@ function chooseMarkdownBoundaryCut(text: string, budget: number): number {
   return cut;
 }
 
+interface LineIndex {
+  starts: number[];
+}
+
+function buildLineIndex(text: string): LineIndex {
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') starts.push(i + 1);
+  }
+  return { starts };
+}
+
+function lineEndOffset(text: string, index: LineIndex, line: number): number {
+  const nextStart = index.starts[line + 1];
+  // 不含行尾的 \n
+  return nextStart === undefined ? text.length : nextStart - 1;
+}
+
+/** 结尾省略号是否落进了代码/围栏块（截断唯一会吞掉后缀的结构问题）。 */
+function ellipsisInsideCodeBlock(src: string): boolean {
+  const tokens = cardMarkdownParser.parse(src, {});
+  return tokens.some(
+    token => (token.type === 'fence' || token.type === 'code_block')
+      && typeof token.content === 'string'
+      && token.content.includes('…'),
+  );
+}
+
+interface OpenFenceInfo {
+  /** 开围栏行在 prefix 中的起始偏移（用于保守回退）。 */
+  openOffset: number;
+  /** 可直接追加的闭合围栏（复制开围栏缩进与标记长度）。 */
+  closeSuffix: string;
+}
+
 /**
- * 卡片 Markdown 截断：保留换行、段落、列表层级、缩进和代码块；超长时优先在段落/换行边界截断，
- * 并补齐未闭合的代码块或行内标记，避免出现半截语法或标记裸露。
+ * 若 prefix 结尾停在一个未闭合围栏里，返回开围栏位置与一个候选闭合串。
+ * 用 markdown-it 的 block token + 行映射判定，容器（列表/引用）缩进规则交给解析器，
+ * 不再用手写正则猜 CommonMark 容器。
+ */
+function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
+  const lineIndex = buildLineIndex(prefix);
+  const tokens = cardMarkdownParser.parse(prefix, {});
+  for (let ti = tokens.length - 1; ti >= 0; ti -= 1) {
+    const token = tokens[ti]!;
+    if (token.type !== 'fence' || !token.map) continue;
+    const [openLine, endLine] = token.map;
+    const lastLineStart = lineIndex.starts[endLine] ?? 0;
+    const lastLineEnd = lineEndOffset(prefix, lineIndex, endLine);
+    const lastLine = prefix.slice(lastLineStart, lastLineEnd);
+    const closeMarkerRe = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+    const closed = endLine > openLine && closeMarkerRe.test(lastLine);
+    if (closed) return undefined;
+    const openStart = lineIndex.starts[openLine] ?? 0;
+    const openEnd = lineEndOffset(prefix, lineIndex, openLine);
+    const openLineSrc = prefix.slice(openStart, openEnd);
+    const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(openLineSrc);
+    if (!openMatch) return undefined;
+    const indent = openMatch[1]!;
+    const marker = token.markup && token.markup.length >= openMatch[2]!.length ? token.markup : openMatch[2]!;
+    return { openOffset: openStart, closeSuffix: `\n${indent}${marker}` };
+  }
+  return undefined;
+}
+
+/**
+ * 卡片 Markdown 截断：保留换行、段落、列表层级、缩进和代码块；超长时优先在段落/换行边界截断。
  *
- * 长度保证：最终结果（含后缀与修复追加的闭合符）一定不超过 max，且不含孤立代理项。
- * 修复可能追加很长的围栏闭合符（围栏标记本身可任意长），所以超长时回退的是「源文本切点」
- * 而不是修复后的字符串——否则每次只裁掉刚追加的闭合符、源切点不动，会形成永不收敛的不动点。
+ * 结构安全策略（不再逐例补内联标记）：
+ * - 后缀是独立段落（`\n\n…`），因此上一段未闭合的 `**`/反引号无法跨过空行影响省略号；
+ *   切在块中间时，源文未配对的行内标记按 CommonMark 作为字面量保留，不追加可能错位的闭合符。
+ * - 唯一会吞掉后缀的是未闭合围栏：用 markdown-it 权威判定，优先复制开围栏缩进补闭合符；
+ *   若补闭合后解析器仍认为省略号在代码块内（复杂列表容器等），保守把切点回退到开围栏行首。
+ * - 长度（含后缀与闭合符）一定 ≤ max，且不含孤立代理项；cut 每轮严格减小，必然收敛。
  */
 export function truncateMarkdown(text: string | undefined, max: number): string {
   const normalized = normalizeCardMarkdown(text);
   if (max <= 0) return '';
   if (normalized.length <= max) return normalized;
-  // 连后缀都放不下时无法附省略号，直接返回不切代理对的安全前缀。
   if (max <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, max);
 
   const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
-  const chooseCut = (budget: number): number => surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, budget));
-  // 列表/容器里的缩进围栏无法用列 0 闭合符可靠收尾（闭合符可能落进代码正文或让省略号变成新代码块），
-  // 统一把切点回退到该围栏开行行首；顶层 indent=0 围栏仍由 repairOpenMarkdown 补列 0 闭合符。
-  const avoidIndentedFence = (cut: number): number => {
-    const open = findOpenFence(normalized.slice(0, cut));
-    return open && open.indent > 0 ? surrogateAwareCut(normalized, open.lineStart) : cut;
-  };
-  const headOf = (cut: number): string =>
-    repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t\n]+$/, ''));
+  let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
+  let dropFence = false;
 
-  let cut = avoidIndentedFence(chooseCut(headBudget));
-  let head = headOf(cut);
-  while (head.length + CARD_TRUNCATE_SUFFIX.length > max) {
-    const overflow = head.length + CARD_TRUNCATE_SUFFIX.length - max;
-    // cut 每轮严格减小（overflow >= 1），cut=0 时修复结果为空、循环必然结束。
-    cut = avoidIndentedFence(surrogateAwareCut(normalized, Math.max(0, cut - overflow)));
-    head = headOf(cut);
+  for (let iter = 0; iter < 100_000; iter += 1) {
+    const head = normalized.slice(0, cut).replace(/[ \t\n]+$/, '');
+    const openFence = openFenceAtEnd(head);
+
+    let base = head;
+    if (openFence && !dropFence) {
+      base = head + openFence.closeSuffix;
+    } else if (openFence && dropFence) {
+      // 补闭合仍不安全：整段围栏（含开围栏行）丢弃，回到开围栏之前的内容。
+      cut = surrogateAwareCut(normalized, openFence.openOffset);
+      dropFence = false;
+      continue;
+    }
+
+    const result = `${base}${CARD_TRUNCATE_SUFFIX}`;
+    if (result.length > max) {
+      const overflow = result.length - max;
+      // cut 每轮严格减小；长围栏闭合符也会随 cut 回退而消失，不存在不动点。
+      cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
+      continue;
+    }
+    if (ellipsisInsideCodeBlock(result)) {
+      if (openFence) {
+        cut = surrogateAwareCut(normalized, openFence.openOffset);
+        dropFence = true;
+        continue;
+      }
+      cut = surrogateAwareCut(normalized, Math.max(0, cut - 1));
+      continue;
+    }
+    return result;
   }
-  return `${head}${CARD_TRUNCATE_SUFFIX}`;
+  return safePrefix(normalized, max);
 }

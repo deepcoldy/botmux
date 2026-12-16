@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import MarkdownIt from 'markdown-it';
 import {
   isGlobalRouterSurface,
   normalizeCardMarkdown,
@@ -214,16 +215,22 @@ describe('superagent card markdown rendering', () => {
     expect(truncated.endsWith('```\n\n…')).toBe(true);
   });
 
-  it('truncateMarkdown 截断时闭合加粗/行内代码并避免切开链接与代理对', () => {
+  it('truncateMarkdown 截断保证长度/代理对安全且省略号不落入代码块（不合成错位闭合符）', () => {
+    const md = new MarkdownIt();
+    const ellipsisInCode = (s: string): boolean =>
+      md.parse(s, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'));
+
     const longBold = `**${'长文本 '.repeat(80)}**`;
     const boldOut = truncateMarkdown(longBold, 160);
     expect(boldOut.length).toBeLessThanOrEqual(160);
-    expect((boldOut.match(/\*\*/g) ?? []).length % 2).toBe(0);
+    expect(boldOut.endsWith('…')).toBe(true);
+    // 未配对的源标记按 CommonMark 作字面量保留；实现不再追加可能错位的 **。
+    expect(ellipsisInCode(boldOut)).toBe(false);
 
     const longInline = `前缀 ${'`' + 'code '.repeat(80) + '`'}`;
     const inlineOut = truncateMarkdown(longInline, 160);
     expect(inlineOut.length).toBeLessThanOrEqual(160);
-    expect((inlineOut.match(/`/g) ?? []).length % 2).toBe(0);
+    expect(ellipsisInCode(inlineOut)).toBe(false);
 
     const longLink = `前文 [很长的链接文字 ${'说明 '.repeat(80)}](https://example.test/path) 后文`;
     const linkOut = truncateMarkdown(longLink, 160);
@@ -341,21 +348,24 @@ describe('superagent card markdown rendering', () => {
     expect(codeOut).toContain('`unclosed');
   });
 
-  it('truncateMarkdown 对嵌套列表中的深缩进围栏保守截到开围栏之前，不注入闭合符', () => {
+  it('truncateMarkdown 嵌套列表围栏要么正确补闭合、要么保守回退，省略号绝不进代码块', () => {
+    const md = new MarkdownIt();
+    const ellipsisInCode = (s: string): boolean =>
+      md.parse(s, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'));
+
     const nested = '- outer\n  - inner\n\n    ```ts\n' + 'x'.repeat(200) + '\n    ```\n';
     const out = truncateMarkdown(nested, 100);
     expect(out.length).toBeLessThanOrEqual(100);
-    // 旧实现把追加的 ``` 落在代码正文同一行，渲染进 <pre><code>。
-    expect(out).not.toContain('xxxx```');
-    expect(out).not.toContain('```ts\n');
     expect(out).toContain('- outer');
     expect(out.endsWith('…')).toBe(true);
+    expect(ellipsisInCode(out)).toBe(false);
 
-    // 常规列 0 围栏仍正常闭合。
+    // 常规列 0 围栏保留正文并补列 0 闭合符。
     const normal = '```ts\n' + 'y'.repeat(200) + '\n```\n';
     const normalOut = truncateMarkdown(normal, 100);
     expect(normalOut.length).toBeLessThanOrEqual(100);
     expect(normalOut.endsWith('```\n\n…')).toBe(true);
+    expect(ellipsisInCode(normalOut)).toBe(false);
   });
 
   it('truncateMarkdown 无空行的标题/列表块边界也重置行内状态（R2 双向）', () => {
@@ -369,14 +379,20 @@ describe('superagent card markdown rendering', () => {
     expect(listOut).not.toMatch(/plain text\*\*/);
   });
 
-  it('truncateMarkdown NBSP 文本行不是空行，行内状态应跨它延续并补闭合', () => {
+  it('truncateMarkdown NBSP 文本行按内容保留且结构安全（不被当空白行误切）', () => {
+    const md = new MarkdownIt();
     const bold = `**open\n\u00a0\n${'long body '.repeat(30)}**`;
     const boldOut = truncateMarkdown(bold, 100);
-    expect(boldOut.endsWith('**\n\n…')).toBe(true);
+    expect(boldOut.length).toBeLessThanOrEqual(100);
+    expect(boldOut).toContain('open');
+    expect(boldOut).toContain('long body');
+    expect(md.parse(boldOut, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'))).toBe(false);
 
     const code = '`open\n\u00a0\n' + 'long body '.repeat(30) + '`';
     const codeOut = truncateMarkdown(code, 100);
-    expect(codeOut.endsWith('`\n\n…')).toBe(true);
+    expect(codeOut.length).toBeLessThanOrEqual(100);
+    expect(codeOut).toContain('long body');
+    expect(md.parse(codeOut, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'))).toBe(false);
   });
 
   it('truncateMarkdown 2/3 空格列表围栏与过深伪关闭都不注入错误闭合符（R2）', () => {
