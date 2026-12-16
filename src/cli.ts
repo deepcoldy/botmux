@@ -119,7 +119,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -15358,6 +15358,18 @@ async function cmdSend(
   const followedThreadRequester = replyingToFollowedThread && currentTurnId
     ? pickTurnReplyRequester(s, currentTurnId) : undefined;
   const defaultFollowedThreadMention = replyingToFollowedThread && !mentionBack && !noMention && mentionArgs.length === 0;
+  // The exact requester is also requester-only control authority. Keep the
+  // origin/turn predicate separate from `effectiveResponseKind`: a steer-
+  // promoted auxiliary becomes final only after the turn ledger is read below.
+  const defaultGroupFinalTurnOrigin = s.chatType === 'group'
+    && originSessionId === sid && originTurnId === currentTurnId && isHumanInboundTurnId(currentTurnId)
+    && sendingToOriginSessionChat && !sendTopLevel && !currentTurnCrossChatOrigin
+    && explicitQuote === undefined && explicitReplyTo === undefined
+    && !privateReplyEnabled(s, currentTurnId) && !isOriginDocCommentTurn && !scheduledResultTargets
+    && !vcMeetingManagedSendOrigin && !isSlashSend && !asChoice
+    && !mentionBack && !noMention && mentionArgs.length === 0;
+  const pickDefaultGroupFinalRequester = () => currentTurnId
+    ? pickTurnReplyRequester(s, currentTurnId) : undefined;
   // #750: legacySender is consulted only for a true no-turn send. A turn-scoped
   // map miss never borrows the mutable latest quote slot for mention-back.
   const replyTargetSenderOpenId = explicitVcMeetingImOrigin?.replyTargetSenderOpenId
@@ -15378,13 +15390,19 @@ async function cmdSend(
       ?? s.turnReplyContexts?.[currentTurnId ?? '']?.replyTargetSenderIsBot
       ?? s.replyTargets?.[currentTurnId ?? '']?.participants?.find(p => p.openId === replyTargetSenderOpenId)?.isBot
       ?? (currentTurnId && s.quoteTargetId === currentTurnId ? s.quoteTargetSenderIsBot : undefined);
-  const proposalRequesterIsExactHuman = !!currentTurnId
-    && !!replyTargetSenderOpenId
-    && collectTurnWindowParticipants(s, currentTurnId).participants
-      .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false);
+  const defaultGroupFinalProposalRequester = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? pickDefaultGroupFinalRequester() : undefined;
+  const completionProposalRequesterOpenId = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? (defaultGroupFinalProposalRequester?.isBot === false ? defaultGroupFinalProposalRequester.openId : undefined)
+    : replyTargetSenderOpenId;
+  const proposalRequesterIsExactHuman = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin
+    ? defaultGroupFinalProposalRequester?.isBot === false
+    : !!currentTurnId && !!replyTargetSenderOpenId
+      && collectTurnWindowParticipants(s, currentTurnId).participants
+        .some(participant => participant.openId === replyTargetSenderOpenId && participant.isBot === false);
   if (completionProposalVisible) {
     if (!currentTurnId) completionProposalOmittedReason = 'missing_origin_turn';
-    else if (!replyTargetSenderOpenId?.startsWith('ou_') || !proposalRequesterIsExactHuman) {
+    else if (!completionProposalRequesterOpenId?.startsWith('ou_') || !proposalRequesterIsExactHuman) {
       completionProposalOmittedReason = 'missing_exact_human_requester';
     }
     else if (!isSuspendableBackendType(s.backendType)) completionProposalOmittedReason = 'backend_not_restart_safe';
@@ -16773,11 +16791,48 @@ async function cmdSend(
   }
 
   let mentions: Array<{ open_id: string; name: string }> = [];
-  // @ hard-gate (config.send.requireMentionDecision, default on): force the
-  // model to make an explicit @ decision before sending. --top-level publish
-  // is exempt. The error text adapts to who is being replied to (人 / bot).
+  const defaultGroupFinalOrigin = effectiveResponseKind === 'final' && defaultGroupFinalTurnOrigin;
+  const groupFinalRequester = defaultGroupFinalOrigin ? pickDefaultGroupFinalRequester() : undefined;
+  const collectConversationBotAppIds = (): Set<string> => {
+    const ids = new Set<string>();
+    for (const sess of loadSessions().values()) {
+      if (sess.status !== 'active' || !sess.larkAppId) continue;
+      const here = s.scope === 'chat'
+        ? sess.chatId === s.chatId
+        : (!!s.rootMessageId && sess.rootMessageId === s.rootMessageId);
+      if (here) ids.add(sess.larkAppId);
+    }
+    return ids;
+  };
+  let defaultGroupFinalProse: ReturnType<typeof resolveProseBotMentions> | undefined;
+  let defaultGroupFinalConvoBotAppIds: Set<string> | undefined;
+  let defaultGroupFinalProseFailed = false;
+  if (defaultGroupFinalOrigin && !customCard && !noAutoMention) {
+    try {
+      defaultGroupFinalConvoBotAppIds = collectConversationBotAppIds();
+      defaultGroupFinalProse = resolveProseBotMentions({
+        text: preparedText ?? extractCardText(content), botEntries, crossRef,
+        selfAppId: appId, convoBotAppIds: defaultGroupFinalConvoBotAppIds,
+      });
+    } catch {
+      // If another recipient cannot be ruled out, keep the explicit gate.
+      defaultGroupFinalProseFailed = true;
+    }
+  }
+  const defaultGroupFinalCardPayload = customCard ? JSON.stringify(customCard) : '';
+  const defaultGroupFinalHasOtherRecipient = containsLarkAtTag(content)
+    || containsLarkAtTag(preparedText ?? '') || containsLarkAtTag(defaultGroupFinalCardPayload)
+    || defaultGroupFinalProseFailed
+    || !!(defaultGroupFinalProse
+      && (defaultGroupFinalProse.mentions.length > 0 || defaultGroupFinalProse.unresolved.length > 0));
+  // A bare final is exempt only when its proven human requester is the sole
+  // recipient. Native tags and prose bot mentions remain explicit decisions.
+  const defaultGroupFinalRoute = defaultGroupFinalOrigin && !fileOnlyPrimaryRequested
+    && (customCardRequested || !shouldSendAsPureVideo(primaryShape));
+  const defaultGroupFinalMention = defaultGroupFinalRoute && groupFinalRequester?.isBot === false
+    && !defaultGroupFinalHasOtherRecipient;
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention,
+    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention && !defaultGroupFinalMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,
@@ -16915,7 +16970,9 @@ async function cmdSend(
   // A reused session's owner or last sender is not this automatic turn's
   // requester. Only the identity frozen on the host-written run may claim it.
   const feedbackRequesterSubjectId = scheduledOriginRun
-    ? scheduledOriginRun.requesterSubjectId : replyTargetSenderOpenId ?? s.ownerOpenId;
+    ? scheduledOriginRun.requesterSubjectId : defaultGroupFinalRoute
+      ? (groupFinalRequester?.isBot === false ? groupFinalRequester.openId : undefined)
+      : replyTargetSenderOpenId ?? s.ownerOpenId;
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
@@ -17029,7 +17086,7 @@ async function cmdSend(
 
   let completionProposalRecord: CompletionProposalRecord | undefined;
   let completionProposalStore: ReturnType<typeof createCompletionProposalStore> | undefined;
-  if (completionProposalVisible && currentTurnId && replyTargetSenderOpenId) {
+  if (completionProposalVisible && currentTurnId && completionProposalRequesterOpenId) {
     try {
       completionProposalStore = createCompletionProposalStore(dataDir);
       completionProposalRecord = completionProposalStore.prepare({
@@ -17042,7 +17099,7 @@ async function cmdSend(
         anchor: sendTarget.mode === 'thread' ? sendTarget.rootMessageId : targetChatId,
         originTurnId: currentTurnId,
         ...(originDispatchAttempt !== undefined ? { originDispatchAttempt } : {}),
-        requesterOpenId: replyTargetSenderOpenId,
+        requesterOpenId: completionProposalRequesterOpenId,
       });
     } catch (error) {
       console.error(`botmux send: Completion Proposal 初始化失败: ${error instanceof Error ? error.message : String(error)}`);
@@ -17704,26 +17761,11 @@ async function cmdSend(
       // 显式 --mention（下面的 slash 分支只用 explicit mentions 拼 <at> 前缀）。
       if (!noMention && !noAutoMention && !isSlashSend && !customCard && !vcMeetingManagedSendOrigin) {
       // Bots actively in THIS conversation (thread root for thread-scope, chat for
-      // chat-scope). Used to gate the type-generic `cliId` alias so prose "@codex"
-      // resolves to the codex bot collaborating HERE, not every same-type bot
-      // (the fan-out that pulled all Codex-named bots into a topic). See
-      // eligibleAutoMentionAliases.
-      const convoBotAppIds = new Set<string>();
-      for (const sess of loadSessions().values()) {
-        if (sess.status !== 'active' || !sess.larkAppId) continue;
-        const here = isChatScope
-          ? sess.chatId === s.chatId
-          : (!!s.rootMessageId && sess.rootMessageId === s.rootMessageId);
-        if (here) convoBotAppIds.add(sess.larkAppId);
-      }
-      // Code is not scanned, names match as whole words, and only the sender-
-      // scoped cross-ref id is used (see resolveProseBotMentions). A named bot with no
-      // cross-ref entry is skipped with a warning so the gap is observable.
-      // Prose `@OtherBot` injects normally. (The off-topic sub-bot guard used to
-      // DROP this; we now let the model @ freely and pick the destination with
-      // --into instead of being silently dropped.)
-      const prose = resolveProseBotMentions({
-        text, botEntries, crossRef, selfAppId: appId, convoBotAppIds,
+      // chat-scope) gate type-generic aliases. The default-final precheck above
+      // reuses the same result; other paths resolve them on demand here.
+      const prose = defaultGroupFinalProse ?? resolveProseBotMentions({
+        text, botEntries, crossRef, selfAppId: appId,
+        convoBotAppIds: defaultGroupFinalConvoBotAppIds ?? collectConversationBotAppIds(),
         alreadyMentioned: mentions.map(m => m.open_id),
       });
       for (const name of prose.unresolved) {
@@ -17928,7 +17970,12 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread || topicMentions.muteAddressing)
+    const defaultFinalRecipient = defaultGroupFinalMention && groupFinalRequester?.isBot === false && mentions.length === 0
+      && !topicMentions.muteAddressing && !containsLarkAtTag(text) && !containsLarkAtTag(customCardPayload)
+      ? groupFinalRequester.openId : undefined;
+    if (defaultFinalRecipient) mentions.push({ open_id: defaultFinalRecipient, name: '' });
+    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread
+      || defaultGroupFinalRoute || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17939,13 +17986,12 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-    // Hiding the footer must not discard the recipient of an exact cross-chat reply.
-    // The implicit/default recipient additionally needs confirmed-human evidence;
-    // explicit --mention/--mention-back directives keep their existing semantics.
-    const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
-      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
+    // Keep an exact requester's notification visible when recipient footers are hidden.
+    const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false);
+    const requesterMentionInBody = (hasFollowedThreadMentions || !!defaultFinalRecipient)
       && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
-    const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
+    const renderMentionInBody = (openId: string) => requesterMentionInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
@@ -18298,7 +18344,8 @@ async function cmdSend(
       // Peer bots, other recipients and unknown identities need a new message
       // so their notification/automation cannot be swallowed by a PATCH.
       const onlyRequesterMentions = !explicitKnownBotMention && mentions.every(mention =>
-        mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false);
+        mention.open_id === defaultFinalRecipient
+        || (mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
       // A restored record can remain readable (for example via the Linux host
       // relay). Match the daemon's sandbox exclusion instead of reviving it.
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
