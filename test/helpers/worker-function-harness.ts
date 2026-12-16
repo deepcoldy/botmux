@@ -869,6 +869,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'dirname') return dirname;
     if (key === 'readAntigravityNativeQuota') return () => undefined;
     if (key === 'resolveAntigravityProofTranscriptPath') return () => undefined;
+    // PR #5370 made restart/kill/control-channel teardown settle an in-flight
+    // Codex App compact before a generation bump. Extracted restartCliProcess /
+    // killCli harnesses do not exercise compact settlement (covered by the full
+    // worker integration suite), so resolve the side-effecting helper to an
+    // inert no-op instead of falling through to undefined and throwing.
+    if (key === 'settleCodexAppCompactBeforeGenerationChange') return () => {};
     if (key === 'withAntigravityDirectFailureProof') return (limit: unknown) => limit;
     if (key === 'traexQuestionBridge') return INERT_TRAEX_QUESTION_BRIDGE;
     if (key === 'awaySummaryFocus') return INERT_AWAY_SUMMARY_FOCUS;
