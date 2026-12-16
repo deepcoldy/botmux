@@ -698,7 +698,7 @@ jobs:
 
       - name: Targeted Bun fast-path skip (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
-        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/12 (affected non-allowlist tests + runtime canaries run in shard 1/8)."
+        run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/12 (affected non-allowlist tests + runtime canaries run in shard 1/12)."
 
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
@@ -748,7 +748,7 @@ jobs:
         # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
         # shards 1/2 to fixture/hook timeouts, while the same code at 4
         # concurrency passed them (master run 47101747801, same slot). The
-        # duration-balanced 8-way split plus the 25-minute job cap is the
+        # duration-balanced 12-way split plus the 25-minute job cap is the
         # long-tail fix; do not re-add a pool cap without re-running the full
         # sharded suite under load.
         run: bun run test:bun -- --shard=${{ matrix.shard }}/12 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
