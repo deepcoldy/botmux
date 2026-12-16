@@ -1,6 +1,8 @@
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import { dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
-import { deploymentSupports, useProviderRoster } from './provider-roster.js';
+import { deploymentSupports, useProviderRoster, publishPluginProviderRoster, clearPluginProviderRoster } from './provider-roster.js';
+import { createPluginSummaryPoller, fetchPluginDashboardSummaries } from './plugin-dashboard-summaries.js';
+import type { PluginDashboardPluginSummary } from '../../core/plugins/dashboard-summary-contract.js';
 import { providerBotKey } from './providers/registry.js';
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -223,13 +225,18 @@ function StatChip(props: {
 export function MateCard({ card }: { card: BotCard }) {
   const tr = useT();
   const consoleUrl = larkConsoleUrl(card.larkAppId, card.brand);
-  const uncertain = card.dingtalk && card.dingtalk.connection !== 'connected' && card.dingtalk.connection !== 'disconnected';
-  const offline = !uncertain && !card.online && card.active.length === 0;
+  const pluginSummary = card.pluginSummary;
+  const uncertain = (card.dingtalk && card.dingtalk.connection !== 'connected' && card.dingtalk.connection !== 'disconnected')
+    || pluginSummary?.item.status === 'unknown';
+  const degraded = pluginSummary?.item.status === 'degraded';
+  const offline = !uncertain && !degraded && !card.online && card.active.length === 0;
   const needsYou = card.attention.length > 0;
   const busy = card.busy.length > 0;
-  const dotClass = uncertain ? undefined : needsYou ? 'warn' : busy ? 'busy' : offline ? 'off' : 'ok';
+  const dotClass = uncertain ? undefined : degraded ? 'warn' : needsYou ? 'warn' : busy ? 'busy' : offline ? 'off' : 'ok';
   let task: React.JSX.Element | string;
-  if (card.dingtalk) {
+  if (pluginSummary) {
+    task = pluginSummary.item.detail ?? tr(`overview.pluginStatus.${pluginSummary.item.status}`);
+  } else if (card.dingtalk) {
     task = tr(dingtalkStatusKey(card.dingtalk));
   } else if (needsYou) {
     const a = [...card.attention].sort((x, y) => attentionWaitSince(x) - attentionWaitSince(y))[0];
@@ -242,7 +249,9 @@ export function MateCard({ card }: { card: BotCard }) {
   } else {
     task = tr('overview.botIdle');
   }
-  const tag = card.dingtalk
+  const tag = pluginSummary
+    ? <span className={`tag${pluginSummary.item.status === 'online' ? ' tag-ok' : pluginSummary.item.status === 'offline' ? ' tag-off' : degraded ? ' tag-warn' : ''}`} data-plugin-summary-status={pluginSummary.item.status}>{tr(`overview.pluginStatus.${pluginSummary.item.status}`)}</span>
+    : card.dingtalk
     ? <span className={`tag${card.online ? ' tag-ok' : offline ? ' tag-off' : ''}`} data-dingtalk-status={card.dingtalk.connection}>{tr(dingtalkStatusKey(card.dingtalk))}</span>
     : needsYou
     ? <span className="tag tag-warn">{tr('overview.botNeedsYou')}</span>
@@ -270,16 +279,16 @@ export function MateCard({ card }: { card: BotCard }) {
         </IconTip>
       ) : null}
       <div className="mate-top">
-        <Html html={botAvatarHtml({ name: card.dingtalk ? dingtalkConnectionLabel(card.dingtalk, tr) : card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
+        <Html html={botAvatarHtml({ name: card.botName, larkAppId: card.larkAppId, avatarUrl: card.botAvatarUrl, dot: dotClass })} />
         <div className="mate-id">
           <b>{card.dingtalk ? dingtalkConnectionLabel(card.dingtalk, tr) : card.botName}</b>
-          <span className="mate-role">{card.dingtalk ? tr('provider.dingtalk') : card.cliId}</span>
+          <span className="mate-role">{pluginSummary ? pluginSummary.displayName ?? pluginSummary.pluginId : card.dingtalk ? tr('provider.dingtalk') : card.cliId}</span>
         </div>
       </div>
       <div className="mate-task">{task}</div>
       <div className="mate-foot">
         {tag}
-        <span>{card.dingtalk ? <a href={`#/bot-defaults?provider=dingtalk&bot=${encodeURIComponent(card.providerBotId!)}`}>{tr('nav.botDefaults')}</a> : card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
+        <span>{pluginSummary ? <a href={`${pluginSummary.route}?connection=${encodeURIComponent(pluginSummary.item.id)}`}>{tr('overview.pluginSummaryOpen')}</a> : card.dingtalk ? <a href={`#/bot-defaults?provider=dingtalk&bot=${encodeURIComponent(card.providerBotId!)}`}>{tr('nav.botDefaults')}</a> : card.lastActiveAt ? tr('overview.lastActive', { time: relTime(card.lastActiveAt) }) : tr('common.never')}</span>
       </div>
     </article>
   );
@@ -382,14 +391,18 @@ export function shouldShowZeroBotOnboardingBanner(input: {
   bootstrapped: boolean;
   cardCount: number;
   configuredBotCount: number | null;
+  pluginDeployment?: boolean;
 }): boolean {
   return input.authed
+    && !input.pluginDeployment
     && input.groupsLoaded
     && input.bootstrapped
     && input.cardCount === 0
     && input.configuredBotCount === 0;
 }
 
+/** Private plugin connection summaries never poll without the host-management UI. */
+const PLUGIN_SUMMARY_REFRESH_MS = 5_000;
 /** 有企业微信连接时，总览刷新企业微信卡片连接状态的间隔（连接状态不走 `/events`）。 */
 const WECOM_CONNECTIONS_REFRESH_MS = 5_000;
 
@@ -403,9 +416,11 @@ export function OverviewPage() {
   const [activeSortMode, setActiveSortMode] = useState<ActiveSortMode>(readActiveSortMode);
   const [collapsedN, setCollapsedN] = useState(TEAM_COLLAPSED_ROWS * TEAM_DESKTOP_COLUMNS);
   const [namesVersion, forceNamesRefresh] = useState(0);
+  const [pluginSummaries, setPluginSummaries] = useState<PluginDashboardPluginSummary[]>([]);
   const [groupsLoaded, setGroupsLoaded] = useState(hasLoadedGroupsSnapshot);
   const [uiSnapshot, setUiSnapshot] = useState(() => ({
     authed: ui.authed,
+    hostTerminal: ui.hostTerminal,
     configuredBotCount: ui.configuredBotCount,
   }));
   const { sessions, schedules, scheduleTimeZone, schedulesAvailable, online, bootstrapped } = useStoreSelector(snapshot => ({
@@ -457,7 +472,7 @@ export function OverviewPage() {
       if (activeEffect) forceNamesRefresh(v => v + 1);
     });
     const offUi = ui.on(() => {
-      setUiSnapshot({ authed: ui.authed, configuredBotCount: ui.configuredBotCount });
+      setUiSnapshot({ authed: ui.authed, hostTerminal: ui.hostTerminal, configuredBotCount: ui.configuredBotCount });
     });
     const offBots = store.onBotsChanged(() => {
       refreshGroups(true);
@@ -476,6 +491,33 @@ export function OverviewPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const canRead = uiSnapshot.authed && uiSnapshot.hostTerminal;
+    if (!canRead) {
+      setPluginSummaries([]);
+      clearPluginProviderRoster();
+      return;
+    }
+    const poller = createPluginSummaryPoller({
+      load: fetchPluginDashboardSummaries,
+      intervalMs: PLUGIN_SUMMARY_REFRESH_MS,
+      hidden: () => typeof document !== 'undefined' && document.hidden,
+      onRows: rows => {
+        setPluginSummaries(rows);
+        if (rows.length > 0) publishPluginProviderRoster(rows);
+        else clearPluginProviderRoster();
+      },
+      onClear: () => {
+        setPluginSummaries([]);
+        clearPluginProviderRoster();
+      },
+    });
+    return () => {
+      poller.stop();
+      clearPluginProviderRoster();
+    };
+  }, [uiSnapshot.authed, uiSnapshot.hostTerminal]);
+
   // 只在确实有企业微信连接时轮询那份很小的连接名单；飞书名称快照（数百 KB）不跟着重拉，
   // 纯飞书部署的总览不多发任何请求。
   useEffect(() => {
@@ -492,7 +534,7 @@ export function OverviewPage() {
   }, [hasWecomBots]);
 
   const active = useMemo(() => sessions.filter(s => s.status !== 'closed'), [sessions]);
-  const cards = useMemo(() => buildBotCards(sessions), [sessions, namesVersion, dingtalk.connections]);
+  const cards = useMemo(() => buildBotCards(sessions, pluginSummaries), [sessions, namesVersion, dingtalk.connections, pluginSummaries]);
   const visibleCards = teamExpanded ? cards : cards.slice(0, collapsedN);
 
   // 「需要你处理」：全量计数进统计条/副标题，列表按等待时长排序、限量展示。
@@ -525,6 +567,7 @@ export function OverviewPage() {
     bootstrapped,
     cardCount: cards.length,
     configuredBotCount: uiSnapshot.configuredBotCount,
+    pluginDeployment: roster.loaded && !roster.hasLarkBots && roster.pluginsKnown,
   });
 
   const toggleTeam = () => {
@@ -541,6 +584,11 @@ export function OverviewPage() {
   return (
     <section className="page hero-page">
       {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
+      {pluginSummaries.filter(summary => summary.status === 'unavailable').map(summary => (
+        <p role="status" className="hint-warn" key={`${summary.pluginId}:${summary.entryId}`}>
+          {tr('overview.pluginSummaryUnavailable', { name: summary.displayName ?? summary.pluginId })}
+        </p>
+      ))}
       <div className="page-heading">
         <div className="overview-head">
           <p className="eyebrow">{tr('app.subtitle')}</p>

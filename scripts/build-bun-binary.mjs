@@ -304,7 +304,15 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting }) {
   if (!/^[a-f0-9]{64}$/.test(runtimeBuildId)) throw new Error('Invalid runtime build id; run bun run build first');
   const result = await Bun.build({
     entrypoints: [entry],
-    compile: { outfile, ...(target ? { target } : {}) },
+    compile: {
+      outfile,
+      ...(target ? { target } : {}),
+      // Never execute a project bunfig/preload or dotenv before the dedicated
+      // core can scrub its per-launch credential. Source-Bun uses argv fences;
+      // compiled executables require these build-time autoload switches.
+      autoloadBunfig: false,
+      autoloadDotenv: false,
+    },
     minify: true,
     // Keep the bulk of the CLI in deferred chunks so leaf commands such as
     // statusline avoid parsing it on every invocation. Bun embeds the chunks

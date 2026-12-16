@@ -28,7 +28,11 @@ import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettledAnswers, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
+  NATIVE_GATEWAY_CORE_PROOF_HEADER,
+  signNativeGatewayCoreProof,
+  NATIVE_GATEWAY_CAPABILITIES,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
+  NATIVE_GATEWAY_PROTOCOL_VERSION,
   NATIVE_GATEWAY_ROUTE_PATTERNS,
   type NativeGatewayAskCallbackResponse,
   type NativeGatewayAsksResponse,
@@ -1920,7 +1924,8 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
   let apiOnly = false;
   try { apiOnly = getBot(cachedLarkAppId).config.apiOnly === true; } catch { /* fail closed */ }
   if (!isCoreOnlyProcess() || !apiOnly) return jsonRes(res, 404, { ok: false });
-  const sid = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId');
+  const sourceUrl = new URL(req.url ?? '/', 'http://localhost');
+  const sid = sourceUrl.searchParams.get('sessionId');
   const ds = sid ? findActiveBySessionId(sid) : undefined;
   const worker = ds?.worker;
   // Only a live worker of this bot's session has a terminal to prove.
@@ -1945,8 +1950,24 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
     bootInstanceId: getDaemonBootId(),
     pid: process.pid,
     processStart: readDurableProcessIdentity(process.pid),
+    protocolVersion: NATIVE_GATEWAY_PROTOCOL_VERSION,
+    capabilities: [...NATIVE_GATEWAY_CAPABILITIES],
     ...(terminal ? { terminal } : {}),
   };
+  const credential = nativeGatewayCoreCredential();
+  const ts = req.headers['x-botmux-cli-ts'];
+  const nonce = req.headers['x-botmux-cli-nonce'];
+  const port = req.socket.localPort;
+  if (credential && typeof ts === 'string' && typeof nonce === 'string' && port !== undefined) {
+    res.setHeader(NATIVE_GATEWAY_CORE_PROOF_HEADER, signNativeGatewayCoreProof(credential, {
+      ts,
+      nonce,
+      method: req.method ?? 'GET',
+      path: sourceUrl.pathname,
+      port,
+      body: JSON.stringify(identity),
+    }));
+  }
   return jsonRes(res, 200, identity);
 });
 
