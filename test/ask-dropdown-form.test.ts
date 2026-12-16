@@ -6,7 +6,7 @@ import { askPersistVersionForQuestions, createAskPersistStore } from '../src/cor
 import { explicitReceiptVersionForInput } from '../src/core/explicit-ask-continuation.js';
 import { parseAskLayout } from '../src/core/ask-args.js';
 import { parseAskBody } from '../src/core/ask-api.js';
-import { _resetForTest, registerAsk, registerHostAsk, setAskPersistStore, setCanTalkChecker, setCardDispatcher } from '../src/core/ask-broker.js';
+import { _resetForTest, cancelAskForm, registerAsk, registerHostAsk, setAskPersistStore, setCanTalkChecker, setCardDispatcher } from '../src/core/ask-broker.js';
 import { isAskResult, type AskQuestion, type CreateAskInput, type PendingAsk } from '../src/core/ask-types.js';
 import { handleAskCardAction, renderAskCard } from '../src/im/lark/ask-card.js';
 import { countCardElements, ASK_CARD_ELEMENT_LIMIT } from '../src/im/lark/ask-card-look.js';
@@ -95,6 +95,22 @@ it('checks the operator, nonce and app before settling cancellation and ignores 
   expect(await result).toMatchObject({ kind: 'invalidated', failureCode: 'user_cancelled', selected: null });
   expect(isAskResult(await result, questions.length)).toBe(true);
   await expect(callback(submit.name, { pick_2: 'delivery-0' })).resolves.toHaveProperty('toast');
+});
+
+it('rejects a dropdown-shaped cancel on a non-dropdown ask at both boundaries', async () => {
+  const result = registerAsk({ ...base, layout: undefined });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pending.layout).toBeUndefined();
+  // Broker authority boundary: cancel is only defined for dropdown forms.
+  expect(cancelAskForm({ askId: pending.askId, nonce: pending.nonce, by: 'ou_answerer' })).toBe('stale');
+  // IM boundary: a forged/encoded afc name targeting a plain card is a stale toast.
+  const forgedName = `afc_${pending.askId.replaceAll('-', '')}_${pending.nonce}`;
+  await expect(callback(forgedName, {})).resolves.toHaveProperty('toast');
+  // The plain ask is still live and has not settled.
+  let settled = false;
+  void result.then(() => { settled = true; });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled).toBe(false);
 });
 
 it('does not replace a deadline result with a late cancel', async () => {
