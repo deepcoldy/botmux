@@ -866,11 +866,15 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
 }
 
 export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
+  const footer = normalizeReplyFooter(body);
+  // 旧响应只能回填本次提交的键；完整刷新才恢复所有省略的默认值。
+  for (const key of REPLY_FOOTER_KEYS) {
+    if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
+    else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
+  }
   return {
     ...bot,
-    // 服务端省略默认值，先重置旧偏好再覆盖显式项。
-    ...REPLY_FOOTER_DEFAULTS,
-    ...normalizeReplyFooter(body),
+    ...footer,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,

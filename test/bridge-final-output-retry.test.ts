@@ -7042,6 +7042,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.advanceTimersByTimeAsync(0);
     bot.config.showReplyTiming = false;
     bot.config.replyFooterSession = false;
+    bot.config.replyFooterEnabled = false;
     await vi.advanceTimersByTimeAsync(5000);
     expect(sessionReply).toHaveBeenCalledTimes(2);
     expect(sessionReply.mock.calls[0][1]).toContain(`sid: ${ds.session.sessionId.slice(0, 8)}`);

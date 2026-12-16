@@ -283,6 +283,10 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 
+When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+
+Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
+
 ### Where usage is shown
 
 The usage line looks like `ctx 23% · 5h 18% · 7d 5% · This turn ↑12k ↓3k · Total ↑1.2M ↓80k · Cache hit 92%`. Missing items are simply left out.

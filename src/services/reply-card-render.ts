@@ -1,4 +1,5 @@
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
+import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
 
 /** Display decisions and measured timing are separate from native usage facts. */
@@ -22,11 +23,15 @@ export interface ReplyCardRenderSnapshot extends ReplyCardPresentation {
 }
 
 export function replyFooterPresentation(footerPreferences: ReplyFooterPreferences, sessionId: unknown): ReplyCardPresentation {
-  return {
-    footerPreferences,
-    ...(footerPreferences.replyFooterSession === true && typeof sessionId === 'string' && sessionId
-      ? { shortSessionId: sessionId.slice(0, 8) } : {}),
-  };
+  const presentation: ReplyCardPresentation = { footerPreferences };
+  if (footerPreferences.replyFooterSession === true && typeof sessionId === 'string') {
+    // 原始 ID 和 IPC 快照共用此入口，禁止控制字符、页脚标记和 Markdown 注入。
+    const id = sessionId.trim();
+    if (!/\p{Cc}/u.test(sessionId) && /^[\p{L}\p{N}\p{Extended_Pictographic}._:-]+$/u.test(id)) {
+      presentation.shortSessionId = truncateUtf16WellFormed(id, 8);
+    }
+  }
+  return presentation;
 }
 
 /** A console entry is a URL, never a credential-bearing operation link. */

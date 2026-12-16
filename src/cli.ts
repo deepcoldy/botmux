@@ -18048,7 +18048,7 @@ async function cmdSend(
         customCard,
         mentionFooter,
         localeForBot(appId),
-        replyFooterPresentation((await readReplyRenderSnapshot()).footerPreferences, s.sessionId),
+        { footerPreferences: (await readReplyRenderSnapshot()).footerPreferences },
       );
       if (!withFooter.ok) { console.error(`botmux send: ${withFooter.error}`); process.exit(2); }
       customCard = withFooter.card;

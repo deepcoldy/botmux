@@ -574,6 +574,7 @@ async function updateBotCardPrefsInternal(
     return {
       write: true,
       result: {
+        ...REPLY_FOOTER_DEFAULTS,
         ...normalizeReplyFooter(entry),
         showReplyTiming: entry.showReplyTiming === true,
         usageDisplay: normalizeUsageDisplay(entry),

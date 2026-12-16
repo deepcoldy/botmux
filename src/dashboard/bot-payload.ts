@@ -6,7 +6,7 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
 }
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
-import { normalizeReplyFooter } from '../services/reply-footer.js';
+import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
@@ -515,7 +515,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * normalization. `larkToolBinding` in particular is default-on, so an explicit
  * `false` dropped here renders a disabled binding back as enabled.
  */
-export function sparseOverridesFromRawBotConfig(rawEntry: any): {
+export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPreferences & {
   defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
@@ -555,6 +555,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   herdr: HerdrBackendConfig | null;
 } {
   return {
+    ...normalizeReplyFooter(rawEntry),
     defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,

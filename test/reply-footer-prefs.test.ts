@@ -141,7 +141,8 @@ describe('reply footer preference persistence', () => {
     await botConfigStore.applyConfigField('app_default', spec, botConfigStore.parseBooleanValue('on'));
     expect(readConfig().replyFooterSession).toBe(true);
     expect(render()?.content).toContain('sid: a1b2c3d4');
-    await store.updateBotCardPrefs('app_default', { replyFooterSession: false });
+    const reset = await store.updateBotCardPrefs('app_default', { replyFooterSession: false });
+    expect(reset).toMatchObject({ ok: true, prefs: { replyFooterSession: false, replyFooterEnabled: true } });
     expect(readConfig()).not.toHaveProperty('replyFooterSession');
     expect(render()).toBeNull();
   });
@@ -180,9 +181,10 @@ describe('reply footer preference persistence', () => {
   it('uses own-bot env only when config is unavailable and ignores other bot identities', async () => {
     const { registry } = await freshModules();
     process.env.BOTMUX_LARK_APP_ID = 'own-app';
-    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, unexpected: false });
+    writeFileSync(configPath, '{invalid');
+    process.env.BOTMUX_REPLY_FOOTER = JSON.stringify({ replyFooterSession: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, unexpected: false });
     try {
-      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false });
+      expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({ replyFooterSession: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false });
       expect(registry.resolveReplyFooterPreferences('other-app')).toEqual({});
       process.env.BOTMUX_REPLY_FOOTER = '{invalid';
       expect(registry.resolveReplyFooterPreferences('own-app')).toEqual({});

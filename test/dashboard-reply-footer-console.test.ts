@@ -2,7 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { describe, expect, it, vi } from 'vitest';
 import { CardBehaviorSection, patchCardPrefsFromBody } from '../src/dashboard/web/bot-defaults-page.js';
-import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
+import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 import { botModifiedSectionIds, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { botProfileCapabilities } from '../src/dashboard/web/providers/profile.js';
 
@@ -59,6 +59,15 @@ describe('reply footer controls', () => {
       await act(async () => renderer.update(element(reset)));
       expect(toggle().props.checked).toBe(false);
     } finally { await act(async () => renderer.unmount()); }
+  });
+
+  it('keeps offline footer overrides and ignores stale fields from unrelated saves', () => {
+    const saved = { larkAppId: 'cli_session', replyFooterSession: true, replyFooterBrand: false };
+    expect(botDefaultsPayload(saved, sparseOverridesFromRawBotConfig(saved))).toMatchObject(saved);
+    const late = patchCardPrefsFromBody(saved, { replyFooterBrand: true }, { disableStreamingCard: true });
+    expect(late).toMatchObject(saved);
+    const reset = patchCardPrefsFromBody(late, { replyFooterBrand: true }, { replyFooterSession: false });
+    expect(reset).toMatchObject({ replyFooterSession: false, replyFooterBrand: false });
   });
 
   it('carries the preference through payloads and default-restoring responses', () => {

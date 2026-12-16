@@ -84,13 +84,18 @@ describe('reply footer display policy', () => {
 
   it('omits missing IDs without a dangling divider and allows a session-only footer', () => {
     const prefs = { replyFooterSession: true };
-    for (const id of [undefined, '', null, 123]) {
+    for (const id of [undefined, '', null, 123, '   ', 'a b', 'a\u0000b', 'a\nb', 'id' + REPLY_CARD_FOOTER_MARKER, '<at>', '[x](y)', 'a\ud800']) {
       const presentation = replyFooterPresentation(prefs, id);
+      expect(normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: prefs, shortSessionId: id }))
+        .not.toHaveProperty('shortSessionId');
       expect(buildReplyCardFooterElements({ brand: '', presentation })).toEqual([]);
       expect(buildReplyCardFooter({ ...opts, presentation })).toEqual(buildReplyCardFooter(opts));
     }
     const presentation = replyFooterPresentation(prefs, 'abc');
     expect(buildReplyCardFooter({ brand: '', presentation })?.content).toContain('sid: abc');
+    expect(replyFooterPresentation(prefs, ' abc ').shortSessionId).toBe('abc');
+    expect(replyFooterPresentation(prefs, '1234567😀').shortSessionId).toBe('1234567');
+    expect(replyFooterPresentation(prefs, '123456😀z').shortSessionId).toBe('123456😀');
   });
 
   it('master off removes every footer block and its divider, preserving body and runtime facts', () => {
