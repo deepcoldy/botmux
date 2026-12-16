@@ -43,6 +43,15 @@ async function waitUntil(check: () => boolean, logs: string[], label: string, ti
   throw new Error(`Timed out waiting for ${label}\n${logs.join('')}`);
 }
 
+/** Raw final_output content for a turn. Read through a type guard instead of an
+ *  asymmetric `toMatchObject({ content: expect.stringContaining() })`: under
+ *  `bun test` that matcher is written back into the received message object, so
+ *  later reads of `content` see the matcher rather than the string. */
+function finalOutputContent(messages: WorkerToDaemon[], turnId: string): string | undefined {
+  return messages.find((m): m is Extract<WorkerToDaemon, { type: 'final_output' }> =>
+    m.type === 'final_output' && m.turnId === turnId)?.content;
+}
+
 function createFakePi(rootDir: string, sessionsBucket: string, argvLogPath: string, queueIds: string[], existingFile: string): string {
   const fakePi = join(rootDir, 'fake-pi.mjs');
   writeFileSync(fakePi, `#!/usr/bin/env node
@@ -257,9 +266,9 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       run1.logs,
       'turn-1 final_output',
     );
-    expect(run1.messages.find(m => m.type === 'final_output' && m.turnId === 'turn-1')).toMatchObject({
-      content: expect.stringContaining(`reply[${SID_1.slice(0, 8)}]:`),
-    });
+    expect(finalOutputContent(run1.messages, 'turn-1')).toContain(
+      `reply[${SID_1.slice(0, 8)}]:`,
+    );
 
     // Passthrough `/new`: fake Pi switches to SID_2 WITHOUT creating SID_2's JSONL yet.
     child.send({ type: 'raw_input', content: '/new', turnId: 'turn-new-1' } satisfies DaemonToWorker);
@@ -276,9 +285,9 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       run1.logs,
       'turn-2 final_output after /new',
     );
-    expect(run1.messages.find(m => m.type === 'final_output' && m.turnId === 'turn-2')).toMatchObject({
-      content: expect.stringContaining(`reply[${SID_2.slice(0, 8)}]:`),
-    });
+    expect(finalOutputContent(run1.messages, 'turn-2')).toContain(
+      `reply[${SID_2.slice(0, 8)}]:`,
+    );
 
     // Second `/new` (`SID_2 -> SID_3`) followed immediately by `/resume-existing` (`SID_3 -> SID_EXISTING`).
     child.send({ type: 'raw_input', content: '/new', turnId: 'turn-new-2' } satisfies DaemonToWorker);
@@ -302,10 +311,10 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       run1.logs,
       'turn-3 final_output after /resume',
     );
-    expect(run1.messages.find(m => m.type === 'final_output' && m.turnId === 'turn-3')).toMatchObject({
-      content: expect.stringContaining(`reply[${SID_EXISTING.slice(0, 8)}]:`),
-    });
-    expect(run1.messages.some(m => m.type === 'final_output' && m.content.includes('old history answer'))).toBe(false);
+    expect(finalOutputContent(run1.messages, 'turn-3')).toContain(
+      `reply[${SID_EXISTING.slice(0, 8)}]:`,
+    );
+    expect(run1.messages.some(m => m.type === 'final_output' && typeof m.content === 'string' && m.content.includes('old history answer'))).toBe(false);
     expect(run1.messages.some(m => m.type === 'turn_terminal' && m.errorCode === 'no_transcript_start')).toBe(false);
 
     // Tear down worker 1 and verify cold resume uses the final persisted cliSessionId
@@ -332,10 +341,10 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       run2.logs,
       'turn-4 final_output after cold resume',
     );
-    expect(run2.messages.find(m => m.type === 'final_output' && m.turnId === 'turn-4')).toMatchObject({
-      content: expect.stringContaining(`reply[${SID_EXISTING.slice(0, 8)}]:`),
-    });
-    expect(run2.messages.some(m => m.type === 'final_output' && m.content.includes('old history answer'))).toBe(false);
+    expect(finalOutputContent(run2.messages, 'turn-4')).toContain(
+      `reply[${SID_EXISTING.slice(0, 8)}]:`,
+    );
+    expect(run2.messages.some(m => m.type === 'final_output' && typeof m.content === 'string' && m.content.includes('old history answer'))).toBe(false);
   }, 45_000);
 
   it('retires an in-flight mid-turn owner on /new so turn_terminal and prompt_ready never wedge', async () => {
@@ -435,8 +444,8 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       logs,
       'turn-2 final_output after mid-turn /new',
     );
-    expect(messages.find(m => m.type === 'final_output' && m.turnId === 'turn-2')).toMatchObject({
-      content: expect.stringContaining(`reply[${SID_2.slice(0, 8)}]:`),
-    });
+    expect(finalOutputContent(messages, 'turn-2')).toContain(
+      `reply[${SID_2.slice(0, 8)}]:`,
+    );
   }, 45_000);
 });
