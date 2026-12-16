@@ -2320,7 +2320,12 @@ export function renderIdentityWrapper(
       '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
       '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
       '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
-      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -s "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
+      // `-n` is required: two first-use execs can both pass the existence test.
+      // Without it the losing `ln -s` dereferences the winner's symlink-to-dir
+      // and creates a nested `dependency/dependency` INSIDE the shared machine
+      // tree. `-n` makes ln treat that symlink as the link itself, so the loser
+      // fails harmlessly (suppressed) and the winner's link stays correct.
+      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -sn "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
       '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
       '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
       '    done',
