@@ -1361,7 +1361,10 @@ function pushStreamBody(
   const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) {
+  // The header already shows tool execution. Inserting a second row on every
+  // call shifts all subsequent progress content until the tool returns.
+  const hasActivity = status === 'working' && activity && typeof activity === 'object' && 'activity' in activity;
+  if (waiting && !(waiting.reason === 'tool' && hasActivity && activity.activity === 'tool')) {
     // The first observation of a wait can land on elapsedSeconds === 0; never
     // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
     // useful content until at least one second has elapsed.
@@ -1372,7 +1375,7 @@ function pushStreamBody(
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
       content: elapsed ? `${elapsed} · ${hint}` : hint });
   }
-  if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
+  if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
