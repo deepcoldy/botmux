@@ -14,6 +14,7 @@
  * 发请求？那是我推理出来的，不是实测。所以这里直接数 fetch 次数。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 
 const NAMES_URL = '/api/groups?view=names';
 const FULL_URL = '/api/groups';
@@ -50,7 +51,7 @@ let urls: string[] = [];
 
 beforeEach(() => {
   urls = [];
-  vi.resetModules();
+  __testOnly_resetGroupsSnapshotCache();
   vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
     urls.push(String(url));
     // 真实网络有延迟：并发窗口必须张开，否则「第二个调用命中 in-flight」这件事
@@ -61,6 +62,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __testOnly_resetGroupsSnapshotCache();
   vi.unstubAllGlobals();
 });
 
@@ -133,7 +135,7 @@ describe('完整群组快照共享缓存顺序', () => {
     const requests: string[] = [];
     let forcedCount = 0;
 
-    vi.resetModules();
+    __testOnly_resetGroupsSnapshotCache();
     vi.stubGlobal('fetch', vi.fn((url: unknown) => {
       const requestUrl = String(url);
       requests.push(requestUrl);

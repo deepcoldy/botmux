@@ -444,6 +444,12 @@ export interface RemoteRunnerUsageSnapshot {
     out: number;
   } | null;
   model?: string;
+  /** Host effective model used for cumulative-cost attribution. Unlike the
+   * optional provider model, this survives model-less usage reports. */
+  attributionModel?: string;
+  /** Host-observed model switch within continuous cumulative history. The single
+   * latest model cannot re-price earlier tokens, so card cost must fail closed. */
+  modelAttributionIncomplete?: boolean;
   reasoningEffort?: string;
   modelBackendVariant?: string;
   /** Cumulative provider credit consumption (e.g. hosted subscription models). */
@@ -1235,6 +1241,14 @@ export function normalizeRemoteRunnerUsageReport(
   const model = snapshotRaw.model === undefined
     ? undefined
     : nonEmptyString(snapshotRaw.model, 256);
+  const attributionModel = snapshotRaw.attributionModel === undefined
+    ? undefined
+    : nonEmptyString(snapshotRaw.attributionModel, 256);
+  if (snapshotRaw.attributionModel !== undefined && !attributionModel) return undefined;
+  const modelAttributionIncomplete = snapshotRaw.modelAttributionIncomplete;
+  if (modelAttributionIncomplete !== undefined && typeof modelAttributionIncomplete !== 'boolean') {
+    return undefined;
+  }
   const reasoningEffort = snapshotRaw.reasoningEffort === undefined
     ? undefined
     : nonEmptyString(snapshotRaw.reasoningEffort, 64);
@@ -1262,9 +1276,48 @@ export function normalizeRemoteRunnerUsageReport(
       tokens,
       ...(turnTokens !== undefined ? { turnTokens } : {}),
       ...(model ? { model } : {}),
+      ...(attributionModel ? { attributionModel } : {}),
+      ...(modelAttributionIncomplete === true ? { modelAttributionIncomplete: true } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(modelBackendVariant ? { modelBackendVariant } : {}),
       ...(credits !== undefined && credits > 0 ? { credits } : {}),
+    },
+  };
+}
+
+/** Preserve host-observed model history in the durable usage report. A switch
+ * makes the cumulative snapshot unsuitable for single-model cost estimation.
+ * Compute generations may change while native cumulative tokens continue, so
+ * history is inherited across generations only when every token bucket is
+ * monotonic; a regression proves a reset and starts a new attribution history. */
+export function withRemoteRunnerModelAttribution(
+  current: RemoteRunnerUsageReport,
+  prior: RemoteRunnerUsageReport | undefined,
+  effectiveModel: string | undefined,
+): RemoteRunnerUsageReport {
+  const sameGeneration = prior?.generation === current.generation;
+  const before = prior?.snapshot.tokens;
+  const after = current.snapshot.tokens;
+  const continuousAcrossGeneration = !!prior && !sameGeneration && !!before && !!after
+    && after.in >= before.in && after.out >= before.out
+    && (after.cacheReadTokens ?? 0) >= (before.cacheReadTokens ?? 0)
+    && (after.cacheCreateTokens ?? 0) >= (before.cacheCreateTokens ?? 0);
+  const continuousHistory = sameGeneration || continuousAcrossGeneration;
+  const previousModel = continuousHistory
+    ? prior?.snapshot.attributionModel ?? prior?.snapshot.model : undefined;
+  const currentModel = effectiveModel ?? current.snapshot.attributionModel ?? current.snapshot.model;
+  const inheritedIncomplete = continuousHistory && prior?.snapshot.modelAttributionIncomplete === true;
+  const modelSwitched = !!(previousModel && currentModel && previousModel !== currentModel);
+  const modelAttributionIncomplete = inheritedIncomplete || modelSwitched
+    || current.snapshot.modelAttributionIncomplete === true;
+  const attributionModel = currentModel ?? previousModel;
+  if (!modelAttributionIncomplete && attributionModel === current.snapshot.attributionModel) return current;
+  return {
+    ...current,
+    snapshot: {
+      ...current.snapshot,
+      ...(attributionModel ? { attributionModel } : {}),
+      ...(modelAttributionIncomplete ? { modelAttributionIncomplete: true } : {}),
     },
   };
 }

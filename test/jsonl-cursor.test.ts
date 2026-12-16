@@ -83,6 +83,19 @@ describe('baselineJsonlCursor', () => {
 });
 
 describe('scanJsonlFromOffset', () => {
+  it('validates UTF-8 on complete lines only when requested, preserving literal U+FFFD across chunks', () => {
+    const valid = '"中\uFFFD📝"';
+    writeFileSync(path, valid + '\n');
+    appendFileSync(path, Buffer.from([0x22, 0xff, 0x22, 0x0a]));
+    const lines: string[] = [];
+    const onLine = (line: string) => lines.push(line);
+    expect(scanJsonlFromOffset(path, 0, { strictUtf8: true, chunkSize: 1, onLine })).toBeNull();
+    expect(lines).toEqual([valid]);
+    lines.length = 0;
+    expect(scanJsonlFromOffset(path, 0, { chunkSize: 1, onLine })).not.toBeNull();
+    expect(lines).toEqual([valid, '"\uFFFD"']);
+  });
+
   it('preserves UTF-8 multi-byte characters split across chunk boundaries', () => {
     const text = '{"text":"ab你cd"}\n';
     writeFileSync(path, text, 'utf8');

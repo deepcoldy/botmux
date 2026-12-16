@@ -401,8 +401,18 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
 
   // A runtime status is separate from a model-authored layout title.
   if (!compactRuntime && !simpleFinal) card.body.elements.unshift({ tag: 'markdown', element_id: 'botmux_turn_status', content: `${pendingAsks.length ? '🙋' : phaseIcons[record.phase]} **${title}**` });
-  const usage = presentation.showLiveUsage && record.usage
-    ? cardUsageFooterSegment(record.usage, presentation.locale, 'streaming') : null;
+  // Final cards already carry their frozen runtime identity and cost in botmux_reply_footer.
+  const usage = record.usage
+    ? presentation.showLiveUsage
+      ? cardUsageFooterSegment(
+          record.finalCard ? { ...record.usage, cost: undefined } : record.usage,
+          presentation.locale,
+          'streaming',
+        )
+      : !record.finalCard && record.usage.cost
+        ? cardUsageFooterSegment({ context: null, tokens: null, cost: record.usage.cost }, presentation.locale, 'streaming')
+        : null
+    : null;
   // Final cards already carry their frozen runtime identity in the footer.
   const runtime = !record.finalCard && presentation.showModelInfo !== false && record.usage
     ? cardUsageRuntimeSegment(record.usage, presentation.locale, { showEffortSource: presentation.showEffortSource }) : null;

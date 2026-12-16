@@ -12,6 +12,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetWebhookRouteState } from '../src/dashboard/webhook-routes.js';
 import type { ConnectorDefinition } from '../src/services/connector-store.js';
 
 let server: Server | null = null;
@@ -25,7 +26,7 @@ let proxyToDaemon: any;
 let dispatchCount = 0;
 
 async function startWebhookServer(): Promise<void> {
-  vi.resetModules();
+  __testOnly_resetWebhookRouteState();
   const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
   const { __testOnly_resetWebhookIdempotency } = await import('../src/services/webhook-idempotency.js');
   __testOnly_resetWebhookIdempotency();
@@ -283,7 +284,7 @@ describe('inbound webhook idempotency', () => {
   it('suppresses duplicates on the new-group path too (no second group is created)', async () => {
     const createLifecycleGroup = vi.fn(async () => ({ chatId: 'oc_created' }));
     if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
-    vi.resetModules();
+    __testOnly_resetWebhookRouteState();
     const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
     const { __testOnly_resetWebhookIdempotency } = await import('../src/services/webhook-idempotency.js');
     __testOnly_resetWebhookIdempotency();
@@ -418,7 +419,7 @@ describe('inbound webhook idempotency', () => {
       },
     }, 'conn_tpl');
     if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
-    vi.resetModules();
+    __testOnly_resetWebhookRouteState();
     const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
     const { __testOnly_resetWebhookIdempotency } = await import('../src/services/webhook-idempotency.js');
     __testOnly_resetWebhookIdempotency();
@@ -701,7 +702,7 @@ describe('inbound webhook idempotency', () => {
       return { chatId: `oc_created_${createLifecycleGroup.mock.calls.length}` };
     });
     if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
-    vi.resetModules();
+    __testOnly_resetWebhookRouteState();
     const { handleWebhookRoute } = await import('../src/dashboard/webhook-routes.js');
     const { __testOnly_resetWebhookIdempotency } = await import('../src/services/webhook-idempotency.js');
     __testOnly_resetWebhookIdempotency();

@@ -58,11 +58,12 @@ import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-updat
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
 import { constants as fsConstants, existsSync, mkdirSync, copyFileSync, createReadStream, readFileSync, writeFileSync, renameSync, readdirSync, statSync, unlinkSync, rmSync, realpathSync, openSync, fstatSync, readSync, closeSync } from 'node:fs';
-import { underReadIsolation, sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
+import { sendCredFilePath, readSendCredJsonWithRetry } from './adapters/cli/read-isolation.js';
 import {
   canUseLiveHostedCredentialWithoutRelay,
   lookupCliLiveBotConfig,
   registerSelfFromCredFile,
+  DirectCredentialAttestationRequiredError,
   resolveCliHostedTransport,
   type CliLiveBotLookup,
 } from './cli/self-credential-registration.js';
@@ -661,7 +662,10 @@ function loadBotsJson(): any[] {
   // (plugin dematerialize / uninstall dependency check) — degrading the read to
   // [] would turn a denied read into silent destructive action. Anything that
   // must survive an unreadable bots.json has to opt out explicitly, the way
-  // allBotAppIds() and currentBotIsApiOnly() do.
+  // allBotAppIds() (raw readFileSync + parseBotConfigsJson in try/catch) and
+  // the apiOnly transport gate (cli/api-only-gate.ts, BOTS_CONFIG-aware
+  // readBotIdentityEntries()) do. Never wrap loadBotsJson() in try/catch
+  // expecting a throw: it process.exit(1)s itself on read/parse failure.
   if (existsSync(BOTS_JSON_FILE)) {
     try {
       const revision = readFileSync(BOTS_JSON_FILE, 'utf-8');
@@ -8802,12 +8806,14 @@ async function readCardUsageSnapshotForSend(
     }
   }
 
-  // Old/offline daemon fallback. Sandboxed panes receive this per-bot value
+  // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
-  // This send path renders into the reply-card FOOTER, so only the 'footer'
-  // display mode surfaces usage here; 'streaming' shows it on the daemon's live
-  // card (absent on this offline fallback). Runtime identity remains visible.
-  if (resolveUsageDisplay(larkAppId) !== 'footer') {
+  // This send path renders into the reply-card FOOTER, so usage metrics only
+  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
+  // session cost still surfaces on the footer without leaking context/quota.
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+  if (!showFooterUsage && costDisplay === 'off') {
     return configuredRuntime;
   }
 
@@ -8825,6 +8831,7 @@ async function readCardUsageSnapshotForSend(
     const projectedTraeHome = session.traeHome || undefined;
     const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
     const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
+    const botPricing = larkAppId ? resolvePricingOverridesForCli(larkAppId) : undefined;
     const snapshot = getSessionUsageSnapshot({
       cliId: effectiveCliId,
       sessionId: session.sessionId,
@@ -8841,73 +8848,41 @@ async function readCardUsageSnapshotForSend(
           }
         : {}),
       fresh: true,
-      // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
-      pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
+      // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
+      // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      pricing: costDisplay !== 'off'
+        ? resolveCardPricingConfig(botPricing)
+        : resolvePricingConfig(botPricing),
     });
-    // Claude / Antigravity statusline 配额段（与 daemon 侧 getDaemonSessionUsageSnapshot 同口径）：
-    // 本地直接读 <DATA_DIR>/statusline/<sid>/latest.json；沙盒内该目录对本会话可读写。
-    // 严格按 CLI 门控（仅 claude-code / antigravity；unknown 失败闭合），并校验启动代际与模型兼容。
-    try {
-      let botCliId: CliId | undefined;
-      try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
-      const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
-      if (cliReportsStatuslineQuota(resolvedCliId)) {
-        const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
-        const snap = readStatuslineSnapshot(resolveDataDir(), session.sessionId, { launchGen });
-        const observedModel = snapshot.tokens?.model?.trim();
-        const expectedModel = observedModel || configuredRuntime.model || session.model;
-        if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
-          let staleTranscriptContext = false;
-          let compactConfirmedEmpty = false;
-          if (resolvedCliId === 'claude-code') {
-            let transcriptPath: string | undefined;
-            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
-              try {
-                transcriptPath = resolveSessionTranscriptPath({
-                  cliId: 'claude-code',
-                  sessionId: session.sessionId,
-                  cliSessionId,
-                  cwd,
-                  larkAppId: resolvedLarkAppId,
-                })?.path;
-              } catch { /* best-effort */ }
-            }
-            claudeIdentity = {
-              claudeSessionId: cliSessionId ?? session.sessionId,
-              ...(transcriptPath ? { transcriptPath } : {}),
-            };
-            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            // Same three stale-zero shapes as the daemon aggregation
-            // (worker-pool.ts): /clear rotation, unknown identity fail-closed,
-            // and the post-/compact all-zero window where the compact_boundary
-            // postdates the last context usage despite matching sid/path.
-            const compactResetPending = snapshot.contextCompactResetPending === true;
-            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
-            compactConfirmedEmpty = snap.contextPlaceholderZero === true
-              && snap.contextEmpty !== true
-              && compactResetPending
-              && relation === 'match';
-          }
-          const quota = toCardQuota(snap, {
-            includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
-            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
-              ? {
-                fallbackContext: {
-                  usedTokens: snapshot.context.usedTokens,
-                  ...claudeIdentity,
-                },
-              }
-              : {}),
-          });
-          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
-          if (quota) return { ...configuredRuntime, ...effectiveSnapshot, quota };
-          if (staleTranscriptContext) return { ...configuredRuntime, ...effectiveSnapshot };
-        }
-      }
-    } catch { /* best-effort */ }
-    return { ...configuredRuntime, ...snapshot };
+    let botCliId: CliId | undefined;
+    try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
+    const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
+    const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
+    const observedModel = snapshot.tokens?.model?.trim();
+    const expectedModel = observedModel || configuredRuntime.model || session.model;
+    const merged = mergeStatuslineAndCostIntoCardUsage({
+      snapshot,
+      cliId: resolvedCliId,
+      dataDir: resolveDataDir(),
+      sessionId: session.sessionId,
+      cliSessionId,
+      cwd,
+      larkAppId: resolvedLarkAppId,
+      expectedModel,
+      launchGen,
+      includeQuota: showFooterUsage,
+      includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
+      costDisplay,
+      pricing: botPricing,
+      preferTranscriptCost: true,
+    });
+    if (!showFooterUsage) {
+      return {
+        ...configuredRuntime,
+        ...(merged.cost ? { cost: merged.cost } : {}),
+      };
+    }
+    return { ...configuredRuntime, ...merged };
   } catch {
     return configuredRuntime;
   }
@@ -12559,12 +12534,16 @@ import {
   resolveReplyStyleConfig,
   resolveUsageDisplay,
   resolveShowUsageQuota,
+  resolveCostDisplay,
+  DEFAULT_COST_DISPLAY,
+  parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
 import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
+import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
-import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
+import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
@@ -12572,16 +12551,8 @@ import { applyCompanionStartupOptions } from './cli/companion-startup-options.js
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
-import {
-  classifyStatuslineClaudeSession,
-  cliReportsStatuslineQuota,
-  isStatuslineModelCompatible,
-  readStatuslineSnapshot,
-  shouldSuppressStaleTranscriptContext,
-  toCardQuota,
-  type StatuslineClaudeSessionIdentity,
-} from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
+import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -13058,54 +13029,6 @@ async function persistDispatchLifecycle(input: {
   }
 }
 
-/** True if the running bot (by daemon-injected larkAppId) is core-only
- *  (apiOnly). Read-only + never throws: used by `botmux send` to refuse early
- *  with a clear message. Reads bots.json best-effort; an apiOnly bot runs
- *  non-isolated (no Feishu secret to protect), so bots.json is readable here. */
-function currentBotIsApiOnly(larkAppId: string): boolean {
-  // Under read isolation bots.json is denied ON PURPOSE, so loadBotsJson() below
-  // can only ever answer "no bots at all". Letting that stand would silently turn
-  // this check into a no-op for EVERY sandboxed bot — including the apiOnly ones
-  // it exists to catch — and resolveManagedOriginTransport() (which advertises
-  // itself as tamper-resistant) delegates its verdict here.
-  //
-  // The worker already hands this bot its OWN config through the designed private
-  // channel: <BOT_HOME>/send-cred.json, written host-side, carrying apiOnly. Take
-  // the verdict from there instead of degrading it away. Only valid for our own
-  // appId — a sandboxed bot cannot see (and must not answer for) its siblings.
-  // Absent key = not apiOnly: JSON.stringify drops `apiOnly: undefined`, which is
-  // exactly what the worker writes for a normal transport-enabled bot.
-  if (underReadIsolation()) {
-    // bots.json is denied in here and loadBotsJson() is FATAL on that — never
-    // reach it from the root dispatch gate. This bot's own apiOnly comes from the
-    // designed private channel instead: <BOT_HOME>/send-cred.json, written
-    // host-side by the worker, carrying apiOnly (worker.ts). Absent key = not
-    // apiOnly (JSON.stringify drops `apiOnly: undefined`, which is exactly what
-    // the worker writes for a normal transport-enabled bot).
-    if (process.env.BOTMUX_LARK_APP_ID !== larkAppId) return false; // can't see siblings
-    // Host-owned verdict first: a no-transport bot's own send-cred.json is denied
-    // by fs-policy (`!larkTransport` branch denies <BOT_HOME>/send-cred.json), so
-    // for exactly the bots this gate exists to catch the file read below cannot
-    // succeed. The worker therefore also states it in the env.
-    if (process.env.BOTMUX_API_ONLY === '1') return true;
-    try {
-      const credPath = sendCredFilePath(process.env.SESSION_DATA_DIR as string, larkAppId);
-      return readSendCredJsonWithRetry(credPath)?.apiOnly === true;
-    } catch {
-      // No readable cred file: we cannot tell. Say "not apiOnly" rather than
-      // crash — the transport boundary still fail-closes downstream
-      // (getBotClient throws for apiOnly, and an apiOnly bot has no secret to
-      // talk to Feishu with in the first place).
-      return false;
-    }
-  }
-  try {
-    return loadBotsJson().some((b: any) => b?.larkAppId === larkAppId && b?.apiOnly === true);
-  } catch {
-    return false;
-  }
-}
-
 /** Central CLI session-transport capability check. A turn has NO Feishu
  *  transport when either the running bot is core-only (apiOnly) OR the turn runs
  *  in a virtual session (BOTMUX_CHAT_ID starts with http_async_, http_wait_, or
@@ -13290,9 +13213,16 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置解析定价（bots.json pricing 块 → 内置表）。未配置时返回 undefined。 */
-function resolvePricingForCli(larkAppId: string): ResolvedModelPricing | undefined {
-  return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
+  try {
+    const fromRegistry = getBot(larkAppId)?.config?.pricing;
+    if (fromRegistry) return fromRegistry;
+  } catch { /* sandbox / unknown bot */ }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -13358,6 +13288,12 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
         ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
         : undefined,
     showUsageQuota: process.env.BOTMUX_SHOW_USAGE_QUOTA === 'false' ? false : undefined,
+    costDisplay: isCardCostCurrency(process.env.BOTMUX_COST_DISPLAY)
+      ? process.env.BOTMUX_COST_DISPLAY
+      : undefined,
+    // Preserve host custom pricing (rate / model prices) in the env-only riff bot
+    // so offline card rendering does not silently fall back to the default rate.
+    pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
@@ -14041,7 +13977,15 @@ async function cmdSend(
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   // Read isolation: the sandboxed CLI is denied bots.json → register this bot
   // from its own worker-written cred file instead (see registerSelfFromCredFile).
-  await registerSelfFromCredFile();
+  try {
+    await registerSelfFromCredFile(undefined, isolatedManagedOriginCtx);
+  } catch (error) {
+    if (error instanceof DirectCredentialAttestationRequiredError) {
+      console.error(error.message);
+      process.exit(2);
+    }
+    throw error;
+  }
   for (const flag of ['--video', '--videos', '--video-cover', '--video-covers']) {
     if (flagPresentButValueMissing(rest, flag, true)) {
       console.error(`botmux send: ${flag} 需要路径参数`);
@@ -14874,6 +14818,7 @@ async function cmdSend(
       || fresh.turnId !== isolatedManagedOriginCtx.turnId
       || fresh.dispatchAttempt !== isolatedManagedOriginCtx.dispatchAttempt
       || fresh.larkAppId !== isolatedManagedOriginCtx.larkAppId
+      || fresh.larkTransportEnabled !== isolatedManagedOriginCtx.larkTransportEnabled
       || fresh.requiresCodexAppLedger !== isolatedManagedOriginCtx.requiresCodexAppLedger) {
       throw new Error('managed origin changed before provider effect');
     }
@@ -16897,6 +16842,11 @@ async function cmdSend(
 
     const nonOpenId = classified.toResolve;
     if (nonOpenId.length > 0) {
+      // Auth/contact/member reads are provider effects too. Revalidate the
+      // same managed origin BEFORE the first lookup, not only before the final
+      // message write: a transport flip after registration must produce zero
+      // provider traffic. The final write fence below remains in place.
+      await revalidateIsolatedOrigin();
       const { resolveAllowedUsersWithMap, listChatUserMembers } = await import('./im/lark/client.js');
       const { map, errored } = await resolveAllowedUsersWithMap(
         s.larkAppId, nonOpenId.map(r => r.identifier),

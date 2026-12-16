@@ -21,7 +21,7 @@ import {
   t,
   ui,
 } from './ui.js';
-import { CLOSE_THEME_MENU_EVENT, initThemeMenu, paintThemeMenu } from './theme-menu.js';
+import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
 import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
 import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
 import {
@@ -99,16 +99,9 @@ import { TASK_ROUTING_CHANGED_EVENT } from './task-routing-model.js';
 import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
+import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
-type TopbarAttentionNotice = { count: number; time: string; bot: string; reason: string };
-type TopbarStatusSummary = {
-  working: number;
-  attention: number;
-  idle: number;
-  onlineBots: number;
-  attentionNotice: TopbarAttentionNotice | null;
-};
 type BotmuxUpdateStatus = {
   /** A later status read was unusable. The retained version is display-only. */
   readFailed?: boolean;
@@ -482,36 +475,6 @@ function dashboardStatusSummary(): TopbarStatusSummary {
   };
 }
 
-function TopbarStatusRow(props: { label: string; value: number; hot?: boolean }): React.JSX.Element {
-  return (
-    <div className={`topbar-status-row${props.hot ? ' topbar-status-row-hot' : ''}`}>
-      <span>{props.label}</span>
-      <b className={props.value > 0 ? 'status-count-on' : undefined}>{props.value}</b>
-    </div>
-  );
-}
-
-function TopbarStatusDonut(props: { summary: TopbarStatusSummary }): React.JSX.Element {
-  const { attention, idle, working } = props.summary;
-  const total = working + attention + idle;
-  const background = total === 0
-    ? 'conic-gradient(var(--border) 0 360deg)'
-    : (() => {
-        const workingDeg = (working / total) * 360;
-        const attentionDeg = workingDeg + (attention / total) * 360;
-        return `conic-gradient(var(--accent) 0 ${workingDeg}deg, var(--warning) ${workingDeg}deg ${attentionDeg}deg, var(--success) ${attentionDeg}deg 360deg)`;
-      })();
-  return (
-    <div className="topbar-status-donut-wrap" aria-hidden="true">
-      <div className="topbar-status-donut" style={{ background }} />
-      <div className="topbar-status-donut-center">
-        <b>{total}</b>
-        <span>{t('overview.openSessions')}</span>
-      </div>
-    </div>
-  );
-}
-
 // ── ⌘K 全局搜索 ─────────────────────────────────────────────────────────────
 // 壳层只负责唤起（快捷键 + 顶栏入口）；面板本体是独立 chunk，首次唤起或空闲时预取。
 const PALETTE_MAC = typeof navigator !== 'undefined' && isMacLike(
@@ -565,103 +528,6 @@ function CommandPaletteTrigger(props: { onOpen(): void }): React.JSX.Element {
       <span className="topbar-search-text">{t('palette.triggerPlaceholder')}</span>
       <kbd className="topbar-search-kbd" aria-hidden="true">{shortcut}</kbd>
     </button>
-  );
-}
-
-function closeThemeMenuFromStatus(): void {
-  window.dispatchEvent(new Event(CLOSE_THEME_MENU_EVENT));
-}
-
-function TopbarStatusMenu(props: { summary: TopbarStatusSummary; autoOpen?: boolean }): React.JSX.Element {
-  const { autoOpen = false, summary } = props;
-  const [open, setOpen] = useState(false);
-  const [autoDismissed, setAutoDismissed] = useState(false);
-  const [hoverSuppressed, setHoverSuppressed] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const autoVisible = autoOpen && !autoDismissed;
-  const visible = open || autoVisible;
-
-  useEffect(() => {
-    if (!autoOpen) setAutoDismissed(false);
-  }, [autoOpen]);
-
-  useEffect(() => {
-    if (!visible) return undefined;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      const target = event.target;
-      if (target instanceof Node && rootRef.current?.contains(target)) return;
-      setOpen(false);
-      setAutoDismissed(true);
-    };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    return () => document.removeEventListener('pointerdown', closeOnOutsidePointer);
-  }, [visible]);
-
-  const toggle = () => {
-    closeThemeMenuFromStatus();
-    if (visible) {
-      setOpen(false);
-      setAutoDismissed(true);
-      setHoverSuppressed(true);
-      return;
-    }
-    setHoverSuppressed(false);
-    setOpen(true);
-  };
-
-  return (
-    <div
-      ref={rootRef}
-      className={`topbar-status-menu${autoVisible ? ' topbar-status-auto-open' : ''}${open ? ' is-open' : ''}${hoverSuppressed ? ' suppress-hover' : ''}`}
-      onPointerEnter={closeThemeMenuFromStatus}
-      onPointerLeave={() => setHoverSuppressed(false)}
-      onFocusCapture={closeThemeMenuFromStatus}
-      onBlur={event => {
-        const next = event.relatedTarget;
-        if (!(next instanceof Node) || !event.currentTarget.contains(next)) setOpen(false);
-      }}
-      onKeyDown={event => {
-        if (event.key !== 'Escape') return;
-        setOpen(false);
-        setAutoDismissed(true);
-        setHoverSuppressed(true);
-        (event.currentTarget.querySelector('#status') as HTMLButtonElement | null)?.focus();
-      }}
-    >
-      <button
-        type="button"
-        id="status"
-        className="connection-status"
-        aria-haspopup="true"
-        aria-expanded={visible}
-        onClick={toggle}
-      >
-        {t('overview.sessionOverview')}
-      </button>
-      <div className="topbar-status-pop">
-        {summary.attentionNotice ? (
-          <a className="topbar-attention-notice" href="#/sessions">
-            <span className="topbar-attention-dot" aria-hidden="true" />
-            <span className="topbar-attention-copy">
-              <b>{t('strip.pending', { count: summary.attentionNotice.count })}</b>
-              <small>{t('strip.longestCompact', {
-                time: summary.attentionNotice.time,
-                bot: summary.attentionNotice.bot,
-                reason: summary.attentionNotice.reason,
-              })}</small>
-            </span>
-            <span className="topbar-attention-action">{t('strip.handle')}</span>
-          </a>
-        ) : null}
-        <div className="topbar-status-list">
-          <TopbarStatusRow label={t('overview.workingSessions')} value={summary.working} />
-          <TopbarStatusRow label={t('overview.idleSessions')} value={summary.idle} />
-          <TopbarStatusRow label={t('overview.attention')} value={summary.attention} hot={summary.attention > 0} />
-          <TopbarStatusRow label={t('overview.onlineBots')} value={summary.onlineBots} />
-        </div>
-        <TopbarStatusDonut summary={summary} />
-      </div>
-    </div>
   );
 }
 
@@ -1471,9 +1337,6 @@ function DashboardShell(): React.JSX.Element {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [botOnboardingOpen, setBotOnboardingOpen] = useState(false);
   const [authExpiredOpen, setAuthExpiredOpen] = useState(false);
-  const [statusAutoOpen, setStatusAutoOpen] = useState(false);
-  const previousAttentionRef = useRef(statusSummary.attention);
-  const statusAutoOpenTimerRef = useRef<number | null>(null);
   // 每次唤起 seq+1 作为面板的 key：重新挂载 = 查询 / 分类 / 选中项从零开始。
   const [palette, setPalette] = useState<{ open: boolean; seq: number }>({ open: false, seq: 0 });
   const [PaletteView, setPaletteView] = useState<CommandPaletteModule['CommandPalette'] | null>(null);
@@ -1519,12 +1382,6 @@ function DashboardShell(): React.JSX.Element {
       });
   }, []);
 
-  const clearStatusAutoOpenTimer = () => {
-    if (statusAutoOpenTimerRef.current === null) return;
-    window.clearTimeout(statusAutoOpenTimerRef.current);
-    statusAutoOpenTimerRef.current = null;
-  };
-
   useEffect(() => {
     const open = () => setBotOnboardingOpen(true);
     window.addEventListener(OPEN_BOT_ONBOARDING_EVENT, open);
@@ -1539,9 +1396,6 @@ function DashboardShell(): React.JSX.Element {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, open);
   }, []);
   useEffect(() => {
-    return () => clearStatusAutoOpenTimer();
-  }, []);
-  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !isPaletteHotkey(event, PALETTE_MAC)) return;
       if (!paletteEnabledRef.current) return;
@@ -1554,24 +1408,6 @@ function DashboardShell(): React.JSX.Element {
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [closePalette, openPalette]);
-  useEffect(() => {
-    const previousAttention = previousAttentionRef.current;
-    previousAttentionRef.current = statusSummary.attention;
-
-    if (statusSummary.attention === 0) {
-      clearStatusAutoOpenTimer();
-      setStatusAutoOpen(false);
-      return;
-    }
-    if (previousAttention !== 0 || document.body.classList.contains('theme-menu-open')) return;
-
-    setStatusAutoOpen(true);
-    clearStatusAutoOpenTimer();
-    statusAutoOpenTimerRef.current = window.setTimeout(() => {
-      statusAutoOpenTimerRef.current = null;
-      setStatusAutoOpen(false);
-    }, 4000);
-  }, [statusSummary.attention]);
   const closeAuthExpired = () => {
     expiredShown = false;
     setAuthExpiredOpen(false);
@@ -1659,7 +1495,7 @@ function DashboardShell(): React.JSX.Element {
             <CommandPaletteTrigger onOpen={openPalette} />
           </div>
           <div className="topbar-actions">
-            <TopbarStatusMenu summary={statusSummary} autoOpen={statusAutoOpen} />
+            <TopbarStatusMenu summary={statusSummary} />
             <div className="topbar-tool-group">
               <button
                 type="button"

@@ -22,6 +22,8 @@
 // while an empty file cannot hide behind the aggregate exit code.
 //
 // Startup per file is expensive. CI distributes duration-balanced shards;
+// batches keep the file-count cap AND a recorded-duration cap, so fifty medium
+// files cannot become a multi-minute serial tail after sharding.
 // --timings-output records per-file JUnit time plus its share of batch startup,
 // preserving total wall time and the existing merge schema.
 //
@@ -42,9 +44,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { createDurationWeigher } from './duration-shards.mjs';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
   parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from './bun-test-batch.mjs';
 
@@ -341,6 +344,17 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
   );
   exitCleanly(1);
 }
+// Serial-after files affect shard planning as well as execution. Weigh their
+// measured duration by the actual file parallelism so the planner balances
+// critical-path wall time instead of treating the final serial tail as free.
+const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
+  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
+  .split(',').map(file => file.trim()).filter(Boolean));
+const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
+const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
+  ? envConcurrency
+  : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
+
 let targetSelectionSkipped = [];
 let runnable;
 if (selfCheck) {
@@ -373,7 +387,7 @@ if (selfCheck) {
     exitCleanly(1);
   }
 } else {
-  runnable = selectBunShard(allRunnable, options.shard);
+  runnable = selectBunShard(allRunnable, options.shard, loadBunShardTimings(), { serialAfterFiles, parallelism: concurrency });
   if (runnable.length === 0) {
     console.error('Refusing to report success: the selected Bun shard contains no runnable files');
     exitCleanly(1);
@@ -386,9 +400,6 @@ checkpointTimings();
 // Selection and suite accounting stay on the full runnable list. Only the
 // parallel execution groups exclude serial-after files. The env override lets
 // real runner integration tests use synthetic files for success/failure paths.
-const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
-  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
-  .split(',').map(file => file.trim()).filter(Boolean));
 const serialAfterGroups = runnable.filter(file => serialAfterFiles.has(file)).map(file => [file]);
 const parallelFiles = runnable.filter(file => !serialAfterFiles.has(file));
 let classification;
@@ -401,9 +412,11 @@ try {
 const batchingEnabled = batchSize > 1 && !hasOwnReporter;
 const batchable = batchingEnabled ? classification.batchable : [];
 const isolated = batchingEnabled ? classification.isolated : [...parallelFiles];
-const groups = [...isolated.map(file => [file]), ...chunkBunTestFiles(batchable, batchSize)];
+const durationOf = createDurationWeigher(allRunnable, loadBunShardTimings());
+const batchGroups = chunkBunTestFilesByDuration(batchable, batchSize, durationOf);
+const groups = [...isolated.map(file => [file]), ...batchGroups];
 const executionDescription = (batchingEnabled
-  ? `${batchable.length} batchable in ${Math.ceil(batchable.length / batchSize)} batch(es) of <=${batchSize}, ${isolated.length} isolated`
+  ? `${batchable.length} batchable in ${batchGroups.length} batch(es) of <=${batchSize}, ${isolated.length} isolated`
   : `one process each (${hasOwnReporter ? 'custom reporter preserves its output' : 'batch size 1'})`)
   + (serialAfterGroups.length > 0 ? `, ${serialAfterGroups.length} serial-after` : '');
 // Keep concurrency moderate: many of these files spawn real daemons, ptys and
@@ -412,10 +425,6 @@ const executionDescription = (batchingEnabled
 // either — one process per file means startup cost dominates, and a 4-core CI
 // box running 2 at a time cannot finish 1000+ files inside a sane job timeout.
 // Hence: at least 4, at most 8, scaled off the core count in between.
-const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
-const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
-  ? envConcurrency
-  : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
 
 // 本机整机并发闸（scripts/test-concurrency.mjs）：全量 bun test 与 vitest 大批量运行
 // 共用同一组名额；CI 与 self-check 不排队。名额随本进程退出释放。

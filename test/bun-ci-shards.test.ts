@@ -129,6 +129,21 @@ describe('Bun runner arguments and duration shards', () => {
     }
   });
 
+  it('passes the serial-after critical-path model through Bun shard selection', () => {
+    const serial = 'test/serial.test.ts';
+    const normal = Array.from({ length: 8 }, (_, index) => `test/normal-${index}.test.ts`);
+    const files = [serial, ...normal];
+    const table = { files: Object.fromEntries(files.map(file => [file, 80])) };
+    const slices = [1, 2].map(index => selectBunShard(files, { index, count: 2 }, table, {
+      serialAfterFiles: new Set([serial]), parallelism: 4,
+    }));
+    const serialSlice = slices.find(slice => slice.includes(serial))!;
+    const otherSlice = slices.find(slice => !slice.includes(serial))!;
+    expect(serialSlice.filter(file => file !== serial)).toHaveLength(2);
+    expect(otherSlice).toHaveLength(6);
+    expect(slices.flat().sort()).toEqual([...files].sort());
+  });
+
   it('starts long files first and preserves the unsharded command population', () => {
     const files = ['test/short.test.ts', 'test/long.test.ts', 'test/mid.test.ts'];
     expect(selectBunShard(files, undefined)).toEqual(files);
