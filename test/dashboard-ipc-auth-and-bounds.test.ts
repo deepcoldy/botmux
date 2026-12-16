@@ -446,7 +446,10 @@ describe('dispatch-tree IPC aperture', () => {
     expect(textVirtual.stderr).toMatch(/no Feishu transport|unavailable/);
     expect(() => JSON.parse(textVirtual.stderr)).toThrow();
 
-    writeFileSync(join(env.HOME!, '.botmux', 'bots.json'), JSON.stringify([
+    // The fixture pins BOTS_CONFIG to the registry the CLI must treat as the
+    // single authority (#5372: the apiOnly gate is BOTS_CONFIG-aware, so the
+    // verdict has to be written there rather than only to the HOME default).
+    writeFileSync(env.BOTS_CONFIG!, JSON.stringify([
       { larkAppId: APP_ID, larkAppSecret: '', cliId: 'codex', apiOnly: true },
     ]));
     const jsonApiOnly = await runCli(['dispatch', 'tree', '--json'], {
