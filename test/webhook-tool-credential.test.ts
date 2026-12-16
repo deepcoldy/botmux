@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { applyTurnGitConfigEnv, gitIdentityConfigPairs, renderGitAskpassScript, renderGitCommitWrapper, renderIdentityWrapper, renderWebhookGitCredentialHelper } from '../src/core/cli-identity.js';
-import { bindWebhookToolCredential, clearWebhookToolCredential, renderWebhookToolCredential } from '../src/core/webhook-tool-credential.js';
+import { bindWebhookToolCredential, clearWebhookToolCredential, effectiveWebhookCredentialExpiryMs, renderWebhookToolCredential } from '../src/core/webhook-tool-credential.js';
 import { webhookCredentialTurnId } from '../src/core/workflow-event-turn.js';
 
 const binding = { machineId: 'machine', machineToken: 'platform-machine-token', platformUrl: 'https://botmux.test' };
@@ -277,5 +277,112 @@ test('bytedcli wrapper refuses a Webhook Cloud JWT export when no credential was
     expect(existsSync(marker)).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ambient __botmux_expcheck_keep cannot extend the Codebase or bytedcli clean-env allowlist', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-webhook-poison-'));
+  const poisonName = 'PR5418_POISON_VAR';
+  const poisonValue = 'ambient-secret-marker';
+  const poisonedEnv = {
+    PATH: process.env.PATH,
+    HOME: dir,
+    [poisonName]: poisonValue,
+    // An attacker-controlled exported internal variable tries to add the poison
+    // name to the clean-run allowlist.
+    __botmux_expcheck_keep: ` ${poisonName}`,
+  };
+  try {
+    // Codebase companion: the shared run_clean line must not read the internal
+    // variable at all, so the ambient secret is scrubbed.
+    const cbResolver = join(dir, 'cb-resolver');
+    const cbReal = join(dir, 'cb-real');
+    const cbWrapper = join(dir, 'codebase');
+    writeFileSync(cbResolver, `#!/bin/sh\nprintf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_poison BOTMUX_IDENTITY_HOME=${dir}/cb-home CODEBASE_CLI_USER_JWT=code.caller.token\n`);
+    writeFileSync(cbReal, `#!/bin/sh\necho "poison=\${${poisonName}:-unset} code=\${CODEBASE_CLI_USER_JWT:-unset}"\n`, { mode: 0o700 });
+    writeFileSync(cbWrapper, renderIdentityWrapper('codebase', cbReal, 'proven', ['/bin/sh', cbResolver]), { mode: 0o755 });
+    const cb = spawnSync('/bin/sh', [cbWrapper, 'something'], { encoding: 'utf8', env: poisonedEnv });
+    expect(cb.status, cb.stderr).toBe(0);
+    expect(cb.stdout).toContain('code=code.caller.token');
+    expect(cb.stdout).toContain('poison=unset');
+    expect(cb.stdout).not.toContain(poisonValue);
+
+    // bytedcli: the block resets the internal variable before use, so the same
+    // ambient injection cannot widen the allowlist; the legitimate knob still
+    // reaches the real binary.
+    const bcResolver = join(dir, 'bc-resolver');
+    const bcReal = join(dir, 'bc-real');
+    const bcWrapper = join(dir, 'bytedcli');
+    writeFileSync(bcResolver, `#!/bin/sh\nprintf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_poison BOTMUX_IDENTITY_HOME=${dir}/bc-home BYTEDCLI_USER_CLOUD_JWT=cloud.caller.token\n`);
+    writeFileSync(bcReal, `#!/bin/sh\necho "poison=\${${poisonName}:-unset} knob=\${BYTEDCLI_ENV_JWT_EXP_CHECK:-unset} jwt=\${BYTEDCLI_USER_CLOUD_JWT:-unset}"\n`, { mode: 0o700 });
+    writeFileSync(bcWrapper, renderIdentityWrapper('bytedcli', bcReal, 'proven', ['/bin/sh', bcResolver]), { mode: 0o755 });
+    const bc = spawnSync('/bin/sh', [bcWrapper, 'auth', 'get-bytecloud-jwt-token'], { encoding: 'utf8', env: poisonedEnv });
+    expect(bc.status, bc.stderr).toBe(0);
+    expect(bc.stdout).toContain('jwt=cloud.caller.token');
+    expect(bc.stdout).toContain('knob=off');
+    expect(bc.stdout).toContain('poison=unset');
+    expect(bc.stdout).not.toContain(poisonValue);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function signedLikeJwt(expSecondsFromNow: number): string {
+  const b64 = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const exp = Math.floor(Date.now() / 1000) + expSecondsFromNow;
+  return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: 'caller', exp, region: 'cn' })}.sig`;
+}
+
+test('effective lease clamps platform expiresAt to the JWT exp', () => {
+  const now = Date.now();
+  const platformFar = now + 10 * 60_000;
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, signedLikeJwt(30))).toBeLessThanOrEqual(now + 31_000);
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, signedLikeJwt(30))).toBeGreaterThan(now + 29_000);
+  // A JWT without an exp claim keeps the platform lease.
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, 'test.noexp.token')).toBe(platformFar);
+  // A JWT whose exp is sooner than the platform lease wins.
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, signedLikeJwt(60))).toBeLessThan(platformFar);
+});
+
+test('bind rejects an already-expired JWT even when the platform lease is future', async () => {
+  const turnId = webhookCredentialTurnId('expired-jwt');
+  const expiredJwt = signedLikeJwt(-3600);
+  const dataDir = mkdtempSync(join(tmpdir(), 'lease-expired-'));
+  const post: typeof import('../src/platform/platform-http.js').postJson = async () => ({
+    status: 200,
+    json: { jwt: expiredJwt, username: 'person', expiresAt: Date.now() + 10 * 60_000 },
+  });
+  try {
+    expect(await bindWebhookToolCredential('proof', 'bot', 'ou_a', 'union_a', turnId, post, binding)).toBe(false);
+    const rendered = await renderWebhookToolCredential({
+      tool: 'bytedcli', turnId, sessionId: 's', dataDir,
+      appId: 'bot', openId: 'ou_a', executionStillCurrent: () => true,
+    });
+    expect(rendered).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(rendered).not.toContain(expiredJwt);
+  } finally {
+    clearWebhookToolCredential(turnId);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('bind accepts a near-expiry but still-valid JWT and publishes it', async () => {
+  const turnId = webhookCredentialTurnId('near-expiry-jwt');
+  const nearJwt = signedLikeJwt(30);
+  const dataDir = mkdtempSync(join(tmpdir(), 'lease-near-'));
+  const post: typeof import('../src/platform/platform-http.js').postJson = async () => ({
+    status: 200,
+    json: { jwt: nearJwt, username: 'person', expiresAt: Date.now() + 10 * 60_000 },
+  });
+  try {
+    expect(await bindWebhookToolCredential('proof', 'bot', 'ou_a', 'union_a', turnId, post, binding)).toBe(true);
+    const rendered = await renderWebhookToolCredential({
+      tool: 'bytedcli', turnId, sessionId: 's', dataDir, appId: 'bot', openId: 'ou_a',
+      executionStillCurrent: () => true,
+    });
+    expect(rendered).toContain(`BYTEDCLI_USER_CLOUD_JWT='${nearJwt}'`);
+  } finally {
+    clearWebhookToolCredential(turnId);
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

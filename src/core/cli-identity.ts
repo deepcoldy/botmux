@@ -1946,6 +1946,12 @@ export function renderIdentityWrapper(
       ''].join('\n');
   }
   const exportKeys = IDENTITY_ENV_KEYS[tool].join(' ');
+  // The exp-check keep suffix is generated for bytedcli only: the
+  // __botmux_expcheck_keep shell variable is reset by the bytedcli block below.
+  // Codebase/bits wrappers share this run_clean line but must never read an
+  // ambient variable of the same name, which would extend the clean-env
+  // allowlist with an attacker-chosen name.
+  const expcheckKeepSuffix = tool === 'bytedcli' ? '"${__botmux_expcheck_keep:-}"' : '';
   const governsByteCloud = !(tool === 'bytedcli' && nativeCapabilities.bytecloud);
   const governsMeego = tool === 'bytedcli' && !nativeCapabilities.meego;
   const isBytecloudFamily = tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL || tool === BITSCLI_COMPANION_TOOL;
@@ -2328,7 +2334,7 @@ export function renderIdentityWrapper(
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
-      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))}"\${__botmux_expcheck_keep:-}" exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))}${expcheckKeepSuffix} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
     `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
