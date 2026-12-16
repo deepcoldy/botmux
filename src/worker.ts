@@ -51872,7 +51872,7 @@ async function spawnCliBody(
       : canonicalNearestAncestor(selectedLarkStore);
     // This declaration bypasses keepExisting deliberately: realpath must not
     // re-resolve a replacement after identity validation. Linux reopens the
-    // returned dev/inode in the final launch shell and mounts that fd; Darwin
+    // returned dev/inode in the final non-blocking launch helper and mounts that fd; Darwin
     // uses the canonical path directly (Seatbelt's residual path-race boundary
     // is documented on CliAdapter.sandboxPinnedReadonlyPath).
     const declaredPinnedReadonlyPath = cliAdapter.sandboxPinnedReadonlyPath?.({

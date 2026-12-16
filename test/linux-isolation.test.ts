@@ -153,18 +153,21 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
   it('recognizes pinned-directory inline and args-file launchers with strict argv', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-isolation-pinned-shape-'));
     const pin = { source: root, device: '123', inode: '456', fd: 6 as const };
+    const pinnedLauncher = { command: '/node', args: ['/repo/dist/sandbox-mount-launcher.js'] };
     let file: ReturnType<typeof linuxIsolationLaunchViaArgsFile> | undefined;
     try {
       const inline = linuxIsolationLaunch('bwrap', ['--ro-bind-fd', '6', root, '--', 'true'], {
         pinnedDirectory: pin,
+        pinnedLauncher,
       });
       file = linuxIsolationLaunchViaArgsFile('bwrap', ['--ro-bind-fd', '6', root], ['true'], root, {
         pinnedDirectory: pin,
+        pinnedLauncher,
       });
       for (const launch of [inline, file]) {
         const argv = [launch.bin, ...launch.args];
         expect(isLinuxIsolationLauncher(argv)).toBe(true);
-        for (let index = 0; index < (launch === file ? 16 : 11); index += 1) {
+        for (let index = 0; index < (launch === file ? 17 : 12); index += 1) {
           const altered = [...argv];
           altered[index] = index === 2 ? argv[index] + ' ' : '';
           expect(isLinuxIsolationLauncher(altered), `index ${index}`).toBe(false);

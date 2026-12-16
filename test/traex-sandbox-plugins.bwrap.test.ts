@@ -80,8 +80,8 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
       activeCleanup = () => launch!.cleanup();
       return launch!;
     }
-    function run(launch: NonNullable<ReturnType<typeof prepareDirectSandbox>>) {
-      return spawnSync(launch.bin, launch.args, { encoding: 'utf8', timeout: 15_000 });
+    function run(launch: NonNullable<ReturnType<typeof prepareDirectSandbox>>, timeout = 15_000) {
+      return spawnSync(launch.bin, launch.args, { encoding: 'utf8', timeout });
     }
 
     try {
@@ -101,6 +101,19 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
       expect(result.status, result.stdout).not.toBe(0);
       expect(result.stdout).not.toContain('cross-boundary-secret');
       expect(readFileSync(join(privateDir, 'secret.txt'), 'utf8')).toBe('cross-boundary-secret\n');
+      attacked.cleanup();
+      activeCleanup = undefined;
+
+      unlinkSync(plugins);
+      renameSync(heldOriginal, plugins);
+      const fifoLaunch = makeLaunch();
+      renameSync(plugins, heldOriginal);
+      expect(spawnSync('mkfifo', [plugins]).status).toBe(0);
+      // A FIFO must fail in the launcher itself. Reaching spawnSync's timeout
+      // means its open(2) blocked before the directory identity check.
+      const fifoResult = run(fifoLaunch, 700);
+      expect(fifoResult.error).toBeUndefined();
+      expect(fifoResult.status, fifoResult.stderr).not.toBe(0);
     } finally {
       cleanupAll();
     }

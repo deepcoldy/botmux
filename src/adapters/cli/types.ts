@@ -1410,7 +1410,7 @@ export interface CliAdapter {
 
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
-   *  shell and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
+   *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
    *  window for PTY and persistent backends alike. macOS Seatbelt remains a
    *  path policy: generation-side identity checks reject replacement during
    *  canonicalization, but a same-user writer can still race the later spawn.

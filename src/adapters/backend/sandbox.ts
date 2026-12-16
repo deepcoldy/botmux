@@ -36,7 +36,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
-import { isStandaloneBinary } from '../../core/self-spawn.js';
+import { isStandaloneBinary, resolveEntrySpawn } from '../../core/self-spawn.js';
 import { isCoreOnlyProcess } from '../../core/runtime-mode.js';
 import { linuxIsolationLaunch, linuxIsolationLaunchViaArgsFile } from '../../core/linux-isolation.js';
 import {
@@ -589,8 +589,8 @@ export interface SandboxPinnedReadonlyDirectory {
 }
 
 /** Validate a real directory and prove realpath still names the same object.
- * Linux subsequently reopens this identity in the final launch shell and mounts
- * the resulting fd, so a replacement at any later check→exec boundary fails.
+ * Linux subsequently reopens this identity in the final launch helper with
+ * O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and mounts the resulting fd, so a replacement at any later check→exec boundary fails.
  * Darwin uses the returned canonical path directly (avoiding another realpath),
  * but Seatbelt has no fd equivalent: replacement after this check remains a
  * documented same-user-writer boundary. */
@@ -1360,8 +1360,12 @@ export function prepareDirectSandbox(opts: {
     warnedUsernsFallbackPaths.add(bwrap);
     console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --disable-userns; seccomp blocks CLONE_NEWUSER`);
   }
+  const pinnedLauncher = opts.pinnedReadOnlyDirectory
+    ? resolveEntrySpawn('sandbox-mount-launcher', dirname(distCliJs()))
+    : undefined;
   const launch = linuxIsolationLaunch(bwrap, [], {
     blockUserns,
+    ...(pinnedLauncher ? { pinnedLauncher } : {}),
     ...(opts.pinnedReadOnlyDirectory ? {
       pinnedDirectory: {
         source: opts.pinnedReadOnlyDirectory.path,
@@ -1778,6 +1782,7 @@ export function prepareDirectSandbox(opts: {
     compactLaunch = opts.useBwrapArgsFile && !opts.networkPolicy
       ? linuxIsolationLaunchViaArgsFile(bwrap, args, command, sessionRoot, {
           blockUserns,
+          ...(pinnedLauncher ? { pinnedLauncher } : {}),
           ...(opts.pinnedReadOnlyDirectory ? {
             pinnedDirectory: {
               source: opts.pinnedReadOnlyDirectory.path,
