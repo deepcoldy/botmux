@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const captured = vi.hoisted(() => ({ handlers: {} as Record<string, Function> }));
+const captured = { handlers: {} as Record<string, Function> };
 vi.mock('@larksuiteoapi/node-sdk', () => {
   class Client { constructor(_options: unknown) {} }
   class WSClient {

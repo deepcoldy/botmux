@@ -761,7 +761,7 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the r
 
   it('does not override BOTMUX_BUN_TEST_CONCURRENCY for any runner environment', () => {
     expect(shardStep?.run).toBeTruthy();
-    expect(shardCount).toBe(8);
+    expect(shardCount).toBe(12);
     // The step must stay a single bun invocation. Re-adding a conditional
     // export of BOTMUX_BUN_TEST_CONCURRENCY=6 recreates the first-wave
     // contention that lost heavy Traex/Grok/AGY integration files in run
