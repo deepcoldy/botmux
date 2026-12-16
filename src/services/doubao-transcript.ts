@@ -24,10 +24,10 @@
  * last drain (trajectory is always >= assignment in write activity). Per-file
  * byte frontiers live in the drainer state.
  */
-import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
+import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readJsonlWindow, scanJsonlFromOffset } from './jsonl-cursor.js';
+import { readJsonlWindow } from './jsonl-cursor.js';
 import { logger } from '../utils/logger.js';
 import type { CodexBridgeEvent, CodexCotEntry } from './codex-transcript.js';
 import { doubaoSessionRoots, doubaoContentWithCaptureId } from '../adapters/cli/doubao.js';
@@ -49,21 +49,24 @@ const TRAJECTORY_FILE = 'trajectory.jsonl';
 const DOUBAO_QUESTION_HOLD_MS = 150_000;
 
 class DoubaoToolState {
-  private readonly seen = new Set<string>();
+  // A legacy checkpoint can include several possible openings of the same
+  // request. Deduplicate within each occurrence and across all live replays.
+  private readonly seen = new Map<string, number>();
   readonly questions = new Map<string, number>();
   liveCount = 0;
 
-  record(entries: readonly CodexCotEntry[], restoredDeadline?: number): void {
+  record(entries: readonly CodexCotEntry[], restoredDeadline?: number, occurrence = 0): void {
     for (const entry of entries) {
       if (entry?.kind === 'tool_result') {
         // The bounded recovery window can contain a result without its call.
-        if (restoredDeadline !== undefined) this.seen.add(entry.id);
+        if (restoredDeadline !== undefined) this.seen.set(entry.id, occurrence);
         this.questions.delete(entry.id);
         continue;
       }
       if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
-      if (this.seen.has(entry.id)) continue;
-      this.seen.add(entry.id);
+      const prior = this.seen.get(entry.id);
+      if (prior !== undefined && (restoredDeadline === undefined || prior === occurrence)) continue;
+      this.seen.set(entry.id, occurrence);
       // Historical calls suppress replays but never contribute to export status.
       if (restoredDeadline === undefined) this.liveCount++;
       if (entry.name === 'interaction.ask') {
@@ -71,6 +74,37 @@ class DoubaoToolState {
       }
     }
   }
+}
+
+/** The live CLI can keep appending while we recover. Only publish a complete
+ *  checkpoint window from one regular file. On growth compare the same bytes
+ *  once, without consuming the new tail or retrying until the writer stops. */
+function scanQuestionWindow(path: string, from: number, frontier: number, initial: Stats,
+  onLine: (line: string, offset: number) => void): boolean {
+  const unchangedOrGrown = (before: Stats, after: Stats) => before.dev === after.dev && before.ino === after.ino
+    && (after.size > before.size || (after.size === before.size
+      && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || !unchangedOrGrown(initial, opened)) return false;
+    const readWindow = () => {
+      const bytes = Buffer.alloc(frontier - from);
+      return readSync(fd, bytes, 0, bytes.length, from) === bytes.length ? bytes : undefined;
+    };
+    const bytes = readWindow();
+    if (!bytes || bytes.at(-1) !== 0x0a) return false;
+    let cursor = 0;
+    while (cursor < bytes.length) {
+      const end = bytes.indexOf(0x0a, cursor);
+      onLine(bytes.toString('utf8', cursor, end), from + cursor);
+      cursor = end + 1;
+    }
+    const after = statSync(path);
+    if (!unchangedOrGrown(opened, after)) return false;
+    if (after.size === initial.size) return true;
+    return readWindow()?.equals(bytes) === true && unchangedOrGrown(after, statSync(path));
+  } finally { closeSync(fd); }
 }
 
 /** Only observe calls attributed by the queue. No question text or answers
@@ -95,46 +129,43 @@ export class DoubaoTurnTools {
    *  a question that was already observed at the saved frontier. */
   restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number,
     journalPath?: string, exportOnly = false): void {
-    if (this.states.has(turn) || !Number.isSafeInteger(mark) || mark < 0 || mark >= frontier) return;
+    if (this.states.has(turn) || !Number.isSafeInteger(mark) || !Number.isSafeInteger(frontier)
+      || mark < 0 || mark >= frontier) return;
     try {
       const stat = statSync(path);
       const checkpointTime = journalPath ? statSync(journalPath).mtimeMs : stat.mtimeMs;
       const lastWrite = Math.min(stat.mtimeMs, checkpointTime);
-      if (stat.size < frontier || lastWrite > Date.now()) return;
+      if (stat.size < frontier || Math.floor(lastWrite) > Date.now()) return;
       const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
       let state = new DoubaoToolState();
       const start = Math.max(mark, frontier - 1024 * 1024);
-      // Older journals can still start before the request. Only infer a
-      // boundary if the full prefix is visible and the scan does not already
-      // start on the first tool row pinned by the live queue.
-      let request = start === mark ? turn.nativeInputText : undefined;
-      let exactOpening = false;
+      // An old submit cursor may precede several matching rows or even
+      // start on a tool, just like a new pinned cursor. A cropped prefix
+      // can already contain progress from the current turn.
+      const request = turn.nativeInputText;
+      let opening = start === mark ? undefined : start;
       // Probe one delimiter byte so a complete row exactly at the window
       // boundary is not discarded as a partial line.
-      const scan = scanJsonlFromOffset(path, start === mark ? start : start - 1, {
-        expectedStat: stat, endOffset: frontier,
-        onLine(line, offset) {
+      const complete = scanQuestionWindow(path, start === mark ? start : start - 1, frontier, stat,
+        (line, offset) => {
           if (offset < start) return;
           const event = parseTrajectoryLine(path, line, offset);
           if (!event) return;
           if ('userRow' in event) {
-            // doubaoLiveUser proves one latest section. In a complete window
-            // pair it with the last occurrence, as the live drainer does for
-            // stale repeats. A substring in later prose cannot displace an
-            // exact request already found in an earlier poll.
-            if (request && (event.userRow === request || (!exactOpening && userRowOpens(event.userRow, request)))) {
-              state = new DoubaoToolState();
-              exactOpening = event.userRow === request;
+            // A match can be an echo in a later poll. Preserve any already
+            // attributed waits, but let a reused ID start a new question.
+            if (request && userRowOpens(event.userRow, request)) {
+              if (opening === undefined) state = new DoubaoToolState();
+              opening = offset;
             }
             return;
           }
-          if (offset === mark && event.kind === 'cot' && turn.nativeUserProof) request = undefined;
+          if (event.kind === 'cot' && turn.nativeUserProof) opening ??= offset;
           if (event.kind === 'assistant_final' && !exportOnly) state.questions.clear();
-          else if (event.cotEntries) state.record(event.cotEntries, deadline);
-        },
-      });
+          else if (event.cotEntries) state.record(event.cotEntries, deadline, opening);
+        });
       // Keep seen IDs even for answered or expired asks replayed past the cursor.
-      if (scan?.newOffset === frontier) this.states.set(turn, state);
+      if (complete) this.states.set(turn, state);
     } catch { /* Missing evidence cannot block the normal idle recovery. */ }
   }
 
