@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import {
   VITEST_ONLY_ALLOWLIST_ENV,
   filterSpecsToAllowlist,
@@ -282,7 +282,13 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
 
     const allowSpecs = allowlist.map(file => spec(file));
     const sortedAllow = sortSpecsByRecordedDuration(allowSpecs, ROOT, table);
-    expect(sortedAllow[0]!.moduleId).toBe(join(ROOT, 'test/retired-runtime-worker-exit.integration.test.ts'));
+    // Timings keys are POSIX-style; normalize `relative()` on Windows or every
+    // lookup misses and the monotonic assertion below degenerates to all-zero.
+    const durations = sortedAllow.map(item => table.files[relative(ROOT, item.moduleId).split(sep).join('/')] ?? 0);
+    expect(durations).toHaveLength(allowlist.length);
+    expect(durations.every(value => value > 0)).toBe(true);
+    expect(durations).toEqual([...durations].sort((a, b) => b - a));
+    expect(durations[0]).toBe(Math.max(...durations));
   });
 });
 

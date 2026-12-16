@@ -152,11 +152,55 @@ function mintFencedEnv() {
 // Why a subprocess rather than a loader: this script is the thing that launches bun,
 // so it is already a hard dependency, and shelling out keeps the runner free of a
 // TS-transform requirement of its own.
-function loadDeferredSet(files) {
-  // The file list goes over STDIN, not argv. At 1159 files it is 42,604 bytes in a
-  // single argument: comfortably under Linux's MAX_ARG_STRLEN (131,072) but 130% of
-  // Windows' 32,767-character command-line limit, where it would fail outright — and
-  // the failure would grow in with the suite rather than showing up in review.
+async function runDeferredSelectorChunk(files, probe) {
+  const { scratch, env } = mintFencedEnv();
+  try {
+    return await new Promise((resolveResult, reject) => {
+      const child = spawn('bun', ['-e', probe], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      // A selector that fails at import/parse exits before reading the file
+      // list; writing the (possibly large) list then fails with EPIPE on stdin.
+      // That write error is secondary — the close handler below reports the
+      // child's real exit code and stderr. Swallow EPIPE so it cannot become an
+      // uncaught exception that replaces the actionable diagnostic; other stdin
+      // errors still reject.
+      child.stdin.on('error', error => {
+        if (error.code !== 'EPIPE') reject(error);
+      });
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) {
+          reject(new Error(`selector worker exited ${code}: ${stderr || stdout}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout);
+          if (!Array.isArray(parsed)) throw new Error('selector worker did not return an array');
+          resolveResult(parsed);
+        } catch (error) {
+          reject(new Error(`selector worker returned unparseable output: ${error.message}; ${stdout.slice(0, 200)}`));
+        }
+      });
+      child.stdin.end(JSON.stringify(files));
+    });
+  } finally {
+    removeScratch(scratch);
+  }
+}
+
+async function loadDeferredSet(files) {
+  // The selector parses/scans every test source. On a loaded CI slot this serial
+  // pass took ~60s in BOTH self-check and the real suite. Four independent Bun
+  // workers use the slot's existing CPU budget; every file is still scanned and
+  // any worker failure rejects the whole selection rather than dropping a slice.
+  // Tiny synthetic/targeted repositories keep one worker: spawning several Bun
+  // processes there costs more than the scan itself. The real suite uses four.
+  const workerCount = files.length < 32 ? 1 : Math.min(4, files.length);
+  const chunks = Array.from({ length: workerCount }, () => []);
+  files.forEach((file, index) => chunks[index % workerCount].push(file));
   const probe = [
     "const { isDeferredFromBunLeg } = await import('./test/helpers/bun-leg-selectors.ts');",
     "const { readFileSync } = await import('node:fs');",
@@ -166,26 +210,10 @@ function loadDeferredSet(files) {
     '}',
     'process.stdout.write(JSON.stringify(out));',
   ].join('\n');
-  // This spawn happens BEFORE any test runs, so it is the first thing that could
-  // pollute the real home — fence it exactly like a test child.
-  const { scratch, env } = mintFencedEnv();
-  let res;
-  try {
-    res = spawnSync('bun', ['-e', probe], { encoding: 'utf8', input: JSON.stringify(files), env });
-  } finally {
-    removeScratch(scratch);
-  }
-  if (res.status !== 0 || res.error) {
-    console.error('Failed to evaluate the bun-leg selectors:');
-    console.error(res.stderr || res.error?.message || `exit ${res.status}`);
-    exitCleanly(1);
-  }
-  try {
-    return new Set(JSON.parse(res.stdout));
-  } catch {
-    console.error(`Selector probe returned unparseable output: ${res.stdout.slice(0, 200)}`);
-    exitCleanly(1);
-  }
+  const settled = await Promise.allSettled(chunks.map(chunk => runDeferredSelectorChunk(chunk, probe)));
+  const failed = settled.find(result => result.status === 'rejected');
+  if (failed) throw new Error(failed.reason instanceof Error ? failed.reason.message : String(failed.reason));
+  return new Set(settled.flatMap(result => result.value));
 }
 
 // Bun's per-test default is 5s, but the unit project runs at vitest's 30s and
@@ -260,7 +288,13 @@ function exitCleanly(code) {
   process.exit(code);
 }
 
-const deferred = loadDeferredSet(all);
+let deferred;
+try {
+  deferred = await loadDeferredSet(all);
+} catch (error) {
+  console.error(`Failed to evaluate the bun-leg selectors: ${error instanceof Error ? error.message : String(error)}`);
+  exitCleanly(1);
+}
 const allRunnable = all.filter(f => !deferred.has(f));
 const skipped = all.filter(f => deferred.has(f));
 
