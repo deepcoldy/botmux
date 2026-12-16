@@ -8870,6 +8870,7 @@ async function readCardUsageSnapshotForSend(
       includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
       costDisplay,
       pricing: botPricing,
+      preferTranscriptCost: true,
     });
     if (!showFooterUsage) {
       return {

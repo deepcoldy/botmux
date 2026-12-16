@@ -41,7 +41,7 @@ import { cursorConfigDirForBot } from '../services/cursor-paths.js';
 import { getBot } from '../bot-registry.js';
 import { botOneShotEnv } from './session-env-resolve.js';
 import { config } from '../config.js';
-import type { ModelTokenUsage } from '../services/model-token-usage.js';
+import { normalizeModelTokenUsage, type ModelTokenUsage } from '../services/model-token-usage.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -59,6 +59,9 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   out: number;
   /** Cumulative native execution-model attribution (when the CLI exposes it). */
   models?: ModelTokenUsage[];
+  /** Cumulative tokens are known to span executions whose model attribution
+   * cannot be reconstructed. Card cost estimation must fail closed. */
+  modelAttributionIncomplete?: boolean;
   nativeCheckpoint?: string;
   /** Internal byte provenance for bounded ledger recovery; never serialized. */
   nativeOffset?: number;
@@ -97,6 +100,9 @@ export interface SessionUsageSnapshot {
   reasoningEffort?: string;
   costUsd?: number;
   costCny?: number;
+  /** Internal non-enumerable observation time for the latest positive token
+   * usage. Used only to reject an older statusline cost overlay. */
+  usageObservedAtMs?: number;
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
   credits?: number;
   /**
@@ -306,6 +312,13 @@ interface TokenUsageAggregate {
   cacheReadTokens: number;
   cacheCreateTokens: number;
   model: string;
+  /** Claude's exact cumulative four-bucket totals per execution model. */
+  modelTotals: Map<string, ModelTokenUsage>;
+  /** Codex cumulative snapshots cannot reconstruct mixed-model history. */
+  codexUsageModel: string;
+  modelAttributionIncomplete: boolean;
+  /** Timestamp of the latest positive token usage (null ⇒ use transcript mtime). */
+  latestUsageAtMs: number | null;
   turns: number;
   latestCodexUsage: SessionTokenUsage | null;
   latestContextUsage: SessionContextUsage | null;
@@ -398,6 +411,10 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     cacheReadTokens: 0,
     cacheCreateTokens: 0,
     model: '',
+    modelTotals: new Map(),
+    codexUsageModel: '',
+    modelAttributionIncomplete: false,
+    latestUsageAtMs: null,
     turns: 0,
     latestCodexUsage: null,
     latestContextUsage: null,
@@ -462,14 +479,33 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     if (seenMessageIds.has(messageId)) return;
     seenMessageIds.add(messageId);
   }
-  agg.inputTokens += num(u.input_tokens);
-  agg.outputTokens += num(u.output_tokens);
-  agg.cacheReadTokens += num(u.cache_read_input_tokens);
-  agg.cacheCreateTokens += num(u.cache_creation_input_tokens);
-  const contextTokens =
-    num(u.input_tokens)
-    + num(u.cache_read_input_tokens)
-    + num(u.cache_creation_input_tokens);
+  const inputTokens = num(u.input_tokens);
+  const outputTokens = num(u.output_tokens);
+  const cacheReadTokens = num(u.cache_read_input_tokens);
+  const cacheCreateTokens = num(u.cache_creation_input_tokens);
+  agg.inputTokens += inputTokens;
+  agg.outputTokens += outputTokens;
+  agg.cacheReadTokens += cacheReadTokens;
+  agg.cacheCreateTokens += cacheCreateTokens;
+  const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
+  if (hasPositiveUsage) {
+    agg.latestUsageAtMs = entryTimestampMs(entry);
+    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    if (entryModel) {
+      const previous = agg.modelTotals.get(entryModel);
+      agg.modelTotals.set(entryModel, {
+        model: entryModel,
+        inputTokens: (previous?.inputTokens ?? 0) + inputTokens,
+        outputTokens: (previous?.outputTokens ?? 0) + outputTokens,
+        cacheReadTokens: (previous?.cacheReadTokens ?? 0) + cacheReadTokens,
+        cacheCreateTokens: (previous?.cacheCreateTokens ?? 0) + cacheCreateTokens,
+      });
+    } else {
+      // Do not let a later model line retroactively claim unattributed tokens.
+      agg.modelAttributionIncomplete = true;
+    }
+  }
+  const contextTokens = inputTokens + cacheReadTokens + cacheCreateTokens;
   // Per-turn delta: prompt side (input, excluding cache_read which just re-reads
   // the existing context) + output for every assistant step since the last user
   // message. This matches the small "↑N ↓M this turn" the CLI's own TUI shows.
@@ -505,6 +541,24 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
 
   const codexUsage = extractCodexTokenCountUsage(entry);
   if (codexUsage) {
+    const previous = agg.latestCodexUsage;
+    const hasPositiveDelta = previous
+      ? codexUsage.inputTokens > previous.inputTokens
+        || codexUsage.outputTokens > previous.outputTokens
+        || codexUsage.cacheReadTokens > previous.cacheReadTokens
+        || codexUsage.cacheCreateTokens > previous.cacheCreateTokens
+      : codexUsage.inputTokens > 0 || codexUsage.outputTokens > 0
+        || codexUsage.cacheReadTokens > 0 || codexUsage.cacheCreateTokens > 0;
+    if (hasPositiveDelta) {
+      const activeModel = agg.model.trim();
+      if (!activeModel || (agg.codexUsageModel && agg.codexUsageModel !== activeModel)) {
+        // A cumulative snapshot plus its latest model cannot re-price earlier
+        // history. Keep token reporting, but suppress card cost estimation.
+        agg.modelAttributionIncomplete = true;
+      }
+      if (activeModel) agg.codexUsageModel = activeModel;
+      agg.latestUsageAtMs = entryTimestampMs(entry);
+    }
     agg.latestCodexUsage = codexUsage;
     agg.latestCodexUsageSource = sourceForTrackedMetric();
     return;
@@ -861,9 +915,17 @@ function readTokenUsageAggregate(path: string, kind: UsageKind): TokenUsageAggre
 
 function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage | null {
   const { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns, latestCodexUsage } = aggregate;
-  if (latestCodexUsage) return { ...latestCodexUsage, model: model || latestCodexUsage.model };
+  if (latestCodexUsage) {
+    const modelAttributionIncomplete = aggregate.modelAttributionIncomplete
+      || !!(aggregate.codexUsageModel && model && aggregate.codexUsageModel !== model);
+    return {
+      ...latestCodexUsage,
+      model: model || latestCodexUsage.model,
+      ...(modelAttributionIncomplete ? { modelAttributionIncomplete: true } : {}),
+    };
+  }
   if (turns === 0) return null;
-  return {
+  const result: SessionTokenUsage = {
     in: inputTokens + cacheReadTokens + cacheCreateTokens,
     out: outputTokens,
     inputTokens,
@@ -872,7 +934,14 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
     cacheCreateTokens,
     model,
     turns,
+    ...(aggregate.modelAttributionIncomplete ? { modelAttributionIncomplete: true } : {}),
   };
+  if (aggregate.modelTotals.size > 1) {
+    const models = normalizeModelTokenUsage([...aggregate.modelTotals.values()], result);
+    if (models) result.models = models;
+    else result.modelAttributionIncomplete = true;
+  }
+  return result;
 }
 
 function setInternalUsageField(
@@ -954,7 +1023,7 @@ export function __resetSessionUsageCachesForTest(): void {
 }
 
 function cloneAggregate(agg: TokenUsageAggregate): TokenUsageAggregate {
-  return { ...agg };
+  return { ...agg, modelTotals: new Map(agg.modelTotals) };
 }
 
 function foldUsageText(kind: UsageKind, agg: TokenUsageAggregate, seenMessageIds: Set<string>, text: string): void {
@@ -1214,6 +1283,13 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    if (previousAgg?.modelAttributionIncomplete === true) {
+      // The tracked window intentionally starts near the latest source lines;
+      // it cannot rederive older mixed-model history. Preserve a prior positive
+      // determination across verified append-only replays.
+      state.modelAttributionIncomplete = true;
+      previewAgg.modelAttributionIncomplete = true;
+    }
   } else if (!oversized) {
     baseOffset = 0;
     const win = scanFromWindow(baseOffset, true);
@@ -2242,7 +2318,7 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
   // 累计口径金额（区别于 ledger 的 delta 口径）：无 pricing 或模型未定价时
   // estimateCostUsd 返回 null，字段缺省而非报错。
   const costs = estimateSnapshotCosts(read?.result, q.pricing);
-  return {
+  const snapshot: SessionUsageSnapshot = {
     context: agg?.latestContextUsage ?? null,
     tokens: read?.result ?? null,
     turnTokens,
@@ -2259,4 +2335,14 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
     ...costs,
   };
+  let usageObservedAtMs = agg?.latestUsageAtMs ?? null;
+  if (usageObservedAtMs === null && read?.result && read.transcriptPath) {
+    try { usageObservedAtMs = statSync(read.transcriptPath).mtimeMs; } catch { /* unknown */ }
+  }
+  if (usageObservedAtMs !== null && Number.isFinite(usageObservedAtMs) && usageObservedAtMs > 0) {
+    Object.defineProperty(snapshot, 'usageObservedAtMs', {
+      value: Math.ceil(usageObservedAtMs), enumerable: false, configurable: true,
+    });
+  }
+  return snapshot;
 }

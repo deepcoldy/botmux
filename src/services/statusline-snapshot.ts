@@ -669,13 +669,22 @@ export function shouldSuppressStaleTranscriptContext(decision: {
  *    identity-unverified: the native cumulative cost must not cross a `/clear`
  *    rotation onto the current session, so it is ignored and the transcript
  *    estimate is used instead (which `contextEmpty` clears when appropriate).
+ *  - Even a matched statusline must not be older than the latest positive
+ *    transcript usage; otherwise a delayed previous-turn frame wins the final
+ *    render and freezes an obsolete cumulative cost into the reply footer.
  */
 export function resolveStatuslineCostOverlay(
-  snap: Pick<StatuslineSnapshot, 'costUsd' | 'contextEmpty'>,
+  snap: Pick<StatuslineSnapshot, 'costUsd' | 'contextEmpty'> & { ts?: number },
   relation: StatuslineSessionRelation,
+  observation?: { transcriptObservedAtMs?: number },
 ): { statuslineCostUsd?: number; clearTranscriptCost: boolean } {
   const clearTranscriptCost = snap.contextEmpty === true;
-  const statuslineCostUsd = relation === 'match' && snap.costUsd !== undefined && snap.costUsd > 0
+  const transcriptObservedAtMs = observation?.transcriptObservedAtMs;
+  const statuslinePredatesTranscript = transcriptObservedAtMs !== undefined
+    && Number.isFinite(transcriptObservedAtMs) && transcriptObservedAtMs > 0
+    && (snap.ts ?? 0) < transcriptObservedAtMs;
+  const statuslineCostUsd = relation === 'match' && !statuslinePredatesTranscript
+    && snap.costUsd !== undefined && snap.costUsd > 0
     ? snap.costUsd
     : undefined;
   return {

@@ -303,6 +303,7 @@ export async function updateTurnReplyCard(
                 remoteUsage.snapshot.tokens,
                 remoteUsage.snapshot.model ?? ds.activeModel ?? ds.session.model,
                 resolveCardPricingConfig(cfg.pricing),
+                { modelAttributionIncomplete: remoteUsage.snapshot.modelAttributionIncomplete },
               )
             : null;
           const cost = resolveCardCost({
@@ -356,6 +357,7 @@ export async function updateTurnReplyCard(
           includeRateLimits: false,
           costDisplay,
           pricing: cfg.pricing,
+          preferTranscriptCost: event.kind === 'final' || event.kind === 'terminal',
         });
         usage = showLiveUsage
           ? merged

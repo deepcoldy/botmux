@@ -40,6 +40,9 @@ export interface MergeStatuslineCardUsageInput {
   includeRateLimits: boolean;
   costDisplay: CostDisplayMode;
   pricing?: PricingOverrides;
+  /** Final reply boundaries prefer a usable fresh transcript estimate because
+   * statusline arrival time cannot prove the native cost content is current. */
+  preferTranscriptCost?: boolean;
 }
 
 export function mergeStatuslineAndCostIntoCardUsage(
@@ -84,7 +87,9 @@ export function mergeStatuslineAndCostIntoCardUsage(
             && snap.contextEmpty !== true
             && compactResetPending
             && relation === 'match';
-          const overlay = resolveStatuslineCostOverlay(snap, relation);
+          const overlay = resolveStatuslineCostOverlay(snap, relation, {
+            transcriptObservedAtMs: input.snapshot.usageObservedAtMs,
+          });
           statuslineCostUsd = overlay.statuslineCostUsd;
           clearTranscriptCost = overlay.clearTranscriptCost;
         }
@@ -113,11 +118,14 @@ export function mergeStatuslineAndCostIntoCardUsage(
     } catch { /* best-effort */ }
   }
 
+  const hasTranscriptCost = [effectiveSnapshot.costUsd, effectiveSnapshot.costCny]
+    .some(value => value !== undefined && Number.isFinite(value) && value > 0);
   const cost = resolveCardCost({
     costDisplay: input.costDisplay,
     pricing: input.pricing,
     snapshot: effectiveSnapshot,
-    statuslineCostUsd,
+    statuslineCostUsd: input.preferTranscriptCost === true && hasTranscriptCost
+      ? undefined : statuslineCostUsd,
   });
   if (quota || cost) {
     return {

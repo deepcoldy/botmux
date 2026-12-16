@@ -59,6 +59,8 @@ export interface TokenUsagePricingInput {
   cacheCreateTokens: number;
   model: string;
   models?: import('./model-token-usage.js').ModelTokenUsage[];
+  /** Cumulative history cannot be attributed to its execution models. */
+  modelAttributionIncomplete?: boolean;
 }
 
 export const DEFAULT_USD_CNY = 7.2;
@@ -232,7 +234,7 @@ export function resolveModelPrice(modelId: string, overrides?: PricingOverrides)
  * （调用方省略金额字段，绝不错报）。
  */
 export function estimateCostUsd(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
-  if (!pricing) return null;
+  if (!pricing || usage.modelAttributionIncomplete === true) return null;
   if (usage.models) {
     let total = 0;
     for (const model of usage.models) {
@@ -273,8 +275,9 @@ export function estimateRemoteTokensCostUsd(
   tokens: { in: number; out: number; cacheReadTokens?: number; cacheCreateTokens?: number } | null | undefined,
   model: string | undefined,
   pricing?: ResolvedModelPricing,
+  attribution?: { modelAttributionIncomplete?: boolean },
 ): number | null {
-  if (!tokens || !model || !pricing) return null;
+  if (!tokens || !model || !pricing || attribution?.modelAttributionIncomplete === true) return null;
   const cacheReadTokens = tokens.cacheReadTokens ?? 0;
   const cacheCreateTokens = tokens.cacheCreateTokens ?? 0;
   // cache read / write 是 `in` 内两个互斥子集；二者之和超过 `in` 说明计数
