@@ -22,6 +22,8 @@
 // while an empty file cannot hide behind the aggregate exit code.
 //
 // Startup per file is expensive. CI distributes duration-balanced shards;
+// batches keep the file-count cap AND a recorded-duration cap, so fifty medium
+// files cannot become a multi-minute serial tail after sharding.
 // --timings-output records per-file JUnit time plus its share of batch startup,
 // preserving total wall time and the existing merge schema.
 //
@@ -42,9 +44,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
-import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { createDurationWeigher } from './duration-shards.mjs';
 import {
-  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFiles,
+  allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
   parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize, runBunGroup,
 } from './bun-test-batch.mjs';
 
@@ -401,9 +404,11 @@ try {
 const batchingEnabled = batchSize > 1 && !hasOwnReporter;
 const batchable = batchingEnabled ? classification.batchable : [];
 const isolated = batchingEnabled ? classification.isolated : [...parallelFiles];
-const groups = [...isolated.map(file => [file]), ...chunkBunTestFiles(batchable, batchSize)];
+const durationOf = createDurationWeigher(allRunnable, loadBunShardTimings());
+const batchGroups = chunkBunTestFilesByDuration(batchable, batchSize, durationOf);
+const groups = [...isolated.map(file => [file]), ...batchGroups];
 const executionDescription = (batchingEnabled
-  ? `${batchable.length} batchable in ${Math.ceil(batchable.length / batchSize)} batch(es) of <=${batchSize}, ${isolated.length} isolated`
+  ? `${batchable.length} batchable in ${batchGroups.length} batch(es) of <=${batchSize}, ${isolated.length} isolated`
   : `one process each (${hasOwnReporter ? 'custom reporter preserves its output' : 'batch size 1'})`)
   + (serialAfterGroups.length > 0 ? `, ${serialAfterGroups.length} serial-after` : '');
 // Keep concurrency moderate: many of these files spawn real daemons, ptys and

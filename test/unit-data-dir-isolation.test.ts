@@ -1,11 +1,13 @@
 import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-import { beforeEach, describe, expect, inject, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 describe.sequential('unit-test session persistence', () => {
-  const unitRoot = inject('testSessionDataRoot');
+  const fenceRoot = process.env.__TEST_DATA_DIR_FENCE;
+  if (!fenceRoot) throw new Error('unit-data-dir-isolation requires the session data dir fence');
+  const unitRoot = dirname(fenceRoot);
   let isolatedDataDir: string;
 
   it('isolates both DATA_DIR and BOTMUX_HOME from the invoking environment', () => {

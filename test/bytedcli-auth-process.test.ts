@@ -1,19 +1,33 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { findRealToolBinary, renderIdentityWrapper } from '../src/core/cli-identity.js';
-import { scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
+import { __testOnly_setBytedcliHomeRoot } from '../src/services/bytedcli-home.js';
 
 const roots: string[] = [];
+const authHome = mkdtempSync(join(tmpdir(), 'botmux-bytedcli-home-'));
+const authRoot = join(authHome, '.botmux', 'data', 'bytedcli-home');
+const originalHome = process.env.HOME;
+beforeEach(() => {
+  process.env.HOME = authHome;
+  __testOnly_setBytedcliHomeRoot(authRoot);
+});
+afterAll(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(authHome, { recursive: true, force: true });
+});
 afterEach(() => {
   vi.unstubAllEnvs();
+  __testOnly_setBytedcliHomeRoot(null);
+  rmSync(authHome, { recursive: true, force: true });
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('bytedcli provider process boundary', () => {
   it('can provision authorization despite an inherited denying session wrapper', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-auth-process-'));
+    const { findRealToolBinary, renderIdentityWrapper } = await import('../src/core/cli-identity.js');
     roots.push(root);
     const wrappers = join(root, 'data', 'cli-identity', 'old-session.bin');
     const tools = join(root, 'tools');
@@ -39,7 +53,6 @@ esac
     const wrapper = join(wrappers, 'bytedcli');
     writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real));
     chmodSync(wrapper, 0o755);
-    vi.stubEnv('HOME', root);
     vi.stubEnv('PATH', [wrappers, tools, '/usr/bin', '/bin'].join(delimiter));
     vi.stubEnv('BOTMUX_IDENTITY_BIN', wrappers);
     vi.stubEnv('BOTMUX_SESSION_ID', 'old-session');
@@ -50,7 +63,6 @@ esac
     vi.stubEnv('AIME_CURRENT_USER', 'unrelated-user');
     vi.stubEnv('BYTECLOUD_AUTH_ACCESS_KEY_ID', 'unrelated-app');
     expect(findRealToolBinary('bytedcli', process.env.PATH)).toBe(real);
-    vi.resetModules();
     const provider = await import('../src/services/bytedcli-auth.js');
     expect((await provider.beginBytedcliLogin('ou_alice'))?.completeToken).toBe('challenge');
     // The test exercises the real spawn, wrapper lookup, HOME and provider API.
@@ -88,9 +100,7 @@ case "$2" in
 esac
 `);
     chmodSync(join(tools, 'bytedcli'), 0o755);
-    vi.stubEnv('HOME', root);
     vi.stubEnv('PATH', [tools, '/usr/bin', '/bin'].join(delimiter));
-    vi.resetModules();
     const provider = await import('../src/services/bytedcli-auth.js');
     for (const [person, marker] of [['ou_alice', 'logged-in'], ['ou_carol', 'broken']]) {
       mkdirSync(provider.bytedcliHomeFor(person), { recursive: true });
@@ -108,7 +118,8 @@ esac
     expect(provider.pendingBytedcliChallenge('ou_carol')).toBeNull();
   });
 
-  it('removes stale wrappers even after the session marker was already lost', () => {
+  it('removes stale wrappers even after the session marker was already lost', async () => {
+    const { scrubSessionTurnMarkerEnv } = await import('../src/utils/child-env.js');
     const env = {
       PATH: ['/custom/cli-identity/old.bin', '/custom/cli-identity/other.bin/', '/usr/bin'].join(delimiter),
       ZDOTDIR: '/custom/cli-identity/old.bin/shell',
@@ -121,7 +132,8 @@ esac
     expect(env).toEqual({ PATH: '/usr/bin', SESSION_DATA_DIR: '/custom', HTTPS_PROXY: 'https://proxy.example.test' });
   });
 
-  it('preserves ordinary shell customization and git configuration', () => {
+  it('preserves ordinary shell customization and git configuration', async () => {
+    const { scrubSessionTurnMarkerEnv } = await import('../src/utils/child-env.js');
     const env = { PATH: '/tools:/usr/bin', ZDOTDIR: '/my/shell', BASH_ENV: '/my/bashrc',
       GIT_ASKPASS: '/my/askpass', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'example' };
     const before = { ...env };

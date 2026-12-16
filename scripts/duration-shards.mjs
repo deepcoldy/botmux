@@ -153,6 +153,23 @@ function median(values) {
 }
 
 /**
+ * Return the exact per-file weight used by the shard planner, including the
+ * shared median fallback for new files and the configured per-file overhead.
+ * The Bun batcher uses this same function so batching cannot drift to a second
+ * interpretation of missing/stale timings.
+ *
+ * @param {readonly string[]} files files being planned
+ * @param {{ perFileOverhead?: number; files?: Record<string, number> }} table timing table
+ * @returns {(file: string) => number} positive duration weight in seconds
+ */
+export function createDurationWeigher(files, table) {
+  const { perFileOverhead, files: recorded } = normalizeTimings(table);
+  const unique = [...new Set(files)];
+  const fallback = median(unique.map(file => recorded[file]).filter(isPositive));
+  return file => (recorded[file] ?? fallback) + perFileOverhead;
+}
+
+/**
  * Split `files` into `count` shards balanced by duration.
  *
  * @param {readonly string[]} files repo-relative posix paths vitest collected
@@ -162,11 +179,10 @@ function median(values) {
  */
 export function planShards(files, table, count) {
   if (!Number.isInteger(count) || count < 1) throw new Error(`invalid shard count: ${count}`);
-  const { perFileOverhead, files: recorded } = normalizeTimings(table);
   const unique = [...new Set(files)];
-  const fallback = median(unique.map(file => recorded[file]).filter(isPositive));
+  const weightOf = createDurationWeigher(unique, table);
   const weighed = unique
-    .map(file => ({ file, weight: (recorded[file] ?? fallback) + perFileOverhead }))
+    .map(file => ({ file, weight: weightOf(file) }))
     // Heaviest first; equal weights in path order, so the plan never depends
     // on the order vitest happened to list the files in.
     .sort((a, b) => b.weight - a.weight || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
