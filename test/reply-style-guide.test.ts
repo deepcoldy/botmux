@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   parseReplyStyleGuideConfig,
   renderBotmuxSendSkill,
+  readSendReference,
   SEND_SKILL_SESSION_LOADER,
 } from '../src/skills/reply-style-guide.js';
 
@@ -21,7 +22,7 @@ describe('session-scoped botmux-send reply style guide', () => {
     expect(guide).toContain('`--layout handoff`');
     expect(guide).toContain('单句确认、简短状态和无实质进展的消息不要加卡头');
     expect(guide).toContain('这一行只写纯文字，不放内联 @、链接或其它 Markdown 语法');
-    expect(guide).toContain('--layout <result\\|progress\\|risk\\|blocked\\|handoff>');
+    expect(readSendReference('flags.md', {})).toContain('--layout <result\\|progress\\|risk\\|blocked\\|handoff>');
   });
 
   it('removes the five-recipe section and all of its selection signals', () => {

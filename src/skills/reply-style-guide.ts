@@ -1,4 +1,4 @@
-import { SEND_SKILL } from './definitions.js';
+import { SEND_QUICK_START, SEND_RECIPES, SEND_REFERENCES, SEND_REFERENCE_INDEX } from './definitions.js';
 import { isCrossPrincipalInterruptionEnabled } from '../global-config.js';
 
 /**
@@ -16,8 +16,6 @@ export interface ReplyStyleGuideConfig {
   layoutTags?: Record<string, string>;
 }
 
-const RECIPE_START = '### 可选排版配方（参考，不是强制模板）';
-const RECIPE_END = '## 卡住了需要人介入：`--attention`';
 const SESSION_STYLE_ENV = 'BOTMUX_REPLY_STYLE';
 
 /** Bounds of the `--as` section, dropped from the rendered guide while the
@@ -37,10 +35,10 @@ const LAYOUT_GUIDE = `### 可选语义卡头：\`--layout\`
 | 完成并交付结果 | \`--layout result\` |
 | 长任务到达值得同步的里程碑 | \`--layout progress\` |
 | 有风险或需要用户拍板 | \`--layout risk\` |
-| 任务失败或被硬阻塞、需要人介入 | \`--layout blocked\`（并按下文判断是否加 \`--attention\`） |
+| 任务失败或被硬阻塞、需要人介入 | \`--layout blocked\`（遇到需要人介入的阻碍时加 \`--attention\`） |
 | 真正把任务交给下一个 Agent 或人 | \`--layout handoff\` |
 
-例：\`botmux send --layout result --mention-back "已交付，验证全绿。"\`。卡头表达语义，正文仍是自由 Markdown；不要根据正文自行猜测档位，也不要为了颜色而套壳。若正文有 H1/H2，第一个会进入卡头标题，因此这一行只写纯文字，不放内联 @、链接或其它 Markdown 语法。`;
+例：\`botmux send --response-kind final --layout result --mention-back "已交付，验证全绿。"\`。卡头表达语义，正文仍是自由 Markdown；不要根据正文自行猜测档位，也不要为了颜色而套壳。若正文有 H1/H2，第一个会进入卡头标题，因此这一行只写纯文字，不放内联 @、链接或其它 Markdown 语法。`;
 
 /** Stable content written to shared/native skill directories. */
 export const SEND_SKILL_SESSION_LOADER = `---
@@ -115,23 +113,32 @@ export function renderBotmuxSendSkill(
   const recipesEnabled = style.recipes !== false;
   const layoutEnabled = style.layout !== false;
 
-  let recipeSection = '';
-  if (recipesEnabled) {
-    const custom = typeof style.recipePrompt === 'string' ? style.recipePrompt.trim() : '';
-    if (custom) recipeSection = customRecipeForLayoutGate(custom, layoutEnabled);
-    else {
-      const from = SEND_SKILL.indexOf(RECIPE_START);
-      const to = SEND_SKILL.indexOf(RECIPE_END, from + RECIPE_START.length);
-      recipeSection = from >= 0 && to >= 0 ? SEND_SKILL.slice(from, to).trim() : '';
-    }
-  }
+  const custom = typeof style.recipePrompt === 'string' ? style.recipePrompt.trim() : '';
+  const recipe = custom ? customRecipeForLayoutGate(custom, layoutEnabled) : SEND_RECIPES;
+  // Capability hints do not prove delivery (the daemon checks live policy).
+  const supported = env.BOTMUX_CODEX_COMMENTARY_SUPPORTED === '1'
+    || env.BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED === '1';
+  const progress = supported
+    ? '本会话支持将公开进展（commentary）更新到工作卡。用简短的公开说明写已确认的结果和下一步，无需主动发卡。以本轮展示设置为准。'
+    : '需要主动同步时，仅在取得重要结论或遇到阻碍时汇报。';
+  return [
+    SEND_QUICK_START,
+    '## 中途进展\n\n' + progress + ' 已在工作卡展示的进展不要再单发。未开启自动展示且需要主动汇报时用 \`botmux send --response-kind progress --no-mention\` 加正文。不要转发内部推理、工具日志或心跳。进展不替代最终交付。',
+    recipesEnabled ? recipe : '',
+    layoutEnabled ? LAYOUT_GUIDE : '',
+    SEND_REFERENCE_INDEX,
+  ].filter(Boolean).join('\n\n') + '\n';
+}
 
-  const sections = [recipeSection, layoutEnabled ? LAYOUT_GUIDE : ''].filter(Boolean).join('\n\n');
-  let rendered = replaceBetween(SEND_SKILL, RECIPE_START, RECIPE_END, sections);
-  // Experimental XPI switch off (the default) ⇒ drop the `--as` section: with no
-  // isolation there is nothing to classify. Read live, like the routing hints.
-  if (!isCrossPrincipalInterruptionEnabled()) {
-    rendered = replaceBetween(rendered, XPI_AS_SECTION_START, XPI_AS_SECTION_END, '');
+/** Only factory resources are addressable. No user path is opened on disk. */
+export function readSendReference(path: string, env: Record<string, string | undefined>): string | undefined {
+  if (!Object.hasOwn(SEND_REFERENCES, path)) return undefined;
+  const [, body] = SEND_REFERENCES[path as keyof typeof SEND_REFERENCES];
+  if (path === 'routing.md' && !isCrossPrincipalInterruptionEnabled()) {
+    return replaceBetween(body, XPI_AS_SECTION_START, XPI_AS_SECTION_END, '');
   }
-  return layoutEnabled ? addLayoutParameterRow(rendered) : rendered;
+  if (path === 'flags.md' && parseReplyStyleGuideConfig(env[SESSION_STYLE_ENV]).layout !== false) {
+    return addLayoutParameterRow(body);
+  }
+  return body;
 }

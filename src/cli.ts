@@ -9859,7 +9859,7 @@ const SEND_HELP_BODY = [
   '                                       默认 app（应用内）；sms/phone 会消耗租户额度。',
   '                                       主消息已发出后加急失败不会重发消息。',
   '       --anyway                        跳过「@ 到活跃子 bot」护栏强发（见下）',
-  '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
+  '    原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一 --mention/--mention-back/--no-mention，否则报错不发。',
   '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
   '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
   '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',

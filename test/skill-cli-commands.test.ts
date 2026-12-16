@@ -1,3 +1,8 @@
+import { setSkillOverrideBody, setSkillDisabled } from '../src/services/customization-store.js';
+import { runCustomizeCommand } from '../src/core/skills/customize-command.js';
+import { parseAskQuestionsFile } from '../src/core/ask-args.js';
+import { parseAskFormValues } from '../src/core/ask-form.js';
+import { SEND_SKILL } from '../src/skills/definitions.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -113,25 +118,82 @@ describe('botmux skill session command', () => {
     expect(result.stdout).toContain('--layout result');
   });
 
+  it('loads the advertised send references without a manifest and rejects non-resource paths', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    const list = runSkillSessionCommand(['resources', 'botmux-send'], {});
+    expect(list.code).toBe(0);
+    expect(guide.length).toBeLessThan(SEND_SKILL.length / 2);
+    for (const file of list.stdout.trim().split('\n')) {
+      expect(guide).toContain(file);
+      const ref = runSkillSessionCommand(['read', 'botmux-send', file], {});
+      expect(ref.code).toBe(0);
+      expect(ref.stdout.trim()).not.toBe('');
+      expect(guide).not.toContain(ref.stdout.trim());
+    }
+    for (const path of ['../media.md', '/etc/passwd', 'constructor', '__proto__']) {
+      expect(runSkillSessionCommand(['read', 'botmux-send', path], {})).toMatchObject({ code: 1, stdout: '' });
+    }
+  });
+
+  it('applies the same layout snapshot to the guide and flag reference', () => {
+    const read = (env: Record<string, string>) =>
+      runSkillSessionCommand(['read', 'botmux-send', 'flags.md'], env).stdout;
+    const stale = { BOTMUX_REPLY_STYLE: '{"layout":false}' };
+    expect(read(stale)).toContain('--layout');
+    expect(read({ ...stale, BOTMUX_SESSION_ID: 's', BOTMUX_LARK_APP_ID: 'app' })).not.toContain('--layout');
+  });
+
+  it.each(['BOTMUX_CODEX_COMMENTARY_SUPPORTED', 'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED'])(
+    'selects card-aware guidance only for enabled %s', key => {
+      const show = (value: string) => runSkillSessionCommand(['show', 'botmux-send'], { [key]: value }).stdout;
+      expect(show('1')).not.toEqual(show('0'));
+      expect(show('0')).toEqual(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout);
+    });
+
+  it('exports a standalone template and respects custom and disabled send skills', () => {
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.stdout.trim()).toBe(SEND_SKILL.trim());
+    setSkillOverrideBody('botmux-send', '# Local guide');
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).stdout.trim()).toBe('# Local guide');
+    expect(runSkillSessionCommand(['resources', 'botmux-send'], {}).stdout.trim()).toBe('');
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+    setSkillDisabled('botmux-send', true);
+    expect(runSkillSessionCommand(['show', 'botmux-send'], {}).code).not.toBe(0);
+    expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+  });
+
+  it('accepts skip, custom text, defaults and multiple choices in the shipped ask form', () => {
+    const guide = runSkillSessionCommand(['show', 'botmux-ask'], {}).stdout;
+    const json = guide.match(/```json\n(\[[\s\S]*?\])\n```/)![1];
+    const questions = parseAskQuestionsFile(json);
+    const [first, , multi] = questions;
+    const selected = multi.options.slice(0, 2).map(o => o.key);
+    expect(parseAskFormValues(questions, { q0: 'skip', q1: 'custom', q2: selected }))
+      .toEqual({ answers: [['skip'], [], selected, []], inputs: [null, 'custom', null, null] });
+    expect(parseAskFormValues(questions, { q0: first.defaultSelectedKeys, q2: ['skip'] })?.answers)
+      .toEqual([first.defaultSelectedKeys, [], ['skip'], []]);
+    expect(parseAskFormValues(questions, {})).toBeNull();
+  });
+
   it('reads relative resources', () => {
     expect(runSkillSessionCommand(['read', 'deploy', 'references/release.md'], { BOTMUX_SESSION_ID: 's1' }).stdout).toContain('# Release');
   });
 
   it('enumerates an empty resource set for an in-memory built-in without a session manifest', () => {
-    const result = runSkillSessionCommand(['resources', 'botmux-send'], {
+    const result = runSkillSessionCommand(['resources', 'botmux-history'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({ code: 0, stdout: '\n', stderr: '' });
   });
 
   it('reports that in-memory built-ins have no readable sidecar resources', () => {
-    const result = runSkillSessionCommand(['read', 'botmux-send', 'references/demo.md'], {
+    const result = runSkillSessionCommand(['read', 'botmux-history', 'references/demo.md'], {
       BOTMUX_SESSION_ID: 'missing-session',
     });
     expect(result).toEqual({
       code: 1,
       stdout: '',
-      stderr: 'built-in skill botmux-send has no resources\n',
+      stderr: 'built-in skill botmux-history has no resources\n',
     });
   });
 
