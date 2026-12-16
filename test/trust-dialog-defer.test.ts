@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { codexRestrictedGateOptionPresent } from '../src/core/cli-startup-blocker.js';
 
 const workerSource = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 
@@ -22,6 +23,7 @@ type TrustHandler = (data: string) => boolean;
 
 // The handler's free variables, injected as globals for the eval'd copy.
 let trustHandledValue = false;
+let restrictedGateHandledValue = false;
 let invalidateEvidence: ReturnType<typeof vi.fn>;
 
 function installGlobals(backend: unknown, workflow = false): void {
@@ -31,6 +33,13 @@ function installGlobals(backend: unknown, workflow = false): void {
     get: () => trustHandledValue,
     set: (v: boolean) => { trustHandledValue = v; },
   });
+  Object.defineProperty(globalThis, 'restrictedFolderGateHandled', {
+    configurable: true,
+    get: () => restrictedGateHandledValue,
+    set: (v: boolean) => { restrictedGateHandledValue = v; },
+  });
+  // Use the real, tested screen matcher rather than a stub.
+  g.codexRestrictedGateOptionPresent = codexRestrictedGateOptionPresent;
   g.isWorkflowWorker = () => workflow;
   g.dismissAidenCodexUpdateDialog = () => false;
   g.noticeCodexModelMigrationDialog = () => {};
@@ -77,6 +86,7 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     trustHandledValue = false;
+    restrictedGateHandledValue = false;
   });
 
   afterEach(() => {
@@ -175,5 +185,49 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     vi.advanceTimersByTime(1_000);
     expect(sendSpecialKeys, '旧 timer 不得向新会话 backend 发 Enter').not.toHaveBeenCalled();
     expect(invalidateEvidence, 'respawn 围栏先返回，不得为未发生的写入作废证据').not.toHaveBeenCalled();
+  });
+
+  it('chooses "Open restricted" on the Codex 0.177 explicit-untrusted gate without granting trust', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    const gate = [
+      '  Folder access',
+      '  /repo',
+      '  Config, hooks, and exec policies from untrusted folders stay disabled.',
+      '  Opening will not change saved trust.',
+      '› 1. Open restricted',
+      '  2. Back to Agent Command Center',
+      '  enter continue · esc back · ^c quit',
+    ].join('\n');
+
+    expect(handler(gate)).toBe(true);
+    expect(restrictedGateHandledValue, 'latch set synchronously to block re-entry').toBe(true);
+    expect(trustHandledValue, 'must not take the trust-granting branch').toBe(false);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
+    expect(sendSpecialKeys).toHaveBeenCalledWith('Enter');
+  });
+
+  it('fires exactly one Enter for the restricted gate across repeated chunks', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const handler = extractTrustHandler();
+    const optionChunk = '› 1. Open restricted';
+    expect(handler(optionChunk)).toBe(true);
+    expect(handler(optionChunk)).toBe(false);
+    vi.advanceTimersByTime(1_000);
+    expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-answer the restricted gate in a workflow (reports it to the pool instead)', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys }, true);
+    const handler = extractTrustHandler();
+    expect(handler('Folder access\n› 1. Open restricted')).toBe(false);
+    vi.runAllTimers();
+    expect(restrictedGateHandledValue).toBe(false);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
   });
 });

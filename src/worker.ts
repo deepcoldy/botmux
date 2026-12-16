@@ -897,7 +897,7 @@ import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSessi
 import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
 import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
-import { detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
+import { codexRestrictedGateOptionPresent, detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
 import { lookupCliDisplayName } from './adapters/cli/display-names.js';
 import { strictInputHandle } from './adapters/cli/strict-input-handle.js';
 import { PtyBackend } from './adapters/backend/pty-backend.js';
@@ -34098,6 +34098,10 @@ function maybeRestoreCodexTuiAsyncQuestion(): void {
 //               intact in a single PTY chunk.
 const TRUST_DIALOG_PATTERN = /Yes, I trust this folder|Yes, continue|Trust and continue/;
 let trustHandled = false;
+// Codex ≥0.177 "Folder access / Open restricted" gate for an explicitly
+// untrusted cwd/git-root (the trust override is deliberately withheld). Its
+// default Enter opens restricted WITHOUT granting trust; handled once per gen.
+let restrictedFolderGateHandled = false;
 const codexUpdateDialogGuard = new CodexUpdateDialogGuard();
 const AIDEN_CODEX_UPDATE_RETRY_MS = 1_000;
 const AIDEN_CODEX_UPDATE_MAX_ATTEMPTS = 3;
@@ -34813,6 +34817,33 @@ function handleVisibleStartupInteraction(data: string): boolean {
 
   if (trustHandled) return false;
   const stripped = data.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+  // Explicit-untrusted Codex ≥0.177 folders show "Folder access / Open
+  // restricted" instead of the trust dialog. Enter takes the highlighted safe
+  // default, which opens restricted and never persists trust. This screen and
+  // the trust dialog are mutually exclusive for one cwd state, and this branch
+  // has its own once-per-generation latch (reset with trustHandled on teardown).
+  if (!restrictedFolderGateHandled && codexRestrictedGateOptionPresent(data)) {
+    restrictedFolderGateHandled = true;
+    log('Codex folder-access gate for an explicitly untrusted workspace detected; opening restricted (saved trust unchanged)');
+    const restrictedBackendAtSchedule = backend;
+    const restrictedGenerationAtSchedule = cliSpawnGeneration;
+    // Same short delay as the trust dialog: the TUI key handler is not ready in
+    // the instant the frame first renders (upstream openai/codex#39487).
+    setTimeout(() => {
+      if (backend !== restrictedBackendAtSchedule || cliSpawnGeneration !== restrictedGenerationAtSchedule) return;
+      try {
+        if (backend) invalidatePromptReadinessEvidence();
+        if (backend && 'sendSpecialKeys' in backend) {
+          (backend as any).sendSpecialKeys('Enter');
+        } else {
+          backend?.write('\r');
+        }
+      } catch {
+        // tmux session exited etc.: a stray Enter is meaningless; ignore.
+      }
+    }, 400);
+    return true;
+  }
   if (!TRUST_DIALOG_PATTERN.test(stripped)) return false;
 
   trustHandled = true;
@@ -56539,6 +56570,7 @@ function killCli(opts: {
   herdrWebCursor = null;
   altBufferActive = false;
   trustHandled = false;
+  restrictedFolderGateHandled = false;
   codexUpdateDialogGuard.reset();
   aidenCodexUpdateLastActionAt = 0;
   aidenCodexUpdateAttempts = 0;

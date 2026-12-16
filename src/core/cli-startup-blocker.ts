@@ -19,7 +19,7 @@
 
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 
-export type CliStartupBlockerKind = 'folder_trust' | 'login' | 'update' | 'terms' | 'api_key' | 'permission_mode';
+export type CliStartupBlockerKind = 'folder_trust' | 'folder_restricted' | 'login' | 'update' | 'terms' | 'api_key' | 'permission_mode';
 
 export interface CliStartupBlocker {
   kind: CliStartupBlockerKind;
@@ -90,6 +90,19 @@ const RULES: readonly StartupBlockerRule[] = [
     rule: 'codex-family-folder-trust',
     kind: 'folder_trust',
     all: [/Do you trust the contents of this directory\?/, dialogLine('(?:Yes, continue|Trust and continue)')],
+  },
+  {
+    // Codex ≥0.177 when the active config explicitly denies the cwd/git root
+    // (the cwd-trust override is withheld). The default row opens the folder
+    // RESTRICTED and never changes saved trust; the worker auto-presses it. This
+    // rule is only the backstop card if that deferred Enter is ever dropped.
+    rule: 'codex-folder-access-restricted',
+    kind: 'folder_restricted',
+    all: [
+      /^[ \t]*Folder access[ \t]*$/m,
+      dialogLine(String.raw`Open restricted`),
+      /Opening will not change saved trust\./,
+    ],
   },
   {
     // Pi 1.3.0, only when the project carries its own .pi config (binary strings).
@@ -222,6 +235,40 @@ export function detectCliStartupBlocker(rawScreen: string): CliStartupBlocker | 
     return { kind: rule.kind, rule: rule.rule, ...(folder ? { folder } : {}) };
   }
   return null;
+}
+
+/**
+ * Codex ≥0.177 "Folder access" gate shown when the active config has an
+ * explicit `trust_level = "untrusted"` for the exact cwd or its git root
+ * (captured on standalone codex 0.177.4; the same screen is reachable from
+ * the PR's denial guard, which deliberately does not inject a trusted `-c`).
+ *
+ * Its highlighted default row is `1. Open restricted`, and the screen states
+ * "Opening will not change saved trust." Enter therefore opens the folder with
+ * project config/hooks/exec policies disabled WITHOUT granting trust — the safe
+ * opposite of the older "Trust and continue" dialog, whose Enter persists a
+ * grant. Botmux auto-selects this default so an explicit denial still yields a
+ * working restricted session instead of stranding the first turn on a modal
+ * that no detector recognised.
+ *
+ * Deliberately keyed on both the title and the unique option line: the older
+ * codex-family trust dialog also carries a "Folder access" title (see the
+ * traex-0.213 fixture) but offers "Yes, continue", not "Open restricted".
+ */
+const CODEX_RESTRICTED_GATE_OPTION = dialogLine(String.raw`Open restricted`);
+
+/** The gate's anchored default row alone. The PTY stream can split a frame
+ * across chunks, so the live auto-accept matches just this unique option line
+ * (same chunk granularity the existing trust-dialog matcher relies on). */
+export function codexRestrictedGateOptionPresent(rawScreen: string): boolean {
+  return CODEX_RESTRICTED_GATE_OPTION.test(stripAnsiScreenText(rawScreen ?? ''));
+}
+
+export function isCodexRestrictedFolderGateScreen(rawScreen: string): boolean {
+  const screen = stripAnsiScreenText(rawScreen ?? '');
+  if (!screen) return false;
+  return /^[ \t]*Folder access[ \t]*$/m.test(screen)
+    && CODEX_RESTRICTED_GATE_OPTION.test(screen);
 }
 
 /** Identity of a blocker for "notify once" bookkeeping. */

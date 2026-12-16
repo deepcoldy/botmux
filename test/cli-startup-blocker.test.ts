@@ -10,7 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { detectCliStartupBlocker, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
+import { codexRestrictedGateOptionPresent, detectCliStartupBlocker, isCodexRestrictedFolderGateScreen, startupBlockerKey } from '../src/core/cli-startup-blocker.js';
 
 const fixture = (name: string) => readFileSync(join(process.cwd(), 'test/fixtures/startup-blockers', name), 'utf-8');
 
@@ -111,5 +111,53 @@ describe('detectCliStartupBlocker', () => {
     const blocker = detectCliStartupBlocker(fixture('grok-1.0.67-folder-trust.txt'))!;
     expect(startupBlockerKey(blocker)).toBe('folder_trust:/root/ec-apply-access');
     expect(startupBlockerKey({ kind: 'login', rule: 'x' })).toBe('login:');
+  });
+
+  it('classifies the Codex 0.177 explicit-untrusted gate as folder_restricted', () => {
+    expect(detectCliStartupBlocker(fixture('codex-0.177-folder-access-restricted.txt'))).toEqual({
+      kind: 'folder_restricted',
+      rule: 'codex-folder-access-restricted',
+    });
+    // The older Yes/continue dialog must stay folder_trust, not folder_restricted.
+    const oldDialog = readFileSync(join(process.cwd(), 'test/fixtures/stuck-pages/traex-0.213.1-folder-trust.txt'), 'utf-8');
+    expect(detectCliStartupBlocker(oldDialog)?.kind).toBe('folder_trust');
+  });
+});
+
+describe('isCodexRestrictedFolderGateScreen', () => {
+  it('recognizes the Codex 0.177 "Folder access / Open restricted" gate', () => {
+    expect(isCodexRestrictedFolderGateScreen(fixture('codex-0.177-folder-access-restricted.txt'))).toBe(true);
+  });
+
+  it('recognizes it through SGR colour codes from capture-pane -e', () => {
+    const ansi = [
+      '\x1b[2m  Folder access\x1b[0m',
+      '\x1b[36m›\x1b[0m \x1b[1m1. Open restricted\x1b[0m',
+      '  2. Back to Agent Command Center',
+    ].join('\n');
+    expect(isCodexRestrictedFolderGateScreen(ansi)).toBe(true);
+  });
+
+  it('does not mistake the older "Folder access / Yes, continue" dialog for the restricted gate', () => {
+    // Same "Folder access" title, different default row (traex-0.213 fixture).
+    const oldDialog = readFileSync(join(process.cwd(), 'test/fixtures/stuck-pages/traex-0.213.1-folder-trust.txt'), 'utf-8');
+    expect(oldDialog).toContain('Folder access');
+    expect(isCodexRestrictedFolderGateScreen(oldDialog)).toBe(false);
+  });
+
+  it('does not fire on a ready composer or on prose quoting the gate', () => {
+    expect(isCodexRestrictedFolderGateScreen('› Ask Codex to do anything\nGPT-6.3 default · /workspace/repo')).toBe(false);
+    const prose = 'If you see "Folder access" choose "Open restricted" to keep the folder untrusted.';
+    expect(isCodexRestrictedFolderGateScreen(prose)).toBe(false);
+    expect(isCodexRestrictedFolderGateScreen('')).toBe(false);
+  });
+
+  it('matches the option row alone, including when a PTY chunk splits title from option', () => {
+    const optionChunk = '\x1b[?25l\r\n  \x1b[36m›\x1b[0m \x1b[1m1. Open restricted\x1b[0m\r\n';
+    expect(codexRestrictedGateOptionPresent(optionChunk)).toBe(true);
+    // The older dialog's "Yes, continue" row must not trigger the restricted Enter.
+    expect(codexRestrictedGateOptionPresent('  › 1. Yes, continue\r\n')).toBe(false);
+    // The label must be a dialog line start; mid-sentence prose does not match.
+    expect(codexRestrictedGateOptionPresent('you can choose Open restricted later')).toBe(false);
   });
 });
