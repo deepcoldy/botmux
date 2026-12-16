@@ -1314,8 +1314,8 @@ const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
       isShuttingDown: () => dashboardShuttingDown,
       hasLocalBot: larkAppId => registry.getByAppId(larkAppId) !== undefined,
       hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
-      dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
-        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+      dispatchLocal: (request, logContext, webhookUser, connectorAgent, webhookWorkingDir) =>
+        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent, webhookWorkingDir),
       onWarn: message => logger.warn(`[peer-forward] ${message}`),
     })
   : undefined;

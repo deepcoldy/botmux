@@ -2,7 +2,9 @@ import { validateEntryAgent } from '../core/resolve-entry-agent.js';
 import { explicitTemplate, type ConnectorAgent } from '../core/agent-template-selector.js';
 import { getJsonPathValue } from '../services/webhook-lifecycle-extractors.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isAbsolute } from 'node:path';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { resolveNativeGatewayWorkingDirectory } from '../core/working-dir.js';
 import { connectorPayloadTrustBlocker, getConnector, listConnectors, type ConnectorDefinition } from '../services/connector-store.js';
 import { getWebhookSecret } from '../services/webhook-key.js';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
@@ -419,6 +421,15 @@ function dynamicRootMessageId(req: IncomingMessage, url: URL, payload: unknown):
   return undefined;
 }
 
+function payloadWorkingDir(payload: unknown): unknown {
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const p = payload as any;
+    if (p.workingDir !== undefined) return p.workingDir;
+    if (p.target && typeof p.target === 'object') return p.target.workingDir;
+  }
+  return undefined;
+}
+
 function parseTriggerResponseOptions(
   req: IncomingMessage,
   url: URL,
@@ -766,6 +777,20 @@ async function handleWebhookRouteImpl(
       chatScope: connector.target.mode === 'fixed' ? [connector.target.chatId!] : [...(connector.target.allowChats ?? [])],
       email: person.email, credentialProof: person.credential && typeof assertion === 'string' ? assertion : undefined };
   }
+  const workingDirRoot = connector.target.workingDirRoot;
+  const requestedWorkingDir = payloadWorkingDir(parsed.payload);
+  let workingDir: string | undefined;
+  if (workingDirRoot && requestedWorkingDir !== undefined) {
+    if (typeof requestedWorkingDir !== 'string' || !isAbsolute(requestedWorkingDir)) {
+      fail(400, 'bad_request', 'workingDir must be an absolute path');
+      return true;
+    }
+    workingDir = resolveNativeGatewayWorkingDirectory(workingDirRoot, requestedWorkingDir);
+    if (!workingDir) {
+      fail(400, 'bad_request', 'workingDir must be an existing directory inside the connector workingDirRoot');
+      return true;
+    }
+  }
 
   // ── Inbound idempotency (duplicate-delivery suppression) ──
   // Ordering matters in three ways:
@@ -948,9 +973,10 @@ async function handleWebhookRouteImpl(
     try {
       // Only the verified path can select the person. Event bytes keep the
       // ordinary external-event envelope even for a user-bound turn.
+      const webhookWorkingDir = workingDir !== undefined;
       const result = deps.peerRouter && !durableKey
-        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, logContext: auditMeta() })
-        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent);
+        ? await deps.peerRouter.dispatch({ request: trigger, allowOwnerActor: false, webhookUser, connectorAgent, webhookWorkingDir, logContext: auditMeta() })
+        : await dispatchTriggerRequest(trigger, deps, auditMeta(), webhookUser, connectorAgent, webhookWorkingDir);
       if (idempotency.kind === 'first' && settleIdempotency) {
         guard.release = undefined;
         await settleIdempotency(
@@ -1046,7 +1072,7 @@ async function handleWebhookRouteImpl(
       ...(connector.promptEnvelope.instruction ? { instruction: connector.promptEnvelope.instruction } : {}),
       ...payloadTrustFields(connector),
       ...(presentation ? { presentation } : {}),
-      options: { ...responseOptions, ...(durableKey ? { idempotencyKey: durableKey } : {}) },
+      options: { ...responseOptions, ...(durableKey ? { idempotencyKey: durableKey } : {}), ...(workingDir ? { workingDir } : {}) },
     };
 
     const result = await dispatchWithIdempotency(trigger);
@@ -1205,6 +1231,7 @@ async function handleWebhookRouteImpl(
         ...(dedupKey ? { dedupKey } : {}),
         ...responseOptions,
         ...(connector.suppressFinalOutput ? { suppressFinalOutput: true } : {}),
+        ...(workingDir ? { workingDir } : {}),
       },
     };
 
@@ -1260,6 +1287,7 @@ async function handleWebhookRouteImpl(
     options: {
       ...responseOptions,
       ...(connector.suppressFinalOutput ? { suppressFinalOutput: true } : {}),
+      ...(workingDir ? { workingDir } : {}),
     },
   };
 

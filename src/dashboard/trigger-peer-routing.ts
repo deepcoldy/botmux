@@ -38,6 +38,7 @@ export interface TriggerPeerRouterDeps {
     logContext?: TriggerDispatchLogContext,
     webhookUser?: VerifiedWebhookUser,
     connectorAgent?: ConnectorAgent,
+    webhookWorkingDir?: boolean,
   ) => Promise<{ status: number; body: TriggerResponse }>;
   snapshotCacheTtlMs?: number;
   maxForwardAttempts?: number;
@@ -52,6 +53,8 @@ export interface TriggerPeerDispatchInput {
   logContext?: TriggerDispatchLogContext;
   webhookUser?: VerifiedWebhookUser;
   connectorAgent?: ConnectorAgent;
+  /** `request.options.workingDir` was resolved inside the connector's root. */
+  webhookWorkingDir?: boolean;
   signal?: AbortSignal;
 }
 
@@ -168,6 +171,7 @@ export function createTriggerPeerRouter(deps: TriggerPeerRouterDeps): TriggerPee
       input.logContext,
       input.webhookUser,
       input.connectorAgent,
+      input.webhookWorkingDir,
     );
     return {
       status: local.status,

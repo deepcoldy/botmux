@@ -613,7 +613,7 @@ import {
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
 } from './trigger-session.js';
-import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
+import { validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
   readHeadlessSession,
@@ -13397,6 +13397,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
+  const webhookWorkingDir = isTrustedHostIpcRequest(req) && req.headers[WEBHOOK_WORKING_DIR_HEADER] === '1';
   let webhookChatScope: string[] | undefined;
   if (webhookUser && req.headers[webhookChatScopeHeader] !== undefined) {
     try {
@@ -13448,7 +13449,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   // Host-only fields live on a distinct route so mixed-version fleets fail
   // closed in BOTH directions: an old daemon returns 404 for /api/trigger/host,
   // while an old Dashboard forwarding to this ordinary route gets 403 here.
-  if (valid.request.options?.workingDir !== undefined && !hostFieldsEndpoint) {
+  if (valid.request.options?.workingDir !== undefined && !hostFieldsEndpoint && !webhookWorkingDir) {
     return jsonRes(res, 403, { ok: false, errorCode: 'working_dir_not_allowed' });
   }
   if (valid.request.runAs !== undefined && !hostFieldsEndpoint) {
@@ -13490,6 +13491,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       verifiedUserWebhook: webhookUser,
       webhookChatScope,
       connectorAgent,
+      webhookWorkingDir,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => webhookUser && webhookChatScope !== undefined

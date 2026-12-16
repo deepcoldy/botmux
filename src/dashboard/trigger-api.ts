@@ -5,7 +5,7 @@ import type { ConnectorAgent } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
-import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest } from '../services/trigger-types.js';
+import { hasTriggerHostOption, hasTriggerIdentityClaim, validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER } from '../services/trigger-types.js';
 import {
   appendTriggerLog,
   type TriggerLogRequest,
@@ -116,6 +116,7 @@ export async function dispatchTriggerRequest(
   logContext?: TriggerDispatchLogContext,
   webhookUser?: VerifiedWebhookUser,
   connectorAgent?: ConnectorAgent,
+  webhookWorkingDir = false,
 ): Promise<{ status: number; body: TriggerResponse }> {
   // Both turn and workflow are proxied by botId to the owning daemon. Requests
   // carrying host-only fields use /api/trigger/host, and requests carrying
@@ -148,6 +149,7 @@ export async function dispatchTriggerRequest(
         'content-type': 'application/json',
         ...(webhookUser?.chatScope !== undefined ? { [webhookChatScopeHeader]: JSON.stringify(webhookUser.chatScope) } : {}),
         ...(webhookUser?.credentialProof ? { [webhookCredentialProofHeader]: webhookUser.credentialProof } : {}),
+        ...(webhookWorkingDir ? { [WEBHOOK_WORKING_DIR_HEADER]: '1' } : {}),
       },
       // Connector configuration travels outside the public request and its durable retry hash.
       body: JSON.stringify(connectorAgent ? { trigger, agent: connectorAgent } : trigger),
