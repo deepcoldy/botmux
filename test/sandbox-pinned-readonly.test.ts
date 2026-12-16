@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveSandboxPinnedReadonlyDirectory } from '../src/adapters/backend/sandbox.js';
 import { compileToBwrap, type FsPolicy } from '../src/adapters/cli/fs-policy.js';
+
+const dirStats = (dev: bigint, ino: bigint): BigIntStats => ({ isDirectory: () => true, dev, ino } as unknown as BigIntStats);
 
 describe('pinned read-only directory identity', () => {
   it('captures exact bigint dev/inode identity and returns the canonical path without another realpath', () => {
@@ -26,6 +28,31 @@ describe('pinned read-only directory identity', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('rejects when realpath/stat resolves to a different identity (canonicalization window)', () => {
+    // lstat sees the original directory (dev 1 / ino 100); between lstat and
+    // realpath the leaf is swapped for another real directory (ino 200).
+    expect(() => resolveSandboxPinnedReadonlyDirectory('/srv/plugins', {
+      lstat: () => dirStats(1n, 100n),
+      realpath: () => '/srv/plugins',
+      stat: () => dirStats(1n, 200n),
+    })).toThrow(/changed during canonicalization/);
+    // A device change is equally rejected.
+    expect(() => resolveSandboxPinnedReadonlyDirectory('/srv/plugins', {
+      lstat: () => dirStats(1n, 100n),
+      realpath: () => '/data00/plugins',
+      stat: () => dirStats(2n, 100n),
+    })).toThrow(/changed during canonicalization/);
+  });
+
+  it('accepts the injected sequence when lstat and post-realpath identity match', () => {
+    const pin = resolveSandboxPinnedReadonlyDirectory('/srv/plugins', {
+      lstat: () => dirStats(1n, 100n),
+      realpath: () => '/data00/srv/plugins',
+      stat: () => dirStats(1n, 100n),
+    });
+    expect(pin).toEqual({ path: '/data00/srv/plugins', device: '1', inode: '100' });
   });
 
   it('compiles only the matching readOnly rule as ro-bind-fd and refuses writable or projected ambiguity', () => {

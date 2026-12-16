@@ -1244,6 +1244,24 @@ export function isolationPanePolicyDigestSet(input: IsolationPanePolicyInput): {
   return { current, additional: [] };
 }
 
+/** Build the digest fields passed to `isolatedPaneReattachSafe` for a policy-ON
+ * origin channel. `policyDigest` is this generation's current digest;
+ * `additionalPolicyDigests` carries exact historical values accepted only for
+ * the one compatible scratch generation (#5410). Keeping this as one pure seam
+ * makes the worker handoff testable without spawning spawnCliBody. */
+export function isolationReattachPolicyDigestFields(input: {
+  policyDigest: string | undefined;
+  digestSet?: { current: string; additional: readonly string[] };
+}): { policyDigest?: string; additionalPolicyDigests?: readonly string[] } {
+  if (input.policyDigest === undefined) return {};
+  return {
+    policyDigest: input.policyDigest,
+    ...(input.digestSet && input.digestSet.additional.length > 0
+      ? { additionalPolicyDigests: input.digestSet.additional }
+      : {}),
+  };
+}
+
 export function isolationPaneMarkerContent(
   bootId: string,
   capabilities: readonly IsolationCapability[],

@@ -9,6 +9,7 @@ import {
   linuxIsolationDetected,
   linuxIsolationLaunch,
   linuxIsolationLaunchViaArgsFile,
+  pinnedLauncherRequiresFd5,
 } from '../src/core/linux-isolation.js';
 import { prepareCredentialOnlySandbox } from '../src/adapters/backend/sandbox.js';
 import { tsEvalArgs, tsRunnerPrefix } from './helpers/ts-runner.js';
@@ -178,6 +179,17 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
       file?.cleanup();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('recognizes which bwrap argv consumes descriptor 5 for the mount helper', () => {
+    // tmux/hc args-file form.
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--args', '5', '--', 'bwrap'])).toBe(true);
+    // network policy stacks a second seccomp filter on fd 5.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '3', '--add-seccomp-fd', '5', '--', 'bwrap'])).toBe(true);
+    // Ordinary inline pin only uses fd 3 for seccomp; fd 5 is unused.
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--ro-bind-fd', '6', '/x', '/x', '--', 'true'])).toBe(false);
+    // A value other than 5 does not reserve fd 5.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '7', '--', 'bwrap'])).toBe(false);
   });
 
   it('creates the args file with mode 0600 even under a restrictive process umask', () => {

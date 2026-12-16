@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, constants as fsConstants, fstatSync, openSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { isStandaloneBinary } from './core/self-spawn.js';
+import { pinnedLauncherRequiresFd5 } from './core/linux-isolation.js';
 
 /** Final non-blocking directory open for the fd-backed bwrap launcher.
  * The surrounding shell still owns the seccomp/args-file descriptors; this
@@ -31,13 +32,16 @@ try {
     || identity.ino.toString() !== expectedInode) {
     fail('directory identity changed before bwrap exec');
   }
-  const usesArgsFile = commandArgs.some((arg, index) => arg === '--args' && commandArgs[index + 1] === '5');
+  const requiresFd5 = pinnedLauncherRequiresFd5(commandArgs);
   child = spawn(command, commandArgs, {
     env: process.env,
-    // 3 = seccomp filter pipe, 5 = optional args file. fd 0 already carries
-    // original stdin; do NOT copy helper fd 4 (the runtime's eventpoll).
-    // Reserve 4/5 in inline mode so the pinned directory is ALWAYS child fd 6.
-    stdio: [0, 1, 2, 3, 'ignore', usesArgsFile ? 5 : 'ignore', directoryFd],
+    // 3 = the botmux isolation seccomp pipe. fd 5 is the args file (--args 5)
+    // or the stacked network seccomp filter (--add-seccomp-fd 5); preserve it
+    // in either role. fd 0 already carries original stdin; do NOT copy helper
+    // fd 4 (the runtime's eventpoll) — replace it with /dev/null. Inline mode
+    // leaves fd 5 unused, so it too becomes /dev/null. The pinned directory is
+    // always installed as child fd 6.
+    stdio: [0, 1, 2, 3, 'ignore', requiresFd5 ? 5 : 'ignore', directoryFd],
   });
 } catch (error) {
   try { closeSync(directoryFd); } catch { /* preserve the launch error */ }

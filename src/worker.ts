@@ -181,6 +181,7 @@ import {
   resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
   isolationPanePolicyDigestSet,
+  isolationReattachPolicyDigestFields,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
 import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
@@ -48207,7 +48208,6 @@ async function spawnCliBody(
         }))
     : undefined;
   const darwinIsolationPolicyDigest = darwinIsolationPolicyDigestSet?.current;
-  const darwinIsolationAdditionalPolicyDigests = darwinIsolationPolicyDigestSet?.additional ?? [];
   const managedOriginChannelRequired = willReadIsolate
     || credentialOnlySeatbelt
     || credentialOnlyBwrap
@@ -48842,10 +48842,10 @@ async function spawnCliBody(
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
           requireOriginChannel: true,
-          policyDigest: managedOriginChannelPolicyDigest,
-          ...(darwinIsolationAdditionalPolicyDigests.length > 0
-            ? { additionalPolicyDigests: darwinIsolationAdditionalPolicyDigests }
-            : {}),
+          ...isolationReattachPolicyDigestFields({
+            policyDigest: managedOriginChannelPolicyDigest,
+            digestSet: darwinIsolationPolicyDigestSet,
+          }),
         } : {}),
       });
     // Every Linux bwrap pane (oncall / scratch file sandbox, credential-only)

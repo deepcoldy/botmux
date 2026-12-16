@@ -588,16 +588,30 @@ export interface SandboxPinnedReadonlyDirectory {
   inode: string;
 }
 
+/** Injectable filesystem sequence for the canonicalization identity check, so
+ * the lstat→realpath→stat replacement window is testable without a real race. */
+export interface PinnedDirectoryFsDeps {
+  lstat?: typeof lstatSync;
+  realpath?: typeof realpathSync;
+  stat?: typeof statSync;
+}
+
 /** Validate a real directory and prove realpath still names the same object.
  * Linux subsequently reopens this identity in the final launch helper with
  * O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and mounts the resulting fd, so a replacement at any later check→exec boundary fails.
  * Darwin uses the returned canonical path directly (avoiding another realpath),
  * but Seatbelt has no fd equivalent: replacement after this check remains a
  * documented same-user-writer boundary. */
-export function resolveSandboxPinnedReadonlyDirectory(path: string): SandboxPinnedReadonlyDirectory | undefined {
+export function resolveSandboxPinnedReadonlyDirectory(
+  path: string,
+  deps: PinnedDirectoryFsDeps = {},
+): SandboxPinnedReadonlyDirectory | undefined {
+  const lstat = deps.lstat ?? lstatSync;
+  const realpath = deps.realpath ?? realpathSync;
+  const stat = deps.stat ?? statSync;
   let expected: import('node:fs').BigIntStats;
   try {
-    expected = lstatSync(path, { bigint: true });
+    expected = lstat(path, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
@@ -605,8 +619,8 @@ export function resolveSandboxPinnedReadonlyDirectory(path: string): SandboxPinn
   if (!expected.isDirectory()) {
     throw new Error(`[file-sandbox] pinned read-only path is not a real directory: ${path}`);
   }
-  const canonicalPath = realpathSync(path);
-  const observed = statSync(canonicalPath, { bigint: true });
+  const canonicalPath = realpath(path);
+  const observed = stat(canonicalPath, { bigint: true });
   if (!observed.isDirectory() || observed.dev !== expected.dev || observed.ino !== expected.ino) {
     throw new Error(`[file-sandbox] pinned read-only directory changed during canonicalization: ${path}`);
   }

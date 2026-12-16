@@ -160,6 +160,18 @@ function assertPinnedDirectory(pin: LinuxPinnedDirectory): void {
   }
 }
 
+/** Whether the final bwrap argv reads its input from descriptor 5. Two
+ * mutually exclusive production shapes use fd 5: the tmux/hc args file
+ * (`--args 5`) and the network-policy stacked seccomp filter
+ * (`--add-seccomp-fd 5`, fed by sandbox-network-runner). The mount launcher
+ * must preserve parent fd 5 in both; otherwise the network filter is replaced
+ * by /dev/null and bwrap fails with "Can't read seccomp data". */
+export function pinnedLauncherRequiresFd5(commandArgs: readonly string[]): boolean {
+  return commandArgs.some((arg, index) =>
+    (arg === '--args' || arg === '--add-seccomp-fd' || arg === '--seccomp')
+    && commandArgs[index + 1] === '5');
+}
+
 function pinnedLauncherPrefix(opts: LinuxIsolationLaunchOptions | undefined): string[] {
   const launcher = opts?.pinnedLauncher;
   if (!launcher?.command.startsWith('/') || launcher.args.length !== 1) {

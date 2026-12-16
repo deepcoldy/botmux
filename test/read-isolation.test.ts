@@ -24,6 +24,7 @@ import {
   ISOLATION_PANE_MARKER_VERSION,
   isolationPanePolicyDigest,
   isolationPanePolicyDigestSet,
+  isolationReattachPolicyDigestFields,
   botHomePath,
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
@@ -747,6 +748,44 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
         ...base, appliedIsolationCapabilities: CAPS_ON,
         isolationMarkerPresent: true, isolationMarkerReattachSafe: released5410ScratchSafe,
       }), `${cliId} #5410 scratch migration`).toEqual({ action: 'reattach' });
+    }
+  });
+
+  it('hands the scratch #5410 alias through the reattach digest fields and omits it for oncall', () => {
+    for (const cliId of ['traex', 'coco']) {
+      const scratchSet = isolationPanePolicyDigestSet({
+        readIsolation: true, writeSandbox: true, scratchSandbox: true, cliId,
+      });
+      const scratchFields = isolationReattachPolicyDigestFields({
+        policyDigest: scratchSet.current, digestSet: scratchSet,
+      });
+      expect(scratchFields.policyDigest).toBe(scratchSet.current);
+      expect(scratchFields.additionalPolicyDigests).toEqual(scratchSet.additional);
+      expect(scratchFields.additionalPolicyDigests).toHaveLength(1);
+
+      // The fields the worker spreads are exactly what the real gate consumes.
+      const marker5410 = JSON.stringify({
+        version: 27, bootId: `alias-wiring-${cliId}`, capabilities: [...CAPS_ON],
+        state: 'committed', originChannelId: G1,
+        readIsolation: true, writeSandbox: true,
+        policyDigest: scratchSet.additional[0],
+      });
+      expect(isolatedPaneReattachSafe(marker5410, {
+        requiredCapabilities: CAPS_ON, exactCapabilities: true,
+        readIsolation: true, writeSandbox: true, requireOriginChannel: true,
+        ...scratchFields,
+      }), `${cliId} scratch alias reaches gate`).toBe(true);
+
+      // Oncall has no historical alias: the key must be absent so an old
+      // contract digest is never accepted on the oncall path.
+      const oncallSet = isolationPanePolicyDigestSet({
+        readIsolation: true, writeSandbox: true, scratchSandbox: false, cliId,
+      });
+      const oncallFields = isolationReattachPolicyDigestFields({
+        policyDigest: oncallSet.current, digestSet: oncallSet,
+      });
+      expect(oncallFields.additionalPolicyDigests).toBeUndefined();
+      expect('additionalPolicyDigests' in oncallFields).toBe(false);
     }
   });
 

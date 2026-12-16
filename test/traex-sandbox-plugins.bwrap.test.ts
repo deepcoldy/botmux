@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
@@ -20,10 +20,20 @@ const bwrapUsable = process.platform === 'linux'
     ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
     '--unshare-user', '--unshare-pid', '/bin/true',
   ], { stdio: 'ignore' }).status === 0;
+// The TOCTOU rejection guarantees only hold on a bwrap that supports
+// --ro-bind-fd. On older bwrap the production code intentionally degrades to an
+// ordinary path bind (covered by the dedicated fallback test below).
+const fdPinUsable = bwrapUsable && systemBwrap.bwrapSupportsRoBindFd(hostBwrap());
+const hasNetworkToolchain = process.platform === 'linux'
+  && ['slirp4netns', 'nft', 'ip', 'unshare'].every(bin =>
+    spawnSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' }).status === 0);
 const d = bwrapUsable ? describe : describe.skip;
+const fdIt = fdPinUsable ? it : it.skip;
+const fdItEach = fdPinUsable ? it.each([false, true]) : it.skip.each([false, true]);
+const netIt = hasNetworkToolchain ? it : it.skip;
 
 d('TRAE plugin cache mount identity (real bubblewrap)', () => {
-  it.each([false, true])('rejects replacement after policy generation and still mounts the original directory (argsFile=%s)', useBwrapArgsFile => {
+  fdItEach('rejects replacement after policy generation and still mounts the original directory (argsFile=%s)', useBwrapArgsFile => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-pin-')));
     const home = join(root, 'home');
     const traeHome = join(home, '.trae');
@@ -127,7 +137,7 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
   // A replacement that is itself a REAL directory passes those flags, so the
   // helper's fstat dev/inode re-check is the only layer that stops it. This
   // case must go red if that identity comparison is neutered.
-  it('rejects a real-directory replacement whose identity changed before exec', () => {
+  fdIt('rejects a real-directory replacement whose identity changed before exec', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-realdir-')));
     const home = join(root, 'home');
     const traeHome = join(home, '.trae');
@@ -252,4 +262,102 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  // The mount helper must forward parent fd 5 when bwrap reads a stacked
+  // seccomp filter from it (network policy) or an args file. A plain argv
+  // assertion cannot catch the descriptor being replaced by /dev/null, so this
+  // drives the real built helper with a pipe on fd 5.
+  it('forwards descriptor 5 to bwrap for --add-seccomp-fd 5', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-fd5-')));
+    const dir = join(root, 'plugins');
+    mkdirSync(dir, { recursive: true });
+    const identity = lstatSync(dir, { bigint: true });
+    const helper = join(process.cwd(), 'dist', 'sandbox-mount-launcher.js');
+    const marker = 'fd5-seccomp-marker';
+    const script = 'read -r line <&5; printf "%s" "$line"';
+    const child = spawn(process.execPath, [
+      helper, dir, identity.dev.toString(), identity.ino.toString(),
+      '/bin/sh', '-c', script, 'sh', '--add-seccomp-fd', '5',
+    ], { stdio: ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    const fd5 = child.stdio[5] as unknown as { write: (s: string) => void; end: () => void } | null;
+    fd5?.write(`${marker}\n`);
+    fd5?.end();
+    let code: number | null = null;
+    try {
+      code = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } resolve(null); }, 15_000);
+        child.once('error', error => { clearTimeout(timer); reject(error); });
+        child.once('exit', exitCode => { clearTimeout(timer); resolve(exitCode); });
+      });
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe(marker);
+  }, 20_000);
+
+  // End-to-end descriptor regression for network policy + fd pin. The network
+  // runner feeds its second seccomp filter on fd 5; before the helper forwarded
+  // it this combination exited 1 with "Can't read seccomp data: Bad file
+  // descriptor". Skipped where the network toolchain/namespaces are unavailable.
+  netIt('boots the pinned plugin mount together with the real network policy', async () => {
+    // The network runner resolves its own entry relative to the sandbox module
+    // URL; against src/ under Node that maps to a nonexistent src/*.js, so (like
+    // sandbox-network-linux.test.ts) exercise the built entry for this real launch.
+    const { prepareDirectSandbox: prepareDistSandbox } = await import('../dist/adapters/backend/sandbox.js');
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-netpin-')));
+    const home = join(root, 'home');
+    const traeHome = join(home, '.trae');
+    const plugins = join(traeHome, 'plugins');
+    const project = join(root, 'project');
+    const dataDir = join(root, 'data');
+    mkdirSync(plugins, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(plugins, 'cache.txt'), 'network-pinned-cache\n');
+    const previousTraeHome = process.env.TRAE_HOME;
+    process.env.TRAE_HOME = traeHome;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let launch: any = null;
+    try {
+      const adapter = createTraexAdapter('/bin/true');
+      const env = { ...process.env, TRAE_HOME: traeHome };
+      const pinnedPath = adapter.sandboxPinnedReadonlyPath?.(env)!;
+      const identity = lstatSync(pinnedPath, { bigint: true });
+      const pin = { path: realpathSync(pinnedPath), device: identity.dev.toString(), inode: identity.ino.toString() };
+      const readonlyRoots = [
+        ...(adapter.sandboxReadonlyPaths?.(env) ?? []),
+        pinnedPath,
+      ].filter(p => existsSync(p)).map(p => realpathSync(p));
+      const policy = buildFsPolicy({
+        platform: 'linux', homeDir: home,
+        botmuxHome: join(home, '.botmux'), sessionDataDir: dataDir,
+        sessionId: 'trae-plugin-netpin', workingDir: project,
+        currentAppId: 'cli_trae', botHome: join(home, '.botmux/bots/cli_trae'),
+        redirectedCliData: true, execPaths: [], authPaths: [],
+        readonlyRoots, net: true, writeRegexes: [],
+      });
+      policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
+      launch = prepareDistSandbox({
+        sessionId: 'trae-plugin-netpin', dataDir, policy, chdir: project, home,
+        cliBin: '/bin/sh', cliArgs: ['-c', `cat ${JSON.stringify(join(plugins, 'cache.txt'))}`],
+        effectivePath: process.env.PATH,
+        networkPolicy: { version: 1, public: { mode: 'allow' }, private: { mode: 'allow' } },
+        pinnedReadOnlyDirectory: pin,
+      });
+      expect(launch).not.toBeNull();
+      const result = spawnSync(launch!.bin, launch!.args, { encoding: 'utf8', timeout: 60_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe('network-pinned-cache\n');
+    } finally {
+      try { launch?.cleanup(); } catch { /* best effort */ }
+      if (previousTraeHome === undefined) delete process.env.TRAE_HOME;
+      else process.env.TRAE_HOME = previousTraeHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000);
 });
