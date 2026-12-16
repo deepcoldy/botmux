@@ -11,8 +11,27 @@ describe('ByteCloud broker wire validation', () => {
       exitCode: 77, errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed',
       upstream: { httpStatus: 200, businessCode: 'RESOURCE_FORBIDDEN', logId: 'upstream-request-123' } };
     expect(protocol.parseBytedcliExecResponse(JSON.stringify(failed))).toEqual(failed);
+    // Dotted provider codes are legitimate; only JWT-shaped tokens are rejected.
+    expect(protocol.parseBytedcliUpstreamDiagnostics({ businessCode: 'Invalid.Parameter' }))
+      .toEqual({ businessCode: 'Invalid.Parameter' });
+    // Prefix-glued / empty-segment / whitespace-header JWS and other token shapes.
+    const jwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+    const whitespaceHeader = Buffer.from(' {"alg":"none"}').toString('base64url');
+    for (const businessCode of [
+      `ERR_${jwtHeader}.eyJzdWIiOiJ4In0.c2ln`,
+      `ERR_${jwtHeader}..c2ln`,
+      `ERR_${whitespaceHeader}.eyJzdWIiOiJ4In0.sig`,
+      'ERR_ghp_12345678',
+      'xoxb-123456789012-abcdefghij',
+    ]) {
+      expect(() => protocol.parseBytedcliUpstreamDiagnostics({ businessCode })).toThrow();
+    }
     for (const upstream of [{ httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '200' }, { businessCode: 'x'.repeat(129) },
-      { businessCode: 'Bearer secret' }, { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
+      { businessCode: 'Bearer secret' }, { businessCode: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdef' },
+      { businessCode: `ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln` },
+      { businessCode: 'prefix-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
+      { logId: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.sig' },
+      { logId: 'https://unsafe.invalid' }, { logId: 'bad\nheader' },
       { httpStatus: 200, message: 'secret' }, { httpStatus: 200, headers: { cookie: 'secret' } }]) {
       expect(() => protocol.parseBytedcliExecResponse({ ...failed, upstream })).toThrow();
     }

@@ -6,13 +6,15 @@
  * methods forward to the modules under ./bridge/, which run with `this` bound to the
  * bridge. ./bridge/types.ts holds the transport / core ports and the state shape.
  */
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { AsyncSerialQueue } from '../../../utils/async-serial-queue.js';
 import type { TerminalMintClient } from './bridge/terminal-mint.js';
 import type { requestNativePeer, NativePeerRequest } from './native-peers.js';
 import type { WecomPeerOperation } from '../config/peer-trust.js';
 import type { WecomRepository } from './native-repos.js';
-import { emptyNativeCoreState } from './native-core.js';
+import { emptyNativeCoreState, nativeCanApprove } from './native-core.js';
+import { WECOM_ONBOARDING_TIPS } from './presentation.js';
 import { wecomRouteForMessage } from '../config/session-mode.js';
 import type { TriggerResponse } from '../../../services/trigger-types.js';
 import { WecomReminderController } from './reminders.js';
@@ -119,6 +121,7 @@ export class WecomBridge {
   readonly stopCancelledMentions = new Set<string>();
   poisoned = false;
   halted = false;
+  private onboardingTipsAttempted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
   readonly serial = new AsyncSerialQueue();
   /** A failed CLI-ask dispatch was logged and no tick has dispatched asks cleanly since (set in bridge/running-turn.ts, reset in bridge/tick.ts). Memory only. */
@@ -226,7 +229,7 @@ export class WecomBridge {
           return {};
         }
       },
-      allowed: user => this.allowed(user),
+      allowed: (user, task) => access.allowed.call(this, user, task.message),
       current: task => {
         try {
           return !!task.sessionId
@@ -322,6 +325,19 @@ export class WecomBridge {
 
   halt(): void {
     this.halted = true;
+  }
+
+  /** The signed request can confirm the paired owner, never pick a chat or supply content. */
+  async sendOnboardingTips(ownerHash: string): Promise<boolean> {
+    if (this.onboardingTipsAttempted || this.halted || this.poisoned) return false;
+    const policy = this.policy();
+    const [owner] = policy.allowedUsers;
+    if (policy.allowedUsers.length !== 1 || !owner || owner === '*' || !nativeCanApprove(policy, owner)
+      || createHash('sha256').update(owner).digest('hex') !== ownerHash) return false;
+    // An ACK can be lost after delivery. Claim the one attempt before sending.
+    this.onboardingTipsAttempted = true;
+    await this.options.transport.send(owner, WECOM_ONBOARDING_TIPS);
+    return true;
   }
 
   // Shared by the ./bridge/ modules through `this`; not used outside the gateway bridge.

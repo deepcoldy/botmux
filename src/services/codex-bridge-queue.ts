@@ -2318,8 +2318,13 @@ export function pruneExpiredPreStartHeadsAndEmit(
 ): CodexPendingTurn[] {
   const dropped = queue.pruneExpiredPreStartHeads(nowMs);
   if (dropped.length > 0) {
-    onDropped?.(dropped);
-    emitReady();
+    try {
+      onDropped?.(dropped);
+    } finally {
+      // Notification/terminal callbacks are fallible IPC producers too. Their
+      // failure must not strand a replayed successor that is already ready.
+      emitReady();
+    }
   }
   return dropped;
 }

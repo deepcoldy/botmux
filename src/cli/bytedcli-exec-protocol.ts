@@ -2,6 +2,7 @@
  * peer, actor, operation effect and executable are exclusively host derived. */
 import {parseBytedcliCommandDeclaration,type BytedcliCustomCommandRule} from '../core/bytedcli-command-declaration.js';
 import {bytedcliPolicyArray} from '../core/bytedcli-command-path.js';
+import {containsCredentialMaterial} from '../core/credential-shapes.js';
 export const BYTEDCLI_EXEC_SCHEMA = 'botmux.bytedcli-exec.v1' as const;
 export const BYTEDCLI_EXEC_ROUTE = '/api/bytedcli-exec' as const;
 export const BYTEDCLI_EXEC_LIMITS = Object.freeze({
@@ -88,8 +89,11 @@ export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstream
     || (rec.httpStatus as number) > 599)) fail('upstream HTTP status');
   const businessCode = rec.businessCode === undefined ? undefined
     : text(rec.businessCode, 'upstream business code', /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/);
-  if (businessCode && /^eyJ[A-Za-z0-9_-]*\./.test(businessCode)) fail('upstream business code');
+  // Anywhere in the field: a prefixed/empty-segment JWT or known token shape
+  // must never reach the wire or the durable audit.
+  if (businessCode && containsCredentialMaterial(businessCode)) fail('upstream business code');
   const logId = rec.logId === undefined ? undefined : text(rec.logId, 'upstream logId', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+  if (logId && containsCredentialMaterial(logId)) fail('upstream logId');
   return Object.freeze({ ...(rec.httpStatus !== undefined ? { httpStatus: rec.httpStatus as number } : {}),
     ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}) });
 }

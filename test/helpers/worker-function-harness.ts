@@ -34,7 +34,8 @@ import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
 import { automaticScheduledInputTask, coalesceAutomaticScheduledInputs, heldBotInputAllowsTypeAhead, isHeldBotInput, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
-import { removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
+import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
+import { isUnsentInputReplayable, removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -54,6 +55,7 @@ import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursor
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
+import { GOAL_ENV } from '../../src/workflows/v3/contract.js';
 import { AntigravityNativeQuotaLog, currentAntigravityNativeQuota } from '../../src/services/antigravity-native-quota.js';
 import { createAntigravityQuotaStateMachine } from '../../src/services/antigravity-quota-state.js';
 import {
@@ -65,7 +67,12 @@ import {
   findCompletedAntigravityTurnIdsPaired,
 } from '../../src/services/antigravity-transcript.js';
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
-import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
+import {
+  antigravityDeferredPreservedFinalSuppressed,
+  antigravityPreviewSuppressedByFinalSend,
+  shouldDeferAntigravityPreservedFinal,
+  shouldEmitAntigravityBackgroundReply,
+} from '../../src/services/antigravity-background-reply.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
 import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
 import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.js';
@@ -361,6 +368,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'coalesceAutomaticScheduledInputs') return coalesceAutomaticScheduledInputs;
   if (key === 'parseScheduledTurnId') return parseScheduledTurnId;
   if (key === 'isCriticalInterruptKey') return isCriticalInterruptKey;
+  if (key === 'revalidateRestoredTaskContinuation') return revalidateRestoredTaskContinuation;
+  if (key === 'isUnsentInputReplayable') return isUnsentInputReplayable;
   if (key === 'removeTakenUnsentInputs') return removeTakenUnsentInputs;
   if (key === 'pendingMessages') return (scope.pendingMessages ??= []);
   if (key === 'pluginSkillCatalogWriteSequence' || key === 'deliveredPluginSkillCatalogWriteSequence') {
@@ -375,7 +384,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'scheduledInputReceipts') return (scope.scheduledInputReceipts ??= new Map());
   if (key === 'scheduledAdmissionWrites') return (scope.scheduledAdmissionWrites ??= new Set());
   if (key === 'stoppedScheduledAdmissionItems' || key === 'literalInvalidatedScheduledAdmissionItems' || key === 'discardedUnwrittenScheduledInputs') return (scope[key] ??= new WeakSet());
-  if (['coalescePendingScheduledInputs', 'discardUnwrittenScheduledInput', 'discardScheduledBacklogForStop', 'requestScheduledInputAdmission', 'requestScheduledWriteAdmission', 'runScheduledCliInputWrite', 'scheduledAdmissionIsCurrent', 'scheduledAdmissionCandidate', 'scheduledAdmissionWasStopped', 'scheduledAdmissionWasLiteralInvalidated', 'unsentInputJournalPath', 'cancelScheduledAdmissionRetry', 'scheduleScheduledAdmissionRetry', 'scheduledCliInputWriteHold', 'settleScheduledCliInputHold', 'restoreSuspendedHeldWrite', 'suspendHeldForLiteralWrite', 'invalidateHeldForLiteralWrite', 'heldScheduledWriteIsCurrent', 'retireScheduledTaskItem'].includes(String(key))) return loadWorkerFunction(String(key), scope);
+  if (['coalescePendingScheduledInputs', 'discardRestoredUnsentInput', 'discardUnwrittenScheduledInput', 'discardScheduledBacklogForStop', 'requestScheduledInputAdmission', 'requestScheduledWriteAdmission', 'runScheduledCliInputWrite', 'scheduledAdmissionIsCurrent', 'scheduledAdmissionCandidate', 'scheduledAdmissionWasStopped', 'scheduledAdmissionWasLiteralInvalidated', 'unsentInputJournalPath', 'cancelScheduledAdmissionRetry', 'scheduleScheduledAdmissionRetry', 'scheduledCliInputWriteHold', 'settleScheduledCliInputHold', 'restoreSuspendedHeldWrite', 'suspendHeldForLiteralWrite', 'invalidateHeldForLiteralWrite', 'heldScheduledWriteIsCurrent', 'retireScheduledTaskItem'].includes(String(key))) return loadWorkerFunction(String(key), scope);
   if (key === 'inFlightKeepaliveFingerprints') {
     return (scope.inFlightKeepaliveFingerprints ??= new Map<string, number>());
   }
@@ -397,6 +406,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // 遍历 atomcodeControlRequests；提取式 harness 的重启夹具不建模该 Map，给真实
   // 清理函数一个空 Map（no-op）。夹具显式注入时 scope 优先（resolve 首行 key in scope）。
   if (key === 'atomcodeControlRequests') return (scope.atomcodeControlRequests ??= new Map());
+  if (key === 'onlyloopsRunnerState') return (scope.onlyloopsRunnerState ??= {});
+  if (key === 'onlyloopsControlRequests') return (scope.onlyloopsControlRequests ??= new Map());
   if (key === 'deferredSessionReady') return (scope.deferredSessionReady ??= []);
   if (key === 'holdDeferredSessionReadyForAuthorization') return loadWorkerFunction(key, scope);
   if (key === 'settledAbsorbedTurnsByKey') return (scope.settledAbsorbedTurnsByKey ??= new Map());
@@ -566,7 +577,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   const resolve = (key: string | symbol): unknown => {
     if (key in scope) return scope[key as string];
     if (key === 'activeTurnAuthority') return scope.activeTurnAuthority ??= new ActiveTurnAuthority();
-    if (key === 'restoreStalePendingInterruptionPromotion') {
+    // Fixtures without a journal path use the worker's normal no-path guards.
+    if (key === 'bridgeTurnJournalFilePath') return () => undefined;
+    if (key === 'dropStructuredPendingTurn' || key === 'checkpointCodexAdoptRecovery'
+      || key === 'checkpointStructuredBridgeRecovery' || key === 'structuredBridgeJournalPath'
+      || key === 'codexAdoptJournalPath' || key === 'restoreStalePendingInterruptionPromotion') {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
@@ -600,6 +615,13 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     }
     if (key === 'randomUUID') return randomUUID;
     if (key === 'join') return join;
+    // workflowLarkBindingMode is a worker-module helper introduced alongside the
+    // v3 ephemeral lark identity; extracted spawnCliBody references it as a free
+    // identifier. Wire the real function (which honours the scope's
+    // isWorkflowWorker stub) plus its GOAL_ENV dependency so the Bun partition
+    // harnesses resolve it instead of throwing "not a function".
+    if (key === 'workflowLarkBindingMode') return loadWorkerFunction('workflowLarkBindingMode', scope);
+    if (key === 'GOAL_ENV') return GOAL_ENV;
     if (key === 'readBackgroundTranscriptChain') return readBackgroundTranscriptChain;
     if (key === 'writeBackgroundTranscriptChain') return writeBackgroundTranscriptChain;
     if (key === 'normalizeBackgroundTranscriptPath') return normalizeBackgroundTranscriptPath;
@@ -815,6 +837,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'resolveAntigravitySpawnStoreOptions') return resolveAntigravitySpawnStoreOptions;
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
+    if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
+    if (key === 'antigravityPreviewSuppressedByFinalSend') return antigravityPreviewSuppressedByFinalSend;
+    if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
@@ -904,7 +929,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'writePromptContext') return writePromptContext;
 
 
-    if (typeof key === 'string' && ['rpcTurnMayHaveBeenSubmitted', 'noteCancelledQueuedTurn', 'stopTraexLeaseHeartbeat', 'stopCodexRpcEngine', 'settledAbsorbedKey', 'rememberSettledAbsorbedTurn', 'currentTurnHasFinalMarker', 'currentTurnHasFinalEvidence', 'resetFinalTransitionRetryBackoff', 'scheduleFinalTransitionRetry', 'finalDeliverySettlementAuthorization', 'advanceQueuedTypeAheadTurnAfterFinal', 'syncSettledAbsorbedTurnsFromParsed', 'retireSkippedQueuedPrefix', 'mergeMarkerQueuedTurnIntoMemory', 'retireAntigravityBridgeTurn', 'rebindAntigravityBridgeTurn', 'warnPromptReadySkipped', 'cancelTurnTerminalReadyRecovery', 'recoverDeferredPromptReadyAtTurnTerminal', 'markPromptReadyFromBusyProbe', 'traexNativeStartupInputIsPending', 'traexNativeContinuationActive', 'holdStructuredStartLeasesWhileTraexNativeContinuation', 'isTraexTmuxViewportBackend', 'isTraexHcViewportBackend', 'isTraexNativeViewportBackend', 'currentTraexCliLifetimeNonce', 'currentTraexGridRevision', 'currentTraexControlWriteRevision', 'currentTraexInterruptGeneration', 'clearTraexStartupWebRecheck', 'currentWebResizedGridFor', 'syncHcPaneSizeFor', 'invalidateTraexNativeViewportEvidence', 'activeTraexNativeViewportEvidence', 'readTraexStartupViewportScreen', 'traexWebInputSettleStatus', 'traexNativeStartupScreenAdmitsPure', 'traexPromptReadyGateBlocks', 'probeAndPublishTraexNativeViewport', 'scheduleTraexNativeViewportRefreshIfNeeded', 'readinessTrackedInput', 'invalidatePromptReadinessEvidence', 'revokePromptReadiness', 'codexAppRuntimeTypeAheadReady', 'sessionEventMetadata', 'bindSessionObservation', 'bindSessionPhysicalObservation', 'bindSessionExecutionEvent', 'restoreCodexAppContractNativeSession', 'backgroundTranscriptChainFilePath', 'persistBackgroundTranscriptChain', 'latestClosedTranscriptOffset', 'prepareBackgroundTranscriptReplay', 'recordBackgroundTranscriptRotation', 'isClaudeFamilyCli', 'startupProgramStatusBlocksDelivery', 'spawnCliBody', 'deferSessionReadyUntilRuntimeAssigned', 'takeDeferredSessionReady', 'replayDeferredSessionReady', 'clearDeferredSessionReady', 'setCaptureIdentity', 'captureLaunchNoticeAttribution', 'cotEntryWellFormed', 'cotEntryWithoutSentinel', 'clearCodexAppInterruptTarget', 'failPendingAtomcodeControlRequests', 'publishAppliedReasoningSelection', 'publishNativeReasoningFooter', 'publishNativeReasoningObservation', 'notifyTraexCatalogEmpty', 'admitTraexCatalogModelBeforeInput', 'requeueUnsubmittedQueuedActivation', 'acknowledgeQueuedActivationToken', 'authorizeUnconfirmedQueuedActivationReplay', 'restoreMissingFinalNotices', 'durableArgvActivationRecheck', 'observeQueuedActivationReceipt', 'observeUnconfirmedQueuedActivation', 'scheduleSubmitFailureNotify', 'structuredBridgeIs', 'probeDurableArgvSubmission', 'evaluateSpawnArgvTurnStartGate', 'spawnArgvTurnStartEffectiveDeadlineMs', 'reconcileCodebuddyNativeResetAfterRawCommand', 'maybeFollowCodebuddySessionRotation', 'persistCliSessionId', 'notePluginSkillCatalogWrite', 'promoteDeliveredPluginSkillCatalog', 'flushPending', 'deferTurnInputCommitUntilSubmission', 'probeAuthoritativeQueuedActivationEvidence', 'structuredTurnHasFinalSendEvidence', 'observeAuthoritativeClaudeTurnStart', 'observeAuthoritativeStructuredTurnStart', 'noteAntigravityAuthoritativeSession', 'antigravityBridgeReceiptBindingIsAuthoritative', 'acknowledgeAuthoritativeAntigravityInputConsumed', 'acknowledgeNativeInputConsumed', 'claudeActivationTranscriptPathAllowed', 'prepareAntigravityAccountsCredentialMask', 'reconcileAntigravitySpawnAccount', 'confirmAntigravitySpawnAccount', 'currentAntigravityWrittenInput', 'resetAntigravityNativeQuotaLog', 'cancelAntigravityFoldedReconcilePending', 'baselineAntigravityFooterTasksForActiveTurn', 'reanchorAntigravityTurnBaseline', 'noteAntigravityFooterTaskObservation', 'antigravityFooterTaskEvidenceForActiveTurn', 'accountedAntigravityFooterDaemons', 'recordAntigravityTurnDaemonsOnBaseline', 'syncAntigravityBaselineTurnDaemons', 'hasAntigravityFoldedLiveHoldEvidence', 'armAntigravityFoldedBackgroundHold', 'retainAntigravityFoldedBackgroundHold', 'driveAntigravityFoldedBackgroundHold', 'armAntigravityFoldedReconcilePending', 'tryReconcilePendingAntigravityFoldedTurns', 'foldBackgroundUpdatesInitEnabled', 'foldBackgroundUpdatesEnabled', 'setFoldBackgroundUpdatesLive', 'resetFoldBackgroundUpdatesStateForInit', 'isSuppressedNonTerminalMonitorWake', 'sendTerminalTurnStarted', 'resolveMonitorWakeCotAnchor', 'computeBackgroundCotHold', 'observePendingMonitorWakeCotActivity', 'flushPendingMonitorWakeCotOnTextlessComplete', 'cotTextHead', 'cotOpenToolCallIds', 'cotCapEllipsisIsTerminal', 'completeCotToolResultsAfterCap', 'settleCappedThinkingTools', 'applyAuthoritativeAntigravitySessionId', 'shouldPreserveAntigravitySubmittedTurn', 'currentAntigravityObservedPid', 'resolveAcceptedCurrentAntigravitySessionId', 'antigravityNativeLogReceiptAuthority', 'armLocalPassthroughTurn', 'settlePendingLocalPassthroughTurns', 'stopRemoteRunnerTurn', 'currentClaudePtyStartEvidence', 'snapshotClaudePreStartForLocalPassthrough', 'localPassthroughClaudePreStartBlocksReady', 'clearLocalPassthroughClaudePreStart', 'armLocalPassthroughClaudePreStartTimer', 'heldBotVisibleTurnClosed', 'heldBotHeadAdmissible', 'antigravityFoldedForegroundIdle', 'redriveHeldBotInputAtTurnBoundary', ...TRAEX_QUESTION_FUNCTIONS, ...FAILED_TURN_REWIND_FUNCTIONS].includes(key)) {
+    if (typeof key === 'string' && ['rpcTurnMayHaveBeenSubmitted', 'noteCancelledQueuedTurn', 'stopTraexLeaseHeartbeat', 'stopCodexRpcEngine', 'failPendingOnlyLoopsControlRequests', 'settledAbsorbedKey', 'rememberSettledAbsorbedTurn', 'currentTurnHasFinalMarker', 'currentTurnHasFinalEvidence', 'resetFinalTransitionRetryBackoff', 'scheduleFinalTransitionRetry', 'finalDeliverySettlementAuthorization', 'advanceQueuedTypeAheadTurnAfterFinal', 'syncSettledAbsorbedTurnsFromParsed', 'retireSkippedQueuedPrefix', 'mergeMarkerQueuedTurnIntoMemory', 'retireAntigravityBridgeTurn', 'rebindAntigravityBridgeTurn', 'warnPromptReadySkipped', 'cancelTurnTerminalReadyRecovery', 'recoverDeferredPromptReadyAtTurnTerminal', 'markPromptReadyFromBusyProbe', 'traexNativeStartupInputIsPending', 'traexNativeContinuationActive', 'holdStructuredStartLeasesWhileTraexNativeContinuation', 'isTraexTmuxViewportBackend', 'isTraexHcViewportBackend', 'isTraexNativeViewportBackend', 'currentTraexCliLifetimeNonce', 'currentTraexGridRevision', 'currentTraexControlWriteRevision', 'currentTraexInterruptGeneration', 'clearTraexStartupWebRecheck', 'currentWebResizedGridFor', 'syncHcPaneSizeFor', 'invalidateTraexNativeViewportEvidence', 'activeTraexNativeViewportEvidence', 'readTraexStartupViewportScreen', 'traexWebInputSettleStatus', 'traexNativeStartupScreenAdmitsPure', 'traexPromptReadyGateBlocks', 'probeAndPublishTraexNativeViewport', 'scheduleTraexNativeViewportRefreshIfNeeded', 'readinessTrackedInput', 'invalidatePromptReadinessEvidence', 'revokePromptReadiness', 'codexAppRuntimeTypeAheadReady', 'sessionEventMetadata', 'bindSessionObservation', 'bindSessionPhysicalObservation', 'bindSessionExecutionEvent', 'restoreCodexAppContractNativeSession', 'backgroundTranscriptChainFilePath', 'persistBackgroundTranscriptChain', 'latestClosedTranscriptOffset', 'prepareBackgroundTranscriptReplay', 'recordBackgroundTranscriptRotation', 'isClaudeFamilyCli', 'startupProgramStatusBlocksDelivery', 'spawnCliBody', 'deferSessionReadyUntilRuntimeAssigned', 'takeDeferredSessionReady', 'replayDeferredSessionReady', 'clearDeferredSessionReady', 'setCaptureIdentity', 'captureLaunchNoticeAttribution', 'cotEntryWellFormed', 'cotEntryWithoutSentinel', 'clearCodexAppInterruptTarget', 'failPendingAtomcodeControlRequests', 'publishAppliedReasoningSelection', 'publishNativeReasoningFooter', 'publishNativeReasoningObservation', 'notifyTraexCatalogEmpty', 'admitTraexCatalogModelBeforeInput', 'requeueUnsubmittedQueuedActivation', 'acknowledgeQueuedActivationToken', 'authorizeUnconfirmedQueuedActivationReplay', 'restoreMissingFinalNotices', 'durableArgvActivationRecheck', 'observeQueuedActivationReceipt', 'observeUnconfirmedQueuedActivation', 'scheduleSubmitFailureNotify', 'structuredBridgeIs', 'probeDurableArgvSubmission', 'evaluateSpawnArgvTurnStartGate', 'spawnArgvTurnStartEffectiveDeadlineMs', 'reconcileCodebuddyNativeResetAfterRawCommand', 'maybeFollowCodebuddySessionRotation', 'persistCliSessionId', 'notePluginSkillCatalogWrite', 'promoteDeliveredPluginSkillCatalog', 'flushPending', 'deferTurnInputCommitUntilSubmission', 'probeAuthoritativeQueuedActivationEvidence', 'structuredTurnHasFinalSendEvidence', 'observeAuthoritativeClaudeTurnStart', 'observeAuthoritativeStructuredTurnStart', 'noteAntigravityAuthoritativeSession', 'antigravityBridgeReceiptBindingIsAuthoritative', 'acknowledgeAuthoritativeAntigravityInputConsumed', 'acknowledgeNativeInputConsumed', 'claudeActivationTranscriptPathAllowed', 'prepareAntigravityAccountsCredentialMask', 'reconcileAntigravitySpawnAccount', 'confirmAntigravitySpawnAccount', 'currentAntigravityWrittenInput', 'resetAntigravityNativeQuotaLog', 'cancelAntigravityFoldedReconcilePending', 'baselineAntigravityFooterTasksForActiveTurn', 'reanchorAntigravityTurnBaseline', 'noteAntigravityFooterTaskObservation', 'antigravityFooterTaskEvidenceForActiveTurn', 'accountedAntigravityFooterDaemons', 'recordAntigravityTurnDaemonsOnBaseline', 'syncAntigravityBaselineTurnDaemons', 'hasAntigravityFoldedLiveHoldEvidence', 'armAntigravityFoldedBackgroundHold', 'retainAntigravityFoldedBackgroundHold', 'driveAntigravityFoldedBackgroundHold', 'armAntigravityFoldedReconcilePending', 'tryReconcilePendingAntigravityFoldedTurns', 'foldBackgroundUpdatesInitEnabled', 'foldBackgroundUpdatesEnabled', 'setFoldBackgroundUpdatesLive', 'resetFoldBackgroundUpdatesStateForInit', 'isSuppressedNonTerminalMonitorWake', 'sendTerminalTurnStarted', 'resolveMonitorWakeCotAnchor', 'computeBackgroundCotHold', 'observePendingMonitorWakeCotActivity', 'flushPendingMonitorWakeCotOnTextlessComplete', 'cotTextHead', 'cotOpenToolCallIds', 'cotCapEllipsisIsTerminal', 'completeCotToolResultsAfterCap', 'settleCappedThinkingTools', 'applyAuthoritativeAntigravitySessionId', 'shouldPreserveAntigravitySubmittedTurn', 'currentAntigravityObservedPid', 'resolveAcceptedCurrentAntigravitySessionId', 'antigravityNativeLogReceiptAuthority', 'armLocalPassthroughTurn', 'settlePendingLocalPassthroughTurns', 'stopRemoteRunnerTurn', 'currentClaudePtyStartEvidence', 'snapshotClaudePreStartForLocalPassthrough', 'localPassthroughClaudePreStartBlocksReady', 'clearLocalPassthroughClaudePreStart', 'armLocalPassthroughClaudePreStartTimer', 'heldBotVisibleTurnClosed', 'heldBotHeadAdmissible', 'antigravityFoldedForegroundIdle', 'redriveHeldBotInputAtTurnBoundary', ...TRAEX_QUESTION_FUNCTIONS, ...FAILED_TURN_REWIND_FUNCTIONS].includes(key)) {
       if (!dependencies.has(key)) dependencies.set(key, loadWorkerFunction(key, scope));
       return dependencies.get(key);
     }
@@ -956,6 +981,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     if (key === 'reconcileAntigravityDaemonStateAfterAttach') return () => {};
     if (key === 'antigravityScheduledEntriesForAttach') return () => [];
       if (key === 'isDutyTurn') return isDutyTurn;
+      if (key === 'isCompactCommandContent') return isCompactCommandContent;
       if (key === 'privateTurnBlocksSuccessor') return loadWorkerFunction('privateTurnBlocksSuccessor', scope);
       if (key === 'updateSessionTurnNativeAnchor') return () => {};
       if (key === 'revokePromptReadiness') return loadWorkerFunction('revokePromptReadiness', scope);
@@ -983,6 +1009,8 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
     // AST-extracted handler cannot see worker.ts's static module import, so
     // resolve the real registry sync here (Bun worker init/recovery shards).
     if (key === 'syncClientAssertionApp') return syncClientAssertionApp;
+    if (key === 'workflowLarkBindingMode') return loadWorkerFunction('workflowLarkBindingMode', scope);
+    if (key === 'GOAL_ENV') return GOAL_ENV;
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

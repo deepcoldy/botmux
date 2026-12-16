@@ -34,9 +34,11 @@ describe('private durable broker audit', () => {
     await audit.append(result);
     expect(readCommittedBytedcliAudit(path)[0]).toMatchObject({ failureCode: 'upstream_failed', upstream: result.upstream });
     for (const upstream of [{ httpStatus: 200, message: 'private provider body' }, { httpStatus: 200, cookie: 'secret' },
-      { httpStatus: 200, logId: 'https://unsafe.invalid' }, { httpStatus: 200, businessCode: 'Bearer secret' }]) {
+      { httpStatus: 200, logId: 'https://unsafe.invalid' }, { httpStatus: 200, businessCode: 'Bearer secret' },
+      { httpStatus: 200, businessCode: 'ERR_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2ln' }]) {
       await expect(audit.append({ ...result, upstream })).rejects.toThrow();
     }
+    await expect(audit.append({ ...result, failureCode: 'arbitrary-secret' })).rejects.toThrow();
     expect(readCommittedBytedcliAudit(path)).toHaveLength(1);
   });
   it('persists Git branch and fixed commit metadata while refusing malformed or unrelated resource fields', async () => {

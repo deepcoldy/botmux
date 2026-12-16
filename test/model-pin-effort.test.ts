@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
-import { sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
+import { getDaemonStreamingCardUsageSnapshot, updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
   requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
 import { ModelPinBusyError } from '../src/core/model-pin.js';
@@ -146,6 +146,96 @@ it('#5289 re-asserts the saved level once after a thinking-null clears the worke
   // The re-assertion is one-shot: a steady-state capable model returns the
   // historical empty patch again (no wire-shape change).
   expect(latestPinEffortForRespawn(ds)).toEqual({});
+});
+
+it('refreshes OnlyLoops card choices from the official session catalogue and isolates worker generations', async () => {
+  const { ds } = fixture('onlyloops');
+  bot.customModelsOnly = true;
+  bot.customModels = [model, 'group/neon'];
+  const control = () => getDaemonStreamingCardUsageSnapshot(ds, 'onlyloops').reasoningControl?.onlyloops;
+  await vi.waitFor(() => expect(control()?.models).toEqual([model, 'group/neon']));
+  expect(control()?.currentModel).toBe(model);
+  ds.workerGeneration++;
+  bot.customModels = ['group/new'];
+  expect(control()?.models).toBeUndefined();
+  await vi.waitFor(() => expect(control()?.models).toEqual(['group/new']));
+});
+
+it('shows the effective OnlyLoops pin live and on cold resume while retaining the session fallback', () => {
+  const { ds } = fixture('onlyloops');
+  writeSessionModelPin(ds, { model, effort: 'low', source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
+  ds.activeReasoningEffort = 'low';
+  expect(ds.session.reasoningEffort).toBe('high');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: false });
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  ds.activeModel = undefined;
+  ds.initConfig = undefined;
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true, nextTurn: false });
+  expect(__testOnly_sessionAgentConfig(ds, bot).reasoningEffort).toBe('low');
+  writeSessionModelPin(ds, undefined);
+  expect(sessionReasoningControl(ds)?.selected).toBe('high');
+});
+
+it.each(['medium', 'high'] as const)('saves %s to a different pinned OnlyLoops model while suspended', effort => {
+  const { ds } = fixture('onlyloops');
+  writeSessionModelPin(ds, { model: 'group/neon', effort: 'low', source: 'card', setBy: 'owner', setAt: new Date().toISOString() });
+  ds.worker = null;
+  ds.session.suspendedColdResume = true;
+  ds.activeModel = undefined;
+  ds.initConfig = undefined;
+  expect(ds.session.model).toBe(model);
+  expect(setSessionReasoningEffort(ds, effort, { source: 'card', setBy: 'owner' })).toBe('saved');
+  store.init(app);
+  const restored = { ...ds, session: store.getOwnedSession(ds.session.sessionId)! };
+  expect(restored.session.modelPin).toMatchObject({ model: 'group/neon', effort });
+  expect(sessionReasoningControl(restored)?.selected).toBe(effort);
+  expect(__testOnly_sessionAgentConfig(restored, bot).reasoningEffort).toBe(effort);
+});
+
+it('offers only native OnlyLoops levels, persists a confirmed next-turn change and saves suspended preferences', async () => {
+  const { ds, worker } = fixture('onlyloops');
+  ds.initConfig.backendType = 'pty';
+  ds.lastScreenStatus = 'working';
+  expect(sessionReasoningControl(ds)).toMatchObject({ choices: ['low', 'medium', 'high'], onlyloops: { modelPicker: true } });
+  const update = updateOnlyLoopsEffort(ds, 'medium', undefined, () => true, { source: 'card', setBy: 'owner' });
+  expect(worker.send.mock.calls[0][0]).toMatchObject({ type: 'onlyloops_effort', effort: 'medium' });
+  expect(ds.session.reasoningEffort).toBe('high');
+  receipt(worker, 'onlyloops_effort_result');
+  expect((await update).status).toBe('future_only');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'medium', pending: true, nextTurn: true });
+  ds.activeReasoningEffort = 'medium';
+  expect(sessionReasoningControl(ds)?.pending).toBe(false);
+  ds.worker = null; ds.session.suspendedColdResume = true;
+  expect(sessionReasoningControl(ds)?.onlyloops?.modelPicker).toBe(false);
+  expect(setSessionReasoningEffort(ds, 'low', { source: 'card', setBy: 'owner' })).toBe('saved');
+  store.init(app);
+  expect(store.getOwnedSession(ds.session.sessionId)).toMatchObject({ reasoningEffort: 'low', modelPin: { effort: 'low' } });
+  ds.initConfig.adoptMode = true;
+  expect(sessionReasoningControl(ds)).toBeUndefined();
+});
+
+it('binds a live OnlyLoops effort receipt to the effective launch model when activeModel drifted', async () => {
+  // Regression: after a future_only model apply the runtime activeModel can name
+  // the model still running the current turn while the pin/launch target is N.
+  // The ACP effort receipt must persist onto the pin keyed by the launch model,
+  // not currentEffortModel() which prefers activeModel and would miss the pin.
+  const { ds, worker } = fixture('onlyloops');
+  ds.initConfig.backendType = 'pty';
+  const launchModel = ds.session.modelPin.model;
+  ds.activeModel = 'group/runtime-still-on-old-turn';
+  ds.initConfig.model = launchModel;
+  const update = updateOnlyLoopsEffort(ds, 'medium', undefined, () => true, { source: 'card', setBy: 'owner' });
+  receipt(worker, 'onlyloops_effort_result');
+  expect((await update).status).toBe('future_only');
+  expect(ds.session.modelPin).toMatchObject({ model: launchModel, effort: 'medium' });
+  store.init(app);
+  expect(store.getOwnedSession(ds.session.sessionId)).toMatchObject({
+    reasoningEffort: 'medium',
+    modelPin: { model: launchModel, effort: 'medium' },
+  });
+  // The effective card selection now resolves the new level from the matching pin.
+  expect(sessionReasoningControl(ds)?.selected).toBe('medium');
 });
 
 it('the real suspended-session effort entry commits the later selection and pin in one SQLite write', () => {
@@ -654,4 +744,39 @@ it('a pin already stored when a shared adopt begins stays on the row but is susp
   delete ds.session.existingAppServerEndpoint;
   expect(__testOnly_sessionAgentConfig(ds, bot)).toMatchObject({ model, reasoningEffort: 'medium' });
   expect(resolveSessionModelPinView(ds, bot)?.active).toBe(true);
+});
+
+it('#5300 preserves antigravityEffortClearedForRespawn when restart IPC fails and re-asserts effort on retry', () => {
+  const { ds, worker } = agyNoPinFixture('medium');
+  bot.model = 'gemini-3.1-pro-low-thinking';
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+    type: 'restart',
+    model: 'gemini-3.1-pro-low-thinking',
+    reasoningEffort: null,
+  });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(true);
+
+  // Simulate restart IPC failure when switching back to an effort-capable model.
+  __testOnly_resetRestartCoordinator();
+  ds.workerReady = true;
+  ds.cliReady = true;
+  bot.model = 'gemini-4-neon-high';
+  worker.send.mockImplementationOnce(() => {
+    throw new Error('ipc channel closed');
+  });
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(true);
+
+  // Retry succeeds and still re-asserts the durable row's reasoningEffort.
+  __testOnly_resetRestartCoordinator();
+  ds.workerReady = true;
+  ds.cliReady = true;
+  requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+    type: 'restart',
+    model: 'gemini-4-neon-high',
+    reasoningEffort: 'medium',
+  });
+  expect(ds.antigravityEffortClearedForRespawn).toBe(false);
 });

@@ -84,6 +84,9 @@ export interface DashboardBotDescriptor {
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
+   *  because the daemon oncall payload (`j`) is unavailable. */
+  promptInjection?: 'none' | 'default';
 }
 
 /**
@@ -187,6 +190,12 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
   const resolvedQoderPermissionMode = j && Object.prototype.hasOwnProperty.call(j, 'qoderPermissionMode')
     ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
     : (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? null);
+  // Daemon oncall value wins when present; error/offline rows have no usable `j`,
+  // so fall back to the saved bots.json mode. Computed once and placed in `base`
+  // so the `error` early-return (IPC non-2xx / fetch throw) carries it too.
+  const resolvedPromptInjection: 'none' | 'default' = j?.promptInjection === 'none' || j?.promptInjection === 'default'
+    ? j.promptInjection
+    : bot.promptInjection === 'none' ? 'none' : 'default';
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
@@ -227,6 +236,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
     ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
+    promptInjection: resolvedPromptInjection,
   };
   if (error) return { ...base, error };
   return {
@@ -364,6 +374,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // env + built-in default); the editor shows this when the bot has no override.
     botLoopBreakerDefault: resolveBotLoopBreaker({ global: readGlobalConfig().botLoopBreaker }),
     cotEnabled: normalizeCotEnabled(j),
+    cotShowThinking: j?.cotShowThinking !== false,
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
     senderTag: j?.senderTag !== false,
@@ -441,7 +452,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
-    promptInjection: j?.promptInjection === 'none' ? 'none' : 'default',
+    promptInjection: resolvedPromptInjection,
     replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
     replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
@@ -521,6 +532,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   receivedReactionEmoji: string | null;
@@ -567,6 +579,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
+      ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true

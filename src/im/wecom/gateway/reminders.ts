@@ -49,7 +49,7 @@ interface ReminderDeps {
   state: WecomReminderState;
   tasks(): ReminderTask[];
   policy(): WecomMessageConfig;
-  allowed(userId: string): boolean;
+  allowed(userId: string, task: ReminderTask): boolean;
   current(task: ReminderTask): boolean;
   recipient?(task: ReminderTask): string;
   reminderState?(sessionId: string, triggerId: string): Promise<CoreOnlyReminderState | undefined>;
@@ -105,7 +105,7 @@ export class WecomReminderController {
       || task.revoked
       || task.stopRequested
       || !this.deps.current(task)
-      || !this.deps.allowed(task.message.userId)
+      || !this.deps.allowed(task.message.userId, task)
       || progress.turnId !== task.triggerId
       || progress.workerGeneration !== task.progressGeneration
       || progress.executionStartedAtMs === undefined
@@ -139,7 +139,7 @@ export class WecomReminderController {
       || task.delivered
       || task.revoked
       || task.stopRequested
-      || !this.deps.allowed(task.message.userId)) {
+      || !this.deps.allowed(task.message.userId, task)) {
       return;
     }
     const dueMinutes = cycle.lastAt === undefined ? current.thresholdMinutes : current.intervalMinutes;
@@ -181,7 +181,7 @@ export class WecomReminderController {
     const seen = new Set<string>();
     for (const [sessionId, task] of latest) {
       const owner = this.deps.state.sessionOwners?.[sessionId];
-      if (!owner || task.revoked || !this.deps.current(task) || !this.deps.allowed(owner.userId)) {
+      if (!owner || task.revoked || !this.deps.current(task) || !this.deps.allowed(owner.userId, task)) {
         delete cycles[sessionId];
         continue;
       }
@@ -200,7 +200,7 @@ export class WecomReminderController {
         || (!state.workerGeneration && !state.states.includes('pending_repo'))
         || task.revoked
         || !this.deps.current(task)
-        || !this.deps.allowed(owner.userId)
+        || !this.deps.allowed(owner.userId, task)
         || this.deps.state.sessionOwners?.[sessionId]?.userId !== owner.userId
         || !state.states.some(value => policy.states.includes(value))) {
         delete cycles[sessionId];

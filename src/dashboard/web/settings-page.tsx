@@ -21,6 +21,7 @@ import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js'
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
+import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
@@ -156,8 +157,11 @@ interface DashboardSettings {
     }>;
   };
   remoteAccess: boolean;
-  /** OAuth 回跳基址；'' = 未配置（退回 127.0.0.1 粘贴流程）。 */
+  /** 持久化的手填 OAuth 回跳基址；'' = 未手填。 */
   oauthRedirectBase: string;
+  /** 实际生效的 OAuth 回跳基址；null = 本机回环。 */
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   /** GitHub Release 下载代理（二进制自更新）；'' = 未配置（读 HTTPS_PROXY / HTTP_PROXY）。 */
   httpProxy: string;
   scheduleTimeZone: string;
@@ -388,6 +392,14 @@ export function parseSettings(s: any): DashboardSettings {
     },
     remoteAccess: s?.remoteAccess === true,
     oauthRedirectBase: typeof s?.oauthRedirectBase === 'string' ? s.oauthRedirectBase : '',
+    effectiveOAuthRedirectBase: typeof s?.effectiveOAuthRedirectBase === 'string' && s.effectiveOAuthRedirectBase
+      ? s.effectiveOAuthRedirectBase
+      : null,
+    oauthRedirectBaseSource: s?.oauthRedirectBaseSource === 'manual'
+      || s?.oauthRedirectBaseSource === 'platform_auto'
+      || s?.oauthRedirectBaseSource === 'loopback'
+      ? s.oauthRedirectBaseSource
+      : (typeof s?.oauthRedirectBase === 'string' && s.oauthRedirectBase.trim() ? 'manual' : 'loopback'),
     httpProxy: typeof s?.httpProxy === 'string' ? s.httpProxy : '',
     scheduleTimeZone: typeof s?.scheduleTimeZone === 'string' ? s.scheduleTimeZone : '',
     hostTimeZone: typeof s?.hostTimeZone === 'string' && s.hostTimeZone ? s.hostTimeZone : 'UTC',
@@ -1073,11 +1085,18 @@ export function SettingsBody(props: {
           ) : null}
           <OAuthRedirectBaseRow
             value={settings.oauthRedirectBase}
+            effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
+            oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
               { oauthRedirectBase: value },
-              s => ({ ...s, oauthRedirectBase: value }),
+              s => ({
+                ...s,
+                oauthRedirectBase: value,
+                effectiveOAuthRedirectBase: value || null,
+                oauthRedirectBaseSource: value ? 'manual' : 'loopback',
+              }),
             )}
           />
         </SettingsBlock>
@@ -2863,26 +2882,34 @@ export function isValidOAuthRedirectBase(raw: string): boolean {
   }
 }
 
-/** OAuth 回跳基址：配了之后授权链接回跳 `<base>/oauth/callback`，Dashboard 自动收下，
- *  用户不用再复制粘贴回调 URL。留空 = 退回 127.0.0.1 粘贴流程。 */
+/** OAuth 回跳基址：手工值与平台自动派生值分开展示，清除时显式选择本机回环。 */
 export function OAuthRedirectBaseRow(props: {
   value: string;
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
   const tr = useT();
-  const [draft, setDraft] = useState(props.value);
-  useEffect(() => setDraft(props.value), [props.value]);
+  const automatic = props.oauthRedirectBaseSource === 'platform_auto';
+  const displayedValue = automatic ? (props.effectiveOAuthRedirectBase ?? '') : props.value;
+  const [draft, setDraft] = useState(displayedValue);
+  useEffect(() => setDraft(displayedValue), [props.value, props.effectiveOAuthRedirectBase, props.oauthRedirectBaseSource]);
 
   // 与服务端同款归一：削尾斜杠。这样「保存的」和「看到的」是同一个串，也不会因为
   // 多一条斜杠让保存按钮永远亮着（服务端存的是削过的）。
   const trimmed = draft.trim().replace(/\/+$/, '');
-  // 空串是合法输入（=清除配置），只有「填了但不是 http(s) origin」才拦。
+  // 空串是合法输入（=明确选择本机回环），只有「填了但不是 http(s) origin」才拦。
   const valid = trimmed === '' || isValidOAuthRedirectBase(trimmed);
-  const dirty = trimmed !== props.value.trim().replace(/\/+$/, '');
+  // 自动地址只是展示值，不是待保存的手填值；编辑后才允许保存为 manual。
+  const dirty = trimmed !== displayedValue.trim().replace(/\/+$/, '');
   const submit = () => {
     if (props.disabled || !dirty || !valid) return;
     void props.onSave(trimmed);
+  };
+  const useLoopback = () => {
+    if (props.disabled) return;
+    void props.onSave('');
   };
 
   return (
@@ -2901,11 +2928,13 @@ export function OAuthRedirectBaseRow(props: {
         />
       </div>
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
-        {trimmed === ''
-          ? tr('settings.oauthRedirectBaseUnset')
-          : valid
-            ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
-            : tr('settings.oauthRedirectBaseInvalid')}
+        {automatic && !dirty && trimmed
+          ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
+          : trimmed === ''
+            ? tr('settings.oauthRedirectBaseLoopback')
+            : valid
+              ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
+              : tr('settings.oauthRedirectBaseInvalid')}
       </p>
       <div className="actions">
         <button
@@ -2916,6 +2945,16 @@ export function OAuthRedirectBaseRow(props: {
         >
           {tr('settings.oauthRedirectBaseUseCurrent')}
         </button>
+        {automatic ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-base-use-loopback"
+            disabled={props.disabled}
+            onClick={useLoopback}
+          >
+            {tr('settings.oauthRedirectBaseUseLoopback')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"

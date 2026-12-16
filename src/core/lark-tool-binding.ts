@@ -98,13 +98,18 @@ export interface LarkToolBindingFacts {
   backendType: import('../adapters/backend/types.js').BackendType;
 }
 
+/** Workflow binding is opt-in per launch. Only the daemon-owned v3 ephemeral
+ * attempt path may enable it; legacy/other workflow workers stay unwrapped. */
+export type WorkflowLarkBindingMode = boolean | 'v3-ephemeral';
+
 /** Whether this session shape runs the managed lark-cli wrapper, before the
  * bot's own larkToolBinding switch. The worker decides its spawn from this and
  * daemon-side mirrors (session env lock, identity model check) must too, or the
  * two sides disagree about whether ZDOTDIR/BASH_ENV belong to botmux.
- * Old/adopt/remote/workflow sessions and external app-servers do not use it. */
-export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow = false): boolean {
-  return !(workflow || config.adoptMode || config.existingAppServerEndpoint
+ * Old/adopt/remote sessions, external app-servers and ordinary workflow workers
+ * do not use it. A daemon-registered v3 ephemeral attempt is the sole exception. */
+export function larkToolBindingEffective(config: LarkToolBindingFacts, workflow: WorkflowLarkBindingMode = false): boolean {
+  return !(workflow === true || config.adoptMode || config.existingAppServerEndpoint
     || isRemoteBackendId(config.backendType) || !larkToolIdentityEnabled(config));
 }
 
@@ -114,7 +119,7 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
   sessionId: string; larkAppId: string;
   resume?: boolean; forkSession?: boolean;
   larkToolBinding?: boolean;
-}, _dataDir?: string, workflow = false): boolean {
+}, _dataDir?: string, workflow: WorkflowLarkBindingMode = false): boolean {
   return larkToolBindingEffective(config, workflow) && config.larkToolBinding !== false;
 }
 
@@ -223,7 +228,7 @@ export function sessionLarkToolBound(input: {
   workerLive: boolean;
   /** The facts the worker's own usesLarkToolBinding decision reads. */
   spawnFacts: Parameters<typeof usesLarkToolBinding>[0];
-  workflow?: boolean;
+  workflow?: WorkflowLarkBindingMode;
 }): boolean {
   if (input.botConfig?.larkToolBinding === false) return false;
   if (hasLarkToolBinding(input.dataDir, input.sessionId)) return true;

@@ -110,6 +110,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
@@ -183,7 +185,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -234,6 +236,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
@@ -1525,6 +1528,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
@@ -1721,7 +1726,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

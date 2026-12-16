@@ -758,7 +758,13 @@ To turn it on:
 1. Dashboard: enable "Zero injection" in "Bot Config → Advanced".
 2. `bots.json`: set `"promptInjection": "none"` on the bot; set `"default"` or remove the field to go back.
 
-For existing sessions, use "Update prompt mode for existing sessions" on the Dashboard's Bot Config page. It targets all bots by default, or multiple selected bots. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per session, failed launches retry, and pending updates survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
+There are three entry points for existing sessions; the target mode is listed in a confirmation dialog before submission:
+
+- **Fleet batch**: at the top of the Bot Config page, "Update existing sessions" lets you choose all bots or any subset and pick a one-off mode (zero injection / default injection). This temporary mode applies to existing sessions only and does not change the default for new sessions.
+- **One bot**: in Bot Config → Advanced → Zero injection, use "Apply to existing sessions" to update that bot's sessions to its saved mode.
+- **Agent scope**: when an agent manages zero injection, save and sync it in Agent Config → Zero injection, then use the same button to update every linked and synced bot.
+
+For the one-bot and agent entries, the server re-derives the scope from the latest saved configuration and compares it with the confirmed snapshot, asking for re-confirmation if the mode or linked bots changed. The fleet entry pins the bot set chosen at confirmation and sends it explicitly; the server validates that each selected bot is still configured (a bot removed after confirmation is rejected with a refresh prompt), and its mode is the one-off choice. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per bot and session; one offline bot or a bot removed during the update is reported as a per-bot failure without blocking the others. Pending updates are persisted and survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
 
 What happens:
 

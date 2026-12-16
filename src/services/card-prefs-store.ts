@@ -152,6 +152,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
    *  Default TRUE (absent = on; only explicit false persists). Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
   cotEnabled: boolean;
+  /** Whether CoT messages and unified reply card activity include internal
+   *  `thinking` blocks. Default TRUE (absent = show; only explicit false persists). */
+  cotShowThinking: boolean;
   thinkingCardToolResult: boolean;
   /** Unified reply cards show tool calls/commands/results/counts.
    *  Default TRUE (absent = show; only explicit false persists). Only takes
@@ -240,6 +243,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       codexBrowser: c.codexBrowser?.enabled === true,
       codexBrowserAutoApproveOrigins: c.codexBrowser?.autoApproveOrigins === true,
       thinkingCardToolResult: c.thinkingCardToolResult !== false,
+      cotShowThinking: c.cotShowThinking !== false,
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
@@ -306,6 +310,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       codexBrowser: false,
       codexBrowserAutoApproveOrigins: false,
       thinkingCardToolResult: true,
+      cotShowThinking: true,
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
@@ -490,6 +495,7 @@ async function updateBotCardPrefsInternal(
       }
     }
     applyDefaultTrue(entry, 'thinkingCardToolResult', patch.thinkingCardToolResult);
+    applyDefaultTrue(entry, 'cotShowThinking', patch.cotShowThinking);
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
@@ -588,6 +594,7 @@ async function updateBotCardPrefsInternal(
           || (typeof entry.codexBrowser === 'object' && entry.codexBrowser?.enabled === true),
         codexBrowserAutoApproveOrigins: entry.codexBrowser?.autoApproveOrigins === true,
         thinkingCardToolResult: entry.thinkingCardToolResult !== false,
+        cotShowThinking: entry.cotShowThinking !== false,
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
@@ -748,6 +755,9 @@ async function updateBotCardPrefsInternal(
   if (patch.thinkingCardToolResult !== undefined) {
     bot.config.thinkingCardToolResult = patch.thinkingCardToolResult === false ? false : undefined;
   }
+  if (patch.cotShowThinking !== undefined) {
+    bot.config.cotShowThinking = patch.cotShowThinking === false ? false : undefined;
+  }
   if (patch.replyCardNativeCot !== undefined) {
     bot.config.replyCardNativeCot = patch.replyCardNativeCot || undefined;
   }
@@ -852,6 +862,7 @@ async function updateBotCardPrefsInternal(
     `codexBrowser=${r.result.codexBrowser} ` +
     `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +
     `cotEnabled=${r.result.cotEnabled} ` +
+    `cotShowThinking=${r.result.cotShowThinking} ` +
     `thinkingCardToolResult=${r.result.thinkingCardToolResult} ` +
     `senderTag=${r.result.senderTag} ` +
     `senderTagHideEmail=${r.result.senderTagHideEmail} ` +

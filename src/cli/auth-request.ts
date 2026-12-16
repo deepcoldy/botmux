@@ -12,7 +12,7 @@ export const AUTH_REQUEST_USAGE = `用法: botmux auth request [--scope "<scope1
 --allow-unknown (或 --force) 允许放行未录入静态清单的合法格式权限（运行时逃生通道）。
 check 为纯只读检查：绝不发起授权或发送链接，退出码 0 表示所需权限全部已就绪（status=ready），退出码 1 表示缺少权限、需重新授权或无法本地核验（如平台托管凭据）。
 补授权前先核对当前任务已确定的操作，把所需的多个权限合并到一次 --scope 请求，不要逐项发链接或申请无关权限。
-单聊里返回 authUrl，由 Agent 通过 botmux send 发给用户；群聊里 botmux 优先私聊发起人发链接，失败时尝试群内仅本人可见卡片，返回 delivery=dm 或 ephemeral、不含 authUrl。授权链接只发给发起人本人，不要贴到群里。可用 auth wait 等待授权就绪。
+私聊和群聊都会由 botmux 直接给发起人投递交互授权卡片：私聊发到原会话，群聊优先私聊发起人，失败时尝试群内仅本人可见卡片。返回 delivery=inline/dm/ephemeral，不返回 authUrl；Agent 不要复制或转述授权链接，可用 auth wait 等待授权就绪。
 Daemon 自动完成授权；本轮结束后，用户也可在有效期内授权，再发消息恢复操作。
 wait 每 2 秒查询一次，最多等待 5 分钟，返回 JSON。
 --provider 由 bytedcli 包装脚本调用：botmux 把 Meego / ByteCloud 授权链接直接私下发给本轮发起人，只输出一句不含链接的说明。

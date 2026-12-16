@@ -6,7 +6,7 @@ import { getBot, getBotOpenId, getStrictOwnerOpenId, listOncallChats, type BotCo
 import { config } from '../../config.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
-import { boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
+import { botAppUserOAuthConfigured, boundLarkPlatformPolicy, platformIncrementalAuthorizeUrl, resolveBoundLarkUserCredential } from '../../core/lark-tool-platform-credential.js';
 import { askPlatformToAuthorize } from '../../core/platform-authorization-request.js';
 import { platformAuthorizeUrl } from '../../core/platform-credential-source.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from '../../core/refusal-reasons.js';
@@ -15,8 +15,9 @@ import { getLarkGatePriorAttemptErrors } from '../../im/lark/api-gate.js';
 import { classifyLarkError } from '../../im/lark/error-classify.js';
 import { extractLarkBusinessCode, LARK_CODE_APP_SCOPE_MISSING, LARK_CODE_CHAT_RATE_LIMITED,
   LARK_CODE_FREQUENCY_LIMITED, LARK_CODE_USER_OUT_OF_AVAILABILITY, LARK_CODE_USER_SCOPE_MISSING,
-  structuredLarkCode } from '../../im/lark/lark-errors.js';
+  LARK_CODE_BOT_NOT_IN_CHAT, structuredLarkCode } from '../../im/lark/lark-errors.js';
 import { sendUserMessage, updateMessage } from '../../im/lark/client.js';
+import { syncHostedOAuthTransport } from '../../im/lark/hosted/hosted-oauth-client.js';
 import { localeForBot } from '../../i18n/index.js';
 import { buildOncallImprovementCard, buildOncallImprovementStartedCard, buildOncallImprovementFailureCard, buildOncallImprovementEmptyCard, buildSkillPublicationCard, ONCALL_IMPROVEMENT_PAIR_ACTION } from '../../im/lark/oncall-improvement-card.js';
 import { generateAuthUrl, handleCallbackUrlDetailed, isCallbackUrl, resolveUserTokenWithScopes } from '../../utils/user-token.js';
@@ -33,7 +34,8 @@ import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
 import { collectImprovementEvidence, improvementChatCandidates, type ImprovementExpansion, type ReadLark } from './collector.js';
-import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { authorizationScopes, improvementWindow, normalizeOncallSelfImprovementConfig, ONCALL_APP_SCOPES, requiredScopes, type OncallSelfImprovementConfig } from './policy.js';
+import { createOncallBotReader } from './lark-reader.js';
 import {
   IMPROVEMENT_RESULT_NOTICE_UUID_WINDOW_MS,
   ImprovementStore,
@@ -59,6 +61,8 @@ export interface ImprovementReadiness {
   state: ReadinessState;
   source?: 'local' | 'platform';
   missingScopes?: string[];
+  /** Tenant scopes needed for Bot-owned group-history reads. */
+  missingAppScopes?: string[];
   /** Additional consent for auto-follow. Never blocks review admission. */
   missingFollowScopes?: string[];
   larkCode?: number;
@@ -68,6 +72,10 @@ export interface ImprovementReadiness {
 interface CredentialCheck {
   readiness: ImprovementReadiness;
   read?: ReadLark;
+  /** Owner identity is used only to enumerate expansion groups. */
+  readChats?: ReadLark;
+  /** Existing legacy grants may cover expansion groups the Bot has not joined. */
+  readFallback?: ReadLark;
   authorizeUrl?: string;
 }
 
@@ -81,37 +89,78 @@ function expansionFor(settings: OncallSelfImprovementConfig, bot: BotConfig): Im
     : settings.expansion?.kind === 'follow' ? bot.ownerGroupFollow : undefined;
 }
 
+type OncallCredentialDeps = {
+  local: typeof resolveUserTokenWithScopes;
+  resolve: typeof resolveBoundLarkUserCredential;
+  fetch: typeof fetch;
+  createExecutor?: Parameters<typeof createOncallBotReader>[2];
+};
+
 export async function checkOncallImprovementCredential(bot: BotConfig, owner: string, groups: string[], settings: OncallSelfImprovementConfig,
-  signal: AbortSignal, now: number, deps = { local: resolveUserTokenWithScopes,
+  signal: AbortSignal, now: number, deps: OncallCredentialDeps = { local: resolveUserTokenWithScopes,
     resolve: resolveBoundLarkUserCredential, fetch: globalThis.fetch }, mode: 'probe' | 'grant' = 'probe'): Promise<CredentialCheck> {
   const scopes = requiredScopes(settings);
   const brand = normalizeBrand(bot.brand);
   const policy = boundLarkPlatformPolicy(bot);
-  const local = policy === 'platform-only' ? null
-    : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
-  const missing = scopes.filter(scope => !(local?.scopes ?? []).some(granted => larkScopeSatisfies(scope, granted)));
-  const credential = await deps.resolve({ bot, openId: owner, delegated: false,
-    sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
-  signal.throwIfAborted();
-  if (!credential.ok) {
-    const platform = credential.reason === 'platform';
-    const requestable = !platform || hasReason(credential.error, NOT_AUTHORIZED_REASONS);
-    return { readiness: {
-      state: requestable ? 'user_authorization_required' : 'temporarily_unavailable',
-      source: platform ? 'platform' : 'local', checkedAt: now, missingScopes: platform ? scopes : missing,
-    }, authorizeUrl: platform ? credential.authorizeUrl : undefined };
+  const rules = expansionFor(settings, bot);
+  const followScopes = authorizationScopes(settings, bot.ownerGroupFollow).filter(scope => !scopes.includes(scope));
+  let source: ImprovementReadiness['source'];
+  let local: Awaited<ReturnType<typeof resolveUserTokenWithScopes>> = null;
+  let credential: Awaited<ReturnType<typeof resolveBoundLarkUserCredential>> | undefined;
+  let granted: readonly string[] | undefined;
+  let missingFollowScopes: string[] | undefined;
+
+  // Bound-only reviews never resolve or require owner OAuth. Auto-follow still
+  // exposes its own optional consent without blocking the Bot-owned review.
+  if (!scopes.length && followScopes.length) {
+    // Auto-follow is optional for a bound-only review. Read its local grant
+    // metadata for display, but never resolve platform credentials or let a
+    // store failure prevent the Bot-owned history probe.
+    source = policy === 'platform-only' ? 'platform' : 'local';
+    if (policy !== 'platform-only') {
+      try { local = await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal); }
+      catch { signal.throwIfAborted(); }
+    }
+    granted = local?.scopes;
+    missingFollowScopes = granted ? followScopes.filter(scope =>
+      !granted!.some(value => larkScopeSatisfies(scope, value))) : followScopes;
+  } else if (scopes.length) {
+    local = policy === 'platform-only' ? null
+      : await deps.local(bot.larkAppId, bot.larkAppSecret, brand, owner, signal);
+    const missing = scopes.filter(scope => !(local?.scopes ?? []).some(value => larkScopeSatisfies(scope, value)));
+    credential = await deps.resolve({ bot, openId: owner, delegated: false,
+      sessionId: `oncall-improvement:${bot.larkAppId}`, botAppToken: async () => missing.length ? null : local?.accessToken ?? null });
+    signal.throwIfAborted();
+    if (!credential.ok) {
+      const platform = credential.reason === 'platform';
+      source = platform ? 'platform' : 'local';
+      if (scopes.length) {
+        const requestable = credential.reason !== 'platform' || hasReason(credential.error, NOT_AUTHORIZED_REASONS);
+        return { readiness: {
+          state: requestable ? 'user_authorization_required' : 'temporarily_unavailable',
+          source, checkedAt: now, missingScopes: platform ? scopes : missing,
+        }, authorizeUrl: credential.reason === 'platform' ? credential.authorizeUrl : undefined };
+      }
+      missingFollowScopes = followScopes;
+    } else {
+      source = credential.issuer === 'platform' ? 'platform' : 'local';
+      granted = credential.issuer === 'platform' ? credential.grantedScopes : local?.scopes;
+      missingFollowScopes = granted ? followScopes.filter(scope =>
+        !granted!.some(value => larkScopeSatisfies(scope, value))) : undefined;
+      const missingGranted = granted
+        ? scopes.filter(scope => !granted!.some(value => larkScopeSatisfies(scope, value)))
+        : source === 'local' ? missing : [];
+      if (scopes.length && missingGranted.length) {
+        return { readiness: { state: 'user_authorization_required', source, checkedAt: now,
+          missingScopes: missingGranted.length ? missingGranted : scopes,
+          ...(missingFollowScopes?.length ? { missingFollowScopes } : {}) } };
+      }
+    }
   }
-  const source = credential.issuer === 'platform' ? 'platform' : 'local';
-  const granted = credential.issuer === 'platform' ? credential.grantedScopes : local?.scopes;
-  const missingFollowScopes = granted && authorizationScopes(settings, bot.ownerGroupFollow)
-    .filter(scope => !scopes.includes(scope) && !granted.some(value => larkScopeSatisfies(scope, value)));
-  if (source === 'platform' && granted) {
-    const missingScopes = scopes.filter(scope => !granted.some(value => larkScopeSatisfies(scope, value)));
-    if (missingScopes.length) return checked('user_authorization_required', { missingScopes });
-  }
-  // Issuing OAuth must not depend on IM availability, membership, or chat enumeration.
-  if (mode === 'grant') return checked('authorized');
-  const request = async (resource: Parameters<ReadLark>[0], params: URLSearchParams) => {
+
+  const read = createOncallBotReader(bot, signal, deps.createExecutor);
+  const requestUser = async (resource: Parameters<ReadLark>[0], params: URLSearchParams) => {
+    if (!credential?.ok) throw new Error('user_authorization_required');
     const path = resource === 'message' ? `messages/${encodeURIComponent(params.get('message_id') ?? '')}` : `${resource}?${params}`;
     const response = await deps.fetch(`${larkHosts(brand, bot.openApiBaseUrl).openApi}/open-apis/im/v1/${path}`, {
       redirect: 'error', headers: { Authorization: `Bearer ${credential.credential}` },
@@ -125,71 +174,110 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
     if (!response.ok && body?.code === 0) throw new Error('lark_temporarily_unavailable');
     return { body, status: response.status };
   };
-  const read: ReadLark = async (resource, params) => (await request(resource, params)).body;
-  function checked(state: ReadinessState, details?: Pick<ImprovementReadiness, 'missingScopes' | 'larkCode'>): CredentialCheck {
-    return { readiness: { state, source, checkedAt: now, ...(missingFollowScopes?.length ? { missingFollowScopes } : {}), ...details },
-      ...(state === 'ready' ? { read } : {}) };
+  const readChats: ReadLark | undefined = credential?.ok
+    ? async (resource, params) => (await requestUser(resource, params)).body : undefined;
+  const canFallback = !!rules && !!readChats && !!granted?.some(value =>
+    larkScopeSatisfies('im:message.group_msg:get_as_user', value));
+  const readFallback = canFallback ? readChats : undefined;
+
+  function checked(state: ReadinessState, details?: Pick<ImprovementReadiness, 'missingScopes' | 'missingAppScopes' | 'larkCode'>): CredentialCheck {
+    return { readiness: { state, ...(source ? { source } : {}), checkedAt: now,
+      ...(missingFollowScopes?.length ? { missingFollowScopes } : {}), ...details },
+    ...(state === 'ready' ? { read, ...(readChats && rules ? { readChats } : {}), ...(readFallback ? { readFallback } : {}) } : {}) };
   }
-  const rules = expansionFor(settings, bot);
+  // OAuth issuance must not depend on IM availability, membership, or chat enumeration.
+  if (mode === 'grant') return checked('authorized');
   if (settings.expansion && (!rules || (!('kind' in rules) && !rules.includeRules?.length))) return checked('expansion_include_required');
+
   let authFailure: CredentialCheck | undefined;
+  let appFailure: CredentialCheck | undefined;
   let historyCode: number | undefined;
   let transient = false;
-  const probe: ReadLark = async (resource, params) => {
-    const { body, status } = await request(resource, params);
+  const codeOf = (body: unknown) => {
     const code = structuredLarkCode(body);
-    const larkCode = code && Number.isSafeInteger(code) ? code : undefined;
-    // 230027 and 99991676 do not identify the missing permission layer. App
-    // readback can still show a definite setup problem for a local credential.
-    const appScopeMissing = code === LARK_CODE_APP_SCOPE_MISSING;
-    // 401 means the user credential itself is dead. A bare 403 (no business
-    // code) is ambiguous and fails closed to reauthorization, but a structured
-    // resource code such as 230002 (the owner/bot is not in the chat) must not
-    // be reported as a grant problem: another OAuth consent cannot fix membership.
+    return code !== undefined && Number.isSafeInteger(code) ? code : undefined;
+  };
+  const probeChats: ReadLark = async (resource, params) => {
+    if (resource !== 'chats') throw new Error('invalid_chat_probe');
+    const { body, status } = await requestUser(resource, params);
+    const code = codeOf(body);
     const userScopeDenied = code === LARK_CODE_USER_SCOPE_MISSING || code === 99991668 || code === 99991676
       || code === 99991677 || code === 230027;
-    const userDenied = userScopeDenied || status === 401 || (status === 403 && code === undefined);
-    if (appScopeMissing || userDenied) {
+    if (code === LARK_CODE_APP_SCOPE_MISSING || userScopeDenied || status === 401 || status === 403 && code === undefined) {
       const violations = body?.error?.permission_violations;
       const missing = Array.isArray(violations) ? scopes.filter(scope => violations.some(entry => entry?.subject === scope)) : [];
-      authFailure ??= checked(appScopeMissing && source === 'local' ? 'app_permissions_required' : 'user_authorization_required',
-        { missingScopes: missing.length ? missing : scopes, larkCode });
+      authFailure ??= checked(code === LARK_CODE_APP_SCOPE_MISSING ? 'app_permissions_required' : 'user_authorization_required',
+        { missingScopes: missing.length ? missing : scopes, larkCode: code });
     } else if (code === undefined || code === 0 && !Array.isArray(body?.data?.items)
       || code !== 0 && classifyLarkError(body).classification === 'transient') {
       transient = true;
-    } else if (resource === 'messages') {
-      historyCode ??= larkCode;
     }
     return body;
   };
+  const probeHistory = async (chatId: string, chatSource: 'oncall' | 'expansion') => {
+    const params = new URLSearchParams({ container_id_type: 'chat', container_id: chatId, page_size: '1' });
+    const result = await read('messages', params);
+    const code = codeOf(result);
+    if (code === LARK_CODE_APP_SCOPE_MISSING) {
+      appFailure ??= checked('app_permissions_required', { missingAppScopes: [...ONCALL_APP_SCOPES], larkCode: code });
+    } else if (code === undefined || code === 0 && !Array.isArray(result?.data?.items)
+      || code !== 0 && classifyLarkError(result).classification === 'transient') {
+      transient = true;
+    } else if (code !== 0) {
+      historyCode ??= code;
+    }
+    if (result?.code === 0 && Array.isArray(result?.data?.items)) return result;
+    // Only an already-granted legacy scope may cover an expansion group the Bot
+    // has not joined. Failure of this optional fallback never asks for new OAuth.
+    if (code === LARK_CODE_BOT_NOT_IN_CHAT && chatSource === 'expansion' && readFallback) {
+      try {
+        const fallback = await readFallback('messages', params);
+        if (fallback?.code === 0 && Array.isArray(fallback?.data?.items)) return fallback;
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    return result;
+  };
+
   if (rules && groups.length) {
     // A readable Oncall chat alone does not prove that expansion can list the owner's groups.
     try {
-      const result = await probe('chats', new URLSearchParams({ page_size: '1' }));
+      const result = await probeChats('chats', new URLSearchParams({ page_size: '1' }));
       if (result?.code !== 0 || !Array.isArray(result?.data?.items)) return authFailure ?? checked('temporarily_unavailable');
     } catch {
       signal.throwIfAborted();
-      return checked('temporarily_unavailable');
+      return authFailure ?? checked('temporarily_unavailable');
     }
   }
   let historyProbes = 0;
+  let boundHistoryFailure = false;
+  let expansionMembershipGap = false;
+  let otherHistoryFailure = false;
   const incompleteListing = () => { transient = true; };
-  for await (const [id] of improvementChatCandidates(groups, rules, probe, signal, incompleteListing, incompleteListing)) {
+  for await (const [id, chatSource] of improvementChatCandidates(groups, rules, probeChats, signal, incompleteListing, incompleteListing)) {
     // Directory construction may see more than the historical 24-chat budget;
     // readiness keeps its own bounded admission work instead.
     if (historyProbes >= 24) break;
     historyProbes++;
     try {
-      const result = await probe('messages', new URLSearchParams({ container_id_type: 'chat', container_id: id, page_size: '1' }));
+      const result = await probeHistory(id, chatSource);
       if (result?.code === 0 && Array.isArray(result?.data?.items)) return checked('ready');
+      if (chatSource === 'oncall') boundHistoryFailure = true;
+      else if (result?.code === LARK_CODE_BOT_NOT_IN_CHAT) expansionMembershipGap = true;
+      else otherHistoryFailure = true;
     } catch {
       signal.throwIfAborted();
       transient = true;
     }
   }
   if (authFailure) return authFailure;
+  if (appFailure) return appFailure;
   if (transient) return checked('temporarily_unavailable');
   if (!historyProbes) return checked(rules ? 'no_expansion_groups' : 'no_oncall_groups');
+  // Expansion-only membership gaps are collectible coverage, not a failed
+  // authorization gate. The collector will record each skipped chat and finish.
+  if (expansionMembershipGap && !boundHistoryFailure && !otherHistoryFailure && historyCode === LARK_CODE_BOT_NOT_IN_CHAT) return checked('ready');
   return checked('group_history_unavailable', { larkCode: historyCode });
 }
 
@@ -206,9 +294,13 @@ type RuntimeDeps = {
   notifyStarted?: (owner: string, runId: string, current: () => boolean, signal: AbortSignal) => Promise<unknown>;
 };
 
-function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
-  if (!readiness.source || diagnostics.appPermissions.status === 'missing' || diagnostics.appPermissions.status === 'pending_publication'
-    || diagnostics.redirect.status === 'missing' || diagnostics.publication.status === 'unpublished') return false;
+export function canAuthorizeDraft(readiness: ImprovementReadiness, diagnostics: Awaited<ReturnType<typeof oncallAuthorizationDiagnostics>>): boolean {
+  const userScopes = diagnostics.userPermissions.scopes;
+  if (!userScopes.length || !readiness.source || diagnostics.appPermissions.status === 'missing'
+    || diagnostics.appPermissions.status === 'pending_publication' || diagnostics.userPermissions.status === 'missing'
+    || diagnostics.userPermissions.status === 'pending_publication'
+    || userScopes.length > 0 && diagnostics.redirect.status === 'missing'
+    || diagnostics.publication.status === 'unpublished') return false;
   if (readiness.missingFollowScopes?.length) return true;
   switch (readiness.state) {
     case 'authorized':
@@ -256,6 +348,10 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   const protection = new ProtectedResultStore(dataDir);
   let readiness: ImprovementReadiness | undefined;
   let readinessEpoch: number | undefined;
+  // A persisted user issuer may change when a probe settles. Hold its approvals
+  // during that probe; malformed stores retain the existing tick retry path.
+  let evidenceAuthoritySettled = false;
+  try { evidenceAuthoritySettled = store.read().readySource === undefined; } catch { /* retried by tick */ }
   let probeGeneration = 0;
   let checkedGroups: string[] | undefined;
   let checking: { epoch: number; groups: string[]; result: Promise<CredentialCheck> } | undefined;
@@ -512,6 +608,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       state: !ctx.config?.enabled ? 'disabled' : !ctx.available ? 'paused' : 'owner_unresolved', checkedAt,
     } };
     const epoch = ctx.state.configEpoch;
+    if (ctx.state.readySource) evidenceAuthoritySettled = false;
     // A joining launch needs its own long-lived probe: a cached entry may belong
     // to a 28s dashboard/tick check whose signal aborts mid-collection, and its
     // returned `read` is bound to that short signal.
@@ -529,24 +626,32 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       readiness = check.readiness;
       const previous = store.read();
       const ready = readiness.state === 'ready';
-      if (previous.readyEpoch !== (ready ? epoch : undefined) || previous.readySource !== (ready ? readiness.source : undefined)) {
+      // Optional follow consent and expansion listing do not supply message
+      // evidence. Only a usable legacy fallback makes the user issuer part of
+      // the evidence authority and therefore worth invalidating proposals for.
+      const readySource = ready && check.readFallback ? readiness.source : undefined;
+      if (previous.readyEpoch !== (ready ? epoch : undefined) || previous.readySource !== readySource) {
         store.transaction(state => {
           if (state.configEpoch !== epoch) return { value: undefined, changed: false };
           if (!ready) {
             delete state.readyEpoch;
             return { value: undefined };
           }
-          if (state.readySource && state.readySource !== readiness?.source) {
+          if (state.readySource && state.readySource !== readySource) {
             state.configEpoch++;
             for (const p of state.proposals) if (p.state === 'pending' || p.state === 'approved') p.state = 'superseded';
             store.supersedeRun(state);
           }
           state.readyEpoch = state.configEpoch;
-          state.readySource = readiness?.source;
+          state.readySource = readySource;
           return { value: undefined };
         });
       }
-      readinessEpoch = store.read().configEpoch;
+      const settled = store.read();
+      readinessEpoch = settled.configEpoch;
+      if (ready && settled.readyEpoch === settled.configEpoch && settled.readySource === readySource) {
+        evidenceAuthoritySettled = true;
+      }
       return check;
     } finally { if (checking === entry) checking = undefined; }
   }
@@ -571,6 +676,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const started = new Promise<Start>(resolve => { respond = resolve; });
     const cancel = new AbortController();
     try {
+      if (store.read().readySource) evidenceAuthoritySettled = false;
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
         if (!eligible(deps.bot()) || !recoverInterrupted(applyOptions)) { respond({ status: 'paused' }); return; }
@@ -683,7 +789,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (expansion) prepareImprovementTargets(targets, settings.analyzer.kind);
           const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
             to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
-            read: check.read, protection, signal,
+            read: check.read, ...(check.readChats ? { readChats: check.readChats } : {}),
+            ...(check.readFallback ? { readFallback: check.readFallback } : {}), protection, signal,
             traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion
               ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
@@ -822,8 +929,12 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   }
 
   function processApproved(proposals: ImprovementState['proposals']): void {
-    for (const proposal of proposals) {
-      if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+    // A fallback loss may supersede approvals while its probe is in flight.
+    // Applied-proposal publications are independent and must keep progressing.
+    if (evidenceAuthoritySettled) {
+      for (const proposal of proposals) {
+        if (proposal.state === 'approved') applyImprovement(applyOptions, proposal.id);
+      }
     }
     void processPublications().catch(() => {});
   }
@@ -883,11 +994,23 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     const scopes = authorizationScopes(settings, bot.ownerGroupFollow);
     if (auth.readiness.source === 'local') {
       const brand = normalizeBrand(bot.brand);
+      // Reconcile the hosted proxy transport before minting the direct OAuth
+      // URL: generateAuthUrl requires it for a hosted app and this retries a
+      // transport that was unavailable at startup.
+      syncHostedOAuthTransport(bot);
       return { readiness: auth.readiness, diagnostics, canAuthorize,
-        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl).authUrl };
+        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl,
+          bot.clientAssertion, { includeDefaultScopes: false }).authUrl };
     }
     const result = await askPlatformToAuthorize({ botConfig: bot, openId: owner, scopes, tools: ['lark-cli'], isCurrent: current });
     if (!current()) throw new Error('configuration_changed');
+    if (result.kind === 'scope_not_enabled' && boundLarkPlatformPolicy(bot) === 'prefer-bot-app' && botAppUserOAuthConfigured(bot)) {
+      logger.info(`[oncall-improvement] using bot-app OAuth after platform rejected scopes: ${result.notEnabledScopes.join(' ')}`);
+      const brand = normalizeBrand(bot.brand);
+      return { readiness: auth.readiness, diagnostics, canAuthorize,
+        authUrl: generateAuthUrl(appId, bot.larkAppSecret, brand, scopes, owner, bot.openApiBaseUrl,
+          bot.clientAssertion, { includeDefaultScopes: false }).authUrl };
+    }
     const page = auth.authorizeUrl ?? platformAuthorizeUrl();
     if (result.kind === 'ready') {
       const rechecked = await deps.credential(bot, owner, deps.groups(), settings, AbortSignal.timeout(28_000), deps.now());
@@ -1003,7 +1126,6 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       if (closed || !recoverInterrupted(applyOptions) || !eligible(deps.bot())) return;
       const ctx = reconcile();
       if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
-      processApproved(ctx.state.proposals);
       migratePendingFailure(ctx);
       migratePendingProposals(ctx.state);
       void deliverResults().catch(() => {});
@@ -1019,6 +1141,9 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           await permission(ctx, AbortSignal.timeout(28_000));
         }
       }
+      // Run after any probe started above so a pending authority transition
+      // cannot race an approval into the applied state.
+      processApproved(ctx.state.proposals);
     },
   };
 }

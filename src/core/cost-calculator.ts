@@ -1,3 +1,4 @@
+import { readOnlyLoopsCardUsage } from '../services/onlyloops-usage.js';
 /**
  * Session cost calculator — computes token usage from JSONL logs.
  */
@@ -1562,7 +1563,7 @@ function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | nu
 
 /** The same inheritance policy, global/bot overlay and removals as the CLI
  *  child. Unknown/unregistered bot falls back to ambient: a read must not throw. */
-function resolveZcodeUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
+function resolveUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
   if (!larkAppId) return process.env;
   try {
     const bot = getBot(larkAppId);
@@ -1589,7 +1590,7 @@ function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
     // through the ambient env alone would then find the session at spawn but
     // show no tokens or model on the card, silently. Resolve both the path and
     // the context-window config from the same per-bot env the worker uses.
-    const zcodeEnv = resolveZcodeUsageEnv(q.larkAppId);
+    const zcodeEnv = resolveUsageEnv(q.larkAppId);
     const usage = readZcodeUsage(native, zcodeSessionDbPath(zcodeEnv), zcodeEnv);
     if (!usage) return null;
     const agg = newTokenUsageAggregate();
@@ -1995,6 +1996,7 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery, includeCheckpoin
         }
       : snapshot.tokens;
   }
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId), true).tokens;
   if (q.cliId === 'minimax' || q.cliId === 'cursor') return getSessionUsageSnapshot(q).tokens;
   const read = readSessionUsage(q);
   if (!read?.result) return null;
@@ -2146,6 +2148,7 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
 }
 
 export function getSessionUsageSnapshot(q: SessionTokenUsageQuery): SessionUsageSnapshot {
+  if (q.cliId === 'onlyloops') return readOnlyLoopsCardUsage(q.cliSessionId, resolveUsageEnv(q.larkAppId));
   if (q.cliId === 'cursor') {
     return readCursorUsage(cursorConfigDirForBot(q.larkAppId), config.session.dataDir,
       q.sessionId, q.cliSessionId || q.sessionId, q.fresh, q.pricing);
@@ -2203,7 +2206,7 @@ export function getSessionUsageWithContext(q: SessionTokenUsageQuery): {
     }
     return { snapshot, ...(contextObservation ? { contextObservation } : {}) };
   }
-  if (q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
+  if (q.cliId === 'onlyloops' || q.cliId === 'cursor') return { snapshot: getSessionUsageSnapshot(q) };
   const read = readSessionUsage(q);
   const contextObservation = read ? observeContext(q, read) : undefined;
   return {

@@ -13,6 +13,7 @@ import { bytedcliSafeFingerprint, type BytedcliAuthorityRecheck, type BytedcliVe
 import { BytedcliBrokerError, bytedcliMinimalEnv, runBoundedBytedcliChild,
   type BytedcliChildRunner, type BytedcliTrustedCli, type BytedcliTrustedDbRuntime } from './bytedcli-broker-process.js';
 import { maskCredentialShapes } from './stuck-page-catalog.js';
+import { CREDENTIAL_TOKEN_PATTERNS, isJwtRun, redactJwtRuns, replaceDotRuns } from './credential-shapes.js';
 import { logger } from '../utils/logger.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
 import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
@@ -59,8 +60,18 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
       text = text.split(value).join('[REDACTED]');
     }
   }
-  text = maskCredentialShapes(text)
-    .replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*){2,}/g, run => {
+  // Structural whole-run JWS/JWE redaction first so the generic regex below
+  // cannot partially consume a five-segment JWE and leave ciphertext/tag.
+  text = redactJwtRuns(text);
+  text = maskCredentialShapes(text);
+  // Boundary-safe token prefixes (ghp_/AKIA/…), linear over the output.
+  for (const pattern of CREDENTIAL_TOKEN_PATTERNS) text = text.replace(pattern, '[REDACTED]');
+  text = replaceDotRuns(text, run => {
+      // Structural JWS/JWE recognition first: whole run (including a glued
+      // prefix and all JWE segments) is redacted in one linear pass. This
+      // also avoids matching `eyJ` inside ordinary identifiers such as
+      // `surveyJson.schema.v1`, whose header does not decode.
+      if (isJwtRun(run)) return '[REDACTED]';
       // Dotted Duty names, PSMs and account names are also base64url-shaped.
       // Scan every segment so a dotted prefix cannot hide a token. JWS uses
       // three segments; encrypted JWTs use five (possibly an empty key).
@@ -79,7 +90,8 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
         else output.push(parts[i++]!);
       }
       return output.join('.');
-    })
+    });
+  text = text
     .replace(/((?:"|\b)(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|jwt|authorization|cookie|client[_-]?secret|secret[_-]?access[_-]?key|device[_-]?code|authorize[_-]?url)(?:"\s*:|\s*[:=])\s*)(?:"(?:\\.|[^"\\])*"|[^\s,;}]+)/gi, '$1"[REDACTED]"')
     .replace(/\bBearer\s+[^\s"',;}]+/gi, 'Bearer [REDACTED]');
   return Buffer.from(text, 'utf8');
@@ -320,8 +332,10 @@ export class BytedcliExecutor {
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(0, deadline - Date.now()));
     request.signal?.addEventListener('abort', abort, { once: true }); if (request.signal?.aborted) abort();
     const active = { ...request, signal: controller.signal };
+    let settled: BytedcliExecResponse | undefined;
     try {
       const result = await this.abortable(entry.promise, controller.signal);
+      settled = result;
       this.duplicateWaiters--; counted = false;
       // Result source verification can itself touch the provider. Give it the
       // same quota/deadline as a fresh request, without re-dispatching business.
@@ -334,7 +348,7 @@ export class BytedcliExecutor {
       return result;
     } catch (error) {
       return rejectResponse(request, timedOut ? 'timeout' : errorCode(error), entry.identity ?? { kind: 'none' },
-        !!entry.dispatched && isBytedcliWriteLike(request.operation.effect));
+        !!entry.dispatched && isBytedcliWriteLike(request.operation.effect), settled?.upstream);
     } finally {
       if (counted) this.duplicateWaiters--; clearTimeout(timer);
       try { request.signal?.removeEventListener('abort', abort); }

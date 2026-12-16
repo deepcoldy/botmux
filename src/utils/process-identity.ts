@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
+import { darwinReadProcessLstart, darwinReadProcessStartIdentity, darwinReadUserExecutableImages } from './darwin-libproc.js';
 import { isPrivateDarwinRuntimeDirectory, isPrivateDarwinRuntimeFile } from './darwin-runtime-directory.js';
 import { procStatStartTime } from './proc-stat.js';
 import { TRAEX_DOMAIN_KEY_ENV_KEY, TRAEX_OCCUPANT_ID_ENV_KEY } from './traex-runtime-env.js';
@@ -206,23 +206,30 @@ function readPosixProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  // Preserve the legacy ps rendering whenever it works. The Darwin fallback
+  // separately reproduces ps's scrubbed-TZ local-time contract.
   const ps = systemPsBin();
-  if (!ps) return undefined;
-  try {
-    const started = execFileSync(
-      ps,
-      ['-o', 'lstart=', '-p', String(pid)],
-      {
-        encoding: 'utf-8',
-        timeout: timeoutMs,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(timeZone ? { TZ: timeZone } : {}) },
-      },
-    ).trim();
-    return started || undefined;
-  } catch {
-    return undefined;
+  if (ps) {
+    try {
+      const started = execFileSync(
+        ps,
+        ['-o', 'lstart=', '-p', String(pid)],
+        {
+          encoding: 'utf-8',
+          timeout: timeoutMs,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: { PATH: '/usr/bin:/bin', LANG: 'C', ...(timeZone ? { TZ: timeZone } : {}) },
+        },
+      ).trim();
+      if (started) return started;
+    } catch {
+      // Fall through to Darwin libproc bridge when setuid /bin/ps fails (e.g. sandbox-exec EPERM).
+    }
   }
+  if (process.platform === 'darwin') {
+    return darwinReadProcessLstart(pid, timeZone, { allowNodeBridge: true });
+  }
+  return undefined;
 }
 
 function systemPsBin(): string | undefined {

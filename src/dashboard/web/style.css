@@ -1424,32 +1424,45 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
   white-space: nowrap;
 }
 
-.resource-pill.accent {
+.resource-pill.accent,
+.resource-pill.is-accent {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--accent);
 }
 
 .resource-pill.accent > b,
-.resource-pill.accent .resource-reasons {
+.resource-pill.accent > strong,
+.resource-pill.accent .resource-reasons,
+.resource-pill.is-accent > b,
+.resource-pill.is-accent > strong,
+.resource-pill.is-accent .resource-reasons {
   color: var(--accent);
 }
 
-.resource-pill.ok {
+.resource-pill.ok,
+.resource-pill.is-ok {
   border-color: color-mix(in srgb, var(--success) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--success) 9%, transparent);
 }
 
-.resource-pill.ok > b {
+.resource-pill.ok > b,
+.resource-pill.ok > strong,
+.resource-pill.is-ok > b,
+.resource-pill.is-ok > strong {
   color: var(--success);
 }
 
-.resource-pill.warn {
+.resource-pill.warn,
+.resource-pill.is-warn {
   border-color: color-mix(in srgb, var(--warning) 40%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
 
-.resource-pill.warn > b {
+.resource-pill.warn > b,
+.resource-pill.warn > strong,
+.resource-pill.is-warn > b,
+.resource-pill.is-warn > strong {
   color: var(--warning);
 }
 
@@ -39814,6 +39827,10 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-path label { display: grid; gap: 8px; min-width: 0; }
 .oc-board .oc-path input { min-width: 0; width: 100%; box-sizing: border-box; font: 12px/1.5 ui-monospace,monospace; }
 .oc-board .oc-path :is(input,.btn-sm) { height: 34px; border-radius: 8px; padding: 6px 10px; }
+.oc-board .oc-followup { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px 0 10px; }
+.oc-board .oc-followup label { display: grid; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+.oc-board .oc-followup input { min-width: 0; width: 100%; box-sizing: border-box; height: 34px; border-radius: 8px; padding: 6px 10px; font: 12px/1.5 ui-monospace,monospace; }
+@media (max-width: 560px) { .oc-board .oc-followup { grid-template-columns: 1fr; } }
 .oc-board .oc-sheet:has(.oc-trace-info) {
   width: min(664px,100vw); overscroll-behavior: contain; --trace-inset: clamp(18px, 3vw, 34px);
 }
@@ -40060,3 +40077,15 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   padding: 12px;
 }
 .page-error-actions { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+
+.session-injection-update { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.session-injection-update > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
+.session-injection-result { margin-top: 12px; }
+.session-injection-result p { margin: 6px 0; }
+
+.session-injection-fleet { margin: 8px 0 16px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.session-injection-fleet-all { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.session-injection-fleet-bots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 16px; margin: 8px 0; max-height: 220px; overflow-y: auto; }
+.session-injection-fleet-bots label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+.session-injection-fleet-mode { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.session-injection-fleet > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }

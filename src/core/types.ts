@@ -526,6 +526,7 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    displayText?: string;
     userPrompt: string;
     cliInput: string;
     /** Earliest admission time of the opening/follow-up batch folded here. */
