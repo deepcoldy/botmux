@@ -383,11 +383,17 @@ describe('bound dispatch kickoff as proof of a dispatch topic', () => {
   it('does not count a pending (never posted) kickoff', async () => {
     await expect(deliver(async () => { throw new Error('reply failed'); })).rejects.toThrow();
     let release!: (id: string) => void;
-    const sending = deliver(() => new Promise<string>(resolve => { release = resolve; }));
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(proof()).toBe(false);
-    release('om_kickoff');
-    await sending;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const sending = deliver(() => new Promise<string>(resolve => { release = resolve; started(); }));
+    // The pending record must exist before checking that it is not bound.
+    await ready;
+    try {
+      expect(proof()).toBe(false);
+    } finally {
+      release('om_kickoff');
+      await sending;
+    }
     expect(proof()).toBe(true);
   });
 });
