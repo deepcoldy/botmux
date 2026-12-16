@@ -10010,7 +10010,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
   }
   // The App runner has no raw slash surface. Never inject maintenance text
   // into its PTY or submit it as a user turn on an older runner.
-  if (lastInitConfig?.cliId === 'codex-app' && isCompactCommandContent(msg.content)) {
+  if (isCodexAppCliId(lastInitConfig?.cliId) && isCompactCommandContent(msg.content)) {
     if (msg.turnId) requestCodexAppCompact(msg);
     else send({ type: 'user_notify', message: t('worker.codex_app.compact_unavailable') });
     return;
@@ -49370,7 +49370,7 @@ async function spawnCliBody(
   if (fallBackToFresh && cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     throw new Error(`Codex instance ${cfg.cliInstanceBinding.instanceId}: exact resume target unavailable; refusing fresh-session fallback`);
   }
-  if (cfg.forkSession && cfg.cliId === 'codex-app'
+  if (cfg.forkSession && isCodexAppCliId(cfg.cliId)
     && (fallBackToFresh || !effectiveResume || !effectiveCliSessionId || effectiveCliSessionId !== cfg.cliSessionId)) {
     throw new Error('Codex App fork requires the original source thread');
   }

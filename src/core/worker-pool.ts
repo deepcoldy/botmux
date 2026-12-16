@@ -23614,7 +23614,7 @@ export function isForkCapableSession(ds: DaemonSession): boolean {
   const botCfg = getBot(ds.larkAppId).config;
   const cliId = sessionCliId(ds, botCfg);
   if (!FORK_CAPABLE_CLI_IDS.has(cliId)) return false;
-  if (cliId === 'codex-app') return ds.session.status === 'active' && !isRemoteBackendSession(ds)
+  if (isCodexAppCliId(cliId)) return ds.session.status === 'active' && !isRemoteBackendSession(ds)
     && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
@@ -23775,7 +23775,7 @@ export async function forkClosedSession(
   // RPC (a live source reads that from initConfig). Terminal-fork eligibility
   // cannot be established after the fact, so fail closed.
   const closedCliId = session.cliLaunchSnapshot?.cliId ?? session.cliId ?? getBot(source.larkAppId).config.cliId;
-  if (closedCliId === 'codex' || closedCliId === 'codex-app' || closedCliId === 'traex') return { ok: false, error: 'fork_unsupported_backend' };
+  if (isCodexFamilyCliId(closedCliId) || closedCliId === 'traex') return { ok: false, error: 'fork_unsupported_backend' };
   // Workspace recycling may retire (or a resume may reopen) the source while
   // this copy waits behind the target lock; re-read it right before minting.
   const revalidate = (): string | undefined => {
