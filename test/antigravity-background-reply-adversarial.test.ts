@@ -249,24 +249,31 @@ describe('Background preview overlap probes', () => {
     { enabled: false, next: true, missing: false },
     { enabled: true, next: true, missing: true },
   ])('freezes the background card and UUID across retries ($enabled → $next, missing=$missing)', async ({ enabled, next, missing }) => {
-    vi.useFakeTimers();
+    // Real timers only: driving the retry setTimeout through vitest fake timers
+    // + advanceTimersByTimeAsync deadlocks under the `bun test` runner (the
+    // retry promise never resolves and the case hits the 180s timeout). A short
+    // real backoff keeps the test fast on both engines. The preference flip is
+    // applied inside the first POST so ordering is deterministic without any
+    // timer advancement.
     const h = rig();
     try {
       const { scope, handle } = daemonRig(h);
       const config = { followUpReply: true, replyFooterSession: enabled };
       scope.getBot = () => ({ config });
       scope.buildCanonicalFinalReplyCard = buildCanonicalFinalReplyCard;
-      scope.FINAL_OUTPUT_RETRY_BACKOFF_MS = [0, 5000];
+      scope.FINAL_OUTPUT_RETRY_BACKOFF_MS = [0, 40];
       scope.deliverWithRetry = loadWorkerPoolFunction('deliverWithRetry', scope);
       if (missing) scope.ds.session.sessionId = undefined;
-      scope.scopedReply.mockRejectedValueOnce(new Error('transient'));
+      scope.scopedReply.mockImplementationOnce(async () => {
+        // The card is already frozen into backgroundState.snapshot by now; flip
+        // the live preference (and restore the session id for the missing case)
+        // before the retry so a non-frozen rebuild would change the card.
+        config.replyFooterSession = next;
+        scope.ds.session.sessionId = h.scope.sessionId;
+        throw new Error('transient');
+      });
       const delivery = handle({ type: 'absorbed_reply', progress: true, backgroundProgress: true, source: 'text',
         turnId: 'om_footer', replyUuid: 'reply-1', answer: 'Progress' });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(scope.scopedReply).toHaveBeenCalledTimes(1);
-      config.replyFooterSession = next;
-      scope.ds.session.sessionId = h.scope.sessionId;
-      await vi.advanceTimersByTimeAsync(5000);
       await delivery;
       expect(scope.scopedReply).toHaveBeenCalledTimes(2);
       const [first, retry] = scope.scopedReply.mock.calls;
