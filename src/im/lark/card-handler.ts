@@ -110,6 +110,7 @@ import {
   sensitiveCardActionMeta,
 } from './card-action-routes.js';
 import { handleAskCardAction, isAskCardAction } from './ask-card.js';
+import { readDropdownFormButton } from './ask-form-elements.js';
 import {
   handleCompletionProposalAction,
   isCompletionProposalAction,
@@ -2518,7 +2519,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     };
   }
 
-  if (isAskCardAction(value?.action)) {
+  if (isAskCardAction(value?.action) || readDropdownFormButton(action?.name)) {
     return handleAskCardAction(data, { larkAppId });
   }
 
