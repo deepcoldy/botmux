@@ -7408,6 +7408,60 @@ async function cmdDelete(): Promise<void> {
  * （如 `claude /login`）后冷重启全部读隔离 bot，让下次 spawn 的 provisioning
  * 自动同步最新凭证。
  */
+/**
+ * `botmux protected-topic enable|rollback|check` — migrate ONE existing topic
+ * of a protected (dual-model) bot to protected result delivery, or roll one
+ * committed migration back. Host-only; the owning bot must be stopped (the
+ * store must not be held). See services/protected-topic-migration.ts.
+ */
+async function cmdProtectedTopic(argv: string[]): Promise<void> {
+  const usage = [
+    '用法:',
+    '  botmux protected-topic check    --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic enable   --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic rollback --bot <appId> --session <完整会话ID> --migration <迁移编号>',
+    '  会话所属机器人必须已停止（botmux stop-bot），一次只处理一个话题。',
+  ].join('\n');
+  const sub = argv[0];
+  const flag = (name: string): string | undefined => {
+    const i = argv.indexOf(name);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const appId = flag('--bot');
+  const sessionId = flag('--session');
+  const migrationId = flag('--migration');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (!['check', 'enable', 'rollback'].includes(sub ?? '') || !appId || !sessionId || !uuid.test(sessionId)
+      || (sub === 'rollback' && !migrationId)) {
+    console.error(usage);
+    process.exit(1);
+  }
+  if (isolatedCliProcess()) {
+    console.error(`❌ ${ISOLATED_CLI_OFFLINE_ERROR}`);
+    process.exit(1);
+  }
+  const { enableProtectedTopic, rollbackProtectedTopic, protectedBotRefusals, protectedRowRefusals } =
+    await import('./services/protected-topic-migration.js');
+  const dataDir = resolveDataDir();
+  const loadBot = () => loadBotConfigs().find(b => b.larkAppId === appId) as
+    import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined;
+  const report = (r: { outcome: string } & Record<string, unknown>): never => {
+    const ok = r.outcome === 'applied' || r.outcome === 'rolled_back' || r.outcome === 'eligible';
+    console.log(JSON.stringify(r));
+    process.exit(ok ? 0 : 2);
+  };
+  if (sub === 'check') {
+    const read = readSessionRowAsHost({ sessionId: sessionId!, larkAppId: appId! }, { dataDir });
+    if (read.outcome !== 'ok') report(read as { outcome: string });
+    const reasons = [...protectedBotRefusals(loadBot()), ...protectedRowRefusals((read as { row: import("./types.js").Session }).row)];
+    report(reasons.length ? { outcome: 'refused', reasons } : { outcome: 'eligible' });
+  }
+  if (sub === 'enable') {
+    report(enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, loadBot }) as { outcome: string });
+  }
+  report(rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir }) as { outcome: string });
+}
+
 async function cmdSuspend(): Promise<void> {
   const argv = process.argv.slice(3);
   const dryRun = argv.includes('--dry-run');
@@ -27044,6 +27098,7 @@ switch (command) {
   case 'rm':      await cmdDelete(); break;
   case 'resume':  await cmdResume(); break;
   case 'suspend': await cmdSuspend(); break;
+  case 'protected-topic': await cmdProtectedTopic(process.argv.slice(3)); break;
   case 'maintenance': await cmdMaintenance(process.argv.slice(3)); break;
   case 'slash':   await cmdSlash(); break;
   case 'cd': {

@@ -7101,7 +7101,9 @@ type UnownedRowOptions = {
 };
 
 /** One step over the fresh row: whether to publish it, and what to report. */
-type UnownedRowStep<T> = (current: Session) => { publish: boolean; result: T };
+/** `db` is the open BEGIN IMMEDIATE handle: a step may read or write other
+ *  tables of the same store, and those writes commit or roll back with the row. */
+type UnownedRowStep<T> = (current: Session, db: SqliteDatabaseLike) => { publish: boolean; result: T };
 
 function owned(heldBy: HolderReason): UnownedRowBlocked {
   return { outcome: 'owned', heldBy };
@@ -7144,6 +7146,7 @@ function runUnownedRowTxnWithFence<T>(
   let inTxn = false;
   const contract = hasContract ? sessionContractStore(dataDir, target.larkAppId) : undefined;
   try {
+    testOnlyBeforeUnownedRowBegin?.(target);
     db = openDbForOwnStore(dbPath);
     db.exec('BEGIN IMMEDIATE');
     inTxn = true;
@@ -7156,7 +7159,7 @@ function runUnownedRowTxnWithFence<T>(
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
     const previousChatId = current.chatId;
-    const { publish, result } = step(current);
+    const { publish, result } = step(current, db);
     if (!publish) return result;
     const write = () => {
       const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7202,6 +7205,30 @@ function sessionRowIsAdopted(row: Session): boolean {
  * so a multi-step host command (abandon: stop the worker, destroy the
  * backing, close) can re-judge ownership before each irreversible step.
  */
+/**
+ * Run a host-defined step over the FRESH row of its owning per-bot store with
+ * the same exclusion as {@link applySessionCommandUnowned}: refused while a
+ * daemon lease or fresh descriptor holds the store, and the lease re-read
+ * inside BEGIN IMMEDIATE, so a daemon load (which claims its lease in its own
+ * BEGIN IMMEDIATE) either commits before this step and makes it refuse, or
+ * waits until this step commits and then loads the published row.
+ */
+export function runSessionRowStepUnowned<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
+  return runUnownedRowTxn<T>(target, options, step);
+}
+
+let testOnlyBeforeUnownedRowBegin: ((target: { sessionId: string; larkAppId: string }) => void) | undefined;
+/** Runs after the pre-transaction holder probe and before BEGIN IMMEDIATE. */
+export function __testOnly_setBeforeUnownedRowBegin(
+  hook: ((target: { sessionId: string; larkAppId: string }) => void) | undefined,
+): void {
+  testOnlyBeforeUnownedRowBegin = hook;
+}
+
 export function readSessionRowUnowned(
   target: { sessionId: string; larkAppId: string },
   options: UnownedRowOptions = {},
