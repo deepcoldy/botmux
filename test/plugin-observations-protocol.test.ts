@@ -586,6 +586,13 @@ describe('plugin observations protocol & host security boundaries', () => {
     expect(containsSensitiveCallbackSecret(`https://example.com/${'&token=1'.repeat(10_000)}`)).toBe(false);
     expect(containsSensitiveCallbackSecret('/oauth/callback'.repeat(10_000))).toBe(false);
     expect(containsSensitiveCallbackSecret(`${'/oauth/callback'.repeat(10_000)}?foo=1`)).toBe(false);
+    // Unclosed/malformed brackets must not make the IPv6 authority scan O(N^2).
+    // 100k unclosed brackets take ~2.6s with the unbounded `[^\]]+` form but a
+    // few ms with the bounded IPv6 character class.
+    expect(containsSensitiveCallbackSecret('['.repeat(100_000) + 'a?foo=1')).toBe(false);
+    expect(containsSensitiveCallbackSecret('['.repeat(10_000) + ']?code=1')).toBe(false);
+    // A valid bracketed loopback after noise is still detected.
+    expect(containsSensitiveCallbackSecret('['.repeat(100) + '[::1]:9768?code=SECRET')).toBe(true);
     expect(Date.now() - redosStart).toBeLessThan(250);
 
     // Schedule error & VC transcript emitters must also redact sensitive URLs.
