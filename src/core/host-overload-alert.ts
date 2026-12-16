@@ -264,6 +264,14 @@ export interface OverloadState {
    * treat as announced to preserve the always-announce-recovery contract.
    */
   enterAnnounced?: boolean;
+  /**
+   * The dimensions confirmed at this episode's enter edge. The cross-window
+   * renotify re-alerts the same episode, so it must label the dimensions that
+   * were actually confirmed at entry — not a fresh recomputation from the
+   * current reading, which can be empty in the enter/exit hysteresis band or
+   * admit a not-yet-confirmed transient dimension (e.g. one high-PSI tick).
+   */
+  episodeReasons?: OverloadReason[];
 }
 
 export const INITIAL_OVERLOAD_STATE: OverloadState = { overloaded: false, lastEnteredAlertAt: 0 };
@@ -418,6 +426,8 @@ export function evaluateOverload(
       lastEnteredAlertAt: suppressed ? prev.lastEnteredAlertAt : now,
       // A suppressed enter sends no DM; its recovery must not announce one.
       enterAnnounced: !suppressed,
+      // Keep the confirmed dimensions for a possible cross-window renotify.
+      episodeReasons: reasons,
     };
     if (suppressed) return { nextState };
     return {
@@ -436,10 +446,10 @@ export function evaluateOverload(
     // fires at most once per continuous episode.
     if (prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
       && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs) {
-      const psi = reading.memoryPsi;
-      const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
-      const memoryPressureNow = psi === undefined ? memoryHigh : memoryHigh && psiPressureHigh(reading);
-      const reasons = enterReasons(reading, thresholds, memoryPressureNow);
+      // Reuse the entry-confirmed dimensions. Recomputing from the current
+      // reading would either lose them in the enter/exit hysteresis band (a
+      // label of "资源") or admit an unconfirmed transient memory sample.
+      const reasons = prev.episodeReasons ?? [];
       const nextState: OverloadState = { ...prev, enterAnnounced: true, lastEnteredAlertAt: now };
       return {
         nextState,

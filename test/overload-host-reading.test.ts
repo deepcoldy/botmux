@@ -193,9 +193,9 @@ describe('Linux memory PSI alert', () => {
   });
 
   it('ignores a pending confirmation armed under a different live memory threshold', () => {
-    // Kimi R2 P2-2: thresholds are re-read every tick. A pending armed at 92%
-    // must not be confirmable by a single sample after the enter line is raised
-    // to 99%; the two-sample sequence restarts under the new threshold.
+    // Thresholds are re-read every tick. A pending armed at 92% must not be
+    // confirmable by a single sample after the enter line is raised to 99%; the
+    // two-sample sequence restarts under the new threshold.
     const total = 16 * 1024 ** 3;
     const readingAt = (frac: number) => ({
       load15: 1,
