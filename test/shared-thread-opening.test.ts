@@ -23,6 +23,29 @@ function fixture() {
 }
 
 describe('new shared thread binding', () => {
+  it('captures creation defaults before a concurrent configuration change', async () => {
+    const f = fixture();
+    const defaults = { model: 'provider-a/model-a', reasoningEffort: 'medium' as const };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const request = vi.fn(async (method: string, params: unknown) => {
+      if (method === 'thread/start') await pending;
+      return { thread: { id: 'native-thread', name: 'New topic' } };
+    });
+    const opening = openSharedThread(f.mutate, { request }, defaults);
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: '/tmp/project', ephemeral: false, model: 'provider-a/model-a',
+      config: { model_reasoning_effort: 'medium' },
+    });
+    f.row().model = 'provider-b/model-b';
+    f.row().reasoningEffort = 'high';
+    release();
+    await opening;
+    await openSharedThread(f.mutate, { request }, { model: 'provider-b/model-b', reasoningEffort: 'high' });
+    expect(request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
+    expect(f.row().cliSessionId).toBe('native-thread');
+  });
+
   it('uses effective launch settings instead of stale session metadata', async () => {
     const f = fixture();
     f.row().model = 'stale-recorded-model';
