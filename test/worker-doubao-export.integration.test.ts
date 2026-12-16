@@ -14,7 +14,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first native start');
     appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', tool_calls: [
       { id: 'ask-1', function: { name: 'interaction.ask', arguments: '{}' } },
-    ] }) + '\n');
+    ] }) + '\n' + JSON.stringify({ role: 'user', content: 'Continue with the plan.' }) + '\n');
     await s.waitUntil(() => s.messages.some(m => m.type === 'thinking_update'
       && m.entries.some(e => e.kind === 'tool_call' && e.id === 'ask-1')), 'question attributed');
     const before = s.messages.length;

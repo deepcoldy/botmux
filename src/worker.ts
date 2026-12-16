@@ -25431,7 +25431,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           if (owner) {
             restoredLiveOwner = true;
             recoveredOffset = proof!.trajectoryOffset;
-            doubaoTurnTools.restoreQuestions(owner, rolloutPath, checkpoint!.offsetAtMark, recoveredOffset);
+            doubaoTurnTools.restoreQuestions(owner, rolloutPath, checkpoint!.offsetAtMark, recoveredOffset, journalPath);
             recoveredAssignmentOffset = user.assignmentOffset;
             const nativeSessionId = lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
             const pid = (backend as { cliPid?: number } | null)?.cliPid ?? backend?.getChildPid?.();

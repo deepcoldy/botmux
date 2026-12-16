@@ -48,46 +48,61 @@ const TRAJECTORY_FILE = 'trajectory.jsonl';
 // abandoned tool forever if the CLI never writes the matching row.
 const DOUBAO_QUESTION_HOLD_MS = 150_000;
 
-/** Only observe calls attributed by the queue. No question text or answers
- *  are needed. Scope by turn object so a stop or retry cannot inherit a wait. */
-export class DoubaoTurnTools {
-  private readonly calls = new WeakMap<CodexPendingTurn, Set<string>>();
-  private readonly questions = new WeakMap<CodexPendingTurn, Map<string, number>>();
+class DoubaoToolState {
+  private readonly seen = new Set<string>();
+  readonly questions = new Map<string, number>();
+  liveCount = 0;
 
-  observe(turn: CodexPendingTurn, entries: readonly CodexCotEntry[]): void {
+  record(entries: readonly CodexCotEntry[], restoredDeadline?: number): void {
     for (const entry of entries) {
       if (entry?.kind === 'tool_result') {
-        this.questions.get(turn)?.delete(entry.id);
+        // The bounded recovery window can contain a result without its call.
+        if (restoredDeadline !== undefined) this.seen.add(entry.id);
+        this.questions.delete(entry.id);
         continue;
       }
       if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
-      let ids = this.calls.get(turn);
-      if (!ids) this.calls.set(turn, ids = new Set());
-      if (ids.has(entry.id)) continue; // replay must not renew a wait
-      ids.add(entry.id);
-      if (entry.name !== 'interaction.ask') continue;
-      let pending = this.questions.get(turn);
-      if (!pending) this.questions.set(turn, pending = new Map());
-      pending.set(entry.id, Date.now() + DOUBAO_QUESTION_HOLD_MS);
+      if (this.seen.has(entry.id)) continue;
+      this.seen.add(entry.id);
+      // Historical calls suppress replays but never contribute to export status.
+      if (restoredDeadline === undefined) this.liveCount++;
+      if (entry.name === 'interaction.ask') {
+        this.questions.set(entry.id, restoredDeadline ?? Date.now() + DOUBAO_QUESTION_HOLD_MS);
+      }
     }
+  }
+}
+
+/** Only observe calls attributed by the queue. No question text or answers
+ *  are needed. Scope by turn object so a stop or retry cannot inherit a wait. */
+export class DoubaoTurnTools {
+  private readonly states = new WeakMap<CodexPendingTurn, DoubaoToolState>();
+
+  observe(turn: CodexPendingTurn, entries: readonly CodexCotEntry[]): void {
+    let state = this.states.get(turn);
+    if (!state) this.states.set(turn, state = new DoubaoToolState());
+    state.record(entries);
   }
 
   count(turn: CodexPendingTurn): number {
-    return this.calls.get(turn)?.size ?? 0;
+    return this.states.get(turn)?.liveCount ?? 0;
   }
 
   /** Only called after doubaoLiveUser proved the surviving execution. The
    *  checkpoint has already consumed these rows. Restore the wait without
    *  replaying progress or changing the export status count. Native rows lack
-   *  timestamps, so use the file's last write, never the reattach time. */
-  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number): void {
-    if (!Number.isSafeInteger(mark) || mark < 0 || mark >= frontier) return;
+   *  timestamps. Neither a reattach nor a post-checkpoint append can date
+   *  a question that was already observed at the saved frontier. */
+  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number, journalPath?: string): void {
+    if (this.states.has(turn) || !Number.isSafeInteger(mark) || mark < 0 || mark >= frontier) return;
     try {
       const stat = statSync(path);
-      const now = Date.now();
-      const deadline = stat.mtimeMs + DOUBAO_QUESTION_HOLD_MS;
-      if (stat.size < frontier || stat.mtimeMs > now || deadline <= now) return;
-      const pending = new Map<string, number>();
+      const checkpointTime = journalPath ? statSync(journalPath).mtimeMs : stat.mtimeMs;
+      const lastWrite = Math.min(stat.mtimeMs, checkpointTime);
+      if (stat.size < frontier || lastWrite > Date.now()) return;
+      const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
+      let state = new DoubaoToolState();
+      let request = turn.nativeInputText;
       const start = Math.max(mark, frontier - 1024 * 1024);
       const scan = scanJsonlFromOffset(path, start, {
         expectedStat: stat, endOffset: frontier,
@@ -95,22 +110,27 @@ export class DoubaoTurnTools {
           if (offset === start && start !== mark) return; // possibly a partial row
           const event = parseTrajectoryLine(path, line, offset);
           if (!event) return;
-          if ('userRow' in event || event.kind === 'assistant_final') {
-            pending.clear();
+          if ('userRow' in event) {
+            // The mark may precede the native request. Discard ownerless
+            // calls only at its opening row. doubaoLiveUser ruled out any
+            // successor assignment, so later rows are continuations.
+            if (request && userRowOpens(event.userRow, request)) {
+              state = new DoubaoToolState();
+              request = undefined;
+            }
             return;
           }
-          for (const entry of event.cotEntries ?? []) {
-            if (entry.kind === 'tool_call' && entry.name === 'interaction.ask') pending.set(entry.id, deadline);
-            if (entry.kind === 'tool_result') pending.delete(entry.id);
-          }
+          if (event.kind === 'assistant_final') state.questions.clear();
+          else if (event.cotEntries) state.record(event.cotEntries, deadline);
         },
       });
-      if (scan?.newOffset === frontier && pending.size) this.questions.set(turn, pending);
+      // Keep seen IDs even for answered or expired asks replayed past the cursor.
+      if (scan?.newOffset === frontier) this.states.set(turn, state);
     } catch { /* Missing evidence cannot block the normal idle recovery. */ }
   }
 
   waiting(turn: CodexPendingTurn): boolean {
-    const pending = this.questions.get(turn);
+    const pending = this.states.get(turn)?.questions;
     if (!pending || !turn.started || turn.finalText !== undefined) return false;
     const now = Date.now();
     for (const deadline of pending.values()) if (now < deadline) return true;

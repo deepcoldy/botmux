@@ -505,6 +505,77 @@ describe('Doubao export recovery authority', () => {
 });
 
 describe('Doubao live submission proof', () => {
+  const question = { kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' } as const;
+  const askRow = { role: 'assistant', tool_calls: [{ id: question.id, function: { name: question.name, arguments: '{}' } }] };
+  const answerRow = { role: 'tool', tool_call_id: question.id, content: 'selected' };
+  const request = { role: 'user', content: 'Inspect the workspace' };
+  function reconnect(rows: readonly unknown[], age = 100_000, detachedReplay = false) {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-question-replay-'));
+    const { trajectory } = makeSession(root);
+    const journal = join(root, 'journal.json');
+    const content = rows.map(row => JSON.stringify(row) + '\n').join('');
+    writeFileSync(trajectory, content);
+    writeFileSync(journal, '{}');
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    utimesSync(journal, start, start);
+    if (detachedReplay) {
+      appendFileSync(trajectory, JSON.stringify(askRow) + '\n');
+      const later = new Date(start.getTime() + age);
+      utimesSync(trajectory, later, later);
+    }
+    const turn = { turnId: 'reattach', started: true, nativeInputText: request.content };
+    const tools = new DoubaoTurnTools();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + age);
+    try {
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content), journal);
+      return { tools, turn, clock, start: start.getTime() };
+    } catch (error) { clock.mockRestore(); throw error; }
+  }
+
+  it('keeps an open question through a native continuation without renewing its deadline on replay', () => {
+    const { tools, turn, clock, start } = reconnect([request, askRow, { role: 'user', content: 'Continue with the plan.' }]);
+    try {
+      expect(tools.waiting(turn)).toBe(true);
+      tools.observe(turn, [question]);
+      expect(tools.count(turn)).toBe(0);
+      clock.mockReturnValue(start + 151_000);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('drops calls before the matching request but not later native continuations', () => {
+    const { tools, turn, clock } = reconnect([askRow, request]);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([
+    ['before the checkpoint', [askRow, answerRow, askRow], 100_000, false],
+    ['after the checkpoint', [askRow, answerRow], 100_000, false],
+    ['after expiry', [askRow], 160_000, false],
+    ['written during detachment after expiry', [askRow], 160_000, true],
+    ['with only the answer in the scan window', [askRow, { role: 'tool', tool_call_id: 'large', content: 'x'.repeat(1024 * 1024) }, answerRow], 100_000, false],
+    ['after a terminal answer', [askRow, { role: 'assistant', content: 'Done' }], 100_000, false],
+  ] as const)('ignores a question replay %s while counting new calls', (_, rows, age, detached) => {
+    const { tools, turn, clock } = reconnect(rows, age, detached);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ ...question, id: 'new' }]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'new', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
   it('recovers only open questions within the verified mark and never renews them on reattach', () => {
     const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-live-question-')));
     const ask = (id: string) => JSON.stringify({ role: 'assistant', tool_calls: [
