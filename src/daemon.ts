@@ -101,6 +101,7 @@ import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
 import { deliverPublishedReport, ReportProvenanceStaleError, type ReportDeliveryResponse } from './core/report-publication.js';
 import {
   REPORT_SOURCE_REPLY_ROUTE,
+  buildReportCard,
   deliverReportSourceReply,
   buildReportReplyContext,
   markReportReplyInput,
@@ -273,7 +274,7 @@ import {
   type VcMeetingConsumerProfileConfig,
 } from './bot-registry.js';
 import { resolveHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from './im/lark/streaming-card-buttons.js';
-import { buildMarkdownCard, contextPercentUsed } from './im/lark/md-card.js';
+import { contextPercentUsed } from './im/lark/md-card.js';
 import { setDisplayNameRefresher, findConfigField, applyConfigField, setAssistantModeEnabledHook } from './services/bot-config-store.js';
 import { registerPinStreamingCardChangeHandler } from './services/pin-streaming-card-change.js';
 import { broadcastFollowUpReplyToWorkers, registerFollowUpReplyChangeHandler } from './services/follow-up-reply-change.js';
@@ -13726,13 +13727,14 @@ ipcRoute('POST', REPORT_SOURCE_REPLY_ROUTE, async (req, res) => {
     dataDir: config.session.dataDir,
     secret: loadOrCreateDispatchReportBindingSecret(config.session.dataDir),
     selfLarkAppId: selfDaemonLarkAppId,
+    footerPreferences: getBot(selfDaemonLarkAppId).config,
     session: id => findActiveBySessionId(id)?.session ?? sessionStore.getSession(id),
-    publish: async (content, target) => {
+    publish: async (cardJson, target) => {
       const ds = findActiveBySessionId(target.sessionId);
       if (!ds || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly })) {
         throw Object.assign(new Error('report_reply_source_changed'), { name: 'ReportReplySourceChangedError' });
       }
-      return sessionReply(sessionAnchorId(ds), buildMarkdownCard(content, undefined, ''), 'interactive',
+      return sessionReply(sessionAnchorId(ds), cardJson, 'interactive',
         ds.larkAppId, undefined, { sourceSessionId: ds.session.sessionId, uuid: target.uuid,
           replyTarget: { mode: 'thread', rootMessageId: target.rootMessageId }, beforeWrite: target.beforeWrite });
     },
@@ -13910,7 +13912,7 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
       ? 'private_card'
       : !larkTransportEnabled({ chatId: ds!.chatId, apiOnly: bot.apiOnly }) ? 'no_lark_transport' : undefined;
     if (blockedBy) return unpublished({ publicationError: 'report_publication_unavailable', blockedBy });
-    const card = buildMarkdownCard(buildRelayFallbackReportMarkdown(reason, fallback.content), undefined, '');
+    const card = buildReportCard(buildRelayFallbackReportMarkdown(reason, fallback.content), sourceSessionId, bot);
     let published: ReportDeliveryResponse;
     try {
       published = await deliverPublishedReport({
@@ -14054,7 +14056,7 @@ ipcRoute('POST', REPORT_SESSION_RELAY_ROUTE, async (req, res) => {
       || !larkTransportEnabled({ chatId: ds.chatId, apiOnly: getBot(ds.larkAppId).config.apiOnly }))) {
       return jsonRes(res, 403, { ok: false, error: 'report_publication_unavailable' });
     }
-    const publicationCard = publication ? buildMarkdownCard(decision.content, undefined, '') : '';
+    const publicationCard = publication ? buildReportCard(decision.content, sourceSessionId, getBot(ds.larkAppId).config) : '';
     const delivered = publication ? await deliverPublishedReport({
       dataDir: config.session.dataDir,
       key: decision.deliveryKey!,
