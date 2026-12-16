@@ -13,7 +13,7 @@ import {
 const APP_ID = 'cli_cred_transition_test';
 const ENV_KEYS = [
   'BOTS_CONFIG', 'SESSION_DATA_DIR', 'BOTMUX_LARK_APP_ID', 'BOTMUX_LARK_HOSTED',
-  'BOTMUX_SEND_RELAY', 'BOTMUX_READ_ISOLATION',
+  'BOTMUX_SEND_RELAY', 'BOTMUX_READ_ISOLATION', 'BOTMUX_SESSION_ID',
 ] as const;
 
 describe('send-cred transport/isolation transitions', () => {
@@ -110,6 +110,28 @@ describe('send-cred transport/isolation transitions', () => {
     writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
     current(false, false);
     await expect(registerSelfFromCredFile()).rejects.toThrow();
+    expect(() => getBot(APP_ID)).toThrow();
+  });
+
+  it('accepts marker-less direct cred with an exact transport-enabled host attestation', async () => {
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'current-host-proven-secret' });
+    current(false, false);
+    process.env.BOTMUX_SESSION_ID = 'sid_host_proven';
+    await registerSelfFromCredFile(undefined, {
+      sessionId: 'sid_host_proven', turnId: 'om_host_proven', larkAppId: APP_ID,
+      larkTransportEnabled: true, requiresCodexAppLedger: false,
+    });
+    expect(getBot(APP_ID).config.larkAppSecret).toBe('current-host-proven-secret');
+  });
+
+  it('rejects a pre-transport-field host proof instead of treating it as enabled', async () => {
+    writeWorkerSendCred(dataDir, { larkAppId: APP_ID, larkAppSecret: 'stale-direct-secret' });
+    current(false, false);
+    process.env.BOTMUX_SESSION_ID = 'sid_old_daemon';
+    await expect(registerSelfFromCredFile(undefined, {
+      sessionId: 'sid_old_daemon', turnId: 'om_old_daemon', larkAppId: APP_ID,
+      requiresCodexAppLedger: false,
+    })).rejects.toThrow();
     expect(() => getBot(APP_ID)).toThrow();
   });
 

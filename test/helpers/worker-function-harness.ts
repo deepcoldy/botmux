@@ -84,6 +84,7 @@ import { locateOnPath } from '../../src/adapters/cli/registry.js';
 import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
+import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
@@ -686,6 +687,20 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // so the AST-evaluated function resolves it (Bun shard
     // worker-traex-snapshot-initial-prompt exercises this call).
     if (key === 'migrateLegacySandboxFields') return migrateLegacySandboxFields;
+    // spawnCliBody now enters the credential synchronization seam even for a
+    // non-sandbox spawn (the helper itself no-ops). Preserve an explicit legacy
+    // writeWorkerSendCred stub when a fixture owns one; otherwise forward to
+    // the real helper so the AST-extracted function never sees an undefined
+    // import. This is exercised by the Bun worker-traex spawn-body partition.
+    if (key === 'syncWorkerSendCredForSpawn') return (input: {
+      sessionDataDir: string; sandboxRequested: boolean;
+      cred: Parameters<typeof realSyncWorkerSendCredForSpawn>[0]['cred'];
+      onWarning?: (error: Error) => void;
+    }) => {
+      const legacy = scope.writeWorkerSendCred;
+      if (typeof legacy === 'function') return legacy(input.sessionDataDir, input.cred);
+      return realSyncWorkerSendCredForSpawn(input);
+    };
     if (key === 'ATOMCODE_MCP_SERVERS_ENV') return ATOMCODE_MCP_SERVERS_ENV;
     if (key === 'buildAtomcodeDynamicMcpServersEnv') return buildAtomcodeDynamicMcpServersEnv;
     if (key === 'resolveAtomcodeLaunchAdditionalDirs') return resolveAtomcodeLaunchAdditionalDirs;

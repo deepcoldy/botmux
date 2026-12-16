@@ -63,6 +63,7 @@ import {
   canUseLiveHostedCredentialWithoutRelay,
   lookupCliLiveBotConfig,
   registerSelfFromCredFile,
+  DirectCredentialAttestationRequiredError,
   resolveCliHostedTransport,
   type CliLiveBotLookup,
 } from './cli/self-credential-registration.js';
@@ -13997,7 +13998,15 @@ async function cmdSend(
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
   // Read isolation: the sandboxed CLI is denied bots.json → register this bot
   // from its own worker-written cred file instead (see registerSelfFromCredFile).
-  await registerSelfFromCredFile();
+  try {
+    await registerSelfFromCredFile(undefined, isolatedManagedOriginCtx);
+  } catch (error) {
+    if (error instanceof DirectCredentialAttestationRequiredError) {
+      console.error(error.message);
+      process.exit(2);
+    }
+    throw error;
+  }
   for (const flag of ['--video', '--videos', '--video-cover', '--video-covers']) {
     if (flagPresentButValueMissing(rest, flag, true)) {
       console.error(`botmux send: ${flag} 需要路径参数`);
@@ -14830,6 +14839,7 @@ async function cmdSend(
       || fresh.turnId !== isolatedManagedOriginCtx.turnId
       || fresh.dispatchAttempt !== isolatedManagedOriginCtx.dispatchAttempt
       || fresh.larkAppId !== isolatedManagedOriginCtx.larkAppId
+      || fresh.larkTransportEnabled !== isolatedManagedOriginCtx.larkTransportEnabled
       || fresh.requiresCodexAppLedger !== isolatedManagedOriginCtx.requiresCodexAppLedger) {
       throw new Error('managed origin changed before provider effect');
     }
@@ -16853,6 +16863,11 @@ async function cmdSend(
 
     const nonOpenId = classified.toResolve;
     if (nonOpenId.length > 0) {
+      // Auth/contact/member reads are provider effects too. Revalidate the
+      // same managed origin BEFORE the first lookup, not only before the final
+      // message write: a transport flip after registration must produce zero
+      // provider traffic. The final write fence below remains in place.
+      await revalidateIsolatedOrigin();
       const { resolveAllowedUsersWithMap, listChatUserMembers } = await import('./im/lark/client.js');
       const { map, errored } = await resolveAllowedUsersWithMap(
         s.larkAppId, nonOpenId.map(r => r.identifier),

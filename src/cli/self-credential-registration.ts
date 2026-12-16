@@ -22,10 +22,18 @@ import {
   managedOriginIsolationSentinelAccess,
   managedOriginLegacyIsolationProbeAccess,
 } from '../core/managed-origin-capability.js';
+import type { ManagedOriginAttestation } from '../core/managed-origin-attestation.js';
 
 export type CliLiveBotLookup =
   | { status: 'loaded'; live: BotConfig | undefined }
   | { status: 'unavailable' };
+
+/** A preflight refusal, not a credential I/O failure. cmdSend translates this
+ * exact class to its established exit-2 contract; unit callers can still assert
+ * the throw without terminating their process. */
+export class DirectCredentialAttestationRequiredError extends Error {
+  readonly name = 'DirectCredentialAttestationRequiredError';
+}
 
 /** The one live-registry lookup shared by transport selection, self registration
  * and the history/quoted host bypass. An unreadable registry is never treated as
@@ -104,10 +112,13 @@ export function hasReadIsolationCredChannel(): boolean {
 /** Under read isolation the CLI is denied bots.json, so the worker writes this
  *  bot's credential capability for the CURRENT isolated spawn. Hosted panes use
  *  only their authenticated relay; direct panes reconstruct the direct client.
- *  Non-isolated callers ignore the outliving file and register the live bots.json
- *  entry instead, so a transport/sandbox switch cannot reuse stale authority. */
+ *  Non-isolated callers normally register the live bots.json entry instead. If
+ *  the registry is unavailable, a marker-less host-proven subprocess may pass
+ *  the attestation ALREADY acquired by cmdSend: only a matching session/app
+ *  proof with explicit current transport-enabled can authorize the direct file. */
 export async function registerSelfFromCredFile(
   sharedLiveLookup?: CliLiveBotLookup,
+  hostAttestation?: ManagedOriginAttestation,
 ): Promise<void> {
   const appId = process.env.BOTMUX_LARK_APP_ID;
   const sd = process.env.SESSION_DATA_DIR;
@@ -149,15 +160,20 @@ export async function registerSelfFromCredFile(
       }
       return;
     }
-    // A non-isolated process is never the current writer of send-cred.json:
-    // that private channel belongs to a sandboxed/read-isolated spawn. If the
-    // live registry is unavailable, any direct cred still present here is an
-    // outliving capability, not proof of the bot's current transport. Refuse
-    // to reconstruct it: a pre-apiOnly secret must not restore Feishu access
-    // after the host BOTMUX_API_ONLY marker is stripped from the child env.
-    // The read-isolation path below still trusts its current-spawn channel.
-    if (hasCredFile) {
-      throw new Error(
+    // Without an isolation signal, a direct file is not self-authenticating.
+    // Refuse the pre-apiOnly stale-secret shape unless the caller supplies the
+    // daemon proof it ALREADY obtained for this exact session/app and that
+    // proof explicitly says transport is currently enabled. Absence of the new
+    // field (old daemon), a proof for another app/session, or apiOnly/virtual
+    // no-transport all fail closed. cmdSend reuses this same proof for its later
+    // permission and pre-provider-effect revalidation, so no extra challenge or
+    // timing window is introduced for host-proven minimal subprocesses.
+    const hostProvenDirect = hostAttestation !== undefined
+      && hostAttestation.sessionId === process.env.BOTMUX_SESSION_ID
+      && hostAttestation.larkAppId === appId
+      && hostAttestation.larkTransportEnabled === true;
+    if (hasCredFile && !hostProvenDirect) {
+      throw new DirectCredentialAttestationRequiredError(
         'botmux 无法确认当前 Bot 的传输配置：bots.json 不可读，且检测到遗留的 send-cred 凭据；'
         + '已拒绝使用旧凭据恢复飞书传输。请恢复 bots.json 可读性，或在当前读隔离会话内重试。',
       );

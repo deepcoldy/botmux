@@ -2174,6 +2174,9 @@ async function handleManagedOriginAttestation(
         ...(origin.callerOpenId ? { callerOpenId: origin.callerOpenId } : {}),
         larkAppId: ds.larkAppId,
         allowArbitraryMention: scheduleBot?.config.allowArbitraryMention === true,
+        larkTransportEnabled: scheduleBot
+          ? larkTransportEnabled({ chatId: live.chatId, apiOnly: scheduleBot.config.apiOnly })
+          : false,
         ...(origin.dispatchAttempt !== undefined
           ? { dispatchAttempt: origin.dispatchAttempt }
           : {}),
