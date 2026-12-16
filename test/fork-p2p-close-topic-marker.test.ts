@@ -12,6 +12,8 @@ import {
   __resetP2pForceTopicRootsForTest,
 } from '../src/services/p2p-force-topic-store.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { handleCommand, type CommandHandlerDeps } from '../src/core/command-handler.js';
+import { t } from '../src/i18n/index.js';
 
 const APP_ID = 'app-fork-p2p-close';
 const CHAT_ID = 'oc_dm_fork_close';
@@ -85,5 +87,59 @@ describe('closing a /fork DM child ends its topic lifecycle', () => {
     // A regular /t topic marker is user-intent state the close path must not
     // touch even though the session row goes away.
     expect(isP2pForceTopicRoot(APP_ID, rootId, CHAT_ID)).toBe(true);
+  });
+});
+
+describe('OnlyLoops reset preserves explicit DM topic routing by refusing replacement', () => {
+  function liveOnlyLoops(rootId: string, forkedFrom?: string): DaemonSession {
+    const ds = registerSession({ rootId, forkedFrom });
+    ds.session.cliId = 'onlyloops';
+    ds.worker = { killed: false, connected: true, send: vi.fn() } as unknown as DaemonSession['worker'];
+    ds.workerReady = true;
+    ds.cliReady = true;
+    ds.lastScreenStatus = 'idle';
+    sessionStore.updateSession(ds.session);
+    vi.mocked(botRegistry.getBot).mockReturnValue({
+      config: { cliId: 'onlyloops', larkAppId: APP_ID, locale: 'zh' },
+      resolvedAllowedUsers: ['ou_owner'], resolvedBlockedUsers: [],
+    } as any);
+    return ds;
+  }
+
+  async function attemptReset(ds: DaemonSession, rootId: string): Promise<CommandHandlerDeps> {
+    const activeSessions = new Map([[activeSessionKey(ds), ds]]);
+    workerPool.setActiveSessionsRegistry(activeSessions);
+    const deps: CommandHandlerDeps = {
+      activeSessions,
+      sessionReply: vi.fn(async () => 'reply-msg-id'),
+      getActiveCount: vi.fn(() => activeSessions.size),
+      lastRepoScan: new Map(),
+      prewarmDocCommentSession: vi.fn(async () => {}),
+      canRunQueuedFork: vi.fn(() => true),
+    };
+    await handleCommand('/new', rootId, {
+      messageId: `om_reset_${rootId}`, rootId, senderId: 'ou_owner', senderType: 'user',
+      msgType: 'text', content: '/new', chatType: 'p2p', createTime: String(Date.now()),
+    }, deps, APP_ID);
+    return deps;
+  }
+
+  it.each([
+    { name: '/fork child', rootId: 'om_reset_fork_child', forkedFrom: 'parent-session' },
+    { name: 'plain /t topic', rootId: 'om_reset_plain_topic', forkedFrom: undefined },
+  ])('refuses a $name before close and keeps its durable marker', async ({ rootId, forkedFrom }) => {
+    const ds = liveOnlyLoops(rootId, forkedFrom);
+    recordP2pForceTopicRoot(APP_ID, rootId, CHAT_ID, { durable: true });
+    const close = vi.spyOn(workerPool, 'closeSession');
+    const fork = vi.spyOn(workerPool, 'forkWorker');
+
+    const deps = await attemptReset(ds, rootId);
+
+    expect(close).not.toHaveBeenCalled();
+    expect(fork).not.toHaveBeenCalled();
+    expect(ds.session.status).toBe('active');
+    expect(isP2pForceTopicRoot(APP_ID, rootId, CHAT_ID)).toBe(true);
+    expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1])
+      .toBe(t('cmd.onlyloops.reset_unsupported', undefined, 'zh'));
   });
 });

@@ -27588,8 +27588,15 @@ function deferForkBehindDeviceIsolationFreeze(
 ): boolean {
   let skipped = false;
   const turnId = extractForkTurnId(resumeOrTurnId);
-  const deferred = deferWorkerSpawnDuringDeviceIsolation(ds.session.sessionId, () => {
-    if (findActiveBySessionId(ds.session.sessionId) !== ds) return;
+  const deferredSessionId = ds.session.sessionId;
+  const deferred = deferWorkerSpawnDuringDeviceIsolation(deferredSessionId, () => {
+    if (findActiveBySessionId(deferredSessionId) !== ds) {
+      // The DaemonSession object is reused across same-anchor replacements.
+      // Never replay an older deferred launch into its newer session id.
+      if (turnId) opts.onDeferredLaunchFailed?.(turnId, new Error('session_replaced'));
+      opts.onAdmission?.('rejected');
+      return;
+    }
     let replaying = true;
     let replayAdmission: WorkerForkAdmission | undefined;
     let replayMemoryRejected = false;
@@ -27636,7 +27643,7 @@ function deferForkBehindDeviceIsolationFreeze(
         `[${tag(ds)}] Deferred device-isolation worker replay failed: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-      if (findActiveBySessionId(ds.session.sessionId) === ds) {
+      if (findActiveBySessionId(deferredSessionId) === ds) {
         if (replayAdmission !== 'accepted') {
           reportReplayFailure(error);
         }
