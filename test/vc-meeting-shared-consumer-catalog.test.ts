@@ -3,20 +3,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveVcMeetingConsumerProfiles } from '../src/bot-registry.js';
+import * as globalConfig from '../src/global-config.js';
+import * as store from '../src/services/vc-meeting-shared-consumer-catalog-store.js';
+import * as bind from '../src/services/vc-meeting-shared-consumer-catalog.js';
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class FakeClient {} }));
 
 /**
- * 每个用例都从干净模块图起：全局配置有读缓存，而共享目录的读路径三态判定
+ * 每个用例都失效全局配置的读缓存；共享目录的读路径三态判定
  * （uninitialized / explicit_empty / profiles）正是靠原始 JSON 区分的。
  */
 async function freshModules() {
-  vi.resetModules();
-  return {
-    globalConfig: await import('../src/global-config.js'),
-    store: await import('../src/services/vc-meeting-shared-consumer-catalog-store.js'),
-    bind: await import('../src/services/vc-meeting-shared-consumer-catalog.js'),
-  };
+  globalConfig.invalidateGlobalConfigCache();
+  return { globalConfig, store, bind };
 }
 
 type Raw = Record<string, unknown>;
