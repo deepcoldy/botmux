@@ -404,6 +404,37 @@ describe('user authorization Card 2.0', () => {
     expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a stateless ephemeral card discoverable by reset through the terminal patch', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sendUserMessage).mockRejectedValue(new Error('DM unavailable'));
+    vi.mocked(sendEphemeralCard).mockResolvedValue('om_ephemeral_1');
+    let finishDelete!: (value: boolean) => void;
+    vi.mocked(deleteEphemeralCard).mockImplementation(
+      () => new Promise<boolean>(resolve => { finishDelete = resolve; }),
+    );
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'user-token' }));
+    const deviceAuth: UserAuthorizationRequest = {
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    };
+    await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: false, chatId: 'oc_group',
+      authorization: deviceAuth, replyText: vi.fn(async () => 'om_public'), replyCard: vi.fn(),
+    });
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+    // Stateless cards are absent from `cards`; reset must still reach the record
+    // while its terminal patch is in flight (it stays in activeRecords).
+    __testOnly_resetUserAuthorizationCards();
+    finishDelete(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+  });
+
   it('does not arm a duplicate watcher when a stale poll rejects after rebind', async () => {
     vi.useFakeTimers();
     let rejectOld!: (error: Error) => void;
@@ -422,5 +453,54 @@ describe('user authorization Card 2.0', () => {
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(replacement.poll).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start the DM fallback when reset lands during the inline reply failure', async () => {
+    vi.useFakeTimers();
+    let rejectReply!: (error: Error) => void;
+    const replyCard = vi.fn(() => new Promise<string>((_resolve, reject) => { rejectReply = reject; }));
+    const replyText = vi.fn(async () => 'om_text');
+    const auth = authorization();
+    const poll = vi.fn(async () => ({ status: 'pending' as const }));
+    auth.poll = poll;
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
+      authorization: auth, replyText, replyCard,
+    });
+    __testOnly_resetUserAuthorizationCards();
+    rejectReply(new Error('inline reply unavailable'));
+    const result = await pending;
+    expect(result.delivery).toBe('cancelled_before_write');
+    // The reset happened before the fallback stage started: no DM and no public
+    // hint may be written after teardown, and no watcher may be armed.
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(replyText).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+  });
+
+  it('does not poll when reset lands during the callback exchange', async () => {
+    vi.useFakeTimers();
+    let finishCallback!: (value: { message: string }) => void;
+    vi.mocked(handleCallbackUrlDetailed).mockImplementationOnce(
+      () => new Promise(resolve => { finishCallback = resolve; }),
+    );
+    const auth = authorization();
+    const poll = vi.fn(async () => ({ status: 'pending' as const }));
+    auth.poll = poll;
+    await deliver(auth);
+    const actionPromise = handleUserAuthorizationCardAction(
+      action(USER_OAUTH_SUBMIT_ACTION, STATE, USER, {
+        oauth_callback_url: `https://accounts.feishu.cn/cb?code=code-value&state=${STATE}`,
+      }),
+      APP,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    __testOnly_resetUserAuthorizationCards();
+    finishCallback({ message: '✅ callback accepted' });
+    await actionPromise;
+    // The callback exchange itself is unavoidable once started, but the extra
+    // poll (whose mock may reconfigure shared token mocks) must not run.
+    expect(poll).not.toHaveBeenCalled();
   });
 });

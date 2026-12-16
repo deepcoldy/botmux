@@ -196,10 +196,18 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
   record.terminal = terminal;
   record.error = undefined;
   stop(record);
-  activeRecords.delete(record);
-  if (!patch) return;
-  try { await patchRecord(record); }
-  catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
+  // Keep the record in activeRecords until the terminal patch finishes. A
+  // stateless card is absent from `cards`, so deleting it before the patch
+  // await would let a reset land during an ephemeral delete/resend and miss
+  // marking this record disposed, causing a duplicate replacement card.
+  try {
+    if (patch) {
+      try { await patchRecord(record); }
+      catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+  } finally {
+    activeRecords.delete(record);
+  }
 }
 
 function schedule(record: CardRecord): void {
@@ -269,6 +277,12 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
       delivery = 'inline';
     } catch (error) {
       if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
+      // A test reset (or any generation bump) during the inline attempt must
+      // not start the DM fallback: that would write cards/hints after teardown.
+      if (generation !== resetGeneration) {
+        record.disposed = true;
+        return { delivery: 'cancelled_before_write' };
+      }
       // An inline reply can be unavailable on a restored/malformed session or
       // fail independently of OAuth issuance. Retry the SAME card privately;
       // never mint another grant or expose its URL to the agent.
@@ -393,6 +407,9 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
   try { pastedState = new URL(pasted.trim()).searchParams.get('state') ?? ''; } catch { /* rejected below */ }
   if (pastedState !== state) return { toast: { type: 'error', content: L.invalid } };
   const result = await handleCallbackUrlDetailed(pasted.trim(), { expectedAppId: current.appId });
+  // Reset landed during the callback exchange: do not run the extra poll (its
+  // mock implementation can reconfigure shared mocks) or settle the dead card.
+  if (current.disposed) return denied(current);
   if (!result || !result.message.startsWith('✅')) {
     current.error = result?.message ?? L.invalid;
     return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };
