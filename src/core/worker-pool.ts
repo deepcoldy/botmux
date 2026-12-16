@@ -34,6 +34,7 @@ import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../uti
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
+import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
 import { freezeBytedcliHostLayout } from './bytedcli-host-layout.js';
@@ -1227,8 +1228,13 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
 
 // Use the execution clock as the lifetime boundary. Neither the session nor
 // the reusable streaming card is an owner of a previous turn's narration.
-function commentaryExecution(ds: DaemonSession, turnId: string, attempt?: number) {
-  if (!turnId || turnId !== ds.currentTurnId || attempt !== currentTurnDispatchAttempt(ds)) return;
+function commentaryExecution(ds: DaemonSession) {
+  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  const source = sessionExecutionSource(ds);
+  const high = ds.turnDispatchAttemptHighWater;
+  const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
+  if (!turnId || (source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
+    || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
   const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
   if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
     || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
@@ -1237,13 +1243,13 @@ function commentaryExecution(ds: DaemonSession, turnId: string, attempt?: number
     || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
   const history = execution.commentary;
   if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
-  return execution;
+  return { turnId, attempt, execution };
 }
 
-export function noteCodexCommentary(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
-  const execution = commentaryExecution(ds, turnId, attempt);
-  if (!execution || typeof text !== 'string' || !text.trim()) return false;
-  const history = execution.commentary ??= { chatId: ds.chatId, anchor: sessionAnchorId(ds), notes: [] };
+export function notePublicCommentary(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
+  const current = commentaryExecution(ds);
+  if (!current || current.turnId !== turnId || current.attempt !== attempt || typeof text !== 'string' || !text.trim()) return false;
+  const history = current.execution.commentary ??= { chatId: ds.chatId, anchor: sessionAnchorId(ds), notes: [] };
   if (history.notes.at(-1) === text) return false;
   history.notes.push(text);
   if (history.notes.length > 5) history.notes.shift();
@@ -1281,8 +1287,9 @@ export function getDaemonStreamingCardUsageSnapshot(
   const taskProgressBotCfg = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
   const resolvedCli = effectiveCliId
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
-  const commentary = isCodexAppCliId(resolvedCli) && ds.currentTurnId
-    ? commentaryExecution(ds, ds.currentTurnId, currentTurnDispatchAttempt(ds))?.commentary?.notes
+  const commentary = isCodexAppCliId(resolvedCli)
+    || ((resolvedCli === 'codex' || resolvedCli === 'antigravity') && taskProgressBotCfg?.followUpReply)
+    ? commentaryExecution(ds)?.execution.commentary?.notes
     : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
@@ -30296,6 +30303,8 @@ function forkWorkerPrepared(
     // Opt-in replies to follow-ups the CLI folded into its running turn: read
     // at worker start; the daemon also checks the live value before posting.
     ...(botCfg.followUpReply === true ? { followUpReply: true as const } : {}),
+    ...(agentCfg.cliId === 'antigravity' && botCfg.followUpReply && isBotTaskProgressEnabled(ds.larkAppId) && cotEnabled(ds) && !streamingCardDisabled(ds)
+      ? { publicProgressCard: true as const } : {}),
     // Opt-in (default off): fold intermediate waiting updates from bounded
     // background Monitors into the thinking/progress fold instead of posting
     // new chat messages. Adopt init intentionally omits it (adoptMode always
@@ -34047,7 +34056,7 @@ function setupWorkerHandlers(
       case 'codex_commentary': {
         if (!ownsLifecycleMutation() || !isCodexAppCliId(effectiveCliId)
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
-        if (noteCodexCommentary(ds, msg.turnId, msg.dispatchAttempt, msg.text) && usageRefreshShouldRun(ds)) {
+        if (notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, msg.text) && usageRefreshShouldRun(ds)) {
           refreshStreamingCardUsage(ds, { stateChange: true });
         }
         break;
@@ -42254,6 +42263,30 @@ function setupWorkerHandlers(
         if (msg.source === 'thinking' && !cotEnabled(ds)) {
           logger.info(`[${t}] Folded-turn reply from a thinking summary not posted: thinking display is off`);
           break;
+        }
+        // Only speculative public progress can move to the live card. A held
+        // final or an existing delivery intent still needs the normal POST/ACK.
+        if (ds.streamCardId && followUpReply && msg.progress && msg.source === 'text'
+          && !msg.turnReply && !msg.antigravityPreservedFinal
+          && (effectiveCliId === 'codex' || antigravityProgress || backgroundProgress)
+          && ownsLifecycleMutation() && usageRefreshShouldRun(ds)
+          && !(backgroundPath && readAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity))) {
+          const current = commentaryExecution(ds);
+          if (current && current.turnId === msg.turnId && current.attempt === msg.dispatchAttempt) {
+            // Invalidate a previous standalone retry even across a live
+            // setting flip. Background finals own a separate delivery journal.
+            if (!backgroundProgress && !beginProgressDelivery(ds, msg.turnId, msg.dispatchAttempt)) break;
+            // Release the preview barrier without acknowledging an answer. A
+            // later preserved final can reopen this UUID even after a failed PATCH.
+            if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
+              type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
+            });
+            const text = boundedPublicCommentary(msg.answer);
+            if (text && notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, text)) {
+              refreshStreamingCardUsage(ds, { stateChange: true });
+            }
+            break;
+          }
         }
         const loc = localeForBot(ds.larkAppId);
         // Cut at the cap the worker uses to decide what it may leave out of the

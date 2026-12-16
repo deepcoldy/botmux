@@ -17467,6 +17467,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // Independent of the capped/display-only CoT buffer. No text, args or results
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
+    || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
     || ((lastInitConfig?.cliId === 'codex' || lastInitConfig?.cliId === 'onlyloops') && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
     send({ type: 'turn_progress', turnId: turn.turnId,
@@ -50412,6 +50413,11 @@ async function spawnCliBody(
   // value explicitly: 'false' makes resolveBrandLabel() in the child return ''
   // for this bot; anything else is 'true' (absent config = default ON).
   childEnv.BOTMUX_CARD_BRAND_ENABLED = readGlobalConfig().dashboard?.cardBrandLabel === false ? 'false' : 'true';
+  if (cfg.cliId === 'antigravity' && cfg.followUpReply && cfg.publicProgressCard && !cfg.adoptMode) {
+    childEnv.BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED = '1';
+  } else {
+    delete childEnv.BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED;
+  }
   childEnv.BOTMUX_USAGE_DISPLAY = resolveUsageDisplay(cfg.larkAppId);
   childEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
   childEnv.BOTMUX_REPLY_FOOTER = JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId));

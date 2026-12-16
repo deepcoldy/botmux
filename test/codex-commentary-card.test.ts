@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { getDaemonStreamingCardUsageSnapshot, noteCodexCommentary } from '../src/core/worker-pool.js';
+import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -17,7 +17,7 @@ function fixture() {
     replyExecutionStarts: new Map([[JSON.stringify(['om_turn', 2]), execution]]),
   } as unknown as DaemonSession;
   const snapshot = () => getDaemonStreamingCardUsageSnapshot(ds, 'codex-app');
-  const add = (text: string) => noteCodexCommentary(ds, 'om_turn', 2, text);
+  const add = (text: string) => notePublicCommentary(ds, 'om_turn', 2, text);
   return { ds, config, execution, snapshot, add };
 }
 
@@ -43,10 +43,20 @@ it('keeps the latest public note visible and older notes folded on the same live
   expect(snapshot().commentary?.at(-1)).toBe('step-49');
 });
 
+it('accepts the fresh root before beginNewTurn and fences a successor', () => {
+  const { ds, add, snapshot } = fixture();
+  ds.session.rootMessageId = 'om_turn';
+  ds.currentTurnId = undefined;
+  expect(add('fresh')).toBe(true);
+  expect(snapshot().commentary).toEqual(['fresh']);
+  ds.currentTurnId = 'om_next';
+  expect(snapshot().commentary).toBeUndefined();
+});
+
 it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {
   const { ds, config, execution, snapshot, add } = fixture();
-  expect(noteCodexCommentary(ds, 'om_other', 2, 'other')).toBe(false);
-  expect(noteCodexCommentary(ds, 'om_turn', 1, 'old')).toBe(false);
+  expect(notePublicCommentary(ds, 'om_other', 2, 'other')).toBe(false);
+  expect(notePublicCommentary(ds, 'om_turn', 1, 'old')).toBe(false);
   expect(add('public')).toBe(true);
   expect(snapshot().commentary).toEqual(['public']);
   expect(getDaemonStreamingCardUsageSnapshot(ds, 'codex').commentary).toBeUndefined();

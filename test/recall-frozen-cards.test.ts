@@ -1776,14 +1776,15 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     return ds;
   }
 
-  it('patches the current card for completed Codex commentary without sending a reply', async () => {
-    getBotMock.mockReturnValue({ config: { larkAppId: APP_ID, cliId: 'codex-app', taskProgressInCard: true } } as any);
+  function liveCommentary(cliId: 'codex-app' | 'codex' | 'antigravity') {
+    const config = { larkAppId: APP_ID, cliId, followUpReply: true, taskProgressInCard: true };
+    getBotMock.mockReturnValue({ config } as any);
     const ds = workingDs();
     const worker = Object.assign(new EventEmitter(), {
       connected: true, killed: false, pid: 123, send: vi.fn(), kill: vi.fn(),
       stdout: new EventEmitter(), stderr: new EventEmitter(),
     }) as any;
-    ds.session.cliId = 'codex-app';
+    ds.session.cliId = cliId;
     ds.worker = worker;
     ds.workerGeneration = ds.session.workerGeneration = 3;
     ds.currentTurnId = 'om_current';
@@ -1791,14 +1792,72 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     const sessionReply = vi.fn();
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => replyCardTestDir, getActiveCount: () => 1, closeSession: vi.fn() } as any);
     __testOnly_setupWorkerHandlers(ds, worker, undefined, 3);
+    ds.replyExecutionStarts = new Map([[JSON.stringify([ds.currentTurnId, null]), { workerGeneration: 3, startedAtMs: Date.now() }]]);
+    return { config, ds, worker, sessionReply };
+  }
+
+  it.each(['codex-app', 'codex', 'antigravity', 'antigravity-preview'] as const)('patches the current card for %s commentary without sending a reply', async mode => {
+    const cliId = mode === 'antigravity-preview' ? 'antigravity' : mode;
+    const { ds, worker, sessionReply } = liveCommentary(cliId);
     try {
-      ds.replyExecutionStarts = new Map([[JSON.stringify([ds.currentTurnId, null]), { workerGeneration: 3, startedAtMs: Date.now() }]]);
       const update = { type: 'codex_commentary', turnId: ds.currentTurnId, text: 'Found the missing batch' };
-      worker.emit('message', update);
+      const event = cliId === 'codex-app' ? update : {
+        type: 'absorbed_reply', turnId: update.turnId, answer: update.text, replyUuid: 'preview',
+        source: 'text', progress: true, antigravityProgress: mode === 'antigravity', backgroundProgress: mode === 'antigravity-preview',
+      };
+      worker.emit('message', event);
+      worker.emit('message', event);
       await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary).toEqual([update.text]));
+      if (cliId === 'antigravity') expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', replyUuid: 'preview',
+      }));
       await vi.waitFor(() => expect(updateMessageMock.mock.calls.map(call => call[1])).toContain('om_live'));
       expect(sessionReply).not.toHaveBeenCalled();
     } finally {
+      worker.removeAllListeners();
+    }
+  });
+
+  it.each(['codex', 'antigravity'] as const)('cancels stale %s retries when switching to card updates', async cliId => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary(cliId);
+    try {
+      sessionReply.mockRejectedValueOnce(new Error('network')).mockResolvedValue('om_sent');
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true, antigravityProgress: cliId === 'antigravity' };
+      config.taskProgressInCard = false;
+      worker.emit('message', { ...event, answer: 'Earlier', replyUuid: 'old' });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      config.taskProgressInCard = true;
+      worker.emit('message', { ...event, answer: 'New finding', replyUuid: 'new' });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(buildStreamingCardMock.mock.calls.some(call => call[16]?.commentary?.includes('New finding'))).toBe(true);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it('delivers the held Antigravity final after failed preview PATCH and disabling follow-ups', async () => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      updateMessageMock.mockRejectedValueOnce(new Error('patch failed'));
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Held result', replyUuid: 'held', backgroundProgress: true };
+      worker.emit('message', event);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(updateMessageMock).toHaveBeenCalled();
+      expect(sessionReply).not.toHaveBeenCalled();
+      config.followUpReply = false;
+      worker.emit('message', { ...event, antigravityPreservedFinal: true });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', replyUuid: 'held' }));
+    } finally {
+      vi.useRealTimers();
       worker.removeAllListeners();
     }
   });

@@ -271,12 +271,16 @@ export function prepareCodexCommentaryMarker(turnId: string, method: string, ite
   const message = item as Record<string, unknown>;
   if (message.type !== 'agentMessage' || message.phase !== 'commentary' || message.delivery === 'async'
     || message.questions != null || typeof message.text !== 'string') return;
-  const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(message.text.trim()));
+  const text = boundedPublicCommentary(message.text);
+  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+}
+
+export function boundedPublicCommentary(input: string): string | undefined {
+  const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.trim()));
   if (prose.includes('<oai-mem-citation>')) return;
   // Cap by code point before the byte budget so a surrogate pair stays intact.
   const prefix = Array.from(prose.trim().slice(0, 802));
-  const text = boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
-  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
 }
 
 export interface CodexAppCotMarker {

@@ -628,6 +628,7 @@ describe('Codex App worker queued-turn attribution', () => {
       expect(messages.filter(m => m.type === 'codex_commentary')).toMatchObject([
         { turnId: init.turnId, text: 'First finding.' },
       ]);
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'turn_progress', turnId: init.turnId, stage: 'model_output' }));
       expect(messages.some(m => m.type === 'turn_execution_started' && m.turnId === init.turnId)).toBe(true);
       // fixture total inputTokens=100, cachedInputTokens=40, outputTokens=30,
       // cacheWriteInputTokens=0 → runner four buckets: fresh input 60, output 30,
