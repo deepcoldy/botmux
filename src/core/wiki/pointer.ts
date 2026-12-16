@@ -33,6 +33,8 @@ const READ_OVERHEAD_BYTES = 1024;
 const INSTRUCTION_TEXT =
   'This is the read-only L1 index of the Compiled Wiki. Load individual L2 pages under root on demand; never write directly to formal pages.';
 const TAG_BREAKOUT_RE = /<(\s*\/?\s*(?:botmux_[a-z0-9_]+|instruction)\b)/gi;
+const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WINDOWS_DRIVE_ROOT_ONLY_RE = /^[A-Za-z]:[\\/]*$/;
 
 const EXTRA_HOME_SENSITIVE_SUBPATHS: readonly string[] = [
   '.botmux',
@@ -179,7 +181,11 @@ function buildDeniedRoots(
 function isCandidateDenied(candidateAbs: string, policy: DeniedRootPolicy): boolean {
   // Reject filesystem root itself (POSIX `/` or Windows drive root `C:\`).
   const parsedRoot = parse(candidateAbs);
-  if (candidateAbs === '/' || candidateAbs === parsedRoot.root) {
+  if (
+    candidateAbs === '/' ||
+    candidateAbs === parsedRoot.root ||
+    WINDOWS_DRIVE_ROOT_ONLY_RE.test(candidateAbs)
+  ) {
     return true;
   }
 
@@ -216,6 +222,35 @@ function isDeniedWikiRoot(
     isCandidateDenied(canonicalRoot, policy) ||
     isCandidateDenied(resolvedExpanded, policy)
   );
+}
+
+/**
+ * Validates a configured Compiled Wiki root path against syntax rules and all
+ * host-side deny boundaries (works even before `botmux wiki init` creates the
+ * directory, resolving symlinks on the deepest existing ancestor).
+ */
+export function validateCompiledWikiHostRoot(
+  rawRoot: string,
+  opts?: { homeDir?: string; extraDenyRoots?: readonly string[] },
+):
+  | { ok: true; expandedRoot: string; canonicalRoot: string }
+  | { ok: false; reason: 'wiki_root_invalid' | 'wiki_root_denied' } {
+  const validatedRoot = validateWikiRootSyntax(rawRoot);
+  if (
+    !validatedRoot ||
+    (process.platform !== 'win32' && WINDOWS_DRIVE_PATH_RE.test(validatedRoot))
+  ) {
+    return { ok: false, reason: 'wiki_root_invalid' };
+  }
+  const home = opts?.homeDir ?? homedir();
+  const expandedRoot = validatedRoot.startsWith('~/')
+    ? join(home, validatedRoot.slice(2))
+    : validatedRoot;
+  const canonicalRoot = canonicalizeMaybeMissing(expandedRoot);
+  if (isDeniedWikiRoot(expandedRoot, canonicalRoot, home, opts?.extraDenyRoots)) {
+    return { ok: false, reason: 'wiki_root_denied' };
+  }
+  return { ok: true, expandedRoot, canonicalRoot };
 }
 
 /**
@@ -310,7 +345,10 @@ export function prepareSessionWikiPointer(opts: {
   }
 
   const validatedRoot = validateWikiRootSyntax(opts.config.root);
-  if (!validatedRoot) {
+  if (
+    !validatedRoot ||
+    (process.platform !== 'win32' && WINDOWS_DRIVE_PATH_RE.test(validatedRoot))
+  ) {
     return { pointer: null, diagnostics: ['wiki_root_invalid'] };
   }
 

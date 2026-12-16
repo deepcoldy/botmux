@@ -175,9 +175,16 @@ export interface FsPolicyContext {
   /** User-configured Compiled Wiki read-only roots. Gated against every covering
    *  or covered deny boundary (baseline, botmux home/data, authority roots,
    *  host-only roots, assistant-protected roots, lark-cli keystores, host
-   *  bytedcli masks, mandatory/user denies, and deny regexes) and emitted as
-   *  readOnly with source 'user' (never 'internal' / sessionOwnedReadonlyRoots). */
+   *  bytedcli masks, mandatory/user denies, extra effective wiki deny roots, and
+   *  deny regexes) and emitted as readOnly with source 'user' (never 'internal'
+   *  / sessionOwnedReadonlyRoots). */
   wikiReadonlyRoots?: readonly string[];
+  /** Additional host/session deny roots from the worker's single shared
+   *  effective wiki deny snapshot (botmux home/data, loaded bots config,
+   *  session denies, protected MCP files, and custom CLI/keystore env roots).
+   *  Merged into `wikiDenyRoots` alongside all built-in defense-in-depth roots
+   *  so host pointer loading and sandbox policy share identical deny gates. */
+  wikiExtraDenyRoots?: readonly string[];
   /** The botmux install/checkout root (dir containing dist/ + node_modules).
    *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
    *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
@@ -1621,6 +1628,54 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // as readOnly at source 'user' so a wiki root can never re-open or outrank
   // any deny rule.
   const normalizedHomeForWiki = normalizeFsPath(ctx.homeDir);
+  const normalizedWorkdirForWiki = normalizeFsPath(ctx.workingDir);
+  const resolveNearestWikiRealPath = (absPath: string): string | null => {
+    if (!ctx.resolveRealPath) return null;
+    const direct = ctx.resolveRealPath(absPath);
+    if (direct) return normalizeFsPath(direct);
+    // Non-existent leaf: walk up parent directories until the deepest existing
+    // ancestor resolves via resolveRealPath, then re-attach trailing segments.
+    const trailing: string[] = [];
+    let cursor = absPath;
+    while (cursor !== '/') {
+      const slash = cursor.lastIndexOf('/');
+      const parent = slash <= 0 ? '/' : cursor.slice(0, slash);
+      const seg = cursor.slice(slash + 1);
+      if (seg) trailing.unshift(seg);
+      if (parent === cursor) break;
+      cursor = parent;
+      const resolvedAncestor = ctx.resolveRealPath(cursor);
+      if (resolvedAncestor) {
+        const normAncestor = normalizeFsPath(resolvedAncestor);
+        if (!normAncestor) return null;
+        const base = normAncestor === '/' ? '' : normAncestor;
+        return normalizeFsPath(`${base}/${trailing.join('/')}`);
+      }
+    }
+    return null;
+  };
+  const expandWikiExtraDeny = (raw: string): string[] => {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    let expanded: string | null;
+    if (trimmed === '~') {
+      expanded = normalizedHomeForWiki;
+    } else if (trimmed.startsWith('~/')) {
+      expanded = normalizedHomeForWiki
+        ? cleanPosixAbsPath(`${normalizedHomeForWiki}/${trimmed.slice(2)}`)
+        : null;
+    } else if (trimmed.startsWith('/')) {
+      expanded = cleanPosixAbsPath(trimmed);
+    } else {
+      // Relative path: resolve lexically against ctx.workingDir instead of dropping.
+      expanded = normalizedWorkdirForWiki
+        ? cleanPosixAbsPath(`${normalizedWorkdirForWiki}/${trimmed}`)
+        : null;
+    }
+    if (!expanded) return [];
+    const normalizedReal = resolveNearestWikiRealPath(expanded);
+    return normalizedReal && normalizedReal !== expanded ? [expanded, normalizedReal] : [expanded];
+  };
   const wikiDenyRoots = [
     ...baseline.filter(r => r.access === 'deny').map(r => r.path),
     ...botmuxRoots,
@@ -1644,6 +1699,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(ctx.protectedDenyPaths ?? []),
     ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
     ...(ctx.botmuxInstallRootMaskPaths ?? []),
+    ...(ctx.wikiExtraDenyRoots ?? []).flatMap(expandWikiExtraDeny),
   ]
     .map(d => (d ? normalizeFsPath(d) : null))
     .filter((d): d is string => d !== null);
