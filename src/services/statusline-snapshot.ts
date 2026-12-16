@@ -45,6 +45,8 @@ export interface StatuslineSnapshot {
   sevenDayResetsAtMs?: number;
   /** sevenDayResetsAtMs 由相对 reset_in_seconds（缺 reset_time）派生时为 true。 */
   sevenDayResetRelative?: boolean;
+  /** Claude Code native session cumulative cost in USD (`cost.total_cost_usd`). */
+  costUsd?: number;
   /** model.id，仅存档；卡片的 runtime 段另有来源。 */
   model?: string;
   /** Claude's effort.level: effective runtime effort, after model-specific clamping. */
@@ -445,6 +447,15 @@ export function parseStatuslinePayload(raw: unknown, now: number = Date.now()): 
       if (agyQuota.sevenDay.resetRelative) set('sevenDayResetRelative', true);
     }
   }
+  if (!isAntigravity) {
+    const costObj = o.cost && typeof o.cost === 'object' && !Array.isArray(o.cost)
+      ? o.cost as Record<string, unknown>
+      : undefined;
+    const rawCostUsd = finiteNumber(costObj?.total_cost_usd);
+    if (rawCostUsd !== undefined && rawCostUsd >= 0) {
+      set('costUsd', rawCostUsd);
+    }
+  }
   set('model', nonEmptyString(o.model?.id));
   set('reasoningEffort', isClaudeStatuslineEffort(o.effort?.level) ? o.effort.level : undefined);
   set('transcriptPath', nonEmptyString(o.transcript_path));
@@ -486,6 +497,8 @@ function readSnapshotFile(path: string): StatuslineSnapshot | undefined {
   if (p(o.sevenDayPercent) !== undefined) snap.sevenDayPercent = p(o.sevenDayPercent);
   if (ms(o.sevenDayResetsAtMs) !== undefined) snap.sevenDayResetsAtMs = ms(o.sevenDayResetsAtMs);
   if (o.sevenDayResetRelative === true) snap.sevenDayResetRelative = true;
+  const costUsd = finiteNumber(o.costUsd);
+  if (costUsd !== undefined && costUsd >= 0) snap.costUsd = costUsd;
   if (nonEmptyString(o.model)) snap.model = o.model as string;
   if (isClaudeStatuslineEffort(o.reasoningEffort)) snap.reasoningEffort = o.reasoningEffort;
   if (nonEmptyString(o.transcriptPath)) snap.transcriptPath = o.transcriptPath as string;
@@ -644,6 +657,28 @@ export function shouldSuppressStaleTranscriptContext(decision: {
     if (compactResetPending) return true;
   }
   return false;
+}
+
+/**
+ * Resolve Claude Code statusline native cost overlay and stale-cost suppression:
+ *  - `contextEmpty === true` (`/clear` or empty new session): suppress stale
+ *    pre-`/clear` transcript cost so fallback never leaks old session spend.
+ *  - `relation === 'mismatch'`: ignore `snap.costUsd` so a mismatched native
+ *    session's statusline cannot leak onto the current session.
+ *  - Otherwise: prefer positive `snap.costUsd` over transcript estimation.
+ */
+export function resolveStatuslineCostOverlay(
+  snap: Pick<StatuslineSnapshot, 'costUsd' | 'contextEmpty'>,
+  relation: StatuslineSessionRelation,
+): { statuslineCostUsd?: number; clearTranscriptCost: boolean } {
+  const clearTranscriptCost = snap.contextEmpty === true;
+  const statuslineCostUsd = relation !== 'mismatch' && snap.costUsd !== undefined && snap.costUsd > 0
+    ? snap.costUsd
+    : undefined;
+  return {
+    ...(statuslineCostUsd !== undefined ? { statuslineCostUsd } : {}),
+    clearTranscriptCost,
+  };
 }
 
 /** 快照 → 卡片用量段子集。百分比四舍五入到整数（statusline 给的是

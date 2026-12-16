@@ -19,7 +19,7 @@ import {
   sessionTranscriptViewPath,
 } from '../services/transcript-resolver.js';
 import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
-import { estimateCostCny, type ResolvedModelPricing } from '../services/model-pricing.js';
+import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput } from '../services/model-pricing.js';
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
@@ -95,6 +95,7 @@ export interface SessionUsageSnapshot {
   turnTokens: { in: number; out: number } | null;
   model?: string;
   reasoningEffort?: string;
+  costUsd?: number;
   costCny?: number;
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
   credits?: number;
@@ -2074,6 +2075,20 @@ function sqliteDataMtimeUpperBoundMs(dbPath: string): number | null {
   return newest;
 }
 
+function estimateSnapshotCosts(
+  usage: TokenUsagePricingInput | null | undefined,
+  pricing?: ResolvedModelPricing,
+): { costUsd?: number; costCny?: number } {
+  if (!usage || !pricing) return {};
+  const costUsd = estimateCostUsd(usage, pricing);
+  if (costUsd === null || !Number.isFinite(costUsd)) return {};
+  const costCny = costUsd * pricing.usdCny;
+  return {
+    costUsd,
+    ...(Number.isFinite(costCny) ? { costCny } : {}),
+  };
+}
+
 function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   snapshot: SessionUsageSnapshot;
   measuredAtMs?: number;
@@ -2083,7 +2098,7 @@ function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
     ? readMinimaxUsageWithObservation(resolved.path, q.cliSessionId || q.sessionId, q.fresh)
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   let measuredAtMs = result?.latestContextAtMs ?? null;
   if (measuredAtMs === null && resolved && snapshot?.context && snapshot.context.usedTokens > 0) {
     measuredAtMs = sqliteDataMtimeUpperBoundMs(resolved.path);
@@ -2091,7 +2106,7 @@ function readMinimaxSessionUsage(q: SessionTokenUsageQuery): {
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(measuredAtMs !== null && Number.isFinite(measuredAtMs) && measuredAtMs > 0
       ? { measuredAtMs }
@@ -2109,11 +2124,11 @@ function readAtomcodeSessionUsage(q: SessionTokenUsageQuery): {
     ? readAtomcodeUsageWithMtime(resolved.path, q.cliSessionId, q.fresh, resolved.writableTreeRoot)
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(resolved ? { transcriptPath: resolved.path } : {}),
     ...(result?.mtimeMs !== null && result?.mtimeMs !== undefined && Number.isFinite(result.mtimeMs) && result.mtimeMs > 0
@@ -2135,12 +2150,12 @@ function readQoderSessionUsage(q: SessionTokenUsageQuery): {
     })
     : null;
   const snapshot = result?.snapshot ?? null;
-  const costCny = snapshot?.tokens ? estimateCostCny(snapshot.tokens, q.pricing) : null;
+  const costs = estimateSnapshotCosts(snapshot?.tokens, q.pricing);
   const transcriptPath = result && resolved?.path.trim() ? resolve(resolved.path) : undefined;
   return {
     snapshot: {
       ...(snapshot ?? { context: null, tokens: null, turnTokens: null }),
-      ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+      ...costs,
     },
     ...(transcriptPath ? { transcriptPath } : {}),
     ...(result?.measuredAtMs !== undefined ? { measuredAtMs: result.measuredAtMs } : {}),
@@ -2225,8 +2240,8 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     ? { in: agg.turnInputTokens, out: agg.turnOutputTokens }
     : null;
   // 累计口径金额（区别于 ledger 的 delta 口径）：无 pricing 或模型未定价时
-  // estimateCostCny 返回 null，字段缺省而非报错。
-  const costCny = read?.result ? estimateCostCny(read.result, q.pricing) : null;
+  // estimateCostUsd 返回 null，字段缺省而非报错。
+  const costs = estimateSnapshotCosts(read?.result, q.pricing);
   return {
     context: agg?.latestContextUsage ?? null,
     tokens: read?.result ?? null,
@@ -2242,6 +2257,6 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     // be internal routing codes and intentionally never surface on cards.
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.model ? { model: agg.model } : {}),
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
-    ...(costCny !== null && Number.isFinite(costCny) ? { costCny } : {}),
+    ...costs,
   };
 }

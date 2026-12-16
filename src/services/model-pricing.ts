@@ -34,7 +34,24 @@ export interface ResolvedModelPricing {
   overrides?: PricingOverrides;
 }
 
-/** estimateCostCny 的输入（与 SessionTokenUsage 结构兼容）。 */
+export type CardCostCurrency = 'usd' | 'cny';
+export type CostDisplayMode = 'off' | CardCostCurrency;
+export const DEFAULT_COST_DISPLAY: CostDisplayMode = 'off';
+
+export function isCardCostCurrency(value: unknown): value is CardCostCurrency {
+  return value === 'usd' || value === 'cny';
+}
+
+export function isCostDisplayMode(value: unknown): value is CostDisplayMode {
+  return value === 'off' || isCardCostCurrency(value);
+}
+
+export interface CardCostSnapshot {
+  amount: number;
+  currency: CardCostCurrency;
+}
+
+/** estimateCostUsd / estimateCostCny 的输入（与 SessionTokenUsage 结构兼容）。 */
 export interface TokenUsagePricingInput {
   inputTokens: number;
   outputTokens: number;
@@ -61,6 +78,17 @@ export function resolvePricingConfig(pricing?: PricingOverrides): ResolvedModelP
     usdCny: pricing.usdCny ?? DEFAULT_USD_CNY,
     overrides: pricing,
   };
+}
+
+/**
+ * 卡片费用展示用的定价解析：始终启用内置价格表 + 默认汇率（即使 bots.json 未显式配置
+ * `pricing` 块），同时在配置了 `pricing` 时合并 `pricing.models` / `pricing.usdCny` 覆盖。
+ *
+ * Usage Ledger 与 Budget Tracker 必须继续使用严格门控的 {@link resolvePricingConfig}，
+ * 避免无 `pricing` 配置的 bot 突然开始记账或触发预算告警。
+ */
+export function resolveCardPricingConfig(pricing?: PricingOverrides): ResolvedModelPricing {
+  return resolvePricingConfig(pricing) ?? { usdCny: DEFAULT_USD_CNY };
 }
 
 /**
@@ -190,19 +218,18 @@ export function resolveModelPrice(modelId: string, overrides?: PricingOverrides)
 // ─── 金额估算 ─────────────────────────────────────────────────────────────────
 
 /**
- * 按四桶 token × 单价估算人民币金额：
- *   (input*p.input + output*p.output + cacheRead*p.cacheRead + cacheWrite*p.cacheWrite)
- *   / 1e6 * usdCny
+ * 按四桶 token × 单价估算美元金额：
+ *   (input*p.input + output*p.output + cacheRead*p.cacheRead + cacheWrite*p.cacheWrite) / 1e6
  * cacheRead/cacheWrite 缺省回退 input 价。无 pricing 或模型未定价 → null
  * （调用方省略金额字段，绝不错报）。
  */
-export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
+export function estimateCostUsd(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
   if (!pricing) return null;
   if (usage.models) {
     let total = 0;
     for (const model of usage.models) {
       if (model.inputTokens === 0 && model.outputTokens === 0 && model.cacheReadTokens === 0 && model.cacheCreateTokens === 0) continue;
-      const cost = estimateCostCny(model, pricing);
+      const cost = estimateCostUsd(model, pricing);
       if (cost === null) return null;
       total += cost;
     }
@@ -212,11 +239,80 @@ export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: Resolve
   if (!price) return null;
   const cacheRead = price.cacheRead ?? price.input;
   const cacheWrite = price.cacheWrite ?? price.input;
-  const usd = (
+  return (
     usage.inputTokens * price.input
     + usage.outputTokens * price.output
     + usage.cacheReadTokens * cacheRead
     + usage.cacheCreateTokens * cacheWrite
   ) / 1e6;
-  return usd * pricing.usdCny;
+}
+
+/**
+ * 按四桶 token × 单价估算人民币金额：复用 {@link estimateCostUsd} 并乘以汇率 `pricing.usdCny`。
+ * 无 pricing 或模型未定价 → null（调用方省略金额字段，绝不错报）。
+ */
+export function estimateCostCny(usage: TokenUsagePricingInput, pricing?: ResolvedModelPricing): number | null {
+  const usd = estimateCostUsd(usage, pricing);
+  if (usd === null) return null;
+  return usd * pricing!.usdCny;
+}
+
+/**
+ * 从 Remote Runner 的缓存包含式 token 计数估算美元金额（`in` 包含 `cacheReadTokens`
+ * 与 `cacheCreateTokens`）。无 token、无模型或模型未定价时返回 null。
+ */
+export function estimateRemoteTokensCostUsd(
+  tokens: { in: number; out: number; cacheReadTokens?: number; cacheCreateTokens?: number } | null | undefined,
+  model: string | undefined,
+  pricing?: ResolvedModelPricing,
+): number | null {
+  if (!tokens || !model || !pricing) return null;
+  const cacheReadTokens = tokens.cacheReadTokens ?? 0;
+  const cacheCreateTokens = tokens.cacheCreateTokens ?? 0;
+  const inputTokens = Math.max(0, tokens.in - cacheReadTokens - cacheCreateTokens);
+  return estimateCostUsd(
+    { inputTokens, outputTokens: tokens.out, cacheReadTokens, cacheCreateTokens, model },
+    pricing,
+  );
+}
+
+function positiveFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * 统一解析卡片展示用的会话累计费用：
+ *   - `costDisplay === 'off'` → `undefined`
+ *   - 优先采用 Claude Code statusline 原生 `cost.total_cost_usd`（`statuslineCostUsd`），
+ *     其次采用会话快照里的估算 `costUsd`（或由 `costCny` 反推），最后按 `costDisplay`
+ *     与生效汇率输出 `{ amount, currency }`。
+ *   - 不可用或 `<= 0` 时返回 `undefined`（卡片省略）。
+ */
+export function resolveCardCost(input: {
+  costDisplay: CostDisplayMode;
+  pricing?: PricingOverrides;
+  snapshot?: { costUsd?: number; costCny?: number } | null;
+  statuslineCostUsd?: number;
+}): CardCostSnapshot | undefined {
+  if (input.costDisplay === 'off') return undefined;
+  const effectivePricing = resolveCardPricingConfig(input.pricing);
+  const nativeUsd = positiveFiniteNumber(input.statuslineCostUsd);
+  const snapshotUsd = positiveFiniteNumber(input.snapshot?.costUsd);
+  const snapshotCny = positiveFiniteNumber(input.snapshot?.costCny);
+
+  let amount: number | undefined;
+  if (input.costDisplay === 'usd') {
+    amount = nativeUsd
+      ?? snapshotUsd
+      ?? (snapshotCny !== undefined ? snapshotCny / effectivePricing.usdCny : undefined);
+  } else {
+    amount = nativeUsd !== undefined
+      ? nativeUsd * effectivePricing.usdCny
+      : snapshotUsd !== undefined
+        ? snapshotUsd * effectivePricing.usdCny
+        : snapshotCny;
+  }
+  const validAmount = positiveFiniteNumber(amount);
+  if (validAmount === undefined) return undefined;
+  return { amount: validAmount, currency: input.costDisplay };
 }
