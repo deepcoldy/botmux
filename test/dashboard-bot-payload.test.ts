@@ -186,7 +186,7 @@ describe('dashboard bot payload helpers', () => {
       'defaultOncall', 'defaultWorkingDir', 'defaultWorkingDirAutoWorktree',
       'autoboundChatCount', 'brandLabel',
       'sandbox', 'sandboxPaths', 'readIsolationSupported', 'backendType', 'defaultBackendType',
-      'usageDisplay', 'showUsageQuota', 'usageSupported',
+      'usageDisplay', 'showUsageQuota', 'costDisplay', 'usageSupported',
       'disableStreamingCard', 'hiddenStreamingCardButtons', 'pinStreamingCard', 'silentTurnReactions',
       'codexAppCleanInput', 'codexBrowser', 'codexBrowserAutoApproveOrigins', 'writableTerminalLinkInCard', 'goalStatusCard', 'followUpReply', 'foldBackgroundUpdates', 'privateCard',
       'cotEnabled', 'cotShowThinking', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
@@ -625,6 +625,13 @@ describe('dashboard bot payload helpers', () => {
     // showUsageQuota defaults to true; only explicit false disables.
     expect(botDefaultsPayload(daemon, {})).toMatchObject({ showUsageQuota: true });
     expect(botDefaultsPayload(daemon, { showUsageQuota: false })).toMatchObject({ showUsageQuota: false });
+    // costDisplay defaults to off; accepts usd/cny and preserves offline sparse overrides.
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ costDisplay: 'off' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'usd' })).toMatchObject({ costDisplay: 'usd' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'cny' })).toMatchObject({ costDisplay: 'cny' });
+    expect(botDefaultsPayload(daemon, { costDisplay: 'eur' })).toMatchObject({ costDisplay: 'off' });
+    expect(sparseOverridesFromRawBotConfig({ costDisplay: 'usd' }).costDisplay).toBe('usd');
+    expect(sparseOverridesFromRawBotConfig({ costDisplay: 'off' }).costDisplay).toBeUndefined();
     expect(botDefaultsPayload(daemon, { usageSupported: true, usageQuotaSupported: false }))
       .toMatchObject({ usageSupported: true, usageQuotaSupported: false });
     expect(botDefaultsPayload(daemon, { usageSupported: false, usageQuotaSupported: true }))

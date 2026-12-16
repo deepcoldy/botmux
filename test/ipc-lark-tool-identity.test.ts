@@ -431,17 +431,19 @@ describe('session application identity route', () => {
   it('authorizes the delegated human through the bound tool and retries with the target app token', async () => {
     session.session.rootMessageId = 'om_root';
     await delegate();
-    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    // Keep late card polls from overwriting the next test's resolver.
+    let delegatedToken: string | null = null;
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async () => delegatedToken);
     expect(await (await request('user')).json()).toMatchObject({
       ok: false, error: expect.stringContaining('botmux auth request'),
     });
     const poll = vi.fn().mockImplementation(async () => {
-      vi.mocked(tokens.resolveUserToken).mockResolvedValue('target-app-grant');
-      return { status: 'ready', token: 'target-app-grant' };
+      delegatedToken = 'target-app-grant';
+      return { status: 'ready', token: delegatedToken };
     });
     vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({
       authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
-      scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
+      flow: 'device_code', scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll,
     });
     const auth = (action: string, body: object) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${action}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },

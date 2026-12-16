@@ -42,7 +42,9 @@ import { buildReplyCardActionOverflow, buildReplyCardChromeRow, type ReplyCardAc
 import { buildCompletionProposalElement } from './completion-proposal-card.js';
 import { composeFinalCardSections } from './final-card-sections.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
+import { isCardCostCurrency, type CardCostCurrency, type CardCostSnapshot } from '../../services/model-pricing.js';
 import type { StatuslineQuota } from '../../services/statusline-snapshot.js';
+export type { CardCostCurrency, CardCostSnapshot };
 import type { CompletionProposalRecord } from '../../core/completion-proposal.js';
 import type { ReplyCardHeader } from './reply-card-style.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
@@ -486,6 +488,8 @@ export interface CardUsageSnapshot {
   extensionSegments?: string[];
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
   credits?: number;
+  /** Session-cumulative cost when bot `costDisplay` is `'usd'` or `'cny'`. */
+  cost?: CardCostSnapshot;
 }
 
 export interface ReplyCardFooter {
@@ -730,6 +734,40 @@ function compactTokenCount(value: number): string {
   return `${scaled.toFixed(1).replace(/\.0$/, '')}${unit.suffix}`;
 }
 
+const COST_UNITS = [
+  { threshold: 1, suffix: '' },
+  { threshold: 1_000, suffix: 'K' },
+  { threshold: 1_000_000, suffix: 'M' },
+  { threshold: 1_000_000_000, suffix: 'B' },
+] as const;
+
+/**
+ * Format session-cumulative cost for card usage segments (both reply-card
+ * footers and live streaming status cards):
+ *   - non-finite or `<= 0` → `null` (omitted)
+ *   - `0 < amount < 0.01` → `<$0.01` / `<¥0.01`
+ *   - `>= 0.01` → rounded to 2 decimals, with compact `K`/`M`/`B` units and
+ *     boundary promotion (`999.996` → `$1.00K`, `999_996` → `$1.00M`).
+ */
+export function formatCardCost(cost: CardCostSnapshot | null | undefined): string | null {
+  if (!cost) return null;
+  const { amount, currency } = cost;
+  if (!isCardCostCurrency(currency)) return null;
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return null;
+  const symbol = currency === 'usd' ? '$' : '¥';
+  if (amount < 0.01) return `<${symbol}0.01`;
+  let unitIndex = 0;
+  while (unitIndex + 1 < COST_UNITS.length && amount >= COST_UNITS[unitIndex + 1].threshold) {
+    unitIndex++;
+  }
+  let scaled = amount / COST_UNITS[unitIndex].threshold;
+  while (unitIndex + 1 < COST_UNITS.length && Number(scaled.toFixed(2)) >= 1_000) {
+    unitIndex++;
+    scaled = amount / COST_UNITS[unitIndex].threshold;
+  }
+  return `${symbol}${scaled.toFixed(2)}${COST_UNITS[unitIndex].suffix}`;
+}
+
 function isNonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
@@ -896,6 +934,10 @@ export function cardUsageFooterSegment(
     if (Number(formattedCredits) > 0) {
       parts.push(`${formattedCredits} credits`);
     }
+  }
+  const formattedCost = formatCardCost(usage.cost);
+  if (formattedCost) {
+    parts.push(formattedCost);
   }
   // 自定义扩展段（cardFooterExtension）：footer 与 streaming 都渲染，排在账号配额之后。
   for (const segment of usage.extensionSegments ?? []) {

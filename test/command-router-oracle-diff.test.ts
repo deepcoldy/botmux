@@ -230,6 +230,10 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   (input, legacy, next) => input.cliId === 'qodercli'
     && next.kind === 'daemon' && next.cmd === '/effort'
     && next.sessionPolicy === 'existing_only',
+  // OnlyLoops handles these locally instead of forwarding them as ordinary prompts.
+  (input, legacy, next) => input.cliId === 'onlyloops' && legacy.kind === 'forward'
+    && next.kind === 'daemon' && ['/new', '/clear', '/model'].includes(next.cmd)
+    && next.sessionPolicy === 'existing_only',
   // OnlyLoops 会话内 /effort 登记为 existingOnly daemon 命令，经 ACP session/set_config_option 热切。
   (input, legacy, next) => input.cliId === 'onlyloops'
     && next.kind === 'daemon' && next.cmd === '/effort'
@@ -436,5 +440,18 @@ describe('qodercli /effort extra-level multiline payload header gating', () => {
       content: '/effort ultra\ncheck',
       sessionPolicy: 'existing_only',
     });
+  });
+});
+
+
+describe('OnlyLoops local session commands', () => {
+  it.each(['/new', '/clear', '/model', '/model group/model-b'])('claims %s only for OnlyLoops', text => {
+    for (const context of ['new-topic', 'thread'] as const) {
+      const input: SlashRouteInput = { text, context, phase: 'ready', cliId: 'onlyloops',
+        senderIsBot: false, acceptSlashFromBots: false, passthrough: new Set(['/compact']), coldStartPassthrough: new Set() };
+      expect(classifySlash(input)).toMatchObject({ kind: 'daemon', sessionPolicy: 'existing_only' });
+      expect(classifySlash({ ...input, cliId: 'codex', passthrough: BUILTIN })).toMatchObject({ kind: 'passthrough' });
+      expect(classifySlash({ ...input, cliId: 'codex-app' })).toMatchObject({ kind: 'forward' });
+    }
   });
 });

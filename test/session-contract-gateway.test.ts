@@ -27,6 +27,7 @@ import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { readBridgeTurnJournal, writeBridgeTurnJournal, stageBridgeTurnNotice, acknowledgeBridgeTurnNotice } from '../src/services/bridge-turn-journal.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { doubaoLiveUser, doubaoSystemDirForSession } from '../src/services/doubao-transcript.js';
+import { doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 import { createManagedAskControl, managedAskOriginKey } from '../src/core/managed-ask-control.js';
 import { PromptSuggestionPublisher, promptSuggestionReportTurn } from '../src/utils/prompt-suggestion-publisher.js';
 
@@ -1241,6 +1242,7 @@ describe('contract gateway and real worker boundaries', () => {
     writeBridgeTurnJournal(journal, [{ turnId, markTimeMs: stamp, jsonlPath: rolloutPath, offsetAtMark: 0, nativeUserProof: proof }]);
     const env: any = {
       workerSessionEventScope: scope, backend: { cliPid: 111 }, effectiveBackendType: 'tmux',
+      config: { session: { dataDir: s.data } }, doubaoExportOwnsTerminals,
       lastInitConfig: { cliId: 'doubao', cliSessionId: nativeSessionId }, lastSpawnEffectiveCliSessionId: nativeSessionId,
       sessionId: s.ref.sessionId, currentBotmuxTurnId: turnId, currentBotmuxDispatchAttempt: undefined,
       nativeSessionForkPending: () => false, structuredBridgeIs: (id: string) => id === 'doubao',

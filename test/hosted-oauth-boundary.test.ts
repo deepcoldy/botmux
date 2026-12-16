@@ -224,6 +224,29 @@ describe('hosted user OAuth credential boundary', () => {
     expect(JSON.stringify(vi.mocked(transport.exchangeCode).mock.calls)).not.toContain(SECRET);
   });
 
+  it('settles the authorization-code waiter when hosted code exchange fails', async () => {
+    const app = appId('exchange_failure_waiter');
+    const transport: HostedOAuthTransport = {
+      refresh: vi.fn(), pollDevice: vi.fn(),
+      beginDevice: vi.fn(async () => ({ ok: false, status: 501, body: { error: 'device_flow_unsupported' } })),
+      exchangeCode: vi.fn(async () => ({ ok: false, status: 500, body: {
+        access_token: '', refresh_token: '', token_type: 'Bearer', expires_in: 0,
+        refresh_token_expires_in: 0, scope: '', error: 'server_error',
+      } })),
+    };
+    setHostedOAuthTransport(app, transport);
+    const authorization = await requestUserAuthorization(app, SECRET, 'feishu', [], USER, () => true);
+    expect(authorization.flow).toBe('authorization_code');
+    const result = await handleCallbackUrlDetailed(
+      `http://127.0.0.1:9768/callback?code=exchange-failure&state=${authorization.state}`,
+    );
+    expect(result?.message).toContain('HTTP 500');
+    await expect(authorization.poll()).resolves.toEqual({
+      status: 'failed', error: 'authorization_token_failed',
+    });
+    expect(existsSync(join(homedir(), '.botmux', 'data', `user-token-${app}-${USER}.json`))).toBe(false);
+  });
+
   it('does not wake auth wait as ready when the callback saved fewer scopes', async () => {
     const app = appId('device_fallback_missing_scope');
     const transport: HostedOAuthTransport = {
