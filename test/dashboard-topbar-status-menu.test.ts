@@ -36,6 +36,17 @@ const bodyStub = { tagName: 'BODY' };
 const rootInsideTargets = new Set<object>();
 const popInsideTargets = new Set<object>();
 const triggerFocus = vi.fn();
+const nextTopbarFocus = vi.fn();
+type FocusableMock = { focus: () => void };
+let activeElement: object | null = null;
+let triggerDomNode: FocusableMock | null = null;
+let ctaDomNode: FocusableMock | null = null;
+let popDomNode: FocusableMock | null = null;
+let nextTopbarDomNode: FocusableMock | null = null;
+
+function setDocumentFocus(node: object | null): void {
+  activeElement = node;
+}
 
 function installDomStubs(viewport: { width: number; height: number }) {
   for (const key of Object.keys(docListeners)) delete docListeners[key];
@@ -43,12 +54,26 @@ function installDomStubs(viewport: { width: number; height: number }) {
   rootInsideTargets.clear();
   popInsideTargets.clear();
   triggerFocus.mockClear();
+  nextTopbarFocus.mockClear();
   ctaFocus.mockClear();
   popFocus.mockClear();
+  activeElement = null;
+  triggerDomNode = null;
+  ctaDomNode = null;
+  popDomNode = null;
+  nextTopbarDomNode = null;
   class NodeStub {}
+  nextTopbarDomNode = Object.assign(new NodeStub(), {
+    focus: () => {
+      activeElement = nextTopbarDomNode;
+      nextTopbarFocus();
+    },
+    getClientRects: () => [{ width: 32, height: 32 }],
+  });
   vi.stubGlobal('Node', NodeStub);
   vi.stubGlobal('document', {
     body: bodyStub,
+    get activeElement() { return activeElement; },
     addEventListener: (type: string, fn: Listener) => { (docListeners[type] ??= []).push(fn); },
     removeEventListener: (type: string, fn: Listener) => {
       docListeners[type] = (docListeners[type] ?? []).filter(f => f !== fn);
@@ -81,28 +106,48 @@ function fakeNodeMock(element: { type?: unknown; props?: Record<string, unknown>
   const props = element.props ?? {};
   const className = typeof props.className === 'string' ? props.className : '';
   if (props.id === 'status') {
-    return {
+    const node = {
       getBoundingClientRect: () => ({ ...RECT }),
-      focus: triggerFocus,
-      contains: () => false,
-      closest: () => null,
+      focus: () => {
+        activeElement = node;
+        triggerFocus();
+      },
+      contains: (target: unknown) => target === node,
+      closest: (selector: string) => selector === '.topbar-actions'
+        ? { querySelectorAll: () => [triggerDomNode, nextTopbarDomNode].filter(Boolean) }
+        : null,
     };
+    triggerDomNode = node;
+    return node;
   }
   if (className.includes('topbar-attention-notice')) {
-    return { focus: ctaFocus, getBoundingClientRect: () => ({ ...POP_RECT }) };
+    const node = {
+      focus: () => {
+        activeElement = node;
+        ctaFocus();
+      },
+      getBoundingClientRect: () => ({ ...POP_RECT }),
+    };
+    ctaDomNode = node;
+    return node;
   }
   if (className.includes('topbar-status-pop')) {
-    return {
-      focus: popFocus,
+    const node = {
+      focus: () => {
+        activeElement = node;
+        popFocus();
+      },
       getBoundingClientRect: () => ({ ...POP_RECT }),
-      contains: (target: unknown) => popInsideTargets.has(target as object),
+      contains: (target: unknown) => target === node || target === ctaDomNode || popInsideTargets.has(target as object),
       closest: () => null,
     };
+    popDomNode = node;
+    return node;
   }
   if (className.includes('topbar-status-menu')) {
     return {
       getBoundingClientRect: () => ({ ...ROOT_RECT }),
-      contains: (target: unknown) => rootInsideTargets.has(target as object),
+      contains: (target: unknown) => target === triggerDomNode || rootInsideTargets.has(target as object),
       closest: () => null,
     };
   }
@@ -223,8 +268,10 @@ describe('TopbarStatusMenu — click / Escape / outside', () => {
     const r = mount(3);
     act(() => triggerButton(r.root).props.onClick());
     expect(isOpen(r.root)).toBe(true);
+    act(() => triggerDomNode?.focus());
+    triggerFocus.mockClear();
 
-    act(() => dispatchDoc('keydown', { key: 'Escape' }));
+    act(() => dispatchDoc('keydown', { key: 'Escape', defaultPrevented: false }));
     expect(isOpen(r.root)).toBe(false);
     expect(triggerFocus).toHaveBeenCalledTimes(1);
   });
@@ -332,12 +379,13 @@ describe('TopbarStatusMenu — hover vs touch', () => {
     const root = rootNode(r.root);
     const pop = popNode(r.root);
 
-    act(() => root.props.onPointerEnter({ pointerType: 'mouse' }));
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
     expect(isOpen(r.root)).toBe(true);
-    act(() => pop.props.onPointerEnter({}));
+    act(() => pop.props.onPointerEnter({ pointerType: 'mouse', clientX: 200, clientY: 200 }));
+    act(() => triggerDomNode?.focus());
 
-    // Escape 关闭（指针此时在弹层上）。
-    act(() => dispatchDoc('keydown', { key: 'Escape' }));
+    // Escape 关闭（指针此时在弹层上，焦点在触发区内）。
+    act(() => dispatchDoc('keydown', { key: 'Escape', defaultPrevented: false }));
     expect(isOpen(r.root)).toBe(false);
 
     // 关闭使弹层 pointer-events:none，浏览器合成一次 leave，坐标仍在弹层矩形内：
@@ -345,8 +393,10 @@ describe('TopbarStatusMenu — hover vs touch', () => {
     act(() => pop.props.onPointerLeave({ clientX: 200, clientY: 200 }));
     act(() => vi.advanceTimersByTime(120));
 
-    // 指针从弹层移回按钮会重新触发 root enter（portal 后是两个子树），但仍抑制。
-    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 20 }));
+    // 直接快速移回按钮即使穿过表面外的间隙，也不能把这段路径当成完整离开；
+    // enter 会取消待确认的重新武装。
+    act(() => dispatchDoc('pointermove', { clientX: 200, clientY: 400 }));
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
     expect(isOpen(r.root)).toBe(false);
 
     // 真正离开整个表面（坐标在两个矩形之外）后，抑制解除。
@@ -426,5 +476,103 @@ describe('TopbarStatusMenu — keyboard focus routing (portal tab order)', () =>
     act(() => pop.props.onKeyDown({ key: 'Tab', shiftKey: true, preventDefault }));
     expect(preventDefault).toHaveBeenCalled();
     expect(triggerFocus).toHaveBeenCalled();
+  });
+});
+
+describe('TopbarStatusMenu — close and focus regressions', () => {
+  it('re-arms the very first hover after an outside pointerdown closes a pinned menu', () => {
+    vi.useFakeTimers();
+    const r = mount(3, true);
+    const root = rootNode(r.root);
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    act(() => triggerButton(r.root).props.onClick());
+    expect(isOpen(r.root)).toBe(true);
+
+    act(() => root.props.onPointerLeave({ pointerType: 'mouse', clientX: 5, clientY: 600 }));
+    act(() => vi.advanceTimersByTime(120));
+    act(() => dispatchDoc('pointerdown', { target: makeNode(), clientX: 5, clientY: 600 }));
+    expect(isOpen(r.root)).toBe(false);
+
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    expect(isOpen(r.root)).toBe(true);
+  });
+
+  it('re-arms Escape suppression from a later pointer position, not the closing leave snapshot', () => {
+    vi.useFakeTimers();
+    const r = mount(3, true);
+    const root = rootNode(r.root);
+    const pop = popNode(r.root);
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    act(() => pop.props.onPointerEnter({ pointerType: 'mouse', clientX: 200, clientY: 200 }));
+    act(() => triggerDomNode?.focus());
+    act(() => dispatchDoc('keydown', { key: 'Escape', defaultPrevented: false }));
+    expect(isOpen(r.root)).toBe(false);
+
+    // 关闭时的合成 leave 仍落在旧弹层矩形内；真正离开由后续 pointermove 证明。
+    act(() => pop.props.onPointerLeave({ pointerType: 'mouse', clientX: 200, clientY: 200 }));
+    act(() => vi.advanceTimersByTime(120));
+    act(() => dispatchDoc('pointermove', { clientX: 5, clientY: 600 }));
+    act(() => vi.advanceTimersByTime(120));
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    expect(isOpen(r.root)).toBe(true);
+  });
+
+  it('moves forward Tab from the CTA to the next topbar control and closes', () => {
+    const r = mount(3, true);
+    act(() => triggerButton(r.root).props.onClick());
+    const preventDefault = vi.fn();
+    act(() => popNode(r.root).props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault }));
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(nextTopbarFocus).toHaveBeenCalledTimes(1);
+    expect(isOpen(r.root)).toBe(false);
+  });
+
+  it('gives forward Tab the same exit when the no-CTA pop container has focus', () => {
+    const r = mount(0, false);
+    act(() => triggerButton(r.root).props.onClick());
+    act(() => popDomNode?.focus());
+    const preventDefault = vi.fn();
+    act(() => popNode(r.root).props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault }));
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(nextTopbarFocus).toHaveBeenCalledTimes(1);
+    expect(isOpen(r.root)).toBe(false);
+  });
+
+  it('keeps a hover-open menu visible and active while keyboard focus is inside', () => {
+    vi.useFakeTimers();
+    const r = mount(3, true);
+    const root = rootNode(r.root);
+    act(() => root.props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    act(() => root.props.onFocusCapture());
+    act(() => triggerButton(r.root).props.onKeyDown({ key: 'Tab', shiftKey: false, preventDefault: vi.fn() }));
+    expect(activeElement).toBe(ctaDomNode);
+
+    act(() => root.props.onPointerLeave({ pointerType: 'mouse', clientX: 5, clientY: 600 }));
+    act(() => vi.advanceTimersByTime(120));
+    expect(isOpen(r.root)).toBe(true);
+    expect(popNode(r.root).props.inert).toBeUndefined();
+    expect(activeElement).toBe(ctaDomNode);
+  });
+
+  it('closes on Escape without stealing focus from an external input', () => {
+    const r = mount(3, true);
+    const external = makeNode();
+    act(() => rootNode(r.root).props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    setDocumentFocus(external);
+    triggerFocus.mockClear();
+    act(() => dispatchDoc('keydown', { key: 'Escape', defaultPrevented: false }));
+    expect(isOpen(r.root)).toBe(false);
+    expect(activeElement).toBe(external);
+    expect(triggerFocus).not.toHaveBeenCalled();
+  });
+
+  it('leaves an already-handled Escape to the owning control', () => {
+    const r = mount(3, true);
+    const external = makeNode();
+    act(() => rootNode(r.root).props.onPointerEnter({ pointerType: 'mouse', clientX: 60, clientY: 100 }));
+    setDocumentFocus(external);
+    act(() => dispatchDoc('keydown', { key: 'Escape', defaultPrevented: true }));
+    expect(isOpen(r.root)).toBe(true);
+    expect(activeElement).toBe(external);
   });
 });

@@ -77,6 +77,9 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
   // pinned：点击触发的固定展开；hover：鼠标悬停（仅精确指针）。
   const [pinned, setPinned] = useState(false);
   const [hover, setHover] = useState(false);
+  // 键盘焦点已经进入一个已展开的菜单后，独立保持展开；hover 关闭不能
+  // 把仍获焦点的弹层变成 inert。焦点本身不会在关闭态自动打开菜单。
+  const [focusHeld, setFocusHeld] = useState(false);
   // 点击关闭后指针仍停在按钮上时，抑制 hover 立刻重开，直到指针离开再复位。
   const [hoverSuppressed, setHoverSuppressed] = useState(false);
   const [placement, setPlacement] = useState<StatusPopoverPlacement | null>(null);
@@ -85,8 +88,10 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
   const popRef = useRef<HTMLDivElement | null>(null);
   const ctaRef = useRef<HTMLAnchorElement | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const blockFocusHoldRef = useRef(false);
 
-  const open = pinned || (hover && !hoverSuppressed);
+  const open = pinned || focusHeld || (hover && !hoverSuppressed);
 
   const clearHoverCloseTimer = useCallback(() => {
     if (hoverCloseTimerRef.current === null) return;
@@ -104,23 +109,51 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
     return inside(rootRef.current) || inside(popRef.current);
   }, []);
 
+  const rememberPointer = useCallback((event: { clientX?: number; clientY?: number }) => {
+    if (typeof event.clientX !== 'number' || typeof event.clientY !== 'number') return;
+    lastPointerRef.current = { x: event.clientX, y: event.clientY };
+  }, []);
+
   const scheduleHoverClose = useCallback((coords?: { clientX: number; clientY: number }) => {
     clearHoverCloseTimer();
+    if (coords) rememberPointer(coords);
     hoverCloseTimerRef.current = setTimeout(() => {
       hoverCloseTimerRef.current = null;
       setHover(false);
-      // 只有在指针「真正离开」触发区 + 弹层后才解除点击/Escape 关闭后的抑制。
-      // 关闭瞬间弹层变为 pointer-events:none 会合成一次 leave，其坐标仍在弹层
-      // 矩形内，这种情况不能解除抑制，否则指针移回按钮会立刻重开（portal 后
-      // 按钮与弹层已是两个 DOM 子树，跨越边界会重新触发 enter）。
-      const hasCoords = !!coords
-        && typeof coords.clientX === 'number'
-        && typeof coords.clientY === 'number';
-      if (!hasCoords || !pointInsideSurface(coords!.clientX, coords!.clientY)) {
+      // 读取定时器触发时的最新指针位置，而不是 leave 发生时的坐标快照。
+      // document 的捕获阶段 pointermove 在没有可靠 leave 时也会安排这次确认；
+      // 避免一次落在旧弹层矩形内的坐标永久卡住抑制。
+      const current = lastPointerRef.current;
+      if (!current || !pointInsideSurface(current.x, current.y)) {
         setHoverSuppressed(false);
       }
     }, HOVER_CLOSE_DELAY_MS);
-  }, [clearHoverCloseTimer, pointInsideSurface]);
+  }, [clearHoverCloseTimer, pointInsideSurface, rememberPointer]);
+
+  // 打开时持续跟踪指针；显式关闭后保留监听直到抑制解除。只有后续事件证明
+  // 指针已在触发区 + 弹层之外才重新武装，直接跨 portal 回按钮仍不会误开。
+  useEffect(() => {
+    if ((!open && !hoverSuppressed) || typeof document === 'undefined') return undefined;
+    const trackPointer = (event: PointerEvent) => {
+      rememberPointer(event);
+      if (hoverSuppressed
+        && !pointInsideSurface(event.clientX, event.clientY)
+        && hoverCloseTimerRef.current === null) {
+        // 与普通的 hover 关闭共用延迟：直接跨空隙回按钮会被 enter 取消，
+        // 真正在外部停留后才依据最新位置重新武装。
+        scheduleHoverClose();
+      }
+    };
+    document.addEventListener('pointermove', trackPointer, true);
+    if (hoverSuppressed) {
+      const current = lastPointerRef.current;
+      // 键盘关闭或指针本来就在外面时，不应给下一次 hover 留下无事件可清的抑制。
+      if (!current || !pointInsideSurface(current.x, current.y)) {
+        setHoverSuppressed(false);
+      }
+    }
+    return () => document.removeEventListener('pointermove', trackPointer, true);
+  }, [open, hoverSuppressed, pointInsideSurface, rememberPointer, scheduleHoverClose]);
 
   useEffect(() => () => clearHoverCloseTimer(), [clearHoverCloseTimer]);
 
@@ -153,29 +186,51 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
     };
   }, [open, measure]);
 
-  const closeAndFocusTrigger = useCallback(() => {
+  const clearOpenState = useCallback((suppressHover: boolean) => {
+    clearHoverCloseTimer();
     setPinned(false);
     setHover(false);
-    setHoverSuppressed(true);
-    triggerRef.current?.focus();
-  }, []);
+    setFocusHeld(false);
+    setHoverSuppressed(suppressHover);
+  }, [clearHoverCloseTimer]);
+
+  const closeAndFocusTrigger = useCallback(() => {
+    clearOpenState(true);
+    // focus() 会同步触发 focus capture；这次还焦是关闭的一部分，不能重新
+    // 锁存 focusHeld 把菜单立刻打开。
+    blockFocusHoldRef.current = true;
+    try {
+      triggerRef.current?.focus();
+    } finally {
+      blockFocusHoldRef.current = false;
+    }
+  }, [clearOpenState]);
+
+  const handleFocusCapture = () => {
+    closeThemeMenuFromStatus();
+    if (open && !blockFocusHoldRef.current) setFocusHeld(true);
+  };
 
   // Portal 之后弹层不在 rootRef 子树内，外部点击 / Escape 判定要同时纳入 popRef。
   useEffect(() => {
     if (!open) return undefined;
     const closeOnOutsidePointer = (event: PointerEvent) => {
+      rememberPointer(event);
       const target = event.target;
       if (target instanceof Node
         && (rootRef.current?.contains(target) || popRef.current?.contains(target))) {
         return;
       }
-      setPinned(false);
-      setHover(false);
-      setHoverSuppressed(true);
+      // 指针已经在外部，不需要也不应留下等待 leave 才能清除的 hover 抑制。
+      clearOpenState(false);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      closeAndFocusTrigger();
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const active = document.activeElement;
+      const focusInside = !!active
+        && !!(rootRef.current?.contains(active) || popRef.current?.contains(active));
+      if (focusInside) closeAndFocusTrigger();
+      else clearOpenState(true);
     };
     document.addEventListener('pointerdown', closeOnOutsidePointer);
     document.addEventListener('keydown', closeOnEscape);
@@ -183,17 +238,16 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
       document.removeEventListener('pointerdown', closeOnOutsidePointer);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, [open, closeAndFocusTrigger]);
+  }, [open, clearOpenState, closeAndFocusTrigger, rememberPointer]);
 
-  const toggle = () => {
+  const toggle = (event?: React.MouseEvent<HTMLButtonElement>) => {
+    if (event && event.detail > 0) rememberPointer(event);
     closeThemeMenuFromStatus();
     // 以 pinned 为准而不是派生的 open：鼠标悬停预览时 pinned 仍为 false，
     // 此时点击应当把弹层「钉住」（与历史纯 CSS hover + React 点击的行为一致），
     // 而不是把悬停预览关掉。只有已钉住时再点才关闭并抑制随后的 hover 重开。
     if (pinned) {
-      setPinned(false);
-      setHover(false);
-      setHoverSuppressed(true);
+      clearOpenState(true);
       return;
     }
     setHoverSuppressed(false);
@@ -201,6 +255,7 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
   };
 
   const handleRootPointerEnter = (event: React.PointerEvent<HTMLDivElement>) => {
+    rememberPointer(event);
     // 与主题菜单互斥：指针进入状态菜单即收起主题菜单（触摸轻点也一样）。
     closeThemeMenuFromStatus();
     // 触摸设备的 tap 会先派发 pointerenter 再派发 click；若据此开 hover，
@@ -217,6 +272,13 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
     scheduleHoverClose(event);
   };
 
+  const handlePopPointerEnter = (event: React.PointerEvent<HTMLDivElement>) => {
+    rememberPointer(event);
+    if (event.pointerType === 'touch') return;
+    clearHoverCloseTimer();
+    setHover(true);
+  };
+
   const handleFocusBlur = (event: React.FocusEvent<HTMLElement>) => {
     const next = event.relatedTarget;
     // relatedTarget 为 null 通常是鼠标点在非可聚焦内容上 / 焦点落到 body；
@@ -227,6 +289,7 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
     if (rootRef.current?.contains(next) || popRef.current?.contains(next)) return;
     setPinned(false);
     setHover(false);
+    setFocusHeld(false);
   };
 
   // Portal 把弹层放到 body 末尾后，Tab 顺序不再紧接触发按钮：打开状态下在
@@ -238,11 +301,32 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
     else popRef.current?.focus();
   };
 
-  // 在弹层内 Shift+Tab 回到触发按钮；正向 Tab 放行，焦点离开弹层时由 blur 关闭。
+  const focusNextTopbarControl = (): boolean => {
+    const trigger = triggerRef.current;
+    const actions = trigger?.closest('.topbar-actions');
+    if (!trigger || !actions) return false;
+    const candidates = Array.from(actions.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    )).filter(element => typeof element.getClientRects !== 'function' || element.getClientRects().length > 0);
+    const index = candidates.indexOf(trigger);
+    const next = index >= 0 ? candidates[index + 1] : undefined;
+    if (!next) return false;
+    next.focus();
+    return true;
+  };
+
+  // 弹层目前只有一个自然 Tab 站（CTA）；无 CTA 时焦点落在 tabIndex=-1 的容器。
+  // Shift+Tab 回触发按钮，正向 Tab 关闭并进入 DOM 顺序上的下一个顶栏控件，
+  // 不能从 body 末尾的 portal 跳出文档后再绕回触发按钮。
   const handlePopKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'Tab' || !event.shiftKey) return;
+    if (event.key !== 'Tab') return;
     event.preventDefault();
-    triggerRef.current?.focus();
+    if (event.shiftKey) {
+      triggerRef.current?.focus();
+      return;
+    }
+    clearOpenState(false);
+    if (!focusNextTopbarControl()) closeAndFocusTrigger();
   };
 
   const popStyle: React.CSSProperties = { position: 'fixed' };
@@ -263,8 +347,9 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
       // Portal 到 body 末尾后这个「看不见的链接」尤其容易成为幽灵焦点站。
       // 打开时移除 inert，主操作才可被键盘到达。
       {...(open ? {} : { inert: true })}
-      onPointerEnter={() => { clearHoverCloseTimer(); setHover(true); }}
+      onPointerEnter={handlePopPointerEnter}
       onPointerLeave={scheduleHoverClose}
+      onFocusCapture={handleFocusCapture}
       onBlur={handleFocusBlur}
       onKeyDown={handlePopKeyDown}
     >
@@ -273,7 +358,7 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
           ref={ctaRef}
           className="topbar-attention-notice"
           href="#/sessions"
-          onClick={() => { setPinned(false); setHover(false); }}
+          onClick={() => clearOpenState(false)}
         >
           <span className="topbar-attention-dot" aria-hidden="true" />
           <span className="topbar-attention-copy">
@@ -303,7 +388,7 @@ export function TopbarStatusMenu(props: { summary: TopbarStatusSummary }): React
       className={`topbar-status-menu${open ? ' is-open' : ''}`}
       onPointerEnter={handleRootPointerEnter}
       onPointerLeave={handleRootPointerLeave}
-      onFocusCapture={closeThemeMenuFromStatus}
+      onFocusCapture={handleFocusCapture}
       onBlur={handleFocusBlur}
     >
       <button
