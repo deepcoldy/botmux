@@ -81,9 +81,15 @@ import { normalizeGroupSerialInput } from './core/group-serial-input.js';
 import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
-import type { PricingOverrides } from './services/model-pricing.js';
+import {
+  DEFAULT_COST_DISPLAY,
+  isCostDisplayMode,
+  normalizePricingOverrides,
+  type CostDisplayMode,
+  type PricingOverrides,
+} from './services/model-pricing.js';
 import type { BudgetConfig } from './services/budget-tracker.js';
-import { normalizePricingOverrides } from './services/model-pricing.js';
+export { DEFAULT_COST_DISPLAY, type CostDisplayMode };
 import { normalizeUsageProviderConfig, type UsageProviderConfig } from './services/usage-provider.js';
 import type { SessionTagConfig } from './services/session-tag-config.js';
 import { normalizeSessionTagConfig } from './services/session-tag-config-validation.js';
@@ -2564,6 +2570,16 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * are unaffected.
    */
   showUsageQuota?: boolean;
+  /**
+   * Session-cumulative cost display on cards (streaming card & reply-card footer):
+   *   • `'off'` (default / unset) → omit cost
+   *   • `'usd'`                   → show cost in USD (`$`)
+   *   • `'cny'`                   → show cost in CNY (`¥`)
+   * Falls back to `BUILT_IN_MODEL_PRICES` when `pricing` is unset (merging
+   * `pricing.models` / `pricing.usdCny` overrides when present). Display only —
+   * Usage Ledger and Budget Tracker stay strictly gated on explicit `pricing`.
+   */
+  costDisplay?: CostDisplayMode;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */
@@ -2573,6 +2589,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterRecipients?: boolean;
+  /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
+  replyFooterSession?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */
@@ -3123,6 +3141,7 @@ export function __testOnly_resetBotRegistry(): void {
   cachedLarkUploadHttpPool = undefined;
   usageDisplayCache = null;
   showUsageQuotaCache = null;
+  costDisplayCache = null;
   replyStyleCache = null;
 }
 
@@ -3997,11 +4016,17 @@ export function findOncallChatForAnyBot(chatId: string): OncallChat | undefined 
 let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } | null = null;
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
+let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
 export function normalizeShowUsageQuota(entry?: { showUsageQuota?: unknown }): boolean {
   return entry?.showUsageQuota !== false;
+}
+
+/** Default OFF: only explicit `'usd'` or `'cny'` enables card cost display. */
+export function normalizeCostDisplay(entry?: { costDisplay?: unknown }): CostDisplayMode {
+  return isCostDisplayMode(entry?.costDisplay) ? entry.costDisplay : DEFAULT_COST_DISPLAY;
 }
 
 /** Normalize a raw bots.json entry's usage-display intent to the enum, applying
@@ -4199,6 +4224,68 @@ export function resolveShowUsageQuota(larkAppId: string): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * Resolve the per-bot session cost display mode (default `'off'`). Live
+ * registry first, disk bots.json second (so host `botmux send` sees hot
+ * `/config` updates), own-bot spawn env fallback for sandboxed / remote
+ * sessions where bots.json is unreadable.
+ */
+export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
+  const inMem = bots.get(larkAppId);
+  if (inMem) return normalizeCostDisplay(inMem.config);
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (!costDisplayCache || costDisplayCache.mtimeMs !== stat.mtimeMs) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const map = new Map<string, CostDisplayMode>();
+        if (Array.isArray(raw)) {
+          for (const entry of raw) {
+            if (entry && typeof entry.larkAppId === 'string') {
+              map.set(entry.larkAppId, normalizeCostDisplay(entry));
+            }
+          }
+        }
+        costDisplayCache = { mtimeMs: stat.mtimeMs, map };
+      }
+      const configured = costDisplayCache.map.get(larkAppId);
+      if (configured !== undefined) return configured;
+    } catch { /* isolated send: disk is intentionally unreadable */ }
+  }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_COST_DISPLAY' in process.env) {
+    return normalizeCostDisplay({ costDisplay: process.env.BOTMUX_COST_DISPLAY });
+  }
+  return DEFAULT_COST_DISPLAY;
+}
+
+/**
+ * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
+ * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Returns undefined when the bot or its pricing block is unavailable; callers
+ * must then fall back to the built-in table + default rate (display only).
+ */
+export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
+  try {
+    return getBot(larkAppId)?.config?.pricing;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
+export function parseBotPricingEnv(value: string | undefined): PricingOverrides | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    return normalizePricingOverrides(parsed);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -5752,6 +5839,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : normalizeUsageDisplay(entry),
       // Default ON: only an explicit false hides 5h / 7d quota segments.
       showUsageQuota: entry.showUsageQuota === false ? false : undefined,
+      // Default OFF: persist only 'usd' or 'cny'.
+      costDisplay: normalizeCostDisplay(entry) === DEFAULT_COST_DISPLAY
+        ? undefined
+        : normalizeCostDisplay(entry),
       ...normalizeReplyFooter(entry),
       showReplyTiming: entry.showReplyTiming === true || undefined,
       // Retired final-only preference must not opt into an extra terminal card.

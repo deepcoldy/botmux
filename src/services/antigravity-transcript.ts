@@ -4135,6 +4135,7 @@ function readPairedCurrentUserInput(
   writtenInput: string,
   boundary: AntigravityTranscriptWriteBoundary | undefined,
   testHooks?: TranscriptProofTestHooks,
+  requireUnique = false,
 ): PairedCurrentUserInputProof | undefined {
   if (!transcriptPath || !writtenInput || !boundary
     || !Number.isSafeInteger(boundary.minByteOffset) || boundary.minByteOffset < 0) {
@@ -4160,7 +4161,7 @@ function readPairedCurrentUserInput(
         && windowStart >= boundary.minByteOffset) {
         return false;
       }
-      if (skipPriorMatches > 0 && windowStart > 0) return false;
+      if ((requireUnique || skipPriorMatches > 0) && windowStart > 0) return false;
       return findLastUserInputIndex(records) >= 0
         && !(windowStart > 0 && records.some(r => isTaskResultRecord(r.rec)));
     },
@@ -4180,7 +4181,7 @@ function readPairedCurrentUserInput(
     || pair.compact.records[matched.compactIdx]!.lineStart < compactMinOffset) {
     return undefined;
   }
-  if (skipPriorMatches > 0) {
+  if (requireUnique || skipPriorMatches > 0) {
     if ((pair.full.windowStart > 0 && pair.full.windowStart >= fullMinOffset)
       || (pair.compact.windowStart > 0 && pair.compact.windowStart >= compactMinOffset)) {
       return undefined;
@@ -4190,6 +4191,7 @@ function readPairedCurrentUserInput(
     const fullMatches = countMatchingUserInputsFromOffset(pair.full, expected, fullMinOffset, false, undefined);
     const compactMatches = countMatchingUserInputsFromOffset(pair.compact, expected, compactMinOffset, true, fullByStep);
     if (fullMatches <= skipPriorMatches || compactMatches <= skipPriorMatches) return undefined;
+    if (requireUnique && (fullMatches !== skipPriorMatches + 1 || compactMatches !== fullMatches)) return undefined;
   }
   return { full: pair.full, compact: pair.compact, matched };
 }
@@ -4317,6 +4319,28 @@ function countMatchingUserInputsFromOffset(
     if (unwrapped === expected) count += 1;
   }
   return count;
+}
+
+/** Only recover an agreed, tool-free final from the native pair after this write. */
+export function recoverAntigravityFinal(
+  path: string, input: string, boundary: AntigravityTranscriptWriteBoundary,
+): string | undefined {
+  if (![COMPACT_TRANSCRIPT_NAME, FULL_TRANSCRIPT_NAME].includes(basename(path))) return;
+  const pair = readPairedCurrentUserInput(path, input, boundary, undefined, true);
+  if (!pair || hasPendingTasksInSnapshot(pair.full) || hasPendingTasksInSnapshot(pair.compact)) return;
+  const tail = (snap: ParsedTranscriptSnapshot, index: number) => {
+    for (let i = snap.records.length - 1; i > index; i--) {
+      const rec = snap.records[i]!.rec;
+      if (rec.type === 'CHECKPOINT') continue;
+      if (rec.type !== 'PLANNER_RESPONSE' || rec.source !== 'MODEL' || rec.status !== 'DONE'
+        || (rec.tool_calls != null && (!Array.isArray(rec.tool_calls) || rec.tool_calls.length))
+        || typeof rec.content !== 'string' || !rec.content.trim() || rec.content.length > 16384) return;
+      return { step: recordStepId(rec), text: rec.content };
+    }
+  };
+  const full = tail(pair.full, pair.matched.fullIdx);
+  const compact = tail(pair.compact, pair.matched.compactIdx);
+  return full?.step && full.step === compact?.step && full.text === compact.text ? full.text : undefined;
 }
 
 /**

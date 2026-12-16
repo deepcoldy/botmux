@@ -42,7 +42,9 @@ import { buildReplyCardActionOverflow, buildReplyCardChromeRow, type ReplyCardAc
 import { buildCompletionProposalElement } from './completion-proposal-card.js';
 import { composeFinalCardSections } from './final-card-sections.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
+import { isCardCostCurrency, type CardCostCurrency, type CardCostSnapshot } from '../../services/model-pricing.js';
 import type { StatuslineQuota } from '../../services/statusline-snapshot.js';
+export type { CardCostCurrency, CardCostSnapshot };
 import type { CompletionProposalRecord } from '../../core/completion-proposal.js';
 import type { ReplyCardHeader } from './reply-card-style.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
@@ -485,6 +487,8 @@ export interface CardUsageSnapshot {
   extensionSegments?: string[];
   /** Cumulative provider credit consumption (e.g. Qoder hosted subscription models). */
   credits?: number;
+  /** Session-cumulative cost when bot `costDisplay` is `'usd'` or `'cny'`. */
+  cost?: CardCostSnapshot;
 }
 
 export interface ReplyCardFooter {
@@ -729,6 +733,40 @@ function compactTokenCount(value: number): string {
   return `${scaled.toFixed(1).replace(/\.0$/, '')}${unit.suffix}`;
 }
 
+const COST_UNITS = [
+  { threshold: 1, suffix: '' },
+  { threshold: 1_000, suffix: 'K' },
+  { threshold: 1_000_000, suffix: 'M' },
+  { threshold: 1_000_000_000, suffix: 'B' },
+] as const;
+
+/**
+ * Format session-cumulative cost for card usage segments (both reply-card
+ * footers and live streaming status cards):
+ *   - non-finite or `<= 0` → `null` (omitted)
+ *   - `0 < amount < 0.01` → `<$0.01` / `<¥0.01`
+ *   - `>= 0.01` → rounded to 2 decimals, with compact `K`/`M`/`B` units and
+ *     boundary promotion (`999.996` → `$1.00K`, `999_996` → `$1.00M`).
+ */
+export function formatCardCost(cost: CardCostSnapshot | null | undefined): string | null {
+  if (!cost) return null;
+  const { amount, currency } = cost;
+  if (!isCardCostCurrency(currency)) return null;
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return null;
+  const symbol = currency === 'usd' ? '$' : '¥';
+  if (amount < 0.01) return `<${symbol}0.01`;
+  let unitIndex = 0;
+  while (unitIndex + 1 < COST_UNITS.length && amount >= COST_UNITS[unitIndex + 1].threshold) {
+    unitIndex++;
+  }
+  let scaled = amount / COST_UNITS[unitIndex].threshold;
+  while (unitIndex + 1 < COST_UNITS.length && Number(scaled.toFixed(2)) >= 1_000) {
+    unitIndex++;
+    scaled = amount / COST_UNITS[unitIndex].threshold;
+  }
+  return `${symbol}${scaled.toFixed(2)}${COST_UNITS[unitIndex].suffix}`;
+}
+
 function isNonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
@@ -895,6 +933,10 @@ export function cardUsageFooterSegment(
     if (Number(formattedCredits) > 0) {
       parts.push(`${formattedCredits} credits`);
     }
+  }
+  const formattedCost = formatCardCost(usage.cost);
+  if (formattedCost) {
+    parts.push(formattedCost);
   }
   // 自定义扩展段（cardFooterExtension）：footer 与 streaming 都渲染，排在账号配额之后。
   for (const segment of usage.extensionSegments ?? []) {
@@ -1158,6 +1200,9 @@ export function buildReplyCardFooter(opts: {
   if (hasDuration) {
     parts.push(t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration', { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale));
   }
+  const shortSessionId = policy.session && opts.presentation?.shortSessionId;
+  if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
+  // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
   const hasRecipient = recipientOpenIds.length > 0;
   if (hasRecipient) {
@@ -1180,7 +1225,7 @@ export function buildReplyCardFooter(opts: {
   // repo link as ordinary content, matching the long-standing "brand-only is
   // undecidable, keep it" contract). Any footer carrying usage, timing, or a recipient
   // is still signed.
-  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient;
+  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!shortSessionId;
   let signedContent: string;
   if (!signMarker) {
     signedContent = parts.join(' · '); // brand/console only — no marker
@@ -2087,11 +2132,9 @@ export function buildImageCardElements(
  *
  * `brand` is the sending bot's configured `brandLabel` (see
  * {@link brandFooterSegment}): unset → default botmux link, `''` → brand
- * suppressed, else custom. When brand, usage, and recipient are all absent the
- * whole footer (HR included) is omitted.
+ * suppressed, else custom.
+ * 报告卡和监听预检共用此构建器，所有页脚段都为空时省略分隔线。
  */
-// No production send path calls buildMarkdownCard today (tests only); the
-// budget pass is kept so a future caller cannot reopen the 30KB gap.
 export function buildMarkdownCard(
   md: string,
   recipientOpenId?: string,
@@ -2110,7 +2153,6 @@ export function buildMarkdownCard(
     locale,
     presentation,
   });
-  // No brand, usage, or recipient → no footer at all (skip the orphan HR too).
   elements.push(...footerElements);
   const card = createReplyCard(elements);
   fitBuiltCard(card, 'markdown_card');
@@ -2167,6 +2209,7 @@ export function buildCanonicalFinalReplyCard(opts: {
 }
 
 export function buildBtwReplyCard(opts: {
+  presentation?: ReplyCardPresentation;
   question: string;
   answer: string;
   recipientOpenId?: string;
@@ -2221,6 +2264,7 @@ export function buildBtwReplyCard(opts: {
     ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem'),
   ];
   elements.push(...buildReplyCardFooterElements({
+    presentation: opts.presentation,
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
     locale: opts.locale,

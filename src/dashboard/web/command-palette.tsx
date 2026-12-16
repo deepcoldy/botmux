@@ -267,7 +267,7 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
   const sessionCacheRef = useRef<{ key: string; now: number; items: WeakMap<object, PaletteItem> } | null>(null);
   const sessionItems = useMemo(() => {
     if (!open) return [];
-    const cacheKey = `${locale}:${ui.workbenchAuthed}:${namesVersion}`;
+    const cacheKey = `${locale}:${ui.workbenchAuthed}:${namesVersion}:${snapshot.sessionTitleMode}`;
     if (sessionCacheRef.current?.key !== cacheKey) {
       sessionCacheRef.current = { key: cacheKey, now: Date.now(), items: new WeakMap() };
     }
