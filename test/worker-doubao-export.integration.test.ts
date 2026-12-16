@@ -9,6 +9,22 @@ import { WebSocket } from './helpers/node-ws.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input accepted while the CLI is busy', () => {
+  it.each(['tmux', 'pty'] as const)('recovers one verbatim legacy answer on %s without reopening the raw log', async backend => {
+    const s = startScenario({ backend });
+    commitDoubaoExportMode(s.dataDir, s.trajectory);
+    s.control('export-unsupported', 'invalid_arguments: 未知命令或选项，请运行 `doubao --help` 查看用法\n');
+    await s.waitUntil(() => s.assignmentText().includes('first task'), 'current assignment', 30_000);
+    s.control('finish-1', '已使用相关工具\n\nNATIVE_ANSWER');
+    await s.waitUntil(() => s.finals('om_turn_1').length > 0, 'legacy answer', 24_000);
+    await pause(1_500);
+    expect(s.finals('om_turn_1')).toMatchObject([{ content: '已使用相关工具\n\nNATIVE_ANSWER' }]);
+    expect(s.uncollected('om_turn_1')).toEqual([]);
+    expect(s.pastes('first task')).toBe(1);
+    expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(true);
+    expect(s.messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'om_turn_1'))
+      .toEqual([expect.objectContaining({ status: 'completed' })]);
+  }, 65_000);
+
   it.each([['tmux', false], ['pty', false], ['tmux', true]] as const)(
     'keeps the original turn when interaction.ask exposes a quiet composer on %s (export-only=%s)', async (backend, exportOnly) => {
     const s = startScenario({ fresh: true, backend, exportOnly });

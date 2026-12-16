@@ -12,6 +12,7 @@ import { createTraexHistoryDeltaCursor } from '../../services/traex-transcript.j
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
 import { traeMigrationDoneMarkers } from './traex.js';
+import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 import type { CliAdapter, CliModelDetectionOptions, PtyHandle, StructuredBridgeSpec } from './types.js';
 
 /** Legacy global submit log — CoCo / traecli <0.201.5 appends one JSON line
@@ -168,12 +169,15 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     sandboxWritableFiles: env => [traeInstallationIdPath(env)],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, model, disableCliBypass, hideRateLimitModelNudge }) {
+    buildArgs({ sessionId, resume, resumeSessionId, workingDir, model, disableCliBypass, hideRateLimitModelNudge }) {
       const args: string[] = [];
       if (resume) {
         args.push('--resume', cocoResumeSessionId(sessionId, resumeSessionId));
       } else {
         args.push('--session-id', sessionId);
+        // The backend spawns CoCo in workingDir, so no extra -C is needed.
+        // Native resume reuses the existing thread's trust decision instead.
+        args.push(...codexCwdTrustOverrideArgs(workingDir, { configPath: traeConfigPath() }));
       }
       if (!disableCliBypass) args.push('--yolo');
       // CoCo on traecli shares the low-quota picker; use its long config flag.

@@ -478,7 +478,8 @@ export interface DoubaoExportFrontier {
  * plus the exact attributed section can prove an occurrence (including repeats).
  * Read the history in bounded chunks and retain only its rolling digest, never
  * every historical prompt. */
-export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): DoubaoExportFrontier | undefined {
+export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
+  onQuery?: (text: string) => void): DoubaoExportFrontier | undefined {
   // Local turns are synthesized from an admitted assignment user event. Its
   // UUID is retained in the turn ID, and its full text/time remain on the turn.
   const localInput = turn.isLocal && turn.turnId.startsWith('codex-local-')
@@ -513,6 +514,7 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): Doub
       if (!text.trim()) invalid = true;
       else {
         const entry = history.add(text);
+        onQuery?.(text);
         const uuid = `${assignment}:${current.start}`;
         if (uuid === proof.uuid) {
           if (target) invalid = true;
