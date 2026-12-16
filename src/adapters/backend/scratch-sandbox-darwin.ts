@@ -74,6 +74,9 @@ export const CORE_CLONE_HOME_DIRS: ReadonlySet<string> = new Set([
   '.trae',
   '.trae-cn',
   '.claude-runtime',
+  // Pi stores transcripts, settings and trust state here; scratch resume needs
+  // the exact own-dir history inside the clone, not a write-sealed host symlink.
+  '.pi',
 ]);
 
 /** User-config dirs cloned BEST-EFFORT (bounded; degrade to a write-sealed
@@ -435,13 +438,16 @@ export function buildMacScratchEnv(input: BuildMacScratchEnvInput): Record<strin
 const REMAPPED_CLI_DIR_FLAGS = new Set([
   '--data-dir',
   '--config-dir',
+  // Pi's exact per-session transcript directory. It lives under host HOME and
+  // must resolve to the same clone as the rewritten HOME, not the sealed host.
+  '--session-dir',
 ]);
 
 /**
- * Remap runner `--data-dir` (AtomCode) and `--config-dir` (Qoder CLI)
- * arguments pointing under host HOME into the COW clone so scratch sessions
- * write state/config inside the clone rather than hitting Seatbelt denies on
- * real host `$HOME/.atomcode` or `$HOME/.qoder`.
+ * Remap runner `--data-dir` (AtomCode), `--config-dir` (Qoder CLI) and Pi's
+ * `--session-dir` arguments pointing under host HOME into the COW clone so
+ * scratch sessions write state/config/history inside the clone rather than
+ * hitting Seatbelt denies on real host paths.
  */
 export function remapMacScratchCliArgs(
   cliArgs: readonly string[],

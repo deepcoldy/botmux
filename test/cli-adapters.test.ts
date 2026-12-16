@@ -2641,7 +2641,7 @@ describe('pi buildArgs', () => {
     expect(args).toContain('--session-id');
   });
 
-  it('omits host --session-dir in scratchMode even when botmux/<sessionId> already holds transcripts', () => {
+  it('keeps the own-dir --session-dir in scratchMode so cold resume finds existing history', () => {
     const sid = '12345678-1234-4123-8123-123456789abc';
     const ownDir = join(homedir(), '.pi', 'agent', 'sessions', 'botmux', sid);
     mkdirSync(ownDir, { recursive: true });
@@ -2650,10 +2650,12 @@ describe('pi buildArgs', () => {
       JSON.stringify({ type: 'session', version: 3, id: sid, cwd: '/tmp' }) + '\n',
     );
     try {
-      const normalArgs = adapter.buildArgs({ sessionId: sid, resume: true });
-      expect(normalArgs).toContain('--session-dir');
-      const scratchArgs = adapter.buildArgs({ sessionId: sid, resume: true, scratchMode: true });
-      expect(scratchArgs).not.toContain('--session-dir');
+      for (const scratchMode of [false, true]) {
+        const args = adapter.buildArgs({ sessionId: sid, resume: true, scratchMode });
+        const dirIdx = args.indexOf('--session-dir');
+        expect(dirIdx).toBeGreaterThanOrEqual(0);
+        expect(args[dirIdx + 1]).toBe(ownDir);
+      }
     } finally {
       rmSync(ownDir, { recursive: true, force: true });
     }
@@ -2781,10 +2783,12 @@ describe('pi buildArgs', () => {
           sessionFile: newFile,
           reason: 'new',
         });
+        expect(JSON.parse(readFileSync(stateFile, 'utf8')).updatedAtHrTimeNs).toMatch(/^\d+$/);
 
         // Fallback when an older SessionManager exposes only getSessionFile().
         const resumeId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
         const resumeFile = join(dir, `2026-12-16T00-01-00-000Z_${resumeId}.jsonl`);
+        writeFileSync(resumeFile, 'history\n');
         handlers.session_start(
           { type: 'session_start', reason: 'resume' },
           { sessionManager: { getSessionFile: () => resumeFile } },
@@ -2792,6 +2796,7 @@ describe('pi buildArgs', () => {
         expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({
           sessionId: resumeId,
           sessionFile: resumeFile,
+          sessionFileOffset: Buffer.byteLength('history\n'),
           reason: 'resume',
         });
       } finally {

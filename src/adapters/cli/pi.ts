@@ -382,7 +382,6 @@ export function createPiAdapter(
       projectTrusted,
       promptInjection,
       sandboxSessionDir,
-      scratchMode,
     }) {
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const botmuxAppendPrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
@@ -448,10 +447,11 @@ export function createPiAdapter(
         resume,
         // A session that ran sandboxed keeps its history in its own dir; an
         // unsandboxed restart must keep using it (Pi only resumes inside
-        // --session-dir), or it silently starts over. Scratch runs keep Pi in
-        // its isolated clone/overlay rather than pointing at the host own-dir.
+        // --session-dir), or it silently starts over. Scratch sees the same
+        // history through its COW view: Linux overlays the full root, while the
+        // macOS launcher remaps this flag into the session's clone HOME.
         sessionDir: sandboxSessionDir
-          ?? (!scratchMode && piSessionUsesBotmuxDir(sessionId) ? piSandboxSessionDir(sessionId) : undefined),
+          ?? (piSessionUsesBotmuxDir(sessionId) ? piSandboxSessionDir(sessionId) : undefined),
         initialPrompt,
         nativeSessionTitle,
         model: resolvedModel,

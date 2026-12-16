@@ -5,7 +5,7 @@
  * `cli_session_id` persistence, and cold resume passing `--session-id <newId>`.
  */
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -168,6 +168,13 @@ process.stdin.on('data', (chunk) => {
         process.stdout.write('\\nWorking...\\n');
         continue;
       }
+      if (line === 'queued-repeat' && inMidTurn) {
+        // Steering accepts the text but defers its user record. Replacing the
+        // session now strands that queued input in the outgoing conversation.
+        emit('input', { streamingBehavior: 'steer' });
+        process.stdout.write('\\nSteering: queued-repeat\\n');
+        continue;
+      }
       if (line === '/resume-existing') {
         const prevFile = currentFile;
         currentSid = ${JSON.stringify(SID_EXISTING)};
@@ -257,7 +264,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
 
     const run1 = startWorker();
     child = run1.proc;
-    await waitUntil(() => run1.messages.some(m => m.type === 'prompt_ready'), run1.logs, 'initial prompt_ready');
+    await waitUntil(() => run1.messages.some(m => m.type === 'prompt_ready'), run1.logs, 'initial prompt_ready', 45_000);
 
     // Turn 1 in original session SID_1.
     child.send({ type: 'message', content: 'hello one', turnId: 'turn-1' } satisfies DaemonToWorker);
@@ -331,7 +338,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
 
     const run2 = startWorker({ resume: true, cliSessionId: finalPersistedId });
     child = run2.proc;
-    await waitUntil(() => run2.messages.some(m => m.type === 'prompt_ready'), run2.logs, 'resumed prompt_ready');
+    await waitUntil(() => run2.messages.some(m => m.type === 'prompt_ready'), run2.logs, 'resumed prompt_ready', 45_000);
     const resumedArgv = JSON.parse(readFileSync(argvLogPath, 'utf8')) as string[];
     expect(resumedArgv[resumedArgv.indexOf('--session-id') + 1]).toBe(finalPersistedId);
 
@@ -345,7 +352,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       `reply[${SID_EXISTING.slice(0, 8)}]:`,
     );
     expect(run2.messages.some(m => m.type === 'final_output' && typeof m.content === 'string' && m.content.includes('old history answer'))).toBe(false);
-  }, 45_000);
+  }, 90_000);
 
   it('retires an in-flight mid-turn owner on /new so turn_terminal and prompt_ready never wedge', async () => {
     root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-midturn-'));
@@ -394,7 +401,7 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
       larkAppSecret: 'test-only',
     } satisfies DaemonToWorker);
 
-    await waitUntil(() => messages.some(m => m.type === 'prompt_ready'), logs, 'initial prompt_ready');
+    await waitUntil(() => messages.some(m => m.type === 'prompt_ready'), logs, 'initial prompt_ready', 45_000);
 
     // Turn 1 starts a toolUse loop and never writes an assistant_final.
     proc.send({ type: 'message', content: 'midturn-hang', turnId: 'turn-1' } satisfies DaemonToWorker);
@@ -447,5 +454,71 @@ describe('Pi worker session rotation (/new, double /new, /resume, cold resume)',
     expect(finalOutputContent(messages, 'turn-2')).toContain(
       `reply[${SID_2.slice(0, 8)}]:`,
     );
-  }, 45_000);
+  }, 90_000);
+
+  it('retires queued unstarted owners on /new instead of letting them claim a same-text turn in the new session', async () => {
+    root = mkdtempSync(join(tmpdir(), 'botmux-worker-pi-queued-rotation-'));
+    const dataDir = join(root, 'data');
+    const workDir = join(root, 'work');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const bucket = join(root, '.pi', 'agent', 'sessions', `--${workDir.replace(/^\//, '').replace(/\//g, '-')}--`);
+    const existingFile = join(bucket, `2026-12-15T00-00-00-000Z_${SID_EXISTING}.jsonl`);
+    mkdirSync(bucket, { recursive: true });
+    const originalFile = join(bucket, `2026-12-16T00-00-00-000Z_${SID_1}.jsonl`);
+    const fakePi = createFakePi(root, bucket, join(root, 'argv.json'), [SID_2], existingFile);
+    const messages: WorkerToDaemon[] = [];
+    const logs: string[] = [];
+    const proc = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        SESSION_DATA_DIR: dataDir,
+        BOTMUX_SESSION_ID: SID_1,
+        LARK_APP_ID: 'app_test',
+        LARK_APP_SECRET: 'test-only',
+        BOTMUX_TIME_SCALE: '0.1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    child = proc;
+    proc.on('message', raw => messages.push(raw as WorkerToDaemon));
+    proc.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    proc.stderr?.on('data', chunk => logs.push(chunk.toString()));
+    proc.send({
+      type: 'init', sessionId: SID_1, chatId: 'oc_test', rootMessageId: 'om_root',
+      workingDir: workDir, cliId: 'pi', cliPathOverride: fakePi, backendType: 'pty',
+      prompt: '', larkAppId: 'app_test', larkAppSecret: 'test-only',
+    } satisfies DaemonToWorker);
+    await waitUntil(() => messages.some(m => m.type === 'prompt_ready'), logs, 'initial prompt_ready', 45_000);
+
+    proc.send({ type: 'message', content: 'midturn-hang', turnId: 'turn-1' } satisfies DaemonToWorker);
+    await waitUntil(() => logs.some(l => l.includes('Codex bridge fresh-empty:')), logs, 'turn-1 transcript bound');
+    proc.send({ type: 'message', content: 'queued-repeat', turnId: 'turn-2' } satisfies DaemonToWorker);
+    await waitUntil(
+      () => existsSync(originalFile) && readFileSync(originalFile, 'utf8').includes('botmux-input-queued'),
+      logs,
+      'turn-2 native steering marker',
+    );
+    await new Promise(done => setTimeout(done, 300));
+
+    proc.send({ type: 'raw_input', content: '/new', turnId: 'turn-new' } satisfies DaemonToWorker);
+    await waitUntil(() => messages.some(m => m.type === 'cli_session_id' && m.cliSessionId === SID_2), logs, 'SID_2 rotation');
+    for (const turnId of ['turn-1', 'turn-2', 'turn-new']) {
+      await waitUntil(() => messages.some(m => m.type === 'turn_terminal' && m.turnId === turnId), logs, `${turnId} terminal`);
+    }
+    for (const turnId of ['turn-1', 'turn-2']) {
+      expect(messages.find(m => m.type === 'turn_terminal' && m.turnId === turnId)).toMatchObject({
+        status: 'ambiguous', errorCode: 'pi_session_rotated',
+      });
+    }
+
+    // The same text is a NEW native turn in SID_2. It must not revive turn-2,
+    // which was accepted only as steering input in the retired conversation.
+    proc.send({ type: 'message', content: 'queued-repeat', turnId: 'turn-3' } satisfies DaemonToWorker);
+    await waitUntil(() => messages.some(m => m.type === 'final_output' && m.turnId === 'turn-3'), logs, 'turn-3 final');
+    expect(finalOutputContent(messages, 'turn-3')).toContain(`reply[${SID_2.slice(0, 8)}]: queued-repeat`);
+    expect(messages.some(m => m.type === 'final_output' && m.turnId === 'turn-2')).toBe(false);
+  }, 90_000);
 });

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,7 @@ import {
   adoptPiTranscriptIntoBotmuxDir,
   clearPiSessionStateFile,
   decidePiSessionRotation,
+  drainPiTranscript,
   findPiTranscriptBySessionId,
   piBotmuxSessionDirIn,
   piBotmuxSessionTranscript,
@@ -15,6 +16,7 @@ import {
   readPiSessionStateFile,
 } from '../src/services/pi-transcript.js';
 import { scratchViewPath } from '../src/services/scratch-host-view.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 
 const SID_A = '11111111-1111-4111-8111-111111111111';
 const SID_B = '22222222-2222-4222-8222-222222222222';
@@ -45,13 +47,17 @@ describe('Pi active session state file helpers', () => {
     writeFileSync(stateFile, JSON.stringify({
       sessionId: SID_B,
       sessionFile: filePath,
+      sessionFileOffset: 4096,
       reason: 'new',
+      updatedAtHrTimeNs: '123456789',
       updatedAtMs: 123456,
     }));
     expect(readPiSessionStateFile(stateFile)).toEqual({
       sessionId: SID_B,
       sessionFile: filePath,
+      sessionFileOffset: 4096,
       reason: 'new',
+      updatedAtHrTimeNs: '123456789',
       updatedAtMs: 123456,
     });
 
@@ -97,6 +103,7 @@ describe('decidePiSessionRotation', () => {
       kind: 'wait-pending',
       sessionId: SID_B,
       pendingSessionFile: fileB,
+      attachMode: 'fresh-empty',
       detachCurrent: true,
       persistSessionId: SID_B,
     });
@@ -107,6 +114,7 @@ describe('decidePiSessionRotation', () => {
       boundPath: undefined,
       pendingSessionId: SID_B,
       pendingSessionFile: fileB,
+      pendingAttachMode: 'fresh-empty',
       resumeTargetSessionId: SID_B,
       adopted: false,
       resolveBySessionId: () => undefined,
@@ -145,6 +153,29 @@ describe('decidePiSessionRotation', () => {
     expect(step4).toEqual({ kind: 'noop' });
   });
 
+  it('refreshes a pending boundary when the same session announces a newer offset', () => {
+    const fileB = join(root, `2026-12-16T00-01-00-000Z_${SID_B}.jsonl`);
+    const decision = decidePiSessionRotation({
+      observed: { sessionId: SID_B, sessionFile: fileB, sessionFileOffset: 128, reason: 'resume' },
+      boundPath: undefined,
+      pendingSessionId: SID_B,
+      pendingSessionFile: fileB,
+      pendingAttachMode: 'fresh-empty',
+      pendingSessionOffset: 100,
+      resumeTargetSessionId: SID_B,
+      adopted: false,
+      resolveBySessionId: () => undefined,
+    });
+    expect(decision).toEqual({
+      kind: 'wait-pending',
+      sessionId: SID_B,
+      pendingSessionFile: fileB,
+      attachMode: 'fresh-empty',
+      fromOffset: 128,
+      detachCurrent: false,
+    });
+  });
+
   it('tracks back-to-back /new (S1 → S2 → S3) without chatting in S2', () => {
     const fileB = join(root, `2026-12-16T00-01-00-000Z_${SID_B}.jsonl`);
     const fileC = join(root, `2026-12-16T00-02-00-000Z_${SID_C}.jsonl`);
@@ -162,6 +193,7 @@ describe('decidePiSessionRotation', () => {
       kind: 'wait-pending',
       sessionId: SID_C,
       pendingSessionFile: fileC,
+      attachMode: 'fresh-empty',
       detachCurrent: false,
       persistSessionId: SID_C,
     });
@@ -311,6 +343,50 @@ describe('decidePiSessionRotation', () => {
       attachMode: 'fresh-empty',
       detachCurrent: false,
     });
+  });
+
+  it('uses the session_start offset to hide old same-text history while delivering the pending new turn', () => {
+    const fileA = join(root, `2026-12-16T00-00-00-000Z_${SID_A}.jsonl`);
+    const now = Date.now();
+    const history = [
+      { type: 'session', version: 3, id: SID_A, cwd: root },
+      { type: 'message', timestamp: new Date(now - 3_000).toISOString(), message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } },
+      { type: 'message', timestamp: new Date(now - 2_000).toISOString(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'STALE OLD ANSWER' }] } },
+    ].map(JSON.stringify).join('\n') + '\n';
+    const sessionStartOffset = Buffer.byteLength(history);
+    const live = [
+      { type: 'message', timestamp: new Date(now - 300).toISOString(), message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } },
+      { type: 'message', timestamp: new Date(now - 200).toISOString(), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'NEW ANSWER' }] } },
+    ].map(JSON.stringify).join('\n') + '\n';
+    writeFileSync(fileA, history);
+    appendFileSync(fileA, live);
+
+    const action = decidePiSessionRotation({
+      observed: { sessionId: SID_A, sessionFile: fileA, sessionFileOffset: sessionStartOffset, reason: 'startup', updatedAtMs: now },
+      boundPath: undefined,
+      pendingSessionId: SID_A,
+      pendingSessionFile: undefined,
+      resumeTargetSessionId: SID_A,
+      adopted: false,
+      isResumedSpawn: true,
+      hasPendingTurn: true,
+      resolveBySessionId: () => fileA,
+    });
+    expect(action).toEqual({
+      kind: 'attach-or-rotate',
+      sessionId: SID_A,
+      path: fileA,
+      attachMode: 'fresh-empty',
+      fromOffset: sessionStartOffset,
+      detachCurrent: false,
+    });
+
+    const queue = new CodexBridgeQueue(() => now);
+    queue.mark('new-turn', 'continue', now - 400);
+    const drained = drainPiTranscript(fileA, action.kind === 'attach-or-rotate' ? action.fromOffset ?? 0 : 0, now);
+    queue.ingest(drained.events);
+    expect(queue.drainEmittable().map(turn => ({ turnId: turn.turnId, finalText: turn.finalText })))
+      .toEqual([{ turnId: 'new-turn', finalText: 'NEW ANSWER' }]);
   });
 });
 

@@ -35,10 +35,22 @@ function writeSessionState(event, ctx) {
     }
     if (!sessionId || typeof sessionId !== 'string') return;
     const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    // This offset is taken BEFORE our declaration marker and before any later
+    // user turn. It is the exact boundary between resumed history and records
+    // produced by the session that just started, even when the worker attaches late.
+    let sessionFileOffset;
+    if (sessionFile) {
+      try { sessionFileOffset = statSync(sessionFile).size; } catch { /* lazy new session */ }
+    }
     const payload = JSON.stringify({
       sessionId,
       ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
+      ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
       ...(reason ? { reason } : {}),
+      // Same monotonic clock domain as the worker, with sub-millisecond
+      // resolution so an input received in the native event's millisecond can
+      // still be ordered precisely across process boundaries.
+      updatedAtHrTimeNs: process.hrtime.bigint().toString(),
       updatedAtMs: Date.now(),
     });
     const tmp = `${stateFile}.${process.pid}.${++sessionStateSeq}.tmp`;

@@ -64,7 +64,7 @@ describe('fresh TRAE RPC bridge attachment', () => {
     // persisted-id → app-server-thread fallback chain must remain intact so a
     // fresh RPC turn still binds remoteThreadId from byte zero.
     expect(spawn).toMatch(
-      /cliSessionId:\s*(?:reattachedPiState\?\.sessionId \?\? )?effectiveCliSessionId \?\? remoteThreadId/,
+      /cliSessionId:\s*(?:observedPiState\?\.sessionId \?\? )?effectiveCliSessionId \?\? remoteThreadId/,
     );
   });
 

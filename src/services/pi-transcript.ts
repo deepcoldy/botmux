@@ -351,7 +351,13 @@ export const PI_SESSION_STATE_FILENAME = 'pi-active-session.json';
 export interface PiActiveSessionState {
   sessionId: string;
   sessionFile?: string;
+  /** Byte size captured by the extension at session_start, before its own
+   *  declaration marker and any subsequent turn. */
+  sessionFileOffset?: number;
   reason?: string;
+  /** `process.hrtime.bigint()` serialized losslessly: shares a monotonic clock
+   *  domain with the worker and orders inputs inside one wall-clock millisecond. */
+  updatedAtHrTimeNs?: string;
   updatedAtMs?: number;
 }
 
@@ -389,8 +395,15 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
   const sessionFile = typeof record.sessionFile === 'string' && isAbsolute(record.sessionFile)
     ? record.sessionFile
     : undefined;
+  const sessionFileOffset = typeof record.sessionFileOffset === 'number'
+    && Number.isSafeInteger(record.sessionFileOffset) && record.sessionFileOffset >= 0
+    ? record.sessionFileOffset
+    : undefined;
   const reason = typeof record.reason === 'string' && record.reason.trim()
     ? record.reason.trim()
+    : undefined;
+  const updatedAtHrTimeNs = typeof record.updatedAtHrTimeNs === 'string' && /^[0-9]+$/.test(record.updatedAtHrTimeNs)
+    ? record.updatedAtHrTimeNs
     : undefined;
   const updatedAtMs = typeof record.updatedAtMs === 'number' && Number.isFinite(record.updatedAtMs)
     ? record.updatedAtMs
@@ -398,7 +411,9 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
   return {
     sessionId,
     ...(sessionFile ? { sessionFile } : {}),
+    ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
     ...(reason ? { reason } : {}),
+    ...(updatedAtHrTimeNs ? { updatedAtHrTimeNs } : {}),
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
   };
 }
@@ -416,6 +431,8 @@ export interface PiSessionRotationInput {
   boundPath: string | undefined;
   pendingSessionId: string | undefined;
   pendingSessionFile: string | undefined;
+  pendingAttachMode?: 'fresh-empty' | 'baseline-existing';
+  pendingSessionOffset?: number;
   resumeTargetSessionId: string | undefined;
   adopted: boolean;
   /** On a cold spawn (including a predicted-reattach downgrade), ignore any
@@ -440,6 +457,8 @@ export type PiSessionRotationAction =
       sessionId: string;
       path: string;
       attachMode: 'fresh-empty' | 'baseline-existing';
+      /** Exact session_start byte boundary for fresh-empty; 0 is a new session. */
+      fromOffset?: number;
       detachCurrent: boolean;
       persistSessionId?: string;
     }
@@ -447,6 +466,10 @@ export type PiSessionRotationAction =
       kind: 'wait-pending';
       sessionId: string;
       pendingSessionFile?: string;
+      /** Retain the decision while the file is absent so generic late attach
+       *  cannot degrade an existing-history resume to fresh-empty(0). */
+      attachMode: 'fresh-empty' | 'baseline-existing';
+      fromOffset?: number;
       detachCurrent: boolean;
       persistSessionId?: string;
     };
@@ -458,8 +481,13 @@ export type PiSessionRotationAction =
  *    first user message: detach the retired file immediately, hold the new
  *    session id/path pending, and attach with `'fresh-empty'` once it lands so
  *    even a message sent right after `/new` is captured from offset 0.
- *  - `/resume` and `/fork` point at an existing conversation with history:
- *    attach with `'baseline-existing'` so prior turns are never replayed.
+ *  - `/resume` and `/fork` point at an existing conversation with history. When
+ *    the extension captured its byte size at `session_start`, attach from that
+ *    exact offset: old turns stay hidden while a pending post-start turn is not
+ *    swallowed by an EOF baseline. Older state without an offset keeps the
+ *    conservative `'baseline-existing'` fallback.
+ *  - The same mode/offset is retained through `wait-pending`, so a file that
+ *    appears before the generic late-attach branch cannot replay old history.
  *  - `persistSessionId` is requested whenever a managed session's active UUID
  *    differs from its current resume target, so restarts resume the latest
  *    session (even across an empty `/new` or a `/resume` back to an older id). */
@@ -512,10 +540,17 @@ export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessio
     && input.isResumedSpawn === true
     && !input.boundPath
     && input.hasPendingTurn !== true;
-  const attachMode: 'fresh-empty' | 'baseline-existing' =
-    isExistingTargetReason || isResumedStartupLateAttach
+  const isResumedStartupWithOffset = (observed.reason === 'startup' || observed.reason === 'reload')
+    && input.isResumedSpawn === true
+    && !input.boundPath;
+  const useSessionStartOffset = observed.sessionFileOffset !== undefined
+    && (isExistingTargetReason || isResumedStartupWithOffset);
+  const attachMode: 'fresh-empty' | 'baseline-existing' = useSessionStartOffset
+    ? 'fresh-empty'
+    : isExistingTargetReason || isResumedStartupLateAttach
       ? 'baseline-existing'
       : 'fresh-empty';
+  const fromOffset = useSessionStartOffset ? observed.sessionFileOffset : undefined;
 
   if (targetPath) {
     return {
@@ -523,6 +558,7 @@ export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessio
       sessionId: observedId,
       path: targetPath,
       attachMode,
+      ...(fromOffset !== undefined ? { fromOffset } : {}),
       detachCurrent: !!input.boundPath,
       ...(persistSessionId ? { persistSessionId } : {}),
     };
@@ -531,7 +567,9 @@ export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessio
   const alreadyWaitingSame = !input.boundPath
     && input.pendingSessionId?.toLowerCase() === observedId.toLowerCase()
     && (mappedFile === input.pendingSessionFile
-      || (!!mappedFile && !!input.pendingSessionFile && sameFile(mappedFile, input.pendingSessionFile)));
+      || (!!mappedFile && !!input.pendingSessionFile && sameFile(mappedFile, input.pendingSessionFile)))
+    && input.pendingAttachMode === attachMode
+    && input.pendingSessionOffset === fromOffset;
   if (alreadyWaitingSame) {
     return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
   }
@@ -540,6 +578,8 @@ export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessio
     kind: 'wait-pending',
     sessionId: observedId,
     ...(mappedFile ? { pendingSessionFile: mappedFile } : {}),
+    attachMode,
+    ...(fromOffset !== undefined ? { fromOffset } : {}),
     detachCurrent: !!input.boundPath,
     ...(persistSessionId ? { persistSessionId } : {}),
   };
