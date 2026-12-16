@@ -1839,6 +1839,50 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     }
   });
 
+  it.each(['codex', 'antigravity'] as const)('does not let an empty cleaned progress cancel the older %s retry', async cliId => {
+    vi.useFakeTimers();
+    const { ds, worker, config, sessionReply } = liveCommentary(cliId);
+    try {
+      sessionReply.mockRejectedValueOnce(new Error('network')).mockResolvedValue('om_sent');
+      const event = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true, antigravityProgress: cliId === 'antigravity' };
+      // First meaningful progress goes through the standalone retry path and
+      // its first POST fails; the backoff retry must stay current.
+      config.taskProgressInCard = false;
+      worker.emit('message', { ...event, answer: 'Earlier meaningful', replyUuid: 'old' });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      // Card mode is on, but the new event is only a bridge sentinel that
+      // cleans to empty. It must not bump the delivery epoch (which would
+      // cancel the old retry) nor store an empty note.
+      config.taskProgressInCard = true;
+      worker.emit('message', { ...event, answer: 'BOTMUX_NOTHING_TO_SEND', replyUuid: 'empty' });
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(sessionReply).toHaveBeenCalledTimes(2);
+      expect(sessionReply.mock.calls[1]?.[1]).toContain('Earlier meaningful');
+      expect(buildStreamingCardMock.mock.calls.some(call => call[16]?.commentary?.length)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it('repaints an accepted Codex commentary note while the card is stalled', async () => {
+    const { ds, worker } = liveCommentary('codex-app');
+    try {
+      // liveUsagePublicationShouldRun only allows working; stalled otherwise
+      // makes usageRefreshShouldRun false, yet the builder renders commentary
+      // for stalled too, so the accepted note must still trigger a stateChange
+      // repaint rather than waiting for a later working transition.
+      ds.lastScreenStatus = 'stalled';
+      worker.emit('message', { type: 'codex_commentary', turnId: ds.currentTurnId, text: 'Still finding' });
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary)
+        .toEqual(['Still finding']));
+      await vi.waitFor(() => expect(updateMessageMock.mock.calls.map(call => call[1])).toContain('om_live'));
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
+
   it('delivers the held Antigravity final after failed preview PATCH and disabling follow-ups', async () => {
     vi.useFakeTimers();
     const { ds, worker, config, sessionReply } = liveCommentary('antigravity');

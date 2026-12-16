@@ -185,6 +185,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('internalTaskWorkerInitFlags' in scope)) {
     scope.internalTaskWorkerInitFlags = () => ({});
   }
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text has its own standalone delivery. Extracted-clause fixtures focus
+  // on delivery identity/ordering and use minimal ds objects without a
+  // replyExecutionStarts map; the real discard is covered through the full
+  // worker-pool handler in recall-frozen-cards.
+  if (!('discardPublicCommentaryText' in scope)) {
+    scope.discardPublicCommentaryText = () => false;
+  }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {

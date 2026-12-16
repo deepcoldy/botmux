@@ -34077,7 +34077,11 @@ function setupWorkerHandlers(
       case 'codex_commentary': {
         if (!ownsLifecycleMutation() || !isCodexAppCliId(effectiveCliId)
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
-        if (notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, msg.text) && usageRefreshShouldRun(ds)) {
+        // A accepted note is a discrete state edge: request a stateChange
+        // repaint even when the working-only usage timer gate is closed
+        // (stalled/analyzing still render commentary). refreshStreamingCardUsage
+        // re-checks the hard card fences before scheduling a PATCH.
+        if (notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, msg.text)) {
           refreshStreamingCardUsage(ds, { stateChange: true });
         }
         break;
@@ -42294,6 +42298,20 @@ function setupWorkerHandlers(
           && !(backgroundPath && readAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity))) {
           const current = commentaryExecution(ds);
           if (current && current.turnId === msg.turnId && current.attempt === msg.dispatchAttempt) {
+            // Clean/validate the replacement prose BEFORE touching delivery
+            // epochs: a sentinel/citation-only event cleans to empty and must
+            // not supersede an in-flight older progress retry (otherwise its
+            // backoff is cancelled with nothing new to show).
+            const bounded = boundedPublicCommentary(msg.answer);
+            if (!bounded) {
+              // No displayable replacement. Drop this speculative event while
+              // keeping the older retry's epoch current. Still release the
+              // Antigravity preview barrier; a later preserved final reopens it.
+              if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
+                type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
+              });
+              break;
+            }
             // Invalidate a previous standalone retry even across a live
             // setting flip. Background finals own a separate delivery journal.
             if (!backgroundProgress && !beginProgressDelivery(ds, msg.turnId, msg.dispatchAttempt)) break;
@@ -42302,8 +42320,7 @@ function setupWorkerHandlers(
             if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
               type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
             });
-            const text = boundedPublicCommentary(msg.answer);
-            if (text && notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, text)) {
+            if (notePublicCommentary(ds, msg.turnId, msg.dispatchAttempt, bounded)) {
               refreshStreamingCardUsage(ds, { stateChange: true });
             }
             break;
