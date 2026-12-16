@@ -43,6 +43,7 @@ import {
   encodeCodexAppControlChallenge,
   encodeCodexAppControlGuide,
   encodeCodexAppControlInterrupt,
+  encodeCodexAppControlCompact,
   encodeCodexAppControlSideQuestion,
   ensureCodexAppControlDirectory,
   generateCodexAppControlChallenge,
@@ -270,6 +271,14 @@ class ControlCollector {
     const connection = this.interruptConnection!;
     connection.socket.write(encodeCodexAppControlGuide({ sessionId: SESSION_ID,
       generation: this.bootstrap.identity.generation, challenge: connection.challenge, requestId, turnEpoch, tailId }) + '\n');
+  }
+
+  compact(requestId: string, threadId: string): void {
+    const connection = this.interruptConnection!;
+    connection.socket.write(encodeCodexAppControlCompact({
+      sessionId: SESSION_ID, generation: this.bootstrap.identity.generation,
+      challenge: connection.challenge, requestId, threadId,
+    }) + '\n');
   }
 
   askSideQuestion(requestId: string, threadId: string, question: string): void {
@@ -748,7 +757,7 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 
 async function exerciseRunner(opts: {
   version: string;
-  behavior?: 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  behavior?: 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -782,6 +791,8 @@ async function exerciseRunner(opts: {
   };
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
+    opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
+      : opts.behavior?.startsWith('lost-terminal') ? { env: { BOTMUX_TEST_STALL_MS: '200' } } : {},
   );
 
   try {
@@ -829,6 +840,20 @@ async function exerciseRunner(opts: {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+it('native persistent fork only submits to the new child', async () => {
+  const { requests } = await exerciseRunner({ version: '0.177.4', behavior: 'persistent-fork' });
+  expect(requests.filter(r => r.method === 'thread/fork').map(r => r.params.threadId)).toEqual(['parent']);
+  expect(requests.some(r => r.method === 'thread/resume')).toBe(false);
+  expect(requests.filter(r => r.method === 'turn/start').map(r => r.params.threadId)).toEqual(['thread-child']);
+});
+
+it.each(['lost-terminal-after-answer', 'lost-terminal', 'lost-final', 'foreign-final'] as const)('native empty reply readback %s never replays a turn', async behavior => {
+  const { requests, final } = await exerciseRunner({ version: '0.177.4', behavior });
+  expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+  expect(requests.filter(r => r.method === 'thread/turns/list')).toHaveLength(1);
+  expect(final.content).toBe(behavior === 'foreign-final' ? '' : 'verified reply');
+});
 
 afterAll(async () => {
   await Promise.all([...liveChildren].map(stopChild));
@@ -1068,6 +1093,45 @@ Headless request received from the local Botmux CLI.
 // not a mask: a real regression fails all three attempts deterministically.
 // Root-causing the runner/fixture protocol race is tracked as separate work.
 describeBatched('codex-app-runner app-server protocol integration', 2, it => {
+  it.each(['success', 'timeout', 'late-start'])('native compact serializes following input, %s', async mode => {
+    const timeout = mode !== 'success';
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-compact-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.177.4', 'success', control.bootstrap.path,
+      timeout ? { env: { BOTMUX_TEST_COMPACT_MS: '80', FAKE_COMPACT_MODE: mode } } : {});
+    try {
+      await waitFor(harness, () => control.states.some(state => state.supportsCompact));
+      control.compact('first', 'thread-fake');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'thread/compact/start'));
+      const results = () => control.markers.filter(m => m.kind === 'compact_result').map(m => m.payload);
+      if (timeout) {
+        await waitFor(harness, () => results().length === 1);
+        control.compact('second', 'thread-fake');
+        await waitFor(harness, () => results().length === 2);
+        if (mode === 'late-start') await new Promise(resolve => setTimeout(resolve, 450));
+      }
+      harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
+        'after', { text: 'after', clientUserMessageId: 'om_after' }, 'om_after', true,
+      ) + '\r');
+      await waitFor(harness, () => control.finals.length === 1);
+      expect(results()).toEqual(timeout
+        ? [{ requestId: 'first', ok: false }, { requestId: 'second', ok: false }]
+        : [{ requestId: 'first', ok: true }]);
+      expect(readRequests(logPath).filter(r => ['thread/compact/start', 'turn/steer', 'turn/start'].includes(r.method))
+        .map(r => r.method)).toEqual(['thread/compact/start', 'turn/start']);
+      expect(control.finals[0].replyTurnId).toBe('om_after');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('answers a side question on an ephemeral fork while the main turn keeps running', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-side-'));
     const fakeCodex = join(dir, 'fake-codex');

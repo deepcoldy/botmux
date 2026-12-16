@@ -79,6 +79,7 @@ interface Args {
   controlLocatorPath?: string;
   threadId?: string;
   strictResume?: boolean;
+  forkThread?: boolean;
   disableCliBypass?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
@@ -303,6 +304,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--codex-bin' && val !== undefined) { out.codexBin = val; i++; }
     else if (key === '--cwd' && val !== undefined) { out.cwd = val; i++; }
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
+    else if (key === '--fork-thread') out.forkThread = true;
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
@@ -336,6 +338,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--browser-auto-approve-origins') { out.browserAutoApproveOrigins = true; }
   }
   if (!out.sessionId) throw new Error('--session-id is required');
+  if (out.forkThread && !out.threadId) throw new Error('--fork-thread requires --thread-id');
   if (out.strictResume && !out.threadId) throw new Error('--strict-resume requires --thread-id');
   if (!controlBootstrapPath) throw new Error(`${CODEX_APP_CONTROL_BOOTSTRAP_ENV} is required`);
   const control = consumeCodexAppControlBootstrap(controlBootstrapPath, out.sessionId);
@@ -725,6 +728,8 @@ function connectControlSocket(): void {
         void guide.then(ok => emitMarker('interrupt_result', { requestId: action.requestId, status: ok ? 'delivered' : 'stale_turn' }));
       } else if (action.type === 'interrupt' && controlSupportsTurnInterrupt) {
         void interruptTurn(action.requestId, action.turnEpoch);
+      } else if (action.type === 'compact' && controlAccepted) {
+        void runNativeCompact(action);
       } else if (action.type === 'side-question' && controlAccepted) {
         void runSideQuestion(action);
       } else {
@@ -850,7 +855,8 @@ const browserBroker = args.browserFamily
     })
   : undefined;
 let threadReady = false;
-let strictThreadResume = args.strictResume === true;
+let strictThreadResume = args.strictResume === true || args.forkThread === true;
+let forkPending = args.forkThread === true;
 let activeTurn: ActiveTurn | null = null;
 let activeTurnEpoch = 0;
 /** App-server may start a Goal continuation without a Botmux input. Keep that
@@ -928,7 +934,7 @@ function emitRunnerState(
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
     emitsTerminalRateLimit: true,
-    ...(runnerReady && threadId ? { sideQuestionThreadId: threadId } : {}),
+    ...(runnerReady && threadId ? { sideQuestionThreadId: threadId, supportsCompact: !compactUncertain } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
     // This process owns tool execution. The outer runner owns reply routing;
@@ -1004,7 +1010,7 @@ function cancelRunnerIdleSettle(): void {
  * started native turn cannot be overwritten by a stale busy:false callback. */
 function settleRunnerState(): void {
   if (generationFenced) return;
-  if (nativeActiveTurnId !== undefined) {
+  if (compactPending || nativeActiveTurnId !== undefined) {
     cancelRunnerIdleSettle();
     emitRunnerState(true, activeTurn !== null);
     return;
@@ -1315,6 +1321,50 @@ function handleNativePermission(msg: JsonObject): void {
 
 const sideQuestion = new CodexAppSideQuestion();
 
+// thread/compact/start returns an empty acknowledgement. Keep business input
+// queued until the native turn reports its terminal and a compaction item.
+// A timeout releases the caller, never native ownership. Once an outcome is
+// ambiguous, forbid further maintenance/Goal steering in this process.
+let compactUncertain = false;
+let compactPending: { requestId: string; nativeId?: string; observed: boolean; timer: NodeJS.Timeout } | undefined;
+
+function finishNativeCompact(requestId: string, ok: boolean): void {
+  if (compactPending?.requestId !== requestId) return;
+  clearTimeout(compactPending.timer);
+  compactPending = undefined;
+  emitMarker('compact_result', { requestId, ok });
+  settleRunnerState();
+  if (queue.length && !nativeActiveTurnId) void drainQueue();
+}
+
+async function runNativeCompact(action: { requestId: string; threadId: string }): Promise<void> {
+  const { requestId } = action;
+  if (!runnerReady || generationFenced || action.threadId !== threadId || client.hasExited || processing
+    || activeTurn || nativeActiveTurnId || queue.length || compactPending || compactUncertain || sideQuestion.running) {
+    emitMarker('compact_result', { requestId, ok: false });
+    settleRunnerState();
+    return;
+  }
+  const uncertain = () => {
+    if (compactPending?.requestId !== requestId) return;
+    compactUncertain = true;
+    finishNativeCompact(requestId, false);
+  };
+  const timeout = process.env.NODE_ENV === 'test' && Number(process.env.BOTMUX_TEST_COMPACT_MS) > 0
+    ? Number(process.env.BOTMUX_TEST_COMPACT_MS) : 120_000;
+  const timer = setTimeout(uncertain, timeout);
+  timer.unref();
+  compactPending = { requestId, observed: false, timer };
+  cancelRunnerIdleSettle();
+  emitRunnerState(true, false);
+  try {
+    await client.request('thread/compact/start', { threadId }, { timeoutMs: 120_000 });
+  } catch (error) {
+    if (error instanceof AppServerRpcError) finishNativeCompact(requestId, false);
+    else uncertain();
+  }
+}
+
 async function runSideQuestion(action: { requestId: string; threadId: string; question: string }): Promise<void> {
   const current = client;
   const socket = controlSocket;
@@ -1617,6 +1667,11 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     return;
   }
   const notificationTurnId = params.turnId ?? params.turn?.id;
+  if (compactPending && typeof notificationTurnId === 'string') {
+    if (msg.method === 'turn/started' && !compactPending.nativeId) compactPending.nativeId = notificationTurnId;
+    if (compactPending.nativeId === notificationTurnId && (msg.method === 'thread/compacted'
+      || (msg.method === 'item/completed' && params.item?.type === 'contextCompaction'))) compactPending.observed = true;
+  }
   if (args.disableCliBypass && activeTurn && activeTurn.nativeTurnId && activeTurn.nativeTurnId === notificationTurnId
     && !activeTurn.completed && !activeTurn.interruptRequested && !generationFenced) {
     const item = params.item;
@@ -1721,6 +1776,10 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     if (completedId && nativeActiveTurnId === completedId) {
       nativeActiveTurnId = undefined;
       publishInterruptTarget();
+    }
+    if (compactPending && completedId && compactPending.nativeId === completedId) {
+      finishNativeCompact(compactPending.requestId, compactPending.observed && nativeTurn.status === 'completed');
+      return;
     }
     const turn = activeTurn;
     if (!turn) {
@@ -2050,7 +2109,9 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
 
   if (threadId) {
     try {
-      const resumed = await client.request('thread/resume', {
+      const method = forkPending ? 'thread/fork' : 'thread/resume';
+      const resumed = await client.request(method, {
+        ...(forkPending ? { ephemeral: false } : {}),
         threadId,
         cwd: args.cwd,
         approvalPolicy: args.disableCliBypass ? 'on-request' : 'never',
@@ -2066,12 +2127,18 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         excludeTurns: true,
         // Keep Codex App's rich history in sync with turns created by this
         // external runner so the desktop UI can render follow-up messages.
-        persistExtendedHistory: true,
+        ...(!forkPending ? { persistExtendedHistory: true } : {}),
         ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-        ...(browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
-      }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/resume') });
-      const resumedThreadId = String(resumed.thread.id);
-      if (strictThreadResume && resumedThreadId !== threadId) {
+        ...(!forkPending && browserBroker ? { dynamicTools: [CODEX_BROWSER_DYNAMIC_TOOL] } : {}),
+      }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, method) });
+      const resumedThreadId = resumed.thread?.id;
+      if (typeof resumedThreadId !== 'string' || !resumedThreadId.trim()) throw new Error('Missing thread identity');
+      if (forkPending) {
+        if (resumedThreadId === threadId || resumed.thread.forkedFromId !== threadId || resumed.thread.ephemeral !== false) {
+          throw new Error('Unverified Codex App fork identity');
+        }
+        forkPending = false;
+      } else if (strictThreadResume && resumedThreadId !== threadId) {
         throw new Error(`Strict resume expected thread ${threadId}, received ${resumedThreadId}`);
       }
       threadId = resumedThreadId;
@@ -2273,7 +2340,7 @@ function inGroupMode(turn: ActiveTurn): boolean {
  */
 function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined, privateTurn = false): boolean {
   // Autonomous Goal turns have no private owner. A merged turn shares one answer.
-  return isDutyTurn(head.replyTurnId) === privateTurn
+  return !compactUncertain && !compactPending && isDutyTurn(head.replyTurnId) === privateTurn
     && head.codexAppSteerable === true
     && codexAsyncSteerTargetMatches(head.replyTurnId, head.codexAppInput, nativeTurnId)
     && (!head.codexAppInput?.steerTargetTurnId
@@ -2699,6 +2766,56 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
   }
 }
 
+/** History is evidence only. Never resend a prompt or infer a result from a neighbouring turn. */
+async function recoverNativeAnswer(tid: string, turn: ActiveTurn, stalled: boolean): Promise<void> {
+  const owner = client;
+  const progress = turn.lastActivityMarkerAtMs;
+  const eligible = () => activeTurn === turn && owner === client && !generationFenced
+    && !turn.failureCode && !turn.userInputFailure && (stalled || !turn.finalText.trim()) && turn.nativeTurnId
+    && turn.accepted?.length === 1 && turn.requestKind === 'start' && !turn.identityConflictReported
+    && !turn.interruptRequested && !turn.dutyGuided && !turn.steerInFlight && !turn.reconciliation
+    && turn.completed !== stalled && (!stalled || (turn.clientUserMessageId && !userInputRequests.size
+      && !asyncUserInputRequests.size && nativeActiveTurnId === turn.nativeTurnId && progress === turn.lastActivityMarkerAtMs));
+  if (!eligible()) return;
+  const result = await readNativeAnswer(tid, turn).catch(() => undefined);
+  if (!result || !eligible() || (turn.finalText.trim() && turn.finalText !== result.text)) return;
+  turn.finalText = result.text;
+  if (stalled) completeActiveTurnFromNative(turn, result.row);
+}
+
+async function readNativeAnswer(tid: string, turn: ActiveTurn) {
+  const page = await client.request('thread/turns/list', {
+    threadId: tid, limit: 4, sortDirection: 'desc', itemsView: 'full',
+  }, { timeoutMs: 3000 });
+  const matches = Array.isArray(page?.data) ? page.data.filter((row: JsonObject) => row?.id === turn.nativeTurnId) : [];
+  const row = matches.length === 1 ? matches[0] : undefined;
+  if (row?.status === 'completed' && !row.error && row.itemsView === 'full' && Array.isArray(row.items)) {
+    const users = row.items.filter((item: JsonObject) => item?.type === 'userMessage');
+    const last = row.items.at(-1);
+    if (users.length === 1 && (!turn.clientUserMessageId || users[0].clientId === turn.clientUserMessageId)
+      && last?.type === 'agentMessage' && last.phase === 'final_answer' && last.delivery !== 'async'
+      && last.questions == null && typeof last.text === 'string' && last.text.trim()) return { row, text: last.text };
+  }
+}
+
+async function waitForNativeTurn(tid: string, turn: ActiveTurn): Promise<void> {
+  const delay = process.env.NODE_ENV === 'test' && Number(process.env.BOTMUX_TEST_STALL_MS) > 0
+    ? Number(process.env.BOTMUX_TEST_STALL_MS) : CODEX_APP_NO_PROGRESS_TIMEOUT_MS;
+  let timer: NodeJS.Timeout | undefined;
+  let stopped = false;
+  const schedule = (ms: number) => {
+    timer = setTimeout(async () => {
+      const remaining = delay - (Date.now() - turn.lastActivityMarkerAtMs);
+      if (remaining <= 0) await recoverNativeAnswer(tid, turn, true);
+      if (!stopped && !turn.completed) schedule(remaining > 0 ? remaining : delay);
+    }, ms);
+    timer.unref();
+  };
+  schedule(delay);
+  try { await turn.done; } finally { stopped = true; clearTimeout(timer); }
+  await recoverNativeAnswer(tid, turn, false);
+}
+
 async function runTurn(message: QueuedInput): Promise<void> {
   const tid = await ensureThread();
   // Native work can change while ensureThread awaits. A late answer must never
@@ -3017,7 +3134,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
   // a turn whose non-canonical terminal identity is still being resolved.
   publishInterruptTarget();
   if (!turn.completed && !turn.reconciliation) void tryAdmitSteer();
-  await turn.done;
+  await waitForNativeTurn(tid, turn);
 
   // Expand the ordered accepted group into N signed finals (N===1 for every
   // pre-driver path — single start, Goal-steer root, legacy — byte-identical to
@@ -3032,7 +3149,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
 }
 
 async function drainQueue(): Promise<void> {
-  if (processing) return;
+  if (processing || compactPending) return;
   processing = true;
   try {
     while (queue.length > 0) {

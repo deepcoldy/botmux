@@ -771,6 +771,34 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 25_000);
 
+  it('native compact traverses the worker control socket and restores readiness', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact');
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages);
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'om_compact', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(m => m.type === 'turn_terminal')
+        && messages.some(m => m.type === 'prompt_ready'));
+      expect(messages.filter(m => m.type === 'turn_terminal')).toMatchObject([
+        { turnId: 'om_compact', status: 'completed' },
+      ]);
+      expect(readJsonLines<{ method: string }>(logPath).map(r => r.method)
+        .filter(method => ['thread/compact/start', 'turn/start', 'turn/steer'].includes(method)))
+        .toEqual(['thread/compact/start']);
+    } finally {
+      await stopChild(child);
+    }
+  }, 25_000);
+
   it('steers the public messages and keeps the private attachment in its own reply', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
     tempDirs.add(dir);

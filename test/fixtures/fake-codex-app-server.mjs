@@ -357,7 +357,13 @@ function completeTurn(request) {
     const answer = finalText ?? (request.params.outputSchema
       ? JSON.stringify({ title: '排查图片安全错误码' })
       : `fake answer ${turnAttempt}`);
-    if (behavior !== 'empty-final' && !(behavior === 'empty-first' && turnAttempt === 1)) {
+    if (behavior === 'lost-terminal-after-answer' || behavior === 'lost-terminal' || behavior === 'lost-final' || behavior === 'foreign-final') {
+      reconciledTurn = { id: turnId, status: 'completed', itemsView: 'full', items: [
+        { type: 'userMessage', clientId: request.params.clientUserMessageId },
+        { type: 'agentMessage', phase: 'final_answer', text: 'verified reply',
+          ...(behavior === 'foreign-final' ? { delivery: 'async' } : {}) },
+      ] };
+    } else if (behavior !== 'empty-final' && !(behavior === 'empty-first' && turnAttempt === 1)) {
       notify('item/completed', {
         threadId,
         turnId,
@@ -369,6 +375,11 @@ function completeTurn(request) {
         },
       });
     }
+    if (behavior === 'lost-terminal-after-answer') {
+      notify('item/completed', { threadId, turnId, item: { id: 'verified', ...reconciledTurn.items[1] } });
+      return;
+    }
+    if (behavior === 'lost-terminal') return;
     if (behavior.startsWith('history-')) {
       reconciledTurn = {
         id: turnId,
@@ -622,6 +633,23 @@ function handle(request) {
       setTimeout(() => {}, 60_000);
     }
     respond(request.id, { userAgent: 'fake-codex-app-server' });
+    return;
+  }
+  if (request.method === 'thread/fork' && behavior === 'persistent-fork') {
+    respond(request.id, { thread: { id: 'thread-child', forkedFromId: request.params.threadId, ephemeral: false } });
+    return;
+  }
+  if (request.method === 'thread/compact/start') {
+    const threadId = request.params.threadId;
+    const turnId = 'compact-test';
+    respond(request.id, {});
+    const start = () => notify('turn/started', { threadId, turn: { id: turnId } });
+    if (process.env.FAKE_COMPACT_MODE === 'late-start') setTimeout(start, 240);
+    else start();
+    setTimeout(() => {
+      notify('item/completed', { threadId, turnId, item: { id: 'cp', type: 'contextCompaction' } });
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+    }, 350);
     return;
   }
   if (request.method === 'thread/start') {
