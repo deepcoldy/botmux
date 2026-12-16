@@ -173,9 +173,17 @@ export function isStandaloneBinary(): boolean {
  *                for the standalone binary). Callers pass their own `__dirname`-
  *                derived dist path so this module stays location-agnostic.
  */
+/** Core credentials are handed over in env. Bun must not evaluate project
+ * dotenv/bunfig preloads before index-core-only can scrub that env. */
+function coreOnlyBunBoundaryArgs(entry: BotmuxEntry): string[] {
+  if (entry !== 'core-only' || typeof (globalThis as { Bun?: unknown }).Bun === 'undefined') return [];
+  const emptyConfig = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  return ['--no-env-file', `--config=${emptyConfig}`];
+}
+
 export function resolveEntrySpawn(entry: BotmuxEntry, distDir: string): { command: string; args: string[] } {
   if (isStandaloneBinary()) {
-    return { command: process.execPath, args: [ENTRY_SUBCOMMAND[entry]] };
+    return { command: process.execPath, args: [...coreOnlyBunBoundaryArgs(entry), ENTRY_SUBCOMMAND[entry]] };
   }
   const script=join(distDir, ENTRY_SCRIPT[entry]);
   if ((entry === 'bytedcli-exec-runner' || entry === 'oncall-trace-bytedcli-runner') && !existsSync(script)) {
@@ -188,7 +196,7 @@ export function resolveEntrySpawn(entry: BotmuxEntry, distDir: string): { comman
       ? 'bytedcli broker client entry is unavailable'
       : 'Oncall bytedcli trace entry is unavailable');
   }
-  return { command: process.execPath, args: [script] };
+  return { command: process.execPath, args: [...coreOnlyBunBoundaryArgs(entry), script] };
 }
 
 /**

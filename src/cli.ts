@@ -106,6 +106,7 @@ import {
 import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
 import { hasParsableWecomConfig } from './im/wecom/config/fleet-config-presence.js';
 import { hasParsableDingtalkConfig } from './im/dingtalk/config/fleet-config-presence.js';
+import { readPluginRegistrySnapshot } from './services/plugin-registry-store.js';
 import { isWecomFleetMemberName } from './im/wecom/config/fleet-member-name.js';
 import { hasLegacyDashboardJobs } from './cli/wecom/legacy-dashboard-jobs.js';
 import { isHttpVirtualSession, type TurnTerminalCarrierKind } from './core/types.js';
@@ -820,12 +821,41 @@ async function cmdServe(args: string[]): Promise<void> {
   });
 }
 
-/** A host counts as configured with bots.json, ~/.botmux/.env, or a registered
- *  native-platform configuration that parses (native-only hosts have neither
- *  file). The probes short-circuit after the original Feishu files. Exported
- *  for the configured-host regression seam; production uses the same gate. */
-export function hasConfig(): boolean {
-  return existsSync(BOTS_JSON_FILE) || existsSync(ENV_FILE) || hasParsableWecomConfig() || hasParsableDingtalkConfig();
+type AutoPluginRegistryProbe = {
+  plugins: Record<string, { manifest?: { service?: { mode?: unknown } } }>;
+};
+
+/** A registry read is only configuration discovery: an unreadable or corrupt
+ * registry must not terminate the CLI. Real installed records are supplied by
+ * the lock-free read-only snapshot; the narrow shape keeps this probe testable. */
+export function hasConfiguredAutoPlugin(
+  readRegistry: () => AutoPluginRegistryProbe = readPluginRegistrySnapshot,
+): boolean {
+  try {
+    return Object.values(readRegistry().plugins)
+      .some(record => record.manifest?.service?.mode === 'auto');
+  } catch {
+    return false;
+  }
+}
+
+/** A host counts as configured with bots.json, ~/.botmux/.env, a registered
+ *  native-platform configuration that parses, or an installed auto service.
+ *  The original probes retain their order and short-circuit behavior. The
+ *  optional probes are a regression seam; production calls hasConfig(). */
+export function hasConfig(probes: {
+  bots?: () => boolean;
+  env?: () => boolean;
+  wecom?: () => boolean;
+  dingtalk?: () => boolean;
+  plugins?: () => AutoPluginRegistryProbe;
+} = {}): boolean {
+  const bots = probes.bots ?? (() => existsSync(BOTS_JSON_FILE));
+  const env = probes.env ?? (() => existsSync(ENV_FILE));
+  const wecom = probes.wecom ?? hasParsableWecomConfig;
+  const dingtalk = probes.dingtalk ?? hasParsableDingtalkConfig;
+  if (bots() || env() || wecom() || dingtalk()) return true;
+  return hasConfiguredAutoPlugin(probes.plugins ?? readPluginRegistrySnapshot);
 }
 
 function ask(rl: ReturnType<typeof createInterface>, question: string): Promise<string> {
