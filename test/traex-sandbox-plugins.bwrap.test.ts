@@ -48,7 +48,7 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
       rmSync(root, { recursive: true, force: true });
     };
 
-    function makeLaunch() {
+    function makeLaunch(checkRuntimeFd = false) {
       const adapter = createTraexAdapter('/bin/true');
       const env = { ...process.env, TRAE_HOME: traeHome };
       const pinnedPath = adapter.sandboxPinnedReadonlyPath?.(env);
@@ -69,7 +69,10 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
         readonlyRoots, net: true, writeRegexes: [],
       });
       policy.rules = policy.rules.filter(rule => rule.access === 'deny' || existsSync(rule.path));
-      const command = `if [ -f ${JSON.stringify(join(plugins, 'secret.txt'))} ]; then cat ${JSON.stringify(join(plugins, 'secret.txt'))}; else cat ${JSON.stringify(join(plugins, 'cache.txt'))}; fi`;
+      const command = `if [ -f ${JSON.stringify(join(plugins, 'secret.txt'))} ]; then cat ${JSON.stringify(join(plugins, 'secret.txt'))}; else cat ${JSON.stringify(join(plugins, 'cache.txt'))}; fi`
+        + (checkRuntimeFd
+          ? `; cacheStatus=$?; [ "$cacheStatus" -eq 0 ] || exit "$cacheStatus"; fd4=$(readlink /proc/self/fd/4 2>/dev/null || true); case "$fd4" in *eventpoll*) printf 'runtime-fd-leak\\n'; exit 42;; esac`
+          : '');
       const launch = prepareDirectSandbox({
         sessionId: 'trae-plugin-pin', dataDir, policy, chdir: project, home,
         cliBin: '/bin/sh', cliArgs: ['-c', command], effectivePath: process.env.PATH,
@@ -85,7 +88,7 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
     }
 
     try {
-      const ordinary = makeLaunch();
+      const ordinary = makeLaunch(true);
       const normal = run(ordinary);
       expect(normal.status, normal.stderr).toBe(0);
       expect(normal.stdout).toBe('original-plugin-cache\n');

@@ -34,9 +34,10 @@ try {
   const usesArgsFile = commandArgs.some((arg, index) => arg === '--args' && commandArgs[index + 1] === '5');
   child = spawn(command, commandArgs, {
     env: process.env,
-    // 3 = seccomp filter pipe, 4 = original stdin, 5 = optional args file.
-    // Reserve 5 in inline mode so the pinned directory is ALWAYS child fd 6.
-    stdio: [0, 1, 2, 3, 4, usesArgsFile ? 5 : 'ignore', directoryFd],
+    // 3 = seccomp filter pipe, 5 = optional args file. fd 0 already carries
+    // original stdin; do NOT copy helper fd 4 (the runtime's eventpoll).
+    // Reserve 4/5 in inline mode so the pinned directory is ALWAYS child fd 6.
+    stdio: [0, 1, 2, 3, 'ignore', usesArgsFile ? 5 : 'ignore', directoryFd],
   });
 } catch (error) {
   try { closeSync(directoryFd); } catch { /* preserve the launch error */ }
