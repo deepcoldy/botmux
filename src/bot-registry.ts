@@ -4261,6 +4261,32 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
+ * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Returns undefined when the bot or its pricing block is unavailable; callers
+ * must then fall back to the built-in table + default rate (display only).
+ */
+export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
+  try {
+    return getBot(larkAppId)?.config?.pricing;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
+export function parseBotPricingEnv(value: string | undefined): PricingOverrides | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    return normalizePricingOverrides(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Resolve the normalized sparse reply-style snapshot for a bot.
  *
  * Unlike hot display-only settings, a running CLI pane must keep the same

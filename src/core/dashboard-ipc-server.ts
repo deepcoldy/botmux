@@ -15886,6 +15886,10 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     // dashboard hides the usage-display control (offering it would be a knob
     // that is always empty — the CLI has no resolvable transcript).
     usageSupported: cliSupportsNativeUsage(cliId),
+    // 费用展示能力：可解析原生用量的 CLI，或经 remoteRunnerUsage 计价的 remote-runner。
+    // 该标志由当前 daemon 显式下发；「稍后重启」窗口里的旧 daemon 不返回它，
+    // 新 UI 据此隐藏费用开关，避免向不识别 costDisplay 的旧 daemon 保存得到 400。
+    costDisplaySupported: cliSupportsNativeUsage(cliId) || cliId === 'remote-runner',
     usageQuotaSupported,
     disableStreamingCard: cardPrefs.disableStreamingCard,
     replyCardMode: cardPrefs.replyCardMode,

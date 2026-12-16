@@ -9,6 +9,7 @@ import {
   DEFAULT_USD_CNY,
   estimateCostCny,
   estimateCostUsd,
+  estimateRemoteTokensCostUsd,
   normalizeModelId,
   normalizePricingOverrides,
   resolveCardCost,
@@ -299,5 +300,45 @@ describe('estimateCostUsd & resolveCardPricingConfig & resolveCardCost', () => {
       costDisplay: 'usd',
       snapshot: { costUsd: 0, costCny: 0 },
     })).toBeUndefined();
+  });
+});
+
+describe('built-in price table generation boundary & remote cache consistency', () => {
+  it('prices Opus 4.5–4.8 at the new $5/$25 tier instead of inheriting old Opus 4 $15/$75', () => {
+    const cardPricing = resolveCardPricingConfig(undefined);
+    for (const model of ['claude-opus-4-5', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8']) {
+      const price = resolveModelPrice(model);
+      expect(price?.input).toBe(5);
+      expect(price?.output).toBe(25);
+      // 1M input + 1M output = $5 + $25 = $30 (old tier would be $90).
+      expect(estimateCostUsd(
+        { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheCreateTokens: 0, model },
+        cardPricing,
+      )).toBeCloseTo(30, 6);
+    }
+    // Older generations keep their published prices.
+    expect(estimateCostUsd(
+      { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheCreateTokens: 0, model: 'claude-opus-4-1' },
+      cardPricing,
+    )).toBeCloseTo(90, 6);
+    // Date-suffixed / provider-prefixed ids normalize to the new row.
+    expect(resolveModelPrice('model_hub/claude-opus-4-8-20261201')?.input).toBe(5);
+  });
+
+  it('does not manufacture a cost when remote cache subsets exceed total input', () => {
+    const cardPricing = resolveCardPricingConfig(undefined);
+    // cacheRead + cacheCreate (200) > in (100): impossible disjoint buckets.
+    expect(estimateRemoteTokensCostUsd(
+      { in: 100, out: 0, cacheReadTokens: 100, cacheCreateTokens: 100 },
+      'gpt-5',
+      cardPricing,
+    )).toBeNull();
+    // Consistent subsets still price the uncached remainder + cache buckets.
+    // in=1_000_000, cr=200_000, cc=0 → uncached 800K @1.25 + cr 200K @0.125 = 1.025
+    expect(estimateRemoteTokensCostUsd(
+      { in: 1_000_000, out: 0, cacheReadTokens: 200_000, cacheCreateTokens: 0 },
+      'gpt-5',
+      cardPricing,
+    )).toBeCloseTo(1.025, 6);
   });
 });

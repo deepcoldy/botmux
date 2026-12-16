@@ -349,6 +349,12 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
     // Explicit `/clear` empty context frame (`contextEmpty: true`) suppresses stale pre-/clear transcript cost
     expect(resolveStatuslineCostOverlay({ contextEmpty: true, costUsd: 0 }, 'mismatch'))
       .toEqual({ clearTranscriptCost: true });
+    // Identity-unverified frames (no sid/path to compare) must NOT let a positive
+    // native cost override the transcript estimate or survive a /clear reset.
+    expect(resolveStatuslineCostOverlay({ contextEmpty: false, costUsd: 6 }, 'unknown'))
+      .toEqual({ clearTranscriptCost: false });
+    expect(resolveStatuslineCostOverlay({ contextEmpty: true, costUsd: 6 }, 'unknown'))
+      .toEqual({ clearTranscriptCost: true });
     writeStatuslineSnapshot(tmpDir, 's-claude-cleared', {
       ts: now,
       claudeSessionId: 'native-fresh',

@@ -552,6 +552,7 @@ import {
   resolveUsageDisplay,
   resolveShowUsageQuota,
   resolveCostDisplay,
+  resolveBotPricingOverrides,
   resolveReplyFooterPreferences,
   type BotConfig,
 } from './bot-registry.js';
@@ -19536,6 +19537,7 @@ async function deliverRemoteRunnerOutboundMessage(
     BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(lastInitConfig.larkAppId)),
     BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(lastInitConfig.larkAppId) ? 'true' : 'false',
     BOTMUX_COST_DISPLAY: resolveCostDisplay(lastInitConfig.larkAppId),
+    BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(lastInitConfig.larkAppId) ?? {}),
   };
   const pinnedConfig = resolveChildBotsConfig(
     lastInitConfig.loadedBotsConfigPath,
@@ -19593,6 +19595,7 @@ async function deliverRemoteRunnerSessionTool(
     BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(lastInitConfig.larkAppId)),
     BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(lastInitConfig.larkAppId) ? 'true' : 'false',
     BOTMUX_COST_DISPLAY: resolveCostDisplay(lastInitConfig.larkAppId),
+    BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(lastInitConfig.larkAppId) ?? {}),
   };
   const pinnedConfig = resolveChildBotsConfig(
     lastInitConfig.loadedBotsConfigPath,
@@ -47341,6 +47344,7 @@ async function spawnCliBody(
       BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
       BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false',
       BOTMUX_COST_DISPLAY: resolveCostDisplay(cfg.larkAppId),
+      BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
       [PLUGIN_CARD_ACTION_CAPABILITIES_ENV]: cardActionCapabilities,
     };
@@ -47381,6 +47385,7 @@ async function spawnCliBody(
       BOTMUX_USAGE_DISPLAY: resolveUsageDisplay(cfg.larkAppId),
       BOTMUX_SHOW_USAGE_QUOTA: resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false',
       BOTMUX_COST_DISPLAY: resolveCostDisplay(cfg.larkAppId),
+      BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {}),
       BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
       BOTMUX_REPLY_STYLE: JSON.stringify(cfg.replyStyle ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
@@ -47450,6 +47455,7 @@ async function spawnCliBody(
     mergedEnv.BOTMUX_REPLY_FOOTER = JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId));
     mergedEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
     mergedEnv.BOTMUX_COST_DISPLAY = resolveCostDisplay(cfg.larkAppId);
+    mergedEnv.BOTMUX_CARD_PRICING = JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {});
     // The local-address snapshot is likewise host-resolved: a remote `botmux
     // send` reads it when bots.json is out of reach. Re-freeze after the raw
     // riff env merge so a stale/forged backendConfig.env cannot turn the bot's
@@ -50412,6 +50418,7 @@ async function spawnCliBody(
   childEnv.BOTMUX_USAGE_DISPLAY = resolveUsageDisplay(cfg.larkAppId);
   childEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
   childEnv.BOTMUX_COST_DISPLAY = resolveCostDisplay(cfg.larkAppId);
+  childEnv.BOTMUX_CARD_PRICING = JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {});
   childEnv.BOTMUX_REPLY_FOOTER = JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId));
   // A sandboxed `botmux send` cannot read bots.json; it keeps this bot's
   // local-address policy from the snapshot taken when the worker was forked.

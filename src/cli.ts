@@ -12531,6 +12531,7 @@ import {
   resolveShowUsageQuota,
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
+  parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
 import type { ReplyCardPresentation, ReplyCardRenderSnapshot } from './services/reply-card-render.js';
@@ -13254,9 +13255,16 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置读取原始 pricing 覆盖块。 */
+/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
 function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
-  try { return getBot(larkAppId)?.config?.pricing; } catch { return undefined; }
+  try {
+    const fromRegistry = getBot(larkAppId)?.config?.pricing;
+    if (fromRegistry) return fromRegistry;
+  } catch { /* sandbox / unknown bot */ }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -13325,6 +13333,9 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     costDisplay: isCardCostCurrency(process.env.BOTMUX_COST_DISPLAY)
       ? process.env.BOTMUX_COST_DISPLAY
       : undefined,
+    // Preserve host custom pricing (rate / model prices) in the env-only riff bot
+    // so offline card rendering does not silently fall back to the default rate.
+    pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 

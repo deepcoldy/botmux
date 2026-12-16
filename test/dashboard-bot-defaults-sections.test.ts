@@ -505,7 +505,7 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     let feishuRenderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       feishuRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_feishu_cost', usageSupported: true, costDisplay: 'off' } as any,
+        bot: { larkAppId: 'cli_feishu_cost', usageSupported: true, costDisplay: 'off', costDisplaySupported: true } as any,
         putCardPref: putCardPref as any,
       }));
     });
@@ -527,5 +527,35 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     activeRenderers.push(wecomRenderer);
     expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(1);
     expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
+  });
+
+  it('shows costDisplay for remote-runner even without native usage support, and hides it when the daemon omits the capability (version skew)', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+
+    // remote-runner: usageSupported=false hides usageDisplay, but cost is still computed → standalone cost row
+    let remoteRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      remoteRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_remote_cost', cliId: 'remote-runner', usageSupported: false, costDisplay: 'usd', costDisplaySupported: true } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(remoteRenderer);
+    expect(remoteRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(0);
+    const remoteCost = remoteRenderer.root.findAll(n => n.props.dataInput === 'costDisplay');
+    expect(remoteCost).toHaveLength(1);
+    expect(remoteCost[0].props.value).toBe('usd');
+
+    // Old daemon in the "restart later" window: new bundle but payload lacks costDisplaySupported.
+    // The control must not appear (saving would 400 on the old daemon).
+    let oldDaemonRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      oldDaemonRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_old_daemon', usageSupported: true, costDisplay: 'off' } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(oldDaemonRenderer);
+    expect(oldDaemonRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
   });
 });

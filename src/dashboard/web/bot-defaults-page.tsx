@@ -873,7 +873,11 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
-    costDisplay: body.costDisplay ?? 'off',
+    // 无关保存的旧响应不得回滚费用选择器：本次 patch 不含 costDisplay 时保留当前值，
+    // 避免早发出的请求带着旧的 costDisplay:'off' 晚到把已选的 usd/cny 改回去。
+    costDisplay: submittedPatch && !Object.hasOwn(submittedPatch, 'costDisplay')
+      ? (bot.costDisplay ?? 'off')
+      : (body.costDisplay ?? bot.costDisplay ?? 'off'),
     disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
       ? bot.disableStreamingCard : body.disableStreamingCard,
     replyCardMode: body.replyCardMode,
@@ -10812,6 +10816,29 @@ export function CardBehaviorSection(props: {
     { value: 'usd', label: tr('botDefaults.costDisplayUsd') },
     { value: 'cny', label: tr('botDefaults.costDisplayCny') },
   ];
+  // 费用开关独立于 usageDisplay 的 transcript 能力：remote-runner 没有原生 transcript
+  // 但能上报累计 token 费用；costDisplaySupported 由当前 daemon 下发，旧 daemon 缺省即隐藏。
+  const costDisplayField = (
+    <div className="bd-field">
+      <FieldTitle help={tr('botDefaults.costDisplayHelp')}>{tr('botDefaults.costDisplay')}</FieldTitle>
+      <DropdownField
+        dataInput="costDisplay"
+        ariaLabel={tr('botDefaults.costDisplay')}
+        value={costDisplay}
+        disabled={busy !== null}
+        options={costDisplayOptions}
+        onChange={next => {
+          const previous = costDisplay;
+          setCostDisplay(next);
+          void savePatch(
+            { costDisplay: next },
+            'costDisplay',
+            () => setCostDisplay(previous),
+          );
+        }}
+      />
+    </div>
+  );
   const globalTaskProgressState = tr(bot.taskProgressInCardDefault === true ? 'botDefaults.taskProgressStateOn' : 'botDefaults.taskProgressStateOff');
   const taskProgressOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
     { value: 'inherit', label: tr('botDefaults.taskProgressInherit', { state: globalTaskProgressState }) },
@@ -11278,28 +11305,11 @@ export function CardBehaviorSection(props: {
                   }}
                 />
               </div>
-              {!props.supportedFields && (
-                <div className="bd-field">
-                  <FieldTitle help={tr('botDefaults.costDisplayHelp')}>{tr('botDefaults.costDisplay')}</FieldTitle>
-                  <DropdownField
-                    dataInput="costDisplay"
-                    ariaLabel={tr('botDefaults.costDisplay')}
-                    value={costDisplay}
-                    disabled={busy !== null}
-                    options={costDisplayOptions}
-                    onChange={next => {
-                      const previous = costDisplay;
-                      setCostDisplay(next);
-                      void savePatch(
-                        { costDisplay: next },
-                        'costDisplay',
-                        () => setCostDisplay(previous),
-                      );
-                    }}
-                  />
-                </div>
-              )}
+              {!props.supportedFields && bot.costDisplaySupported === true && costDisplayField}
             </div>
+          )}
+          {bot.usageSupported !== true && bot.costDisplaySupported === true && !props.supportedFields && (
+            <div className="bd-row">{costDisplayField}</div>
           )}
           <div className="bd-card-control-list">
             {(bot.usageQuotaSupported ?? (bot.usageSupported === true)) && (

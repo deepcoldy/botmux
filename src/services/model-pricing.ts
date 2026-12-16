@@ -97,8 +97,16 @@ export function resolveCardPricingConfig(pricing?: PricingOverrides): ResolvedMo
  * cacheWrite 缺省 = input。
  */
 export const BUILT_IN_MODEL_PRICES: Record<string, ModelPrice> = {
-  // ── Claude（anthropic.com/pricing）──
+  // ── Claude（anthropic.com/pricing，2026-12-16 复核）──
+  // Opus 4.5–4.8 已降到 $5/$25 档；必须显式成行，否则最长前缀会错误继承
+  // `claude-opus-4` 的 $15/$75（旧代高价）。cacheRead=0.1x、cacheWrite=1.25x。
+  'claude-opus-4-8': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-7': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-6': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+  'claude-opus-4-5': { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
   'claude-opus-4': { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+  // Sonnet 5 为 $2/$10 新档；Sonnet 4.5/4.6 仍与 sonnet-4 同价（$3/$15），前缀行已覆盖。
+  'claude-sonnet-5': { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
   'claude-sonnet-4': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
   'claude-haiku-4': { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 },
   'claude-3-5-sonnet': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -269,6 +277,10 @@ export function estimateRemoteTokensCostUsd(
   if (!tokens || !model || !pricing) return null;
   const cacheReadTokens = tokens.cacheReadTokens ?? 0;
   const cacheCreateTokens = tokens.cacheCreateTokens ?? 0;
+  // cache read / write 是 `in` 内两个互斥子集；二者之和超过 `in` 说明计数
+  // 自相矛盾（正常 provider 不可能），此时无法还原未缓存输入，宁可省略费用，
+  // 也不要把 uncached 钳成 0 后仍对 cache 桶计价造出一个看似合理的金额。
+  if (cacheReadTokens + cacheCreateTokens > tokens.in) return null;
   const inputTokens = Math.max(0, tokens.in - cacheReadTokens - cacheCreateTokens);
   return estimateCostUsd(
     { inputTokens, outputTokens: tokens.out, cacheReadTokens, cacheCreateTokens, model },

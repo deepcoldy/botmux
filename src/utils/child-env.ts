@@ -853,6 +853,9 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
   'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -1051,6 +1054,9 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
   'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',

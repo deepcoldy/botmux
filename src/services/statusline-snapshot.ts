@@ -663,16 +663,19 @@ export function shouldSuppressStaleTranscriptContext(decision: {
  * Resolve Claude Code statusline native cost overlay and stale-cost suppression:
  *  - `contextEmpty === true` (`/clear` or empty new session): suppress stale
  *    pre-`/clear` transcript cost so fallback never leaks old session spend.
- *  - `relation === 'mismatch'`: ignore `snap.costUsd` so a mismatched native
- *    session's statusline cannot leak onto the current session.
- *  - Otherwise: prefer positive `snap.costUsd` over transcript estimation.
+ *  - Only an explicit `relation === 'match'` allows `snap.costUsd` to override
+ *    the transcript estimate. `mismatch` (different native session) and
+ *    `unknown` (neither session id nor transcript path can be compared) are
+ *    identity-unverified: the native cumulative cost must not cross a `/clear`
+ *    rotation onto the current session, so it is ignored and the transcript
+ *    estimate is used instead (which `contextEmpty` clears when appropriate).
  */
 export function resolveStatuslineCostOverlay(
   snap: Pick<StatuslineSnapshot, 'costUsd' | 'contextEmpty'>,
   relation: StatuslineSessionRelation,
 ): { statuslineCostUsd?: number; clearTranscriptCost: boolean } {
   const clearTranscriptCost = snap.contextEmpty === true;
-  const statuslineCostUsd = relation !== 'mismatch' && snap.costUsd !== undefined && snap.costUsd > 0
+  const statuslineCostUsd = relation === 'match' && snap.costUsd !== undefined && snap.costUsd > 0
     ? snap.costUsd
     : undefined;
   return {

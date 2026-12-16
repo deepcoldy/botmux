@@ -761,6 +761,8 @@ export type BotDefaultsRow = {
   usageDisplay?: 'streaming' | 'footer' | 'off';
   showUsageQuota?: boolean;
   costDisplay?: 'off' | 'usd' | 'cny';
+  /** Daemon advertises card cost display for this bot's CLI (absent on old daemons / unsupported CLIs). */
+  costDisplaySupported?: boolean;
   usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
