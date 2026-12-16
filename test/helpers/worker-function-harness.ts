@@ -4,6 +4,7 @@ import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
 import { PiSubmitReadyGate, isPiSubmitReadyEvent, shouldArmPiSubmitReadyGate } from '../../src/adapters/cli/pi-submit-ready.js';
 import { PurgeContinuationLease } from '../../src/services/image-purge-recovery.js';
+import { DoubaoTurnTools } from '../../src/services/doubao-transcript.js';
 import { claudeAdvisorRejectedModel, isExplicitClaudeAdvisorRejection } from '../../src/services/claude-advisor-session.js';
 import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { stripAnsiScreenText } from '../../src/utils/idle-detector.js';
@@ -343,6 +344,7 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'doubaoTurnTools') return (scope[key] ??= new DoubaoTurnTools());
   if (key === 'readClaudeCapacityObservationPrefix') return readClaudeCapacityObservationPrefix;
   if (key === 'readClaudeCapacityObservationAppend') return readClaudeCapacityObservationAppend;
   if (key === 'selectClaudeCapacityObservationReplay') return selectClaudeCapacityObservationReplay;

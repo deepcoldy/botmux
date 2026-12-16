@@ -126,7 +126,10 @@ function render() {
   const height = Math.max(20, (process.stdout.rows || 40) - 1);
   const bottom = [];
   const active = turn || background;
-  if (active) {
+  if (turn && has('question-' + turn.n)) {
+    // The question page keeps the composer but stops repainting the spinner.
+    bottom.push('Pick a target');
+  } else if (active) {
     const secs = Math.floor((Date.now() - active.startedAt) / 1000);
     const spin = ['◐', '◓', '◑', '◒'][Math.floor(Date.now() / 250) % 4];
     bottom.push(spin + ' Running tool… (' + secs + 's • esc to interrupt)');

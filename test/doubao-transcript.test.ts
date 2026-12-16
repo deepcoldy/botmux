@@ -10,7 +10,7 @@
  * the real logged-in account's session store.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,7 @@ import {
   doubaoSystemDirForSession,
   drainDoubaoTranscript,
   doubaoLiveUser,
+  DoubaoTurnTools,
   doubaoWorkspaceForSession,
   doubaoExportAnswer,
   doubaoExportFrontier,
@@ -31,6 +32,8 @@ import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/douba
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
 import { CodexBridgeQueue, wholeInputHash } from '../src/services/codex-bridge-queue.js';
+import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { readBridgeTurnJournal, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = '38459999999999999';
@@ -504,6 +507,183 @@ describe('Doubao export recovery authority', () => {
 });
 
 describe('Doubao live submission proof', () => {
+  const question = { kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' } as const;
+  const askRow = { role: 'assistant', tool_calls: [{ id: question.id, function: { name: question.name, arguments: '{}' } }] };
+  const answerRow = { role: 'tool', tool_call_id: question.id, content: 'selected' };
+  const request = { role: 'user', content: 'Inspect the workspace' };
+  function reconnect(rows: readonly unknown[], age = 100_000, detachedReplay = false) {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-question-replay-'));
+    const { trajectory } = makeSession(root);
+    const journal = join(root, 'journal.json');
+    const content = rows.map(row => JSON.stringify(row) + '\n').join('');
+    writeFileSync(trajectory, content);
+    writeFileSync(journal, '{}');
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    utimesSync(journal, start, start);
+    if (detachedReplay) {
+      appendFileSync(trajectory, JSON.stringify(askRow) + '\n');
+      const later = new Date(start.getTime() + age);
+      utimesSync(trajectory, later, later);
+    }
+    const turn = { turnId: 'reattach', started: true, nativeInputText: request.content };
+    const tools = new DoubaoTurnTools();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + age);
+    try {
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content), journal);
+      return { tools, turn, clock, start: start.getTime() };
+    } catch (error) { clock.mockRestore(); throw error; }
+  }
+
+  it('keeps an open question through a native continuation without renewing its deadline on replay', () => {
+    const { tools, turn, clock, start } = reconnect([request, askRow, { role: 'user', content: 'Continue with the plan.' }]);
+    try {
+      expect(tools.waiting(turn)).toBe(true);
+      tools.observe(turn, [question]);
+      expect(tools.count(turn)).toBe(0);
+      clock.mockReturnValue(start + 151_000);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('drops calls before the matching request but not later native continuations', () => {
+    const { tools, turn, clock } = reconnect([askRow, request]);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('keeps a reused question in a legacy window even if a continuation quotes the request', () => {
+    const { tools, turn, clock, start } = reconnect([
+      request, askRow, answerRow, request, askRow, { role: 'user', content: request.content + ' again.' },
+    ]);
+    try {
+      expect(tools.waiting(turn)).toBe(true);
+      clock.mockReturnValue(start + 151_000);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each(['append', 'rewrite and grow', 'replace', 'truncate'] as const)(
+    'uses only the unchanged checkpoint prefix during a concurrent %s', change => {
+      const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-changing-log-')));
+      const line = JSON.stringify(askRow);
+      const original = line + '\n';
+      const frontier = Buffer.byteLength(original);
+      const result = JSON.stringify(answerRow) + '\n';
+      writeFileSync(trajectory, original);
+      const written = new Date(Date.now() - 1_000);
+      utimesSync(trajectory, written, written);
+      const turn = { turnId: 'live', started: true };
+      const tools = new DoubaoTurnTools();
+      // Mutate the real file while its first row is being decoded. The
+      // matching result belongs to the next live drain, never the checkpoint.
+      let changed = false;
+      const parse = JSON.parse;
+      const decoding = vi.spyOn(JSON, 'parse').mockImplementation((text, reviver) => {
+        if (text === line && !changed) {
+          changed = true;
+          if (change === 'append') appendFileSync(trajectory, result);
+          if (change === 'rewrite and grow') writeFileSync(trajectory, original.replace('"q"', '"z"') + result);
+          if (change === 'replace') {
+            renameSync(trajectory, trajectory + '.old');
+            writeFileSync(trajectory, original + result);
+          }
+          if (change === 'truncate') writeFileSync(trajectory, '');
+        }
+        return parse(text, reviver);
+      });
+      try {
+        tools.restoreQuestions(turn, trajectory, 0, frontier);
+      } finally { decoding.mockRestore(); }
+      expect(changed).toBe(true);
+      expect(tools.waiting(turn)).toBe(change === 'append');
+      expect(tools.count(turn)).toBe(0);
+      if (change === 'append') {
+        const next = drainDoubaoTranscript(trajectory, frontier, {
+          openTurns: 1, state: { assignmentOffset: 0, trajectoryOffset: frontier },
+        });
+        for (const event of next.events) tools.observe(turn, event.cotEntries ?? []);
+        expect(tools.waiting(turn)).toBe(false);
+      }
+    });
+
+  it.each([true, false])('requires a row boundary at the start of the suffix (complete=%s)', complete => {
+    const pad = { role: 'tool', tool_call_id: 'other', content: '' };
+    const bytes = Buffer.byteLength(JSON.stringify(askRow) + '\n' + JSON.stringify(pad) + '\n');
+    pad.content = 'x'.repeat(1024 * 1024 - bytes);
+    const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-question-edge-')));
+    const prefix = complete ? JSON.stringify(request) + '\n' : 'incomplete row: ';
+    const content = prefix + JSON.stringify(askRow) + '\n' + JSON.stringify(pad) + '\n';
+    writeFileSync(trajectory, content);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    try {
+      const tools = new DoubaoTurnTools();
+      const turn = { turnId: 'edge', started: true };
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content));
+      expect(tools.waiting(turn)).toBe(complete);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([
+    ['before the checkpoint', [askRow, answerRow, askRow], 100_000, false],
+    ['after the checkpoint', [askRow, answerRow], 100_000, false],
+    ['after expiry', [askRow], 160_000, false],
+    ['written during detachment after expiry', [askRow], 160_000, true],
+    ['with only the answer in the scan window', [askRow, { role: 'tool', tool_call_id: 'large', content: 'x'.repeat(1024 * 1024) }, answerRow], 100_000, false],
+    ['after a terminal answer', [askRow, { role: 'assistant', content: 'Done' }], 100_000, false],
+  ] as const)('ignores a question replay %s while counting new calls', (_, rows, age, detached) => {
+    const { tools, turn, clock } = reconnect(rows, age, detached);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ ...question, id: 'new' }]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'new', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('recovers only open questions within the verified mark and never renews them on reattach', () => {
+    const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-live-question-')));
+    const ask = (id: string) => JSON.stringify({ role: 'assistant', tool_calls: [
+      { id, function: { name: 'interaction.ask', arguments: '{}' } },
+    ] }) + '\n';
+    const done = (id: string) => JSON.stringify({ role: 'tool', tool_call_id: id, content: 'selected' }) + '\n';
+    const history = ask('old');
+    const complete = history + ask('closed') + done('closed');
+    const pending = complete + ask('live');
+    writeFileSync(trajectory, pending + done('live'));
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + 110_000);
+    const turn = { turnId: 'live', started: true };
+    const restore = (prefix: string) => {
+      const tools = new DoubaoTurnTools();
+      tools.restoreQuestions(turn, trajectory, Buffer.byteLength(history), Buffer.byteLength(prefix));
+      return tools;
+    };
+    try {
+      expect(restore(complete).waiting(turn)).toBe(false);
+      const tools = restore(pending);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'live', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(restore(pending + done('live')).waiting(turn)).toBe(false);
+      const reattached = restore(pending);
+      clock.mockReturnValue(start.getTime() + 180_000);
+      expect(reattached.waiting(turn)).toBe(false);
+      expect(restore(pending).waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
   const stamp = Date.parse('2026-11-12T00:00:00Z');
   const proof = (text: string, path: string) => ({ uuid: `${path}:0`, hash: createHash('sha256').update(text).digest('hex'), timestampMs: stamp });
   it.each(['Inspect the docs', '<session_id>session-live</session_id>\n<message_location message_id="om_live" />\n<user_message>Read</user_message>'])('requires exact persisted native input: %s', text => {
@@ -627,6 +807,122 @@ describe('Doubao request rows as turn boundaries', () => {
     const advance = (ms: number) => { now += ms; };
     return { q, drain, section, row, request, tool, mark, advance, emitted, state: () => state as Record<string, unknown>, assignment, trajectory };
   }
+
+  const prompt = { role: 'user', content: 'Continue' };
+  const wrapped = { role: 'user', content: '[env] Continue' };
+  const continuation = { role: 'user', content: 'Continue with the plan.' };
+  const ask = (id: string) => ({ role: 'assistant', tool_calls: [
+    { id, function: { name: 'interaction.ask', arguments: '{}' } },
+  ] });
+  const answer = (id: string) => ({ role: 'tool', tool_call_id: id, content: 'selected' });
+  const large = { role: 'tool', tool_call_id: 'large', content: 'x'.repeat(1024 * 1024) };
+  it.each([
+    ['exact echo in the next poll', [prompt, ask('q')], prompt],
+    ['wrapped echo in the next poll', [wrapped, ask('q')], continuation],
+    ['answered call before the actual request', [prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['wrapped request reusing an answered ID', [prompt, ask('q'), answer('q'), wrapped, ask('q')], continuation],
+    ['two matching rows after a cropped prefix', [large, prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['stale progress before both matching rows', [answer('old'), prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['stale result at the submit cursor', [answer('q'), prompt, ask('q')], prompt],
+    ['stale tool at the submit cursor', [ask('q'), answer('q'), prompt, ask('q')], prompt],
+  ] as const)('keeps a pending question across legacy checkpoints: %s', (_, rows, echo) => {
+    const r = rig();
+    const live = new DoubaoTurnTools();
+    r.q.setCotObserver((entries, turn) => live.observe(turn, entries));
+    r.mark('om_live', prompt.content);
+    r.section(prompt.content);
+    for (const row of rows) r.row(row);
+    r.drain();
+    r.row(echo);
+    const next = r.drain();
+    expect(next.events).toEqual([]);
+    const owner = r.q.peek()[0]!;
+    expect(live.waiting(owner)).toBe(true);
+    const journal = join(dirname(r.trajectory), 'legacy.json');
+    const frontier = next.state.trajectoryOffset;
+    // The pre-upgrade writer retained the submit cursor before the user row.
+    writeBridgeTurnJournal(journal, [{
+      turnId: owner.turnId, markTimeMs: owner.markTimeMs!, jsonlPath: r.trajectory, offsetAtMark: 0,
+      fingerprint: owner.contentFingerprint, nativeUserProof: { ...owner.nativeUserProof!, trajectoryOffset: frontier },
+    }]);
+    const now = Date.now() + 5_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        const entry = readBridgeTurnJournal(journal)[0]!;
+        const user = doubaoLiveUser(r.trajectory, entry.nativeUserProof)!;
+        const queue = new CodexBridgeQueue();
+        queue.mark(entry.turnId, user.text, user.timestampMs, undefined,
+          { jsonlPath: r.trajectory, offsetAtMark: frontier });
+        queue.ingest([user]);
+        const turn = queue.peek()[0]!;
+        const restored = new DoubaoTurnTools();
+        restored.restoreQuestions(turn, r.trajectory, entry.offsetAtMark, entry.nativeUserProof!.trajectoryOffset, journal);
+        expect(restored.waiting(turn)).toBe(true);
+        expect(restored.count(turn)).toBe(0);
+        if (pass === 0) checkpointCodexAdoptTurns(journal, r.trajectory, queue, frontier, true);
+        else {
+          restored.observe(turn, [{ kind: 'tool_result', id: 'q', result: 'selected' }]);
+          expect(restored.waiting(turn)).toBe(false);
+          restored.observe(turn, [{ kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' }]);
+          expect(restored.waiting(turn)).toBe(false);
+          expect(restored.count(turn)).toBe(0);
+        }
+      }
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([
+    ['opening outside the scan window', [prompt, large, ask('q')], continuation, true],
+    ['answered stale call reusing the live ID', [prompt, ask('q'), answer('q'), prompt, ask('q')], continuation, true],
+    ['old pending call before a completed question', [prompt, ask('old'), prompt, ask('q'), answer('q')], continuation, false],
+    ['wrapped opening after a stale exact row', [prompt, ask('q'), answer('q'), wrapped, ask('q')], continuation, true],
+    ['wrapped opening before a matching continuation', [wrapped, ask('q')], continuation, true],
+    ['same text echoed in a later poll', [prompt, ask('q')], prompt, true],
+    ['both occurrences inside a truncated window', [large, prompt, ask('q'), answer('q'), prompt, ask('q')], continuation, true],
+  ] as const)('restores the same question as the live queue: %s', (_, rows, later, waiting) => {
+    const r = rig();
+    const journal = join(dirname(r.trajectory), 'journal.json');
+    const live = new DoubaoTurnTools();
+    r.q.setCotObserver((entries, turn) => live.observe(turn, entries));
+    r.mark('om_live', prompt.content);
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, 0, true);
+    r.section(prompt.content);
+    for (const row of rows) r.row(row);
+    const first = r.drain();
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, first.state.trajectoryOffset, true);
+    r.row(later);
+    const next = r.drain();
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, next.state.trajectoryOffset, true);
+    const entry = readBridgeTurnJournal(journal)[0]!;
+    const proof = entry.nativeUserProof!;
+    const user = doubaoLiveUser(r.trajectory, proof)!;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    try {
+      expect(live.waiting(r.q.peek()[0]!)).toBe(waiting);
+      const queue = new CodexBridgeQueue();
+      queue.mark(entry.turnId, user.text, user.timestampMs, undefined,
+        { jsonlPath: r.trajectory, offsetAtMark: proof.trajectoryOffset });
+      queue.ingest([user]);
+      const owner = queue.peek()[0]!;
+      const restored = new DoubaoTurnTools();
+      restored.restoreQuestions(owner, r.trajectory, entry.offsetAtMark, proof.trajectoryOffset, journal);
+      expect(restored.waiting(owner)).toBe(waiting);
+      expect(restored.count(owner)).toBe(0);
+      // A new queue's first progress must not move the saved start on a
+      // second reconnect. It still needs the original question.
+      r.tool('later');
+      const more = drainDoubaoTranscript(r.trajectory, next.newOffset, { state: next.state, openTurns: 1 });
+      queue.ingest(more.events);
+      checkpointCodexAdoptTurns(journal, r.trajectory, queue, more.state.trajectoryOffset, true);
+      const saved = readBridgeTurnJournal(journal)[0]!;
+      const again = new DoubaoTurnTools();
+      again.restoreQuestions(owner, r.trajectory, saved.offsetAtMark, saved.nativeUserProof!.trajectoryOffset, journal);
+      expect(again.waiting(owner)).toBe(waiting);
+      restored.observe(owner, [{ kind: 'tool_result', id: 'q', result: 'selected' }]);
+      expect(restored.waiting(owner)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
 
   /** Turn 1 of the session establishes that requests open with a user row. */
   function firstTurn(r: ReturnType<typeof rig>, text = 'first task: inspect the build') {
