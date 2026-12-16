@@ -207,6 +207,8 @@ import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
 import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import type { WorkerForkAdmission } from './worker-pool.js';
+import { isP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -2614,9 +2616,23 @@ export function resetPendingRewindPreviewsForTest(): void {
 
 // A topic reset replaces a Botmux session, not just the ACP process. Check again
 // inside the anchor lock after building the old session's recovery card.
+const onlyLoopsResetInFlight = new WeakMap<DaemonSession, symbol>();
+
+function onlyLoopsResetHasUnsupportedP2pTopic(ds: DaemonSession): boolean {
+  if (ds.chatType !== 'p2p') return false;
+  // Closing a fork child removes its force-topic marker. A replacement cannot
+  // restore that routing state yet, so fail closed before touching the worker.
+  // Plain /t topics keep their marker across close, but use the same conservative
+  // boundary until reset explicitly preserves this durable routing contract.
+  return !!ds.session.forkedFrom
+    || isP2pForceTopicRoot(ds.larkAppId, sessionAnchorId(ds), ds.chatId);
+}
+
 function canResetOnlyLoops(ds: DaemonSession): boolean {
   const phase = deriveSessionPhase(ds);
   return (phase === 'ready' || phase === 'running' || phase === 'dormant')
+    && !onlyLoopsResetInFlight.has(ds)
+    && !onlyLoopsResetHasUnsupportedP2pTopic(ds)
     && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
     && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
     && !ds.session.dispatchLaunchSpec && !ds.session.headless && !ds.session.assistantOwnerOpenId
@@ -5093,6 +5109,12 @@ export async function handleCommand(
       case '/clear':
       case '/repo': {
         // Reuse the same-anchor replacement transaction, never /restart (which resumes history).
+        if (resetOnlyLoops && ds && onlyLoopsResetInFlight.has(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc)); break;
+        }
+        if (resetOnlyLoops && ds && onlyLoopsResetHasUnsupportedP2pTopic(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc)); break;
+        }
         if (resetOnlyLoops && (!ds || !canResetOnlyLoops(ds))) {
           await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc)); break;
         }
@@ -5402,6 +5424,19 @@ export async function handleCommand(
             // card), so `claude --resume` later would reopen the old context in
             // the new repo's cwd. The new repo is pinned onto the fresh session
             // below instead.
+            let resetAdmission: WorkerForkAdmission | undefined;
+            let resetDeferredReplySent = false;
+            let resetFailureReplySent = false;
+            let resetNativeRenameRequested = false;
+            const requestResetNativeRename = (target: DaemonSession) => {
+              const title = target.session.nativeSessionTitle?.trim();
+              if (!title || resetNativeRenameRequested) return;
+              resetNativeRenameRequested = true;
+              const renamed = requestAgentSessionRename(target, title);
+              if (renamed.status !== 'requested') {
+                logger.warn(`[${logTag}] OnlyLoops native rename after reset was ${renamed.status}`);
+              }
+            };
             const targetSessionId = ds!.session.sessionId;
             const switched = await withBotTurnMutation(ds!.larkAppId, async () => {
               const candidate = [...activeSessions.values()].find(
@@ -5426,8 +5461,14 @@ export async function handleCommand(
                 if (hasProtectedSessionMutationOwnership(current)) {
                   return { ok: false as const, error: 'dispatch_pending' as const };
                 }
+                if (onlyLoopsResetInFlight.has(current)) {
+                  return { ok: false as const, error: 'reset_inflight' as const };
+                }
                 const closedCard = await buildClosedSessionCardAsync(current, loc);
                 if (resetOnlyLoops) {
+                  if (onlyLoopsResetHasUnsupportedP2pTopic(current)) {
+                    return { ok: false as const, error: 'reset_unsupported' as const };
+                  }
                   if (current.session.sessionId !== targetSessionId || activeSessions.get(key) !== current
                     || !canResetOnlyLoops(current) || !canOperateForCommandMessage(current.larkAppId, current.chatId, message)) {
                     return { ok: false as const, error: 'session_replaced' as const };
@@ -5491,6 +5532,21 @@ export async function handleCommand(
                     }, (_, created) => {
                       setReplacementFields(created);
                       created.cliId = 'onlyloops';
+                      // Keep the launch identity used by ordinary sessions that
+                      // have no cliLaunchSnapshot. Otherwise sessionAgentConfig
+                      // re-freezes the replacement from the live Bot config.
+                      created.agentFrozen = oldSession.agentFrozen;
+                      created.cliRuntime = oldSession.cliRuntime && structuredClone(oldSession.cliRuntime);
+                      created.cliPathOverride = oldSession.cliPathOverride;
+                      created.cliConfigDir = oldSession.cliConfigDir;
+                      created.wrapperCli = oldSession.wrapperCli;
+                      created.cliLaunchMode = oldSession.cliLaunchMode;
+                      created.modelBackendVariant = oldSession.modelBackendVariant;
+                      created.ownerUnionId = oldSession.ownerUnionId;
+                      created.titleSource = oldSession.titleSource;
+                      created.titleUpdatedAt = oldSession.titleUpdatedAt;
+                      created.nativeSessionTitle = oldSession.nativeSessionTitle;
+                      created.nativeSessionTitleUserDefined = oldSession.nativeSessionTitleUserDefined;
                       // Reset keeps the same topic and directory; keep the
                       // current title (topic seed or manual rename) instead of
                       // labeling the replacement with the CLI name.
@@ -5524,17 +5580,63 @@ export async function handleCommand(
                 if (!resetOnlyLoops) sessionStore.updateSession(session);
                 current.hasHistory = false;
                 activeSessions.set(key, current);
-                const started = forkWorker(current, '', false) !== false;
+                let start: WorkerForkAdmission = 'accepted';
+                if (resetOnlyLoops) {
+                  const resetToken = Symbol('onlyloops-reset');
+                  const launchSessionId = current.session.sessionId;
+                  const resetLaunch = {
+                    sessionId: launchSessionId,
+                    isCurrent: () => activeSessions.get(key) === current
+                      && current.session.sessionId === launchSessionId && current.session.status === 'active',
+                  };
+                  let forkReturned: boolean;
+                  try {
+                    forkReturned = forkWorker(current, '', false, {
+                      onAdmission: value => {
+                        if (value !== 'deferred' && onlyLoopsResetInFlight.get(current) === resetToken) {
+                          onlyLoopsResetInFlight.delete(current);
+                        }
+                        // A replay from an older replacement may settle its own
+                        // token, but must not mutate or notify the newer session.
+                        if (!resetLaunch.isCurrent()) return;
+                        resetAdmission = value;
+                        if (value === 'accepted') requestResetNativeRename(current);
+                        if (value === 'rejected' && resetDeferredReplySent && !resetFailureReplySent) {
+                          resetFailureReplySent = true;
+                          void sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc))
+                            .catch(error => logger.warn(`[${logTag}] OnlyLoops reset rejection reply failed: ${String(error)}`));
+                        }
+                      },
+                    });
+                  } catch (error) {
+                    resetAdmission = 'rejected';
+                    forkReturned = false;
+                    logger.warn(`[${logTag}] OnlyLoops reset worker start threw: ${String(error)}`);
+                  }
+                  // Real forkWorker reports terminal/deferred admission. Keep a
+                  // compatibility fallback for older adapters and test doubles.
+                  start = resetAdmission ?? (forkReturned !== false && current.worker && !current.worker.killed
+                    ? 'accepted' : 'rejected');
+                  if (start === 'deferred') onlyLoopsResetInFlight.set(current, resetToken);
+                  if (start === 'accepted' && resetLaunch.isCurrent()) requestResetNativeRename(current);
+                  markInitialUserTurnPending(current);
+                  return { ok: true as const, current, closedCard, cardToWithdraw, start, resetLaunch };
+                }
+                forkWorker(current, '', false);
                 // Brand-new CLI in a brand-new session record: it has never
                 // seen the botmux opening context either, so the next real
                 // business message is its new-topic first turn (same invariant
                 // as the pending path).
                 markInitialUserTurnPending(current);
-                return { ok: true as const, current, closedCard, cardToWithdraw, started };
+                return { ok: true as const, current, closedCard, cardToWithdraw, start };
               });
             });
             if (!switched.ok) {
-              if (switched.error === 'reset_failed') {
+              if (switched.error === 'reset_inflight') {
+                await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc));
+              } else if (switched.error === 'reset_unsupported') {
+                await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc));
+              } else if (switched.error === 'reset_failed') {
                 await replyHere(t('cmd.onlyloops.reset_failed', undefined, loc));
                 await deliverEphemeralOrReply(ds!, message.senderId, switched.closedCard, 'interactive',
                   () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'), deps.invocationReplyTarget);
@@ -5581,9 +5683,28 @@ export async function handleCommand(
               () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
               deps.invocationReplyTarget,
             );
-            await sessionReply(rootId, resetOnlyLoops
-              ? t(switched.started ? 'cmd.onlyloops.reset_done' : 'cmd.onlyloops.reset_start_failed', undefined, loc)
-              : scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            if (resetOnlyLoops) {
+              if ('resetLaunch' in switched && switched.resetLaunch?.isCurrent() === false) {
+                logger.warn(`[${logTag}] OnlyLoops reset result superseded by another session replacement`);
+                return false;
+              }
+              const start = resetAdmission ?? switched.start;
+              if (start === 'deferred') {
+                await sessionReply(rootId, t('cmd.onlyloops.reset_deferred', undefined, loc));
+                resetDeferredReplySent = true;
+                // Cover a rejection that raced the deferred receipt itself;
+                // later rejections are delivered by onAdmission above.
+                if (resetAdmission === 'rejected' && !resetFailureReplySent) {
+                  resetFailureReplySent = true;
+                  await sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc));
+                }
+              } else {
+                await sessionReply(rootId, t(start === 'accepted'
+                  ? 'cmd.onlyloops.reset_done' : 'cmd.onlyloops.reset_start_failed', undefined, loc));
+              }
+            } else {
+              await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            }
             if (switched.cardToWithdraw) {
               try { await deleteMessage(switched.current.larkAppId, switched.cardToWithdraw); }
               catch { /* best-effort */ }

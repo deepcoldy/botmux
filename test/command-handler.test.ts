@@ -878,7 +878,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { updateOnlyLoopsRuntimeConfig, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -893,7 +893,7 @@ import { resetSessionCodexModelSelection } from '../src/core/worker-pool.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, getChatModeStrict, getMessageThreadId, getMessageDetail, UserTokenMissingError, forwardMessage, getChatName } from '../src/im/lark/client.js';
-import { recordP2pForceTopicRoot, removeP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
+import { recordP2pForceTopicRoot, removeP2pForceTopicRoot, isP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
 import { buildAdoptSelectCard, buildRepoSelectCard, buildSlashListCard, buildSessionClosedCard } from '../src/im/lark/card-builder.js';
 import { createGroupWithBots } from '../src/services/group-creator.js';
 import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/group-auto-title.js';
@@ -8259,7 +8259,16 @@ describe('handleCommand', () => {
         vi.mocked(getBot).mockImplementation(((id?: string) => ({
           ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'onlyloops' },
         })) as typeof getBot);
-        onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as typeof getBot); });
+        vi.mocked(forkWorker).mockImplementation((current, _prompt, _resume, options) => {
+          current.worker = { killed: false, connected: true, send: vi.fn() } as unknown as DaemonSession['worker'];
+          options?.onAdmission?.('accepted');
+          return true;
+        });
+        vi.mocked(isP2pForceTopicRoot).mockReturnValue(false);
+        onTestFinished(() => {
+          vi.mocked(getBot).mockImplementation(defaultGetBot as typeof getBot);
+          vi.mocked(isP2pForceTopicRoot).mockReturnValue(false);
+        });
       });
 
       function live() {
@@ -8287,7 +8296,7 @@ describe('handleCommand', () => {
         expect(ds.hasHistory).toBe(false);
         const persisted = vi.mocked(sessionStore.createSessionWithOwnedMutation).mock.results[0]?.value.session;
         expect(persisted).toMatchObject({ workingDir: '/work/a', modelPin: old.modelPin, initialUserTurnPending: true });
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', false, { onAdmission: expect.any(Function) });
         expect(requestSessionRestart).not.toHaveBeenCalled();
       });
 
@@ -8339,6 +8348,74 @@ describe('handleCommand', () => {
         expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
       });
 
+      it('reports a true return with rejected admission as a failed start and delivers recovery', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          options?.onAdmission?.('rejected');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('reports a synchronous worker-start exception and delivers recovery', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockImplementationOnce((current) => {
+          current.worker = null;
+          throw new Error('synthetic launch failure');
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('does not claim a deferred start succeeded and reports a later rejection', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        let notify!: (value: WorkerForkAdmission) => void;
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          notify = options!.onAdmission!;
+          notify('deferred');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_deferred'));
+        expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[1] === t('cmd.onlyloops.reset_done'))).toBe(false);
+        notify('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        });
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('rejects another reset while deferred and isolates the old rejection by turn', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        let notify!: (value: WorkerForkAdmission) => void;
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          notify = options!.onAdmission!;
+          notify('deferred');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear', { messageId: 'msg_reset_2' }), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_inflight'));
+        notify('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[4] === 'msg_001'
+            && call[1] === t('cmd.onlyloops.reset_start_failed'))).toBe(true);
+        });
+        expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[4] === 'msg_reset_2'
+          && call[1] === t('cmd.onlyloops.reset_start_failed'))).toBe(false);
+      });
+
       it('does not replace the session when close is refused', async () => {
         const ds = live();
         vi.mocked(closeWorkerPoolSession).mockResolvedValueOnce({ ok: false, error: 'remote_shutdown_fence_in_progress', alreadyClosed: false, retryable: true });
@@ -8346,6 +8423,64 @@ describe('handleCommand', () => {
         expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
         expect(forkWorker).not.toHaveBeenCalled();
         expect(ds.session.cliSessionId).toBe('fl_previous');
+      });
+
+      it.each([
+        { name: '/fork child', forkedFrom: 'parent-session' },
+        { name: 'plain /t topic', forkedFrom: undefined },
+      ])('refuses reset without deleting the $name marker', async ({ forkedFrom }) => {
+        const ds = live();
+        ds.chatType = 'p2p';
+        ds.session.chatType = 'p2p';
+        ds.session.scope = 'thread';
+        ds.session.forkedFrom = forkedFrom;
+        vi.mocked(isP2pForceTopicRoot).mockReturnValue(true);
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(removeP2pForceTopicRoot).not.toHaveBeenCalled();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_unsupported'));
+      });
+
+      it('refuses a p2p fork child even when its marker is already missing', async () => {
+        const ds = live();
+        ds.chatType = 'p2p';
+        ds.session.chatType = 'p2p';
+        ds.session.scope = 'thread';
+        ds.session.forkedFrom = 'parent-session';
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_unsupported'));
+      });
+
+      it('preserves frozen launch identity and title provenance, then queues native rename', async () => {
+        const ds = live();
+        const cliRuntime = {
+          id: 'onlyloops', displayName: 'OnlyLoops', executable: '/old/onlyloops', source: 'legacy-path', update: {},
+        } as const;
+        Object.assign(ds.session, {
+          agentFrozen: true, cliRuntime, cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config',
+          wrapperCli: 'old-wrapper', cliLaunchMode: 'forge-traex', modelBackendVariant: 'max',
+          ownerUnionId: 'on_owner', title: 'Release', titleSource: 'user', titleUpdatedAt: '2026-12-16T00:00:00.000Z',
+          nativeSessionTitle: 'Release', nativeSessionTitleUserDefined: true,
+        });
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(ds.session).toMatchObject({
+          agentFrozen: true, cliRuntime, cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config',
+          wrapperCli: 'old-wrapper', cliLaunchMode: 'forge-traex', modelBackendVariant: 'max',
+          ownerUnionId: 'on_owner', title: 'Release', titleSource: 'user', titleUpdatedAt: '2026-12-16T00:00:00.000Z',
+          nativeSessionTitle: 'Release', nativeSessionTitleUserDefined: true,
+        });
+        expect(ds.session.cliRuntime).not.toBe(cliRuntime);
+        expect(ds.worker!.send).toHaveBeenCalledWith({ type: 'rename_session', title: 'Release' });
+        const actual = await vi.importActual<typeof import('../src/core/worker-pool.js')>('../src/core/worker-pool.js');
+        const resolved = actual.__testOnly_sessionAgentConfig(ds, {
+          cliId: 'onlyloops', cliPathOverride: '/new/onlyloops', cliConfigDir: '/new/config', model: 'auto',
+        });
+        expect(resolved).toMatchObject({ cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config' });
       });
 
       it.each(['/new', '/clear', '/model'])('respects disabled command %s', async cmd => {
