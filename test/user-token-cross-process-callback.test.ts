@@ -15,9 +15,11 @@
  * Run:  pnpm vitest run test/user-token-cross-process-callback.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 
 let tempDir: string;
 
@@ -44,6 +46,8 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(tempDir, { recursive: true, force: true });
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
 });
 
 describe('tryHandleCallbackUrl across module instances', () => {
@@ -67,6 +71,110 @@ describe('tryHandleCallbackUrl across module instances', () => {
     expect(result).not.toBeNull();
     expect(result!.matched).toBe(true);
     expect(result!.ok).toBe(false); // exchange stub failed — matching is the contract
+  });
+
+  it('leaves another app\'s disk-persisted state untouched when expectedAppId differs', async () => {
+    const a = await import('../src/utils/user-token.js');
+    const { state } = a.generateAuthUrl(APP_ID, APP_SECRET, 'feishu');
+
+    // The unrelated daemon has no in-memory pending entry and can only see the
+    // shared file. Its app binding must decide ownership before consumption.
+    vi.resetModules();
+    const b = await import('../src/utils/user-token.js');
+    const exchange = vi.fn(async () => ({ ok: false, status: 500 }));
+    vi.stubGlobal('fetch', exchange as any);
+    const callback = `http://127.0.0.1:9768/callback?code=test_code&state=${state}`;
+    const result = await b.tryHandleCallbackUrl(callback, { expectedAppId: 'cli_unrelated_app' });
+
+    expect(result).toEqual({ matched: false, ok: false, message: 'state belongs to another app' });
+    expect(exchange).not.toHaveBeenCalled();
+    expect(existsSync(join(homedir(), '.botmux', 'data', 'oauth-pending', `${state}.json`))).toBe(true);
+    expect(b.callbackOrigin(callback)).toBe('own');
+  });
+
+  it('refuses an issuer-memory replay after another process consumed the state', async () => {
+    const user = 'ou_cross_process_owner';
+    const a = await import('../src/utils/user-token.js');
+    const authorization = await a.requestAuthorizationCode(APP_ID, APP_SECRET, 'feishu', [], user);
+    const state = authorization.state!;
+
+    // A separate callback process consumes the disk state and fails identity
+    // verification. The issuer still holds its original in-memory pending map.
+    vi.resetModules();
+    const b = await import('../src/utils/user-token.js');
+    let identityFails = true;
+    const exchange = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input : input.url);
+      if (url.pathname.endsWith('/oauth/token')) {
+        return Response.json({
+          access_token: 'cross-process-access', refresh_token: 'cross-process-refresh', token_type: 'Bearer',
+          expires_in: 3600, refresh_token_expires_in: 7200, scope: 'im:message:readonly offline_access',
+        });
+      }
+      if (url.pathname.endsWith('/user_info')) {
+        return identityFails
+          ? Response.json({ code: 500, msg: 'identity unavailable' }, { status: 500 })
+          : Response.json({ code: 0, data: { open_id: user } });
+      }
+      throw new Error(`unexpected fetch: ${url.pathname}`);
+    });
+    vi.stubGlobal('fetch', exchange as any);
+    const callback = `http://127.0.0.1:9768/callback?code=cross-process-code&state=${state}`;
+    const failed = await b.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
+    expect(failed).toMatchObject({ matched: true, ok: false });
+    await expect(authorization.poll()).resolves.toEqual({
+      status: 'failed', error: 'authorization_identity_unverified',
+    });
+
+    // Even if a second valid code arrives, the consumed disk state must win over
+    // the issuer's stale memory. No second exchange or late token write is allowed.
+    identityFails = false;
+    exchange.mockClear();
+    const replay = await a.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
+    expect(replay).toEqual({ matched: false, ok: false, message: 'state not pending for this app' });
+    expect(exchange).not.toHaveBeenCalled();
+    expect(existsSync(join(homedir(), '.botmux', 'data', `user-token-${APP_ID}-${user}.json`))).toBe(false);
+  });
+
+  it('allows only one consumer when another claimant enters at the claim boundary', async () => {
+    const a = await import('../src/utils/user-token.js');
+    const { state } = a.generateAuthUrl(APP_ID, APP_SECRET, 'feishu');
+    vi.resetModules();
+    const b = await import('../src/utils/user-token.js');
+    const callback = `http://127.0.0.1:9768/callback?code=atomic-code&state=${state}`;
+    let tokenExchanges = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input : input.url);
+      if (url.pathname.endsWith('/oauth/token')) {
+        tokenExchanges += 1;
+        return Response.json({
+          access_token: 'atomic-access', refresh_token: 'atomic-refresh', token_type: 'Bearer',
+          expires_in: 3600, refresh_token_expires_in: 7200, scope: 'im:message:readonly offline_access',
+        });
+      }
+      return Response.json({ code: 0, data: { open_id: 'ou_atomic_claimant' } });
+    }) as any);
+
+    let nested: ReturnType<typeof b.tryHandleCallbackUrl> | undefined;
+    let reentered = false;
+    const actualUnlink = fs.unlinkSync;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(path => {
+      // At the first real unlink, the atomic claimant has already moved the
+      // pending file away; a read-then-delete claimant has not. Re-enter here
+      // with a different module instance to make that distinction observable.
+      if (!reentered) {
+        reentered = true;
+        nested = b.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
+      }
+      return actualUnlink(path);
+    });
+    syncBuiltinESMExports();
+    const first = await a.tryHandleCallbackUrl(callback, { expectedAppId: APP_ID });
+    const second = await nested;
+    expect(first?.message).toContain('✅');
+    expect(first).toMatchObject({ matched: true, ok: true });
+    expect(second).toEqual({ matched: false, ok: false, message: 'state not pending for this app' });
+    expect(tokenExchanges).toBe(1);
   });
 
   it('still reports matched:false for a state no instance ever generated', async () => {

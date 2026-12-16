@@ -85,6 +85,7 @@ describe('botmux send for a bot that has a send-cred file', () => {
         cwd: process.cwd(), encoding: 'utf8', timeout: 30_000,
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
           BOTMUX_SESSION_ID: 'sid_cred', BOTMUX_TURN_ID: 'om_turn', BOTMUX_LARK_APP_ID: 'cli_cred', BOTMUX_DAEMON_IPC_PORT: '49501',
+          ...(opts.botsJson === 'missing' ? { BOTMUX_READ_ISOLATION: '1' } : {}),
           ...(opts.snapshot === undefined ? {} : { BOTMUX_HIDE_LOCAL_ADDRESSES: opts.snapshot }) },
       });
       const sent = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))

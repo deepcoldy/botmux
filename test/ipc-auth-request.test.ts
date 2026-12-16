@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -800,6 +800,68 @@ describe('agent authorization', () => {
     } finally {
       syncHostedOAuthApp('cli_test', false);
       rmSync(join(homedir(), '.botmux', 'data', 'user-token-cli_test-ou_sender.json'), { force: true });
+    }
+  });
+
+  it('settles the same auth request and card when callback identity verification fails', async () => {
+    const transport: HostedOAuthTransport = {
+      refresh: vi.fn(), pollDevice: vi.fn(),
+      beginDevice: vi.fn(async () => ({ ok: false, status: 501, body: {
+        error: 'device_flow_unsupported', error_description: 'use authorization_code',
+      } })),
+      exchangeCode: vi.fn(),
+    };
+    syncHostedOAuthApp('cli_test', true);
+    setHostedOAuthTransport('cli_test', transport);
+    vi.mocked(tokens.requestUserAuthorization).mockRestore();
+    const realFetch = globalThis.fetch;
+    let state = '';
+    try {
+      const response = await post();
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      const tracked = sessionAuthRequests.get(body.requestId);
+      expect(tracked?.authorization.flow).toBe('authorization_code');
+      state = tracked!.authorization.state!;
+      vi.mocked(transport.exchangeCode).mockImplementation(async () => ({ ok: true, status: 200, body: {
+        access_token: 'identity-failure-access', refresh_token: 'identity-failure-refresh', token_type: 'Bearer',
+        expires_in: 3600, refresh_token_expires_in: 7200, scope: tracked!.authorization.scopes.join(' '),
+      } }));
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        if (String(input).endsWith('/open-apis/authen/v1/user_info')) {
+          return Response.json({ code: 500, msg: 'injected identity outage' }, { status: 500 });
+        }
+        return realFetch(input, init);
+      });
+      const callback = await tokens.handleCallbackUrlDetailed(
+        `https://m-machine.platform.example/oauth/callback?code=identity-failure&state=${state}`,
+        { expectedAppId: 'cli_test' },
+      );
+      expect(callback?.message).toContain('无法确认是谁完成的授权');
+
+      const settled = await post('auth-status', { requestId: body.requestId });
+      expect(settled.status).toBe(400);
+      expect(await settled.json()).toEqual({
+        ok: false, status: 'failed', error: 'authorization_identity_unverified',
+      });
+      await vi.waitFor(() => expect(sessionAuthRequests.get(body.requestId)?.status).toBe('failed'));
+      await vi.waitFor(() => {
+        const terminalTemplates = vi.mocked(larkClient.updateMessage).mock.calls
+          .map(call => JSON.parse(call[2] as string))
+          .filter(card => JSON.stringify(card).includes(state))
+          .map(card => card.header.template);
+        expect(terminalTemplates).toContain('orange');
+      }, { timeout: 3_000 });
+      const terminalCard = vi.mocked(larkClient.updateMessage).mock.calls
+        .map(call => JSON.parse(call[2] as string))
+        .find(card => card.header.template === 'orange' && JSON.stringify(card).includes(state))!;
+      expect(terminalCard.header.template).toBe('orange');
+      expect(JSON.stringify(terminalCard)).toContain(USER_OAUTH_RESTART_ACTION);
+      expect(existsSync(join(homedir(), '.botmux', 'data', 'user-token-cli_test-ou_sender.json'))).toBe(false);
+    } finally {
+      syncHostedOAuthApp('cli_test', false);
+      rmSync(join(homedir(), '.botmux', 'data', 'user-token-cli_test-ou_sender.json'), { force: true });
+      if (state) rmSync(join(homedir(), '.botmux', 'data', 'oauth-failed', `${state}.json`), { force: true });
     }
   });
 
