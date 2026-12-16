@@ -165,11 +165,18 @@ function assertPinnedDirectory(pin: LinuxPinnedDirectory): void {
  * (`--args 5`) and the network-policy stacked seccomp filter
  * (`--add-seccomp-fd 5`, fed by sandbox-network-runner). The mount launcher
  * must preserve parent fd 5 in both; otherwise the network filter is replaced
- * by /dev/null and bwrap fails with "Can't read seccomp data". */
+ * by /dev/null and bwrap fails with "Can't read seccomp data".
+ *
+ * Only bwrap's own options BEFORE the first `--` are inspected. Everything
+ * after `--` is the CLI argv: a business argument such as `--seccomp 5` must
+ * not make the helper pin an unrelated runtime descriptor (e.g. an eventfd)
+ * into the sandbox. */
 export function pinnedLauncherRequiresFd5(commandArgs: readonly string[]): boolean {
-  return commandArgs.some((arg, index) =>
+  const separator = commandArgs.indexOf('--');
+  const options = separator === -1 ? commandArgs : commandArgs.slice(0, separator);
+  return options.some((arg, index) =>
     (arg === '--args' || arg === '--add-seccomp-fd' || arg === '--seccomp')
-    && commandArgs[index + 1] === '5');
+    && options[index + 1] === '5');
 }
 
 function pinnedLauncherPrefix(opts: LinuxIsolationLaunchOptions | undefined): string[] {

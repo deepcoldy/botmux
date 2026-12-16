@@ -192,6 +192,18 @@ describe.skipIf(!supported)('Linux isolation filter', () => {
     expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '7', '--', 'bwrap'])).toBe(false);
   });
 
+  it('does not let CLI arguments after the -- separator reserve fd 5', () => {
+    // A CLI business argument must never be mistaken for a bwrap option;
+    // otherwise the helper pins an unrelated runtime descriptor (eventfd) on fd 5.
+    const cli = ['/bin/sh', '-c', 'probe', 'sh'];
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--', ...cli, '--seccomp', '5'])).toBe(false);
+    expect(pinnedLauncherRequiresFd5(['--args', '5', '--', ...cli, '--args', '5'])).toBe(true);
+    expect(pinnedLauncherRequiresFd5(['--args', '5', '--', ...cli, '--add-seccomp-fd', '5'])).toBe(true);
+    expect(pinnedLauncherRequiresFd5(['--seccomp', '3', '--', ...cli, '--add-seccomp-fd', '5'])).toBe(false);
+    // The genuine pre-separator role still wins even if the CLI mimics it.
+    expect(pinnedLauncherRequiresFd5(['--add-seccomp-fd', '5', '--', ...cli, '--seccomp', '5'])).toBe(true);
+  });
+
   it('creates the args file with mode 0600 even under a restrictive process umask', () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-isolation-args-file-mode-'));
     const previousUmask = process.umask(0o777);

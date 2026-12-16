@@ -24,9 +24,19 @@ const bwrapUsable = process.platform === 'linux'
 // --ro-bind-fd. On older bwrap the production code intentionally degrades to an
 // ordinary path bind (covered by the dedicated fallback test below).
 const fdPinUsable = bwrapUsable && systemBwrap.bwrapSupportsRoBindFd(hostBwrap());
+const hasBinary = (bin: string) => spawnSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' }).status === 0;
+const helpHas = (bin: string, flags: string[]) => {
+  const r = spawnSync(bin, ['--help'], { encoding: 'utf8', timeout: 5_000 });
+  const help = `${r.stdout ?? ''}\n${r.stderr ?? ''}`;
+  return flags.every(flag => help.includes(flag));
+};
+// Mirror sandboxNetworkLaunch's own capability requirements so the real
+// network test skips on present-but-too-old tooling rather than failing.
 const hasNetworkToolchain = process.platform === 'linux'
-  && ['slirp4netns', 'nft', 'ip', 'unshare'].every(bin =>
-    spawnSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' }).status === 0);
+  && ['slirp4netns', 'nft', 'ip', 'unshare'].every(hasBinary)
+  && helpHas(hostBwrap(), ['--add-seccomp-fd', '--disable-userns'])
+  && helpHas('slirp4netns', ['--disable-host-loopback', '--disable-dns'])
+  && helpHas('unshare', ['--kill-child', '--mount-proc']);
 const d = bwrapUsable ? describe : describe.skip;
 const fdIt = fdPinUsable ? it : it.skip;
 const fdItEach = fdPinUsable ? it.each([false, true]) : it.skip.each([false, true]);
@@ -283,7 +293,10 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
     let stderr = '';
     child.stdout?.on('data', chunk => { stdout += chunk; });
     child.stderr?.on('data', chunk => { stderr += chunk; });
-    const fd5 = child.stdio[5] as unknown as { write: (s: string) => void; end: () => void } | null;
+    child.stdout?.on('error', () => { /* child teardown can reset the pipe */ });
+    child.stderr?.on('error', () => { /* child teardown can reset the pipe */ });
+    const fd5 = child.stdio[5] as unknown as { write: (s: string) => void; end: () => void; on: (...args: unknown[]) => void } | null;
+    fd5?.on('error', () => { /* peer may close first */ });
     fd5?.write(`${marker}\n`);
     fd5?.end();
     let code: number | null = null;
@@ -299,6 +312,45 @@ d('TRAE plugin cache mount identity (real bubblewrap)', () => {
     }
     expect(code, stderr).toBe(0);
     expect(stdout).toBe(marker);
+  }, 20_000);
+
+  // Companion negative: a CLI business option shaped like an fd option AFTER
+  // bwrap's `--` must not make the helper inherit its own fd 5 into the child.
+  // The marker written to the helper's fd 5 pipe must therefore not be read.
+  it('does not forward fd5 when the matching option only occurs after --', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-fd5-neg-')));
+    const dir = join(root, 'plugins');
+    mkdirSync(dir, { recursive: true });
+    const identity = lstatSync(dir, { bigint: true });
+    const helper = join(process.cwd(), 'dist', 'sandbox-mount-launcher.js');
+    const script = 'read -r line <&5; printf "read=[%s]" "$line"';
+    const child = spawn(process.execPath, [
+      helper, dir, identity.dev.toString(), identity.ino.toString(),
+      '/bin/sh', '-c', script, 'sh', '--', '--seccomp', '5',
+    ], { stdio: ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    child.stdout?.on('error', () => { /* child teardown can reset the pipe */ });
+    child.stderr?.on('error', () => { /* child teardown can reset the pipe */ });
+    const fd5 = child.stdio[5] as unknown as { write: (s: string) => void; end: () => void; on: (...args: unknown[]) => void } | null;
+    fd5?.on('error', () => { /* peer may close first */ });
+    fd5?.write('RUNTIME-FD-MARKER\n');
+    fd5?.end();
+    let code: number | null = null;
+    try {
+      code = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } resolve(null); }, 15_000);
+        child.once('error', error => { clearTimeout(timer); reject(error); });
+        child.once('exit', exitCode => { clearTimeout(timer); resolve(exitCode); });
+      });
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(code, stderr).toBe(0);
+    expect(stdout).toBe('read=[]');
   }, 20_000);
 
   // End-to-end descriptor regression for network policy + fd pin. The network
