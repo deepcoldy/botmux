@@ -495,6 +495,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
     return { attemptId, joined: false };
   }),
   isSessionTransferring: vi.fn(() => false),
+  isSessionRestartInFlight: vi.fn(() => false),
+  isSessionEffortChangeInFlight: vi.fn(() => false),
+  updateOnlyLoopsRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
   updateCodexAppEffort: vi.fn(async () => ({ status: 'applied' })),
   updateAtomcodeEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   updateAtomcodeRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
@@ -874,7 +877,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { updateOnlyLoopsRuntimeConfig, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -8241,6 +8244,124 @@ describe('handleCommand', () => {
         scope: 'chat',
         rootMessageId: originalRoot,
       }));
+    });
+
+    describe('OnlyLoops session commands', () => {
+      beforeEach(() => {
+        vi.mocked(getBot).mockImplementation(((id?: string) => ({
+          ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'onlyloops' },
+        })) as typeof getBot);
+        onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as typeof getBot); });
+      });
+
+      function live() {
+        return makeDaemonSession({
+          worker: { killed: false } as DaemonSession['worker'], workerReady: true, cliReady: true,
+          lastScreenStatus: 'idle', workingDir: '/work/a', lastUserPrompt: 'old marker',
+          session: makeSession({ cliId: 'onlyloops', cliSessionId: 'fl_previous', reasoningEffort: 'medium',
+            modelPin: { model: 'group/model-a', source: 'command', setBy: 'ou_sender', setAt: new Date().toISOString() } }),
+        });
+      }
+
+      it.each(['/new', '/clear'])('%s replaces the session on the same anchor without resuming history', async cmd => {
+        const ds = live();
+        const old = ds.session;
+        // Mirror session-store's stale-write protection on the just-created row.
+        vi.mocked(sessionStore.updateSession).mockImplementationOnce((row, opts) => {
+          if (!opts?.modelPinWrite) delete row.modelPin;
+        });
+        const deps = makeDeps(ds);
+        await handleCommand(cmd, ROOT_ID, makeLarkMessage(cmd), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledWith(old.sessionId);
+        expect(ds.session.sessionId).not.toBe(old.sessionId);
+        expect(ds.session).toMatchObject({ cliId: 'onlyloops', rootMessageId: ROOT_ID, workingDir: '/work/a',
+          modelPin: old.modelPin, reasoningEffort: 'medium', initialUserTurnPending: true });
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(old.cliSessionId).toBe('fl_previous');
+        expect(ds.lastUserPrompt).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session, { modelPinWrite: true });
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
+        expect(requestSessionRestart).not.toHaveBeenCalled();
+      });
+
+      it('refuses a busy, malformed or unauthorized reset without tearing down the worker', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        ds.lastScreenStatus = 'working';
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        ds.lastScreenStatus = 'idle';
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear example'), deps, LARK_APP_ID);
+        vi.mocked(canOperate).mockReturnValueOnce(false);
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), deps, LARK_APP_ID);
+        expect(teardownAuthoritativePersistentBackingBeforeClose).not.toHaveBeenCalled();
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+      });
+
+      it('rechecks busy state after waiting for the anchor lock', async () => {
+        const ds = live();
+        vi.mocked(withActiveSessionKeyLock).mockImplementationOnce(async (_sessions, _key, fn) => {
+          ds.lastScreenStatus = 'working';
+          return fn();
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), makeDeps(ds), LARK_APP_ID);
+        expect(withActiveSessionKeyLock).toHaveBeenCalled();
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(teardownAuthoritativePersistentBackingBeforeClose).not.toHaveBeenCalled();
+      });
+
+      it('reports a refused worker start without reattaching the old conversation', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockReturnValueOnce(false);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(ds.session.initialUserTurnPending).toBe(true);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+      });
+
+      it('does not replace the session when close is refused', async () => {
+        const ds = live();
+        vi.mocked(closeWorkerPoolSession).mockResolvedValueOnce({ ok: false, error: 'remote_shutdown_fence_in_progress', alreadyClosed: false, retryable: true });
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), makeDeps(ds), LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+      });
+
+      it.each(['/new', '/clear', '/model'])('respects disabled command %s', async cmd => {
+        const ds = live();
+        const bot = getBot(LARK_APP_ID);
+        vi.mocked(getBot).mockReturnValue({ ...bot, config: { ...bot.config, disabledPassthroughCommands: [cmd] } });
+        await handleCommand(cmd, ROOT_ID, makeLarkMessage(cmd === '/model' ? '/model x' : cmd), makeDeps(ds), LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(writeSessionModelPin).not.toHaveBeenCalled();
+      });
+
+      it('scopes bare /model to this session even when invoked at chat top level', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        deps.invocationContext = 'new-topic';
+        const picker = await import('../src/im/lark/session-model-picker.js');
+        const show = vi.spyOn(picker, 'showSessionModelPicker').mockResolvedValue(undefined);
+        onTestFinished(() => { show.mockRestore(); });
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model'), deps, LARK_APP_ID);
+        expect(show.mock.calls[0]?.[0]).toBe(ds);
+        expect(writeSessionModelPin).not.toHaveBeenCalled();
+      });
+
+      it('switches OnlyLoops via /model and rolls back an unsupported selection', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model group/model-b'), deps, LARK_APP_ID);
+        expect(updateOnlyLoopsRuntimeConfig).toHaveBeenCalledWith(ds);
+        expect(ds.session.modelPin?.model).toBe('group/model-b');
+        vi.mocked(updateOnlyLoopsRuntimeConfig).mockResolvedValueOnce({ status: 'invalid' });
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model unknown'), deps, LARK_APP_ID);
+        expect(ds.session.modelPin?.model).toBe('group/model-b');
+        expect(requestSessionRestart).not.toHaveBeenCalled();
+      });
     });
 
     it('mid-session switch should persist workingDir + larkAppId on the new session', async () => {

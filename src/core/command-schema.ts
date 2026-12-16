@@ -220,6 +220,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   // （与 /modelpin 的 updateQoderConfig 同一条链路）；不登记会被路由器判成
   // unknown_slash 当普通正文注入，handler 里的 qoder 分支永远不可达。
   { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode', 'qodercli', 'onlyloops'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
+  // OnlyLoops ACP has no raw TUI. Other CLIs keep their native slash handling.
+  { name: '/new', aliases: ['/clear'], cliId: 'onlyloops', sessionPolicy: 'existingOnly', help: ['cmd.onlyloops.reset_usage'] },
+  { name: '/model', cliId: 'onlyloops', sessionPolicy: 'existingOnly', help: ['cmd.onlyloops.model_usage'] },
   { name: '/mode', cliId: 'qodercli', sessionPolicy: 'existingOnly', help: ['cmd.mode.qoder_usage'] },
   { name: '/btw', cliId: 'codex-app', permission: 'talk', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.codex_app_btw'] },
   {

@@ -164,6 +164,7 @@ import {
 } from '../services/bot-config-store.js';
 import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
+import { deriveSessionPhase } from './session-phase.js';
 import { buildClosedSessionCardAsync } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
@@ -205,7 +206,7 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -2611,6 +2612,19 @@ export function resetPendingRewindPreviewsForTest(): void {
   pendingRewindPreviews.clear();
 }
 
+// A topic reset replaces a Botmux session, not just the ACP process. Check again
+// inside the anchor lock after building the old session's recovery card.
+function canResetOnlyLoops(ds: DaemonSession): boolean {
+  const phase = deriveSessionPhase(ds);
+  return (phase === 'ready' || phase === 'running' || phase === 'dormant')
+    && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
+    && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+    && !ds.session.dispatchLaunchSpec && !ds.session.headless && !ds.session.assistantOwnerOpenId
+    && !ds.session.principalLane && !isRemoteBackendSession(ds)
+    && !isSessionRestartInFlight(ds) && !isSessionEffortChangeInFlight(ds)
+    && sessionAcceptsDirectCommand(ds);
+}
+
 function canOperateForCommandMessage(larkAppId: string, chatId: string | undefined, message: LarkMessage): boolean {
   // external roster 只能走 bot 专用 operate；真人/卡片 union 即使与外部条目相同，
   // 也只能走通用 canOperate，不能借手填 union 变成 operator。
@@ -3186,6 +3200,20 @@ export async function handleCommand(
   logger.debug(`repo command`, message);
 
   try {
+    const resetOnlyLoops = cmd === '/new' || cmd === '/clear';
+    if (resetOnlyLoops || cmd === '/model') {
+      if (!ds) { await replyNoSession(replyHere, loc); return; }
+      if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId) !== 'onlyloops') return;
+      if (resetOnlyLoops && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+        await replyHere(t('daemon.cmd_allowed_users_only', { cmd }, loc)); return;
+      }
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has(cmd)) {
+        await replyHere(t('daemon.passthrough_disabled_by_bot', { cmd }, loc)); return;
+      }
+      if (message.attachments?.length || (resetOnlyLoops && message.content.trim().toLowerCase() !== cmd)) {
+        await replyHere(t(resetOnlyLoops ? 'cmd.onlyloops.reset_usage' : 'cmd.onlyloops.model_usage', undefined, loc)); return;
+      }
+    }
     switch (cmd) {
       case '/tag': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
@@ -3240,12 +3268,18 @@ export async function handleCommand(
         }, loc));
         break;
       }
+      case '/model':
       case '/modelpin': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
         if (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
           await sessionReply(rootId, t('daemon.cmd_allowed_users_only', { cmd }, loc)); break;
         }
         const args = message.content.trim().split(/\s+/).slice(1);
+        if (!args.length && cmd === '/model') {
+          // Unlike top-level /models, this picker must never edit the bot default.
+          await showSessionModelPicker(ds, rootId, message.senderId, message.senderUnionId, sessionReply, loc);
+          break;
+        }
         if (!args.length) {
           await sessionReply(rootId, modelPinText(resolveSessionModelPinView(ds, getBot(ds.larkAppId).config)) ?? '未固定，跟随既有模型解析规则'); break;
         }
@@ -5053,7 +5087,13 @@ export async function handleCommand(
         logger.info(`[${logTag}] Session renamed by /rename: ${updated.title} (agentSync=${agentSync.status})`);
         break;
       }
+      case '/new':
+      case '/clear':
       case '/repo': {
+        // Reuse the same-anchor replacement transaction, never /restart (which resumes history).
+        if (resetOnlyLoops && (!ds || !canResetOnlyLoops(ds))) {
+          await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc)); break;
+        }
         // 个人助理模式：同 /cd，目录固定在 owner 的 work/。
         if (ds?.session.assistantOwnerOpenId) {
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
@@ -5070,7 +5110,7 @@ export async function handleCommand(
           logger.warn(`[${logTag}] Repo switch refused: remote session requires explicit close before replacement`);
           break;
         }
-        const repoArg = message.content.replace(/^\/repo\s*/, '').trim();
+        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/, '').trim();
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -5344,7 +5384,7 @@ export async function handleCommand(
             // teardown before claiming the card or mutating any state so a
             // refusal leaves the current session fully retryable.
             try {
-              teardownAuthoritativePersistentBackingBeforeClose(ds!);
+              if (!resetOnlyLoops) teardownAuthoritativePersistentBackingBeforeClose(ds!);
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] Repo switch refused because backing teardown was not proven: ${reason}`);
@@ -5385,6 +5425,13 @@ export async function handleCommand(
                   return { ok: false as const, error: 'dispatch_pending' as const };
                 }
                 const closedCard = await buildClosedSessionCardAsync(current, loc);
+                if (resetOnlyLoops) {
+                  if (current.session.sessionId !== targetSessionId || activeSessions.get(key) !== current
+                    || !canResetOnlyLoops(current) || !canOperateForCommandMessage(current.larkAppId, current.chatId, message)) {
+                    return { ok: false as const, error: 'session_replaced' as const };
+                  }
+                  teardownAuthoritativePersistentBackingBeforeClose(current);
+                }
                 const oldSession = current.session;
                 const closeResult = await closeWorkerPoolSession(targetSessionId);
                 // A refused close (remote cancellation unproven) leaves the row
@@ -5424,6 +5471,14 @@ export async function handleCommand(
                   current.scope,
                   { source: 'ordinary-feishu' },
                 );
+                if (resetOnlyLoops) {
+                  session.cliId = 'onlyloops';
+                  session.model = oldSession.model;
+                  session.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
+                  session.groupDefaultModels = oldSession.groupDefaultModels;
+                  session.modelPin = oldSession.modelPin && { ...oldSession.modelPin };
+                  session.reasoningEffort = oldSession.reasoningEffort;
+                }
                 current.session = session;
                 current.lastUserPrompt = undefined;
                 current.lastCliInput = undefined;
@@ -5445,20 +5500,25 @@ export async function handleCommand(
                 current.streamCardPending = undefined;
                 current.streamCardPendingTurnId = undefined;
                 rehomeReplyTargetState(current);
-                sessionStore.updateSession(session);
+                // Ordinary updates preserve the new row's (empty) durable pin, even
+                // when the in-memory copy has one. Carry the old explicit choice once.
+                if (resetOnlyLoops && session.modelPin) sessionStore.updateSession(session, { modelPinWrite: true });
+                else sessionStore.updateSession(session);
                 current.hasHistory = false;
                 activeSessions.set(key, current);
-                forkWorker(current, '', false);
+                const started = forkWorker(current, '', false) !== false;
                 // Brand-new CLI in a brand-new session record: it has never
                 // seen the botmux opening context either, so the next real
                 // business message is its new-topic first turn (same invariant
                 // as the pending path).
                 markInitialUserTurnPending(current);
-                return { ok: true as const, current, closedCard, cardToWithdraw };
+                return { ok: true as const, current, closedCard, cardToWithdraw, started };
               });
             });
             if (!switched.ok) {
-              if (switched.error === 'dispatch_pending') {
+              if (resetOnlyLoops) {
+                await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc));
+              } else if (switched.error === 'dispatch_pending') {
                 await sessionReply(
                   rootId,
                   '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
@@ -5499,7 +5559,9 @@ export async function handleCommand(
               () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
               deps.invocationReplyTarget,
             );
-            await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            await sessionReply(rootId, resetOnlyLoops
+              ? t(switched.started ? 'cmd.onlyloops.reset_done' : 'cmd.onlyloops.reset_start_failed', undefined, loc)
+              : scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
             if (switched.cardToWithdraw) {
               try { await deleteMessage(switched.current.larkAppId, switched.cardToWithdraw); }
               catch { /* best-effort */ }
@@ -5512,6 +5574,11 @@ export async function handleCommand(
           logger.info(`[${logTag}] Repo selected via ${how}: ${selectedPath}`);
           return true;
         };
+
+        if (resetOnlyLoops && ds) {
+          await commitRepoSelection(ds.workingDir ?? ds.session.workingDir ?? getSessionWorkingDir(ds), 'OnlyLoops', cmd);
+          break;
+        }
 
         // `/repo wt <N|name|path> [branch]` → create a worktree off the repo's
         // remote default branch and open THAT as the session repo. Without a
@@ -9576,7 +9643,7 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : helpCliId === 'onlyloops' ? [t('cmd.effort.onlyloops_usage', undefined, loc)]
+            : helpCliId === 'onlyloops' ? [t('cmd.onlyloops.reset_usage', undefined, loc), t('cmd.onlyloops.model_usage', undefined, loc), t('cmd.effort.onlyloops_usage', undefined, loc)]
             : helpCliId === 'qodercli'
               ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
               : helpCliId === 'codex-app'
