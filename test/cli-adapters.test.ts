@@ -5424,12 +5424,11 @@ describe('traex/coco sandbox authPaths', () => {
     else process.env.TRAE_HOME = previousTraeHome;
   });
 
-  it('traex keeps ~/.trae/cli real (RW SQLite state) and exposes migration markers READ-ONLY (not the whole ~/.trae)', () => {
+  it('traex keeps ~/.trae/cli real (RW SQLite state) and exposes its plugin cache + migration markers READ-ONLY (not the whole ~/.trae)', () => {
     // authPaths (readWrite) stays scoped to cli/ — widening to the whole ~/.trae
     // would give a chat-driven sandbox RW to sibling hooks/plugins/skills/config
-    // that other bots execute. The first-run "Legacy TRAE CLI data detected"
-    // migration prompt (which wedges goal-mode's human-less PTY) is instead
-    // silenced by exposing the done-markers READ-ONLY via sandboxReadonlyPaths.
+    // that other bots execute. Traex 0.210+ reads the plugin cache at startup;
+    // it and the first-run migration done-markers use the READ-ONLY channel.
     const adapter = createTraexAdapter('/bin/traex');
     expect(adapter.authPaths).toEqual([home('cli')]);
     expect(adapter.mcpGateway).toEqual({
@@ -5438,6 +5437,7 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
+      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
@@ -5453,10 +5453,10 @@ describe('traex/coco sandbox authPaths', () => {
     expect(acp.mcpGateway).toEqual(terminal.mcpGateway);
   });
 
-  it('coco keeps ~/.trae/cli + ~/.cache/coco real (RW) and exposes the same migration markers READ-ONLY', () => {
-    // Coco runs the same traecli binary as traex → same migration prompt; markers
-    // exposed read-only, authPaths NOT widened past cli/ (+ the coco cache the
-    // transcript bridge reads).
+  it('coco keeps ~/.trae/cli + ~/.cache/coco real (RW) and exposes the same plugin cache + migration markers READ-ONLY', () => {
+    // Coco runs the same traecli binary as traex → same plugin-cache startup
+    // read and migration prompt. Its authPaths stay scoped to cli/ plus the
+    // ~/.cache/coco transcript bridge surface.
     const adapter = createCocoAdapter('/bin/coco');
     expect(adapter.authPaths).toEqual([home('cli'), '~/.cache/coco']);
     expect(adapter.mcpGateway).toEqual({
@@ -5465,6 +5465,7 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
+      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
@@ -5477,16 +5478,49 @@ describe('traex/coco sandbox authPaths', () => {
     const custom = '/srv/bot-a/trae';
     const adapter = create();
     // Read-only binds come from the child's env (the worker passes the per-bot
-    // env); the worker's own process.env still has no TRAE_HOME here.
+    // env); the worker's own process.env still has no TRAE_HOME here. Only the
+    // custom plugin cache is exposed; the default root is not widened with it.
     expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: custom })).toEqual([
       join(custom, 'traecli.toml'),
+      join(custom, 'plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
       join(custom, '.coco-rollouts-migrated'),
       join(custom, '.coco-migrated'),
     ]);
+    // The plugin cache never becomes a writable authPath or writable file.
+    expect(adapter.sandboxWritableFiles?.({ TRAE_HOME: custom })).toEqual([join(custom, 'installation_id')]);
     // The RW state dir follows the TRAE_HOME the worker pins for the spawn.
     process.env.TRAE_HOME = custom;
     expect(adapter.authPaths).toEqual(expectedAuth(custom));
+  });
+
+  it.each([
+    ['traex', () => createTraexAdapter('/bin/traex')],
+    ['coco', () => createCocoAdapter('/bin/coco')],
+  ])('%s refuses plugin-cache symlinks before realpath can widen the read-only grant', (_id, create) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-link-')));
+    const traeHome = join(root, 'trae');
+    const plugins = join(traeHome, 'plugins');
+    const external = join(root, 'private');
+    mkdirSync(join(traeHome, 'hooks'), { recursive: true });
+    mkdirSync(join(traeHome, 'skills'), { recursive: true });
+    mkdirSync(external);
+    const adapter = create();
+    try {
+      for (const target of ['.', 'hooks', 'skills', external, 'missing-target']) {
+        symlinkSync(target, plugins, 'dir');
+        expect(
+          () => adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome }),
+          `target=${target}`,
+        ).toThrow(/expected a real directory/);
+        rmSync(plugins);
+      }
+      // A real directory remains the supported cold-start layout.
+      mkdirSync(plugins);
+      expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome })).toContain(plugins);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

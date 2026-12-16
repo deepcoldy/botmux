@@ -7,7 +7,7 @@ import { wrapBracketedPaste } from './tui-input.js';
 import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.js';
 import { cocoCacheRoot } from '../../services/coco-paths.js';
 import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
-import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
+import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath, traeSandboxPluginsPath } from '../../services/traex-paths.js';
 import { createTraexHistoryDeltaCursor } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
@@ -161,8 +161,10 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     // The Trae half follows TRAE_HOME (resolved at read time, like traex);
     // ~/.cache/coco is CoCo's own fixed location.
     get authPaths(): string[] { return [traeCliStatePath(), '~/.cache/coco']; },
-    // CoCo reads the same Gateway entry without widening shared config writes.
-    sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    // CoCo runs the same traecli binary and reads the same Gateway entry and
+    // 0.210+ plugin cache. Expose both plus migration markers READ-ONLY; never
+    // widen shared plugins/hooks/skills through authPaths or writable files.
+    sandboxReadonlyPaths: env => [traeConfigPath(env), traeSandboxPluginsPath(env), ...traeMigrationDoneMarkers(env)],
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.
