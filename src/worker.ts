@@ -683,7 +683,7 @@ import type { AskQuestion, AskResult } from './core/ask-types.js';
 import { traexQuestionFlowVisible, traexPendingAsyncQuestionCount, traexPendingAsyncQuestionVisible, parseTraexQuestionPage, traexQuestionSignature, traexQuestionState, type TraexQuestionPage } from './utils/traex-question-page.js';
 import { antigravityBlockingPageTail } from './utils/antigravity-blocking-page.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid, resolveCocoSpawnTranscript } from './services/coco-transcript.js';
-import { doubaoTrajectoryPathForSession, doubaoLiveUser, DoubaoTurnTools, stripDoubaoExportToolStatus } from './services/doubao-transcript.js';
+import { doubaoTrajectoryPathForSession, doubaoLiveUser, DoubaoTurnTools, stripDoubaoExportToolStatus, type DoubaoBridgeDrainState } from './services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession, type DoubaoRecoveryView } from './services/doubao-export-recovery.js';
 import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath, restoreFilteredHermesUserEvents } from './services/hermes-transcript.js';
 import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
@@ -25058,8 +25058,10 @@ function currentDoubaoExportRecoveryView(): DoubaoRecoveryView | undefined {
   } catch { /* Capture failure leaves recovery ineligible and the legacy watchdog active. */ }
   const idle = backendScreenEvidenceIsAuthoritativeForMutation()
     && adapter.screenShowsNoPendingInput?.(screen) === true;
+  const drain = structuredBridgeDriverState as DoubaoBridgeDrainState | undefined;
   return {
     path, sessionId: nativeId,
+    exportOnlyOffset: drain?.exportOnly && replyDeliveryMode() === 'transcript' ? drain.trajectoryOffset : undefined,
     generation: `${cliSpawnGeneration}:${cliInterruptGeneration}:${webTerminalInputGeneration}`,
     quietKey: JSON.stringify([lastStructuredBridgeActivityAtMs, ptyOutputGeneration.snapshot()]),
     idle, legacyTimeout: replyDeliveryMode() === 'transcript' || zeroPromptTerminalSync(),
@@ -25078,9 +25080,9 @@ const doubaoExportRecovery = new DoubaoExportRecovery({
     throw error;
   }),
   commitMode: path => commitDoubaoExportMode(config.session.dataDir, path),
-  // Status lines are removed before the answer reaches the shared settlement.
-  settle: (turn, answer) => settleDoubaoExportTurn(turn, answer === undefined
-    ? undefined : stripDoubaoExportToolStatus(answer, doubaoTurnTools.count(turn))),
+  // Only export adds status paragraphs. Keep a native answer verbatim.
+  settle: (turn, answer, source) => settleDoubaoExportTurn(turn, answer === undefined || source === 'trajectory'
+    ? answer : stripDoubaoExportToolStatus(answer, doubaoTurnTools.count(turn))),
   expire: expireDoubaoExportTurn,
 });
 
@@ -28336,8 +28338,9 @@ function transmitMissingFinalNotice(record: PendingMissingFinalNotice): void {
   }
 }
 
-function notifyMissingFinalTurn(turnId: string, silent = false): void {
-  const message = silent ? '' : t('worker.structured_final_not_collected', { cliName: cliName() });
+function notifyMissingFinalTurn(turnId: string, silent = false, doubaoExportOnly = false): void {
+  const message = silent ? '' : doubaoExportOnly ? t('worker.doubao_export_only_not_collected')
+    : t('worker.structured_final_not_collected', { cliName: cliName() });
   const path = codexAdoptJournalPath() ?? structuredBridgeJournalPath();
   if (!path || !sessionId || !lastInitConfig?.larkAppId) throw new Error('missing-final notice journal unavailable');
   const noticeId = createHash('sha256').update(JSON.stringify([
@@ -28568,7 +28571,8 @@ function maybeSettleMissingStructuredFinal(expectedDoubaoTurn?: Pick<CodexPendin
     try {
       // Stage + IPC happen before the in-memory drop for BOTH warning and silent
       // retirement. A stage failure retains the owner; IPC failures retry on disk.
-      notifyMissingFinalTurn(turn.turnId, retireSilently);
+      const exportOnly = doubaoRecovery && (structuredBridgeDriverState as DoubaoBridgeDrainState | undefined)?.exportOnly === true;
+      notifyMissingFinalTurn(turn.turnId, retireSilently, exportOnly);
     } catch (error) {
       log(`Missing-final notice staging failed; keeping the owner: ${error instanceof Error ? error.message : String(error)}`);
       structuredMissingFinalWatchdog?.observe(undefined);
