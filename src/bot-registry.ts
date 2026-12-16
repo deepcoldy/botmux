@@ -2564,6 +2564,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * are unaffected.
    */
   showUsageQuota?: boolean;
+  /** Short timing, bare mentions and no routine completion suffix. */
+  replyFooterCompact?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
   /** Show the platform Console link beside the brand signature in reply footers. Default on; display only. */

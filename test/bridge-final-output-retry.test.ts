@@ -570,6 +570,48 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(ds.lastBridgeEmittedUuid).toBeUndefined();
   });
 
+  it('binds the effort menu to the delivered final even before the Codex App dispatch settles', async () => {
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_reply', nonce: expect.any(String) });
+    expect(sessionReply.mock.calls[0][1]).toContain(ds.replyEffortTarget!.nonce);
+  });
+
+  it('keeps signed recovered timing beside the footer selector only for the matching dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    const turnId = 'om_request';
+    ds.session.codexAppDispatchLedger = [{ turnId, state: 'prepared', dispatchId: 'exact', enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    for (const dispatchId of ['exact', 'different']) {
+      deliver(ds, { ...finalOutputMsg(), turnId, executionStartedAtMs: 4900,
+        codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId, completedAtMs: 139300 } }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    const card = sessionReply.mock.calls[0][1];
+    expect(card).toContain('reply_effort_nonce');
+    expect(card).toContain('等待 3.9 秒');
+    expect(card).toContain('执行耗时 2 分 14.4 秒');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('执行耗时');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('等待 3.9 秒');
+  });
+
   it('expands LinkRefs before markdown card rendering and keeps the worker IPC immutable', async () => {
     const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
     const clearPendingDraft = vi.fn();

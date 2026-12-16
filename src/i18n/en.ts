@@ -2160,6 +2160,8 @@ export const messages: Record<string, string> = {
   'card.action.stop_sent': '⏹ Stop signal sent (^C), session kept alive',
   'card.action.stop_unsupported': '⚠️ Card stop is not supported for this CLI mode (experimental RPC input). Use /close to end the session.',
   'card.action.stop_no_worker': '⚠️ CLI is not running; nothing to stop',
+  'card.effort.restart_pending': 'Restart pending',
+  'card.effort.app_updating': 'Confirming reasoning effort with Codex App.',
   'card.effort.select': 'Reasoning effort',
   'card.effort.low': 'Low',
   'card.effort.medium': 'Medium',

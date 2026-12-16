@@ -221,6 +221,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
     const c = getBot(larkAppId).config;
     return {
       ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, c[key] !== false])),
+      replyFooterCompact: c.replyFooterCompact === true,
       showReplyTiming: c.showReplyTiming === true,
       usageDisplay: normalizeUsageDisplay(c),
       showUsageQuota: c.showUsageQuota !== false,
@@ -288,6 +289,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
   } catch {
     return {
       ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, true])),
+      replyFooterCompact: false,
       showReplyTiming: false,
       usageDisplay: DEFAULT_USAGE_DISPLAY,
       showUsageQuota: true,
@@ -459,6 +461,7 @@ async function updateBotCardPrefsInternal(
       entry.disableStreamingCard = true;
     }
     for (const key of REPLY_FOOTER_KEYS) applyDefaultTrue(entry, key, patch[key]);
+    apply(entry, 'replyFooterCompact', patch.replyFooterCompact);
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -662,6 +665,7 @@ async function updateBotCardPrefsInternal(
   for (const key of REPLY_FOOTER_KEYS) {
     if (patch[key] !== undefined) bot.config[key] = patch[key] === false ? false : undefined;
   }
+  if (patch.replyFooterCompact !== undefined) bot.config.replyFooterCompact = patch.replyFooterCompact || undefined;
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
     // Store only a non-default mode; 'streaming' (default) clears the key.

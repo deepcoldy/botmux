@@ -3947,6 +3947,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(requests.filter(request => request.method === 'thread/start')).toHaveLength(1);
       expect(requests.filter(request => request.method === 'turn/start')).toEqual([]);
       expect(control.markers).toContainEqual({ kind: 'thread', payload: { threadId: 'thread-fake' } });
+      expect(control.markers).toContainEqual({ kind: 'runtime', payload: { threadId: 'thread-fake', model: 'gpt-6-astra' } });
     } finally {
       await stopChild(harness.child);
       await control.close();

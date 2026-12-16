@@ -470,6 +470,7 @@ import {
   TRAEX_AUTO_MODEL_MIN_PREFLIGHT_TIMEOUT_MS,
   type TraexAutoModelConfig,
 } from '../services/traex-auto-model.js';
+import { codexAppCardRuntime } from './codex-app-card-runtime.js';
 import { withCardRuntimeIdentity, resolveStaleWindowLaunchModel } from './card-runtime-identity.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { applyClaudeEffortObservation } from './claude-effort-observation.js';
@@ -572,7 +573,7 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * caller (not only topic-effort). Consumed on any correlated receipt and in
  * the synchronous start-failure catch.
  */
-const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean }>();
+const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean; agyEffort?: Session['reasoningEffort'] | null }>();
 const pendingRestartTraeHome = new Map<string, {
   worker: ChildProcess;
   workerGeneration: number | undefined;
@@ -1152,7 +1153,7 @@ export function getDaemonReplyCardUsageSnapshot(
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
-  return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, showUsage
+  return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), showUsage
     ? getDaemonSessionUsageSnapshot(ds, effectiveCliId)
     : { context: null, tokens: null }, effectiveCliId));
 }
@@ -1163,7 +1164,7 @@ export function getDaemonReplyCardRenderSnapshot(
   options: {
     turnId?: string;
     dispatchAttempt?: number;
-    finalTiming?: { durationMs?: number; executionStartedAtMs?: number };
+    finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
     replyReasoningEffort?: string;
   } = {},
@@ -1176,7 +1177,7 @@ export function getDaemonReplyCardRenderSnapshot(
     : observation?.workerGeneration === ds.workerGeneration ? observation?.startedAtMs : undefined;
   const timing = cfg.showReplyTiming === true ? measureReplyTiming({
     startedAtMs,
-    receivedAtMs: options.dispatchAttempt === undefined && options.turnId ? ds.turnReceivedAtMs?.get(options.turnId) : undefined,
+    receivedAtMs: options.dispatchAttempt === undefined && options.turnId ? ds.turnReceivedAtMs?.get(options.turnId) ?? options.finalTiming?.enqueuedAt : undefined,
     durationMs: options.finalTiming?.durationMs, completed: options.finalTiming !== undefined, nowMs: Date.now(),
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
@@ -1266,7 +1267,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     codexTurnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
   });
   return {
-    ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, snapshot, effectiveCliId)),
+    ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), snapshot, effectiveCliId)),
     ...(modelFallback ? { modelFallback } : {}),
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
@@ -3927,7 +3928,8 @@ async function patchTurnTerminalCarrier(
   const cardJson = messageCardContent(detail, ds.chatId);
   if (!cardJson) return 'unpatchable';
   const locale = localeForBot(ds.larkAppId);
-  const existing = buildTurnTerminalFooterPatch(cardJson, kind, locale);
+  const compact = getBot(ds.larkAppId).config.replyFooterCompact;
+  const existing = buildTurnTerminalFooterPatch(cardJson, kind, locale, compact ? { compact } : undefined);
   if (!existing) return nextStepPlacement(cardJson) ? 'no_footer' : 'unpatchable';
   if (existing.alreadyApplied) return 'patched';
   const cardId = await resolveCardKitId(ds.larkAppId, messageId);
@@ -12571,7 +12573,8 @@ export function latestPinEffortForRespawn(
     }
     if (!ds.session.modelPin && !ds.modelPinCleared && !((claude || qoder) && fallback)
       && !(qoder && ds.session.qoderEffortIntent) && !antigravityEffortRejected
-      && !reassertClearedAntigravityEffort) return {};
+      && !reassertClearedAntigravityEffort
+      && !((ds.session.cliId ?? cfg.cliId) === 'antigravity' && fallback && fallback !== ds.initConfig?.reasoningEffort)) return {};
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
     return {
       reasoningEffort: qoderEffort ? null : effort ?? null,
@@ -13270,7 +13273,10 @@ export function requestSessionRestart(
         if (opts.topicEffort) topicEffortRestartReadiness.set(ds.session.sessionId, { attemptId, worker: ds.worker, workerGeneration: ds.workerGeneration, workerReady: !!ds.workerReady, cliReady: !!ds.cliReady, requested: opts.topicEffort });
         // Snapshot the real pre-restart readiness for the untouched-receipt
         // rollback path (R19 P2-2), keyed by the coordinator attempt id.
-        untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady });
+        untouchedRestartReadiness.set(attemptId, {
+          workerReady: !!ds.workerReady, cliReady: !!ds.cliReady,
+          agyEffort: ds.session.cliId === 'antigravity' ? pinEffort.reasoningEffort : undefined,
+        });
         ds.workerReady = false;
         // Do not infer the replacement's adapter from either the old init
         // snapshot or the live bot config. Until this exact attempt succeeds,
@@ -16213,12 +16219,19 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
   const preferenceEdit = config.terminalEffortWriteback ? { atMs: Date.now(), source: 'explicit' as const } : undefined;
   const claude = !topic && sessionUsesClaudeCode(ds);
   const matched = !!beforePin && (claude ? beforePin.model === model : samePinModel(beforePin.model, model));
-  if (matched || claude) {
+  const agy = ds.session.cliId === 'antigravity';
+  if (matched || claude || agy) {
     // Compare inside the write transaction. A stale callback must not replace
     // a newer effort choice or write back an unrelated, older session field.
     const { rows, result: updated } = sessionStore.mutateOwnedSessionsAtomically([ds.session.sessionId], fresh => {
       const row = fresh.get(ds.session.sessionId)!;
       if (JSON.stringify(row.modelPin) !== JSON.stringify(beforePin)) throw new Error('model_pin_changed');
+      if (agy && (row.status !== 'active' || row.cliId !== ds.session.cliId || row.workerGeneration !== ds.session.workerGeneration
+        || row.cliSessionId !== ds.session.cliSessionId || row.reasoningEffort !== beforeEffort
+        || JSON.stringify(row.cliLaunchSnapshot) !== JSON.stringify(snapshot)
+        || resolveSessionLaunchModel({ ...ds, session: row }, getBot(ds.larkAppId).config) !== model)) {
+        throw new Error('session_effort_changed');
+      }
       if (claude) {
         if (!sameClaudeSettingsTarget(ds, row) || row.reasoningEffort !== beforeEffort
           || JSON.stringify(row.terminalEffortPreferenceEdit) !== JSON.stringify(beforePreferenceEdit)
@@ -16239,7 +16252,7 @@ function persistEffortSelection(ds: DaemonSession, effort: NonNullable<Session['
         if (row.cliLaunchSnapshot) row.cliLaunchSnapshot.reasoningEffort = effort;
       }
       return true;
-    }, { ...(matched ? { modelPinWrite: true as const } : {}), nonblocking: claude });
+    }, { ...(matched ? { modelPinWrite: true as const } : {}), nonblocking: claude || agy });
     Object.assign(ds.session, rows.get(ds.session.sessionId)!);
     if (!updated) return;
   } else {
@@ -16474,6 +16487,31 @@ export function sessionReasoningControl(ds: DaemonSession): CardUsageSnapshot['r
   }
   const wrapper = cfg.wrapperCli?.trim();
   const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId;
+  if (isCodexAppCliId(cliId) || cliId === 'antigravity') {
+    if (wrapper || ds.session.wrapperCli || ds.session.cliLaunchSnapshot?.wrapperCli
+      || (ds.initConfig?.cliId && ds.initConfig.cliId !== cliId)
+      || isSharedAdoptSession(ds) || isRemoteBackendSession(ds) || ds.session.headless
+      || ds.session.dispatchLaunchSpec || ds.initConfig?.workflowNodeSession
+      || isWorkflowNodeSessionMarker(ds.session.workflowNode) || ds.session.status !== 'active'
+      || !ds.worker || ds.worker.killed || ds.session.suspendedColdResume) return undefined;
+    const runtime = codexAppCardRuntime(ds, cliId);
+    const active = runtime.activeReasoningEffort ?? ds.initConfig?.reasoningEffort;
+    let model = currentEffortModel(runtime);
+    let selected: string | undefined = active ?? ds.session.reasoningEffort;
+    const confirmed = ds.codexAppEffortConfirmed;
+    if (isCodexAppCliId(cliId) && confirmed && confirmed.workerGeneration === ds.workerGeneration
+      && confirmed.nativeId === ds.session.cliSessionId && confirmed.model === model) selected = confirmed.effort;
+    if (cliId === 'antigravity') {
+      const bot = getBot(ds.larkAppId).config;
+      if (antigravityTransport(bot.env) !== 'terminal') return undefined;
+      model = resolveSessionLaunchModel(ds, bot);
+      selected = resolveSessionLaunchEffort(ds, bot, model, ds.session.reasoningEffort) ?? active;
+    }
+    const choices = reasoningEffortsForCliModel(cliId, model);
+    if (!choices.length) return undefined;
+    return { inline: { cli: cliId, model: model ?? '' }, choices, selected,
+      pending: cliId === 'antigravity' && !!selected && selected !== active };
+  }
   if (cliId === 'onlyloops') {
     // ACP controls are scoped to this worker. No terminal menu or rollout file is involved.
     if (wrapper || ds.session.wrapperCli || ds.session.cliLaunchSnapshot?.wrapperCli
@@ -16873,6 +16911,13 @@ export function setSessionReasoningEffort(ds: DaemonSession, effort: unknown, ac
     || hasProtectedSessionMutationOwnership(ds) || ds.pendingRawInput || ds.pendingFollowUpInput
     || [...pendingOrdinaryImDeliveries.values()].some(delivery => delivery.ds === ds)) return 'busy';
   const live = ds.worker && !ds.worker.killed;
+  if (isCodexAppCliId(control.inline?.cli)) return 'unsupported'; // Native receipt required.
+  if (control.inline?.cli === 'antigravity') {
+    if (!live || !ds.workerReady) return 'busy';
+    // Save only. Never type into a busy terminal or restart a running turn.
+    persistEffortSelection(ds, selected, control.inline.model || undefined, actor);
+    return 'saved';
+  }
   if (live && (ds.lastScreenStatus !== 'idle' || !ds.workerReady)) return 'busy';
   if (!live && !ds.session.suspendedColdResume) return 'busy';
   if (live && control.onlyloops) return 'unsupported'; // Live selections require an ACP receipt.
@@ -21851,7 +21896,7 @@ export function updateCodexAppEffort(
   const stamp = effortSelectionStamp(ds);
   const generation = ds.workerGeneration;
   const nativeId = ds.session.cliSessionId;
-  const selectedModel = currentEffortModel(ds);
+  const selectedModel = currentEffortModel(codexAppCardRuntime(ds, 'codex-app'));
   pendingCodexAppEffort.add(ds);
   const requestId = randomUUID();
   return new Promise(resolve => {
@@ -21873,6 +21918,9 @@ export function updateCodexAppEffort(
         try { persistEffortSelection(ds, effort as NonNullable<Session['reasoningEffort']>, selectedModel, actor); }
         catch { return finish({ status: 'error' }); }
         if (ds.initConfig) ds.initConfig.reasoningEffort = effort as NonNullable<Session['reasoningEffort']>;
+      }
+      if (msg.status === 'applied' || msg.status === 'future_only') {
+        ds.codexAppEffortConfirmed = { effort, workerGeneration: generation, nativeId, model: selectedModel };
       }
       finish(msg);
     };
@@ -35772,6 +35820,9 @@ function setupWorkerHandlers(
         // this general snapshot covers the ordinary /restart path. Consume
         // the entry on every correlated receipt.
         const priorRestartReadiness = untouchedRestartReadiness.get(msg.attemptId);
+        if (restartSettled && msg.status === 'succeeded' && priorRestartReadiness?.agyEffort !== undefined && ds.initConfig) {
+          ds.initConfig.reasoningEffort = priorRestartReadiness.agyEffort ?? undefined;
+        }
         if (restartSettled && msg.untouched) {
           if (priorRestartReadiness) {
             ds.workerReady = priorRestartReadiness.workerReady;
@@ -36098,6 +36149,13 @@ function setupWorkerHandlers(
         }
         const model = msg.model?.trim() || undefined;
         const reasoningEffort = msg.reasoningEffort?.trim() || undefined;
+        // A future-only receipt bridges the gap until the runner reports
+        // the change. Never let it shadow a later manual switch on this thread.
+        const confirmed = ds.codexAppEffortConfirmed;
+        if (confirmed && !msg.seeded && (
+          (model && model !== confirmed.model)
+          || (reasoningEffort && (reasoningEffort === confirmed.effort || reasoningEffort !== ds.activeReasoningEffort))
+        )) ds.codexAppEffortConfirmed = undefined;
         const variant = msg.modelBackendVariant;
         const runtimeMode = effectiveCliId === 'qodercli' && ds.session.cliSessionId && msg.mode !== undefined
           ? sanitizeQoderRuntimeMode(msg.mode)
@@ -45510,9 +45568,24 @@ function deliverFinalOutput(
         && (feedbackPolicy.audience !== 'requester' || feedbackRequesterSubjectId)
         ? { policy: feedbackPolicy }
         : undefined;
+      // Match only the prepared dispatch being delivered. Its enqueue time
+      // survives daemon restart, unlike the in-memory admission timestamp.
+      const native = msg.codexAppSettlement;
+      const prepared = native && ds.session.codexAppDispatchLedger?.find(entry =>
+        entry.state === 'prepared' && entry.dispatchId === native.dispatchId
+        && entry.turnId === msg.turnId && entry.dispatchAttempt === msg.dispatchAttempt);
+      const start = msg.executionStartedAtMs;
+      const end = native?.completedAtMs;
+      const recoveredDuration = prepared && start !== undefined && start > 0
+        && end !== undefined && end >= start && end <= Date.now()
+        && (prepared.enqueuedAt === undefined || prepared.enqueuedAt <= start)
+        ? end - start : undefined;
       renderSnapshot ??= getDaemonReplyCardRenderSnapshot(ds, {
         turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
-        finalTiming: { durationMs: msg.durationMs ?? msg.codexAppSettlement?.durationMs, executionStartedAtMs: msg.executionStartedAtMs },
+        finalTiming: {
+          durationMs: msg.durationMs ?? native?.durationMs ?? recoveredDuration,
+          executionStartedAtMs: start, enqueuedAt: prepared?.enqueuedAt,
+        },
         replyModel: msg.replyModel,
         replyReasoningEffort: msg.replyReasoningEffort,
       }, effectiveCliId);
@@ -45543,6 +45616,18 @@ function deliverFinalOutput(
           adopt: isSharedAdoptSession(ds),
         };
       })();
+      const effortMenu = (() => {
+        if (managedReceiver || scheduledOutput || remoteReply || msg.turnFailed || msg.emptyCompletedNotice
+          || !isHumanInboundTurnId(replyTurnId) || (msg.kind && msg.kind !== 'bridge')
+          || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'antigravity')
+          || replyCardSandboxBlocked(ds)) return;
+        // The native dispatch can still be unsettled until this very message
+        // is delivered. Check mutation ownership at click time.
+        const control = sessionReasoningControl(ds);
+        if (!control?.inline || !control.inline.model || control.inline.model !== renderSnapshot.usage.model) return;
+        return { rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, nonce: randomUUID(), control,
+          workerGeneration: ds.workerGeneration, nativeId: ds.session.cliSessionId };
+      })();
       let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
         ? buildContextualReplyCard({
             title: localTurnTitle,
@@ -45560,6 +45645,7 @@ function deliverFinalOutput(
             ...(replyCardActionBinding ? { cardActions: replyCardActionBinding } : {}),
           })
         : buildCanonicalFinalReplyCard({
+            effortMenu,
             markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
               : finalMarkdown),
@@ -45843,6 +45929,10 @@ function deliverFinalOutput(
       const messageId = recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+      if (messageId && effortMenu && !sendReplyFile) {
+        ds.replyEffortTarget = { messageId, nonce: effortMenu.nonce,
+          workerGeneration: effortMenu.workerGeneration, nativeId: effortMenu.nativeId };
+      }
       if (messageId && failureDispatcherOpenId) {
         // 卡片确实发出才开始冷却：发送前被拦或投递失败不占名额，下一轮失败仍会唤醒派活方。
         recordFailureDispatcherMention(ds.session.sessionId, failureDispatcherOpenId, msg.turnId, Date.now());

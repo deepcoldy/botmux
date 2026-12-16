@@ -98,6 +98,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
   setSessionReasoningEffort: vi.fn(() => 'saved'),
   sessionReasoningControl: vi.fn(() => ({ choices: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] })),
   updateOnlyLoopsEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
+  updateCodexAppEffort: vi.fn(async () => ({ status: 'future_only' })),
   updateCodexCliEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   codexAppStopCardTarget: vi.fn(() => undefined),
   interruptCodexAppTurn: (...args: any[]) => interruptCodexAppTurnMock(...(args as [])),
@@ -756,6 +757,53 @@ describe('reasoning selector card callback', () => {
     vi.mocked(pool.setSessionReasoningEffort).mockClear();
     vi.mocked(pool.deliverEphemeralOrReply).mockClear();
     vi.mocked(pool.scheduleCardPatch).mockClear();
+  });
+
+  it.each(['codex-app', 'antigravity'] as const)('routes %s changes only for the rendered model', async cli => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.updateCodexAppEffort).mockClear();
+    vi.mocked(pool.setSessionReasoningEffort).mockReturnValue('saved');
+    const { ds, data } = setup();
+    ds.session.cliId = cli;
+    Object.assign(data.action.value, { cli_id: cli, expected_model: 'old', expected_effort: 'low' });
+    vi.mocked(pool.sessionReasoningControl).mockReturnValue({
+      inline: { cli, model: 'new' }, choices: ['low', 'high'], selected: 'low', pending: false,
+    });
+    expect((await handleCardAction(data, depsWith(ds), LARK_APP_ID)).toast.type).toBe('warning');
+    expect(pool.updateCodexAppEffort).not.toHaveBeenCalled();
+    expect(pool.setSessionReasoningEffort).not.toHaveBeenCalled();
+    data.action.value.expected_model = 'new';
+    await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.updateCodexAppEffort).toHaveBeenCalledTimes(cli === 'codex-app' ? 1 : 0);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalledTimes(cli === 'antigravity' ? 1 : 0);
+    expect(pool.updateCodexCliEffort).not.toHaveBeenCalled();
+  });
+
+  it.each(['codex-app', 'antigravity'] as const)('only accepts the latest %s footer and never replaces the answer', async cli => {
+    const pool = await import('../src/core/worker-pool.js');
+    vi.mocked(pool.updateCodexAppEffort).mockClear();
+    vi.mocked(pool.setSessionReasoningEffort).mockReturnValue('saved');
+    const { ds, data } = setup();
+    ds.session.cliId = cli;
+    ds.streamCardId = 'om_work';
+    ds.replyEffortTarget = { messageId: 'om_clicked', nonce: 'latest', workerGeneration: ds.workerGeneration,
+      nativeId: ds.session.cliSessionId };
+    data.action.value = { action: 'set_reasoning_effort', root_id: ROOT, session_id: SID, cli_id: cli,
+      reply_effort_nonce: 'old', expected_model: 'm', expected_effort: 'low' };
+    vi.mocked(pool.sessionReasoningControl).mockReturnValue({
+      inline: { cli, model: 'm' }, choices: ['low', 'high'], selected: 'low', pending: false,
+    });
+    const click = () => handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect((await click()).toast.type).toBe('warning');
+    data.action.value.reply_effort_nonce = 'latest';
+    data.context.open_message_id = 'om_forward';
+    expect((await click()).toast.type).toBe('warning');
+    data.context.open_message_id = 'om_clicked';
+    const response = await click();
+    expect(response.toast.type).toBe(cli === 'codex-app' ? 'info' : 'success');
+    expect(response.card).toBeUndefined();
+    expect(pool.updateCodexAppEffort).toHaveBeenCalledTimes(cli === 'codex-app' ? 1 : 0);
+    expect(pool.setSessionReasoningEffort).toHaveBeenCalledTimes(cli === 'antigravity' ? 1 : 0);
   });
 
   it.each([false, true])('rejects an earlier OnlyLoops dropdown after a pin-only change (suspended=%s)', async suspended => {

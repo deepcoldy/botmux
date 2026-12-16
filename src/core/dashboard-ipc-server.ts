@@ -16157,6 +16157,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterUsage?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterVoice?: unknown;
+    replyFooterCompact?: unknown;
     showReplyTiming?: unknown;
     thinkingCardToolResult?: unknown;
     cotShowThinking?: unknown;
@@ -16207,7 +16208,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     senderTagHideEmail?: boolean;
     hideLocalAddresses?: boolean;
   } = {};
-  for (const key of [...REPLY_FOOTER_KEYS, 'showReplyTiming'] as const) {
+  for (const key of [...REPLY_FOOTER_KEYS, 'replyFooterCompact', 'showReplyTiming'] as const) {
     if (body[key] !== undefined) {
       if (typeof body[key] !== 'boolean') return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
       patch[key] = body[key];

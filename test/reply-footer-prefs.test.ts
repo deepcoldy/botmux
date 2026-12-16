@@ -62,6 +62,22 @@ describe('reply footer preference persistence', () => {
     return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
   }
 
+  it('keeps compact layout opt-in through hot updates and registry reloads', async () => {
+    writeConfig({ showReplyTiming: true });
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const read = () => store.getBotCardPrefs('app_default');
+    expect(read().replyFooterCompact).toBe(false);
+    await store.updateBotCardPrefs('app_default', { replyFooterCompact: true });
+    expect(read().replyFooterCompact).toBe(true);
+    expect(readConfig().replyFooterCompact).toBe(true);
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(registry.resolveReplyFooterPreferences('app_default').replyFooterCompact).toBe(true);
+    await store.updateBotCardPrefs('app_default', { replyFooterCompact: false });
+    expect(readConfig()).not.toHaveProperty('replyFooterCompact');
+    expect(read()).toMatchObject({ replyFooterCompact: false, showReplyTiming: true });
+  });
+
   it('shares the source preference between Dashboard, slash config, registry reloads and traditional streaming cards', async () => {
     writeConfig();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
