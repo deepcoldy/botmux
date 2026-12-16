@@ -5,6 +5,7 @@ import {
   canRestartSession,
   filterSessionRows,
   sessionDisplayTitle,
+  sessionEditableTitle,
   sessionLastActivityAt,
   sessionLocationText,
   sessionRuntimeCounts,
@@ -55,6 +56,9 @@ describe('dashboard session residency & support list metadata', () => {
     expect(row.title).toBe(bootstrap);
     expect(sessionDisplayTitle({ title: bootstrap, titleSource: 'user', chatDisplayName: 'group' })).toBe(bootstrap);
     expect(sessionDisplayTitle({ title: 'rule 123 failed', chatDisplayName: 'group' })).toBe('rule 123 failed');
+    const task = { title: '@助手 手工命名', previewTaskTitle: '排查网关错误' };
+    expect(sessionEditableTitle({ ...task, titleSource: 'user' })).toBe(task.title);
+    expect(sessionEditableTitle(task)).toBe('手工命名');
 
     expect(sessionLastActivityAt({ lastActivityAt: 2000, lastMessageAt: 1000 })).toBe(2000);
     expect(sessionLastActivityAt({ lastActivityAt: 'unknown', lastMessageAt: 1000 })).toBe(1000);

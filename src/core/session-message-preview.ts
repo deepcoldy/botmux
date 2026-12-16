@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { config } from '../config.js';
 import type { Session } from '../types.js';
 import { BoundedMap } from '../utils/bounded-map.js';
+import { canFollowSessionTask, cleanDisplayTitle, extractRequestTitle } from './session-display-title.js';
 
 const PREVIEW_TAIL_BYTES = 64 * 1024;
 const PREVIEW_TAIL_ROWS = 40;
@@ -12,10 +13,11 @@ const FULL_PREVIEW_LENGTH = 4_000;
 const PREVIEW_FILE_CACHE_MAX_ENTRIES = 2_048;
 
 type JsonRow = Record<string, unknown>;
+type PreviewRow = JsonRow & { request?: RequestCandidate };
 type PreviewRowKind = 'bot' | 'user';
 type PreviewFileCacheEntry = {
   mtimeMs: number;
-  row?: JsonRow;
+  row?: PreviewRow;
   size: number;
 };
 
@@ -27,6 +29,7 @@ const previewFileCache = new BoundedMap<string, PreviewFileCacheEntry>(
 );
 
 export interface SessionMessagePreview {
+  previewTaskTitle?: string | null;
   previewUserText?: string | null;
   previewBotText?: string | null;
   previewUserFullText?: string | null;
@@ -36,7 +39,8 @@ export interface SessionMessagePreview {
   previewBotState?: 'replied' | 'waiting' | null;
 }
 
-const CLEARED_SESSION_MESSAGE_PREVIEW: SessionMessagePreview = {
+export const CLEARED_SESSION_MESSAGE_PREVIEW: SessionMessagePreview = {
+  previewTaskTitle: null,
   previewUserText: null,
   previewBotText: null,
   previewUserFullText: null,
@@ -67,9 +71,48 @@ function compactMultiline(value: unknown, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
 }
 
+interface RequestCandidate {
+  title: string;
+  at: number;
+  messageId: unknown;
+}
+
+/** Pick once per cached file tail, without changing which message the
+ *  exchange preview shows. A routing anchor can outlive its session, so
+ *  apply the session boundary separately on *every* read, including hits. */
+function latestRequest(rows: JsonRow[]): RequestCandidate | undefined {
+  for (let i = rows.length - 1; i >= Math.max(0, rows.length - PREVIEW_TAIL_ROWS); i--) {
+    const row = rows[i];
+    if (row.senderType !== 'user' || typeof row.content !== 'string') continue;
+    const names = Array.isArray(row.mentions)
+      ? row.mentions.filter(m => typeof m?.name === 'string').slice(0, 16) : [];
+    const text = cleanDisplayTitle(row.content, names);
+    if (/^\/(?:clear|resume|new|reset|fork)(?:\s|$)/i.test(text)) break;
+    const title = extractRequestTitle(text);
+    const at = numberOrUndefined(row.createTime);
+    if (title && at) return { title, at, messageId: row.messageId };
+  }
+}
+
+function taskTitle(session: Session, latest?: PreviewRow): string | null {
+  if (session.adoptedFrom || session.pendingSharedResumeImport || !canFollowSessionTask(session)) return null;
+  const candidate = latest?.request;
+  if (candidate) {
+    if (!(candidate.at >= Date.parse(session.createdAt)) || candidate.at <= (session.dashboardTaskSinceMs ?? 0)) return null;
+    if (candidate.messageId && candidate.messageId === session.rootMessageId) return null;
+    return candidate.title;
+  }
+  // A queue containing only an acknowledgment or /clear must not bring an
+  // old prompt back. Only use the session's own turn label without a queue.
+  if (!latest && !session.dashboardTaskSinceMs && session.currentTurnTitle && !session.quoteTargetSenderIsBot) {
+    return extractRequestTitle(cleanDisplayTitle(session.currentTurnTitle)) ?? null;
+  }
+  return null;
+}
+
 /** Read a bounded JSONL tail. A partial first line is discarded when the file
  * is larger than the read window; malformed/truncated rows are skipped. */
-function readLatestJsonlRow(path: string, kind: PreviewRowKind): JsonRow | undefined {
+function readLatestJsonlRow(path: string, kind: PreviewRowKind): PreviewRow | undefined {
   if (!existsSync(path)) return undefined;
   let fd: number | undefined;
   try {
@@ -115,6 +158,7 @@ function readLatestJsonlRow(path: string, kind: PreviewRowKind): JsonRow | undef
       ? kind === 'user'
         ? {
             senderType: 'user',
+            request: latestRequest(rows),
             content: compactMultiline(latest.content, FULL_PREVIEW_LENGTH),
             createTime: latest.createTime,
           }
@@ -213,6 +257,7 @@ export function buildSessionMessagePreview(session: Session): SessionMessagePrev
   }
 
   return {
+    previewTaskTitle: taskTitle(session, latestUser),
     previewUserText: compactText(userFullText, USER_PREVIEW_LENGTH) || undefined,
     previewBotText: compactText(botFullText, BOT_PREVIEW_LENGTH) || undefined,
     previewUserFullText: userFullText || undefined,

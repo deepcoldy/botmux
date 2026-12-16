@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { sessionSearchText, workbenchSessionTitle, type WorkbenchSessionRow } from './agent-workbench-model.js';
+import { sessionSearchText, type WorkbenchSessionRow } from './agent-workbench-model.js';
 import { useClosedHistorySearch } from './closed-history-search.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { supportsPrivateGuidance } from '../../utils/duty-turn.js';
 import { PrivateGuidancePanel } from './private-guidance-panel.js';
-import { ui } from './ui.js';
+import { sessionDisplayTitle, ui } from './ui.js';
 
 function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open(): void; updated: number }) {
   const [question, setQuestion] = useState('');
@@ -17,7 +17,7 @@ function DutySessionRow({ row, open, updated }: { row: WorkbenchSessionRow; open
     return () => cancel.abort();
   }, [row.sessionId]);
   return <li><button onClick={open}>
-    <span><small>{row.chatDisplayName || row.chatId}</small><strong>{question || workbenchSessionTitle(row)}</strong></span>
+    <span><small>{row.chatDisplayName || row.chatId}</small><strong>{question || sessionDisplayTitle(row)}</strong></span>
     {updated > 0 && <time dateTime={new Date(updated).toISOString()}>
       {new Date(updated).toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'})}
     </time>}

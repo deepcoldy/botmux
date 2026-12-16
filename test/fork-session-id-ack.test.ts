@@ -68,6 +68,7 @@ describe('fork identity acknowledgement', () => {
     h.ds.initConfig.forkSession = false;
     h.handle({ type: 'cli_session_id', cliSessionId: 'replacement' });
     expect(h.ds.session).toMatchObject({
+      dashboardTaskSinceMs: expect.any(Number),
       cliSessionId: 'replacement', projectRouteRevision: 2, projectImportPending: false,
     });
     expect(h.update).toHaveBeenCalledExactlyOnceWith(h.ds.session);

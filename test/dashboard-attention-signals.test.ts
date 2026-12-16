@@ -26,6 +26,7 @@ import {
   publishNativeTopicLinkPatch,
   publishSessionMessagePreviewPatch,
 } from '../src/core/session-activity.js';
+import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from '../src/core/session-display-preview.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
@@ -74,6 +75,51 @@ function collectEvents(): DashboardEvent[] {
 collectEvents.off = () => {};
 
 describe('attention signals', () => {
+  it('refreshes the title and observed effort over SSE without replaying unchanged runtime updates', () => {
+    const ds = makeDs({ activeModel: 'test-model', activeReasoningEffort: 'medium' });
+    const events = collectEvents();
+    publishSessionRuntimePreview(ds);
+    publishSessionRuntimePreview(ds);
+    ds.activeReasoningEffort = 'high';
+    publishSessionRuntimePreview(ds);
+    Object.assign(ds.session, { cliId: 'codex', cliSessionId: 'now', cliTitleNativeSessionId: 'now', cliAutoTitle: '网关排障' });
+    publishSessionCliTitlePreview(ds);
+    ds.session.cliSessionId = 'new';
+    ds.session.dashboardTaskSinceMs = Date.now();
+    publishSessionCliTitlePreview(ds);
+    ds.workerGeneration = 2;
+    publishSessionRuntimePreview(ds);
+    ds.session.status = 'closed';
+    ds.activeReasoningEffort = 'low';
+    publishSessionRuntimePreview(ds);
+    expect(events.map(event => event.body)).toMatchObject([
+      { patch: { previewRuntime: { reasoningEffort: 'medium' } } },
+      { patch: { previewRuntime: { reasoningEffort: 'high' } } },
+      { patch: { previewCliTitle: '网关排障' } },
+      { patch: { previewCliTitle: null, previewTaskSince: ds.session.dashboardTaskSinceMs, previewTaskTitle: null } },
+      { patch: { previewRuntime: { reasoningEffort: 'high' } } },
+    ]);
+  });
+
+  it('projects current native titles and separates observed model/effort from saved settings', () => {
+    const ds = makeDs({ activeModel: 'live-model', activeReasoningEffort: 'high' });
+    Object.assign(ds.session, { cliId: 'codex', cliSessionId: 'now', cliTitleNativeSessionId: 'now',
+      cliAutoTitle: '[BotMux·Lark] 网关排障', model: 'saved-model', reasoningEffort: 'medium' });
+    const row = composeRowFromActive(ds);
+    expect(row.previewCliTitle).toBe('网关排障');
+    expect(row.title).toBe('t');
+    expect(row.previewRuntime).toMatchObject({ model: 'live-model', reasoningEffort: 'high' });
+    ds.activeReasoningEffort = undefined;
+    expect(composeRowFromActive(ds).previewRuntime?.reasoningEffort).toBeUndefined();
+    expect(composeRowFromPersistedActive(ds.session).previewRuntime).toMatchObject({ model: 'saved-model', reasoningEffort: 'medium' });
+    expect(composeRowFromClosed({ ...ds.session, status: 'closed' }).previewCliTitle).toBe('网关排障');
+    ds.session.cliSessionId = 'new';
+    expect(composeRowFromActive(ds).previewCliTitle).toBeFalsy();
+    ds.session.cliSessionId = 'now';
+    ds.session.nativeSessionTitleUserDefined = true;
+    expect(composeRowFromActive(ds).previewCliTitle).toBeFalsy();
+  });
+
   beforeEach(() => {
     collectEvents.off();
   });
@@ -298,6 +344,7 @@ describe('attention signals', () => {
           status: 'closed',
           closedAt: 2_000,
           tokenUsage: null,
+          previewTaskTitle: null,
           previewUserText: null,
           previewBotText: null,
           previewUserFullText: null,

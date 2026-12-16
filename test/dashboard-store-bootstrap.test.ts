@@ -96,6 +96,28 @@ afterEach(() => {
 });
 
 describe('dashboard store bootstrap', () => {
+  it('syncs the title mode without management access and protects newer events against delayed responses', async () => {
+    const board = deferred<Response>();
+    vi.stubGlobal('fetch', vi.fn(() => board.promise));
+    const { bootstrap, store } = await import('../src/dashboard/web/store.js');
+    const boot = bootstrap({ canReadSchedules: () => false });
+    const events = FakeEventSource.instance!;
+    events.emit('dashboard.sessionTitleMode', { mode: 'summary' });
+    board.resolve(jsonResponse({ sessions: [], sessionTitleMode: 'original' }));
+    await boot;
+    expect(store.getSnapshot().sessionTitleMode).toBe('summary');
+    const revision = store.sessionTitleModeRevision;
+    events.emit('dashboard.sessionTitleMode', { mode: 'original' });
+    events.emit('dashboard.sessionTitleMode', { mode: 'unknown' });
+    store.acceptTitleMode('task', revision);
+    expect(store.getSnapshot().sessionTitleMode).toBe('original');
+    const beforeReconnect = store.sessionTitleModeRevision;
+    store.replaceSessionsSnapshot([], { sessionTitleMode: 'task' });
+    store.acceptTitleMode('summary', beforeReconnect);
+    expect(store.getSnapshot().sessionTitleMode).toBe('task');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('shows and updates sessions while optional schedules hang, then replays schedule races over their snapshot', async () => {
     const schedules = deferred<Response>();
     vi.stubGlobal('fetch', vi.fn((path: string) => path === '/api/sessions?view=board'

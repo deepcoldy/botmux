@@ -384,6 +384,21 @@ describe('Agent Workbench components', () => {
     act(() => renderer.unmount());
   });
 
+  it('keeps the task, attention reason, group and executor settings visible together', async () => {
+    const row = kindSession({
+      chatType: 'group', scope: 'chat', chatDisplayName: '研发群', previewTaskTitle: '定位通知链接',
+      agentAttention: { reason: '需要确认', at: 1_900_000_000_000 },
+      previewRuntime: { model: 'example-model', reasoningEffort: 'xhigh', source: 'observed' },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(row)));
+    });
+    const option = textOf(renderer.root.findByProps({ role: 'option' }));
+    for (const field of ['定位通知链接', '需要确认', '研发群', 'example-model', 'xhigh']) expect(option).toContain(field);
+    act(() => renderer.unmount());
+  });
+
   it.each(['group', 'p2p'] as const)('keeps locate and direct jump for a native %s topic', async (chatType) => {
     const located: string[] = [];
     let renderer!: TestRenderer.ReactTestRenderer;

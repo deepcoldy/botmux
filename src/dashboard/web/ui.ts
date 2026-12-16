@@ -25,6 +25,8 @@ import {
 } from './agent-workbench-capabilities.js';
 import { larkHosts, normalizeBrand } from '../../im/lark/lark-hosts.js';
 import { deriveSessionTaskStatus, type NeedsYouReason } from '../../core/session-task-status.js';
+import { resolveSessionDisplayTitle, type SessionDisplayFields } from '../../core/session-display-title.js';
+import { store } from './store.js';
 
 type UiListener = () => void;
 
@@ -493,6 +495,17 @@ export function chatDisplayTitle(s: Record<string, any>): string | null {
   const rowName = String(s.chatDisplayName ?? '').trim();
   if (rowName) return rowName;
   return (s.chatId && chatNameById.get(s.chatId)) || null;
+}
+
+export function sessionDisplayTitle(row: Record<string, any>): string {
+  return resolveSessionDisplayTitle(row, store.getSnapshot().sessionTitleMode, chatDisplayTitle(row) ?? undefined);
+}
+
+export function sessionRuntimeLabel(row: SessionDisplayFields | null) {
+  const info = row?.previewRuntime;
+  const text = [info?.model, info?.reasoningEffort].filter(Boolean).join(' · ');
+  const hint = text && t(info?.source === 'saved' ? 'sessions.runtime.saved' : 'sessions.runtime.observed', { runtime: text });
+  return { text, hint };
 }
 
 /** 话题首条消息常以 "@bot " 开头（群里要 @ 才能触发）——展示时剥掉开头的

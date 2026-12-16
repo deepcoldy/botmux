@@ -21,6 +21,7 @@ import {
   workbenchListItemHeight,
   workbenchPreviewHref,
   workbenchSessionKind,
+  workbenchSessionTitle,
   workbenchTerminalHref,
   type WorkbenchGroupDimension,
   type WorkbenchListItem,
@@ -40,6 +41,33 @@ function session(index: number, patch: Partial<WorkbenchSessionRow> = {}): Workb
 }
 
 describe('Agent Workbench pure model', () => {
+  it('follows the task while keeping manual names, opening summaries and historical search intact', () => {
+    const row = session(1, {
+      title: '@Reviewer 项目介绍', previewCliTitle: '服务概览', previewTaskTitle: '排查重试超时',
+      chatDisplayName: '支付值班群', previewRuntime: { model: 'test-model', reasoningEffort: 'high', source: 'observed' },
+    });
+    expect(workbenchSessionTitle(row)).toBe('排查重试超时');
+    expect(workbenchSessionTitle({ ...row, titleMode: 'summary' })).toBe('服务概览');
+    expect(workbenchSessionTitle({ ...row, titleMode: 'original' })).toBe(row.title);
+    expect(workbenchSessionTitle({ ...row, previewTaskTitle: '项目介绍' })).toBe('服务概览');
+    expect(workbenchSessionTitle({ ...row, status: 'closed' })).toBe('服务概览');
+    for (const patch of [{ titleSource: 'dashboard' }, { nativeSessionTitleUserDefined: true }, { adopt: true }, { creationSource: 'schedule' }]) {
+      expect(workbenchSessionTitle({ ...row, ...patch })).toBe(row.title);
+    }
+    for (const query of ['项目介绍', '服务概览', '排查重试', '支付值班群', 'test-model', 'high']) {
+      expect(groupWorkbenchSessions([row], query).active).toEqual([row]);
+    }
+  });
+
+  it('uses only a current delivered result to fill a bare mention', () => {
+    const row = session(1, { title: '@Reviewer', chatDisplayName: '支付群', lastMessageAt: 100,
+      lastTurn: { outcome: 'delivered', summary: '已修复网关重试', at: 120 } });
+    expect(workbenchSessionTitle(row)).toBe('已修复网关重试');
+    expect(workbenchSessionTitle({ ...row, lastMessageAt: 125 })).toBe('支付群');
+    expect(workbenchSessionTitle({ ...row, previewTaskSince: 125 })).toBe('支付群');
+    expect(workbenchSessionTitle({ ...row, status: 'closed' })).toBe('支付群');
+  });
+
   it('builds and parses independent main/Dock routes without catching malformed ids', () => {
     expect(buildWorkbenchHash('main', 'a/b c')).toBe('#/agent-workbench/a%2Fb%20c');
     expect(buildWorkbenchHash('dock', 'a/b c')).toBe('#/agent-workbench-dock/a%2Fb%20c');

@@ -348,6 +348,9 @@ describe('session presentation redaction', () => {
     preview: { path: '/preview/s1/', registeredAt: '2026-08-11T12:00:00.000Z' },
     previewTarget: { host: '127.0.0.1', port: 4173, registeredAt: '2026-08-11T12:00:00.000Z' },
     previewUserText: 'private question',
+    previewTaskTitle: 'private request',
+    previewCliTitle: 'private summary',
+    previewRuntime: { model: 'internal-model', reasoningEffort: 'high' },
     previewBotText: 'private answer',
     previewUserFullText: 'private question in full',
     previewBotFullText: 'private answer in full',
@@ -368,6 +371,9 @@ describe('session presentation redaction', () => {
     expect(out[0]).not.toHaveProperty('preview');
     expect(out[0]).not.toHaveProperty('previewTarget');
     expect(out[0]).not.toHaveProperty('previewUserText');
+    expect(out[0]).not.toHaveProperty('previewTaskTitle');
+    expect(out[0]).not.toHaveProperty('previewCliTitle');
+    expect(out[0]).not.toHaveProperty('previewRuntime');
     expect(out[0]).not.toHaveProperty('previewBotText');
     expect(out[0]).not.toHaveProperty('previewUserFullText');
     expect(out[0]).not.toHaveProperty('previewBotFullText');
@@ -433,6 +439,9 @@ describe('session presentation redaction', () => {
         preview: { path: '/preview/s1/' },
         previewTarget: { host: '127.0.0.1', port: 4173 },
         previewUserText: 'private question',
+        previewTaskTitle: session.previewTaskTitle,
+        previewCliTitle: session.previewCliTitle,
+        previewRuntime: session.previewRuntime,
         previewBotText: 'private answer',
         previewBotState: 'replied',
       },

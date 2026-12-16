@@ -51,8 +51,15 @@ import { listPendingAsks } from './ask-broker.js';
 import { isPermissionApprovalAsk } from './ask-hook/types.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
+import { sessionDisplayPreview } from './session-display-preview.js';
+import type { SessionDisplayFields } from './session-display-title.js';
 
 export interface SessionRow extends SessionMessagePreview {
+  /** Authenticated display data. The anonymous projector drops preview* on both snapshots and SSE. */
+  previewCliTitle?: string | null;
+  previewTaskSince?: number;
+  nativeSessionTitleUserDefined?: boolean;
+  previewRuntime?: SessionDisplayFields['previewRuntime'];
   waiting?: SessionWaiting | null;
   /** Current-turn execution observation (working rows only). */
   executionActivity?: ExecutionActivity;
@@ -662,6 +669,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...sessionDisplayPreview(ds.session, ds),
     ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
@@ -793,6 +801,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: 'closed',
     ...closedResumabilityFields(s),
@@ -876,6 +885,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: s.entryAgentHit,
     ...sessionRuntimeFields(s),
+    ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
     adopt: !!s.adoptedFrom,
