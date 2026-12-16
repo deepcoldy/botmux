@@ -9,6 +9,7 @@ import {
   type UserAuthorizationRequest,
 } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
+import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
 import {
   deleteEphemeralCard,
   sendEphemeralCard,
@@ -377,7 +378,7 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
   let pastedState = '';
   try { pastedState = new URL(pasted.trim()).searchParams.get('state') ?? ''; } catch { /* rejected below */ }
   if (pastedState !== state) return { toast: { type: 'error', content: L.invalid } };
-  const result = await handleCallbackUrlDetailed(pasted.trim(), { expectedAppId: current.appId });
+  const result = await consumeBoundBotOAuthCallback(pasted.trim(), current.appId, handleCallbackUrlDetailed);
   if (!result || !result.message.startsWith('✅')) {
     current.error = result?.message ?? L.invalid;
     return { toast: { type: 'error', content: current.error }, card: { type: 'raw', data: JSON.parse(cardJson(current)) } };

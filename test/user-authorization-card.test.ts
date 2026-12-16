@@ -36,6 +36,7 @@ import {
 } from '../src/im/lark/client.js';
 import { handleCallbackUrlDetailed, reissueAuthorizationCodeWithLoopback } from '../src/utils/user-token.js';
 import type { UserAuthorizationRequest } from '../src/utils/user-token.js';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 
 const APP = 'cli_card';
 const USER = 'ou_requester';
@@ -77,11 +78,13 @@ function action(name: string, state = STATE, openId = USER, form?: Record<string
 
 beforeEach(() => {
   vi.clearAllMocks();
+  registerBot({ larkAppId: APP, larkAppSecret: 'card-secret', cliId: 'claude-code', apiOnly: true });
 });
 
 afterEach(() => {
   __testOnly_resetUserAuthorizationCards();
   sessionAuthRequests.disposeAndClear();
+  __testOnly_resetBotRegistry();
   vi.useRealTimers();
 });
 
