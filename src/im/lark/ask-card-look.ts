@@ -161,6 +161,11 @@ export function optionControls(q: AskQuestion, questionIndex: number, selected: 
     const keys = q.options.filter(o => selected.has(o.key)).map(o => o.key);
     return { truncated: q.options.some(o => o.description), elements: [{
       tag: q.multiSelect ? 'multi_select_static' : 'select_static', name: pickName(questionIndex), width: 'fill',
+      // Feishu defaults multi_select_static.required to true, which blocks the
+      // form submit callback (including the Cancel button) when a multi-select is
+      // left empty. The server explicitly allows an empty multi (with the empty
+      // submit confirmation), so opt out of the client-side required gate.
+      ...(q.multiSelect ? { required: false as const } : {}),
       placeholder: plain(t('card.ask.pick_placeholder', undefined, locale)),
       options: q.options.map(o => {
         const shown = recommendedLabel(o.label || o.key).label.trim() || o.key;

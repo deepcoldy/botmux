@@ -81,6 +81,37 @@ it('renders all 32 choices and submits four selections and two inputs atomically
     inputs: [null, null, null, 'release -> feature', null, '📦 Shared channel'] });
 });
 
+it('marks every multi-select optional so Feishu does not block Cancel or an empty submit', () => {
+  registerAsk(base);
+  const card = JSON.parse(renderAskCard(pending).json);
+  const multis: Array<Record<string, unknown>> = [];
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (node && typeof node === 'object') {
+      const el = node as Record<string, unknown>;
+      if (el.tag === 'multi_select_static') multis.push(el);
+      Object.values(el).forEach(walk);
+    }
+  };
+  walk(card);
+  expect(multis.length).toBeGreaterThan(0);
+  // Feishu defaults multi_select_static.required to true; that blocks the form
+  // submit callback (Cancel included) when a multi is empty. Pin the wire flag.
+  for (const multi of multis) expect(multi.required).toBe(false);
+});
+
+it('accepts a legal submit that leaves every multi-select empty', async () => {
+  const result = registerAsk(base);
+  await vi.advanceTimersByTimeAsync(0);
+  const { submit } = readForm();
+  // Both multis left empty; single choices and the required text input complete.
+  const values = { pick_0: [], pick_1: [], pick_2: 'delivery-0', pick_4: 'notify-0', q3: 'only target' };
+  await callback(submit.name, values);
+  await expect(result).resolves.toMatchObject({ kind: 'answered',
+    answers: [[], [], ['delivery-0'], [], ['notify-0'], []],
+    inputs: [null, null, null, 'only target', null, null] });
+});
+
 it('checks the operator, nonce and app before settling cancellation and ignores later submissions', async () => {
   const result = registerAsk(base);
   await vi.advanceTimersByTimeAsync(0);
