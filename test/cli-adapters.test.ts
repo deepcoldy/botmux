@@ -2783,7 +2783,6 @@ describe('pi buildArgs', () => {
           sessionFile: newFile,
           reason: 'new',
         });
-        expect(JSON.parse(readFileSync(stateFile, 'utf8')).updatedAtHrTimeNs).toMatch(/^\d+$/);
 
         // Fallback when an older SessionManager exposes only getSessionFile().
         const resumeId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';

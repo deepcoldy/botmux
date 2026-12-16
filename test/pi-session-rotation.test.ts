@@ -49,7 +49,6 @@ describe('Pi active session state file helpers', () => {
       sessionFile: filePath,
       sessionFileOffset: 4096,
       reason: 'new',
-      updatedAtHrTimeNs: '123456789',
       updatedAtMs: 123456,
     }));
     expect(readPiSessionStateFile(stateFile)).toEqual({
@@ -57,7 +56,6 @@ describe('Pi active session state file helpers', () => {
       sessionFile: filePath,
       sessionFileOffset: 4096,
       reason: 'new',
-      updatedAtHrTimeNs: '123456789',
       updatedAtMs: 123456,
     });
 

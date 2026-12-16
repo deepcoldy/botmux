@@ -93,12 +93,12 @@ describe('Pi lazy existing-history attach', () => {
 });
 
 describe('Pi same-millisecond rotation ownership', () => {
-  it('uses monotonic receive time rather than Date.now to preserve the incoming turn', () => {
+  it('uses the state-file mtime and wall receive time to preserve the incoming turn across runtimes', () => {
     const queue = new CodexBridgeQueue(() => 400);
     queue.mark('old-queued', 'old prompt', 400);
     queue.mark('incoming-same-ms', 'incoming prompt', 400);
     const [oldTurn, incomingTurn] = queue.peek();
-    const markTimes = new WeakMap<object, bigint>([[oldTurn, 400n], [incomingTurn, 401n]]);
+    const wallTimes = new WeakMap<object, number>([[oldTurn, 400.4], [incomingTurn, 400.6]]);
     const terminals: string[] = [];
     const scope: Record<string, unknown> = {
       Date: { now: () => 400 },
@@ -108,14 +108,14 @@ describe('Pi same-millisecond rotation ownership', () => {
       dropStructuredPendingTurn: (turnId: string, attempt?: number) => queue.dropPendingTurn(turnId, attempt),
       emitTurnTerminal: (turnId: string) => terminals.push(turnId),
       resetPiPendingTurnState,
-      piTurnMarkHrTimeNs: markTimes,
+      piTurnMarkWallTimeMs: wallTimes,
       log: vi.fn(),
     };
     const retire = loadWorkerFunction<(
       path: string,
-      rotation: { updatedAtMs: number; updatedAtHrTimeNs: string },
+      rotation: { updatedAtMs: number; stateFileMtimeMs: number },
     ) => boolean>('retirePiBridgeTurnBeforeRotation', scope);
-    retire('/tmp/old.jsonl', { updatedAtMs: 400, updatedAtHrTimeNs: '400' });
+    retire('/tmp/old.jsonl', { updatedAtMs: 400, stateFileMtimeMs: 400.5 });
     expect(queue.peek().map(turn => turn.turnId)).toEqual(['incoming-same-ms']);
     expect(terminals).toEqual(['old-queued']);
   });
@@ -151,7 +151,7 @@ describe('Pi same-millisecond rotation ownership', () => {
     const queue = new CodexBridgeQueue(() => 500);
     queue.mark('incoming', 'repeat', 500);
     const incoming = queue.peek()[0];
-    const hrTimes = new WeakMap<object, bigint>([[incoming, 500n]]);
+    const wallTimes = new WeakMap<object, number>([[incoming, 500.6]]);
     const markTimes = new WeakMap<object, number>([[incoming, 500]]);
     const terminals: string[] = [];
     const emitted: Array<{ turnId: string; finalText?: string; userUuid?: string }> = [];
@@ -163,15 +163,15 @@ describe('Pi same-millisecond rotation ownership', () => {
       dropStructuredPendingTurn: (turnId: string, attempt?: number, allowStarted?: boolean) => queue.dropPendingTurn(turnId, attempt, allowStarted),
       emitTurnTerminal: (turnId: string) => terminals.push(turnId),
       resetPiPendingTurnState,
-      piTurnMarkHrTimeNs: hrTimes,
+      piTurnMarkWallTimeMs: wallTimes,
       piTurnMarkTimeMs: markTimes,
       log: vi.fn(),
     };
     const retire = loadWorkerFunction<(
       path: string,
-      rotation: { updatedAtMs: number; updatedAtHrTimeNs: string },
+      rotation: { updatedAtMs: number; stateFileMtimeMs: number },
     ) => boolean>('retirePiBridgeTurnBeforeRotation', scope);
-    retire('/tmp/old.jsonl', { updatedAtMs: 400, updatedAtHrTimeNs: '400' });
+    retire('/tmp/old.jsonl', { updatedAtMs: 400, stateFileMtimeMs: 400.5 });
     expect(queue.peek().map(turn => turn.turnId)).toEqual(['incoming']);
     expect(queue.peek()[0].started).toBe(false);
     expect(terminals).toEqual([]);

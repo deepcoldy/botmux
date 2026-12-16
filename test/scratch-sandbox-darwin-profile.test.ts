@@ -245,6 +245,15 @@ describe('macLarkKeystoreDenies (N1: scratch must seal macOS lark-cli keys)', ()
       '/clone/home',
     )).toEqual(['pi', '--session-dir=/clone/home/.pi/agent/sessions/botmux/adapter-id']);
   });
+
+  it('remapMacScratchCliArgs leaves oh-my-pi and other non-Pi session dirs untouched', () => {
+    for (const args of [
+      ['omp', '--session-dir', '/Users/u/.omp/sessions/adapter-id'],
+      ['other-cli', '--session-dir=/Users/u/.config/other/session'],
+    ]) {
+      expect(remapMacScratchCliArgs(args, '/Users/u', '/clone/home')).toEqual(args);
+    }
+  });
 });
 
 describe('macOS scratch Qoder CLI support (.qoder COW clone, QODER_CONFIG_DIR, --config-dir, Seatbelt)', () => {

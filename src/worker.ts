@@ -18197,10 +18197,8 @@ let piPendingSessionOffset: number | undefined;
 let piSessionPersistencePending: string | undefined;
 /** Prevents re-entrant rotation checks while the outgoing path is being drained. */
 let piRotationReconciling = false;
-/** Worker-local monotonic receive times for Pi marks. Unlike Date.now(), this
- *  distinguishes a turn accepted in the same millisecond as native session_start. */
-const piTurnMarkHrTimeNs = new WeakMap<CodexPendingTurn, bigint>();
-/** High-resolution wall receive times used with legacy state-file mtimes. */
+/** High-resolution wall receive times. State files use the same wall-clock
+ *  domain across Node and Bun workers; never compare process.hrtime across runtimes. */
 const piTurnMarkWallTimeMs = new WeakMap<CodexPendingTurn, number>();
 /** Original local mark times, preserved when detaching a protected incoming
  *  turn from an outgoing transcript before re-marking it for the new session. */
@@ -27178,17 +27176,12 @@ function flushPiSessionPersistencePending(): void {
  *  Returns true when at least one old-generation owner was forcibly retired. */
 function retirePiBridgeTurnBeforeRotation(
   previousPath: string,
-  rotation: Pick<PiActiveSessionState, 'updatedAtMs' | 'updatedAtHrTimeNs'> & { stateFileMtimeMs?: number } = {},
+  rotation: Pick<PiActiveSessionState, 'updatedAtMs'> & { stateFileMtimeMs?: number } = {},
 ): boolean {
   piRotationReconciling = true;
   try {
   let retiredOpenTurn = false;
-  const rotationHrTimeNs = rotation.updatedAtHrTimeNs ? BigInt(rotation.updatedAtHrTimeNs) : undefined;
   const belongsToOutgoingSession = (turn: CodexPendingTurn): boolean => {
-    if (rotationHrTimeNs !== undefined) {
-      const markHrTimeNs = piTurnMarkHrTimeNs?.get(turn);
-      return markHrTimeNs === undefined || markHrTimeNs <= rotationHrTimeNs;
-    }
     if (rotation.stateFileMtimeMs !== undefined) {
       const markWallTimeMs = piTurnMarkWallTimeMs?.get(turn);
       return markWallTimeMs === undefined || markWallTimeMs <= rotation.stateFileMtimeMs;
@@ -27252,7 +27245,6 @@ function retirePiBridgeTurnBeforeRotation(
     // restore only the incoming turns' original delivery identity and text.
     codexBridgeQueue.discardUnmatched();
     for (const turn of protectedTurns) {
-      const hrTimeNs = piTurnMarkHrTimeNs?.get(turn);
       const wallTimeMs = piTurnMarkWallTimeMs?.get(turn);
       const markTimeMs = piTurnMarkTimeMs?.get(turn) ?? turn.markTimeMs ?? Date.now();
       const messageText = turn.userText ?? turn.submittedInputText ?? turn.nativeInputText ?? '';
@@ -27278,7 +27270,6 @@ function retirePiBridgeTurnBeforeRotation(
       remarked.inputTextHash = turn.inputTextHash;
       remarked.submittedInputText = turn.submittedInputText;
       remarked.submittedInputTextHash = turn.submittedInputTextHash;
-      if (hrTimeNs !== undefined) piTurnMarkHrTimeNs?.set(remarked, hrTimeNs);
       if (wallTimeMs !== undefined) piTurnMarkWallTimeMs?.set(remarked, wallTimeMs);
       piTurnMarkTimeMs?.set(remarked, markTimeMs);
     }
@@ -27333,12 +27324,11 @@ function redrivePiIdleAfterRotationRetirement(): void {
 function maybeFollowPiSessionRotation(): void {
   if (!structuredBridgeIs('pi') || !piSessionStateHostFile) return;
   const observed = readPiSessionStateFile(piSessionStateHostFile);
-  // Legacy extensions have no monotonic timestamp in the payload. Their atomic
-  // state-file mtime is still a high-resolution native-event boundary, which we
-  // compare with the worker's high-resolution wall receive times instead of
-  // falling back to lossy Date.now() milliseconds.
+  // Atomic state-file mtime is a high-resolution native-event boundary in the
+  // same wall-clock domain as the worker's performance.timeOrigin+now(). Unlike
+  // process.hrtime, it has the same epoch in Bun workers and Node-hosted Pi.
   let stateFileMtimeMs: number | undefined;
-  if (observed && !observed.updatedAtHrTimeNs) {
+  if (observed) {
     try { stateFileMtimeMs = statSync(piSessionStateHostFile!).mtimeMs; } catch { /* state disappeared */ }
   }
   const resumeTargetSessionId = lastInitConfig?.cliSessionId ?? lastSpawnEffectiveAdapterSessionId;
@@ -28428,7 +28418,6 @@ function codexBridgeMarkPendingTurn(
   structuredTurnsWithSubmitNotice.delete(turnId);
   const recoveryCursorAtMark = opening ? undefined : structuredBridgeRecoveryCursorAtMark();
   const requireExactInput = lastInitConfig?.adoptMode === true && structuredBridgeIs('antigravity');
-  const markHrTimeNs = structuredBridgeIs('pi') ? process.hrtime.bigint() : undefined;
   const markWallTimeMs = structuredBridgeIs('pi') ? performance.timeOrigin + performance.now() : undefined;
   codexBridgeQueue.mark(
     turnId,
@@ -28441,12 +28430,11 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
-  if (markHrTimeNs !== undefined && markWallTimeMs !== undefined) {
+  if (markWallTimeMs !== undefined) {
     const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
     if (marked) {
-      piTurnMarkHrTimeNs.set(marked, markHrTimeNs);
-      piTurnMarkWallTimeMs.set(marked, markWallTimeMs);
-      piTurnMarkTimeMs.set(marked, markTimeMs);
+      piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
+      piTurnMarkTimeMs?.set(marked, markTimeMs);
     }
   }
   if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {

@@ -125,9 +125,6 @@ function writeSessionState(
       ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
       ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
       ...(reason ? { reason } : {}),
-      // Same monotonic clock domain as the worker, with sub-millisecond
-      // resolution for ordering inputs inside one Date.now() millisecond.
-      updatedAtHrTimeNs: process.hrtime.bigint().toString(),
       updatedAtMs: Date.now(),
     });
     const tmp = `${stateFile}.${process.pid}.${++sessionStateSeq}.tmp`;

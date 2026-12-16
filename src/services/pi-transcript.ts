@@ -355,9 +355,6 @@ export interface PiActiveSessionState {
    *  declaration marker and any subsequent turn. */
   sessionFileOffset?: number;
   reason?: string;
-  /** `process.hrtime.bigint()` serialized losslessly: shares a monotonic clock
-   *  domain with the worker and orders inputs inside one wall-clock millisecond. */
-  updatedAtHrTimeNs?: string;
   updatedAtMs?: number;
 }
 
@@ -402,9 +399,6 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
   const reason = typeof record.reason === 'string' && record.reason.trim()
     ? record.reason.trim()
     : undefined;
-  const updatedAtHrTimeNs = typeof record.updatedAtHrTimeNs === 'string' && /^[0-9]+$/.test(record.updatedAtHrTimeNs)
-    ? record.updatedAtHrTimeNs
-    : undefined;
   const updatedAtMs = typeof record.updatedAtMs === 'number' && Number.isFinite(record.updatedAtMs)
     ? record.updatedAtMs
     : undefined;
@@ -413,7 +407,6 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
     ...(sessionFile ? { sessionFile } : {}),
     ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
     ...(reason ? { reason } : {}),
-    ...(updatedAtHrTimeNs ? { updatedAtHrTimeNs } : {}),
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
   };
 }

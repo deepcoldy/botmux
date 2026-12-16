@@ -466,12 +466,20 @@ export function remapMacScratchCliArgs(
     return rawPath;
   };
 
+  const remapDirFlagValue = (flag: string, rawPath: string): string => {
+    // --session-dir is Pi-specific only for this carve. Do NOT redirect other
+    // CLIs' session stores (notably oh-my-pi's ~/.omp) into a clone that may not
+    // contain them. Pi's exact own-dir is the only path this flag must rewrite.
+    if (flag === '--session-dir' && !rawPath.includes('/.pi/agent/sessions/')) return rawPath;
+    return remapPath(rawPath);
+  };
+
   const remapped = [...cliArgs];
   for (let i = 0; i < remapped.length; i++) {
     const arg = remapped[i]!;
     if (REMAPPED_CLI_DIR_FLAGS.has(arg)) {
       if (i + 1 < remapped.length) {
-        remapped[i + 1] = remapPath(remapped[i + 1]!);
+        remapped[i + 1] = remapDirFlagValue(arg, remapped[i + 1]!);
         i++;
       }
       continue;
@@ -479,7 +487,7 @@ export function remapMacScratchCliArgs(
     for (const flag of REMAPPED_CLI_DIR_FLAGS) {
       const prefix = `${flag}=`;
       if (arg.startsWith(prefix)) {
-        remapped[i] = `${prefix}${remapPath(arg.slice(prefix.length))}`;
+        remapped[i] = `${prefix}${remapDirFlagValue(flag, arg.slice(prefix.length))}`;
         break;
       }
     }
