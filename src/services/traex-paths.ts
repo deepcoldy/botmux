@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSessionChildEnv, type EnvPolicy } from '../core/env-policy.js';
 import { expandHomePath as expandHome } from '../utils/working-dir.js';
@@ -87,6 +88,34 @@ export function resolveTraexChildHome(input: {
 /** TraeX and CoCo share the same Codex-compatible TOML configuration. */
 export function traeConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(traeHomeFor(env), 'traecli.toml');
+}
+
+/** Shared plugin cache read by the traecli binary at startup. Sandbox callers
+ *  must expose this through sandboxReadonlyPaths, never authPaths or writable
+ *  files: plugin code is shared with other bots and non-sandboxed TRAE panes. */
+export function traePluginsPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(traeHomeFor(env), 'plugins');
+}
+
+/** Resolve the plugin-cache declaration for the file sandbox without allowing
+ *  a symlink to widen the grant through the worker's realpath canonicalization.
+ *  A missing directory remains a declaration: keepExisting later drops it. Any
+ *  existing non-directory (including a dangling link) fails before policy
+ *  generation, rather than exposing its target or leaving the CLI's lexical
+ *  plugin path unmounted by bwrap. */
+export function traeSandboxPluginsPath(env: NodeJS.ProcessEnv = process.env): string {
+  const path = traePluginsPath(env);
+  let stats: ReturnType<typeof lstatSync>;
+  try {
+    stats = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return path;
+    throw new Error(`[file-sandbox] cannot verify TRAE plugin cache at ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  if (!stats.isDirectory()) {
+    throw new Error(`[file-sandbox] refusing TRAE plugin cache at ${path}: expected a real directory; symlinks and other file types are unsupported because realpath could widen the read-only grant to an unintended target`);
+  }
+  return path;
 }
 
 /** Per-install identifier at the TRAE data root. TRAE CLI (0.213.x verified

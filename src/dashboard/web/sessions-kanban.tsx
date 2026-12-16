@@ -1,6 +1,7 @@
 import { isWecomSource, sessionSupports } from './providers/registry.js';
 import { useSessionWaitingNow } from './session-waiting-clock.js';
-import { sessionDisplayTitle, sessionLastActivityAt } from './sessions.js';
+import { sessionDisplayTitle, sessionEditableTitle, sessionLastActivityAt } from './sessions.js';
+import type { SessionTitleMode } from '../../core/session-title-mode.js';
 import { ModelPinChip } from './model-pin.js';
 import { RuntimeModeBadge } from './session-qoder-metadata.js';
 import type React from 'react';
@@ -29,7 +30,8 @@ import {
   chatAvatarHtml,
   chatDisplayTitle,
   relTime,
-  stripMentionPrefix,
+  sessionRuntimeLabel,
+  sessionTitleTooltip,
   t,
 } from './ui.js';
 import { deriveSessionBoardColumn, sessionExchangePreview } from './sessions.js';
@@ -80,6 +82,7 @@ export interface SessionsKanbanCallbacks {
   /** 名字表（botDisplayName/chatDisplayTitle 读的模块级 Map）解析完成后自增。
    *  卡片被 memo 且行对象引用不变，没有这个判据名字表回来后卡片会停在 cli_xxx。 */
   namesVersion?: number;
+  titleMode?: SessionTitleMode;
 }
 
 export type SessionsKanbanProps = SessionsKanbanState & SessionsKanbanCallbacks & {
@@ -142,10 +145,6 @@ function kanbanColumnDotClass(id: SessionKanbanColumn): string {
 
 function rawHtml(html: string): { __html: string } {
   return { __html: html };
-}
-
-function rowTitle(row: any): string {
-  return stripMentionPrefix(sessionDisplayTitle(row)) || row.sessionId;
 }
 
 function clusterRows(columnRows: any[]): { clusters: ClusterItem[]; flat: any[] } {
@@ -520,7 +519,7 @@ function RenameInput(props: {
   onCancel: () => void;
   onCommit: (row: any, title: string) => void;
 }): React.JSX.Element {
-  const initial = stripMentionPrefix(props.row.title) || '';
+  const initial = sessionEditableTitle(props.row);
   const [value, setValue] = useState(initial);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const settledRef = useRef(false);
@@ -582,7 +581,7 @@ function KanbanCardBase(props: {
   // 卡片被 memo 且比较器不看 locale，必须自己订阅，否则切语言时文案停在旧语言。
   useT();
   const { callbacks, row } = props;
-  const title = rowTitle(row);
+  const title = sessionDisplayTitle(row);
   const botName = botDisplayName(row);
   const chatTitle = chatDisplayTitle(row);
   const repo = repoBasename(row.workingDir);
@@ -605,6 +604,7 @@ function KanbanCardBase(props: {
     }
     : undefined;
   const meta = [botName, chatTitle].filter(Boolean).join(' · ');
+  const runtime = sessionRuntimeLabel(row);
   const status = String(row.status ?? 'unknown');
   const isEditing = props.editingId === row.sessionId;
   const selected = callbacks.selectedSessionIds.has(String(row.sessionId));
@@ -708,7 +708,7 @@ function KanbanCardBase(props: {
         ) : (
           <p
             className="kanban-card-title"
-            title={String(row.title ?? title)}
+            title={sessionTitleTooltip(row, title)}
             onDoubleClick={(event) => {
               event.stopPropagation();
               if (!sessionSupports(row, 'rename')) return;
@@ -736,6 +736,7 @@ function KanbanCardBase(props: {
           {meta}
         </p>
       ) : null}
+      {runtime.text && <p className="kanban-card-meta" title={runtime.hint}>{runtime.text}</p>}
       <CardPreview exchange={exchange} onOpenHistory={openHistoryFromPreview} />
       <div className="kanban-card-foot">
         <span className="kanban-card-updated">
@@ -785,7 +786,7 @@ const KanbanCard = memo(KanbanCardBase, (prev, next) => {
   // 渲染时读到的字段。
   const a = prev.callbacks;
   const b = next.callbacks;
-  if (a.namesVersion !== b.namesVersion) return false;
+  if (a.namesVersion !== b.namesVersion || a.titleMode !== b.titleMode) return false;
   if (a.icons !== b.icons
     || a.canRestartSession !== b.canRestartSession
     || a.lockActionLabel !== b.lockActionLabel

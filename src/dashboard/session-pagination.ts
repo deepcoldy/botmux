@@ -13,6 +13,8 @@ export interface SessionPage<T> {
 }
 
 export interface SessionPageOptions<T> {
+  /** Selection precedes public redaction. Never match a private preview for anonymous users. */
+  includePrivateTitles?: boolean;
   /** Names resolved outside the row (current bot name, group name) that the
    *  browser shows next to a session, so a keyword search can find them too. */
   searchText?: (row: T) => ReadonlyArray<unknown>;
@@ -63,12 +65,14 @@ function parseQuery(raw: string | null): string[] {
  * every row the browser would rank still arrives; the browser then ranks the
  * merged rows itself. `larkAppId` stays out on purpose, like the palette.
  */
-function sessionSearchText(row: SessionListRow, extra: ReadonlyArray<unknown>): string {
+function sessionSearchText(row: SessionListRow, extra: ReadonlyArray<unknown>, includePrivateTitles?: boolean): string {
   const r = row as SessionListRow & Record<string, unknown>;
   const workspace = (r.workspace && typeof r.workspace === 'object' ? r.workspace : {}) as Record<string, unknown>;
+  const runtime = r.previewRuntime as { model?: string; reasoningEffort?: string } | undefined;
   return [
     r.title, r.chatDisplayName, r.botName, r.cliId, r.repoName, r.gitBranch, r.workingDir,
     workspace.rootPath, workspace.displayName, workspace.branch, r.sessionId, r.chatId,
+    ...(includePrivateTitles ? [r.previewCliTitle, runtime?.model, runtime?.reasoningEffort] : []),
     ...extra,
   ].filter(value => typeof value === 'string' && value).join('\n').toLowerCase();
 }
@@ -101,7 +105,7 @@ export function selectSessionPage<T extends SessionListRow>(
   const cursor = rawCursor === null ? null : decodeCursor(rawCursor);
   const tokens = parseQuery(rawQuery);
   const closed = rows.filter(row => row.status === 'closed'
-    && (tokens.length === 0 || matchesTokens(sessionSearchText(row, options.searchText?.(row) ?? []), tokens)))
+    && (tokens.length === 0 || matchesTokens(sessionSearchText(row, options.searchText?.(row) ?? [], options.includePrivateTitles), tokens)))
     .sort((a, b) => compareKeys(closedKey(a), closedKey(b)));
   const remaining = cursor ? closed.filter(row => compareKeys(closedKey(row), cursor) > 0) : closed;
   const page = remaining.slice(0, CLOSED_PAGE_SIZE);

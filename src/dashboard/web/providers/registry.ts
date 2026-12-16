@@ -21,7 +21,7 @@ import {
 /** 任意一行数据（会话行、Bot 配置行、总览卡片）；只读其中的 `provider` 等字段。 */
 type ProviderInput = Record<string, any> | null | undefined;
 
-const PROVIDERS: Readonly<Record<ProviderId, ProviderDescriptor>> = {
+const PROVIDERS: Readonly<Record<string, ProviderDescriptor>> = {
   lark: larkProvider,
   wecom: wecomProvider,
   dingtalk: dingtalkProvider,
@@ -92,7 +92,8 @@ export function providerOf(row: ProviderInput): ProviderKind {
 }
 
 export function providerDescriptor(kind: ProviderKind): ProviderDescriptor {
-  return kind === 'unknown' ? unknownProvider : PROVIDERS[kind];
+  if (kind === 'unknown' || !Object.hasOwn(PROVIDERS, kind)) return unknownProvider;
+  return PROVIDERS[kind]!;
 }
 
 function descriptorOf(row: ProviderInput): ProviderDescriptor {

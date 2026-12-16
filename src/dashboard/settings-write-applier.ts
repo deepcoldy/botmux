@@ -17,6 +17,7 @@ import type {
 } from '../global-config.js';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
 import { getLoadedConfigPath } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
@@ -97,6 +98,7 @@ export interface ResolvedDashboardSettingsView {
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
   herdrTraexPlugin: { enabled: boolean; source: string; ref: string; recommendedSource: string; recommendedRef: string };
   codexRpcInput: boolean;
@@ -361,6 +363,7 @@ export type ApplySettingsWriteError =
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
   | 'invalid_localCliOpenMode'
+  | 'invalid_sessionTitleMode'
   | 'invalid_chatBotDiscovery'
   | 'invalid_herdrTraexPlugin'
   | 'invalid_herdrTraexPlugin_enabled'
@@ -702,6 +705,10 @@ export async function applySettingsWrite(
     }
     patch.enableLocalCliOpen = obj.enableLocalCliOpen;
   }
+  if ('sessionTitleMode' in obj) {
+    if (!isSessionTitleMode(obj.sessionTitleMode)) return { ok: false, error: 'invalid_sessionTitleMode' };
+    patch.sessionTitleMode = obj.sessionTitleMode;
+  }
   if ('localCliOpenMode' in obj) {
     if (obj.localCliOpenMode !== 'attach' && obj.localCliOpenMode !== 'resume') {
       return { ok: false, error: 'invalid_localCliOpenMode' };
@@ -982,10 +989,6 @@ export async function applySettingsWrite(
   }
 
   let touched = false;
-  if (Object.keys(patch).length > 0) {
-    deps.mergeDashboardConfig(patch);
-    touched = true;
-  }
   if ('repoPickerMode' in obj) {
     const v = obj.repoPickerMode;
     if (v !== 'all' && v !== 'repos') {
@@ -1392,6 +1395,12 @@ export async function applySettingsWrite(
 
   if (scheduleBotGrantPatch) {
     deps.writeScheduleBotGrantConfig(scheduleBotGrantPatch);
+    touched = true;
+  }
+
+  // Commit the dashboard patch only once all other sections have validated.
+  if (Object.keys(patch).length > 0) {
+    deps.mergeDashboardConfig(patch);
     touched = true;
   }
 

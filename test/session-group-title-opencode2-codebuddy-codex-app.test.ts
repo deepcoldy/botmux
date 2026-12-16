@@ -710,7 +710,9 @@ if (mode === 'timeout') {
       userText: 'test timeout with partial stdout',
       maxLen: 20,
       logTag: 'e2e-partial-timeout',
-      timeoutMs: 150,
+      // Leave enough time for the real Node shim to start on loaded CI hosts.
+      // The shim still hangs for 30s, so both attempts must end by timeout.
+      timeoutMs: 1_000,
       retryDelayMs: 20,
     })).rejects.toThrow();
 

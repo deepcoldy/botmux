@@ -24,7 +24,8 @@ import {
   refererMatchesHost,
   type ControlCsrfTokens,
 } from './control-csrf.js';
-import type { DashboardRequestIdentity } from './request-identity.js';
+import { isLegacyDashboardHostAdmin, type DashboardRequestIdentity } from './request-identity.js';
+import { PLUGIN_SERVICE_DECLARED_MAX_BODY_BYTES_LIMIT } from '../core/plugins/manifest.js';
 
 export const PLUGIN_SERVICE_PROXY_HEADER = 'x-botmux-plugin-proxy';
 
@@ -34,7 +35,7 @@ const BLOCKED_FETCH_DESTS = new Set(['document', 'iframe', 'frame', 'object', 'e
 const DEFAULT_HEADER_TIMEOUT_MS = 30_000;
 const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS = 120_000;
-const DEFAULT_MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_UPLOAD_BYTES = PLUGIN_SERVICE_DECLARED_MAX_BODY_BYTES_LIMIT;
 const CLOSE_SOCKET_GRACE_MS = 1_000;
 
 function singleHeaderValue(value: string | string[] | undefined): string | undefined {
@@ -336,7 +337,7 @@ export function createPluginServiceProxyHandler(
   const headerTimeoutMs = deps.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS;
   const uploadIdleTimeoutMs = deps.uploadIdleTimeoutMs ?? DEFAULT_UPLOAD_IDLE_TIMEOUT_MS;
   const uploadTotalTimeoutMs = deps.uploadTotalTimeoutMs ?? DEFAULT_UPLOAD_TOTAL_TIMEOUT_MS;
-  const maxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+  const configuredMaxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
   const requestLoopback = deps.requestLoopback ?? requestLiteralLoopback;
 
   const handle = async (
@@ -345,6 +346,7 @@ export function createPluginServiceProxyHandler(
     url: URL,
     ctx: PluginServiceProxyContext,
   ): Promise<boolean> => {
+    let maxUploadBytes = configuredMaxUploadBytes;
     const rawKind = detectPluginProxyRawTargetKind(req.url);
     const normalizedMatch = /^\/api\/plugins\/[^/]+\/service(?:\/|$)/i.test(url.pathname);
     if (rawKind !== 'service' && !normalizedMatch) return false;
@@ -459,6 +461,28 @@ export function createPluginServiceProxyHandler(
       const record = getInstalledPlugin(parsed.pluginId);
       if (!record) {
         return sendProxyErrorJson(req, res, 404, { ok: false, error: 'plugin_not_found' }, { closeConnection: !req.complete });
+      }
+      if (record.manifest.service?.hostAdminOnly === true && !isLegacyDashboardHostAdmin(identity)) {
+        return sendProxyErrorJson(
+          req,
+          res,
+          403,
+          { ok: false, error: 'plugin_host_admin_required' },
+          { closeConnection: !req.complete },
+        );
+      }
+      const declaredMaxBodyBytes = record.manifest.service?.maxBodyBytes;
+      if (declaredMaxBodyBytes !== undefined) {
+        maxUploadBytes = Math.min(maxUploadBytes, declaredMaxBodyBytes);
+      }
+      if (!isSafeRead && framing.contentLength !== undefined && framing.contentLength > maxUploadBytes) {
+        return sendProxyErrorJson(
+          req,
+          res,
+          413,
+          { ok: false, error: 'body_too_large', maxBodyBytes: maxUploadBytes },
+          { closeConnection: true },
+        );
       }
       if (!record.manifest.service && !record.contributions?.service) {
         return sendProxyErrorJson(
