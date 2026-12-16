@@ -6,6 +6,23 @@ export const INTERNAL_TASK_KINDS = [
   'OFFER', 'ACK', 'STARTED', 'HEARTBEAT', 'PROGRESS', 'RESULT', 'CANCEL', 'RECEIPT', 'PRESENCE', 'BLOCKED', 'RESUMED', 'USAGE', 'CONFIRMATION', 'STOPPED',
 ] as const;
 export type InternalTaskEventKind = typeof INTERNAL_TASK_KINDS[number];
+export const PRESENCE_TTL_MS = 3 * 60_000;
+export const EXECUTION_IDLE_MS = 5 * 60_000;
+
+/** Presence and heartbeat samples are frozen per UTC minute. A late retry
+ * cannot mint a fresh lease. Reject clocks more than a minute ahead, and
+ * never use a time later than the receiving host's own observation. */
+export function internalSampleTime(sample: unknown, now: number, ttl: number): number | undefined {
+  if (typeof sample !== 'number' || !Number.isSafeInteger(sample) || sample < 0
+    || sample > now + 60_000 || now - sample >= ttl) return;
+  return Math.min(sample, now);
+}
+
+export function heartbeatTime(event: InternalTaskEnvelope, now: number): number | undefined {
+  const at = event.payload.observedAt;
+  if (at !== (event.seq - 4) * 60_000) return;
+  return internalSampleTime(at, now, EXECUTION_IDLE_MS);
+}
 export interface InternalTaskEnvelope {
   version: 1;
   eventId: string;
@@ -132,6 +149,8 @@ export function classifyInternalTaskReplay(previousFingerprint: string | undefin
 export interface InternalTaskIngressConfig {
   enabled: boolean;
   fixedChatId: string;
+  /** Outbound only. Upgrade all receivers in the fixed group before enabling. */
+  presentation?: 'text' | 'card';
   peers: Array<{ appId: string; receiverOpenId?: string; unionId?: string }>;
 }
 export interface InternalTaskProviderInput {
@@ -163,6 +182,7 @@ export function resolveInternalTaskSource(input: InternalTaskProviderInput, conf
 /** Invalid opt-in configuration disables this path rather than crashing startup. */
 export function validInternalTaskIngressConfig(value: unknown): value is InternalTaskIngressConfig {
   if (!record(value) || value.enabled !== true || typeof value.fixedChatId !== 'string'
+    || (value.presentation !== undefined && value.presentation !== 'text' && value.presentation !== 'card')
     || !/^oc_[A-Za-z0-9_-]+$/.test(value.fixedChatId) || !Array.isArray(value.peers) || value.peers.length === 0) return false;
   const apps = new Set<string>(), opens = new Set<string>(), unions = new Set<string>();
   for (const peer of value.peers) {

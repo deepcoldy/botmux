@@ -6,7 +6,10 @@ import {
   ensureMessengerVisionReady,
   messengerShellReady,
   navigateToMessenger,
+  openThreadForMessage,
   revealNewMessages,
+  scrollChatListToLatest,
+  waitForReplyLine,
 } from './e2e-browser/helpers.js';
 
 const originalGroupUrl = process.env.FEISHU_TEST_GROUP_URL;
@@ -220,6 +223,155 @@ describe('bounded Messenger loading', () => {
     const page = { evaluate } as any;
     await expect(ensureMessengerVisionReady(page)).resolves.toBeUndefined();
     expect(evaluate).toHaveBeenCalledOnce();
+  });
+});
+
+describe('closed view recovery', () => {
+  it('preserves the navigation error instead of continuing on a closed page', async () => {
+    let closed = false;
+    const navigationError = new Error('Feishu Messenger chat list did not load');
+    const page = {
+      isClosed: () => closed,
+      locator: () => ({ innerText: async () => {
+        if (closed) throw new Error('Target page, context or browser has been closed');
+        return '';
+      } }),
+      getByText: () => ({ count: async () => 0, nth: () => ({ isVisible: async () => false }) }),
+    } as any;
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      const current = now;
+      now = 100_001;
+      return current;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(waitForReplyLine(page, 'ACK-e2e-test-1 reply', {
+      timeoutMs: 200_000,
+      reopen: async () => {
+        closed = true;
+        throw navigationError;
+      },
+    })).rejects.toBe(navigationError);
+  });
+});
+
+describe('topic navigation budgets', () => {
+  const tag = 'e2e-dmthread-codex-2-1234567890123';
+
+  function budgetPage(now: () => number, advance: (ms: number) => void, opts: { readinessMs?: number; filterStepMs?: number } = {}) {
+    const locator: any = {
+      first: () => locator,
+      waitFor: async () => { throw new Error('not visible'); },
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {},
+    };
+    return {
+      locator,
+      page: {
+        evaluate: async (fn: unknown) => {
+          if (typeof fn === 'function') {
+            if (opts.readinessMs) advance(opts.readinessMs);
+            return true;
+          }
+          return [];
+        },
+        waitForFunction: async () => {},
+        goto: async () => {},
+        waitForTimeout: async (ms: number) => { advance(ms); },
+        viewportSize: () => ({ width: 1920, height: 1080 }),
+        mouse: {
+          move: async () => {}, wheel: async () => {}, click: async () => {},
+        },
+        getByText: () => locator,
+      } as any,
+      agent: {
+        aiAct: vi.fn(async () => {}),
+        aiWaitFor: vi.fn(async () => { if (opts.filterStepMs) advance(opts.filterStepMs); }),
+      } as any,
+    };
+  }
+
+  it('does not stack a fresh full list budget after readiness already overran the deadline', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance, { readinessMs: 200_000 });
+
+    const error = await openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 180_000 })
+      .catch((cause: unknown) => cause as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toMatch(/within 180000ms/);
+    // Readiness alone consumed 200s; the old static 120s list budget stacked
+    // to 320s. The fix must not add another full list window.
+    expect(now).toBeLessThan(250_000);
+  });
+
+  it('does not re-arm the filter item window after the filter-tab step spent budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    // List consumes its 30s floor; filter-tab readiness consumes another 20s.
+    const { page, agent } = budgetPage(() => now, advance, { filterStepMs: 20_000 });
+
+    const error = await openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 60_000 })
+      .catch((cause: unknown) => cause as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    // The filter item loop must stop at the shared 60s deadline, not open a
+    // fresh 30s window that reaches ~80s.
+    expect(now).toBeLessThanOrEqual(60_000 + 2_000);
+  });
+
+  it('clamps each filter-tab wait to the shared deadline across two rounds', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance);
+    const waitTimeouts: number[] = [];
+    agent.aiWaitFor = vi.fn(async (_prompt: string, opts?: { timeoutMs?: number }) => {
+      const ms = opts?.timeoutMs ?? 0;
+      waitTimeouts.push(ms);
+      if (waitTimeouts.length === 1) {
+        // First round rejects early after 6s while its clamped budget was 10s.
+        advance(6_000);
+        throw new Error('filter not ready round 1');
+      }
+      advance(ms);
+      throw new Error('filter not ready round 2');
+    });
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 20_000 }))
+      .rejects.toBeInstanceOf(Error);
+
+    // List consumed ~10s. Round 1 was clamped to the remaining 10s; after its
+    // early rejection only ~4s remain, so round 2 must request 4s, not 15s.
+    expect(waitTimeouts[0]).toBe(10_000);
+    expect(waitTimeouts[1]).toBe(4_000);
+    expect(now).toBeLessThanOrEqual(20_000 + 100);
+  });
+});
+
+describe('virtualized chat-list scrolling', () => {
+  it('scrolls the list column, not the open conversation, back toward the newest topics', async () => {
+    const move = vi.fn(async () => {});
+    const wheel = vi.fn(async () => {});
+    const page = {
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: { move, wheel },
+    } as any;
+    await scrollChatListToLatest(page);
+    expect(move).toHaveBeenCalledWith(384, 540);
+    expect(wheel).toHaveBeenCalledOnce();
+    expect(wheel.mock.calls[0][0]).toBe(0);
+    expect(wheel.mock.calls[0][1]).toBeLessThan(-10_000);
   });
 });
 

@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { initWorkerPool, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { init as initSessionStore } from '../src/services/session-store.js';
 import { config } from '../src/config.js';
-import { privateGuidance, recordLateGuidanceFailure, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
 import { dutyStreamingCardSuppressed } from '../src/utils/duty-turn.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import type { Session } from '../src/types.js';
@@ -84,6 +84,31 @@ describe('duty turn terminal ownership', () => {
     expect(dutyStreamingCardSuppressed(ds)).toBe(false);
     worker.killed = true; worker.connected = false; worker.emit('exit', 0, null);
   });
+
+  it.each(['nothing_to_send', 'boundary_unobserved', 'explicit_final_delivered'] as const)(
+    'retries %s if its private record could not be written', async outputDisposition => {
+      const { session, call, turn } = await running('retry-' + outputDisposition);
+      const turnId = turn.dispatchTurnId!;
+      const { worker, ds, waiter } = workerAndDs(session, turnId);
+      waiter.resolve.mockImplementation((text: string) => {
+        if (!recordLateGuidanceFinal(dataDir, session, turnId, text)) throw new Error('missing private record');
+      });
+      waiter.reject = () => {
+        if (!recordLateGuidanceFailure(dataDir, session, turnId)) throw new Error('missing private record');
+      };
+      const handle = worker.listeners('message')[0];
+      const terminal = { type: 'turn_terminal', sessionId: session.sessionId, turnId, status: 'completed', outputDisposition };
+      const dir = join(dataDir, 'duty-sessions');
+      renameSync(dir, dir + '-offline');
+      try {
+        await expect(handle(terminal)).rejects.toThrow('missing private record');
+        expect(ds.pendingWaitPromises.get(turnId)).toBe(waiter);
+      } finally { renameSync(dir + '-offline', dir); }
+      await handle(terminal);
+      expect(ds.pendingWaitPromises.has(turnId)).toBe(false);
+      expect((await call({ op: 'open' })).turns[0]).toMatchObject({ state: 'failed', answer: '' });
+    },
+  );
 
   it('persists worker-exit failure before reopening ordinary no-id card repaints', async () => {
     const { session, call, turn } = await running('worker-exit');

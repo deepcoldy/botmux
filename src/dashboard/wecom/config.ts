@@ -1,3 +1,4 @@
+import { isTMatesSelection } from '../../adapters/tmates/selection.js';
 import {DEFAULT_WECOM_SESSION_MODE,validateWecomSessionMode} from '../../im/wecom/config/session-mode.js';
 import {wecomCommandTriggerConflicts,wecomTriggerPassthrough} from '../../im/wecom/config/command-triggers.js';
 import { resolveCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
@@ -340,6 +341,9 @@ export class WecomDashboardConfig {
           profile.cliPathOverride = (patch.cliRuntime as Record<string, unknown>).executable;
         }
       }
+    }
+    if (isTMatesSelection(cli, typeof profile.wrapperCli === 'string' ? profile.wrapperCli : undefined)) {
+      throw new Error('wecom_invalid_configuration');
     }
     try {
       const sessionMode = body.sessionMode !== undefined ? validateWecomSessionMode(body.sessionMode) : config.sessionMode;

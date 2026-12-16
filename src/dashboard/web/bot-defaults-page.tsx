@@ -1,3 +1,6 @@
+import { useOncallWrite } from './oncall-request.js';
+import { TraceViewer, TraceSettings } from './oncall-traces.js';
+import { OncallWorkbench, OncallSheet, type OncallReviewPanel } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
@@ -56,6 +59,12 @@ import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
+import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
@@ -74,6 +83,8 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-fo
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
+import { RevertDirectDialog } from './revert-direct.js';
+import { revertDirectAppIdFromHash } from './revert-direct-model.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
@@ -82,6 +93,7 @@ import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-ag
 import { ModalDialog } from './modal-dialog.js';
 import { normalizeLauncherCommand, supportsLocalLauncher } from '../../core/cli-launcher-command.js';
 import { resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
+import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../services/qoder-permission-mode.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
@@ -103,11 +115,14 @@ import {
   fallbackCliOptionsState,
   fetchBotDefaults,
   fetchCliOptions,
+  qoderPermissionModeChoices,
   fetchCardBrandLabelEnabled,
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
   fetchGlobalExecutionConcurrency,
+  fetchGlobalCompiledWiki,
   fetchDetectedModels,
+  modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
   fetchDshProfiles,
   createDshProfile,
@@ -189,11 +204,11 @@ import {
   ToggleRow as BaseToggleRow,
   dropdownLabel,
 } from './dashboard-components.js';
-import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ui } from './ui.js';
+import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabel, ui } from './ui.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
+import { SessionPromptInjectionBulk, SessionPromptInjectionFleet } from './session-prompt-injection.js';
 import {
   DEFAULT_GRANT_DURATION_MS,
   DEFAULT_GRANT_QUOTA,
@@ -865,6 +880,11 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
+    // 无关保存的旧响应不得回滚费用选择器：本次 patch 不含 costDisplay 时保留当前值，
+    // 避免早发出的请求带着旧的 costDisplay:'off' 晚到把已选的 usd/cny 改回去。
+    costDisplay: submittedPatch && !Object.hasOwn(submittedPatch, 'costDisplay')
+      ? (bot.costDisplay ?? 'off')
+      : (body.costDisplay ?? bot.costDisplay ?? 'off'),
     disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
       ? bot.disableStreamingCard : body.disableStreamingCard,
     replyCardMode: body.replyCardMode,
@@ -893,10 +913,12 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     replyCardActions: body.replyCardActions,
     replyCardNextStep: body.replyCardNextStep,
     replyCardRecap: body.replyCardRecap,
+    replyCardRecapDefault: body.replyCardRecapDefault,
     taskProgressInCard: body.taskProgressInCard,
     taskProgressMinSteps: body.taskProgressMinSteps,
     botToBotSerialInput: body.botToBotSerialInput,
     cotEnabled: body.cotEnabled,
+    cotShowThinking: body.cotShowThinking,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
     senderTag: body.senderTag,
@@ -932,7 +954,7 @@ export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
   const urlProvider = hashQueryParam('provider');
   const oncallWorkspaceInUrl = !urlProvider || urlProvider === 'lark' || urlProvider === 'feishu';
   const moved = oncallWorkspaceInUrl && sectionId === 'working-dir' && field
-    ? ONCALL_AUTOMATION_SECTION_IDS
+    ? [...ONCALL_AUTOMATION_SECTION_IDS, 'oncall-traces']
       .map(id => findBotDefaultsSection(id))
       .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
     : undefined;
@@ -969,7 +991,7 @@ export function normalizeDeepLinkForBot(
   const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
   const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
   if (oncallWorkspace || !link.section) return link;
-  if ((ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
+  if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
     const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
     if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
   }
@@ -1057,7 +1079,8 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
     // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
     const chrome = document.querySelector<HTMLElement>('.bot-defaults-page .bd-profile-chrome');
     const sticky = block === 'start' && chrome && getComputedStyle(chrome).position === 'sticky';
-    target.style.scrollMarginTop = sticky ? `${chrome.offsetHeight + 12}px` : '';
+    target.style.scrollMarginTop = target.closest?.('.oc-board') ? 'calc(var(--oc-inset, 110px) + 16px)'
+      : sticky ? `${chrome.offsetHeight + 12}px` : '';
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     // A tab-only link leaves the panel at its entry position, even when its button is sticky.
     if (link.section) target.scrollIntoView({ behavior: reduced ? 'instant' : 'smooth', block });
@@ -1163,6 +1186,9 @@ export function BotDefaultsPage() {
   const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
   const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
+  const [pendingRevertDirectAppId, setPendingRevertDirectAppId] = useState<string | null>(() =>
+    revertDirectAppIdFromHash(typeof location === 'undefined' ? '' : location.hash));
+  const [revertDirectAppId, setRevertDirectAppId] = useState<string | null>(null);
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
@@ -1270,6 +1296,17 @@ export function BotDefaultsPage() {
   }, [refresh]);
 
   useEffect(() => {
+    if (!pendingRevertDirectAppId || loading) return;
+    const target = bots.find(bot => bot.larkAppId === pendingRevertDirectAppId);
+    setPendingRevertDirectAppId(null);
+    // One-shot handoff: retain bot selection, but do not reopen a closed dialog
+    // on every refresh. Direct/missing rows fail closed without showing a form.
+    clearHashQueryParam('action');
+    if ((target?.transportMode === 'hosted' || target?.revertDirectPending === true)
+      && ui.hostTerminal) setRevertDirectAppId(target.larkAppId);
+  }, [bots, loading, pendingRevertDirectAppId]);
+
+  useEffect(() => {
     const selectCreated = (event: Event) => {
       const detail = (event as CustomEvent<{platform?:string;connectionId?:string}>).detail;
       if (detail?.platform !== 'wecom' || !detail.connectionId) return;
@@ -1282,6 +1319,8 @@ export function BotDefaultsPage() {
       setActiveTab('common');
     };
     const selectHash = () => {
+      setRevertDirectAppId(null);
+      setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
       if (provider === 'dingtalk') {
         setChoosingDingtalk(true);
@@ -1634,6 +1673,8 @@ export function BotDefaultsPage() {
           ? visibilitySaves.get(selectedBot.larkAppId)
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
+        oncallTarget={summaryTarget ?? deepLinkRef.current}
+        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setQuery(''); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
@@ -1644,6 +1685,7 @@ export function BotDefaultsPage() {
         onModifiedOnly={setModifiedOnly}
         onClearFilter={clearFilter}
         linkedAgent={linkedAgentNames[selectedBot.larkAppId] ?? null}
+        onRevertDirect={ui.hostTerminal ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
       />
     );
   } else {
@@ -1698,7 +1740,7 @@ export function BotDefaultsPage() {
       </div>
       <div className="bd-page-utilities">
         {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
-        {ui.authed ? <SessionPromptInjectionBulk bots={bots} /> : null}
+        {ui.authed ? <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} /> : null}
       </div>
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
@@ -1772,6 +1814,14 @@ export function BotDefaultsPage() {
         </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
+      {revertDirectAppId && bots.some(bot => bot.larkAppId === revertDirectAppId) ? (
+        <RevertDirectDialog
+          open
+          bot={bots.find(bot => bot.larkAppId === revertDirectAppId)!}
+          onClose={() => setRevertDirectAppId(null)}
+          onReverted={() => { void refresh(); }}
+        />
+      ) : null}
     </section></WorkspaceAgentsDialogHost>
   );
 }
@@ -1958,6 +2008,8 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
 }
 
 export function BotDefaultsCard(props: {
+  oncallTarget?: BotDefaultsDeepLink | null;
+  selectOncallBot?(appId: string): void;
   bot: BotDefaultsRow;
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
@@ -1977,6 +2029,7 @@ export function BotDefaultsCard(props: {
   onModifiedOnly(modified: boolean): void;
   onClearFilter(): void;
   linkedAgent?: AgentLockInfo | null;
+  onRevertDirect?(): void;
 }) {
   const tr = useT();
   const { bot, cliState, patchBot } = props;
@@ -1999,7 +2052,7 @@ export function BotDefaultsCard(props: {
     const pane = oncallPanel.current?.closest<HTMLElement>('.bd-detail');
     if (!pane) return;
     if (getComputedStyle(pane).overflowY === 'auto') pane.scrollTo({ top: 0, behavior: 'instant' });
-    else pane.querySelector('.bd-profile-chrome')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+    else pane.closest('main')?.scrollTo({ top: 0, behavior: 'instant' });
   }, [activeTab, bot.larkAppId]);
   const name = bot.botName ?? bot.larkAppId;
   const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
@@ -2019,6 +2072,19 @@ export function BotDefaultsCard(props: {
     return res;
   }, [bot.larkAppId, cardPrefsUrl, patchBot]);
 
+  const hostedTransportControl = (bot.transportMode === 'hosted' || bot.revertDirectPending === true)
+    && props.onRevertDirect ? (
+    <div className="bd-hosted-transport" data-hosted-transport={bot.revertDirectPending === true ? 'pending' : 'hosted'}>
+      <div>
+        <strong>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingTitle' : 'revertDirect.hostedTitle')}</strong>
+        <small>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingDescription' : 'revertDirect.hostedDescription')}</small>
+      </div>
+      <button type="button" data-action="open-revert-direct" onClick={props.onRevertDirect}>
+        {tr(bot.revertDirectPending === true ? 'revertDirect.pendingButton' : 'revertDirect.button')}
+      </button>
+    </div>
+  ) : null;
+
   if (bot.error) {
     return (
       <article className="bd-card bd-profile" data-appid={bot.larkAppId}>
@@ -2030,11 +2096,23 @@ export function BotDefaultsCard(props: {
           </div>
         </header>
         <p className="hint-warn-inline">查询失败：{bot.error}</p>
+        {hostedTransportControl}
       </article>
     );
   }
 
   const def = bot.defaultOncall ?? { enabled: false, workingDir: '', since: 0 };
+
+  const filterBar = <div className="bd-filter-bar" role="search" aria-label={tr('botDefaults.filterPlaceholder')}>
+    <label className="bd-filter-search">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
+      <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
+        placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
+        onChange={event => props.onFilterQuery(event.currentTarget.value)} />
+    </label>
+    <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
+      onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
+  </div>;
 
   return (
     <BotProfileLayout id={bot.larkAppId} avatar={caps.avatar?<BotAvatarControl bot={bot} name={name} patchBot={patchBot}/>:<Html html={botAvatarHtml({name})}/>} identity={<BotProfileIdentity
@@ -2056,17 +2134,9 @@ export function BotDefaultsCard(props: {
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined} tabs={<>
               <BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
-              <div className="bd-filter-bar" role="search" aria-label={tr('botDefaults.filterPlaceholder')}>
-                <label className="bd-filter-search">
-                  <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.2" /><path d="m10 10 3.2 3.2" /></svg>
-                  <input type="search" id="bot-defaults-filter" data-input="botDefaultsFilter" aria-label={tr('botDefaults.filterPlaceholder')}
-                    placeholder={tr('botDefaults.filterPlaceholder')} value={props.filterQuery}
-                    onChange={event => props.onFilterQuery(event.currentTarget.value)} />
-                </label>
-                <button type="button" data-action="bot-defaults-modified-only" aria-pressed={props.modifiedOnly}
-                  onClick={() => props.onModifiedOnly(!props.modifiedOnly)}>{tr('botDefaults.filterModifiedOnly')}</button>
-              </div>
+              {activeTab !== 'oncall' && filterBar}
             </>}>
+      {hostedTransportControl}
       {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
         <div className="bd-startup-blocked" role="alert" data-startup-blocked>
           <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
@@ -2102,24 +2172,43 @@ export function BotDefaultsCard(props: {
         </LazyTabPanel>
         </>:null}
         {supportsOncall && <div ref={oncallPanel} id="bd-panel-oncall" role="tabpanel" aria-labelledby="bd-tab-oncall" className="bd-tab-panel" hidden={activeTab !== 'oncall'}>
-          <OncallWorkspaceOverview bot={bot} onAdjustDirectory={() => props.onLocate('working-dir')}
-            onOpenImprovement={() => props.onLocate('oncall-self-improve')} />
-          <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
-            <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
-              <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
-            </section>
-            <section className="bd-tile oncall-v2-automation" id={botDefaultsSectionDomId('oncall-auto-start')}>
-              <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
-            </section>
-            <section className="bd-tile bd-tile-wide oncall-v2-feedback" id={botDefaultsSectionDomId('oncall-feedback')}>
-              <FeedbackSection {...feedbackProps} active={activeTab === 'oncall'} variant="oncall"
-                onOpenAdvanced={() => props.onLocate('feedback')} />
-            </section>
-            <section className="bd-tile bd-tile-wide oncall-v2-panel" id={botDefaultsSectionDomId('oncall-self-improve')}>
-              <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
-                onSummary={setOncallStatus} />
-            </section>
-          </BdTabGrid>
+          <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
+            onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
+            renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
+              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => { props.onClearFilter(); props.onTabChange('common'); }}
+              target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
+              filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
+              onAdjustDirectory={() => props.onLocate('working-dir')}>
+              {page => <BdTabGrid layout="oncall" className="bd-oncall-workspace-grid" filter={filterForTab('oncall')}>
+                <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-owner-group-follow')}>
+                  <OwnerGroupFollowControls bot={bot} patchBot={patchBot} flat />
+                </section>
+                <section className="bd-tile oncall-v2-automation" hidden={page !== 'automation'} id={botDefaultsSectionDomId('oncall-auto-start')}>
+                  <AutoStartControls bot={bot} putCardPref={putCardPref} flat />
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-feedback" hidden={page !== 'feedback'} id={botDefaultsSectionDomId('oncall-feedback')}>
+                  <FeedbackSection {...feedbackProps} active={activeTab === 'oncall' && (page === 'feedback' || page === 'search')} variant="oncall"
+                    onOpenAdvanced={() => props.onLocate('feedback')} />
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'review' || !bot.defaultOncall?.enabled} id={botDefaultsSectionDomId('oncall-self-improve')}>
+                  {bot.defaultOncall?.enabled && <>
+                    <div data-oc-section="history" hidden={page === 'search'}>{review.history}</div>
+                    {review.editor}
+                  </>}
+                </section>
+                <section className="bd-tile bd-tile-wide oncall-v2-panel" hidden={page !== 'traces'} id={botDefaultsSectionDomId('oncall-traces')}>
+                  <TraceViewer bot={bot} active={activeTab === 'oncall' && page === 'traces'}
+                    expand={page === 'search' || props.oncallTarget?.field === 'botDefaults.oncallTraceDirField'}
+                    setup={() => props.onLocate('working-dir')}>
+                    {usage => <AgentManagedLock lock={props.linkedAgent} section="workspace">
+                      <TraceSettings bot={bot} usage={usage}
+                        key={JSON.stringify([bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceRetentionDays])}
+                        saved={defaultOncall => patchBot(bot.larkAppId, { defaultOncall })} />
+                    </AgentManagedLock>}
+                  </TraceViewer>
+                </section>
+              </BdTabGrid>}
+            </OncallWorkbench>} />
         </div>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
@@ -2224,6 +2313,9 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
+            </section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <CompiledWikiSection bot={bot} patchBot={patchBot} />
             </section>
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
@@ -5043,6 +5135,13 @@ export function BotAgentSection(props: {
   // headless runner. `touched` gates whether a save sends the field at all.
   const [dshRuntime, setDshRuntime] = useState<'official' | 'tui'>(bot.dshRuntime === 'tui' ? 'tui' : 'official');
   const [dshRuntimeTouched, setDshRuntimeTouched] = useState(false);
+  const [qoderPermissionMode, setQoderPermissionMode] = useState<'' | QoderPermissionMode>(
+    normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '',
+  );
+  const [qoderPermissionModeTouched, setQoderPermissionModeTouched] = useState(false);
+  // Set to the bot key while a Qoder save is unconfirmed by an older daemon.
+  // The parent resync effect must not clear the local draft/dirty in that window.
+  const qoderUnconfirmedAppRef = useRef<string | null>(null);
   const [dshProfile, setDshProfile] = useState(bot.dshProfile ?? '');
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
@@ -5095,6 +5194,13 @@ export function BotAgentSection(props: {
     setTurnTimeoutError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
+    // Preserve an unconfirmed Qoder draft across the parent resync triggered by
+    // syncSavedBot (model/cliId patch). A different bot clears the marker.
+    if (qoderUnconfirmedAppRef.current !== providerBotKey(bot)) {
+      qoderUnconfirmedAppRef.current = null;
+      setQoderPermissionMode(normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? '');
+      setQoderPermissionModeTouched(false);
+    }
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
@@ -5118,6 +5224,8 @@ export function BotAgentSection(props: {
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
     bot.dshRuntime,
+    bot.qoderPermissionMode,
+    bot.disableCliBypass,
     bot.cliConfigDir,
     runtimeConfigKey,
     bot.wrapperCli,
@@ -5130,6 +5238,10 @@ export function BotAgentSection(props: {
   const availabilityStatus = useCliAvailability(cliKey, option, isWecomSource(bot)?undefined:bot.larkAppId, cliAvailabilityRevision(bot),undefined,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined);
   const suggestions = modelSuggestionsForOption(option, cliState);
   const modelDisabledByCli = option?.gateway === 'ttadk' && option.acceptsModel === false;
+  const persistedCliKey = agentSelectionKey(bot, props.sessionFallback);
+  const modelCatalogBotId = isWecomSource(bot)
+    ? undefined
+    : modelCatalogBotIdForSelection(cliKey, persistedCliKey, bot.larkAppId);
   // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<Awaited<ReturnType<typeof fetchDetectedModels>>>(null);
   const [detectingModels, setDetectingModels] = useState(false);
@@ -5178,7 +5290,7 @@ export function BotAgentSection(props: {
     setModelCatalogSettled(false);
     const currentGeneration = generation;
     const cancel = afterNextPaint(() => {
-      void fetchDetectedModels(cliKey, isWecomSource(bot)?undefined:bot.larkAppId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
+      void fetchDetectedModels(cliKey, modelCatalogBotId,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined)
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
@@ -5203,7 +5315,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot, customLauncherMode, modelDisabledByCli]);
+  }, [cliKey, bot, customLauncherMode, modelDisabledByCli, modelCatalogBotId]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -5436,6 +5548,9 @@ export function BotAgentSection(props: {
               ? { reasoningEffort: { mode: 'custom' as const, value: nativeEffort } }
               : {}),
           };
+      // Whether this save explicitly sent the Qoder mode; used to detect an
+      // older daemon whose PUT response omits the field (unconfirmed save).
+      const qoderFieldSent = saveCliId === 'qodercli' && qoderPermissionModeTouched;
       const body = {
         cliId: cliKey,
         ...(codexProfileTouched ? { codexProfile: codexProfile || null } : {}),
@@ -5456,13 +5571,21 @@ export function BotAgentSection(props: {
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
         ...(cliKey === 'dsh' && dshProfileTouched ? { dshProfile: dshProfile || null } : {}),
-        // Config profile: only when edited (absent = daemon preserves); '' clears.
+        ...(saveCliId === 'qodercli' && qoderPermissionModeTouched
+          ? { qoderPermissionMode: qoderPermissionMode || null }
+          : {}),
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
       const res = await sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/agent`, body);
       if (currentAgentAppId.current !== providerBotKey(bot)) return;
+      // A daemon that predates qoderPermissionMode accepts the PUT but omits the
+      // field from its response. Treat that as unconfirmed: keep the draft/dirty
+      // and warn instead of showing a successful save that never persisted.
+      const qoderUnconfirmed = qoderFieldSent
+        && res.ok && res.body && !Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode');
+      qoderUnconfirmedAppRef.current = qoderUnconfirmed ? providerBotKey(bot) : null;
       const syncSavedBot = () => patchBot(providerBotKey(bot), {
           cliId: res.body.cliId,
           cliRuntime: res.body.cliRuntime === undefined
@@ -5489,6 +5612,12 @@ export function BotAgentSection(props: {
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
+          qoderPermissionMode: res.body.qoderPermissionMode === undefined
+            ? bot.qoderPermissionMode ?? null
+            : (normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? null),
+          disableCliBypass: typeof res.body.disableCliBypass === 'boolean'
+            ? res.body.disableCliBypass
+            : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
@@ -5543,11 +5672,13 @@ export function BotAgentSection(props: {
           // actionable. Malformed/blank entries render as `unknown` rather than
           // silently disappearing.
           residualIdText(summary, tr),
+          // Older daemon accepted the PUT but never persisted the Qoder mode.
+          qoderUnconfirmed ? tr('botDefaults.qoderPermissionModeUnsupportedDaemon') : '',
         ].filter(Boolean);
         const closedText = notes.join(' · ');
         // `hasResidual` (count OR ids), not the count alone — a payload carrying
         // only ids must still lose the green tick.
-        const hadProblem = summary.hasResidual || failedCount > 0;
+        const hadProblem = summary.hasResidual || failedCount > 0 || qoderUnconfirmed;
         setAgentStatus(res.body.availabilityWarning
           ? { text: `⚠️ ${res.body.availabilityWarning}${closedText ? ` · ${closedText}` : ''}` }
           : hadProblem
@@ -5569,6 +5700,18 @@ export function BotAgentSection(props: {
         setModelBackendVariantTouched(false);
         setTurnTimeoutError(null);
         setDshRuntimeTouched(false);
+        // Re-sync the Qoder draft from the authoritative saved value and clear its
+        // dirty flag; otherwise a second unrelated save keeps sending the mode and
+        // can clobber a change made through /botconfig in between. Only overwrite
+        // the draft when the response explicitly carries the key: an older daemon
+        // omits it, and an unedited draft must not be reset to empty. If we sent
+        // the field but it was omitted, qoderUnconfirmed keeps draft + dirty.
+        if (Object.prototype.hasOwnProperty.call(res.body, 'qoderPermissionMode')) {
+          setQoderPermissionMode(normalizeQoderPermissionMode(res.body.qoderPermissionMode) ?? '');
+          setQoderPermissionModeTouched(false);
+        } else if (qoderFieldSent) {
+          // Unconfirmed save: keep the draft and dirty flag (warning shown).
+        }
         setRuntimeTouched(false);
         setCliSelectionTouched(false);
         const savedWrapperCli = res.body.wrapperCli === undefined
@@ -5739,7 +5882,12 @@ export function BotAgentSection(props: {
   const isCodexSelection = selectedCliId === 'codex' || selectedCliId === 'codex-app';
   const isReasoningSelection = cliSupportsReasoningEffort(cliKey);
   const isDsh = selectedCliId === 'dsh';
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli';
+  const isQoder = selectedCliId === 'qodercli';
+  const qoderBypassDisabled = bot.disableCliBypass === true;
+  const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
+    ? ''
+    : qoderPermissionMode;
+  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -5857,7 +6005,9 @@ export function BotAgentSection(props: {
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
-  const cliOptions=botCliDisplayOptions(cliState.options,cliKey,availabilityStatus,usesAlternativeCodexExecutable,tr);
+  const options = providerOf(bot) === 'lark' && !bot.apiOnly
+    ? cliState.options : cliState.options.filter(option => option.id !== 'tmates');
+  const cliOptions = botCliDisplayOptions(options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
   const dynamicSkillOptions = [
     { value: 'dynamic', label: tr('botDefaults.skillInjectionDynamic') },
   ];
@@ -6236,6 +6386,46 @@ export function BotAgentSection(props: {
           </div>
         </div>
       )}
+      {isQoder && (
+        <div className="bd-row">
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.qoderPermissionModeHelp')}>{tr('botDefaults.qoderPermissionModeTitle')}</FieldTitle>
+            <DropdownField
+              dataInput="agentQoderPermissionMode"
+              ariaLabel={tr('botDefaults.qoderPermissionModeTitle')}
+              value={effectiveQoderPermissionModeValue}
+              disabled={agentBusy}
+              options={[
+                {
+                  value: '',
+                  label: tr(qoderBypassDisabled
+                    ? 'botDefaults.qoderPermissionModeDefaultSafe'
+                    : 'botDefaults.qoderPermissionModeDefaultYolo'),
+                },
+                ...qoderPermissionModeChoices(qoderBypassDisabled).map(mode => ({
+                  value: mode,
+                  label: tr(
+                    mode === 'default' ? 'botDefaults.qoderPermissionModeOptionDefault'
+                    : mode === 'acceptEdits' ? 'botDefaults.qoderPermissionModeOptionAcceptEdits'
+                    : mode === 'auto' ? 'botDefaults.qoderPermissionModeOptionAuto'
+                    : mode === 'dontAsk' ? 'botDefaults.qoderPermissionModeOptionDontAsk'
+                    : 'botDefaults.qoderPermissionModeOptionYolo',
+                  ),
+                })),
+              ]}
+              onChange={next => {
+                setQoderPermissionMode((normalizeQoderPermissionMode(next) ?? '') as '' | QoderPermissionMode);
+                setQoderPermissionModeTouched(true);
+              }}
+            />
+            {qoderBypassDisabled && (
+              <p className="bd-runtime-note">
+                {tr('botDefaults.qoderPermissionModeBypassDisabledNote')}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
       {(selectedCliId === 'codex' || codexProfile) && <CodexProfilePicker
         providerConnectionId={isWecomSource(bot)?bot.providerBotId:undefined}
         appId={providerBotKey(bot)} contextKey={bot}
@@ -6582,7 +6772,7 @@ function skillInjectionResolved(bot: BotDefaultsRow): string {
   return override || def;
 }
 
-interface ImprovementView {
+export interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
   botCliEligible?: boolean;
@@ -6604,6 +6794,7 @@ interface ImprovementView {
     coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
     dropped?: Array<{ targetId: string; reason: string }>;
     notification: ImprovementProposal['notification']['state'];
+    publications?: ImprovementProposal['publications'];
     snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
     edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
   }>;
@@ -6640,11 +6831,13 @@ function oncallBrowserId(): string {
 }
 
 const improvementReadinessLabels = {
+  authorized: 'botDefaults.oncallV2Authorized',
   ready: 'botDefaults.oncallImproveReady', disabled: 'botDefaults.summaryOff', paused: 'botDefaults.oncallImprovePaused',
   owner_unresolved: 'botDefaults.oncallImproveOwner', user_authorization_required: 'botDefaults.oncallImproveNeedsAuth',
   app_permissions_required: 'botDefaults.oncallImproveAppPermissions', group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
+  no_oncall_groups: 'botDefaults.oncallImproveNoOncallGroups', no_expansion_groups: 'botDefaults.oncallImproveNoExpansionGroups',
   temporarily_unavailable: 'botDefaults.oncallImproveUnavailable', expansion_include_required: 'botDefaults.ownerGroupFollowIncludeRequired',
-} as const;
+} as const satisfies Record<ImprovementReadiness['state'], string>;
 
 const improvementProposalLabels = {
   pending: 'botDefaults.oncallImprovePending', approved: 'botDefaults.oncallImproveApplying', applying: 'botDefaults.oncallImproveApplying',
@@ -6658,6 +6851,7 @@ const improvementRunStatusLabels = {
   duplicate: 'botDefaults.oncallImproveRunStatus.duplicate',
   not_due: 'botDefaults.oncallImproveRunStatus.not_due',
   stale: 'botDefaults.oncallImproveRunStatus.stale',
+  waiting_for_groups: 'botDefaults.oncallImproveSummaryWaiting',
   ...improvementReadinessLabels,
 } as const;
 
@@ -6673,6 +6867,9 @@ function runningLabel(tr: (key: string, vars?: Record<string, string | number>) 
 }
 
 const improvementRunErrorLabels = {
+  group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
+  no_oncall_groups: 'botDefaults.oncallImproveNoOncallGroups',
+  no_expansion_groups: 'botDefaults.oncallImproveNoExpansionGroups',
   isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
   isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
   isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
@@ -6714,15 +6911,21 @@ const isolatedCliRunErrors = new Set([
 ]);
 
 function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
-  const key = improvementRunStatusLabels[status as keyof typeof improvementRunStatusLabels];
+  const key = ownLabel(improvementRunStatusLabels, status);
   return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
 }
 
 function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
   const code = error?.trim() || 'run_failed';
   if (isCurrentBotCliFailure(code)) return tr(`botDefaults.oncallImproveRunError.${code}`);
-  const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
+  const key = ownLabel(improvementRunErrorLabels, code);
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
+}
+
+function formatImprovementProposal(tr: ReturnType<typeof useT>, state: string): string {
+  const key = ownLabel(improvementProposalLabels, state);
+  // Unknown/prototype state: show the raw string rather than indexing Object.prototype.
+  return key ? tr(key) : state;
 }
 
 function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
@@ -6730,6 +6933,11 @@ function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): 
   if (a.id && b.id) return a.id === b.id;
   return !a.id && !b.id && a.state === b.state && a.error === b.error
     && a.date === b.date && a.startedAt === b.startedAt;
+}
+
+function hasReviewGrant(state?: ImprovementReadiness['state']) {
+  return state === 'authorized' || state === 'ready' || state === 'no_oncall_groups'
+    || state === 'no_expansion_groups' || state === 'group_history_unavailable';
 }
 
 interface ImprovementAuthorizationResponse {
@@ -6753,6 +6961,11 @@ function scheduleMode(weekdays: number[] | undefined, customPicked: boolean): Sc
   if (!weekdays) return 'daily';
   return JSON.stringify(weekdays) === JSON.stringify(WORKDAYS) ? 'workdays' : 'custom';
 }
+const SCHEDULE_MODE_KEY: Record<ScheduleMode, string> = {
+  daily: 'botDefaults.oncallV2Frequency_daily',
+  workdays: 'botDefaults.oncallV2Frequency_workdays',
+  custom: 'botDefaults.oncallV2Frequency_custom',
+};
 
 /** Toggle one day; keep at least one, and store all seven as "every day". */
 function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | undefined {
@@ -6762,12 +6975,24 @@ function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | 
   return days.length === 7 ? undefined : days;
 }
 
+function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistries']): string {
+  if (!registries) return '';
+  const rows = Object.entries(registries).map(([name, commands]) => [
+    `  ${JSON.stringify(name)}: {`,
+    `    "latest": ${JSON.stringify(commands.latest)},`,
+    `    "publish": ${JSON.stringify(commands.publish)}`,
+    '  }',
+  ].join('\n'));
+  return `{\n${rows.join(',\n')}\n}`;
+}
+
 function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
   return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
     && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
     && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
     && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
     && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
+    && JSON.stringify(a.skillRegistries ?? null) === JSON.stringify(b.skillRegistries ?? null)
     && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
 }
 
@@ -6777,49 +7002,39 @@ function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotD
     || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
-export function OncallWorkspaceOverview({ bot, onAdjustDirectory, onOpenImprovement }: {
-  bot: BotDefaultsRow; onAdjustDirectory(): void; onOpenImprovement(): void;
-}) {
-  const tr = useT();
-  const working = bot.defaultOncall?.enabled === true;
-  return <div className="oncall-v2 oncall-v2-overview">
-    <section className="oncall-v2-mode">
-      <div className="oncall-v2-inline">
-        <span className={`oncall-improve-pill ${working ? 'is-ready' : 'is-muted'}`}><i className={`oncall-v2-dot ${working ? 'is-ready' : ''}`} />
-          {tr(working ? 'botDefaults.oncallV2ModeOn' : 'botDefaults.oncallV2ModeOff')}</span>
-        {working ? <>
-          <span className="oncall-v2-divider oncall-v2-directory"><span>{tr('botDefaults.oncallV2Directory')}</span> <code title={bot.defaultOncall?.workingDir}>{bot.defaultOncall?.workingDir}</code></span>
-          {bot.defaultOncall?.traceDir && <span className="oncall-v2-divider oncall-v2-directory">
-            <span>{tr('botDefaults.oncallTraceDirectory')}</span> <code title={bot.defaultOncall.traceDir}>{bot.defaultOncall.traceDir}</code>
-          </span>}
-          <span className="oncall-v2-divider">{tr('botDefaults.oncallV2Groups')} <strong>{tr('botDefaults.oncallV2GroupCount', { count: bot.oncallChatCount ?? 0 })}</strong></span>
-        </> : <span>{tr('botDefaults.oncallV2ModeHelp')}</span>}
-      </div>
-      <div className="oncall-v2-actions">
-        <button type="button" className="btn-sm" onClick={onAdjustDirectory}>{tr(working ? 'botDefaults.oncallV2Adjust' : 'botDefaults.oncallV2ChooseDirectory')}</button>
-        {working && <button type="button" className="oncall-v2-text-button" data-action="open-oncall-improvement"
-          aria-controls={botDefaultsSectionDomId('oncall-self-improve')} onClick={onOpenImprovement}>{tr('botDefaults.oncallV2Jump')}</button>}
-      </div>
-    </section>
-  </div>;
-}
-
-export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
+export function OncallImprovementSection({ bot, patchBot, active, onSummary, renderWorkspace, onEditAnalyzer }: {
   bot: BotDefaultsRow; patchBot: PatchBot; active: boolean;
   onSummary?(value: OncallSummaryState | undefined): void;
+  renderWorkspace?(review: OncallReviewPanel): ReactNode;
+  onEditAnalyzer?(): void;
 }) {
   const tr = useT();
   const analyzerReasonId = useId();
   const sendJson = useContext(BotProfileRequestContext);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/oncall-self-improvement`;
   const [browser] = useState(oncallBrowserId);
+  const write = useOncallWrite(browser);
   const [view, setView] = useState<ImprovementView | null>(null);
+  const [loading, setLoading] = useState(true);
   const [ownerRequired, setOwnerRequired] = useState(false);
   const [draft, setDraft] = useState<OncallSelfImprovementConfig>(() => bot.oncallSelfImprovement ?? {
     enabled: false, time: '18:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [], playbookSkillName: 'oncall-playbook',
   });
   const initialDraft = useRef(draft);
+  const [registryText, setRegistryText] = useState<string>();
+  const [registryJsonInvalid, setRegistryJsonInvalid] = useState(false);
+  const editRegistries = (value: string) => {
+    setRegistryText(value);
+    try {
+      const skillRegistries = value.trim() ? JSON.parse(value) : undefined;
+      if (skillRegistries !== undefined && (!skillRegistries || typeof skillRegistries !== 'object' || Array.isArray(skillRegistries))) {
+        throw new Error('invalid_skill_registries');
+      }
+      setDraft(current => ({ ...current, skillRegistries: skillRegistries && Object.keys(skillRegistries).length ? skillRegistries : undefined }));
+      setRegistryJsonInvalid(false);
+    } catch { setRegistryJsonInvalid(true); }
+  };
   const [template, setTemplate] = useState<string | null>();
   const [rolePreview, setRolePreview] = useState<string | null>();
   const [repairUrl, setRepairUrl] = useState<string>();
@@ -6832,12 +7047,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const [authLink, setAuthLink] = useState<{ href: string; scopeKey: string; loopback: boolean } | null>(null);
   const [callbackUrl, setCallbackUrl] = useState('');
   const [skillQuery, setSkillQuery] = useState('');
+  const [pickSkills, setPickSkills] = useState(false);
   const [copied, setCopied] = useState(false);
   const followUp = useRef(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const scopeKey = JSON.stringify(draft.expansion ?? null);
+  const followEnabled = bot.ownerGroupFollow?.enabled === true;
+  const scopeKey = JSON.stringify([draft.expansion ?? null, followEnabled]);
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [manualKey, setManualKey] = useState<string>();
+  const [runAction, setRunAction] = useState(false);
   const [pendingRun, setPendingRun] = useState<{ id?: string; baseline: ImprovementView['run'] | undefined } | null>(null);
   const viewRunRef = useRef<ImprovementView['run'] | undefined>(undefined);
   viewRunRef.current = view?.run;
@@ -6856,15 +7074,28 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         if (!current) return;
         if (result.ok && Array.isArray(result.body?.candidates) && Array.isArray(result.body?.proposals)) {
           setView(result.body);
+          // Resolve the default once, without changing stored analyzers or a draft edited while loading.
+          if (!bot.oncallSelfImprovement && !result.body.config && result.body.botCliEligible) {
+            const initial = initialDraft.current;
+            if (initial.analyzer.kind === 'isolated-cli') {
+              const preferred: OncallSelfImprovementConfig = { ...initial, analyzer: { kind: 'bot-cli', scope: 'current-bot' } };
+              initialDraft.current = preferred;
+              setDraft(current => current === initial ? preferred : current);
+            }
+          }
           setOwnerRequired(false);
           if (before && result.body.cursorExpired) setPages([]);
-        } else setOwnerRequired(result.status === 403);
+        } else {
+          if (result.status === 403 || result.status === 401) setView(null);
+          setOwnerRequired(result.status === 403 && (result.body as { error?: string })?.error === 'owner_required');
+        }
       } catch { /* A stopped daemon can still display the saved configuration. */ }
+      finally { if (current) setLoading(false); }
     };
     void refresh();
     const timer = active ? setInterval(() => void refresh(), runPollingMs) : undefined;
     return () => { current = false; clearInterval(timer); };
-  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs]);
+  }, [active, busy, before, browser, sendJson, url, onSummary, working, runPollingMs, bot.oncallSelfImprovement]);
 
   useEffect(() => {
     setPendingRun(null);
@@ -6881,23 +7112,49 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     }
   }, [pendingRun, tr, view?.run]);
 
-  const action = useCallback(async (command: string, body: unknown = {}) => {
-    setBusy(true);
-    setNotice('');
-    setRepairUrl(undefined);
+  useEffect(() => {
+    if (!runAction || !notice || pendingRun) return;
+    const timer = setTimeout(() => setRunAction(false), 8000);
+    return () => clearTimeout(timer);
+  }, [runAction, notice, pendingRun]);
+
+  const checkGeneration = useRef(0);
+  const action = useCallback(async (command: string, body: unknown = {}, background = false) => {
+    const generation = ++checkGeneration.current;
+    if (!background) {
+      setRunAction(command === 'run');
+      setBusy(true);
+      setNotice('');
+      setRepairUrl(undefined);
+    }
     if (command === 'authorize') {
       setAuthLink(null);
       setCallbackUrl('');
     }
     try {
       const saved = command === 'save';
-      const headers = { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() };
-      const result = await sendJson(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body, headers);
+      let result = await write(saved ? 'PUT' : 'POST', saved ? url : `${url}/${command}`, body);
+      if (background && generation !== checkGeneration.current) return;
+      // Only an explicit repair click may publish. Continue directly to consent once published.
+      if (command === 'repair-permissions' && result.ok && result.body?.ok) {
+        const grant = result.body.readiness as ImprovementReadiness;
+        command = result.body.canAuthorize
+          ? grant.state === 'authorized' && !grant.missingFollowScopes?.length ? 'check' : 'authorize'
+          : 'check';
+        setAuthLink(null);
+        setCallbackUrl('');
+        result = await write('POST', `${url}/${command}`, body);
+      }
       const responseReadiness = result.body?.readiness;
       const updateAuthorization = () => {
         if (!responseReadiness) return;
-        setAuthorization({ readiness: responseReadiness, diagnostics: result.body.diagnostics, scopeKey });
-        if (responseReadiness.state === 'ready') {
+        setAuthorization(previous => ({
+          // An OAuth link is not a history probe. Preserve an existing successful review check.
+          readiness: responseReadiness.state === 'authorized' && previous?.scopeKey === scopeKey
+            && previous.readiness.state === 'ready' ? { ...responseReadiness, state: 'ready' } : responseReadiness,
+          diagnostics: result.body.diagnostics, scopeKey,
+        }));
+        if (command !== 'authorize' && hasReviewGrant(responseReadiness.state) && !responseReadiness.missingFollowScopes?.length) {
           setAuthLink(null);
           setCallbackUrl('');
         }
@@ -6914,7 +7171,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       }
       if (!result.ok) {
         if (command === 'oauth-callback') updateAuthorization();
-        if (result.status === 403) setOwnerRequired(true);
+        if (result.status === 403 && result.body?.error === 'owner_required') { setOwnerRequired(true); setView(null); }
+        if (result.status === 403 && result.body?.error === 'control_csrf_invalid') {
+          setNotice(tr('workspaceAgents.error.control_csrf_invalid'));
+          return;
+        }
         const rawMessage = typeof result.body?.message === 'string' ? result.body.message.replace(/^[❌✅]\s*/u, '').trim() : '';
         if (command === 'oauth-callback' && rawMessage) {
           setNotice(rawMessage);
@@ -6935,6 +7196,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       if (saved) {
         setView(result.body);
         if (result.body.config) setDraft(result.body.config);
+        setRegistryText(undefined);
+        setRegistryJsonInvalid(false);
         setAuthorization(null);
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
@@ -6950,7 +7213,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         // mismatch) and append any missing-scope warning instead of hiding either behind a generic notice.
         const detail = [message, warning].filter(Boolean).join(' ');
         if (detail) setNotice(detail);
-        else if (responseReadiness?.state === 'ready') setNotice(tr('botDefaults.oncallV2CallbackDone'));
+        else if (hasReviewGrant(responseReadiness?.state) && !responseReadiness?.missingFollowScopes?.length) setNotice(tr('botDefaults.oncallV2CallbackDone'));
         else setNotice(tr('botDefaults.oncallV2CallbackNotReady'));
       }
       if (command === 'repair-permissions') {
@@ -6978,9 +7241,9 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         try { window.open(result.body.authUrl, '_blank', 'noopener,noreferrer'); } catch { /* The fallback stays visible. */ }
       }
     } catch {
-      setNotice(tr('botDefaults.oncallImproveUnavailable'));
-    } finally { setBusy(false); }
-  }, [bot.larkAppId, browser, patchBot, scopeKey, sendJson, tr, url]);
+      if (!background) setNotice(tr('botDefaults.oncallImproveUnavailable'));
+    } finally { if (!background) setBusy(false); }
+  }, [bot.larkAppId, patchBot, scopeKey, tr, url, write]);
 
   const authDisabled = busy || ownerRequired || !working;
   const authDisabledReason = busy ? tr('botDefaults.oncallImproveBusy') : ownerRequired ? tr('botDefaults.oncallImproveOwner')
@@ -6999,20 +7262,51 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
 
   const checked = authorization?.scopeKey === scopeKey ? authorization : null;
   const saved = view?.config ?? bot.oncallSelfImprovement;
-  const isDirty = !sameOncallImprovementConfig(saved ?? initialDraft.current, draft);
-  const savedReadiness = saved?.enabled && JSON.stringify(saved.expansion ?? null) === scopeKey ? view?.readiness : null;
-  const readiness = checked?.readiness ?? savedReadiness;
-  const diagnostics = checked ? checked.diagnostics : savedReadiness ? view?.diagnostics : undefined;
-  const missing = diagnostics?.appPermissions.scopes.filter(item => item.status === 'missing') ?? [];
+  const isDirty = registryJsonInvalid || !sameOncallImprovementConfig(saved ?? initialDraft.current, draft);
+  const savedReadiness = saved?.enabled && JSON.stringify(saved.expansion ?? null) === JSON.stringify(draft.expansion ?? null)
+    ? view?.readiness : null;
+  // A fresh daemon probe can complete a pending group check without a manual refresh.
+  // Readiness and diagnostics must be selected from the same snapshot: a newer
+  // polled readiness (GET status carries no diagnostics) must not be paired with
+  // an older /check response's missing-scope diagnostics, which would strand the
+  // repair state and keep the trial run disabled.
+  const savedReadinessWins = Boolean(savedReadiness && checked && savedReadiness.checkedAt > checked.readiness.checkedAt);
+  const readiness = savedReadinessWins ? savedReadiness : checked?.readiness ?? savedReadiness;
+  const diagnostics = savedReadinessWins
+    ? view?.diagnostics
+    : checked ? checked.diagnostics : savedReadiness ? view?.diagnostics : undefined;
+  const appScopes = diagnostics?.appPermissions.scopes ?? [];
+  const userScopes = diagnostics?.userPermissions?.scopes ?? [];
+  const reviewNeedsUserOAuth = Boolean(draft.expansion);
+  const oauthOfferable = reviewNeedsUserOAuth || followEnabled;
+  const requiredUserIssues = userScopes.filter(item => !item.followOnly
+    && (item.status === 'missing' || item.status === 'pending_publication'));
+  const missing = [...appScopes, ...userScopes].filter(item => item.status === 'missing');
   const redirect = diagnostics?.redirect;
-  const needsRepair = diagnostics?.appPermissions.status === 'missing' || diagnostics?.appPermissions.status === 'pending_publication'
-    || redirect?.status === 'missing' || diagnostics?.publication.status === 'unpublished';
-  const ready = working && !ownerRequired && readiness?.state === 'ready' && !needsRepair;
+  const redirectMissing = reviewNeedsUserOAuth && redirect?.status === 'missing';
+  const redirectRepair = oauthOfferable && redirect?.status === 'missing';
+  const followOnlyRepair = userScopes.some(item => item.followOnly
+    && (item.status === 'missing' || item.status === 'pending_publication'));
+  const blockingRepair = diagnostics?.appPermissions.status === 'missing' || diagnostics?.appPermissions.status === 'pending_publication'
+    || requiredUserIssues.length > 0 || redirectMissing || diagnostics?.publication.status === 'unpublished';
+  const needsRepair = blockingRepair || followOnlyRepair || redirectRepair;
+  const state = readiness?.state;
+  const noGroupCandidates = state === 'no_oncall_groups' || state === 'no_expansion_groups';
+  const followPending = followEnabled && !!readiness?.missingFollowScopes?.length;
+  const ready = working && !ownerRequired && state === 'ready' && !blockingRepair;
+  const collection = !ownerRequired && (state === 'no_oncall_groups' || state === 'no_expansion_groups' || state === 'group_history_unavailable')
+    ? state : undefined;
+  const reviewComplete = (!!collection || ready) && !blockingRepair;
+  const grantComplete = reviewComplete && !needsRepair && !followPending;
+  const waiting = grantComplete && noGroupCandidates;
   const pendingCount = view?.pendingCount ?? view?.proposals.filter(p => p.state === 'pending').length ?? 0;
-  const tone = ready ? 'ready' : 'warn';
-  const summaryText = missing.length > 0 ? tr('botDefaults.oncallV2SummaryMissing', { count: missing.length })
-    : ready && pendingCount > 0 ? tr('botDefaults.oncallV2SummaryPending', { count: pendingCount })
-    : working && saved?.enabled ? tr('botDefaults.oncallV2SummaryTime', { time: saved.time }) : '';
+  const tone = ready && !needsRepair && !followPending ? 'ready' : 'warn';  const summaryText = missing.length > 0 ? tr('botDefaults.oncallV2SummaryMissing', { count: missing.length })
+    : followPending ? tr('botDefaults.oncallImproveFollowPending')
+    : waiting ? tr('botDefaults.oncallImproveSummaryWaiting')
+    : grantComplete && collection === 'group_history_unavailable' ? tr('botDefaults.oncallImproveNoHistory')
+    : !ready ? tr('botDefaults.oncallImproveSummaryPending')
+    : pendingCount > 0 ? tr('botDefaults.oncallV2SummaryPending', { count: pendingCount })
+    : saved?.enabled ? tr('botDefaults.oncallV2SummaryTime', { time: saved.time }) : '';
   useEffect(() => {
     onSummary?.(working && saved?.enabled ? { tone, value: summaryText } : undefined);
   }, [onSummary, working, saved?.enabled, tone, summaryText]);
@@ -7024,7 +7318,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     const key = `${url}:${scopeKey}`;
     if (attemptedCheck.current === key) return;
     attemptedCheck.current = key;
-    void action('check', { config: draft });
+    void action('check', { config: draft }, true);
   }, [action, active, bot, busy, checked, diagnostics, draft, onSummary, ownerRequired, saved?.enabled, scopeKey, url, view, working]);
 
   const disabled = busy || !view || ownerRequired;
@@ -7050,13 +7344,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   // （已绑定状态下它也在 draft.skillPaths 里，只是不计入 selectedExistingCount）。
   const maxExistingSkills = playbookEnabled ? 11 : 12;
   const skillCapExceeded = selectedExistingCount > maxExistingSkills;
-  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable') : invalidName
+  const saveReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
+    : registryJsonInvalid ? tr('botDefaults.oncallV2SkillRegistryInvalid') : invalidName
     ? tr('botDefaults.oncallV2SkillFormat') : skillCapExceeded
       ? tr('botDefaults.oncallV2SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })
     : needsTarget ? tr('botDefaults.oncallImproveTargetRequired')
     : needsRules ? tr('botDefaults.ownerGroupFollowIncludeRequired') : '');
   const runReason = authDisabledReason || (!view ? tr('botDefaults.oncallImproveUnavailable')
     : view.run?.state === 'running' ? runningLabel(tr, view.run)
+    : collection ? tr(improvementReadinessLabels[collection])
     : !ready ? tr('botDefaults.oncallImproveReadBeforeRun') : !view.config?.enabled || isDirty ? tr('botDefaults.oncallImproveSaveBeforeRun') : '');
   const normalizedSkillQuery = skillQuery.trim().toLowerCase();
   const visibleSkills = skillChoices
@@ -7074,19 +7370,60 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const presets = ['18:00', '20:00', '22:00'];
   const showCustomTime = customTime || !presets.includes(draft.time);
   const frequency = scheduleMode(draft.weekdays, customDays);
-  const showAuthorization = working && !ready;
+  const showAuthorization = working && (!ready || followPending || needsRepair);
   // Once the run reports progress, show that instead of the generic "started" notice.
   const liveNotice = view?.run?.state === 'running' && notice === tr('botDefaults.oncallImproveRunStatus.claimed') ? '' : notice;
   const footerStatus = (showAuthorization ? '' : liveNotice) || saveReason || (isDirty ? tr('botDefaults.oncallImproveDirty') : runReason);
   const manualLink = repairUrl ?? missing.find(item => item.url)?.url
-    ?? (redirect?.status === 'missing' ? redirect.settingsUrl : undefined)
-    ?? diagnostics?.appPermissions.scopes.find(item => item.status === 'pending_publication' && item.url)?.url
-    ?? diagnostics?.appPermissions.scopes.find(item => item.url)?.url ?? redirect?.settingsUrl;
+    ?? (redirectRepair ? redirect?.settingsUrl : undefined)
+    ?? appScopes.find(item => item.status === 'pending_publication' && item.url)?.url
+    ?? requiredUserIssues.find(item => item.url)?.url
+    ?? userScopes.find(item => item.followOnly && item.status === 'pending_publication' && item.url)?.url
+    ?? appScopes.find(item => item.url)?.url ?? (oauthOfferable ? redirect?.settingsUrl : undefined);
   const tV2 = (key: string, params?: Record<string, string | number>) => tr(`botDefaults.oncallV2${key}`, params);
-  const heading = missing.length ? tV2('RepairTitle', { count: missing.length }) : redirect?.status === 'missing'
+  const heading = missing.length ? tV2('RepairTitle', { count: missing.length }) : redirectRepair
     ? tr('botDefaults.oncallImproveRedirectMissing') : needsRepair ? tr('botDefaults.oncallImprovePublishPending')
-    : readiness?.state === 'user_authorization_required' ? (diagnostics?.appPermissions.status === 'granted' ? tV2('ConsentTitle') : tr('botDefaults.oncallImproveNeedsAuth'))
-    : readiness ? tr(improvementReadinessLabels[readiness.state]) : tr('botDefaults.oncallImproveNotChecked');
+    : followPending ? tr('botDefaults.oncallImproveFollowPending')
+    : oauthOfferable && readiness?.state === 'user_authorization_required'
+      ? (diagnostics?.appPermissions.status === 'granted' && diagnostics?.userPermissions?.status === 'granted'
+        ? tV2('ConsentTitle') : tr('botDefaults.oncallImproveNeedsAuth'))
+    : readiness && (oauthOfferable || readiness.state !== 'user_authorization_required')
+      ? tr(improvementReadinessLabels[readiness.state]) : tr('botDefaults.oncallImproveNotChecked');
+  const offerAllGroups = waiting && scope !== 'all';
+  const collectionHelp = collection === 'no_oncall_groups' ? 'botDefaults.oncallImproveNoOncallGroupsHelp'
+    : collection === 'no_expansion_groups' ? 'botDefaults.oncallImproveNoExpansionGroupsHelp'
+    : 'botDefaults.oncallImproveNoHistoryHelp';
+  const consentLabel = followPending ? tr('botDefaults.oncallImproveCompleteAccess')
+    : !state || state === 'user_authorization_required' && !readiness?.larkCode ? tV2('Consent')
+    : tr('botDefaults.oncallImproveReauthorize');
+  const authHelp = redirectRepair ? 'botDefaults.oncallImproveRedirectMissingHelp'
+    : needsRepair ? 'botDefaults.oncallImprovePublishHelp'
+    : followPending ? 'botDefaults.oncallImproveFollowHelp'
+    : state === 'app_permissions_required' ? 'botDefaults.oncallImproveUnconfirmedAppHelp'
+    : oauthOfferable && state === 'user_authorization_required'
+      ? (readiness?.larkCode ? 'botDefaults.oncallImproveUserDeniedHelp' : 'botDefaults.oncallImproveConsentHelp')
+    : state === 'temporarily_unavailable' ? 'botDefaults.oncallImproveTemporaryHelp'
+    : 'botDefaults.oncallImproveCheckHelp';
+  // Bound-only checks have no owner credential at all. Expansion keeps the
+  // existing local/platform source distinction for its minimal owner grant.
+  const localGrant = hasReviewGrant(state) && !ownerRequired && (!oauthOfferable || readiness?.source === 'local');
+  const allGranted = ready && localGrant && diagnostics?.appPermissions.status === 'granted';
+  const checklist: Array<['Messages' | 'Groups' | 'Invite' | 'App' | 'Owner', 'Granted' | 'Pending' | 'Passed' | 'Unknown']> = [];
+  if (localGrant && !needsRepair) {
+    const scopeStatus = (scope: string) => readiness?.missingFollowScopes?.includes(scope) ? 'Pending' : 'Granted';
+    checklist.push(['Messages', 'Granted']);
+    if (draft.expansion || followEnabled) checklist.push(['Groups', scopeStatus('im:chat:read')]);
+    if (followEnabled) checklist.push(['Invite', scopeStatus('im:chat.members:write_only')]);
+  } else {
+    checklist.push(['App', needsRepair || state === 'app_permissions_required' ? 'Pending'
+      : diagnostics?.appPermissions.status === 'granted' || state === 'ready' ? 'Passed' : 'Unknown']);
+    if (oauthOfferable) checklist.push(['Owner', state === 'user_authorization_required' || followPending ? 'Pending'
+      : hasReviewGrant(state) ? 'Passed' : 'Unknown']);
+  }
+  const diagnosticScopes = [
+    ...appScopes.map(item => ({ item, tokenType: 'tenant' as const })),
+    ...userScopes.map(item => ({ item, tokenType: 'user' as const })),
+  ];
   const scopeOptions = [
     { id: 'none', label: tV2('Only'), help: tV2('OnlyHelp'), badge: tV2('Minimal') },
     { id: 'all', label: tV2('All'), help: tV2('AllHelp'), badge: tV2('Recommended') },
@@ -7100,6 +7437,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
       ? current
       : { ...current, analyzer: { kind: 'openai-compatible', endpoint: '', model: '' } }));
     setAdvancedOpen(true);
+    onEditAnalyzer?.();
   };
   const latestRun = working ? view?.run ?? null : null;
   const runHasProposal = view?.runHasProposal ?? (!before && view
@@ -7122,6 +7460,13 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
   const authorize = () => void action('authorize', { config: draft });
+  const useAllGroups = () => {
+    const expansion = { kind: 'all' } as const;
+    setDraft(current => ({ ...current, expansion }));
+    setNotice('');
+  };
+  const checkButton = <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
+    onClick={() => void action('check', { config: draft })}>{tr(needsRepair ? 'botDefaults.oncallImproveRecheck' : 'botDefaults.oncallImproveCheck')}</button>;
   const editName = (name: string) => setDraft(current => ({ ...current, playbookSkillName: name,
     skillPaths: current.skillPaths.filter(path => !excludedManaged(path, current.playbookSkillName)) }));
   const stepHeading = (index: number, label: string, hint: string) => <header className="oncall-v2-step-heading">
@@ -7137,83 +7482,45 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   const previewTemplate = async () => {
     if (template !== undefined) { setTemplate(undefined); return; }
     try {
-      const result = await sendJson('POST', `${url}/playbook-skill`, { name: playbookName, previewOnly: true },
-        { 'x-botmux-oncall-browser': browser, ...controlCsrfHeaders() });
+      const result = await write('POST', `${url}/playbook-skill`, { name: playbookName, previewOnly: true });
       setTemplate(result.ok && typeof result.body?.template === 'string' ? result.body.template : null);
     } catch { setTemplate(null); }
   };
   const pairedAction = <button type="button" className="btn-sm" disabled={busy} onClick={() => void action('pair')}>
     {tr('botDefaults.oncallImprovePair')}</button>;
-  return <div className="oncall-v2 oncall-improve">
-    {showAuthorization && <section className={`oncall-v2-auth ${needsRepair ? 'is-warn' : 'is-accent'}`}>
-      <div className="oncall-v2-bar">
-        <div><h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>
-          {missing.length > 0 && <p>{tV2('MissingList', { bot: bot.botName ?? bot.larkAppId,
-            scopes: missing.map(item => ui.locale === 'en' ? item.name.en : item.name.zh).join(ui.locale === 'en' ? ', ' : '、') })}
-            {redirect?.status === 'configured' && diagnostics?.publication.status === 'published' && ` ${tV2('OtherReady')}`}</p>}
-          {!missing.length && !ownerRequired && <p>{authDisabledReason || (needsRepair ? tr('botDefaults.oncallImprovePublishHelp')
-            : readiness?.state === 'user_authorization_required' ? tr('botDefaults.oncallImproveConsentHelp') : tr('botDefaults.oncallImproveCheckHelp'))}</p>}
-        </div>
-        <div className="oncall-v2-actions">
-          {ownerRequired ? pairedAction : needsRepair ? <>
-            <button type="button" className="btn-sm oncall-v2-amber" disabled={authDisabled || invalidName || needsRules}
-              onClick={() => void action('repair-permissions', { config: draft })}>{tV2(busy ? 'RepairBusy' : 'Repair')}</button>
-            {manualLink && <a className="oncall-v2-button" href={manualLink} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a>}
-          </> : <>
-            <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
-              onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveCheck')}</button>
-            {(!readiness || readiness.state === 'user_authorization_required') && <button type="button" className="btn-sm btn-primary"
-              disabled={authDisabled || invalidName || needsRules} onClick={authorize}>{tV2('Consent')}</button>}
-          </>}
-        </div>
-      </div>
-      {diagnostics && <details className="oncall-v2-diagnostics">
-        <summary>{tV2('Diagnostics')}</summary>
-        <ul className="oncall-improve-scopes">{diagnostics.appPermissions.scopes.map(item => <li key={item.scope} className={`is-${item.status}`}>
-          <div><span>{ui.locale === 'en' ? item.name.en : item.name.zh}</span><code>{item.scope}</code>
-            <small>{tV2(`ScopeStatus.${item.status}`)}</small></div>
-          {item.url && item.status !== 'granted' && <a href={item.url} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveScopeReview')}</a>}
-        </li>)}</ul>
-        {redirect?.url && <p className="oncall-v2-inline">{tr('botDefaults.oncallImproveRedirectLabel')} <code>{redirect.url}</code>
-          <button type="button" className="btn-sm" onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(redirect.url!);
-              setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => setCopied(false), 2000);
-            } catch { setNotice(tr('botDefaults.oncallImproveCopyFailed')); }
-          }}>{tr(copied ? 'botDefaults.oncallImproveCopied' : 'botDefaults.oncallImproveCopy')}</button>
-          {redirect.settingsUrl && <a href={redirect.settingsUrl} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveSecurity')}</a>}
-          <small>{tV2(`RedirectStatus.${redirect.status}`)}</small><small>{tV2(`PublishStatus.${diagnostics.publication.status}`)}</small>
-        </p>}
-        {needsRepair && <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>}
-      </details>}
-      {!needsRepair && authLink?.scopeKey === scopeKey && <div className="oncall-v2-callback">
-        <div className="oncall-v2-inline">
-          <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
-            onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>
-        </div>
-        {authLink.loopback && <>
-          <p className="oncall-v2-callback-hint">{tV2('CallbackHint')}</p>
-          <div className="oncall-v2-callback-form">
-            <input type="url" value={callbackUrl} disabled={authDisabled}
-              aria-label={tV2('CallbackLabel')}
-              placeholder="http://127.0.0.1:9768/callback?code=…&state=…"
-              onChange={event => setCallbackUrl(event.currentTarget.value)}
-              onKeyDown={event => { if (event.key === 'Enter' && callbackUrl.trim() && !authDisabled) { event.preventDefault(); submitCallback(); } }} />
-            <button type="button" className="btn-sm btn-primary" disabled={authDisabled || !callbackUrl.trim()}
-              onClick={submitCallback}>{tV2('CallbackSubmit')}</button>
-          </div>
-        </>}
-      </div>}
-      {notice && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
-    </section>}
-    {working && <section className="oncall-v2-card" aria-labelledby="oncall-improve-title">
+  const skillPicker = <div className="oncall-v2-existing-skills">
+    <div className="oncall-v2-existing-head">
+      <h5>{tV2('LinkSkills')}</h5>
+      {selectedExistingCount > 0 && <small className="oncall-v2-existing-count">{tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}</small>}
+    </div>
+    {skillChoices.length > 6 && <input type="search" className="oncall-v2-skill-search"
+      value={skillQuery} disabled={disabled} aria-label={tV2('FilterSkills')}
+      placeholder={tV2('FilterSkills')} onChange={event => setSkillQuery(event.currentTarget.value)} />}
+    {visibleSkills.length ? <div className="oncall-v2-existing-list">{visibleSkills.map(item => {
+      const checkedSkill = draft.skillPaths.includes(item.path);
+      const limitReached = !checkedSkill && selectedExistingCount >= maxExistingSkills;
+      const sourceText = item.scope === 'project'
+        ? tV2('SkillSourceProject', { label: item.sourceLabel ?? '.agents/skills' })
+        : item.sourceLabel;
+      return <label className="oncall-improve-check" key={item.path} title={item.path}>
+        <input type="checkbox" checked={checkedSkill} disabled={disabled || limitReached}
+          onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked
+            ? [...new Set([...draft.skillPaths, item.path])]
+            : draft.skillPaths.filter(path => path !== item.path) })} />
+        <span className="oncall-v2-skill-label">{item.name}</span>
+        {sourceText && <small className="oncall-v2-skill-source">{sourceText}</small>}
+      </label>;
+    })}</div> : <p>{skillChoices.length ? tV2('NoMatchingSkills') : tV2('NoSkills')}</p>}
+  </div>;
+  const editor = <div className="oncall-v2 oncall-improve">
+    {working && <section data-oc-section="schedule" className="oncall-v2-card oc-schedule" aria-labelledby="oncall-improve-title">
       <header className="oncall-v2-bar"><div><h3 id="oncall-improve-title" className="bd-section-title">{tr('botDefaults.oncallV2Daily')}
-        {ready && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
+        {!renderWorkspace && ready && !showAuthorization && <span className="oncall-improve-pill is-ready"><i className="oncall-v2-dot is-ready" />{tV2('Authorized')}</span>}</h3>
         <p>{tV2('DailyHelp')}</p></div>
         <ToggleRow checked={draft.enabled} disabled={disabled || !working} title={tr('botDefaults.oncallImproveEnabled')}
           onChange={enabled => setDraft(value => ({ ...value, enabled }))} />
       </header>
-      <section className="oncall-v2-step">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
+      <section className="oncall-v2-step oc-timing">{stepHeading(1, tV2('Time'), tV2('TimeHint', { zone: draft.timezone }))}
         <div className="oncall-v2-inline" role="group" aria-label={tV2('Frequency')}>
           {(['daily', 'workdays', 'custom'] as const).map(mode => <button type="button" key={mode}
             className={`btn-sm ${frequency === mode ? 'btn-primary' : ''}`} aria-pressed={frequency === mode} disabled={disabled}
@@ -7243,7 +7550,22 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             onChange={event => setDraft({ ...draft, time: event.currentTarget.value })} />}
         </div>
       </section>
-      <section className="oncall-v2-step">{stepHeading(2, tV2('Scope'), tV2('ScopeHint'))}
+      <section data-oc-section="scope" className="oncall-v2-step oc-scope">{stepHeading(2, tV2('Scope'), tV2('ScopeHint'))}
+        {working && collection && <section aria-label={tr('botDefaults.oncallImproveCollection')}
+          className="oncall-v2-collection oncall-v2-bar">
+          <div>
+            <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveCollection')}
+              <span>{tr(improvementReadinessLabels[collection])}</span>
+            </h4>
+            <p>{tr(collectionHelp)}</p>
+          </div>
+          {offerAllGroups && <button type="button" className="btn-sm" disabled={authDisabled}
+            onClick={useAllGroups}>{tr('botDefaults.oncallImproveUseAllGroups')}</button>}
+          {collection === 'group_history_unavailable' && <button type="button" className="btn-sm"
+            disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>
+            {tr('botDefaults.oncallImproveRetryHistory')}
+          </button>}
+        </section>}
         <div role="radiogroup" aria-label={tV2('Scope')} className="oncall-v2-scope-grid">
           {scopeOptions.map(option => <label className={`oncall-v2-choice ${option.id === scope ? 'is-current' : ''}`} key={option.id}>
             <span className="oncall-v2-choice-head"><input type="radio" name={`oncall-v2-scope-${bot.larkAppId}`} checked={option.id === scope}
@@ -7273,7 +7595,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           {useFollow && <small className="oncall-v2-rule-tools">{tV2('FollowRulesHint')}</small>}
         </div>}
       </section>
-      <section className="oncall-v2-step">{stepHeading(3, tV2('Targets'), tV2('TargetsHint'))}
+      <section data-oc-section="targets" className="oncall-v2-step oc-targets">{stepHeading(3, tV2('Targets'), tV2('TargetsHint'))}
         <div className="oncall-v2-target-grid">
           <div className={`oncall-v2-choice ${playbookEnabled || selectedExistingCount > 0 ? 'is-current' : ''}`}>
             <div className="oncall-v2-choice-head"><label><input type="checkbox" checked={playbookEnabled} disabled={disabled}
@@ -7289,30 +7611,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             </>}
             <div className="oncall-v2-links">
               {playbookEnabled && <button type="button" className="oncall-v2-text-button" disabled={disabled || invalidName} onClick={() => void previewTemplate()}>{tV2('PreviewTemplate')}</button>}
-              <div className="oncall-v2-existing-skills">
-                <div className="oncall-v2-existing-head">
-                  <h5>{tV2('LinkSkills')}</h5>
-                  {selectedExistingCount > 0 && <small className="oncall-v2-existing-count">{tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}</small>}
-                </div>
-                {skillChoices.length > 6 && <input type="search" className="oncall-v2-skill-search"
-                  value={skillQuery} disabled={disabled} aria-label={tV2('FilterSkills')}
-                  placeholder={tV2('FilterSkills')} onChange={event => setSkillQuery(event.currentTarget.value)} />}
-                {visibleSkills.length ? <div className="oncall-v2-existing-list">{visibleSkills.map(item => {
-                  const checkedSkill = draft.skillPaths.includes(item.path);
-                  const limitReached = !checkedSkill && selectedExistingCount >= maxExistingSkills;
-                  const sourceText = item.scope === 'project'
-                    ? tV2('SkillSourceProject', { label: item.sourceLabel ?? '.agents/skills' })
-                    : item.sourceLabel;
-                  return <label className="oncall-improve-check" key={item.path} title={item.path}>
-                    <input type="checkbox" checked={checkedSkill} disabled={disabled || limitReached}
-                      onChange={event => setDraft({ ...draft, skillPaths: event.currentTarget.checked
-                        ? [...new Set([...draft.skillPaths, item.path])]
-                        : draft.skillPaths.filter(path => path !== item.path) })} />
-                    <span className="oncall-v2-skill-label">{item.name}</span>
-                    {sourceText && <small className="oncall-v2-skill-source">{sourceText}</small>}
-                  </label>;
-                })}</div> : <p>{skillChoices.length ? tV2('NoMatchingSkills') : tV2('NoSkills')}</p>}
-              </div>
+              {renderWorkspace ? <>
+                <button type="button" className="oncall-v2-text-button" disabled={disabled} onClick={() => setPickSkills(true)}>
+                  {tV2('LinkSkills')} {selectedExistingCount > 0 && tV2('SelectedSkills', { count: selectedExistingCount, max: maxExistingSkills })}
+                </button>
+                {active && pickSkills && !ownerRequired && <OncallSheet title={tV2('LinkSkills')} close={() => setPickSkills(false)}>
+                  {skillPicker}
+                  <button type="button" className="btn-sm btn-primary" onClick={() => setPickSkills(false)}>{tr('oncallBoard.done')}</button>
+                </OncallSheet>}
+              </> : skillPicker}
             </div>
             {template !== undefined && <pre className="oncall-improve-diff">{template ?? tr('botDefaults.oncallImproveUnavailable')}</pre>}
           </div>
@@ -7326,7 +7633,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
           </div>
         </div>
       </section>
-      <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+      {renderWorkspace && <h4 data-oc-section="advanced" className="bd-section-title">{tr('oncallBoard.advanced')}</h4>}
+      <details className="oncall-v2-advanced" open={!!renderWorkspace || advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
         <summary><strong>{tV2('Advanced')}</strong><small>
           {tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}
           {draft.expansion && ` · ${tV2('ExpansionSelection')}`}
@@ -7341,6 +7649,15 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <button type="button" className="btn-sm" disabled={disabled || sameReviewPrompt(draft.reviewPrompt, undefined)}
               data-oncall-review-prompt-reset onClick={() => setDraft({ ...draft, reviewPrompt: undefined })}>{tV2('ReviewPromptReset')}</button>
           </div>
+        </div>
+        <div className="oncall-v2-review-prompt">
+          <label><FieldTitle>{tV2('SkillRegistries')}</FieldTitle>
+            <textarea rows={6} maxLength={12 * 1024} disabled={disabled} spellCheck={false}
+              data-oncall-skill-registries aria-invalid={registryJsonInvalid}
+              value={registryText ?? skillRegistryJson(draft.skillRegistries)}
+              onChange={event => editRegistries(event.currentTarget.value)} />
+          </label>
+          <small>{tV2('SkillRegistriesHelp')}</small>
         </div>
         <div className="oncall-improve-fields">
           <label><FieldTitle>{tr('botDefaults.oncallImproveTimezone')}</FieldTitle>
@@ -7384,21 +7701,107 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <OwnerGroupFollowRuleList flat list="excludeRules" rules={userRules.excludeRules ?? []} disabled={disabled} onChange={excludeRules => setDraft({ ...draft, expansion: { kind: 'rules', rules: { ...userRules, excludeRules } } })} />
           </div>}
         </div>}
-        <div className="oncall-v2-actions">{pairedAction}
-          {ready && <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>}
-        </div>
+        {!renderWorkspace && ready && <div className="oncall-v2-actions">
+          <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules} onClick={() => void action('check', { config: draft })}>{tr('botDefaults.oncallImproveRecheck')}</button>
+        </div>}
       </details>
-      <footer className="oncall-v2-bar oncall-v2-footer">
+      <div data-oc-section="access">
+        {working && !view && !ownerRequired && <p role="status">{tr(loading ? 'oncallBoard.loadingReview' : 'botDefaults.oncallImproveUnavailable')}</p>}
+        {(showAuthorization || (renderWorkspace && ready)) && (view || ownerRequired) && <section aria-label={tr('botDefaults.oncallImproveAccessTitle')}
+          className={`oncall-v2-auth ${needsRepair ? 'is-warn' : grantComplete ? '' : 'is-accent'}`}>
+          <div className="oncall-v2-bar">
+            <div>{grantComplete ? <h4 className="oncall-v2-inline">{tr('botDefaults.oncallImproveAccessTitle')}
+              {ready && <span className="oncall-improve-pill is-ready">{tr(allGranted || !oauthOfferable
+                ? 'botDefaults.oncallImproveAllGranted' : 'botDefaults.oncallImproveOwnerGranted')}</span>}
+            </h4> : <h4>{ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading}</h4>}
+              {missing.length > 0 && <p>{tV2('MissingList', { bot: bot.botName ?? bot.larkAppId,
+                scopes: missing.map(item => ui.locale === 'en' ? item.name.en : item.name.zh).join(ui.locale === 'en' ? ', ' : '、') })}
+                {redirect?.status === 'configured' && diagnostics?.publication.status === 'published' && ` ${tV2('OtherReady')}`}</p>}
+              {!grantComplete && !missing.length && !ownerRequired && <p>{authDisabledReason || tr(authHelp)}</p>}
+            </div>
+            {!grantComplete && <div className="oncall-v2-actions oncall-v2-auth-actions">
+              {ownerRequired ? pairedAction : needsRepair ? <>
+                <button type="button" className="btn-sm oncall-v2-amber" disabled={authDisabled || invalidName || needsRules}
+                  onClick={() => void action('repair-permissions', { config: draft })}>{tV2(busy ? 'RepairBusy' : 'Repair')}</button>
+                {checkButton}
+              </> : <>
+                {oauthOfferable && state !== 'expansion_include_required' && <button type="button" className="btn-sm btn-primary"
+                  disabled={authDisabled || invalidName || needsRules} onClick={authorize}>
+                  {consentLabel}
+                </button>}
+                {!followPending && checkButton}
+              </>}
+              {!ownerRequired && manualLink && (needsRepair || state === 'app_permissions_required')
+                && <a className="oncall-v2-button" href={manualLink} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a>}
+            </div>}
+          </div>
+          <ul role="list" aria-label={tr('botDefaults.oncallImproveChecklist')} className="oncall-v2-checklist">
+            {checklist.map(([step, value]) => <li key={step} className={`is-${ownerRequired ? 'unknown' : value.toLowerCase()}`}>
+              <span>{tr(`botDefaults.oncallImproveChecklist${step}`)}</span>
+              <strong>{tr(`botDefaults.oncallImproveChecklist${ownerRequired ? 'Unknown' : value}`)}</strong>
+            </li>)}
+          </ul>
+          {(diagnostics || grantComplete || followPending) && <details className="oncall-v2-diagnostics">
+            <summary>{tV2('Diagnostics')}</summary>
+            <ul className="oncall-improve-scopes">{diagnosticScopes.map(({ item, tokenType }) => <li key={`${tokenType}:${item.scope}`} className={`is-${item.status}`}>
+              <div><span>{ui.locale === 'en' ? item.name.en : item.name.zh}</span><code>{item.scope}</code>
+                <small>{tV2(`ScopeIdentity.${tokenType}`)}</small><small>{tV2(`ScopeStatus.${item.status}`)}</small></div>
+              {item.url && item.status !== 'granted' && <a href={item.url} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveScopeReview')}</a>}
+            </li>)}</ul>
+            {oauthOfferable && redirect?.url && <p className="oncall-v2-inline">{tr('botDefaults.oncallImproveRedirectLabel')} <code>{redirect.url}</code>
+              <button type="button" className="btn-sm" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(redirect.url!);
+                  setCopied(true); clearTimeout(copyTimer.current); copyTimer.current = setTimeout(() => setCopied(false), 2000);
+                } catch { setNotice(tr('botDefaults.oncallImproveCopyFailed')); }
+              }}>{tr(copied ? 'botDefaults.oncallImproveCopied' : 'botDefaults.oncallImproveCopy')}</button>
+              {redirect.settingsUrl && <a href={redirect.settingsUrl} target="_blank" rel="noopener noreferrer">{tr('botDefaults.oncallImproveSecurity')}</a>}
+              <small>{tV2(`RedirectStatus.${redirect.status}`)}</small><small>{tV2(`PublishStatus.${diagnostics?.publication.status}`)}</small>
+            </p>}
+            {followPending && !needsRepair && !ownerRequired && checkButton}
+            {grantComplete && <div className="oncall-v2-actions">
+              {oauthOfferable && <button type="button" className="btn-sm" disabled={authDisabled || invalidName || needsRules}
+                onClick={authorize}>{tr('botDefaults.oncallImproveReauthorize')}</button>}
+              {checkButton}
+            </div>}
+            {readiness?.larkCode && <p>{tr('botDefaults.oncallImproveLarkCode', { code: readiness.larkCode })}</p>}
+          </details>}
+          {!needsRepair && authLink?.scopeKey === scopeKey && <div className="oncall-v2-callback">
+            <div className="oncall-v2-inline">
+              <a className="oncall-v2-button" href={authLink.href} target="_blank" rel="noopener noreferrer"
+                onClick={() => { followUp.current = true; }}>{tr('botDefaults.oncallImproveOpenAuth')}</a>
+            </div>
+            {authLink.loopback && <>
+              <p className="oncall-v2-callback-hint">{tV2('CallbackHint')}</p>
+              <div className="oncall-v2-callback-form">
+                <input type="url" value={callbackUrl} disabled={authDisabled}
+                  aria-label={tV2('CallbackLabel')}
+                  placeholder="http://127.0.0.1:9768/callback?code=…&state=…"
+                  onChange={event => setCallbackUrl(event.currentTarget.value)}
+                  onKeyDown={event => { if (event.key === 'Enter' && callbackUrl.trim() && !authDisabled) { event.preventDefault(); submitCallback(); } }} />
+                <button type="button" className="btn-sm btn-primary" disabled={authDisabled || !callbackUrl.trim()}
+                  onClick={submitCallback}>{tV2('CallbackSubmit')}</button>
+              </div>
+            </>}
+          </div>}
+          {notice && showAuthorization && <small role="status">{notice}{repairUrl && !needsRepair && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}</small>}
+        </section>}
+      </div>
+      <footer className="oncall-v2-bar oncall-v2-footer" data-changed={isDirty || undefined}>
         <div><p>{tV2('Safety')}</p>{footerStatus && <small role="status">{footerStatus}
           {!showAuthorization && notice && repairUrl && <>{' '}<a href={repairUrl} target="_blank" rel="noopener noreferrer">{tV2('Manual')}</a></>}
         </small>}</div>
         <div className="oncall-v2-actions">
-          <button type="button" className="btn-sm oncall-v2-soft" disabled={!!runReason} title={runReason} onClick={run}>{tV2('RunOnce')}</button>
+          {!renderWorkspace && <button type="button" className="btn-sm oncall-v2-soft" disabled={!!runReason} title={runReason} onClick={run}>{tV2('RunOnce')}</button>}
           <button type="button" className={`btn-sm ${isDirty || !saved?.enabled ? 'btn-primary' : ''}`} disabled={!!saveReason} title={saveReason}
-            onClick={() => void action('save', { config: draft })}>{tV2(draft.enabled ? 'SaveEnable' : 'Save')}</button>
+            onClick={() => void action('save', { config: draft })}>{renderWorkspace && saved?.enabled === draft.enabled
+              ? tr('botDefaults.save') : tV2(draft.enabled ? 'SaveEnable' : 'Save')}</button>
         </div>
       </footer>
     </section>}
+  </div>;
+  const history = <div className="oncall-v2 oncall-improve">
+    {renderWorkspace && !view && <p role="status">{tr(loading ? 'oncallBoard.loadingReview' : ownerRequired ? 'botDefaults.oncallImproveOwner' : 'botDefaults.oncallImproveUnavailable')}</p>}
     {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
       {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
     </p>}
@@ -7417,11 +7820,21 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <div className="oncall-v2-inline">
               <h4>{tr('botDefaults.oncallImproveRunState.failed')}</h4>
               {runTimeLabel && <small className="oncall-v2-divider">{runTimeLabel}</small>}
-              {latestRun.error && <code className="oncall-v2-divider">{latestRun.error}</code>}
+              {latestRun.error && !renderWorkspace && <code className="oncall-v2-divider">{latestRun.error}</code>}
             </div>
             <p>{formatImprovementRunError(tr, latestRun.error)}</p>
+            {renderWorkspace && latestRun.error && <details className="oncall-v2-diagnostics">
+              <summary>{tr('oncallBoard.details')}</summary><code>{latestRun.error}</code>
+            </details>}
           </div>
-          {canSwitchToHttp && <div className="oncall-v2-actions">
+          {canSwitchToHttp && view?.botCliEligible && draft.analyzer.kind === 'isolated-cli' ? <div className="oncall-v2-actions">
+            <button type="button" className="btn-sm" data-action="switch-oncall-bot-analyzer" disabled={disabled}
+              onClick={() => {
+                setDraft({ ...draft, analyzer: { kind: 'bot-cli', scope: 'current-bot' } });
+                setAdvancedOpen(true);
+                onEditAnalyzer?.();
+              }}>{tr('botDefaults.oncallImproveCurrentBotCli')}</button>
+          </div> : canSwitchToHttp && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm oncall-v2-amber" data-action="switch-oncall-http-analyzer"
               disabled={disabled} onClick={switchToHttpAnalyzer}>{tr('botDefaults.oncallImproveRunSwitchHttp')}</button>
           </div>}
@@ -7467,8 +7880,21 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
       action={action} next={() => { if (view?.nextCursor) setPages([...pages, view.nextCursor]); }} prev={pages.length ? () => setPages(pages.slice(0, -1)) : undefined} />
-      : working && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
+      : working && (!renderWorkspace || view) && !showRunStatusCard && <section className="oncall-v2-mode"><span>{tV2('EmptyRuns', { time: draft.time })}</span></section>}
   </div>;
+  if (!renderWorkspace) return <>{editor}{history}</>;
+  return renderWorkspace({
+    editor, history, view, saved, pendingCount, loading, runReason, run, notice: liveNotice,
+    busy, running: (busy && runAction) || pendingRun !== null || latestRun?.state === 'running',
+    runNotice: runAction && !pendingRun ? liveNotice : '',
+    accessNeeded: showAuthorization && !reviewComplete, accessReason: ownerRequired ? tr('botDefaults.oncallImproveOwner') : heading,
+    failure: latestRun?.state === 'failed' ? formatImprovementRunError(tr, latestRun.error) : undefined,
+    schedule: saved?.enabled ? tr(SCHEDULE_MODE_KEY[scheduleMode(saved.weekdays, false)]) + ' ' + saved.time : tr('botDefaults.summaryOff'),
+    proposalLabel: state => formatImprovementProposal(tr, state),
+    firstPage: () => { if (before) setPages([]); },
+    preview: proposal => view && <OncallV2Proposals view={{ ...view, proposals: [proposal], nextCursor: undefined }}
+      disabled={disabled} working={working} selected={selected} setSelected={setSelected} action={action} next={() => {}} />,
+  });
 }
 
 function OncallV2Proposals({ view, disabled, working, selected, setSelected, action, next, prev }: {
@@ -7495,7 +7921,7 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
       <header className="oncall-v2-proposal-header">
         <div className="oncall-v2-bar oncall-v2-proposal-heading">
           <h4 className="bd-section-title">{tr('botDefaults.oncallV2Proposal')}
-            <span className="oncall-improve-pill">{tr(improvementProposalLabels[proposal.state])}</span></h4>
+            <span className="oncall-improve-pill">{formatImprovementProposal(tr, proposal.state)}</span></h4>
           {proposal.state === 'pending' && <div className="oncall-v2-actions">
             <button type="button" className="btn-sm" disabled={disabled} onClick={reject}>{tr('botDefaults.oncallV2Reject')}</button>
             <button type="button" className="btn-sm btn-primary" disabled={disabled || !working} title={approveReason} onClick={() => approve(all)}>{tr('botDefaults.oncallV2ApplyAll')}</button>
@@ -7504,6 +7930,9 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         <p>{new Date(proposal.createdAt).toLocaleString()} · {coverage}</p>
       </header>
       {proposal.error && <p role="status">{proposal.error}</p>}
+      {proposal.publications?.map(job => <p className="bd-section-note" key={job.targetId}>
+        {job.registry}/{job.name} {job.version} · {tr(`botDefaults.oncallV2SkillPublication.${job.status}`, { version: job.latestVersion ?? '' })}
+      </p>)}
       {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
         {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
           detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
@@ -7542,7 +7971,7 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
         {proposal.snapshot.map(item => <li key={item.path ?? item.kind}>{item.path ?? tr('botDefaults.oncallV2DefaultRole')} · {tr(item.existed ? 'botDefaults.oncallImproveSnapshotSaved' : 'botDefaults.oncallImproveSnapshotAbsent')}</li>)}
       </ul></section>}
       {view.proposals.map(item => item.id !== proposal.id || item.hasSnapshot ? <div className="oncall-v2-history oncall-v2-bar" key={item.id}>
-        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {tr(improvementProposalLabels[item.state])} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
+        <button type="button" className="oncall-v2-text-button" onClick={() => setShown(item.id)}>{new Date(item.createdAt).toLocaleString()} · {formatImprovementProposal(tr, item.state)} · {tr('botDefaults.oncallV2EditCount', { count: item.edits.length })}</button>
         {item.state === 'applied' && item.hasSnapshot && <button type="button" className="btn-sm" disabled={disabled}
           onClick={() => void action('rollback', { id: item.id, version: item.version })}>{tr('botDefaults.oncallV2Rollback')}</button>}
       </div> : null)}
@@ -7578,6 +8007,7 @@ export function WorkingDirSection(props: {
   const [mode, setMode] = useState(initial.mode);
   const [workingDir, setWorkingDir] = useState(initial.workingDir);
   const [oncallTraceDir, setOncallTraceDir] = useState(bot.defaultOncall?.traceDir ?? '');
+  const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -7598,7 +8028,8 @@ export function WorkingDirSection(props: {
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
-  }, [bot.larkAppId, bot.defaultOncall?.traceDir]);
+    setOncallTraceBytedcli(bot.defaultOncall?.traceBytedcli === true);
+  }, [bot.larkAppId, bot.defaultOncall?.traceDir, bot.defaultOncall?.traceBytedcli]);
 
   async function save(): Promise<void> {
     setStatus(null);
@@ -7614,7 +8045,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
-        ...(mode === 'oncall' ? { traceDir: oncallTraceDir.trim(), createTraceDir: true } : {}),
+        ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
       setBusy,
@@ -7627,6 +8058,10 @@ export function WorkingDirSection(props: {
         if (autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
+        }
+        if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
+          && body.traceBytedcli !== oncallTraceBytedcli) {
+          throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
         }
         patchBot(providerBotKey(bot), {
           defaultOncall: body.defaultOncall ?? bot.defaultOncall,
@@ -7646,7 +8081,8 @@ export function WorkingDirSection(props: {
         supportsAutoWorktree={props.capabilities?.worktree}
         mode={mode}
         workingDir={workingDir}
-        oncallTraceDir={oncallTraceDir}
+        oncallTraceDir={props.onOpenOncall ? undefined : oncallTraceDir}
+        oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         disabled={busy}
@@ -7654,6 +8090,7 @@ export function WorkingDirSection(props: {
           if (patch.mode !== undefined) setMode(patch.mode);
           if (patch.workingDir !== undefined) setWorkingDir(patch.workingDir);
           if (patch.oncallTraceDir !== undefined) setOncallTraceDir(patch.oncallTraceDir);
+          if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
         }}
@@ -7688,10 +8125,12 @@ export function WorkingDirModeFields(props: {
   workingDir: string;
   /** Bot-only field. Agent workspace profiles do not manage trace roots. */
   oncallTraceDir?: string;
+  /** Bot-only forensic capture of bytedcli invocations under the trace root. */
+  oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -7756,6 +8195,13 @@ export function WorkingDirModeFields(props: {
           <small>{tr('botDefaults.oncallTraceDirHelp')}</small>
         </div>
       </div>}
+      {mode === 'oncall' && props.oncallTraceBytedcli !== undefined && <label className="toggle-row" data-input="oncallTraceBytedcliRow">
+        <input type="checkbox" data-input="oncallTraceBytedcli" checked={props.oncallTraceBytedcli === true} disabled={disabled} onChange={event => props.onChange({ oncallTraceBytedcli: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.oncallTraceBytedcliHelp')}>{tr('botDefaults.oncallTraceBytedcli')}</FieldTitle></strong>
+        </span>
+      </label>}
       {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-row hidden={mode !== 'default'}>
         <input type="checkbox" data-input="autoWorktree" checked={autoWorktree} disabled={disabled} onChange={event => props.onChange({ autoWorktree: event.currentTarget.checked })} />
         <span className="switch" aria-hidden="true" />
@@ -7801,7 +8247,7 @@ function ownerGroupFollowDraft(config: OwnerGroupFollowConfig | null | undefined
   };
 }
 
-function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot; flat?: boolean }) {
+function OwnerGroupFollowEditor(props: ComponentProps<typeof OwnerGroupFollowControls>) {
   const tr = useT();
   const { bot, flat } = props;
   // Bot refreshes can replace equal arrays. Preserve drafts until the saved
@@ -7843,7 +8289,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
     setStatus(null);
   };
   return <div className="bd-subsection" data-owner-group-follow>
-    {flat ? <h3 className="bd-section-title">{tr('botDefaults.oncallV2FollowSection')}</h3>
+    {flat ? <h3 data-oc-section="follow" className="bd-section-title">{tr('botDefaults.oncallV2FollowSection')}</h3>
       : <h4 className="bd-subsection-title">{tr('botDefaults.ownerGroupFollow')}</h4>}
     <ToggleRow
       checked={bot.ownerGroupFollow?.enabled === true}
@@ -7853,7 +8299,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
       help={tr('botDefaults.ownerGroupFollowHelp')}
       onChange={enabled => { void save({ ...bot.ownerGroupFollow, enabled }); }}
     />
-    <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>
+    {!flat && <p className="bd-section-note">{tr('botDefaults.ownerGroupFollowAuth')}</p>}
     <div className="bd-row"><label>
       <FieldTitle help={tr('botDefaults.ownerGroupFollowMaxMembersHelp')}>{tr('botDefaults.ownerGroupFollowMaxMembers')}</FieldTitle>
       <input type="number" min={1} step={1} data-input="ownerGroupFollowMaxOncallChatMembers"
@@ -7863,6 +8309,7 @@ function OwnerGroupFollowEditor(props: { bot: BotDefaultsRow; patchBot: PatchBot
           setStatus(null);
         }} />
     </label></div>
+    {flat && <h3 data-oc-section="filters" className="bd-section-title">{tr('oncallBoard.filters')}</h3>}
     <div className="ogf-editor">
       <FieldTitle>{tr('botDefaults.ownerGroupFollowScope')}</FieldTitle>
       <div className="ogf-scope" data-owner-group-follow-scope role="group" aria-label={tr('botDefaults.ownerGroupFollowScope')}>
@@ -8021,8 +8468,8 @@ function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalid
       {resultKey ? tr(resultKey, { index: (result?.ruleIndex ?? 0) + 1 }) : tr(props.invalidDraft!)}
     </output>
   </>;
-  return props.flat ? <section className="ogf-tester">
-    <h5>{tr('botDefaults.ownerGroupFollowTester')}</h5>{fields}
+  return props.flat ? <section className="ogf-tester" data-oc-section="test">
+    <h3 className="bd-section-title" aria-label={tr('botDefaults.ownerGroupFollowTester')}>{tr('oncallBoard.test')}</h3>{fields}
   </section> : <details className="ogf-tester">
     <summary>{tr('botDefaults.ownerGroupFollowTester')}</summary>{fields}
   </details>;
@@ -8080,120 +8527,143 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     });
   }
 
+  const exclusions = <>
+    {(props.flat || showExcluded) && <div className="bd-row"><label>
+      {props.flat && <FieldTitle>{tr('botDefaults.autoStartExcludedChats')}</FieldTitle>}
+      <small>{tr('botDefaults.autoStartExcludedChatsHelp')}</small>
+      <textarea data-input="autoStartExcludedChats" rows={3} value={excluded} placeholder={'oc_xxx\noc_yyy'} onChange={e => setExcluded(e.currentTarget.value)} />
+    </label><div className="actions">
+      <button type="button" data-action="save-auto-start-exclusions" disabled={busy === 'excluded'} onClick={() => void savePatch({ autoStartExcludedChats: excluded.split(/\r?\n/).map(id => id.trim()).filter(Boolean) }, 'excluded')}>{tr('botDefaults.save')}</button>
+      {statusKey === 'excluded' && <StatusSpan status={status} />}
+    </div></div>}
+  </>;
+  const inviteAndJoin = <>
+    <ToggleRow
+      checked={inviteOwner}
+      disabled={busy === 'inviteOwner'}
+      dataAction="toggle-invite-owner"
+      title={tr('botDefaults.autoInviteOwnerOnGroupAdd')}
+      help={tr('botDefaults.autoInviteOwnerOnGroupAddHelp')}
+      onChange={checked => {
+        setInviteOwner(checked);
+        void savePatch({ autoInviteOwnerOnGroupAdd: checked }, 'inviteOwner');
+      }}
+    />
+    <ToggleRow
+      checked={onJoin}
+      disabled={busy === 'join'}
+      dataAction="toggle-auto-join"
+      title={tr('botDefaults.autoStartJoin')}
+      help={tr('botDefaults.autoStartJoinHelp')}
+      onChange={checked => {
+        setOnJoin(checked);
+        void savePatch({ autoStartOnGroupJoin: checked }, 'join');
+      }}
+    />
+  </>;
+  const greeting = <>
+    <div className="bd-row">
+      <label>
+        <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
+        <textarea data-input="autoJoinPrompt" rows={3} placeholder={tr('botDefaults.autoStartJoinPromptPlaceholder')} value={prompt} onChange={event => setPrompt(event.currentTarget.value)} />
+      </label>
+    </div>
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.autoStartJoinSeedHelp')}>{tr('botDefaults.autoStartJoinSeed')}</FieldTitle>
+        <textarea
+          data-input="autoJoinSeed"
+          rows={2}
+          placeholder={bot.autoStartOnGroupJoinSeedDefault || tr('botDefaults.autoStartJoinSeedPlaceholder')}
+          value={seed}
+          onChange={event => setSeed(event.currentTarget.value)}
+        />
+      </label>
+    </div>
+  </>;
+  const newTopic = <>
+    <ToggleRow
+      checked={onTopic}
+      disabled={busy === 'topic'}
+      dataAction="toggle-auto-topic"
+      title={tr('botDefaults.autoStartTopic')}
+      help={tr('botDefaults.autoStartTopicHelp')}
+      onChange={checked => {
+        setOnTopic(checked);
+        void savePatch({ autoStartOnNewTopic: checked }, 'topic');
+      }}
+    />
+  </>;
+  const promptActions = <>
+    <div className="actions">
+      <button type="button" className="primary" data-action="save-auto-join-prompt" disabled={busy === 'prompt'} onClick={() => void savePatch({ autoStartOnGroupJoinPrompt: prompt }, 'prompt')}>
+        {tr('botDefaults.autoStartJoinPromptSave')}
+      </button>
+      <button type="button" className="primary" data-action="save-auto-join-seed" disabled={busy === 'seed'} onClick={() => void savePatch({
+        autoStartOnGroupJoinSeed: seed,
+        // 一并回传「这个页面当时预填给用户看的那句默认」。服务端据此判断本次提交
+        // 是不是原样回存的软预填值——只跟服务端当刻默认比是不够的：页面拿到
+        // payload 之后 bot locale 可能已被改掉（/config lang 立即生效且不发
+        // bots.changed，本页不会重拉），此时软预填仍是旧语言那句。
+        autoStartOnGroupJoinSeedDefault: bot.autoStartOnGroupJoinSeedDefault ?? '',
+      }, 'seed')}>
+        {tr('botDefaults.autoStartJoinSeedSave')}
+      </button>
+      {bot.autoStartOnGroupJoinSeed ? (
+        <button type="button" data-action="reset-auto-join-seed" disabled={busy === 'seedreset'} onClick={() => void savePatch({ autoStartOnGroupJoinSeed: '' }, 'seedreset')}>
+          {tr('botDefaults.autoStartJoinSeedReset')}
+        </button>
+      ) : null}
+      {statusKey === 'excluded' || statusKey?.startsWith('joincmd') || (props.flat && !['prompt', 'seed', 'seedreset'].includes(statusKey ?? '')) ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
+    </div>
+  </>;
+  const command = <>
+    <ToggleRow
+      checked={joinCmdOn}
+      disabled={busy === 'joincmd-toggle' || (!joinCmdOn && !(bot.groupJoinCommand ?? '').trim())}
+      dataAction="toggle-group-join-command"
+      title={tr('botDefaults.groupJoinCommand')}
+      help={tr('botDefaults.groupJoinCommandHelp')}
+      onChange={checked => {
+        setJoinCmdOn(checked);
+        void savePatch({ groupJoinCommandEnabled: checked }, 'joincmd-toggle');
+      }}
+    />
+    <div className="bd-row">
+      <label>
+        <FieldTitle help={tr('botDefaults.groupJoinCommandFieldHelp')}>{tr('botDefaults.groupJoinCommandField')}</FieldTitle>
+        <textarea
+          data-input="groupJoinCommand"
+          rows={2}
+          placeholder={tr('botDefaults.groupJoinCommandPlaceholder')}
+          value={joinCmd}
+          onChange={event => setJoinCmd(event.currentTarget.value)}
+        />
+      </label>
+    </div>
+    <div className="actions">
+      <button type="button" className="primary" data-action="save-group-join-command" disabled={busy === 'joincmd'} onClick={() => void savePatch({ groupJoinCommand: joinCmd }, 'joincmd')}>
+        {tr('botDefaults.groupJoinCommandSave')}
+      </button>
+      {statusKey?.startsWith('joincmd') ? <StatusSpan status={status} attr={{ 'data-group-join-command-status': '' }} /> : null}
+    </div>
+  </>;
+  if (props.flat) return <div className="bd-subsection">
+    <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
+    {inviteAndJoin}{newTopic}
+    {['inviteOwner', 'join', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
+    {greeting}{promptActions}
+    <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
+    {command}
+    <h3 className="bd-section-title" data-oc-section="exclusions">{tr('oncallBoard.exclusions')}</h3>
+    {exclusions}
+  </div>;
   return (
     <div className="bd-subsection">
-      {props.flat ? <h3 className="bd-section-title">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
-        : <h4 className="bd-subsection-title">{tr('botDefaults.sectionAutoStart')}</h4>}
-      {!props.flat && <button type="button" data-action="toggle-auto-start-exclusions" aria-expanded={showExcluded} onClick={() => setShowExcluded(!showExcluded)}>{tr('botDefaults.autoStartExcludedChats')}</button>}
-      {(props.flat || showExcluded) && <div className="bd-row"><label>
-        {props.flat && <FieldTitle>{tr('botDefaults.autoStartExcludedChats')}</FieldTitle>}
-        <small>{tr('botDefaults.autoStartExcludedChatsHelp')}</small>
-        <textarea data-input="autoStartExcludedChats" rows={3} value={excluded} placeholder={'oc_xxx\noc_yyy'} onChange={e => setExcluded(e.currentTarget.value)} />
-      </label><div className="actions">
-        <button type="button" data-action="save-auto-start-exclusions" disabled={busy === 'excluded'} onClick={() => void savePatch({ autoStartExcludedChats: excluded.split(/\r?\n/).map(id => id.trim()).filter(Boolean) }, 'excluded')}>{tr('botDefaults.save')}</button>
-        {statusKey === 'excluded' && <StatusSpan status={status} />}
-      </div></div>}
-      <ToggleRow
-        checked={inviteOwner}
-        disabled={busy === 'inviteOwner'}
-        dataAction="toggle-invite-owner"
-        title={tr('botDefaults.autoInviteOwnerOnGroupAdd')}
-        help={tr('botDefaults.autoInviteOwnerOnGroupAddHelp')}
-        onChange={checked => {
-          setInviteOwner(checked);
-          void savePatch({ autoInviteOwnerOnGroupAdd: checked }, 'inviteOwner');
-        }}
-      />
-      <ToggleRow
-        checked={onJoin}
-        disabled={busy === 'join'}
-        dataAction="toggle-auto-join"
-        title={tr('botDefaults.autoStartJoin')}
-        help={tr('botDefaults.autoStartJoinHelp')}
-        onChange={checked => {
-          setOnJoin(checked);
-          void savePatch({ autoStartOnGroupJoin: checked }, 'join');
-        }}
-      />
-      <div className="bd-row">
-        <label>
-          <span>{tr('botDefaults.autoStartJoinPrompt')}</span>
-          <textarea data-input="autoJoinPrompt" rows={3} placeholder={tr('botDefaults.autoStartJoinPromptPlaceholder')} value={prompt} onChange={event => setPrompt(event.currentTarget.value)} />
-        </label>
-      </div>
-      <div className="bd-row">
-        <label>
-          <FieldTitle help={tr('botDefaults.autoStartJoinSeedHelp')}>{tr('botDefaults.autoStartJoinSeed')}</FieldTitle>
-          <textarea
-            data-input="autoJoinSeed"
-            rows={2}
-            placeholder={bot.autoStartOnGroupJoinSeedDefault || tr('botDefaults.autoStartJoinSeedPlaceholder')}
-            value={seed}
-            onChange={event => setSeed(event.currentTarget.value)}
-          />
-        </label>
-      </div>
-      <ToggleRow
-        checked={onTopic}
-        disabled={busy === 'topic'}
-        dataAction="toggle-auto-topic"
-        title={tr('botDefaults.autoStartTopic')}
-        help={tr('botDefaults.autoStartTopicHelp')}
-        onChange={checked => {
-          setOnTopic(checked);
-          void savePatch({ autoStartOnNewTopic: checked }, 'topic');
-        }}
-      />
-      <div className="actions">
-        <button type="button" className="primary" data-action="save-auto-join-prompt" disabled={busy === 'prompt'} onClick={() => void savePatch({ autoStartOnGroupJoinPrompt: prompt }, 'prompt')}>
-          {tr('botDefaults.autoStartJoinPromptSave')}
-        </button>
-        <button type="button" className="primary" data-action="save-auto-join-seed" disabled={busy === 'seed'} onClick={() => void savePatch({
-          autoStartOnGroupJoinSeed: seed,
-          // 一并回传「这个页面当时预填给用户看的那句默认」。服务端据此判断本次提交
-          // 是不是原样回存的软预填值——只跟服务端当刻默认比是不够的：页面拿到
-          // payload 之后 bot locale 可能已被改掉（/config lang 立即生效且不发
-          // bots.changed，本页不会重拉），此时软预填仍是旧语言那句。
-          autoStartOnGroupJoinSeedDefault: bot.autoStartOnGroupJoinSeedDefault ?? '',
-        }, 'seed')}>
-          {tr('botDefaults.autoStartJoinSeedSave')}
-        </button>
-        {bot.autoStartOnGroupJoinSeed ? (
-          <button type="button" data-action="reset-auto-join-seed" disabled={busy === 'seedreset'} onClick={() => void savePatch({ autoStartOnGroupJoinSeed: '' }, 'seedreset')}>
-            {tr('botDefaults.autoStartJoinSeedReset')}
-          </button>
-        ) : null}
-        {statusKey === 'excluded' || statusKey?.startsWith('joincmd') ? null : <StatusSpan status={status} attr={{ 'data-auto-start-status': '' }} />}
-      </div>
-      <ToggleRow
-        checked={joinCmdOn}
-        disabled={busy === 'joincmd-toggle' || (!joinCmdOn && !(bot.groupJoinCommand ?? '').trim())}
-        dataAction="toggle-group-join-command"
-        title={tr('botDefaults.groupJoinCommand')}
-        help={tr('botDefaults.groupJoinCommandHelp')}
-        onChange={checked => {
-          setJoinCmdOn(checked);
-          void savePatch({ groupJoinCommandEnabled: checked }, 'joincmd-toggle');
-        }}
-      />
-      <div className="bd-row">
-        <label>
-          <FieldTitle help={tr('botDefaults.groupJoinCommandFieldHelp')}>{tr('botDefaults.groupJoinCommandField')}</FieldTitle>
-          <textarea
-            data-input="groupJoinCommand"
-            rows={2}
-            placeholder={tr('botDefaults.groupJoinCommandPlaceholder')}
-            value={joinCmd}
-            onChange={event => setJoinCmd(event.currentTarget.value)}
-          />
-        </label>
-      </div>
-      <div className="actions">
-        <button type="button" className="primary" data-action="save-group-join-command" disabled={busy === 'joincmd'} onClick={() => void savePatch({ groupJoinCommand: joinCmd }, 'joincmd')}>
-          {tr('botDefaults.groupJoinCommandSave')}
-        </button>
-        {statusKey?.startsWith('joincmd') ? <StatusSpan status={status} attr={{ 'data-group-join-command-status': '' }} /> : null}
-      </div>
+      <h4 className="bd-subsection-title">{tr('botDefaults.sectionAutoStart')}</h4>
+      <button type="button" data-action="toggle-auto-start-exclusions" aria-expanded={showExcluded} onClick={() => setShowExcluded(!showExcluded)}>{tr('botDefaults.autoStartExcludedChats')}</button>
+      {exclusions}{inviteAndJoin}{greeting}{newTopic}{promptActions}{command}
     </div>
   );
 }
@@ -10220,9 +10690,10 @@ export function CardBehaviorSection(props: {
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
+  const [costDisplay, setCostDisplay] = useState<'off' | 'usd' | 'cny'>(bot.costDisplay ?? 'off');
   const [localDisableStreaming, setDisableStreaming] = useState(bot.disableStreamingCard === true);
   const [visibilityDraft, setVisibilityDraft] = useState<{ bot: BotDefaultsRow; patch: Partial<CardVisibilityValues> } | null>(null);
   const visibilityValues = {
@@ -10265,8 +10736,8 @@ export function CardBehaviorSection(props: {
   const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates === true);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
-  const [nextStep, setNextStep] = useState(bot.replyCardNextStep === true);
-  const [recap, setRecap] = useState(bot.replyCardRecap === true);
+  const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
+  const [recap, setRecap] = useState(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
   const toTaskProgressChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
     v === true ? 'on' : v === false ? 'off' : 'inherit';
   const toMinStepsChoice = (v: number | null | undefined): string =>
@@ -10274,6 +10745,7 @@ export function CardBehaviorSection(props: {
   const [taskProgressChoice, setTaskProgressChoice] = useState<'inherit' | 'on' | 'off'>(() => toTaskProgressChoice(bot.taskProgressInCard));
   const [taskProgressMinStepsChoice, setTaskProgressMinStepsChoice] = useState<string>(() => toMinStepsChoice(bot.taskProgressMinSteps));
   const [cotEnabled, setCotEnabled] = useState(bot.cotEnabled !== false);
+  const [cotShowThinking, setCotShowThinking] = useState(bot.cotShowThinking !== false);
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -10283,6 +10755,7 @@ export function CardBehaviorSection(props: {
   useEffect(() => {
     setUsageDisplay(bot.usageDisplay ?? 'streaming');
     setShowUsageQuota(bot.showUsageQuota !== false);
+    setCostDisplay(bot.costDisplay ?? 'off');
     setDisableStreaming(bot.disableStreamingCard === true);
     setReplyMode(bot.replyCardMode ?? 'legacy');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
@@ -10299,14 +10772,15 @@ export function CardBehaviorSection(props: {
     setFoldBackgroundUpdates(bot.foldBackgroundUpdates === true);
     setPrivateCard(bot.privateCard === true);
     setReplyActions(bot.replyCardActions === true);
-    setNextStep(bot.replyCardNextStep === true);
-    setRecap(bot.replyCardRecap === true);
+    setNextStep(bot.replyCardNextStep !== false);
+    setRecap(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
     setTaskProgressChoice(toTaskProgressChoice(bot.taskProgressInCard));
     setTaskProgressMinStepsChoice(toMinStepsChoice(bot.taskProgressMinSteps));
     setCotEnabled(bot.cotEnabled !== false);
+    setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -10347,6 +10821,34 @@ export function CardBehaviorSection(props: {
     { value: 'footer', label: tr('botDefaults.usageDisplayFooter') },
     { value: 'off', label: tr('botDefaults.usageDisplayOff') },
   ];
+  const costDisplayOptions: DropdownFieldOption<'off' | 'usd' | 'cny'>[] = [
+    { value: 'off', label: tr('botDefaults.costDisplayOff') },
+    { value: 'usd', label: tr('botDefaults.costDisplayUsd') },
+    { value: 'cny', label: tr('botDefaults.costDisplayCny') },
+  ];
+  // 费用开关独立于 usageDisplay 的 transcript 能力：remote-runner 没有原生 transcript
+  // 但能上报累计 token 费用；costDisplaySupported 由当前 daemon 下发，旧 daemon 缺省即隐藏。
+  const costDisplayField = (
+    <div className="bd-field">
+      <FieldTitle help={tr('botDefaults.costDisplayHelp')}>{tr('botDefaults.costDisplay')}</FieldTitle>
+      <DropdownField
+        dataInput="costDisplay"
+        ariaLabel={tr('botDefaults.costDisplay')}
+        value={costDisplay}
+        disabled={busy !== null}
+        options={costDisplayOptions}
+        onChange={next => {
+          const previous = costDisplay;
+          setCostDisplay(next);
+          void savePatch(
+            { costDisplay: next },
+            'costDisplay',
+            () => setCostDisplay(previous),
+          );
+        }}
+      />
+    </div>
+  );
   const globalTaskProgressState = tr(bot.taskProgressInCardDefault === true ? 'botDefaults.taskProgressStateOn' : 'botDefaults.taskProgressStateOff');
   const taskProgressOptions: DropdownFieldOption<'inherit' | 'on' | 'off'>[] = [
     { value: 'inherit', label: tr('botDefaults.taskProgressInherit', { state: globalTaskProgressState }) },
@@ -10575,6 +11077,19 @@ export function CardBehaviorSection(props: {
             }}
           />
           <ToggleRow
+            checked={cotShowThinking}
+            disabled={busy !== null}
+            supported={supports('cotShowThinking')} dataAction="toggle-cot-show-thinking"
+            title={tr('botDefaults.cotShowThinking')}
+            description={tr('botDefaults.cotShowThinkingDescription')}
+            help={tr('botDefaults.cotShowThinkingHelp')}
+            onChange={checked => {
+              const previous = cotShowThinking;
+              setCotShowThinking(checked);
+              void savePatch({ cotShowThinking: checked }, 'cot-show-thinking', () => setCotShowThinking(previous));
+            }}
+          />
+          <ToggleRow
             checked={showTools}
             disabled={busy !== null || replyMode === 'legacy'}
             supported={supports('replyCardShowTools')} dataAction="toggle-show-tools"
@@ -10714,7 +11229,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] !== false}
-                help={key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;
@@ -10800,7 +11315,11 @@ export function CardBehaviorSection(props: {
                   }}
                 />
               </div>
+              {!props.supportedFields && bot.costDisplaySupported === true && costDisplayField}
             </div>
+          )}
+          {bot.usageSupported !== true && bot.costDisplaySupported === true && !props.supportedFields && (
+            <div className="bd-row">{costDisplayField}</div>
           )}
           <div className="bd-card-control-list">
             {(bot.usageQuotaSupported ?? (bot.usageSupported === true)) && (
@@ -10862,7 +11381,7 @@ export function CardBehaviorSection(props: {
               disabled={busy !== null}
               supported={!props.supportedFields} dataAction="toggle-reply-card-recap"
               title={tr('botDefaults.replyCardRecap')}
-              description={tr('botDefaults.replyCardRecapDescription')}
+              description={tr(bot.replyCardRecapDefault === false ? 'botDefaults.replyCardRecapDescriptionIsolated' : 'botDefaults.replyCardRecapDescription')}
               help={tr('botDefaults.replyCardRecapHelp')}
               onChange={checked => {
                 const previous = recap;
@@ -11210,9 +11729,197 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
         <small className="bd-section-note" data-zero-prompt-unsupported={unsupportedReason ?? undefined}>
           {unsupportedReason === null ? tr('botDefaults.promptInjectionNote') : tr(ZERO_PROMPT_UNSUPPORTED_COPY[unsupportedReason])}
         </small>
+        {providerOf(props.bot) === 'lark' && <SessionPromptInjectionBulk
+          bots={[{ larkAppId: props.bot.larkAppId, botName: props.bot.botName }]}
+          scope={{ botId: props.bot.larkAppId }}
+          scopeName={props.bot.botName ?? props.bot.larkAppId}
+          mode={props.bot.promptInjection === 'none' ? 'none' : 'default'}
+          disabled={busy || !!props.lock?.sections.includes('promptInjection') || (!supported && props.bot.promptInjection === 'none')}
+        />}
       </AgentManagedLock>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-prompt-injection-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Per-bot Compiled Wiki L1 index override (Dashboard-only; never editable via
+ * chat `/config set`). Clearing the override inherits the machine default in
+ * global settings.
+ */
+export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const sendJson = useContext(BotProfileRequestContext);
+  const tr = useT();
+  const savedRoot = props.bot.compiledWiki?.root ?? '';
+  const savedMaxLines = props.bot.compiledWiki?.maxIndexLines != null ? String(props.bot.compiledWiki.maxIndexLines) : '';
+  const savedMaxBytes = props.bot.compiledWiki?.maxIndexBytes != null ? String(props.bot.compiledWiki.maxIndexBytes) : '';
+  const [globalValue, setGlobalValue] = useState<CompiledWikiConfig | null>(null);
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchGlobalCompiledWiki().then(value => { if (alive) setGlobalValue(value); });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+  }, [props.bot.larkAppId, savedRoot, savedMaxLines, savedMaxBytes]);
+
+  useEffect(() => {
+    setStatus(null);
+  }, [props.bot.larkAppId]);
+
+  async function save(): Promise<void> {
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedBytes = n;
+    }
+    const payload: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(payload, { strictBounds: true })) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: payload }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: body => {
+        const next = normalizeCompiledWikiConfig(body.compiledWiki) ?? null;
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: next });
+      },
+    });
+  }
+
+  async function clearOverride(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: null }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: () => {
+        setRoot('');
+        setMaxLines('');
+        setMaxBytes('');
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: null });
+      },
+    });
+  }
+
+  const effectiveText = props.bot.compiledWiki
+    ? tr('botDefaults.compiledWikiStatusBot', { root: props.bot.compiledWiki.root })
+    : globalValue
+      ? tr('botDefaults.compiledWikiStatusGlobal', { root: globalValue.root })
+      : tr('botDefaults.compiledWikiStatusOff');
+
+  return (
+    <section className="bd-section" data-compiled-wiki>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
+      <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
+      {props.bot.promptInjection === 'none' ? (
+        <small className="bd-section-note" data-compiled-wiki-zero-injection-note>
+          {tr('botDefaults.compiledWikiZeroInjectionNote')}
+        </small>
+      ) : null}
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiRootHelp')}>{tr('botDefaults.compiledWikiRoot')}</FieldTitle></span>
+          <input
+            type="text"
+            data-input="compiledWikiRoot"
+            value={root}
+            placeholder={globalValue?.root ?? tr('botDefaults.compiledWikiRootPlaceholder')}
+            disabled={busy}
+            onChange={event => { setRoot(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxLinesHelp')}>{tr('botDefaults.compiledWikiMaxLines')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1}
+            max={WIKI_L1_HARD_MAX_LINES}
+            step={1}
+            data-input="compiledWikiMaxLines"
+            value={maxLines}
+            placeholder={String(globalValue?.maxIndexLines ?? WIKI_L1_HARD_MAX_LINES)}
+            disabled={busy}
+            onChange={event => { setMaxLines(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxBytesHelp')}>{tr('botDefaults.compiledWikiMaxBytes')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1024}
+            max={WIKI_L1_HARD_MAX_BYTES}
+            step={1}
+            data-input="compiledWikiMaxBytes"
+            value={maxBytes}
+            placeholder={String(globalValue?.maxIndexBytes ?? WIKI_L1_HARD_MAX_BYTES)}
+            disabled={busy}
+            onChange={event => { setMaxBytes(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="actions">
+        <button
+          type="button"
+          className="primary"
+          data-action="save-compiled-wiki"
+          disabled={busy || !root.trim()}
+          onClick={() => void save()}
+        >
+          {tr('botDefaults.compiledWikiSave')}
+        </button>
+        {props.bot.compiledWiki ? (
+          <button
+            type="button"
+            data-action="clear-compiled-wiki"
+            disabled={busy}
+            onClick={() => void clearOverride()}
+          >
+            {tr('botDefaults.compiledWikiClear')}
+          </button>
+        ) : null}
+        <StatusSpan status={status} attr={{ 'data-compiled-wiki-status': '' }} />
       </div>
     </section>
   );

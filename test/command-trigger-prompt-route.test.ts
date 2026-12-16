@@ -85,7 +85,8 @@ vi.mock('../src/im/lark/audio-transcribe.js', async () => {
   return { ...actual, resolveInboundAudio: (...args: any[]) => mocks.resolveInboundAudio(...args) };
 });
 
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
+import { cliSelectionSnapshot } from '../src/core/cli-selection-snapshot.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -96,6 +97,11 @@ import {
 const APP = 'command_trigger_route_app';
 const CHAT = 'oc_command_trigger_route_chat';
 const USER = 'ou_group_member';
+const tmates = { cliId: 'remote-runner' as const, wrapperCli: 'botmux tmates-runner' };
+const listener = {
+  name: '群消息监听', prompt: '处理命中的内容', messageText: 'observed text', msgType: 'text',
+  senderOpenId: USER, senderType: 'user', replyMode: 'chat',
+};
 
 function makeEventData(messageId: string, text: string, messageType = 'text'): any {
   return {
@@ -160,6 +166,26 @@ describe('handleNewTopic — 免@ 斜杠命令的 prompt 模板', () => {
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
     });
     bot.resolvedAllowedUsers = [USER];
+  });
+
+  it('TMates 不为监听到的真人发言创建任务', async () => {
+    Object.assign(getBot(APP).config, tmates);
+    await handleNewTopic(makeEventData('om_observed', listener.messageText), {
+      ...makeCtx('om_observed'), messageListener: listener,
+    });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('首轮保留引用回复正文，仅本地 CLI 提示拉取引用和历史 (TMates=%s)', async cloud => {
+    if (cloud) Object.assign(getBot(APP).config, tmates);
+    const event = makeEventData('om_new_quote', 'original question');
+    Object.assign(event.message, { root_id: 'om_root', parent_id: 'om_quote', thread_id: 'omt_thread' });
+    await handleNewTopic(event, { ...makeCtx('om_new_quote'), scope: 'thread', anchor: 'om_root' });
+    const prompt = JSON.stringify(mocks.forkWorker.mock.calls[0]?.[1]);
+    expect(prompt).toContain('original question');
+    expect(prompt.includes('botmux quoted om_quote')).toBe(!cloud);
+    expect(prompt.includes('botmux history')).toBe(!cloud);
   });
 
   it('模板替换掉用户原文，{args} 收到命令后面那段', async () => {
@@ -377,6 +403,28 @@ describe('handleThreadReply — 免@ 命令投进已有会话', () => {
       oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
     });
     bot.resolvedAllowedUsers = [USER];
+  });
+
+  it.each([true, false])('续聊按冻结的 wrapper 决定是否接收监听任务和引用提示 (TMates=%s)', async cloud => {
+    const send = vi.fn();
+    const ds = seedLiveChatSession(send);
+    // The live default points the opposite way. A null snapshot disables the wrapper.
+    if (!cloud) Object.assign(getBot(APP).config, tmates);
+    ds.session.cliLaunchSnapshot = {
+      ...cliSelectionSnapshot('remote-runner'), wrapperCli: cloud ? tmates.wrapperCli : null,
+    };
+    await handleThreadReply(makeEventData('om_observed', listener.messageText), {
+      ...threadCtx('om_observed'), messageListener: listener,
+    });
+    if (cloud) expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'message' }));
+    else expect(sentText(send)).toContain('<message_listener>');
+
+    send.mockClear();
+    const event = makeEventData('om_direct', 'original question');
+    event.message.parent_id = 'om_quote';
+    await handleThreadReply(event, threadCtx('om_direct'));
+    expect(sentText(send)).toContain('original question');
+    expect(sentText(send).includes('botmux quoted om_quote')).toBe(!cloud);
   });
 
   it('把模板渲染结果喂进已有会话，且不新建会话', async () => {

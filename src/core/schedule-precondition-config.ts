@@ -72,8 +72,14 @@ export function createTaskWithOptionalPrecondition(
   params: ScheduleCreateParams,
   appId: string,
   precondition?: SchedulePreconditionCreateInput,
+  audit?: Parameters<typeof scheduler.addTask>[1],
 ): ScheduledTask {
-  if (precondition === undefined) return scheduler.addTask(params);
+  if (precondition === undefined) {
+    // Keep the historical single-argument call when there is no audit payload:
+    // exact call-shape assertions in the IPC suite must not see a trailing
+    // explicit `undefined`.
+    return audit === undefined ? scheduler.addTask(params) : scheduler.addTask(params, audit);
+  }
   if (params.chatIds !== undefined) {
     const targets = scheduleStore.normalizeScheduleChatTargets(params);
     scheduler.assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
@@ -101,7 +107,7 @@ export function createTaskWithOptionalPrecondition(
         ...params,
         id,
         preconditionRef: staged.preconditionRef,
-      });
+      }, audit);
       if (task.preconditionRef !== staged.preconditionRef) {
         throw new Error('schedule_precondition_id_collision');
       }
@@ -211,6 +217,7 @@ function restoreUpdatedTaskRow(
   if (updates.name !== undefined) patch.name = before.name;
   if (updates.prompt !== undefined) patch.prompt = before.prompt;
   if (updates.silent !== undefined) patch.silent = before.silent;
+  if (updates.resultDelivery !== undefined) patch.resultDelivery = before.resultDelivery;
   if (updates.schedule !== undefined) {
     patch.schedule = before.schedule;
     patch.parsed = before.parsed;
@@ -222,26 +229,33 @@ function restoreUpdatedTaskRow(
     patch.calendarDayType = before.calendarDayType;
     patch.lastCalendarCheck = before.lastCalendarCheck;
   }
-  if (
-    updates.deliver !== undefined
+  // A resultDelivery change makes scheduler.updateTask derive the whole route
+  // cluster (virtual chatId/chatIds, executionPosition/scope, topicTitle,
+  // followActive). Roll every derived field back together, otherwise a failed
+  // precondition rebind leaves a self-contradictory row (virtual chat but the
+  // restored/cleared delivery route).
+  const routeDerivedChanged = updates.deliver !== undefined
     || updates.executionPosition !== undefined
     || updates.rootMessageId !== undefined
     || updates.chatId !== undefined
     || updates.chatIds !== undefined
-  ) {
+    || updates.resultDelivery !== undefined;
+  if (routeDerivedChanged) {
     patch.deliver = before.deliver;
     patch.scope = before.scope;
     patch.executionPosition = before.executionPosition;
     patch.rootMessageId = before.rootMessageId;
+    patch.topicTitle = before.topicTitle;
   }
   if (
     updates.followActive !== undefined
     || updates.executionPosition !== undefined
     || updates.deliver !== undefined
+    || updates.resultDelivery !== undefined
   ) {
     patch.followActive = before.followActive;
   }
-  if (updates.chatId !== undefined || updates.chatIds !== undefined) {
+  if (updates.chatId !== undefined || updates.chatIds !== undefined || updates.resultDelivery !== undefined) {
     patch.chatId = before.chatId;
     patch.chatIds = before.chatIds ?? null;
   }
@@ -408,6 +422,7 @@ export function updateTaskWithOptionalPrecondition(
     return { ok: false, error: 'not_found_after_update' };
   }
 
+  let preconditionEnableRollback: { enabled: boolean } | undefined;
   try {
     if (mutation.action === 'keep') {
       if (existing) rebindSchedulePrecondition(task, appId);
@@ -424,6 +439,12 @@ export function updateTaskWithOptionalPrecondition(
       rebindSchedulePrecondition(task, appId);
       task = scheduler.getRuntimeTask(id, appId);
       if (!task) throw new Error('schedule_missing_during_precondition_update');
+      const enabledChanged = existing.enabled !== mutation.enabled;
+      preconditionEnableRollback = { enabled: existing.enabled };
+      // Retire consent before publishing the new sidecar state. A SQLite failure
+      // leaves the sidecar untouched; a later sidecar failure or SIGKILL can only
+      // lose consent (fail closed), never pair new work with an old live grant.
+      if (enabledChanged) scheduler.invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id, appId);
       setSchedulePreconditionEnabled(task, appId, mutation.enabled);
     } else {
       if (!staged) throw new Error('schedule_precondition_stage_missing');
@@ -449,7 +470,12 @@ export function updateTaskWithOptionalPrecondition(
     }
     try {
       const restored = scheduler.getRuntimeTask(id, appId);
-      if (restored && existing) rebindSchedulePrecondition(restored, appId);
+      if (restored && existing) {
+        rebindSchedulePrecondition(restored, appId);
+        if (preconditionEnableRollback) {
+          setSchedulePreconditionEnabled(restored, appId, preconditionEnableRollback.enabled);
+        }
+      }
     } catch (rollbackError) {
       logRollbackFailure(id, 'protected-record rebind after update rollback', rollbackError);
     }

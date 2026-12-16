@@ -285,6 +285,7 @@ export interface TraexAutoModelRuntimeState {
   policyKey: string;
   nativeSessionId: string;
   skillCatalogFingerprint?: string;
+  wikiIndexFingerprint?: string;
   sharedSettings?: TraexAutoModelSettings;
   quotaBlocks?: Array<{ model: string; resetAtMs?: number }>;
   stoppedRecoveryTurnId?: string;

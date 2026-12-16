@@ -1,7 +1,10 @@
 import type { Session } from '../types.js';
 import { sessionKey, storedSessionAnchorId } from '../core/types.js';
 import type {
+  CommitControlOperationCanonicalResult,
+  DurableCoordinationStore,
   DurableJson,
+  DurableOutboxMessage,
   DurableSessionRecord,
   SessionLease,
 } from './durable-coordination.js';
@@ -424,16 +427,26 @@ export function successorPrimarySessionValue(
   return next as unknown as DurableJson;
 }
 
-/** Commit one completed control result and the resulting full Session snapshot. */
-export async function commitDurableLarkSessionControl(input: {
-  facade: DurableSessionFacade;
+interface DurableControlSnapshotInput {
   control: DurableLarkSessionControlClaim;
   session: Session;
   result: DurableJson;
-}): Promise<DurableLarkSessionControlCommitResult> {
+}
+
+function durableControlCommitValue(
+  current: DurableSessionRecord,
+  input: DurableControlSnapshotInput,
+): DurableJson {
   const identity = primarySessionIdentity(input.session, input.control.larkAppId);
   if (input.session.sessionId !== input.control.sessionId) {
     throw new Error('durable control Session id does not match the canonical snapshot');
+  }
+  const parsed = parseDurablePrimarySessionRecord(current);
+  if (identity.sessionKey !== current.sessionKey) {
+    throw new Error('durable control Session key does not match the canonical snapshot');
+  }
+  if (parsed.session.sessionId !== input.session.sessionId) {
+    throw new Error('durable control canonical Session was replaced');
   }
   const control: DurablePrimarySessionControl = {
     version: 1,
@@ -449,33 +462,63 @@ export async function commitDurableLarkSessionControl(input: {
       : {}),
     result: JSON.parse(JSON.stringify(input.result)) as DurableJson,
   };
-  const sessionValue = cloneSession(input.session);
+  const existing = parsed.controls.find(entry => entry.operationId === control.operationId);
+  const controls = existing
+    ? parsed.controls.map(entry => entry.operationId === control.operationId ? control : entry)
+    : [...parsed.controls, control].slice(-DURABLE_PRIMARY_CONTROL_LIMIT);
+  const next: DurablePrimarySessionProjection = {
+    version: DURABLE_PRIMARY_SESSION_VERSION,
+    type: 'botmux.session.primary',
+    session: cloneSession(preserveContractCheckpoint(parsed.session, input.session)),
+    admission: parsed.admission,
+    admissions: parsed.admissions,
+    control: existing && parsed.controls.at(-1)?.operationId !== control.operationId
+      ? parsed.controls.at(-1)!
+      : control,
+    controls,
+  };
+  return next as unknown as DurableJson;
+}
+
+/** Commit one completed control result and the resulting full Session snapshot. */
+export async function commitDurableLarkSessionControl(input: {
+  facade: DurableSessionFacade;
+  control: DurableLarkSessionControlClaim;
+  session: Session;
+  result: DurableJson;
+}): Promise<DurableLarkSessionControlCommitResult> {
+  const identity = primarySessionIdentity(input.session, input.control.larkAppId);
   const written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
     if (!current) throw new Error('durable control canonical Session is missing');
-    const parsed = parseDurablePrimarySessionRecord(current);
-    if (parsed.session.sessionId !== input.session.sessionId) {
-      throw new Error('durable control canonical Session was replaced');
-    }
-    const controls = [
-      ...parsed.controls.filter(entry => entry.operationId !== control.operationId),
-      control,
-    ].slice(-DURABLE_PRIMARY_CONTROL_LIMIT);
-    const next: DurablePrimarySessionProjection = {
-      version: DURABLE_PRIMARY_SESSION_VERSION,
-      type: 'botmux.session.primary',
-      session: cloneSession(preserveContractCheckpoint(parsed.session, sessionValue as unknown as Session)),
-      admission: parsed.admission,
-      admissions: parsed.admissions,
-      control,
-      controls,
-    };
-    return next as unknown as DurableJson;
+    return durableControlCommitValue(current, input);
   });
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;
   if (written.coalescedCount !== 1) {
     throw new Error('durable control canonical Session commit was unexpectedly coalesced');
   }
   return { kind: 'committed', lease: written.lease, record: written.record };
+}
+
+/** Close-only atomic path: canonical value, permanent operation proof and output
+ * share one store transaction. The caller re-reads `current` after resolving all
+ * lifecycle/supersession decisions; expectedRevision closes that last TOCTOU. */
+export async function commitDurableLarkSessionControlAtomic(input: DurableControlSnapshotInput & {
+  store: DurableCoordinationStore;
+  lease: SessionLease;
+  current: DurableSessionRecord;
+  outbox: DurableOutboxMessage[];
+}): Promise<CommitControlOperationCanonicalResult> {
+  if (!input.store.commitControlOperationCanonical) {
+    throw new Error('durable control canonical atomic commit is unavailable');
+  }
+  const value = durableControlCommitValue(input.current, input);
+  return input.store.commitControlOperationCanonical({
+    lease: input.lease,
+    operationId: input.control.operationId,
+    expectedRevision: input.current.revision,
+    value,
+    outbox: input.outbox,
+  });
 }
 
 class DurableRemoteSnapshotNotApplicable extends Error {}

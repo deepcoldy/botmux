@@ -258,19 +258,22 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
-  it('exposes Oncall automation and answer feedback ahead of daily self-improvement', async () => {
+  it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
     const panel = renderer.root.findByProps({ id: 'bd-panel-oncall' });
     expect(panel.props.hidden).toBe(false);
-    expect(panel.findAll(node => node.type === 'section' && node.props.id?.startsWith('bd-section-oncall-')).map(node => node.props.id))
-      .toEqual([
-        'bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start',
-        'bd-section-oncall-feedback', 'bd-section-oncall-self-improve',
-      ]);
+    const visible = () => panel.findAll(node => node.type === 'section' && !node.props.hidden
+      && node.props.id?.startsWith('bd-section-oncall-')).map(node => node.props.id);
+    await click({ 'data-oncall-page': 'traces' });
+    expect(visible()).toEqual(['bd-section-oncall-traces']);
+    await click({ 'data-oncall-page': 'feedback' });
+    expect(visible()).toEqual(['bd-section-oncall-feedback']);
     const feedback = tile('oncall-feedback');
     expect(feedback.findByProps({ 'data-action': 'apply-oncall-feedback-preset' })).toBeDefined();
     expect(feedback.findByProps({ 'data-field': 'feedback-audience' })).toBeDefined();
+    await click({ 'data-oncall-page': 'automation' });
+    expect(visible()).toEqual(['bd-section-oncall-owner-group-follow', 'bd-section-oncall-auto-start']);
     const follow = tile('oncall-owner-group-follow');
     expect(follow.findAllByType('details')).toHaveLength(0);
     for (const list of ['includeRules', 'excludeRules']) {
@@ -307,6 +310,7 @@ describe('BotDefaultsPage summary and filters', () => {
   it('matches titles and translated field labels, combines filters and clears no results', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
+    await click({ 'data-action': 'oncall-search' });
     await input(t('botDefaults.ownerGroupFollowEnabled').toLocaleUpperCase());
     expect(tile('oncall-owner-group-follow').props.hidden).toBe(false);
     expect(tile('oncall-auto-start').props.hidden).toBe(true);

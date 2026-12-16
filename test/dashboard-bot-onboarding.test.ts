@@ -15,6 +15,7 @@ import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
 } from '../src/services/durable-config-mutation.js';
+import { findHostedCredentialLeaks } from './helpers/hosted-credential-leak.js';
 
 const { userGetMock, batchGetIdMock } = {
   userGetMock: vi.fn(),
@@ -447,9 +448,21 @@ describe('BotOnboardingManager', () => {
       status: 'needs_hosted_enrollment', appId: 'cli_tspunbound', error: 'platform_not_bound',
     });
     expect(existsSync(botsJsonPath)).toBe(false);
-    const privateDraft = readFileSync(`${botsJsonPath}.onboarding-pending.json`, 'utf8');
+    const privateDraftPath = `${botsJsonPath}.onboarding-pending.json`;
+    const privateDraft = readFileSync(privateDraftPath, 'utf8');
     expect(privateDraft).toContain('creator@corp.com');
-    expect(privateDraft).not.toContain('hbt');
+    // hosted 凭证（hbt 键名/字段/令牌）绝不落进私有恢复草稿。随机 job ID 是
+    // base36，可能恰好含 hbt（如 bot_5pq6t1bohbt_…，#5218）；检测器只按可信
+    // 身份路径 jobs[*].snapshot.id 豁免该字段，其余任何路径（即使值恰好等于
+    // job.id，如中性凭证字段或错误文本）都照常扫描，不做按值的全局掩蔽。
+    const draft = JSON.parse(privateDraft) as {
+      version: number;
+      jobs: Array<{ snapshot: { id: string }; bot: { larkAppSecret?: string } }>;
+    };
+    expect(draft.jobs[0]?.snapshot.id).toBe(job.id);
+    expect(findHostedCredentialLeaks(draft)).toEqual([]);
+    // keyless TSP 应用本身没有 appSecret，草稿不得携带任何非空密钥材料。
+    expect(draft.jobs[0]?.bot.larkAppSecret).toBe('');
     rmSync(dir, { recursive: true, force: true });
   });
 

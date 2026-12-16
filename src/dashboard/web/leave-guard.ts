@@ -50,6 +50,46 @@ export function holdHashNavigation(from: string, to: string): boolean {
 }
 
 /**
+ * Decide whether a sidebar anchor click on the *current* route should be turned
+ * into an explicit remount. Browsers do not fire `hashchange` when an anchor's
+ * hash already equals the location, so the shell would never re-run `route()`
+ * and a page left on the error panel could not recover by clicking its own
+ * menu item (#5110).
+ *
+ * This is deliberately gated on `pageErrorActive`: on a healthy page the native
+ * same-hash no-op must be preserved, because force-remounting would destroy
+ * unsaved local drafts of pages that do not register a leave guard.
+ *
+ * Only an unmodified primary-button left click qualifies: middle-click and
+ * modifier+click must keep the browser's "open in new tab/window" default.
+ * Accepts a structural event shape so it stays unit-testable without a DOM.
+ */
+export function shouldForceSameRouteRemount(input: {
+  defaultPrevented: boolean;
+  button: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  currentHash: string;
+  href: string;
+  pageErrorActive: boolean;
+}): boolean {
+  if (
+    input.defaultPrevented
+    || input.button !== 0
+    || input.metaKey
+    || input.ctrlKey
+    || input.shiftKey
+    || input.altKey
+  ) {
+    return false;
+  }
+  if ((input.currentHash || '#/') !== input.href) return false;
+  return input.pageErrorActive;
+}
+
+/**
  * In-app navigation (e.g. the ⌘K palette). A different target just changes the
  * hash and the shell's handler guards it. The same target is a deliberate
  * remount so the page re-reads its deep-link params; the handler lets same-hash

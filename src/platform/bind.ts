@@ -1,17 +1,17 @@
 // `botmux bind` —— 一次性凭证或 Device Auth 风格的 URL 登录绑定。
 // 平台地址均来自用户输入或平台响应，开源仓库不写死任何部署域名。
-import { randomBytes } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { hostname, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
+  resolvePendingPlatformMachineId,
+  unbindPlatformAtomic,
   normalizePlatformUrl,
   normalizePersistedPlatformUrl,
   readPlatformBinding,
   readPlatformBindingByUrl,
-  readPlatformBindings,
   readPlatformBindingSnapshot,
-  removePlatformBinding,
   setPrimaryPlatformBinding,
   upsertPlatformBinding,
   type PlatformBinding,
@@ -21,6 +21,8 @@ import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.j
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
+
+export const BIND_CREDENTIAL_MAX_BYTES = 64 * 1024;
 
 export interface BindCommandDependencies {
   isAgentContext?: () => boolean;
@@ -35,6 +37,7 @@ export interface BindCommandDependencies {
   callDashboard?: typeof callDashboard;
   readGlobalConfig?: typeof readGlobalConfig;
   mergeGlobalConfig?: typeof mergeGlobalConfig;
+  stdin?: NodeJS.ReadableStream;
 }
 
 class BindFailure extends Error {
@@ -62,6 +65,133 @@ function decodeBindBlob(blob: string): { platformUrl: string; token: string } | 
     /* not a blob */
   }
   return null;
+}
+
+function readTokenFromFile(filePath: string, maxBytes = BIND_CREDENTIAL_MAX_BYTES): string {
+  const openFlags = process.platform === 'win32'
+    ? constants.O_RDONLY
+    : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let fd: number;
+  try {
+    fd = openSync(filePath, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new BindFailure(`拒绝读取符号链接凭证文件: ${filePath}`);
+    }
+    if (code === 'ENOENT') {
+      throw new BindFailure(`凭证文件不存在: ${filePath}`);
+    }
+    if (code === 'EISDIR') {
+      throw new BindFailure(`凭证文件路径不能是目录: ${filePath}`);
+    }
+    throw new BindFailure(`无法打开凭证文件（${filePath}）: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new BindFailure(`凭证文件必须是普通文件（拒绝目录、FIFO、设备或套接字）: ${filePath}`);
+    }
+    if (stats.size > maxBytes) {
+      throw new BindFailure(`凭证文件超过 ${maxBytes} 字节上限: ${filePath}`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(8192, maxBytes + 1));
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new BindFailure(`凭证文件超过 ${maxBytes} 字节上限: ${filePath}`);
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    const value = Buffer.concat(chunks, total).toString('utf8').trim();
+    if (!value) {
+      throw new BindFailure(`凭证文件为空: ${filePath}`);
+    }
+    return value;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function readTokenFromStdin(
+  stream: NodeJS.ReadableStream,
+  maxBytes = BIND_CREDENTIAL_MAX_BYTES,
+): Promise<string> {
+  if ((stream as { readableEnded?: boolean }).readableEnded) {
+    throw new BindFailure('标准输入绑定凭证为空。');
+  }
+  const raw = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = (): void => {
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('error', onError);
+    };
+    const finish = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Stop consuming a lingering TTY/pipe after the credential line.
+      if ('pause' in stream && typeof stream.pause === 'function') stream.pause();
+      resolve(value);
+    };
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if ('pause' in stream && typeof stream.pause === 'function') stream.pause();
+      reject(err);
+    };
+    const onData = (chunk: Buffer | string): void => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      total += buf.length;
+      chunks.push(buf);
+      // Credentials are single-line. Resolve on the first line ending so an
+      // interactive terminal does not wait for EOF (Ctrl-D) after Enter.
+      const all = Buffer.concat(chunks, total);
+      const nl = Math.min(
+        all.indexOf(0x0a) === -1 ? Infinity : all.indexOf(0x0a),
+        all.indexOf(0x0d) === -1 ? Infinity : all.indexOf(0x0d),
+      );
+      if (nl !== Infinity) {
+        if (nl > maxBytes) {
+          fail(new BindFailure(`标准输入绑定凭证超过 ${maxBytes} 字节上限。`));
+          return;
+        }
+        finish(all.subarray(0, nl).toString('utf8'));
+        return;
+      }
+      if (total > maxBytes) {
+        fail(new BindFailure(`标准输入绑定凭证超过 ${maxBytes} 字节上限。`));
+        return;
+      }
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total).toString('utf8'));
+    };
+    const onError = (err: Error): void => {
+      fail(new BindFailure(`读取标准输入绑定凭证失败: ${err.message}`));
+    };
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+    if ('resume' in stream && typeof stream.resume === 'function') stream.resume();
+  });
+  const value = raw.trim();
+  if (!value) {
+    throw new BindFailure('标准输入绑定凭证为空。');
+  }
+  return value;
 }
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -197,13 +327,25 @@ async function finishSuccessfulBinding(
   makePrimary: boolean,
   deps: BindCommandDependencies,
   expectedRevision?: number,
+  pendingMachineId?: string,
 ): Promise<void> {
-  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision });
+  const saved = upsertPlatformBinding(binding, { makePrimary, expectedRevision, pendingMachineId });
   const isPrimary = saved.primary === binding.platformUrl;
+  const current = (deps.readGlobalConfig ?? readGlobalConfig)();
+  const primaryBinding = saved.bindings.find(candidate => candidate.platformUrl === saved.primary) ?? binding;
+  const patch: { remoteAccess?: boolean; oauthRedirectBase?: string; oauthRedirectBaseSource?: 'platform_auto' } = {};
 
   // 只有用户从未显式设置过时，首次/后续绑定才默认打开远程访问。
-  if ((deps.readGlobalConfig ?? readGlobalConfig)().remoteAccess === undefined) {
-    (deps.mergeGlobalConfig ?? mergeGlobalConfig)({ remoteAccess: true });
+  if (current.remoteAccess === undefined) patch.remoteAccess = true;
+  // OAuth follows the same opt-in boundary. An explicit null is a durable
+  // loopback choice, not a missing value; a manual origin always wins.
+  if (current.oauthRedirectBase === undefined && current.remoteAccess !== false) {
+    patch.oauthRedirectBase = machineRemoteUrl(primaryBinding);
+    patch.oauthRedirectBaseSource = 'platform_auto';
+  }
+  if (Object.keys(patch).length > 0) (deps.mergeGlobalConfig ?? mergeGlobalConfig)(patch);
+  if (patch.oauthRedirectBase) {
+    console.log(`  OAuth 回调地址: ${patch.oauthRedirectBase}/oauth/callback（已由平台绑定自动启用）`);
   }
 
   console.log(`✓ 已绑定到平台 ${binding.platformUrl}${isPrimary ? ' [主平台]' : ''}`);
@@ -258,7 +400,7 @@ async function bindWithCredential(
     code = credential;
   }
   const existing = readPlatformBindingByUrl(platformUrl);
-  const machineId = existing?.machineId || (deps.newMachineId ?? (() => randomBytes(8).toString('hex')))();
+  const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const response = await postWithIpFamilyFallback(
     deps.postJson ?? postJson,
@@ -278,7 +420,7 @@ async function bindWithCredential(
     machineId: existing?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
-  }, makePrimary, deps);
+  }, makePrimary, deps, undefined, machineId);
 }
 
 async function bindWithUrlLogin(
@@ -291,7 +433,7 @@ async function bindWithUrlLogin(
   const snapshot = readPlatformBindingSnapshot();
   const existing = snapshot.bindings.find(binding => binding.platformUrl === platformUrl) ?? null;
   const bindingRevision = snapshot.revision;
-  const machineId = existing?.machineId || (deps.newMachineId ?? (() => randomBytes(8).toString('hex')))();
+  const machineId = resolvePendingPlatformMachineId(platformUrl, deps.newMachineId);
   const name = nameOverride || existing?.name || (deps.hostname ?? hostname)();
   const post = deps.postJson ?? postJson;
   const controller = new AbortController();
@@ -392,7 +534,7 @@ async function bindWithUrlLogin(
         machineId: existing?.machineId || body.machineId || machineId,
         machineToken: body.machineToken,
         name,
-      }, makePrimary, deps, bindingRevision);
+      }, makePrimary, deps, bindingRevision, machineId);
       return;
     }
   } finally {
@@ -412,12 +554,15 @@ function printBindings(bindings: PlatformBinding[], primary: string | null): voi
   }
 }
 
-function bindUsage(): void {
-  console.error('用法:');
-  console.error('  botmux bind <https://平台地址> [--primary|--default] [--no-open] [--name <机器名>]');
-  console.error('  botmux bind <绑定凭证> [--primary|--default]');
-  console.error('  botmux bind list [--json]');
-  console.error('  botmux bind default <平台地址>');
+function bindUsage(log: (line: string) => void = console.error): void {
+  log('用法:');
+  log('  botmux bind <https://平台地址> [--primary|--default] [--no-open] [--name <机器名>]');
+  log('  botmux bind <绑定凭证> [--platform <平台地址>] [--primary|--default] [--name <机器名>]');
+  log('  botmux bind --token-file <文件路径> [--platform <平台地址>] [--primary|--default] [--name <机器名>]');
+  log('  botmux bind --token-stdin [--platform <平台地址>] [--primary|--default] [--name <机器名>]');
+  log('  botmux bind list [--json]');
+  log('  botmux bind default <平台地址>');
+  log('  --token-stdin 读取标准输入首行凭证（管道输入或终端粘贴后回车即可，无需 Ctrl-D）。');
 }
 
 export async function cmdBind(
@@ -431,6 +576,10 @@ export async function cmdBind(
     return;
   }
   try {
+    if (args.includes('--help') || args.includes('-h')) {
+      bindUsage(console.log);
+      return;
+    }
     if (args[0] === 'list' || args.includes('--list')) {
       const json = args.includes('--json');
       if (args.some(arg => !['list', '--list', '--json'].includes(arg))) throw new BindFailure('bind list 仅支持 --json。');
@@ -463,6 +612,8 @@ export async function cmdBind(
     }
 
     let credential = '';
+    let tokenFile: string | undefined;
+    let tokenStdin = false;
     let platformOverride: string | undefined;
     let makePrimary = false;
     let noOpen = false;
@@ -480,10 +631,44 @@ export async function cmdBind(
       } else if (arg === '--platform' || arg === '-p') {
         platformOverride = args[++i];
         if (!platformOverride) throw new BindFailure(`${arg} 需要平台地址。`);
-      } else if (arg.startsWith('--platform=')) platformOverride = arg.slice('--platform='.length);
-      else if (arg.startsWith('-')) throw new BindFailure(`未知参数: ${arg}`);
+      } else if (arg.startsWith('--platform=')) {
+        platformOverride = arg.slice('--platform='.length);
+        if (!platformOverride) throw new BindFailure('--platform 需要平台地址。');
+      } else if (arg === '--token-file') {
+        if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
+        const next = args[++i];
+        if (!next) throw new BindFailure('--token-file 需要一个非空文件路径。');
+        tokenFile = next;
+      } else if (arg.startsWith('--token-file=')) {
+        if (tokenFile !== undefined) throw new BindFailure('不能重复指定 --token-file。');
+        const value = arg.slice('--token-file='.length);
+        if (!value) throw new BindFailure('--token-file 需要一个非空文件路径。');
+        tokenFile = value;
+      } else if (arg === '--token-stdin') {
+        if (tokenStdin) throw new BindFailure('不能重复指定 --token-stdin。');
+        tokenStdin = true;
+      } else if (arg.startsWith('-')) throw new BindFailure(`未知参数: ${arg}`);
       else if (!credential) credential = arg;
       else throw new BindFailure(`多余参数: ${arg}`);
+    }
+    if (credential && tokenFile !== undefined) {
+      throw new BindFailure('位置参数凭证与 --token-file 不能同时使用。');
+    }
+    if (credential && tokenStdin) {
+      throw new BindFailure('位置参数凭证与 --token-stdin 不能同时使用。');
+    }
+    if (tokenFile !== undefined && tokenStdin) {
+      throw new BindFailure('--token-file 与 --token-stdin 不能同时使用。');
+    }
+    if (tokenFile !== undefined) {
+      const fileCredential = readTokenFromFile(tokenFile);
+      await bindWithCredential(fileCredential, platformOverride, makePrimary, name, dependencies);
+      return;
+    }
+    if (tokenStdin) {
+      const stdinCredential = await readTokenFromStdin(dependencies.stdin ?? process.stdin);
+      await bindWithCredential(stdinCredential, platformOverride, makePrimary, name, dependencies);
+      return;
     }
     if (!credential) {
       bindUsage();
@@ -502,6 +687,20 @@ export async function cmdBind(
   }
 }
 
+function machineRemoteUrlMatchesPlatform(configured: string, platformUrl: string): boolean {
+  try {
+    const callback = new URL(configured);
+    const platform = new URL(normalizePersistedPlatformUrl(platformUrl));
+    const machineLabel = callback.hostname.split('.')[0] ?? '';
+    return callback.protocol === platform.protocol
+      && callback.pathname === '/' && !callback.search && !callback.hash
+      && /^m-[a-z0-9-]+$/i.test(machineLabel)
+      && callback.host === `${machineLabel}.${platform.host}`;
+  } catch {
+    return false;
+  }
+}
+
 export async function cmdUnbind(
   argsOrDependencies: string[] | BindCommandDependencies = [],
   maybeDependencies: BindCommandDependencies = {},
@@ -517,28 +716,63 @@ export async function cmdUnbind(
     if (args.length > 1 || (args[0] === '--all' && args.length !== 1)) {
       throw new BindFailure('用法: botmux unbind [平台地址 | --all]');
     }
-    const bindings = readPlatformBindings();
-    let target: string | undefined;
-    if (args[0] === '--all') target = undefined;
-    else if (args[0]) target = normalizePersistedPlatformUrl(args[0]);
-    else if (bindings.length > 1) {
+    // One locked operation收口 binding 删除 / pending 清理 / revision 推进，
+    // 避免「读到空 → approval 提交 → 取消」之类的临界区交叠留下绑定或复活。
+    const outcome = args[0] === '--all'
+      ? unbindPlatformAtomic({ mode: 'all' })
+      : args[0]
+        ? unbindPlatformAtomic({ mode: 'url', url: args[0] })
+        : unbindPlatformAtomic({ mode: 'sole' });
+
+    if (outcome.kind === 'multiple') {
       console.error('当前绑定了多个平台；为避免误删，请指定 <平台地址> 或 --all：');
-      printBindings(bindings, readPlatformBinding()?.platformUrl ?? null);
+      printBindings(outcome.bindings, readPlatformBinding()?.platformUrl ?? null);
       process.exitCode = 1;
       return;
-    } else if (bindings.length === 0) {
+    }
+    // Cleanup is deliberately before the empty/pending early returns: if the
+    // first attempt removed the binding but failed the config write, an explicit
+    // retry must still recognize and clear the persisted dead callback.
+    const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
+    if (typeof current.oauthRedirectBase === 'string' && current.oauthRedirectBase.trim()) {
+      const configured = current.oauthRedirectBase.trim().replace(/\/+$/, '');
+      let stale = (outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [])
+        .some(binding => machineRemoteUrl(binding) === configured);
+      if (!stale && args[0] && args[0] !== '--all') {
+        stale = machineRemoteUrlMatchesPlatform(configured, args[0]);
+      }
+      // An auto-provenance value on a completely empty sole binding store is
+      // always safe to retire, including a no-argument retry.
+      if (!stale && outcome.kind === 'empty' && !args[0]
+        && current.oauthRedirectBaseSource === 'platform_auto') stale = true;
+      if (stale) {
+        const automatic = current.oauthRedirectBaseSource === 'platform_auto';
+        (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)(automatic
+          ? { oauthRedirectBase: undefined, oauthRedirectBaseSource: null }
+          : { oauthRedirectBase: null });
+        console.log('  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程');
+      }
+    }
+    if (outcome.kind === 'empty') {
+      // Explicit `unbind <url>` on a platform with neither binding nor pending
+      // restores the baseline non-zero "not bound" failure (even when other
+      // platforms remain), instead of claiming there are no bindings.
+      if (args[0] && args[0] !== '--all') {
+        throw new BindFailure(`平台尚未绑定: ${normalizePersistedPlatformUrl(args[0])}`);
+      }
       console.log('当前没有已绑定的平台。');
       return;
-    } else {
-      target = bindings[0].platformUrl;
+    }
+    if (outcome.kind === 'pending-only') {
+      console.log(outcome.platformUrl
+        ? `✓ 已清理待完成的平台绑定 ${outcome.platformUrl}`
+        : '当前没有已绑定的平台（已清理待完成的绑定状态）。');
+      return;
     }
 
-    const result = removePlatformBinding(target);
-    if (args[0] && args[0] !== '--all' && result.removed.length === 0) {
-      throw new BindFailure(`平台尚未绑定: ${target}`);
-    }
-    console.log(target
-      ? `✓ 已解除平台绑定 ${target}`
+    const targetLabel = outcome.kind === 'removed' ? outcome.platformUrl : undefined;
+    console.log(targetLabel
+      ? `✓ 已解除平台绑定 ${targetLabel}`
       : '✓ 已解除全部平台绑定');
     console.log('  平台下发的客户端默认值已按需清理，用户 config.json 保持不变');
     const notification = await notifyPlatformRebind(dependencies);

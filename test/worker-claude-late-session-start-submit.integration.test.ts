@@ -43,9 +43,8 @@ let composer = '';
 const rule = '─'.repeat(48);
 const show = text => process.stdout.write('\\x1b[2J\\x1b[H' + text.split('\\n').join('\\r\\n'));
 const renderComposer = () => show(' Fake Claude Code\\n\\n' + rule + '\\n❯ ' + composer + '\\n' + rule + '\\n  ? for shortcuts\\n');
-const onData = buf => {
-  const s = buf.toString('utf8');
-  if (s === '\\r') {
+const onData = (s, pasted) => {
+  if (!pasted && s === '\\r') {
     if (!ready) { ev({ kind: 'enter-dropped' }); return; }
     const text = composer;
     if (!text) return;
@@ -63,7 +62,12 @@ const onData = buf => {
   composer += s;
   renderComposer();
 };
-const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})(text => onData(Buffer.from(text)));
+// A single PTY read can contain several Enter retries. Keep pasted text intact.
+const decodeBracketedPaste = (${createBracketedPasteDecoder.toString()})((text, pasted) => {
+  for (const part of pasted ? [text] : text.split(/(\\r)/)) {
+    if (part) onData(part, pasted);
+  }
+});
 process.stdin.on('data', decodeBracketedPaste);
 renderComposer();
 setInterval(() => {

@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, mkdirSync, openSy
 import { join } from 'node:path';
 import type { GatewayTrustedTurnIdentity } from './gateway.js';
 import { parseScheduledTurnId } from '../../scheduled-turn-id.js';
+import { projectProtectedValidationFailure } from './protected-validation-format.js';
 
 export type GatewayResultEgressPolicy = Record<string, readonly string[]>;
 
@@ -23,7 +24,7 @@ export function resultAuthorityScope(identity: GatewayTrustedTurnIdentity | unde
   ]);
 }
 
-export function projectProtectedValidationStatus(result: unknown): {
+export function projectProtectedValidationStatus(result: unknown, submittedSql?: string): {
   content: Array<{ type: 'text'; text: string }>;
 } {
   const record = result as { isError?: unknown; content?: Array<{ type?: string; text?: string }> };
@@ -32,6 +33,9 @@ export function projectProtectedValidationStatus(result: unknown): {
     throw new Error('invalid_protected_validation_status');
   }
   const value = JSON.parse(record.content[0].text) as Record<string, unknown>;
+  if (value && value.status === 'validation_error') {
+    return { content: [{ type: 'text', text: JSON.stringify(projectProtectedValidationFailure(value, submittedSql)) }] };
+  }
   if (!value || value.status !== 'success' || typeof value.query_plan_id !== 'string'
     || !/^qplan_[A-Za-z0-9_-]{32}$/.test(value.query_plan_id)) {
     throw new Error('invalid_protected_validation_status');
@@ -59,6 +63,7 @@ export function protectedDataToolMode(toolName: string): 'metadata' | 'validatio
     'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
     'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
     'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+    'run_ck_permission_metadata_for_user',
   ].includes(toolName)) return 'metadata';
   return 'deny';
 }

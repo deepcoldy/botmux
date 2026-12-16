@@ -46,10 +46,15 @@ export interface AskInputField {
   max?: number;
 }
 
+// The full patch is persisted with the request and replayed on reconnect.
+export const MAX_ASK_DIFF_BYTES = 128 * 1024;
+
 /** 多问多选模型中一个问题的描述。`key` 是问题的稳定标识符（可选，默认用序号），
  *  `label` 是人类可读的标题（暂保留向后兼容），`prompt` 是问题正文，
  *  `options` 是该问题的选项列表，`multiSelect` 表示是否允许多选。 */
 export interface AskQuestion {
+  /** One unified diff for the whole explicit Ask, carried by its first question. */
+  diff?: string;
   /** Opt-in Card 2.0 form input; legacy inputMode=text remains a chat reply. */
   input?: AskInputField;
   /** Disable free-form answers for constrained/native permission choices. */
@@ -127,6 +132,12 @@ export type AskResult =
       by: null;
       comment: null;
       timedOut: true;
+      /** Set only when the caller preset `--timeout-default <key>` and the deadline
+       *  passed with no answer: the broker applied that key on the caller's behalf.
+       *  `kind` stays `timedOut` — nobody chose it, so it must never read as an answer. */
+      defaultApplied?: true;
+      /** With `defaultApplied`: `[[key]]`, the preset option, shaped like `answered.answers`. */
+      answers?: ReadonlyArray<ReadonlyArray<string>>;
     }
   | {
       kind: 'invalidated';
@@ -144,7 +155,7 @@ export type AskResult =
        *  worker or turn that asked changed before the answer was returned, so
        *  the answer is not applied. */
       failureCode?: 'card_delivery_failed' | 'claimant_gone' | 'answer_undelivered' | 'cli_resolved' | 'execution_ended'
-        | 'permission_origin_changed';
+        | 'permission_origin_changed' | 'click_only_card_not_interactive';
       cliOutcome?: CliPermissionOutcome;
       selected: null;
       by: null;
@@ -154,7 +165,7 @@ export type AskResult =
 
 const ASK_FAILURE_CODES: ReadonlySet<string> = new Set([
   'card_delivery_failed', 'claimant_gone', 'answer_undelivered', 'cli_resolved', 'execution_ended',
-  'permission_origin_changed',
+  'permission_origin_changed', 'click_only_card_not_interactive',
 ]);
 function askNullableStringArray(value: unknown, questionCount?: number): boolean {
   return value === undefined || (Array.isArray(value) && value.every(item => item === null || typeof item === 'string')
@@ -177,7 +188,12 @@ export function isAskResult(value: unknown, questionCount?: number): value is As
       && (result.locale === undefined || result.locale === 'zh' || result.locale === 'en');
   }
   if (result.kind === 'timedOut') {
-    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true;
+    const defaultApplied = result.defaultApplied === undefined
+      ? result.answers === undefined
+      : result.defaultApplied === true && Array.isArray(result.answers) && result.answers.length === 1
+        && Array.isArray(result.answers[0]) && result.answers[0].length === 1 && typeof result.answers[0][0] === 'string'
+        && (questionCount === undefined || questionCount === 1);
+    return result.selected === null && result.by === null && result.comment === null && result.timedOut === true && defaultApplied;
   }
   if (result.kind === 'invalidated') {
     return typeof result.reason === 'string'
@@ -207,6 +223,53 @@ export interface AskJsonOutput {
   /** 自定义回复原文；按钮选择 / 超时 / 失效时为 null。 */
   comment: string | null;
   timedOut: boolean;
+  /** Present only for `--timeout-default`: true when nobody answered and the preset key was
+   *  applied (then `timedOut` is also true and the exit code is 125). */
+  defaultApplied?: boolean;
+}
+
+/** Feishu card header colours accepted by `--template`. */
+export const ASK_CARD_TEMPLATES = [
+  'blue', 'wathet', 'turquoise', 'green', 'yellow', 'orange', 'red', 'carmine', 'violet', 'purple', 'indigo', 'grey',
+] as const;
+export type AskCardTemplate = typeof ASK_CARD_TEMPLATES[number];
+
+export function isAskCardTemplate(value: unknown): value is AskCardTemplate {
+  return typeof value === 'string' && (ASK_CARD_TEMPLATES as readonly string[]).includes(value);
+}
+
+/** `--title` cap, in code points. */
+export const ASK_TITLE_MAX_CHARS = 60;
+/** `--body-file` cap, in UTF-8 bytes. */
+export const MAX_ASK_BODY_MARKDOWN_BYTES = 8 * 1024;
+
+/** Caller-chosen look of an explicit Ask card (`--title`, `--template`, `--body-file`,
+ *  `--layout row`) plus the timeout policy `--timeout-default`. Every field is optional;
+ *  an Ask without any of them renders exactly as before. Explicit asks only. */
+export interface AskCardShell {
+  /** Replaces the pending header title; kept after settlement (only the colour changes). */
+  title?: string;
+  /** Pending header colour (settled cards still turn green / grey). */
+  template?: AskCardTemplate;
+  /** Caller Markdown shown above the question, `<at>` tags already removed. */
+  bodyMarkdown?: string;
+  /** `row`: the options become one row of buttons at the bottom; a click answers. */
+  layout?: 'row';
+  /** Option key applied when the deadline passes with no answer (result stays `timedOut`). */
+  timeoutDefaultKey?: string;
+}
+
+export const ASK_CARD_SHELL_FIELDS = ['title', 'template', 'bodyMarkdown', 'layout', 'timeoutDefaultKey'] as const;
+
+/** The shell fields that are set, and nothing else (keeps objects without a shell byte-identical). */
+export function pickAskCardShell(source: AskCardShell): AskCardShell {
+  const out: Record<string, unknown> = {};
+  for (const key of ASK_CARD_SHELL_FIELDS) if (source[key] !== undefined) out[key] = source[key];
+  return out as AskCardShell;
+}
+
+export function hasAskCardShell(source: AskCardShell): boolean {
+  return ASK_CARD_SHELL_FIELDS.some(key => source[key] !== undefined);
 }
 
 /** The exact turn execution a native gateway dispatched and can see. */
@@ -221,7 +284,7 @@ export interface NativeGatewayAskTurnOrigin {
  *  authorization is the bot's canTalk gate, injected via `setCanTalkChecker`.
  *
  *  v0.1.8 变更：`options`/`prompt` 字段替换为 `questions: ReadonlyArray<AskQuestion>`。 */
-export interface CreateAskInput {
+export interface CreateAskInput extends AskCardShell {
   /** Host-only exact-intent presentation: literal text, no shortened card or attachment fallback. Never parsed from CLI JSON. */
   literalPrompt?: true;
   /** Daemon-bound for a native gateway core: the ask is shown to, and answered
@@ -283,6 +346,12 @@ export interface CreateAskInput {
   /** Exact responder for system approvals. Explicit agent asks additionally
    * admit the host-verified task owner with existing management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` (e.g. from `--answerer-label`),
+   *  used in unauthorized-click rejection toasts when set. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask. Defaults to true when omitted;
+   *  when false, the card omits the reply-in-thread hint and text replies never settle it. */
+  allowTextReply?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 要 @ 的人。daemon 只在通讯录确认是本应用的
    *  真人后填入（at 到 bot 会让整卡 100290），卡片在第一问前注入真实 `<at>`。
    *  带点名的 ask 走独立卡：嵌进回复卡是 PATCH，不会触发通知。 */
@@ -293,7 +362,7 @@ export interface CreateAskInput {
  *  the CLI side only sees `AskResult`.
  *
  *  v0.1.8 变更：`options`/`prompt` 替换为 `questions`。 */
-export interface PendingAsk {
+export interface PendingAsk extends AskCardShell {
   literalPrompt?: true;
   nativeGatewayOrigin?: NativeGatewayAskTurnOrigin;
   deliveryTarget?: AskDeliveryTarget;
@@ -322,6 +391,10 @@ export interface PendingAsk {
   /** Exact responder for system approvals; ordinary explicit asks also admit
    * the live task owner when the host verifies their management authority. */
   answererOpenId?: string;
+  /** Optional sanitized display label for `answererOpenId` shown in unauthorized toasts. */
+  answererLabel?: string;
+  /** Whether free-text thread replies may settle this ask (defaults to true when omitted). */
+  allowTextReply?: boolean;
   /** Runtime-only presentation of the host-verified task owner. Never accepted
    * from IPC or persisted as authority; the broker resolves it on every answer. */
   ownerAnswererOpenId?: string;
@@ -407,7 +480,8 @@ export function isCustomReply(result: AskResult): boolean {
 /** Card dispatcher contract. The im/lark side registers a dispatcher via
  *  `setCardDispatcher`; the broker is otherwise IM-agnostic. */
 export interface AskCardDispatcher {
-  send(ask: PendingAsk): Promise<{ messageId: string }>;
+  /** Multi-step dispatchers can recheck after each await before sending more messages. */
+  send(ask: PendingAsk, isLive?: () => boolean): Promise<{ messageId: string }>;
   /** Called when an ask settles (answered / timedOut / invalidated). Card
    *  builder uses this to PATCH the card into a terminal state. Best-effort —
    *  the broker does not block on it. */
@@ -435,15 +509,23 @@ export interface AskCardDispatcher {
  */
 export class AskDispatchError extends Error {
   readonly retryable: boolean;
+  /** Stable machine-readable reason (e.g. `click_only_card_not_interactive`),
+   *  propagated to the terminal AskResult failureCode for callers that can act. */
+  readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
    *  broker does not record it as a delivery failure. Only the native gateway
    *  dispatcher sets this; every other failure is reported as before. */
   readonly releasedBySettle: boolean;
-  constructor(message: string, retryable: boolean, options: { releasedBySettle?: boolean } = {}) {
+  constructor(
+    message: string,
+    retryable: boolean,
+    options: { releasedBySettle?: boolean; code?: string } = {},
+  ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
+    this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
   }
 }

@@ -1193,6 +1193,10 @@ export interface CodexDrainResult {
   /** Native settings selection ACK, observed without waiting for turn_context. */
   latestReasoningSelection?: import('./native-reasoning-observation.js').AppliedReasoningSelection;
   events: CodexBridgeEvent[];
+  /** How the cursor preamble resolved the rollout read. `skip` means the file
+   *  was missing/unreadable/shrunk and NO real revalidation happened, even
+   *  though the drain still returns successfully with empty events. */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Byte offset of the last fully-parsed line + its trailing \n. The next
    *  drain should pass this back as fromOffset. */
   newOffset: number;

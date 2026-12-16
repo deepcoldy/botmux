@@ -559,6 +559,15 @@ export function applyOncallTraceDirEnv(env: NodeJS.ProcessEnv, traceDir: string 
   else delete env.BOTMUX_ONCALL_TRACE_DIR;
 }
 
+/** Host-owned locator used by login-shell PATH restoration. A bot or trigger
+ * override must never select a different capture directory. */
+export const ONCALL_BYTEDCLI_TRACE_BIN_ENV = 'BOTMUX_ONCALL_BYTEDCLI_TRACE_BIN';
+
+export function applyOncallBytedcliTraceBinEnv(env: NodeJS.ProcessEnv, traceBinDir?: string): void {
+  if (traceBinDir) env[ONCALL_BYTEDCLI_TRACE_BIN_ENV] = traceBinDir;
+  else delete env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
+}
+
 /** Delete inherited session-level CLI data-root pointers from `env` in place
  *  (see SESSION_CLI_HOME_ENV_KEYS). Values a session actually needs are
  *  computed and re-set AFTER this scrub (worker isolation pins / adapter
@@ -765,6 +774,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_SESSION_SCOPE',
   'BOTMUX_CHAT_ID',
   'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   // Per-launch runtime binding the worker opened for THIS CLI process (spawnCli
   // → WorkerSessionEventScope.beginRuntime). Session-scoped hooks carry it back
   // so the daemon can prove which runtime is signalling: without it
@@ -842,6 +852,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // when bots.json is unreadable.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -853,6 +867,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // `botmux send` consume this same session value; it must never enter a
   // co-tenant tmux server's ambient environment.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path (worker-injected per session
+  // when compiledWiki is configured and promptInjection !== 'none'; unset when
+  // absent or zero-injection so stale values never leak across panes).
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // Pi deferred long-first-prompt extension reads one exact per-session file.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   // The Pi extension consumes this default only when a resume opens a new conversation.
@@ -996,6 +1015,7 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   'BOTMUX_CHAT_ID',
   'BOTMUX_CHAT_TYPE',
   'BOTMUX_ONCALL_TRACE_DIR',
+  ONCALL_BYTEDCLI_TRACE_BIN_ENV,
   'BOTMUX_ROOT_MESSAGE_ID',
   'BOTMUX_TURN_ID',
   'BOTMUX_DISPATCH_ATTEMPT',
@@ -1033,6 +1053,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // env is never a config input for them.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -1041,6 +1065,9 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Spawn-time normalized reply style; unset/scrub at every session boundary to
   // avoid cross-bot guide/card drift through a shared persistent backend.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path; resolved per session from bot/global config.
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // One-shot per-session artifacts and launch values.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   'BOTMUX_PI_RESUME_FALLBACK_THINKING',
@@ -1296,6 +1323,11 @@ export function scrubSessionTurnMarkerEnv(env: NodeJS.ProcessEnv): void {
     // the trusted ~/.botmux/.env load: dotenv does not overwrite existing keys.
     delete env.QODER_CONFIG_DIR;
   }
+  const traceBin = env[ONCALL_BYTEDCLI_TRACE_BIN_ENV];
+  if (traceBin && env.PATH) {
+    env.PATH = env.PATH.split(process.platform === 'win32' ? ';' : ':')
+      .filter(part => part !== traceBin).join(process.platform === 'win32' ? ';' : ':');
+  }
   for (const key of SESSION_TURN_MARKER_ENV_KEYS) delete env[key];
 }
 
@@ -1391,6 +1423,16 @@ export const ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS = [
   'AGY_CLI_OSC7501_MESSAGES',
 ] as const;
 
+/**
+ * agy 1.5.30 unified OAuth file-storage force switch. Worker sets it per
+ * isolated Linux session when a file credential is staged; forwarded per pane
+ * (same boundary as the OSC keys) so it reaches tmux/tmux-pipe/zellij panes
+ * without seeding a shared tmux server global or deleting a user's own export.
+ */
+export const ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS = [
+  'AGY_CLI_FORCE_FILE_TOKEN_STORAGE',
+] as const;
+
 /** AtomCode data-root pointer. Excluded from BOTMUX_INJECTED_ENV_KEYS so
  *  scrubTmuxServerGlobalEnv() and PANE_ENV_UNSET_CLAUSE never delete a user's
  *  own tmux-server or rcfile ATOMCODE_HOME export. Stripped from the tmux
@@ -1433,6 +1475,8 @@ const TMUX_CLIENT_STRIP_KEYS: ReadonlySet<string> = new Set([
   // Keep botmux's per-pane Antigravity OSC 7501 settings out of a shared tmux
   // server's global env without scrubbing user-owned server or rcfile values.
   ...ANTIGRAVITY_OSC7501_TRANSPORT_ENV_KEYS,
+  // Same per-pane boundary for the agy 1.5.30 unified file-storage switch.
+  ...ANTIGRAVITY_FILE_TOKEN_TRANSPORT_ENV_KEYS,
   // Keep per-bot isolated ATOMCODE_HOME out of a shared tmux server's global
   // env without scrubbing user-owned server or rcfile values.
   ...ATOMCODE_HOME_TRANSPORT_ENV_KEYS,

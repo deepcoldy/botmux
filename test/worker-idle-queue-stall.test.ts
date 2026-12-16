@@ -1494,6 +1494,115 @@ describe('held bot→bot input at the real worker drain', () => {
     }
   });
 
+  it('restores the followed reply if the target Codex turn ends during admission', async () => {
+    const h = harness('codex');
+    h.lastInitConfig.sessionId = 'source';
+    const human = h.pendingMessages[1];
+    const reply = { ...heldBot(), trustedCaller: { ...peerBot, taskContinuation: {
+      appId: 'app', openId: 'owner', sourceSessionId: 'source', sourceTurnId: 'om_source',
+    } } };
+    h.isPromptReady = false;
+    h.pendingMessages = [reply, human];
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flush = h.flushPending();
+    await vi.waitFor(() => expect(settle.mock).toHaveBeenCalledOnce());
+    expect(h.pendingMessages[0]).toBe(human);
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
+    settle.resolve();
+    await flush;
+    expect(dequeued).toEqual(['om_bot']);
+    expect(h.pendingMessages).toEqual([human]);
+  });
+
+  it.each(['before', 'after'])('keeps recovery first and restores the followed reply when the target closes %s recovery drains', async closePhase => {
+    const h = harness('codex');
+    h.lastInitConfig.sessionId = 'source';
+    const human = h.pendingMessages[1];
+    const reply = { ...heldBot(), trustedCaller: { ...peerBot, taskContinuation: {
+      appId: 'app', openId: 'owner', sourceSessionId: 'source', sourceTurnId: 'om_source',
+    } } };
+    const recovery = { turnId: 'om_recovery', content: 'recovery', queuedActivationToken: 'recovery-token' };
+    h.isPromptReady = false;
+    h.pendingMessages = [reply, human];
+    h.cliSpawnGeneration = 1;
+    h.unconfirmedQueuedActivations = new Map([['recovery-token', { item: recovery, generation: 0 }]]);
+    h.queuedActivationReceipts = { has: () => true, isSettled: () => false, cancel: vi.fn() };
+    h.authorizedQueuedActivationReplays = new Map();
+    const replay = loadWorkerFunction<() => number>('authorizeUnconfirmedQueuedActivationReplay', h);
+    const settle = controllableSettle(h);
+    const dequeued = recordDequeueBoundary(h);
+    const flushing = h.flushPending();
+    await settle.entered();
+    expect(h.pendingMessages[0]).toBe(human);
+    // The authorized restart prepends its own recovery owner and invalidates the
+    // in-flight admission generation. Closing the target before OR after this
+    // recovery drains must not discard the older turn-bound reorder.
+    h.cliSpawnGeneration += 1;
+    expect(replay()).toBe(1);
+    if (closePhase === 'before') h.activeTurnAuthority.clear();
+    h.isPromptReady = true;
+    settle.resolve();
+    await flushing;
+    expect(dequeued).toEqual([]);
+    await h.flushPending();
+    expect(dequeued).toEqual(['om_recovery']);
+    expect(h.pendingMessages.map((item: any) => item.turnId)).toEqual(
+      closePhase === 'before' ? ['om_bot', 'human-question'] : ['human-question', 'om_bot'],
+    );
+    if (closePhase === 'after') h.activeTurnAuthority.clear();
+    // The dequeue-only fake performs no CLI write, while flush still begins a
+    // synthetic write cycle. Re-arm the real prompt-ready edge for this new drain.
+    h.isPromptReady = true;
+    await h.flushPending();
+    expect(dequeued).toEqual(['om_recovery', 'om_bot']);
+    expect(h.pendingMessages).toEqual([human]);
+  });
+
+  it.each(['owner', 'other', 'callerless', 'serial', 'durable', 'wrong-app', 'wrong-source', 'wrong-session', 'other-cli', 'other-callerless', 'noncodex-callerless', 'rpc', 'bot-steer', 'union-owner'])(
+    'Codex: only the active controller may pass a waiting cross-chat reply (%s)', async scenario => {
+      const h = harness(scenario === 'other-cli' || scenario === 'noncodex-callerless' ? 'claude-code' : 'codex');
+      h.lastInitConfig.sessionId = 'source';
+      if (scenario === 'rpc') {
+        h.codexRpcEngine = {};
+        h.hybridRpcTurnBlocksAdministrativeInput = () => false;
+      }
+      h.lastInitConfig.sessionId = 'source';
+      const human = h.pendingMessages[1];
+      if (scenario === 'other' || scenario === 'other-callerless') human.trustedCaller = { ...human.trustedCaller, requestUserOpenId: 'other' };
+      if (scenario === 'union-owner') {
+        const activeCaller = { ...human.trustedCaller, requestUserUnionId: 'on_owner' };
+        h.activeTurnAuthority.clear();
+        h.activeTurnAuthority.reserve({ turnId: 'old-attribution', caller: activeCaller });
+        h.activeTurnAuthority.markStarted({ turnId: 'old-attribution', caller: activeCaller });
+        // Lark's host-owned caller may attest only union_id. Both active-turn
+        // gates accept that principal; the continuation comparison must agree.
+        human.trustedCaller = { requestUserUnionId: 'on_owner', requestLarkAppId: 'app', senderType: 'user' as const };
+      }
+      const reply = {
+        ...heldBot(),
+        foreignBotInput: scenario === 'serial' ? undefined : true,
+        durablePrimaryInbox: scenario === 'durable' ? true : undefined,
+        trustedCaller: scenario.endsWith('callerless') ? undefined : {
+          ...peerBot, taskContinuation: {
+            appId: scenario === 'wrong-app' ? 'other-app' : 'app',
+            openId: scenario === 'wrong-source' ? 'other' : 'owner',
+            ...(scenario === 'union-owner' ? { unionId: 'on_owner' } : {}),
+            sourceSessionId: scenario === 'wrong-session' ? 'other' : 'source', sourceTurnId: 'om_source',
+          },
+        },
+      };
+      h.isPromptReady = false;
+      if (scenario === 'bot-steer') Object.assign(human, steeredBot());
+      h.pendingMessages = [reply, human];
+      h.freshnessInputQueue = takeHead(h);
+      await h.flushPending();
+      const passes = scenario === 'owner' || scenario === 'callerless' || scenario === 'union-owner';
+      expect(h.pendingMessages).toEqual(passes ? [reply] : [reply, human]);
+      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(passes ? 1 : 0);
+    });
+
   it('uses the schedule gate for any prefix holding a schedule and the bot gate for a bot-only prefix', () => {
     const h = harness();
     const [schedule, human] = h.pendingMessages;
@@ -2047,4 +2156,73 @@ it.each(['structured', 'raw'])('leaves %s adopted authority untouched after a la
   expect(authority.snapshot()).toMatchObject({ turnId: nextTurn, started: true });
   expect(scope.currentBotmuxTurnId).toBe(nextTurn);
   expect(scope.usageLimitTracker.currentTurn()).toBe(1);
+});
+
+describe('promotePendingHumanInterruption steeredBot fail-closed (#5269)', () => {
+  it('keeps FIFO when no activeTurnAuthority, !isPromptReady, and no heldBotVisibleTurnClosed evidence', () => {
+    const h = harness('claude');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(false);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
+  });
+
+  it('still allows steeredBot past heldBot when activeTurnAuthority is live', () => {
+    const h = harness('claude');
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    expect(h.promotePendingHumanInterruption()).toBe(true);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer', 'om_held_bot']);
+  });
+
+  it('does not select the @steer at the flush dequeue seam without turn evidence, then drains FIFO on ready', async () => {
+    const h = harness('claude');
+    h.activeTurnAuthority.clear();
+    h.isPromptReady = false;
+    const peerBot = { requestUserOpenId: 'ou_peer_bot', requestLarkAppId: 'app', senderType: 'bot' as const };
+    const heldBot = {
+      turnId: 'om_held_bot', content: 'held bot', foreignBotInput: true as const,
+      queueAfterActiveTurn: true as const, trustedCaller: peerBot,
+    };
+    const steeredBot = {
+      turnId: 'om_steer', content: 'stop now', steeredBotInput: true as const, trustedCaller: peerBot,
+    };
+    h.pendingMessages = [heldBot, steeredBot];
+    // Record selection at the real dequeue seam and stop the drain (no CLI write).
+    const dequeued: string[] = [];
+    h.freshnessInputQueue = {
+      takeNormal: vi.fn(() => {
+        const item = h.pendingMessages.shift();
+        if (item) dequeued.push(item.turnId);
+        return undefined;
+      }),
+    };
+    await h.flushPending();
+    expect(dequeued).toEqual([]);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_held_bot', 'om_steer']);
+
+    // The boundary arrives via prompt-ready: the earlier held bot is selected first,
+    // so the queue is not permanently stalled behind the evidence-less window.
+    h.isPromptReady = true;
+    await h.flushPending();
+    expect(dequeued).toEqual(['om_held_bot']);
+    expect(h.pendingMessages.map((x: any) => x.turnId)).toEqual(['om_steer']);
+  });
 });

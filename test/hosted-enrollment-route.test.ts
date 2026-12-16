@@ -244,4 +244,40 @@ describe('hosted enrollment route authentication', () => {
     expect(wrongAuthMode.response.status).toBe(400);
     expect(apply).toHaveBeenCalledTimes(1);
   });
+
+  it('accepts boolean override controls and returns non-sensitive previous-platform conflict details', async () => {
+    const previousPlatformUrl = 'https://previous-platform.example.com';
+    const apply = vi.fn(async () => {
+      throw new HostedEnrollmentError(
+        'hosted_on_other_platform',
+        '该 Bot 已由其它平台托管',
+        409,
+        previousPlatformUrl,
+      );
+    });
+    const result = await call((req, res, url) => handleLocalHostedEnrollmentRoute(req, res, url, {
+      hostAdmin: true, csrfValid: () => true, apply,
+    }), Buffer.from(JSON.stringify(request({ allowCrossPlatformOverride: true }))));
+
+    expect(result.response.status).toBe(409);
+    expect(JSON.parse(result.response.body)).toEqual({
+      ok: false,
+      error: 'hosted_on_other_platform',
+      message: '该 Bot 已由其它平台托管',
+      previousPlatformUrl,
+    });
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ allowCrossPlatformOverride: true }));
+  });
+
+  it('rejects non-boolean override controls before apply', async () => {
+    const apply = vi.fn();
+    for (const field of ['allowCrossPlatformOverride', 'forceCrossPlatformOverride']) {
+      const result = await call((req, res, url) => handleLocalHostedEnrollmentRoute(req, res, url, {
+        hostAdmin: true, csrfValid: () => true, apply,
+      }), Buffer.from(JSON.stringify({ ...request(), [field]: 'true' })));
+      expect(result.response.status).toBe(400);
+      expect(JSON.parse(result.response.body).error).toBe('invalid_enrollment_request');
+    }
+    expect(apply).not.toHaveBeenCalled();
+  });
 });

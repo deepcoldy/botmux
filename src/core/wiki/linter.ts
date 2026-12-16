@@ -1,0 +1,1374 @@
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import {
+  countWikiLines,
+  WIKI_DIR_TO_PAGE_TYPE,
+  WIKI_INBOX_MAX_LINES,
+  WIKI_L1_HARD_MAX_LINES,
+  type WikiLintReport,
+  type WikiPageType,
+} from './types.js';
+
+export interface ParsedFrontmatterResult {
+  readonly ok: boolean;
+  readonly data?: Record<string, unknown>;
+  readonly body: string;
+  readonly error?: string;
+}
+
+export interface ExtractedMarkdownLink {
+  readonly rawTarget: string;
+  readonly line: number;
+  readonly isImage: boolean;
+}
+
+export interface ReferenceLinkDefinition {
+  readonly label: string;
+  readonly rawTarget: string;
+  readonly line: number;
+}
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_MARKDOWN_LINK_NESTING = 64;
+const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{12,}\b/g;
+
+interface SecretRule {
+  readonly id: string;
+  readonly pattern: RegExp;
+}
+
+const SECRET_RULES: readonly SecretRule[] = [
+  {
+    id: 'pem-private-key',
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+  },
+  {
+    id: 'sk-api-key',
+    pattern: /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    id: 'github-token',
+    pattern: /(?<![A-Za-z0-9_])(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/,
+  },
+  {
+    id: 'aws-access-key',
+    pattern: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/,
+  },
+  {
+    id: 'volc-access-key',
+    pattern: /(?<![A-Za-z0-9])AKLT[A-Za-z0-9_-]{16,}\b/,
+  },
+  {
+    id: 'slack-token',
+    pattern: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  },
+  {
+    id: 'bearer-token',
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/i,
+  },
+  {
+    id: 'db-uri-password',
+    pattern: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver):\/\/[^\s:@/]*:[^\s@/]+@[^\s/]+/i,
+  },
+  {
+    id: 'secret-assignment',
+    pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|private[_-]?key|token|secret)\s*[:=]\s*(['"`])(?![\s*]*\1)[^'"`\r\n]{6,}\1/i,
+  },
+  {
+    id: 'signed-url',
+    pattern: /https?:\/\/[^\s"'<>)]+[?&](?:X-Amz-Signature|X-Tos-Signature|X-Goog-Signature|Signature|token)=[^&\s"'<>)]+/i,
+  },
+  {
+    id: 'cookie-header',
+    pattern: /\b(?:set-cookie|cookie)\s*:\s*[^\s;][^\r\n]{6,}/i,
+  },
+  {
+    // Unquoted assignments such as `api_key=abcd…` / `token: abcd…`. The
+    // quoted rule above only covers quoted values; this catches bare high-signal
+    // tokens while excluding obvious placeholders (`<…>`, `***`, `your-…`).
+    id: 'secret-assignment-unquoted',
+    pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|private[_-]?key|secret|token)\s*[:=]\s*(?!\s|[*]{2,}|<|\[|\{|your[_-]|example|placeholder|changeme|REDACTED)[A-Za-z0-9_./+=-]{12,}\b/i,
+  },
+];
+
+function toPosix(pathStr: string): string {
+  return pathStr.split(sep).join('/');
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isPathInsideRoot(candidateAbs: string, rootAbs: string): boolean {
+  const rel = relative(rootAbs, candidateAbs);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) {
+    return false;
+  }
+  return !isAbsolute(rel);
+}
+
+function isValidCalendarIsoDate(value: string): boolean {
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+/**
+ * Parses leading YAML frontmatter (`---\n...\n---`) from Markdown text.
+ */
+export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResult {
+  const content = rawContent.startsWith('\uFEFF') ? rawContent.slice(1) : rawContent;
+  const lines = content.split(/\r?\n/);
+  if (lines.length === 0 || !/^---[ \t]*$/.test(lines[0] ?? '')) {
+    return { ok: false, body: content, error: 'missing opening YAML frontmatter delimiter (---)' };
+  }
+
+  let closingIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (/^---[ \t]*$/.test(lines[i] ?? '')) {
+      closingIdx = i;
+      break;
+    }
+  }
+  if (closingIdx === -1) {
+    return { ok: false, body: content, error: 'missing closing YAML frontmatter delimiter (---)' };
+  }
+
+  const yamlSource = lines.slice(1, closingIdx).join('\n');
+  const body = lines.slice(closingIdx + 1).join('\n');
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(yamlSource);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { ok: false, body, error: `invalid YAML frontmatter: ${detail}` };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, body, error: 'YAML frontmatter must be a mapping object' };
+  }
+
+  return {
+    ok: true,
+    data: parsed as Record<string, unknown>,
+    body,
+  };
+}
+
+/**
+ * Replaces fenced code block bodies with empty lines while keeping line numbers intact.
+ */
+function stripFencedCodeBlocksPreserveLines(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  const output: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1] ?? '';
+        const info = openMatch[2] ?? '';
+        const char = marker[0] ?? '';
+        // CommonMark: backtick fence info strings cannot contain backticks.
+        if (char === '~' || !info.includes('`')) {
+          inFence = true;
+          fenceChar = char;
+          fenceLen = marker.length;
+          output.push('');
+          continue;
+        }
+      }
+      output.push(line);
+    } else {
+      const trimmed = line.replace(/^ {0,3}/, '');
+      const closeRe = fenceChar === '`'
+        ? new RegExp(`^\`{${fenceLen},}[ \\t]*$`)
+        : new RegExp(`^~{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(trimmed)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      output.push('');
+    }
+  }
+
+  return output.join('\n');
+}
+
+function normalizeMarkdownLinkLabel(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
+  if (bracketIdx <= 0 || text[bracketIdx - 1] !== '!') return false;
+  let backslashes = 0;
+  for (let k = bracketIdx - 2; k >= 0 && text[k] === '\\'; k -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 0;
+}
+
+/** A blank line may contain horizontal whitespace before its second newline. */
+function isMarkdownBlankLineBreak(text: string, newlineIdx: number): boolean {
+  let next = newlineIdx + 1;
+  while (next < text.length && (text[next] === ' ' || text[next] === '\t')) next += 1;
+  return next < text.length && text[next] === '\n';
+}
+
+interface CodeSpanRead {
+  readonly next: number;
+  readonly newlines: number;
+  readonly closed: boolean;
+}
+
+interface CodeSpanIndex {
+  readonly read: (start: number) => CodeSpanRead;
+}
+
+/**
+ * Pre-index backtick runs once. Finding an equal-length closing run is a binary
+ * search, not another suffix scan; paragraph and newline behavior stays shared.
+ */
+function buildCodeSpanIndex(text: string): CodeSpanIndex {
+  const runLengthAt = new Map<number, number>();
+  const positionsByLength = new Map<number, number[]>();
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < text.length && text[end] === '`') end += 1;
+    const run = end - i;
+    // An escaped first backtick consumes only that character. Every remaining
+    // suffix must retain its own remaining-run length for a subsequent opener;
+    // closing candidates below still use the original full runs.
+    for (let offset = 0; offset < run; offset += 1) {
+      runLengthAt.set(i + offset, run - offset);
+    }
+    const positions = positionsByLength.get(run) ?? [];
+    positions.push(i);
+    positionsByLength.set(run, positions);
+    i = end;
+  }
+
+  const blankBefore = new Uint32Array(text.length + 1);
+  const newlineBefore = new Uint32Array(text.length + 1);
+  for (let pos = 0; pos < text.length; pos += 1) {
+    blankBefore[pos + 1] = blankBefore[pos] + (
+      text[pos] === '\n' && isMarkdownBlankLineBreak(text, pos) ? 1 : 0
+    );
+    newlineBefore[pos + 1] = newlineBefore[pos] + (text[pos] === '\n' ? 1 : 0);
+  }
+
+  const read = (start: number): CodeSpanRead => {
+    const run = runLengthAt.get(start) ?? 0;
+    if (run === 0) return { next: start + 1, newlines: 0, closed: false };
+    const positions = positionsByLength.get(run)!;
+    let lo = 0;
+    let hi = positions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (positions[mid]! <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= positions.length) return { next: start + run, newlines: 0, closed: false };
+    const closeStart = positions[lo]!;
+    if (blankBefore[closeStart] !== blankBefore[start]) {
+      return { next: start + run, newlines: 0, closed: false };
+    }
+    const next = closeStart + run;
+    return { next, newlines: newlineBefore[next] - newlineBefore[start], closed: true };
+  };
+  return { read };
+}
+
+/** Start+1 of each closed inline code span at its occupied positions (0 = not code). */
+function inlineCodeStartByPosition(text: string): Int32Array {
+  const starts = new Int32Array(text.length);
+  const codeSpans = buildCodeSpanIndex(text);
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length && text[i + 1] !== '\n') {
+      i += 2;
+      continue;
+    }
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    const span = codeSpans.read(i);
+    if (span.closed) {
+      for (let pos = i; pos < span.next; pos += 1) starts[pos] = i + 1;
+    }
+    i = span.next;
+  }
+  return starts;
+}
+
+/**
+ * Matches a CommonMark link title (`"..."`, `'...'`, or `(...)`) starting with
+ * `firstLineTrimmed` on `startLineIdx`, allowing non-blank continuation lines
+ * and requiring only optional horizontal whitespace after the closing delimiter.
+ * Returns the 0-based closing line index, or `null` if invalid/unclosed.
+ */
+function matchMultiLineTitle(
+  lines: readonly string[],
+  startLineIdx: number,
+  firstLineTrimmed: string,
+): number | null {
+  if (firstLineTrimmed.length === 0) return null;
+  const open = firstLineTrimmed[0];
+  if (open !== '"' && open !== "'" && open !== '(') return null;
+  const close = open === '(' ? ')' : open;
+
+  for (let lineIdx = startLineIdx; lineIdx < lines.length; lineIdx += 1) {
+    const segment = lineIdx === startLineIdx ? firstLineTrimmed.slice(1) : (lines[lineIdx] ?? '');
+    // CommonMark link titles cannot contain blank lines.
+    if (lineIdx > startLineIdx && segment.trim().length === 0) {
+      return null;
+    }
+    let pos = 0;
+    while (pos < segment.length) {
+      const ch = segment[pos];
+      if (ch === '\\' && pos + 1 < segment.length) {
+        pos += 2;
+        continue;
+      }
+      if (open === '(' && ch === '(') {
+        return null;
+      }
+      if (ch === close) {
+        return segment.slice(pos + 1).trim().length === 0 ? lineIdx : null;
+      }
+      pos += 1;
+    }
+  }
+  return null;
+}
+
+function parseReferenceDefinitionHeader(
+  line: string,
+): { normalizedLabel: string; rest: string; restStart: number } | null {
+  let pos = 0;
+  while (pos < line.length && pos < 3 && line[pos] === ' ') {
+    pos += 1;
+  }
+  if (line[pos] !== '[') return null;
+  const labelStart = pos + 1;
+  let cursor = labelStart;
+  while (cursor < line.length) {
+    const ch = line[cursor];
+    if (ch === '\\' && cursor + 1 < line.length) {
+      cursor += 2;
+      continue;
+    }
+    if (ch === '[') return null;
+    if (ch === ']') break;
+    cursor += 1;
+  }
+  if (cursor >= line.length || line[cursor] !== ']') return null;
+  if (line[cursor + 1] !== ':') return null;
+  const rawLabel = line.slice(labelStart, cursor);
+  if (rawLabel.length > 999) return null;
+  const normalizedLabel = normalizeMarkdownLinkLabel(rawLabel);
+  if (normalizedLabel.length === 0) return null;
+  return {
+    normalizedLabel,
+    rest: line.slice(cursor + 2),
+    restStart: cursor + 2,
+  };
+}
+
+type ParsedReferenceDestination =
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'target'; readonly rawTarget: string; readonly trailingAfterTarget: string };
+
+function parseReferenceDestination(rawText: string): ParsedReferenceDestination {
+  const trimmed = rawText.replace(/^[ \t]+/, '');
+  if (trimmed.length === 0) {
+    return { kind: 'empty' };
+  }
+
+  let target = '';
+  let after = '';
+
+  if (trimmed[0] === '<') {
+    let pos = 1;
+    while (pos < trimmed.length && trimmed[pos] !== '>') {
+      const ch = trimmed[pos];
+      if (ch === '\\' && pos + 1 < trimmed.length) {
+        pos += 2;
+        continue;
+      }
+      if (ch === '<') {
+        return { kind: 'invalid' };
+      }
+      pos += 1;
+    }
+    if (pos >= trimmed.length || trimmed[pos] !== '>') {
+      return { kind: 'invalid' };
+    }
+    target = trimmed.slice(1, pos).trim();
+    if (target.length === 0) {
+      return { kind: 'invalid' };
+    }
+    after = trimmed.slice(pos + 1);
+  } else {
+    let pos = 0;
+    let parenDepth = 0;
+    while (pos < trimmed.length) {
+      const ch = trimmed[pos]!;
+      if (ch === ' ' || ch === '\t') break;
+      const code = ch.charCodeAt(0);
+      if (code < 0x20 || code === 0x7f) {
+        return { kind: 'invalid' };
+      }
+      if (ch === '\\' && pos + 1 < trimmed.length) {
+        pos += 2;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth += 1;
+        pos += 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth === 0) return { kind: 'invalid' };
+        parenDepth -= 1;
+        pos += 1;
+        continue;
+      }
+      pos += 1;
+    }
+    if (parenDepth !== 0 || pos === 0) {
+      return { kind: 'invalid' };
+    }
+    target = trimmed.slice(0, pos).trim();
+    after = trimmed.slice(pos);
+  }
+
+  return { kind: 'target', rawTarget: target, trailingAfterTarget: after };
+}
+
+interface ParsedReferenceDefinitions {
+  readonly definitions: readonly ReferenceLinkDefinition[];
+  readonly byLabel: ReadonlyMap<string, ReferenceLinkDefinition>;
+  readonly definitionLineIndices: ReadonlySet<number>;
+}
+
+function parseReferenceDefinitionsInternal(strippedMarkdown: string): ParsedReferenceDefinitions {
+  const lines = strippedMarkdown.split('\n');
+  const codeStarts = inlineCodeStartByPosition(strippedMarkdown);
+  const lineOffsets: number[] = [];
+  let nextLineOffset = 0;
+  for (const line of lines) {
+    lineOffsets.push(nextLineOffset);
+    nextLineOffset += line.length + 1;
+  }
+  const isContinuingCode = (lineIdx: number, charIdx: number): boolean => {
+    const lineOffset = lineOffsets[lineIdx] ?? 0;
+    const start = codeStarts[lineOffset + charIdx] ?? 0;
+    // A backtick INSIDE a definition is literal definition syntax, not an
+    // inline-code boundary. Only a span opened on an earlier line can swallow
+    // what would otherwise look like a new definition/destination line.
+    return start > 0 && start - 1 < lineOffset;
+  };
+  const definitions: ReferenceLinkDefinition[] = [];
+  const byLabel = new Map<string, ReferenceLinkDefinition>();
+  const definitionLineIndices = new Set<number>();
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx] ?? '';
+    let leadingSpaces = 0;
+    while (leadingSpaces < line.length && leadingSpaces < 3 && line[leadingSpaces] === ' ') {
+      leadingSpaces += 1;
+    }
+    if (line[leadingSpaces] === '[' && isContinuingCode(idx, leadingSpaces)) continue;
+    const header = parseReferenceDefinitionHeader(line);
+    if (!header) continue;
+
+    let destIdx = idx;
+    const destLeading = header.rest.search(/\S/);
+    if (destLeading >= 0 && isContinuingCode(idx, header.restStart + destLeading)) continue;
+    let dest = parseReferenceDestination(header.rest);
+
+    if (dest.kind === 'empty') {
+      const nextIdx = idx + 1;
+      if (nextIdx >= lines.length) continue;
+      const nextLine = lines[nextIdx] ?? '';
+      const nextDestination = nextLine.search(/\S/);
+      if (nextDestination >= 0 && isContinuingCode(nextIdx, nextDestination)) continue;
+      // CommonMark multi-line definition: destination must be on the
+      // immediately following non-blank line and must not itself be another
+      // `[other]: ...` definition.
+      if (nextLine.trim().length === 0 || parseReferenceDefinitionHeader(nextLine) !== null) {
+        continue;
+      }
+      dest = parseReferenceDestination(nextLine);
+      if (dest.kind !== 'target') continue;
+      destIdx = nextIdx;
+    } else if (dest.kind !== 'target') {
+      continue;
+    }
+
+    let consumedTo = destIdx;
+    const trailingTrimmed = dest.trailingAfterTarget.trim();
+    if (trailingTrimmed.length > 0) {
+      // Title started on the same line as the destination (single-line or multi-line).
+      if (
+        dest.trailingAfterTarget[0] !== ' ' &&
+        dest.trailingAfterTarget[0] !== '\t'
+      ) {
+        continue;
+      }
+      const titleEndIdx = matchMultiLineTitle(lines, destIdx, trailingTrimmed);
+      if (titleEndIdx === null) {
+        continue;
+      }
+      consumedTo = titleEndIdx;
+    } else if (destIdx + 1 < lines.length) {
+      // Optional standalone title (single-line or multi-line) starting on the next line.
+      const maybeTitleLine = (lines[destIdx + 1] ?? '').trim();
+      if (maybeTitleLine.length > 0) {
+        const titleEndIdx = matchMultiLineTitle(lines, destIdx + 1, maybeTitleLine);
+        if (titleEndIdx !== null) {
+          consumedTo = titleEndIdx;
+        }
+      }
+    }
+
+    const def: ReferenceLinkDefinition = {
+      label: header.normalizedLabel,
+      rawTarget: dest.rawTarget,
+      line: idx + 1,
+    };
+    definitions.push(def);
+    // CommonMark: first definition wins when duplicate labels exist.
+    if (!byLabel.has(header.normalizedLabel)) {
+      byLabel.set(header.normalizedLabel, def);
+    }
+    for (let lineIdx = idx; lineIdx <= consumedTo; lineIdx += 1) {
+      definitionLineIndices.add(lineIdx);
+    }
+    idx = consumedTo;
+  }
+
+  return { definitions, byLabel, definitionLineIndices };
+}
+
+function maskDefinitionLinesPreserveLines(
+  strippedMarkdown: string,
+  definitionLineIndices: ReadonlySet<number>,
+): string {
+  if (definitionLineIndices.size === 0) return strippedMarkdown;
+  return strippedMarkdown
+    .split('\n')
+    .map((lineText, idx) => (definitionLineIndices.has(idx) ? '' : lineText))
+    .join('\n');
+}
+
+function scanMarkdownLinks(
+  text: string,
+  refDefs?: ReadonlyMap<string, ReferenceLinkDefinition>,
+  stopOnFirstNonImageLink = false,
+): ExtractedMarkdownLink[] {
+  const links: ExtractedMarkdownLink[] = [];
+  const len = text.length;
+  const codeSpans = buildCodeSpanIndex(text);
+  let i = 0;
+  let line = 1;
+
+  const advance = (count: number): void => {
+    for (let k = 0; k < count && i < len; k += 1) {
+      if (text[i] === '\n') line += 1;
+      i += 1;
+    }
+  };
+
+  const skipCodeSpan = (start: number): { next: number; newlines: number } => codeSpans.read(start);
+
+  while (i < len) {
+    const ch = text[i];
+
+    if (ch === '\\' && i + 1 < len && text[i + 1] !== '\n') {
+      advance(2);
+      continue;
+    }
+
+    if (ch === '`') {
+      const skipped = skipCodeSpan(i);
+      line += skipped.newlines;
+      i = skipped.next;
+      continue;
+    }
+
+    if (ch === '[') {
+      const isImage = isUnescapedBangBefore(text, i);
+      const startLine = line;
+      let cursor = i + 1;
+      let depth = 1;
+      let maxDepth = 1;
+      let labelNewlines = 0;
+      let aborted = false;
+
+      while (cursor < len && depth > 0) {
+        const c = text[cursor];
+        if (c === '\\' && cursor + 1 < len && text[cursor + 1] !== '\n') {
+          cursor += 2;
+          continue;
+        }
+        if (c === '`') {
+          const skipped = skipCodeSpan(cursor);
+          labelNewlines += skipped.newlines;
+          cursor = skipped.next;
+          continue;
+        }
+        if (c === '\n') {
+          if (isMarkdownBlankLineBreak(text, cursor)) {
+            aborted = true;
+            break;
+          }
+          labelNewlines += 1;
+          cursor += 1;
+          continue;
+        }
+        if (c === '[') {
+          depth += 1;
+          if (depth > maxDepth) maxDepth = depth;
+        } else if (c === ']') {
+          depth -= 1;
+        }
+        cursor += 1;
+      }
+
+      if (!aborted && depth === 0) {
+        if (maxDepth > MAX_MARKDOWN_LINK_NESTING) {
+          // Fail closed instead of exhausting the JS call stack. Both Gate 2 and
+          // Gate 3 treat this marker as an invalid target and return a report.
+          return [{ rawTarget: '', line: startLine, isImage: false }];
+        }
+        const inspectNestedLabel = (): {
+          hasNonImageLink: boolean;
+          nestedEntries: ExtractedMarkdownLink[];
+        } => {
+          if (maxDepth <= 1) return { hasNonImageLink: false, nestedEntries: [] };
+          const labelInner = text.slice(i + 1, cursor - 1);
+          const nested = scanMarkdownLinks(labelInner, refDefs, false);
+          return {
+            hasNonImageLink: !isImage && nested.some((entry) => !entry.isImage),
+            nestedEntries: nested.map((entry) => ({
+              rawTarget: entry.rawTarget,
+              line: startLine + entry.line - 1,
+              isImage: isImage ? true : entry.isImage,
+            })),
+          };
+        };
+
+        if (cursor < len && text[cursor] === '(') {
+          let destCursor = cursor + 1;
+          while (
+            destCursor < len &&
+            (text[destCursor] === ' ' || text[destCursor] === '\t')
+          ) {
+            destCursor += 1;
+          }
+
+          let rawTarget = '';
+          let closed = false;
+
+          if (destCursor < len && text[destCursor] === '<') {
+            destCursor += 1;
+            const targetStart = destCursor;
+            while (destCursor < len && text[destCursor] !== '>' && text[destCursor] !== '\n') {
+              if (text[destCursor] === '\\' && destCursor + 1 < len) {
+                destCursor += 2;
+                continue;
+              }
+              destCursor += 1;
+            }
+            if (destCursor < len && text[destCursor] === '>') {
+              rawTarget = text.slice(targetStart, destCursor);
+              destCursor += 1;
+              while (destCursor < len && text[destCursor] !== ')' && text[destCursor] !== '\n') {
+                destCursor += 1;
+              }
+              if (destCursor < len && text[destCursor] === ')') {
+                closed = true;
+                destCursor += 1;
+              }
+            }
+          } else {
+            const targetStart = destCursor;
+            let parenDepth = 0;
+            while (destCursor < len) {
+              const dc = text[destCursor];
+              if (dc === '\\' && destCursor + 1 < len && text[destCursor + 1] !== '\n') {
+                destCursor += 2;
+                continue;
+              }
+              if (dc === '\n') {
+                break;
+              }
+              if (dc === '(') {
+                parenDepth += 1;
+                destCursor += 1;
+                continue;
+              }
+              if (dc === ')') {
+                if (parenDepth === 0) {
+                  rawTarget = text.slice(targetStart, destCursor);
+                  closed = true;
+                  destCursor += 1;
+                  break;
+                }
+                parenDepth -= 1;
+                destCursor += 1;
+                continue;
+              }
+              if (dc === ' ' || dc === '\t') {
+                rawTarget = text.slice(targetStart, destCursor);
+                // Skip optional title up to closing ')' on the same line.
+                while (destCursor < len && text[destCursor] !== ')' && text[destCursor] !== '\n') {
+                  if (text[destCursor] === '\\' && destCursor + 1 < len) {
+                    destCursor += 2;
+                    continue;
+                  }
+                  destCursor += 1;
+                }
+                if (destCursor < len && text[destCursor] === ')') {
+                  closed = true;
+                  destCursor += 1;
+                }
+                break;
+              }
+              destCursor += 1;
+            }
+          }
+
+          if (closed) {
+            const nested = inspectNestedLabel();
+            if (!nested.hasNonImageLink) {
+              const emitted: ExtractedMarkdownLink = {
+                rawTarget: rawTarget.trim(),
+                line: startLine,
+                isImage,
+              };
+              links.push(emitted);
+              if (!stopOnFirstNonImageLink && nested.nestedEntries.length > 0) {
+                links.push(...nested.nestedEntries);
+              }
+              if (stopOnFirstNonImageLink && !isImage) {
+                return links;
+              }
+              line += labelNewlines;
+              i = destCursor;
+              continue;
+            }
+            // The outer inline link is invalid when its label contains a real
+            // non-image link. Consume the nested results already computed and
+            // resume at the outer closing bracket instead of rescanning every
+            // nested prefix from the main loop (which was exponential).
+            links.push(...nested.nestedEntries);
+            if (stopOnFirstNonImageLink && nested.nestedEntries.some(entry => !entry.isImage)) {
+              return links;
+            }
+            line += labelNewlines;
+            i = cursor;
+            continue;
+          }
+        } else if (refDefs && refDefs.size > 0) {
+          if (cursor < len && text[cursor] === '[') {
+            // Full `[text][id]` or collapsed `[id][]` reference link.
+            let refCursor = cursor + 1;
+            let refNewlines = 0;
+            let refValid = false;
+            while (refCursor < len) {
+              const rc = text[refCursor];
+              if (rc === '\\' && refCursor + 1 < len && text[refCursor + 1] !== '\n') {
+                refCursor += 2;
+                continue;
+              }
+              if (rc === '[') break;
+              if (rc === '\n') {
+                if (isMarkdownBlankLineBreak(text, refCursor)) break;
+                refNewlines += 1;
+                refCursor += 1;
+                continue;
+              }
+              if (rc === ']') {
+                refValid = true;
+                break;
+              }
+              refCursor += 1;
+            }
+            if (refValid) {
+              const rawRef = text.slice(cursor + 1, refCursor);
+              if (rawRef.length === 0) {
+                if (maxDepth === 1) {
+                  const norm = normalizeMarkdownLinkLabel(text.slice(i + 1, cursor - 1));
+                  const def = norm ? refDefs.get(norm) : undefined;
+                  if (def) {
+                    links.push({
+                      rawTarget: def.rawTarget,
+                      line: startLine,
+                      isImage,
+                    });
+                    if (stopOnFirstNonImageLink && !isImage) {
+                      return links;
+                    }
+                    line += labelNewlines;
+                    i = refCursor + 1;
+                    continue;
+                  }
+                }
+              } else {
+                const norm = normalizeMarkdownLinkLabel(rawRef);
+                const def = norm ? refDefs.get(norm) : undefined;
+                // Per CommonMark, links cannot contain links (inner link wins).
+                // The nested branch below consumes those already-computed inner
+                // results without recursively rescanning the same suffix.
+                if (def) {
+                  const nested = inspectNestedLabel();
+                  if (!nested.hasNonImageLink) {
+                    links.push({
+                      rawTarget: def.rawTarget,
+                      line: startLine,
+                      isImage,
+                    });
+                    if (!stopOnFirstNonImageLink && nested.nestedEntries.length > 0) {
+                      links.push(...nested.nestedEntries);
+                    }
+                    if (stopOnFirstNonImageLink && !isImage) {
+                      return links;
+                    }
+                    line += labelNewlines + refNewlines;
+                    i = refCursor + 1;
+                    continue;
+                  }
+                  // Keep the inner-link-wins result, but leave the second label
+                  // for normal scanning: after the invalid outer construct it
+                  // may itself be a shortcut reference.
+                  links.push(...nested.nestedEntries);
+                  if (stopOnFirstNonImageLink && nested.nestedEntries.some(entry => !entry.isImage)) {
+                    return links;
+                  }
+                  line += labelNewlines;
+                  i = cursor;
+                  continue;
+                }
+              }
+            }
+          } else if (
+            maxDepth === 1 &&
+            (cursor >= len || (text[cursor] !== '(' && text[cursor] !== '['))
+          ) {
+            // Shortcut reference link `[id]` not followed by `(` or `[`.
+            // Reference definition lines are masked out beforehand via
+            // `definitionLineIndices`, so prose like `- [Link Format]: summary`
+            // resolves cleanly per CommonMark.
+            const norm = normalizeMarkdownLinkLabel(text.slice(i + 1, cursor - 1));
+            const def = norm ? refDefs.get(norm) : undefined;
+            if (def) {
+              links.push({
+                rawTarget: def.rawTarget,
+                line: startLine,
+                isImage,
+              });
+              if (stopOnFirstNonImageLink && !isImage) {
+                return links;
+              }
+              line += labelNewlines;
+              i = cursor;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    advance(1);
+  }
+
+  return links;
+}
+
+/**
+ * Linear-time inline Markdown link extractor that ignores fenced code blocks,
+ * reference definition lines (including their titles), inline code spans, and
+ * escaped brackets.
+ */
+export function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
+  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
+  const parsedDefs = parseReferenceDefinitionsInternal(stripped);
+  const maskedText = maskDefinitionLinesPreserveLines(stripped, parsedDefs.definitionLineIndices);
+  return scanMarkdownLinks(maskedText);
+}
+
+/**
+ * Extracts inline links and resolved reference-style link uses (full `[text][id]`,
+ * collapsed `[id][]`, and shortcut `[id]`) against fence-aware reference
+ * definitions in the same document, preserving exact 1-based line numbers.
+ */
+export function extractResolvedMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
+  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
+  const parsedDefs = parseReferenceDefinitionsInternal(stripped);
+  const maskedText = maskDefinitionLinesPreserveLines(stripped, parsedDefs.definitionLineIndices);
+  return scanMarkdownLinks(
+    maskedText,
+    parsedDefs.byLabel.size > 0 ? parsedDefs.byLabel : undefined,
+  );
+}
+
+interface DiscoveredFile {
+  readonly absPath: string;
+  readonly relPath: string;
+}
+
+/**
+ * Extracts reference-style link DEFINITIONS (`[label]: target ["title"]`,
+ * single-line and CommonMark multi-line) outside fenced code blocks so Gate 3
+ * validates all definition targets with exact 1-based line numbers.
+ */
+export function extractReferenceDefinitionLinks(markdown: string): ExtractedMarkdownLink[] {
+  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
+  const { definitions } = parseReferenceDefinitionsInternal(stripped);
+  return definitions.map((def) => ({
+    rawTarget: def.rawTarget,
+    line: def.line,
+    isImage: false,
+  }));
+}
+
+interface WalkOutcome {
+  readonly files: DiscoveredFile[];
+  readonly symlinkErrors: string[];
+}
+
+function walkMarkdownFiles(rootDir: string, canonicalRoot: string): WalkOutcome {
+  const files: DiscoveredFile[] = [];
+  const symlinkErrors: string[] = [];
+  const visitedDirs = new Set<string>([canonicalRoot]);
+
+  const visit = (currentDir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
+        compareAscii(a.name, b.name),
+      );
+    } catch (err) {
+      const relDir = toPosix(relative(canonicalRoot, currentDir)) || '.';
+      const detail = err instanceof Error ? err.message : String(err);
+      symlinkErrors.push(`Gate 1: unable to read wiki directory (${relDir}): ${detail}`);
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const absPath = join(currentDir, entry.name);
+      const relPath = toPosix(relative(canonicalRoot, absPath));
+      if (entry.isSymbolicLink()) {
+        symlinkErrors.push(`Gate 3: symlink is not allowed inside wiki: ${relPath}`);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        let realChild: string;
+        try {
+          realChild = realpathSync(absPath);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          symlinkErrors.push(`Gate 3: unable to resolve wiki directory (${relPath}): ${detail}`);
+          continue;
+        }
+        if (!isPathInsideRoot(realChild, canonicalRoot)) {
+          symlinkErrors.push(`Gate 3: directory resolves outside wiki root: ${relPath}`);
+          continue;
+        }
+        if (!visitedDirs.has(realChild)) {
+          visitedDirs.add(realChild);
+          visit(absPath);
+        }
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        files.push({ absPath, relPath });
+      }
+    }
+  };
+
+  visit(rootDir);
+  files.sort((a, b) => compareAscii(a.relPath, b.relPath));
+  return { files, symlinkErrors };
+}
+
+function getFormalPageExpectedType(relPath: string): WikiPageType | undefined {
+  const slashIdx = relPath.indexOf('/');
+  if (slashIdx <= 0) return undefined;
+  const topDir = relPath.slice(0, slashIdx);
+  return WIKI_DIR_TO_PAGE_TYPE[topDir];
+}
+
+function classifyLinkTarget(
+  rawTarget: string,
+): { kind: 'ignore' } | { kind: 'relative'; path: string } {
+  const trimmed = rawTarget.trim();
+  if (trimmed.length === 0) {
+    return { kind: 'relative', path: '' };
+  }
+  if (trimmed.startsWith('#')) {
+    return { kind: 'ignore' };
+  }
+  if (EXTERNAL_URL_RE.test(trimmed)) {
+    return { kind: 'ignore' };
+  }
+  const withoutFragment = trimmed.split('#')[0] ?? '';
+  const withoutQuery = withoutFragment.split('?')[0] ?? '';
+  if (withoutQuery.length === 0) {
+    return { kind: 'ignore' };
+  }
+  let decoded = withoutQuery;
+  try {
+    decoded = decodeURIComponent(withoutQuery);
+  } catch {
+    decoded = withoutQuery;
+  }
+  return { kind: 'relative', path: decoded };
+}
+
+/**
+ * Deterministic 5-gate zero-tolerance Compiled Wiki linter:
+ * - Gate 1: Frontmatter schema on formal pages + `index.md` <= 200 lines + `inbox/*.md` (except README.md) <= 50 lines
+ * - Gate 2: Exact bijection between formal `.md` pages and relative Markdown links in `index.md`
+ * - Gate 3: Zero broken/escaping relative Markdown links in EVERY markdown file (index/SCHEMA/formal/log/inbox) and zero symlinks inside wiki
+ * - Gate 4: Zero secret leaks across ALL `.md` files (including `inbox/`)
+ * - Gate 5: Zero raw private IM identifiers across ALL `.md` files (when `strictPrivacy !== false`)
+ */
+export function lintCompiledWiki(
+  wikiDir: string,
+  opts?: { strictPrivacy?: boolean },
+): WikiLintReport {
+  const strictPrivacy = opts?.strictPrivacy !== false;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const resolvedInput = resolve(wikiDir);
+  if (!existsSync(resolvedInput)) {
+    return {
+      ok: false,
+      errors: [`Gate 1: wiki directory does not exist: ${resolvedInput}`],
+      warnings: [],
+      stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+    };
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(resolvedInput);
+    if (!statSync(canonicalRoot).isDirectory()) {
+      return {
+        ok: false,
+        errors: [`Gate 1: wiki root is not a directory: ${resolvedInput}`],
+        warnings: [],
+        stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+      };
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      errors: [`Gate 1: unable to inspect wiki directory: ${detail}`],
+      warnings: [],
+      stats: { formalPages: 0, indexedLinks: 0, inboxNotes: 0, indexLines: 0 },
+    };
+  }
+
+  const { files: allMdFiles, symlinkErrors } = walkMarkdownFiles(canonicalRoot, canonicalRoot);
+  errors.push(...symlinkErrors);
+
+  const contentByRel = new Map<string, string>();
+  const absByRel = new Map<string, string>();
+  for (const file of allMdFiles) {
+    contentByRel.set(file.relPath, readFileSync(file.absPath, 'utf8'));
+    absByRel.set(file.relPath, file.absPath);
+  }
+
+  const formalPages: DiscoveredFile[] = [];
+  const inboxNotes: DiscoveredFile[] = [];
+
+  for (const file of allMdFiles) {
+    if (getFormalPageExpectedType(file.relPath) !== undefined) {
+      formalPages.push(file);
+    } else if (file.relPath.startsWith('inbox/')) {
+      if (file.relPath.toLowerCase() !== 'inbox/readme.md') {
+        inboxNotes.push(file);
+      }
+    }
+  }
+
+  // ---- Gate 1: Frontmatter schema, index.md existence/budget, inbox note budget ----
+  const indexContent = contentByRel.get('index.md');
+  let indexLines = 0;
+  if (indexContent === undefined) {
+    errors.push('Gate 1: missing required index.md');
+  } else {
+    indexLines = countWikiLines(indexContent);
+    if (indexLines > WIKI_L1_HARD_MAX_LINES) {
+      errors.push(
+        `Gate 1: index.md exceeds ${WIKI_L1_HARD_MAX_LINES}-line budget (${indexLines} lines)`,
+      );
+    }
+  }
+
+  for (const page of formalPages) {
+    const expectedType = getFormalPageExpectedType(page.relPath)!;
+    const content = contentByRel.get(page.relPath) ?? '';
+    const parsed = parseWikiFrontmatter(content);
+    if (!parsed.ok || !parsed.data) {
+      errors.push(`Gate 1: ${page.relPath}: ${parsed.error ?? 'invalid frontmatter'}`);
+      continue;
+    }
+
+    const fm = parsed.data;
+    if (typeof fm.title !== 'string' || fm.title.trim().length === 0) {
+      errors.push(`Gate 1: ${page.relPath}: frontmatter "title" must be a non-empty string`);
+    }
+    if (fm.type !== expectedType) {
+      errors.push(
+        `Gate 1: ${page.relPath}: frontmatter "type" must be "${expectedType}" (got ${JSON.stringify(fm.type)})`,
+      );
+    }
+    if (typeof fm.updated !== 'string' || !isValidCalendarIsoDate(fm.updated.trim())) {
+      errors.push(
+        `Gate 1: ${page.relPath}: frontmatter "updated" must be a valid YYYY-MM-DD date`,
+      );
+    }
+    if (typeof fm.summary !== 'string' || fm.summary.trim().length === 0) {
+      errors.push(`Gate 1: ${page.relPath}: frontmatter "summary" must be a non-empty string`);
+    }
+    if (fm.sources !== undefined) {
+      const validSources =
+        Array.isArray(fm.sources) &&
+        fm.sources.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+      if (!validSources) {
+        errors.push(
+          `Gate 1: ${page.relPath}: optional frontmatter "sources" must be an array of non-empty strings`,
+        );
+      }
+    }
+  }
+
+  for (const note of inboxNotes) {
+    const content = contentByRel.get(note.relPath) ?? '';
+    const lineCount = countWikiLines(content);
+    if (lineCount > WIKI_INBOX_MAX_LINES) {
+      errors.push(
+        `Gate 1: ${note.relPath} exceeds ${WIKI_INBOX_MAX_LINES}-line inbox budget (${lineCount} lines)`,
+      );
+    }
+  }
+
+  // ---- Gate 2: Exact bijection between formal pages and relative Markdown links in index.md ----
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const indexedTargets = new Set<string>();
+
+  if (indexContent !== undefined) {
+    const indexLinks = extractResolvedMarkdownLinks(indexContent);
+    for (const link of indexLinks) {
+      if (link.isImage) continue;
+      const classified = classifyLinkTarget(link.rawTarget);
+      if (classified.kind === 'ignore') continue;
+
+      if (
+        classified.path.length === 0 ||
+        classified.path.startsWith('/') ||
+        WINDOWS_DRIVE_RE.test(classified.path) ||
+        CONTROL_CHAR_RE.test(classified.path)
+      ) {
+        errors.push(
+          `Gate 2: index.md:${link.line}: invalid or escaping index link "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const resolvedTarget = resolve(canonicalRoot, classified.path);
+      if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+        errors.push(
+          `Gate 2: index.md:${link.line}: index link escapes wiki root "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const relTarget = toPosix(relative(canonicalRoot, resolvedTarget));
+      if (indexedTargets.has(relTarget)) {
+        errors.push(`Gate 2: index.md:${link.line}: duplicate index link to ${relTarget}`);
+      } else {
+        indexedTargets.add(relTarget);
+      }
+    }
+
+    for (const page of formalPages) {
+      if (!indexedTargets.has(page.relPath)) {
+        errors.push(`Gate 2: orphan formal page not linked in index.md: ${page.relPath}`);
+      }
+    }
+
+    const sortedIndexedTargets = [...indexedTargets].sort(compareAscii);
+    for (const target of sortedIndexedTargets) {
+      if (!formalPageSet.has(target)) {
+        errors.push(`Gate 2: stale or non-formal index link in index.md: ${target}`);
+      }
+    }
+  }
+
+  // ---- Gate 3: Zero broken or escaping relative Markdown links ----
+  // The contract covers EVERY in-library Markdown file — index/SCHEMA, formal
+  // pages, log.md and transient inbox notes alike.
+  const linkCheckFiles: string[] = allMdFiles.map((file) => file.relPath);
+
+  for (const relPath of linkCheckFiles) {
+    const content = contentByRel.get(relPath) ?? '';
+    const absPath = absByRel.get(relPath)!;
+    const baseDir = dirname(absPath);
+    const links: ExtractedMarkdownLink[] = [
+      ...extractMarkdownLinks(content),
+      ...extractReferenceDefinitionLinks(content),
+    ];
+
+    for (const link of links) {
+      const classified = classifyLinkTarget(link.rawTarget);
+      if (classified.kind === 'ignore') continue;
+
+      if (
+        classified.path.length === 0 ||
+        classified.path.startsWith('/') ||
+        WINDOWS_DRIVE_RE.test(classified.path) ||
+        CONTROL_CHAR_RE.test(classified.path)
+      ) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: invalid or absolute link target "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      const resolvedTarget = resolve(baseDir, classified.path);
+      if (!isPathInsideRoot(resolvedTarget, canonicalRoot)) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link escapes wiki root "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      let targetLstat: ReturnType<typeof lstatSync> | undefined;
+      try {
+        targetLstat = lstatSync(resolvedTarget);
+      } catch {
+        targetLstat = undefined;
+      }
+      if (!targetLstat) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: broken relative link "${link.rawTarget}"`,
+        );
+        continue;
+      }
+      if (targetLstat.isSymbolicLink()) {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link points to symlink "${link.rawTarget}"`,
+        );
+        continue;
+      }
+
+      try {
+        const realTarget = realpathSync(resolvedTarget);
+        if (!isPathInsideRoot(realTarget, canonicalRoot)) {
+          errors.push(
+            `Gate 3: ${relPath}:${link.line}: relative link resolves outside wiki root "${link.rawTarget}"`,
+          );
+        } else if (realTarget !== resolvedTarget) {
+          errors.push(
+            `Gate 3: ${relPath}:${link.line}: relative link traverses symlink or non-canonical path "${link.rawTarget}"`,
+          );
+        }
+      } catch {
+        errors.push(
+          `Gate 3: ${relPath}:${link.line}: relative link points to dangling symlink "${link.rawTarget}"`,
+        );
+      }
+    }
+  }
+
+  // ---- Gate 4: Zero secret leaks across ALL .md files (including inbox/) ----
+  for (const file of allMdFiles) {
+    const content = contentByRel.get(file.relPath) ?? '';
+    const lines = content.split(/\r?\n/);
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const lineText = lines[idx] ?? '';
+      for (const rule of SECRET_RULES) {
+        if (rule.pattern.test(lineText)) {
+          errors.push(
+            `Gate 4: secret leak detected (${rule.id}) in ${file.relPath}:${idx + 1}`,
+          );
+        }
+      }
+    }
+  }
+
+  // ---- Gate 5: Zero raw private IM identifiers across ALL .md files ----
+  if (strictPrivacy) {
+    for (const file of allMdFiles) {
+      const content = contentByRel.get(file.relPath) ?? '';
+      const lines = content.split(/\r?\n/);
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const lineText = lines[idx] ?? '';
+        PRIVATE_IM_ID_RE.lastIndex = 0;
+        const matchedPrefixes = new Set<string>();
+        let match: RegExpExecArray | null;
+        while ((match = PRIVATE_IM_ID_RE.exec(lineText)) !== null) {
+          const prefix = match[1] ?? 'im';
+          matchedPrefixes.add(prefix);
+        }
+        for (const prefix of [...matchedPrefixes].sort(compareAscii)) {
+          errors.push(
+            `Gate 5: raw private IM identifier (${prefix}_*) detected in ${file.relPath}:${idx + 1}`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    stats: {
+      formalPages: formalPages.length,
+      indexedLinks: indexedTargets.size,
+      inboxNotes: inboxNotes.length,
+      indexLines,
+    },
+  };
+}

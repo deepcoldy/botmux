@@ -107,6 +107,33 @@ function createLegacyRelativeFileTask(enabled = true) {
 }
 
 describe('trusted schedule precondition configuration', () => {
+  it('keeps default personal authorization bound through protected precondition creation',()=>{
+    const authority=ScheduleAuthorityStore.open(config.session.dataDir);
+    authority.initializeApp(APP_ID,[]);setScheduleAuthorityStore(authority);
+    const actor={larkAppId:APP_ID,openId:'ou_creator',unionId:'on_creator'};
+    try {
+      const created=createTaskWithOptionalPrecondition({...createParams(),owner:{kind:'human',openId:actor.openId,unionId:actor.unionId}},
+        APP_ID,'printf 1',{personalRunAuthorizationActor:actor});
+      expect(authority.getRecord(APP_ID,created.id)).toMatchObject({runScopes:['bytedcli'],credentialOpenId:actor.openId});
+      expect(resolveSchedulePrecondition(created,APP_ID)).toMatchObject({kind:'configured'});
+    } finally {setScheduleAuthorityStore(null);authority.close();}
+  });
+  it('removes an automatically authorized task when its protected activation fails after publication',()=>{
+    const authority=ScheduleAuthorityStore.open(config.session.dataDir);
+    authority.initializeApp(APP_ID,[]);setScheduleAuthorityStore(authority);
+    const actor={larkAppId:APP_ID,openId:'ou_creator',unionId:'on_creator'};
+    try {
+      __setScheduleStoreBeforeRenameTestHook(()=>{
+        const created=authority.listRecords(APP_ID)[0]?.task;
+        if(created)rmSync(schedulePreconditionPath(APP_ID,created.id),{force:true});
+      });
+      expect(()=>createTaskWithOptionalPrecondition({...createParams(),owner:{kind:'human',openId:actor.openId,unionId:actor.unionId}},
+        APP_ID,'printf 1',{personalRunAuthorizationActor:actor})).toThrow('sidecar_missing');
+      expect(authority.listRecords(APP_ID)).toEqual([]);
+      const db=openDatabaseSyncOrThrow(scheduleAuthorityDbPath(config.session.dataDir));
+      try {expect(db.prepare('SELECT task_id FROM schedule_personal_run_authorizations').all()).toEqual([]);} finally {db.close();}
+    } finally {__setScheduleStoreBeforeRenameTestHook(undefined);setScheduleAuthorityStore(null);authority.close();}
+  });
   it('leaves the legacy create path untouched when no script is configured', () => {
     const task = createTaskWithOptionalPrecondition(createParams('legacy'), APP_ID);
 
@@ -215,6 +242,30 @@ describe('trusted schedule precondition configuration', () => {
     }
     expect(getTask(created.id, APP_ID)?.chatIds).toEqual(created.chatIds);
     expect(events.filter(event => event.type === 'schedule.updated')).toEqual([]);
+  });
+
+  it('restores the whole route-derived cluster when a private resultDelivery update fails rebind', () => {
+    const created = createTaskWithOptionalPrecondition(createParams('route rollback'), APP_ID, 'printf 1');
+    const before = getTask(created.id, APP_ID)!;
+    const path = schedulePreconditionPath(APP_ID, created.id);
+    __setScheduleStoreBeforeRenameTestHook(() => {
+      __setScheduleStoreBeforeRenameTestHook(undefined);
+      rmSync(path, { force: true });
+    });
+    try {
+      expect(() => updateTaskWithOptionalPrecondition(created.id, {
+        resultDelivery: { users: ['ou_new'], chats: [], position: 'task' },
+      }, APP_ID, 'printf 0')).toThrow('staged protected record is missing');
+    } finally {
+      __setScheduleStoreBeforeRenameTestHook(undefined);
+    }
+    const after = getTask(created.id, APP_ID)!;
+    expect(after.chatId).toBe(before.chatId);
+    expect(after.chatIds).toEqual(before.chatIds);
+    expect(after.executionPosition).toBe(before.executionPosition);
+    expect(after.scope).toBe(before.scope);
+    expect(after.topicTitle).toBe(before.topicTitle);
+    expect(after.resultDelivery).toBeUndefined();
   });
 
   it('creates, rebinds, replaces, and explicitly clears a protected script', () => {

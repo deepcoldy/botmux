@@ -7,9 +7,13 @@ import {
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
+import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
+import { SchedulePersonalRunAuthorizationPanel, useSchedulePersonalRunAuthorizationPending } from './schedule-personal-run-authorization.js';
+import type { TriggerUserAuthConfig } from '../../services/trigger-user-auth.js';
 import { useStoreSelector, useT, useDashboardLocale } from './react-hooks.js';
 import {
   CreateActionButton,
@@ -75,6 +79,7 @@ type ScheduleRow = Record<string, any> & {
   id: string;
   chatId?: string;
   chatIds?: string[];
+  resultDelivery?: ScheduleResultDelivery;
   hasPrecondition?: boolean;
   preconditionEnabled?: boolean;
   preconditionSource?: 'inline' | 'file';
@@ -92,21 +97,25 @@ type ScheduleBotOption = {
   botName?: string;
   scheduleWorkingDir?: string | null;
   schedulePreconditionFileRoot?: string | null;
+  triggerUserAuth?: TriggerUserAuthConfig | null;
 };
 type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 
 type ScheduleMutationReceipt =
-  | { kind: 'confirmed' }
+  | { kind: 'confirmed'; task?: ScheduleRow }
   | { kind: 'rejected'; error: string }
   | { kind: 'unconfirmed' };
 
 async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
-  const body: { ok?: unknown; error?: unknown } | null = await response.json().catch(() => null);
+  const body: { ok?: unknown; error?: unknown; task?: unknown } | null = await response.json().catch(() => null);
   if (!response.ok || body?.ok === false) {
     return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
   }
-  return { kind: body?.ok === true ? 'confirmed' : 'unconfirmed' };
+  if (body?.ok !== true) return { kind: 'unconfirmed' };
+  const task = body.task && typeof body.task === 'object' && !Array.isArray(body.task)
+    && typeof (body.task as { id?: unknown }).id === 'string' ? body.task as ScheduleRow : undefined;
+  return { kind: 'confirmed', ...(task ? { task } : {}) };
 }
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
 type ScheduleTargetRunResult = {
@@ -578,6 +587,11 @@ function scheduleWorkingDirErrorText(code: unknown, tr: ReturnType<typeof useT>)
 }
 
 function placementLabel(s: ScheduleRow, tr: ReturnType<typeof useT>): string {
+  if (isSchedulePrivateDelivery(s.resultDelivery)) {
+    const position = s.executionPosition ?? s.resultDelivery?.position ?? 'top-level';
+    return tr(position === 'new-topic' ? 'schedules.deliveryNewTopic'
+      : position === 'task' ? 'schedules.form.personalTask' : 'schedules.form.personalDirect');
+  }
   const placement = scheduleExecutionPlacement(s);
   if (placement === 'local') return tr('schedules.deliveryLocal');
   if (placement === 'new-topic') return tr('schedules.deliveryNewTopic');
@@ -1130,6 +1144,64 @@ export function scheduleInputHasInstant(raw: string): boolean {
     || /[+-]\d{1,2}(?::?\d{2})?$/.test(core);
 }
 
+const CN_SCHEDULE_WEEKDAY_MAP: Record<string, number> = {
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0,
+};
+
+function parseChineseTimeHMForCheck(s: string): { hour: number; minute: number } | null {
+  let m = s.match(/^(\d{1,2})[:：](\d{2})$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+  }
+  m = s.match(/^(\d{1,2})点(\d{1,2})分?$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+  }
+  m = s.match(/^(\d{1,2})点$/);
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    return hour <= 23 ? { hour, minute: 0 } : null;
+  }
+  return null;
+}
+
+function parseChineseScheduleForCheck(
+  s: string,
+): { kind: 'cron'; expr: string } | { kind: 'once' } | null {
+  let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.+)$/);
+  if (m) {
+    const t = parseChineseTimeHMForCheck(m[1]);
+    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * 1-5` } : null;
+  }
+  m = s.match(/^每[天日]\s*(.+)$/);
+  if (m) {
+    const t = parseChineseTimeHMForCheck(m[1]);
+    return t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * *` } : null;
+  }
+  m = s.match(/^每周([一二三四五六日天])\s*(.+)$/);
+  if (m) {
+    const dow = CN_SCHEDULE_WEEKDAY_MAP[m[1]];
+    const t = parseChineseTimeHMForCheck(m[2]);
+    return dow !== undefined && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} * * ${dow}` } : null;
+  }
+  m = s.match(/^每月(\d{1,2})[号日]\s*(.+)$/);
+  if (m) {
+    const dom = parseInt(m[1], 10);
+    const t = parseChineseTimeHMForCheck(m[2]);
+    return dom >= 1 && dom <= 31 && t ? { kind: 'cron', expr: `${t.minute} ${t.hour} ${dom} * *` } : null;
+  }
+  const step = parseChineseCronStep(s);
+  if (step && !step.rest) return { kind: 'cron', expr: step.expr };
+  if (/^\d+\s*分钟后$/.test(s) || /^\d+\s*小时后$/.test(s)) return { kind: 'once' };
+  m = s.match(/^明天\s*(.+)$/);
+  if (m) return parseChineseTimeHMForCheck(m[1]) ? { kind: 'once' } : null;
+  return null;
+}
+
 export function checkSchedule(
   input: string,
   tr: ReturnType<typeof useT>,
@@ -1138,27 +1210,41 @@ export function checkSchedule(
   const s = input.trim();
   if (!s) return { ok: false, error: tr('schedules.form.errEmpty') };
 
-  // 5 字段 cron：croner 全量校验 + 下次执行预览（在调度器时区计算，避免浏览器时区偏差）
-  const parts = s.split(/\s+/);
-  if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
+  const checkCronExpr = (expr: string): ScheduleCheck => {
     try {
-      const next = new Cron(s, timeZone ? { timezone: timeZone } : undefined).nextRun();
+      const next = new Cron(expr, timeZone ? { timezone: timeZone } : undefined).nextRun();
       if (!next) return { ok: false, error: tr('schedules.form.errCron') };
       return { ok: true, preview: fmtScheduleDate(next.toISOString(), timeZone) };
     } catch {
       return { ok: false, error: tr('schedules.form.errCron') };
     }
+  };
+
+  // 5 字段 cron：croner 全量校验 + 下次执行预览（在调度器时区计算，避免浏览器时区偏差）
+  const parts = s.split(/\s+/);
+  if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
+    return checkCronExpr(s);
   }
 
   // every N(m|h|d) — interval
   let m = s.match(/^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
-  if (m) return { ok: true };
+  if (m) {
+    const n = parseInt(m[1], 10);
+    const ms = n * (DURATION_UNIT_MS[m[2][0].toLowerCase()] ?? 60_000);
+    // Mirror the server: reject 0 and steps whose next instant overflows Date.
+    if (n > 0 && Number.isFinite(ms) && !Number.isNaN(new Date(Date.now() + ms).getTime())) {
+      return { ok: true };
+    }
+    return { ok: false, error: tr('schedules.form.errFormat') };
+  }
 
   // N(m|h|d) — one-shot
   m = s.match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
   if (m) {
     const ms = parseInt(m[1], 10) * (DURATION_UNIT_MS[m[2][0].toLowerCase()] ?? 60_000);
-    return { ok: true, preview: fmtScheduleDate(new Date(Date.now() + ms).toISOString(), timeZone) };
+    const runAt = new Date(Date.now() + ms);
+    if (Number.isNaN(runAt.getTime())) return { ok: false, error: tr('schedules.form.errFormat') };
+    return { ok: true, preview: fmtScheduleDate(runAt.toISOString(), timeZone) };
   }
 
   // A date alone is UTC. An unqualified date + time is parsed in the daemon's
@@ -1171,10 +1257,11 @@ export function checkSchedule(
     }
   }
 
-  // 中文自然语言（对齐服务端 parseChineseSchedule 的前缀族，含工作日变体）。
-  // `每天` 是早期版本和 /schedule 一直支持的存量写法，不能只接受 `每日`。
-  if (/^(每[天日]|每周[一二三四五六日天]|每月\d{1,2}[号日]|每\d+小时|每小时|每\d+分钟|\d+\s*分钟后|\d+\s*小时后|明天|每个?工作日|工作日每[天日])/.test(s)) {
-    return { ok: true };
+  // 中文自然语言：对齐服务端 parseChineseSchedule 的映射与 croner 校验，
+  // 防止越界步长（如每90分钟/每25小时/每0分钟）或非法钟点通过前端表单校验。
+  const zh = parseChineseScheduleForCheck(s);
+  if (zh) {
+    return zh.kind === 'cron' ? checkCronExpr(zh.expr) : { ok: true };
   }
 
   return { ok: false, error: tr('schedules.form.errFormat') };
@@ -1216,6 +1303,10 @@ function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
 ): { summary: string; title: string } | null {
+  if (isSchedulePrivateDelivery(schedule.resultDelivery)) {
+    const users = schedule.resultDelivery!.users;
+    return { summary: tr('schedules.personalSummary', { count: users.length }), title: users.join('\n') };
+  }
   const chatIds = scheduleTargetChatIds(schedule);
   if (chatIds.length === 0) return null;
   const labels = chatIds.map(chatId => chatDisplayTitle({
@@ -1395,7 +1486,7 @@ function ScheduleRowCard(props: {
               className="schedule-chat-chip"
               title={chatPresentation.title}
             >
-              {tr('schedules.form.chat')}: {chatPresentation.summary}
+              {tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat')}: {chatPresentation.summary}
             </span>
           ) : null}
           <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>
@@ -1801,6 +1892,7 @@ export function SchedulesPage() {
     preconditionScript?: string | null;
     preconditionFilePath?: string;
     silent: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
     rootMessageId: string;
     topicTitle: string;
@@ -1813,6 +1905,7 @@ export function SchedulesPage() {
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
+    const responseVersion = isEditSubmit ? store.scheduleVersion(editing.id) : 0;
     const saveKey = activeSaveKey;
     if (!formOpen || savesInFlight.current.has(saveKey)) return;
     savesInFlight.current.add(saveKey);
@@ -1830,6 +1923,7 @@ export function SchedulesPage() {
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
+            resultDelivery: data.resultDelivery,
             ...(data.preconditionEnabled !== undefined
               ? { preconditionEnabled: data.preconditionEnabled }
               : {}),
@@ -1860,6 +1954,7 @@ export function SchedulesPage() {
             schedule: data.schedule,
             prompt: data.prompt,
             silent: data.silent,
+            resultDelivery: data.resultDelivery,
             ...(data.preconditionEnabled !== undefined
               ? { preconditionEnabled: data.preconditionEnabled }
               : {}),
@@ -1912,6 +2007,10 @@ export function SchedulesPage() {
         }
         return;
       }
+      // Install the server's composed row before reopening the editor. In
+      // particular, definition edits invalidate consent and change its taskKey;
+      // keeping the pre-save row would strand the next panel in a stale state.
+      if (receipt.task) store.upsertSchedule(receipt.task, responseVersion);
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit
@@ -2206,6 +2305,7 @@ interface ScheduleFormData {
   preconditionScript?: string | null;
   preconditionFilePath?: string;
   silent: boolean;
+  resultDelivery?: ScheduleResultDelivery | null;
   executionPosition: 'top-level' | 'topic' | 'new-topic' | 'task';
   rootMessageId: string;
   topicTitle: string;
@@ -2360,6 +2460,7 @@ export function ScheduleFormModal(props: {
   const isEdit = effectiveMode === 'edit';
   const isClone = effectiveMode === 'clone';
   const source = isEdit ? editing : isClone ? (cloning ?? editing) : null;
+  const authorizationPending = useSchedulePersonalRunAuthorizationPending(isEdit ? editing : null);
 
   const scheduleInputId = useId();
   const scheduleDescriptionId = `${scheduleInputId}-description`;
@@ -2412,6 +2513,17 @@ export function ScheduleFormModal(props: {
   const preconditionTestRunningRef = useRef(false);
   const preconditionTestRevisionRef = useRef(0);
   const [silent, setSilent] = useState(source?.silent === true);
+  const initialDeliveryTarget = source?.resultDelivery?.users.length
+    ? source.resultDelivery.chats.length ? 'mixed' : 'user'
+    : 'group';
+  const [deliveryTarget, setDeliveryTarget] = useState<'group' | 'user' | 'mixed'>(initialDeliveryTarget);
+  const personalDelivery = deliveryTarget === 'user';
+  const groupDelivery = !localDelivery && deliveryTarget === 'group';
+  const [resultUsers, setResultUsers] = useState<string>((source?.resultDelivery?.users ?? []).join(', '));
+  // CLI-created chats-only routes have independent execution and result chats.
+  // Keep the latter read-only in this form instead of merging them into chatIds.
+  const [resultChats] = useState<string[]>(() => [...(source?.resultDelivery?.chats ?? [])]);
+  const [resultDeliveryError, setResultDeliveryError] = useState(false);
   const [calendar, setCalendar] = useState(source?.calendar ?? '');
   const [calendarDayType, setCalendarDayType] = useState<'workday' | 'restday'>(source?.calendarDayType ?? 'workday');
   const [calendars, setCalendars] = useState<WorkCalendarOption[]>([]);
@@ -2420,17 +2532,20 @@ export function ScheduleFormModal(props: {
   const [calendarsReload, setCalendarsReload] = useState(0);
   const [model, setModel] = useState(source?.model ?? '');
   const [reasoningEffort, setReasoningEffort] = useState<string>(source?.reasoningEffort ?? '');
-  const initialPosition = clonedFromLocal ? 'top-level' : initialScheduleEditPosition(source);
+  const initialPosition = initialDeliveryTarget === 'user'
+    ? source?.executionPosition === 'new-topic' || source?.executionPosition === 'task' ? source.executionPosition : 'top-level'
+    : clonedFromLocal ? 'top-level' : initialScheduleEditPosition(source);
   const [executionPosition, setExecutionPosition] = useState<'top-level' | 'topic' | 'new-topic' | 'task'>(
     () => initialPosition,
   );
-  const initialChatIds = clonedFromLocal ? [] : scheduleTargetChatIds(source);
+  const initialChatIds: string[] = clonedFromLocal || initialDeliveryTarget === 'user' ? []
+    : scheduleTargetChatIds(source);
   const initialTopicChatId = source && !clonedFromLocal
     && (scheduleExecutionPlacement(source) === 'thread' || scheduleExecutionPlacement(source) === 'task')
     ? initialChatIds[0] ?? ''
     : '';
-  const initialRootMessageId = clonedFromLocal ? '' : (source?.rootMessageId ?? '');
-  const initialTopicTitle = source?.topicTitle ?? '';
+  const initialRootMessageId = clonedFromLocal || initialDeliveryTarget !== 'group' ? '' : (source?.rootMessageId ?? '');
+  const initialTopicTitle = source?.topicTitle ?? source?.resultDelivery?.topicTitle ?? '';
   const initialLarkAppId = source?.larkAppId ?? bots[0]?.larkAppId ?? '';
   const [rootMessageId, setRootMessageId] = useState(initialRootMessageId);
   const [topicTitle, setTopicTitle] = useState(initialTopicTitle);
@@ -2469,6 +2584,8 @@ export function ScheduleFormModal(props: {
     rootMessageId: initialRootMessageId,
     topicTitle: initialTopicTitle,
     silent: source?.silent === true,
+    deliveryTarget: initialDeliveryTarget,
+    resultUsers: source?.resultDelivery?.users.join(', ') ?? '',
     preconditionEnabled: initialPreconditionEnabled,
     preconditionMode: initialPreconditionMode,
     preconditionScript: initialPreconditionScript,
@@ -2489,6 +2606,8 @@ export function ScheduleFormModal(props: {
     || rootMessageId !== initialSnapshotRef.current.rootMessageId
     || topicTitle !== initialSnapshotRef.current.topicTitle
     || silent !== initialSnapshotRef.current.silent
+    || deliveryTarget !== initialSnapshotRef.current.deliveryTarget
+    || resultUsers !== initialSnapshotRef.current.resultUsers
     || preconditionEnabled !== initialSnapshotRef.current.preconditionEnabled
     || preconditionMode !== initialSnapshotRef.current.preconditionMode
     || preconditionScript !== initialSnapshotRef.current.preconditionScript
@@ -2679,23 +2798,29 @@ export function ScheduleFormModal(props: {
   const schedulePreview = check.ok ? check.preview : undefined;
   const nameMissing = touched && !name.trim();
   const promptMissing = touched && !prompt.trim();
-  const chatMissing = touched && !localDelivery && chatIds.length === 0;
+  const chatMissing = touched && groupDelivery && chatIds.length === 0;
   const chatBindingChanged = chatIds.length !== initialChatIds.length
     || chatIds.some((chatId, index) => chatId !== initialChatIds[index]);
-  const chatCountInvalid = !localDelivery && chatIds.length > MAX_SCHEDULE_TARGET_CHATS
+  const chatCountInvalid = groupDelivery && chatIds.length > MAX_SCHEDULE_TARGET_CHATS
     && (!isEdit || chatBindingChanged);
-  const topicChatCountInvalid = !localDelivery
+  const topicChatCountInvalid = groupDelivery
     && executionPosition === 'topic'
     && chatIds.length > 1;
-  const taskChatCountInvalid = !localDelivery
+  const taskChatCountInvalid = groupDelivery
     && executionPosition === 'task'
     && chatIds.length > 1;
   const rootMissing = touched
-    && !localDelivery
+    && groupDelivery
     && executionPosition === 'topic'
     && chatIds.length === 1
     && !rootMessageId.trim();
   const selectedBot = bots.find(bot => bot.larkAppId === larkAppId);
+  const creationIdentityPolicy = selectedBot?.triggerUserAuth;
+  const explainDefaultPersonalIdentity = !isEdit && creationIdentityPolicy?.enabled
+    && creationIdentityPolicy.bytecloudExecution === 'read-machine-write-actor'
+    && (creationIdentityPolicy.capabilities
+      ? creationIdentityPolicy.capabilities.includes('bytecloud')
+      : creationIdentityPolicy.tools.includes('bytedcli'));
   const switchedBotFromSource = isClone && Boolean(source?.larkAppId) && larkAppId !== source?.larkAppId;
   const calendarMissingOnSelectedBot = !calendarsLoading
     && !calendarsError
@@ -2900,8 +3025,13 @@ export function ScheduleFormModal(props: {
   }
 
   function handleVisualBuilderChange(nextState: ScheduleBuilderState): void {
-    setBuilderState(nextState);
-    const expr = buildExpressionFromVisual(nextState);
+    const state = nextState.onceSource && (
+      nextState.mode !== builderState.mode
+      || nextState.onceDateTime !== builderState.onceDateTime
+      || schedule !== nextState.onceSource.expression
+    ) ? { ...nextState, onceSource: undefined } : nextState;
+    setBuilderState(state);
+    const expr = buildExpressionFromVisual(state);
     if (expr) {
       setSchedule(expr);
       setScheduleTouched(true);
@@ -2920,17 +3050,17 @@ export function ScheduleFormModal(props: {
 
   function handleSubmit(e: React.FormEvent): void {
     e.preventDefault();
-    if (props.saving) return;
+    if (props.saving || authorizationPending) return;
     setTouched(true);
     setScheduleTouched(true);
     // 必填内联校验：不静默 return，每个缺字段都有可见红提示
     if (!isEdit && !larkAppId) return;
     if (!name.trim() || !prompt.trim()) return;
-    if (!localDelivery && chatIds.length === 0) return;
+    if (groupDelivery && chatIds.length === 0) return;
     if (chatCountInvalid) return;
-    if (!localDelivery && executionPosition === 'topic' && chatIds.length !== 1) return;
-    if (!localDelivery && executionPosition === 'topic' && !rootMessageId.trim()) return;
-    if (!localDelivery && executionPosition === 'task' && chatIds.length !== 1) return;
+    if (groupDelivery && executionPosition === 'topic' && chatIds.length !== 1) return;
+    if (groupDelivery && executionPosition === 'topic' && !rootMessageId.trim()) return;
+    if (groupDelivery && executionPosition === 'task' && chatIds.length !== 1) return;
     if (!canSubmitSchedule(schedule, isEdit ? editing?.schedule : undefined, tr, scheduleTimeZone)) return;
 
     // On clone, if the source had a paused non-empty precondition and it stays paused,
@@ -2990,11 +3120,12 @@ export function ScheduleFormModal(props: {
       prompt,
       ...preconditionFields,
       silent,
+      resultDelivery: null,
       executionPosition,
-      rootMessageId: rootMessageId.trim(),
-      topicTitle: topicTitle.trim(),
+      rootMessageId: personalDelivery ? '' : rootMessageId.trim(),
+      topicTitle: executionPosition === 'new-topic' || executionPosition === 'task' ? topicTitle.trim() : '',
       updateExecutionPosition: !localDelivery,
-      chatIds,
+      chatIds: personalDelivery ? [SCHEDULE_PRIVATE_CHAT_ID] : chatIds,
       larkAppId,
       calendar: calendar.trim(),
       calendarDayType,
@@ -3004,6 +3135,13 @@ export function ScheduleFormModal(props: {
         ? { workingDir: forwardPlan.workingDir, followActive: forwardPlan.followActive }
         : {}),
     };
+    try {
+      if (deliveryTarget === 'mixed') throw new Error('schedule_result_mixed_unsupported');
+      submitData.resultDelivery = personalDelivery ? normalizeScheduleResultDelivery({
+        users: resultUsers.trim() ? resultUsers.split(',') : [], chats: [],
+      }) : resultChats.length ? normalizeScheduleResultDelivery({ users: [], chats: resultChats }) : null;
+      setResultDeliveryError(false);
+    } catch { setResultDeliveryError(true); return; }
 
     if (forwardPlan.loss.length > 0) {
       const fieldLabels = forwardPlan.loss
@@ -3208,7 +3346,33 @@ export function ScheduleFormModal(props: {
             <small className="schedule-form-help">{tr('schedules.form.promptHelp')}</small>
           )}
         </div>
-        {!localDelivery ? (
+        {!localDelivery && <div className="schedule-form-field">
+          <span className="schedule-form-label">{tr('schedules.form.deliveryTarget')}</span>
+          <div className="schedule-form-radio-group">
+            {(['group', 'user'] as const).map(target => <label key={target}>
+              <input type="radio" name="deliveryTarget" value={target} checked={deliveryTarget === target}
+                onChange={() => { setDeliveryTarget(target); setRootMessageId(''); setTopicTitle('');
+                  updateExecutionPosition('top-level'); setResultDeliveryError(false); }} />
+              {tr(target === 'group' ? 'schedules.form.targetGroup' : 'schedules.form.targetUser')}
+            </label>)}
+          </div>
+          {deliveryTarget === 'mixed' && <small role="alert" className="schedule-form-error-inline">{tr('schedules.form.mixedTargets')}</small>}
+        </div>}
+        {personalDelivery && <div className="schedule-form-field">
+          <label className="schedule-form-field">
+            <span className="schedule-form-label">{tr('schedules.form.resultUsers')}</span>
+            <input type="text" value={resultUsers} placeholder="alice@example.com, ou_..."
+              onChange={event => { setResultUsers(event.target.value); setResultDeliveryError(false); }} />
+          </label>
+          <small className="schedule-form-help">{tr('schedules.form.resultHelp')}</small>
+          {resultDeliveryError && <small role="alert" className="schedule-form-error-inline">{tr('schedules.form.resultError')}</small>}
+        </div>}
+        {groupDelivery && resultChats.length > 0 && <label className="schedule-form-field">
+          <span className="schedule-form-label">{tr('schedules.form.resultChats')}</span>
+          <input type="text" value={resultChats.join(', ')} readOnly aria-label={tr('schedules.form.resultChats')} />
+          <small className="schedule-form-help">{tr('schedules.form.resultChatsHelp')}</small>
+        </label>}
+        {groupDelivery ? (
           <div className="schedule-form-field">
             <span className="schedule-form-label">
               <FieldTitle
@@ -3364,7 +3528,7 @@ export function ScheduleFormModal(props: {
           </div>
         ) : (
           <div className="schedule-form-field">
-            <span className="schedule-form-label">{tr('schedules.form.deliver')}</span>
+            <span className="schedule-form-label">{tr(personalDelivery ? 'schedules.form.personalPlacement' : 'schedules.form.deliver')}</span>
             <div className="schedule-form-radio-group">
               <label>
                 <input
@@ -3374,9 +3538,9 @@ export function ScheduleFormModal(props: {
                   checked={executionPosition === 'top-level'}
                   onChange={() => updateExecutionPosition('top-level')}
                 />
-                {tr('schedules.deliveryTopLevel')}
+                {tr(personalDelivery ? 'schedules.form.personalDirect' : 'schedules.deliveryTopLevel')}
               </label>
-              <label>
+              {!personalDelivery && <label>
                 <input
                   type="radio"
                   name="executionPosition"
@@ -3385,7 +3549,7 @@ export function ScheduleFormModal(props: {
                   onChange={() => updateExecutionPosition('topic')}
                 />
                 {tr('schedules.deliveryThread')}
-              </label>
+              </label>}
               <label>
                 <input
                   type="radio"
@@ -3396,20 +3560,20 @@ export function ScheduleFormModal(props: {
                 />
                 {tr('schedules.deliveryNewTopic')}
               </label>
-              <label title={chatIds.length > 1 ? tr('schedulePos.webTaskMultiChatUnsupported') : undefined}>
+              <label title={groupDelivery && chatIds.length > 1 ? tr('schedulePos.webTaskMultiChatUnsupported') : undefined}>
                 <input
                   type="radio"
                   name="executionPosition"
                   value="task"
                   checked={executionPosition === 'task'}
-                  disabled={chatIds.length > 1}
+                  disabled={groupDelivery && chatIds.length > 1}
                   onChange={() => updateExecutionPosition('task')}
                 />
-                {tr('schedulePos.webTaskLabel')}
+                {tr(personalDelivery ? 'schedules.form.personalTask' : 'schedulePos.webTaskLabel')}
               </label>
             </div>
             <small className="schedule-form-help">
-              {executionPosition === 'top-level'
+              {personalDelivery ? tr('schedules.form.personalPlacementHelp') : executionPosition === 'top-level'
                 ? tr('schedules.form.topLevelHelp')
                 : executionPosition === 'topic'
                   ? tr('schedules.form.topicHelp')
@@ -3419,7 +3583,7 @@ export function ScheduleFormModal(props: {
             </small>
           </div>
         )}
-        {!localDelivery && executionPosition === 'topic' ? (
+        {groupDelivery && executionPosition === 'topic' ? (
           <label className="schedule-form-field">
             <span className="schedule-form-label">{tr('schedules.form.topicRoot')}</span>
             <input
@@ -3472,6 +3636,15 @@ export function ScheduleFormModal(props: {
             </small>
           </label>
         ) : null}
+
+        {isEdit && editing?.personalRunAuthorizationMode && <SchedulePersonalRunAuthorizationPanel
+          open={open} schedule={editing} mode={editing.personalRunAuthorizationMode}
+          unsavedChanges={isDirty} saving={props.saving} tr={tr} />}
+        {explainDefaultPersonalIdentity && <section className="schedule-personal-auth-panel">
+            <h3>{tr('schedules.personalAuth.identityTitle')}</h3>
+            <p>{tr('schedules.personalAuth.defaultHelp')}</p>
+            <p>{tr('schedules.personalAuth.loginHelp')}</p>
+          </section>}
 
         <details className="schedule-advanced-section" open={advancedOpen}>
           <summary
@@ -3860,7 +4033,7 @@ export function ScheduleFormModal(props: {
           <button
             type="submit"
             className="schedule-form-submit"
-            disabled={props.saving}
+            disabled={props.saving || authorizationPending}
           >
             {submitLabel}
           </button>

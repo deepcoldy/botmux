@@ -1033,7 +1033,7 @@ export function drainTraexRollout(
   const adoptMode = opts?.adoptMode === true;
   const probe = opts?.probe === true;
   const step = beginJsonlDrain(path, fromOffset);
-  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '' };
+  if (step.kind !== 'read') return { events: [], newOffset: step.newOffset, pendingTail: '', readKind: step.kind };
   const start = step.start;
   const { completeText, pendingTail, newOffset } = step.window;
   const sourceSessionId = traexSessionIdFromRolloutPath(path);
@@ -1457,6 +1457,7 @@ export function drainTraexRollout(
     events,
     newOffset,
     pendingTail,
+    readKind: 'read' as const,
     ...(latestReasoningSelection ? { latestReasoningSelection } : {}),
     ...(latestModel ? { latestModel } : {}),
     ...(latestReasoningEffort ? { latestReasoningEffort } : {}),

@@ -123,7 +123,7 @@ describe('network policy invariant on other sections', () => {
       expect(text).not.toContain(code);
       expect(text).not.toMatch(/^botDefaults\./);
     }
-    expect(configErrorText({ ok: false, status: 409, body: { ok: false, error: 'codex_browser_config_conflict' } }, t)).toBe('codex_browser_config_conflict');
+    expect(configErrorText({ ok: false, status: 409, body: { ok: false, error: 'unmapped_backend_error' } }, t)).toBe('unmapped_backend_error');
   });
 
   it('switching the sandbox mode with a policy configured explains how to proceed', async () => {

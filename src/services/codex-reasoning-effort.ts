@@ -3,6 +3,14 @@ import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-model-catalo
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */
 export const ANTIGRAVITY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
+/** Antigravity ids ending in `-thinking` encode the tier in the model id
+ * itself (`gemini-3.1-pro-low-thinking`, `claude-opus-4-6-thinking`); agy 1.5.28
+ * rejects a standalone `--effort` for them with `--effort is not supported
+ * for model %q`. The launch resolver omits the flag for this suffix, and the
+ * capability table reports no levels so save validation and the picker agree. */
+export function isAntigravityThinkingModel(model: string | undefined): boolean {
+  return /-thinking$/i.test(model?.trim() ?? '');
+}
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
 export const DOUBAO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -36,6 +44,7 @@ export const CLAUDE_REASONING_EFFORTS = CLAUDE_ALL_REASONING_EFFORTS;
 const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
 export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['high', 'max'];
+export const ONLYLOOPS_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
 /** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
  *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
 export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -142,7 +151,7 @@ export function isConfigurableReasoningCliId(cliId: string | undefined): boolean
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
     // whole vocabulary is offered here instead of a per-model subset.
-    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi';
+    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops';
 }
 
 export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
@@ -409,8 +418,13 @@ export function reasoningEffortsForCliModel(
   model: string | undefined,
   catalog?: ReasoningCatalog | null,
 ): readonly CodexReasoningEffort[] {
-  if (cliId === 'antigravity') return ANTIGRAVITY_REASONING_EFFORTS;
+  if (cliId === 'antigravity') {
+    // `-thinking` ids reject any standalone --effort; report no levels so the
+    // chooser, save validation and keep-rule all omit the flag.
+    return isAntigravityThinkingModel(model) ? [] : ANTIGRAVITY_REASONING_EFFORTS;
+  }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
+  if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return DOUBAO_REASONING_EFFORTS;

@@ -53,3 +53,47 @@ describe.each([
     } finally { await act(async () => renderer.unmount()); }
   });
 });
+
+describe('replyCardNextStep / replyCardRecap default-ON Dashboard state', () => {
+  it('marks recap customized relative to its context default, not merely by truthiness', () => {
+    // The payload supplies the resolved value and absence default. Isolated
+    // default-off is not a user override; isolated explicit-on is one.
+    expect(botModifiedSectionIds({ larkAppId: 'app' } as BotDefaultsRow).has('card-behavior')).toBe(false);
+    expect(botModifiedSectionIds({ larkAppId: 'app', replyCardNextStep: true, replyCardRecap: true } as BotDefaultsRow).has('card-behavior')).toBe(false);
+    expect(botModifiedSectionIds({ larkAppId: 'app', replyCardNextStep: false } as BotDefaultsRow).has('card-behavior')).toBe(true);
+    expect(botModifiedSectionIds({ larkAppId: 'app', replyCardRecap: false } as BotDefaultsRow).has('card-behavior')).toBe(true);
+    expect(botModifiedSectionIds({ larkAppId: 'app', replyCardRecap: false, replyCardRecapDefault: false } as BotDefaultsRow).has('card-behavior')).toBe(false);
+    expect(botModifiedSectionIds({ larkAppId: 'app', replyCardRecap: true, replyCardRecapDefault: false } as BotDefaultsRow).has('card-behavior')).toBe(true);
+  });
+
+  it('merges the recap default returned by a save response into dirty-state evaluation', () => {
+    const merged = patchCardPrefsFromBody({
+      larkAppId: 'app', replyCardRecap: true, replyCardRecapDefault: false,
+    } as BotDefaultsRow, { replyCardRecap: true, replyCardRecapDefault: true });
+    expect(merged.replyCardRecapDefault).toBe(true);
+    expect(botModifiedSectionIds(merged).has('card-behavior')).toBe(false);
+  });
+
+  it('renders each switch from its resolved value, including isolated recap default-off', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true }));
+    const cases: Array<{ bot: Partial<BotDefaultsRow>; nextStep: boolean; recap: boolean }> = [
+      { bot: { larkAppId: 'app' }, nextStep: true, recap: true },
+      { bot: { larkAppId: 'app', replyCardNextStep: true, replyCardRecap: true }, nextStep: true, recap: true },
+      { bot: { larkAppId: 'app', replyCardNextStep: false, replyCardRecap: false }, nextStep: false, recap: false },
+      { bot: { larkAppId: 'app', replyCardRecap: false, replyCardRecapDefault: false }, nextStep: true, recap: false },
+      { bot: { larkAppId: 'app', replyCardRecap: true, replyCardRecapDefault: false }, nextStep: true, recap: true },
+    ];
+    for (const c of cases) {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(React.createElement(CardBehaviorSection, { bot: c.bot as BotDefaultsRow, putCardPref }));
+      });
+      try {
+        expect(renderer.root.findByProps({ 'data-action': 'toggle-reply-card-next-step' }).props.checked).toBe(c.nextStep);
+        expect(renderer.root.findByProps({ 'data-action': 'toggle-reply-card-recap' }).props.checked).toBe(c.recap);
+      } finally {
+        await act(async () => renderer.unmount());
+      }
+    }
+  });
+});

@@ -6,13 +6,15 @@
  * methods forward to the modules under ./bridge/, which run with `this` bound to the
  * bridge. ./bridge/types.ts holds the transport / core ports and the state shape.
  */
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { AsyncSerialQueue } from '../../../utils/async-serial-queue.js';
 import type { TerminalMintClient } from './bridge/terminal-mint.js';
 import type { requestNativePeer, NativePeerRequest } from './native-peers.js';
 import type { WecomPeerOperation } from '../config/peer-trust.js';
 import type { WecomRepository } from './native-repos.js';
-import { emptyNativeCoreState } from './native-core.js';
+import { emptyNativeCoreState, nativeCanApprove } from './native-core.js';
+import { WECOM_ONBOARDING_TIPS } from './presentation.js';
 import { wecomRouteForMessage } from '../config/session-mode.js';
 import type { TriggerResponse } from '../../../services/trigger-types.js';
 import { WecomReminderController } from './reminders.js';
@@ -41,6 +43,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
   BridgeTransport,
@@ -60,6 +63,8 @@ export interface WecomInflightMediaAdmission {
   controller: AbortController;
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
+  /** The original inbound media message, used to re-admit it if the speculative `/stop` is later denied. */
+  message?: WecomInboundMessage;
 }
 
 /** A peer's group hand-over being taken off the lane before its task exists (see WecomBridge.mentionAdmissions). */
@@ -71,6 +76,26 @@ export interface WecomInflightMentionAdmission {
   receipt: { hash: string; sourceId: string; sourceUser: string };
   /** Key of the `/stop` message that cancelled this admission, once one did. */
   stopKey?: string;
+}
+
+/** One off-lane `/stop` fast path's mutations before its lane job runs (memory only; rolled back if the lane denies `/stop`). */
+export interface WecomPendingStopMarks {
+  message: WecomInboundMessage;
+  /** Stream ids of tasks whose `stopRequested` this `/stop` marked on the fast path. */
+  tasks: Set<string>;
+  /** Peer mention receipts this `/stop` marked `cancelled`, mapped to their prior value (typically undefined). */
+  peerReceipts: Map<string, NonNullable<NonNullable<State['native']>['peerReceipts']>[string] | undefined>;
+  /** In-flight mention admissions (`requestId`) stamped with this `/stop` key. */
+  mentionAdmissions: Set<string>;
+  /** In-flight media admissions stamped with this `/stop` key. */
+  mediaAdmissions: Set<WecomInflightMediaAdmission>;
+}
+
+/** Pending fast-path stop ownership for one task (`streamId`) until confirmed on the lane or rolled back. */
+export interface WecomPendingTaskStop {
+  stopKeys: Set<string>;
+  /** Present only when the fast path itself locally settled this undispatched task. */
+  locallySettled?: { terminalSeq: number | undefined };
 }
 
 export class WecomBridge {
@@ -96,6 +121,7 @@ export class WecomBridge {
   readonly stopCancelledMentions = new Set<string>();
   poisoned = false;
   halted = false;
+  private onboardingTipsAttempted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
   readonly serial = new AsyncSerialQueue();
   /** A failed CLI-ask dispatch was logged and no tick has dispatched asks cleanly since (set in bridge/running-turn.ts, reset in bridge/tick.ts). Memory only. */
@@ -112,8 +138,24 @@ export class WecomBridge {
   readonly mediaAdmissions = new Set<WecomInflightMediaAdmission>();
   /** Keys of the `/stop` messages that cancelled a media admission before its
    *  task existed. Each is consumed by that same `/stop` in the lane for its
-   *  reply, so the receipt reaches the requester and nobody else. Memory only. */
+   *  reply, and always cleared when that `/stop` settles. Memory only. */
   readonly stopCancelledAdmissions = new Set<string>();
+  /** Off-lane `/stop` fast-path mutations awaiting lane confirmation, keyed by stop message key. Memory only. */
+  readonly pendingStopMarks = new Map<string, WecomPendingStopMarks>();
+  /** Tasks (`streamId`) currently marked `stopRequested` only by pending off-lane `/stop` fast paths. Memory only. */
+  readonly pendingTaskStops = new Map<string, WecomPendingTaskStop>();
+  /** Deterministic synthetic Worker message ids whose `receive` admission is
+   *  still queued/running. The tick retry sweep must not enqueue a second
+   *  admission for the same durable `pendingWorker` intent. Memory only. */
+  readonly workerIntentInFlight = new Set<string>();
+  /**
+   * Deep snapshot of topicTickets taken just before a lane job runs topic
+   * routing. If the message is refused before a Task is durably admitted, the
+   * routing-created/reopened ticket mutation is rolled back (so a rejected
+   * admission leaves no `open` ghost ticket that sticky could misroute).
+   * Cleared on successful admit. Memory only; never persisted itself.
+   */
+  topicRouteRollback?: Record<string, unknown>;
 
   constructor(readonly options: {
     botId: string;
@@ -187,7 +229,7 @@ export class WecomBridge {
           return {};
         }
       },
-      allowed: user => this.allowed(user),
+      allowed: (user, task) => access.allowed.call(this, user, task.message),
       current: task => {
         try {
           return !!task.sessionId
@@ -201,7 +243,14 @@ export class WecomBridge {
       reminderState: options.core.reminderState
         ? (sid, trigger) => options.core.reminderState!(sid, trigger)
         : undefined,
-      send: (recipient, text) => options.transport.send(recipient, text),
+      send: (recipient, text, task) => {
+        // 频道任务的提醒必须回到帖子下：recipient 只是频道 ID，直发 aibot_send_msg
+        // 在频道里不可达。owner 私聊提醒不传 task，仍走原 recipient（用户 ID）。
+        if (task?.message?.replyContext?.topic) {
+          return this.sendToTask(task as Task, text);
+        }
+        return options.transport.send(recipient, text);
+      },
       sanitize: text => this.sanitize(text),
       save: () => this.save(),
       now: Date.now,
@@ -229,6 +278,8 @@ export class WecomBridge {
     for (const task of Object.values(this.state.tasks)) {
       this.reminders.rememberOwner(task, !task.request.target.sessionId);
     }
+    // 恢复「已发帖落盘但 Worker 尚未受理」的 topic_post intent（崩溃半写窗）。
+    recoverTopicWorkerIntents.call(this);
   }
 
   // Gateway API (command.ts, gateway-control.ts).
@@ -276,6 +327,19 @@ export class WecomBridge {
     this.halted = true;
   }
 
+  /** The signed request can confirm the paired owner, never pick a chat or supply content. */
+  async sendOnboardingTips(ownerHash: string): Promise<boolean> {
+    if (this.onboardingTipsAttempted || this.halted || this.poisoned) return false;
+    const policy = this.policy();
+    const [owner] = policy.allowedUsers;
+    if (policy.allowedUsers.length !== 1 || !owner || owner === '*' || !nativeCanApprove(policy, owner)
+      || createHash('sha256').update(owner).digest('hex') !== ownerHash) return false;
+    // An ACK can be lost after delivery. Claim the one attempt before sending.
+    this.onboardingTipsAttempted = true;
+    await this.options.transport.send(owner, WECOM_ONBOARDING_TIPS);
+    return true;
+  }
+
   // Shared by the ./bridge/ modules through `this`; not used outside the gateway bridge.
   policy(): WecomBridgePolicy {
     return this.options.policy?.() ?? { allowedUsers: this.options.allowedUsers };
@@ -283,6 +347,34 @@ export class WecomBridge {
 
   save(): void {
     return stateStore.save.call(this);
+  }
+
+  /**
+   * 给任务盖一个连接内单调递增的终态序号。completedAt 只到毫秒，同 tick 同毫秒
+   * 结束的两个任务需要它来决定「最近终态」（旧实现稳定排序会让先插入的旧任务赢）。
+   * 序号随 state.json 持久，重启后继续递增。
+   */
+  stampTerminalSeq(task: Task): void {
+    const seq = (this.state.terminalSeq ?? 0) + 1;
+    this.state.terminalSeq = seq;
+    task.terminalSeq = seq;
+  }
+
+  /**
+   * 所有「本地直接终结」出口（真实 /stop 提前写 result、锁/仓储/trigger 拒绝、
+   * 附件失效等）的统一收口：一次性写全 result + 终态 + completedAt + 单调 seq，
+   * 避免某个入口只写 result 而让 tick 跳过收尾，导致工单误判 done/贴 DONE。
+   * 调用方负责随后 save()。
+   */
+  settleLocalTerminal(task: Task, result: string, terminalState: 'failed' | 'interrupted'): void {
+    // 幂等：同一条真实 /stop 会先后经过 off-lane stopBesideTheLane 与 lane
+    // stopCommand 两个入口。首次收口即确定终态时刻/序号；重复调用不得刷新
+    // completedAt/terminalSeq，否则较早的停止会被伪装成最晚终态、压过其后的成功。
+    if (task.terminalSeq != null && task.turnTerminalState) return;
+    task.result = result;
+    task.turnTerminalState = terminalState;
+    task.completedAt = Date.now();
+    this.stampTerminalSeq(task);
   }
 
   enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -308,6 +400,10 @@ export class WecomBridge {
 
   recipient(task: Task): string {
     return addressing.recipient.call(this, task);
+  }
+
+  sendToTask(task: Task, text: string): Promise<void> {
+    return addressing.sendToTask.call(this, task, text);
   }
 
   replyTask(task: Task, text: string, options?: { streamId?: string; finish?: boolean }): Promise<void> {
@@ -377,6 +473,18 @@ export class WecomBridge {
 
   admission(outcome: WecomAdmissionOutcome, message: WecomInboundMessage): void {
     return inbound.admission.call(this, outcome, message);
+  }
+
+  isTaskStopEffective(task: Task): boolean {
+    return inbound.isTaskStopEffective.call(this, task);
+  }
+
+  isTaskStopAuthoritative(task: Task): boolean {
+    return inbound.isTaskStopAuthoritative.call(this, task);
+  }
+
+  isTaskStopPending(task: Task): boolean {
+    return inbound.isTaskStopPending.call(this, task);
   }
 
   resultPrivacyKey(policy: WecomBridgePolicy): string {

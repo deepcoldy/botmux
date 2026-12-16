@@ -1,7 +1,9 @@
 import { isAbsolute, normalize } from 'node:path';
 import { isValidTimeZone, zonedDateParts } from '../../utils/timezone.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from './review-prompt.js';
-import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
+import { FOLLOW_SCOPES, normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
+
+import { normalizeSkillRegistries, type SkillRegistry } from './skill-source.js';
 
 export type AnalyzerConfig = { kind: 'isolated-cli' } | {
   kind: 'openai-compatible';
@@ -30,12 +32,20 @@ export interface OncallSelfImprovementConfig {
   teamRole: boolean;
   skillPaths: string[];
   playbookSkillName?: string;
+  skillRegistries?: Record<string, SkillRegistry>;
   expansion?: { kind: 'all' } | { kind: 'follow' } | { kind: 'rules'; rules: OwnerGroupFollowConfig };
 }
 
-export const ONCALL_BASE_SCOPES = ['im:message:readonly', 'im:message.group_msg:get_as_user', 'offline_access'] as const;
+/** Bot-owned history reads need the existing tenant scope, never owner OAuth. */
+export const ONCALL_APP_SCOPES = ['im:message.group_msg'] as const;
+/** Only expansion needs owner consent, and only to enumerate the owner's groups. */
 export function requiredScopes(config: OncallSelfImprovementConfig): string[] {
-  return [...ONCALL_BASE_SCOPES, ...(config.expansion ? ['im:chat:read'] : [])];
+  return config.expansion ? ['im:chat:read', 'offline_access'] : [];
+}
+
+/** Consent can cover both enabled features. Running a review never requires invitation rights. */
+export function authorizationScopes(config: OncallSelfImprovementConfig, follow?: OwnerGroupFollowConfig): string[] {
+  return [...new Set([...requiredScopes(config), ...(follow?.enabled ? FOLLOW_SCOPES : [])])];
 }
 
 function record(raw: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -65,7 +75,8 @@ function normalizeWeekdays(raw: unknown): number[] | undefined {
 
 export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfImprovementConfig | undefined {
   if (raw == null) return undefined;
-  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion']);
+  const value = record(raw, ['enabled', 'time', 'timezone', 'weekdays', 'reviewPrompt', 'analyzer', 'teamRole', 'skillPaths', 'playbookSkillName', 'expansion', 'skillRegistries']);
+  const skillRegistries = normalizeSkillRegistries(value.skillRegistries);
   const weekdays = normalizeWeekdays(value.weekdays);
   const reviewPrompt = normalizeReviewPrompt(value.reviewPrompt);
   const { enabled, time, timezone, teamRole, skillPaths, playbookSkillName } = value;
@@ -124,7 +135,7 @@ export function normalizeOncallSelfImprovementConfig(raw: unknown): OncallSelfIm
       expansion = { kind: 'rules', rules };
     } else throw new Error('invalid_expansion');
   }
-  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
+  return { enabled, time, timezone, ...(weekdays ? { weekdays } : {}), ...(reviewPrompt ? { reviewPrompt } : {}), analyzer, teamRole, skillPaths: paths, ...(skillRegistries ? { skillRegistries } : {}), ...(playbookSkillName ? { playbookSkillName } : {}), ...(expansion ? { expansion } : {}) };
 }
 
 const minute = 60_000;

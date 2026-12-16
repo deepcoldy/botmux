@@ -148,6 +148,56 @@ describe('reply footer console entry', () => {
     expect(buildReplyCardFooter({ brand: existing, presentation })?.content.split(consoleUrl)).toHaveLength(2);
   });
 
+  it('hides only the platform console link when replyFooterConsole is off across locales, cards, and serialized retries', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const shown = buildReplyCardFooter({ ...opts, locale, usage: facts, presentation });
+      expect(shown?.content).toContain(`](${consoleUrl})`);
+      const hiddenPresentation = { footerPreferences: { replyFooterConsole: false }, consoleUrl };
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({ usage: facts, ...hiddenPresentation })))!;
+      expect(snapshot.footerPreferences.replyFooterConsole).toBe(false);
+      expect(snapshot.consoleUrl).toBe(consoleUrl);
+      const hidden = buildReplyCardFooter({ ...opts, locale, usage: snapshot.usage, presentation: snapshot });
+      expect(hidden?.content).not.toContain(consoleUrl);
+      expect(hidden?.content).not.toContain('[控制台]');
+      expect(hidden?.content).not.toContain('[Console]');
+      expect(hidden?.content).toContain('SIGNATURE');
+      expect(hidden?.content).toContain(facts.model!);
+      expect(hidden?.content).toContain(cardUsageFooterSegment(facts, locale)!);
+      expect(hidden?.content).toContain('ou_test');
+      const restored = buildReplyCardFooter({
+        ...opts,
+        locale,
+        usage: facts,
+        presentation: { footerPreferences: { replyFooterConsole: true }, consoleUrl },
+      });
+      expect(restored).toEqual(shown);
+      for (const card of [
+        buildCanonicalFinalReplyCard({ markdown: 'ANSWER', ...opts, locale, usage: facts, presentation: hiddenPresentation }),
+        buildMarkdownCard('ANSWER', 'ou_test', 'SIGNATURE', locale, undefined, 'filesystem', facts, hiddenPresentation),
+      ]) {
+        expect(card).toContain('ANSWER');
+        expect(card).toContain('SIGNATURE');
+        expect(card).not.toContain(consoleUrl);
+        expect(card).not.toContain('[控制台]');
+        expect(card).not.toContain('[Console]');
+      }
+    }
+    const brandOnlyHidden = buildReplyCardFooter({
+      brand: 'SIGNATURE',
+      presentation: { footerPreferences: { replyFooterConsole: false }, consoleUrl },
+      locale: 'zh',
+    });
+    expect(brandOnlyHidden?.content).toContain('SIGNATURE');
+    expect(brandOnlyHidden?.content).not.toContain(consoleUrl);
+    const customLinkBrand = `[my bot](${consoleUrl})`;
+    const customKept = buildReplyCardFooter({
+      brand: customLinkBrand,
+      presentation: { footerPreferences: { replyFooterConsole: false }, consoleUrl },
+      locale: 'zh',
+    });
+    expect(customKept?.content).toContain(customLinkBrand);
+  });
+
   it('dedupes the same console entry written non-canonically in a custom brand', () => {
     const footer = buildReplyCardFooter({
       brand: '[my bot](https://M-EXAMPLE.Botmux.Example)',

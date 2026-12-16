@@ -106,9 +106,9 @@ function sourceLabel(tr: ReturnType<typeof useT>, row: Pick<SessionEnvRow, 'sour
   return tr(row.state === 'unset' ? 'sessionEnv.sourceBotUnset' : 'sessionEnv.sourceBotSet');
 }
 
-type EditDraft = { op: 'set' | 'unset'; key: string; value: string; keyEditable: boolean };
+type EditDraft = { op: 'set' | 'unset'; key: string; value: string; keyEditable: boolean; editedKey?: string };
 
-function EditDialog(props: { draft: EditDraft | null; busy: boolean; identityLocked: readonly string[]; onCancel(): void; onSubmit(draft: EditDraft): void }) {
+function EditDialog(props: { draft: EditDraft | null; rows: readonly SessionEnvRow[]; busy: boolean; identityLocked: readonly string[]; onCancel(): void; onSubmit(draft: EditDraft): void }) {
   const tr = useT();
   const [draft, setDraft] = useState<EditDraft | null>(props.draft);
   useEffect(() => { setDraft(props.draft); }, [props.draft]);
@@ -119,10 +119,13 @@ function EditDialog(props: { draft: EditDraft | null; busy: boolean; identityLoc
       : lock === 'reserved' || props.identityLocked.includes(key) ? tr('sessionEnv.errorReservedKey', { key })
         : draft?.op === 'unset' && lock === 'no-unset' ? tr('sessionEnv.errorUnsetForbidden', { key })
           : null;
+  const needsReplacement = draft?.op === 'set' && draft.value === '' && draft.editedKey !== key
+    && props.rows.some(row => row.key === key && row.entry === 'set' && row.masked);
+  const savable = !props.busy && !!key && !keyError && !needsReplacement;
   return (
     <ModalDialog open={!!props.draft} className="se-dialog" onRequestClose={props.onCancel} backdropClose={false}>
       {draft && (
-        <form method="dialog" onSubmit={(event) => { event.preventDefault(); if (key && !keyError) props.onSubmit({ ...draft, key }); }}>
+        <form method="dialog" onSubmit={(event) => { event.preventDefault(); if (savable) props.onSubmit({ ...draft, key }); }}>
           <h3>{draft.op === 'set' ? tr('sessionEnv.setTitle') : tr('sessionEnv.unsetTitle')}</h3>
           <label className="se-field">
             <span>{tr('sessionEnv.keyLabel')}</span>
@@ -143,9 +146,10 @@ function EditDialog(props: { draft: EditDraft | null; busy: boolean; identityLoc
                 data-input="session-env-value"
                 rows={3}
                 value={draft.value}
+                placeholder={needsReplacement ? tr('sessionEnv.maskedValuePlaceholder') : undefined}
                 autoComplete="off"
                 spellCheck={false}
-                onChange={e => setDraft({ ...draft, value: e.currentTarget.value })}
+                onChange={e => setDraft({ ...draft, value: e.currentTarget.value, editedKey: key })}
               />
             </label>
           )}
@@ -153,7 +157,7 @@ function EditDialog(props: { draft: EditDraft | null; busy: boolean; identityLoc
           {keyError && <p className="is-error">{keyError}</p>}
           <div className="actions">
             <button type="button" onClick={props.onCancel} disabled={props.busy}>{tr('sessionEnv.cancel')}</button>
-            <button type="submit" className="primary" data-action="submit-session-env" disabled={props.busy || !key || !!keyError}>{tr('sessionEnv.save')}</button>
+            <button type="submit" className="primary" data-action="submit-session-env" disabled={!savable}>{tr('sessionEnv.save')}</button>
           </div>
         </form>
       )}
@@ -571,6 +575,7 @@ export function SessionEnvEditor(props: { scope: SessionEnvScope }): React.JSX.E
 
       <EditDialog
         draft={draft}
+        rows={view.rows}
         busy={busy}
         identityLocked={view.identityLockedKeys ?? []}
         onCancel={() => setDraft(null)}

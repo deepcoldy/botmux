@@ -1,7 +1,9 @@
 import type {
+  ControlOperationAttempt,
   DurableControlOperationRecord,
   DurableCoordinationStore,
   DurableJson,
+  SessionLease,
 } from './durable-coordination.js';
 import type { DurableLarkSessionControlClaim } from './durable-lark-session-control.js';
 import type {
@@ -26,13 +28,23 @@ export type DurableSessionControlReconcileResult =
 export interface DurableSessionControlTarget {
   sessionKey: string;
   operationPayload: DurableJson;
-  execute(signal: AbortSignal): Promise<DurableSessionControlEffectResult>;
-  reconcile(signal: AbortSignal): Promise<DurableSessionControlReconcileResult>;
+  /**
+   * Optional durable pre-effect fence armed immediately before
+   * `beginControlOperationAttempt` moves a `pending` operation into
+   * `attempting`, allowing a crash before the side-effect boundary to be
+   * safely proven `not_applied` during reconciliation.
+   */
+  prepareAttempt?(nextAttempt: number, signal: AbortSignal, lease: SessionLease): Promise<void>;
+  execute(signal: AbortSignal, attempt: ControlOperationAttempt): Promise<DurableSessionControlEffectResult>;
+  reconcile(
+    signal: AbortSignal,
+    operation: DurableControlOperationRecord,
+  ): Promise<DurableSessionControlReconcileResult>;
   /**
    * 把 completed result 投影到 canonical Session，并持久化任何用户可见输出。
    * 它必须幂等；只有返回后 Inbox 才会 complete。
    */
-  commit(result: DurableJson, signal: AbortSignal): Promise<void>;
+  commit(result: DurableJson, signal: AbortSignal, lease: SessionLease): Promise<void>;
 }
 
 export type DurableSessionControlResolution =
@@ -83,6 +95,35 @@ function abortError(signal: AbortSignal): Error {
 function errorText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   return text.trim().slice(0, 2_048) || 'control effect failed with an unknown outcome';
+}
+
+const sessionControlQueues = new WeakMap<DurableCoordinationStore, Map<string, Promise<void>>>();
+
+/** Different control partitions may share one live Session and facade owner. Serialize
+ * lifecycle work per store+anchor so same-owner close/resume cannot interleave their
+ * canonical/output stages; distinct processes remain fenced by the Session lease. */
+async function serializeSessionLifecycle<T>(
+  store: DurableCoordinationStore,
+  key: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  let queues = sessionControlQueues.get(store);
+  if (!queues) {
+    queues = new Map();
+    sessionControlQueues.set(store, queues);
+  }
+  const previous = queues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  queues.set(key, tail);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (queues.get(key) === tail) queues.delete(key);
+  }
 }
 
 /**
@@ -180,7 +221,10 @@ export function createDurableSessionControlDispatch(
     }
   };
 
-  return async (control, context) => {
+  const dispatch = async (
+    control: DurableLarkSessionControlClaim,
+    context: DurableSessionControlDispatchContext,
+  ): Promise<DurableSessionControlDispatchResult> => {
     if (context.signal.aborted) throw abortError(context.signal);
     const resolved = await options.resolve(control, context);
     if (context.signal.aborted) throw abortError(context.signal);
@@ -226,7 +270,7 @@ export function createDurableSessionControlDispatch(
     const reconcile = async (
       ambiguous: DurableControlOperationRecord,
     ): Promise<DurableControlOperationRecord> => {
-      const reconciled = await target.reconcile(context.signal);
+      const reconciled = await target.reconcile(context.signal, ambiguous);
       if (context.signal.aborted) throw abortError(context.signal);
       if (reconciled.kind === 'unknown') throw new Error(reconciled.error);
       const mutation = await options.store.reconcileControlOperation({
@@ -258,7 +302,15 @@ export function createDurableSessionControlDispatch(
     };
 
     if (record.state === 'ambiguous') record = await reconcile(record);
-    if (record.state === 'pending') {
+    // An `attempting` row left behind by a previous lease owner/epoch must go
+    // through beginControlOperationAttempt so the store can atomically fence
+    // the stale attempt into `ambiguous` for reconciliation, while a still-live
+    // same-owner/same-epoch attempt remains `attempting` and throws below.
+    if (record.state === 'pending' || record.state === 'attempting') {
+      if (record.state === 'pending' && target.prepareAttempt) {
+        await target.prepareAttempt(record.attempts + 1, context.signal, acquired.lease);
+        if (context.signal.aborted) throw abortError(context.signal);
+      }
       const begun = await options.store.beginControlOperationAttempt({
         lease: acquired.lease,
         operationId: control.operationId,
@@ -272,7 +324,7 @@ export function createDurableSessionControlDispatch(
       } else {
         let effect: DurableSessionControlEffectResult;
         try {
-          effect = await target.execute(context.signal);
+          effect = await target.execute(context.signal, begun.attempt);
         } catch (error) {
           await options.store.markControlOperationAmbiguous({
             attempt: begun.attempt,
@@ -319,8 +371,18 @@ export function createDurableSessionControlDispatch(
       throw new Error(`durable session control is not completed ${control.operationId}`);
     }
     if (context.signal.aborted) throw abortError(context.signal);
-    await target.commit(record.result, context.signal);
+    await target.commit(record.result, context.signal, acquired.lease);
     if (context.signal.aborted) throw abortError(context.signal);
     return { kind: 'settled' };
+  };
+  return async (control, context) => {
+    if (control.action !== 'close' && control.action !== 'resume') {
+      return dispatch(control, context);
+    }
+    return serializeSessionLifecycle(
+      options.store,
+      `${control.larkAppId}\0${control.rootId}`,
+      () => dispatch(control, context),
+    );
   };
 }

@@ -213,6 +213,20 @@ describe('buildCardBodyElements', () => {
     expect(content).toMatch(/```\n\nnext prose/);
   });
 
+  it('keeps blank lines inside a top-level code fence while collapsing them in prose', () => {
+    const code = 'def foo():\n    return 1\n\n\ndef bar():\n    return 2';
+    const input = ['Example:', '', '', '', '```python', code, '```', '', '', '', 'Done.'].join('\n');
+    expect(buildCardBodyElements(input)).toEqual([{
+      tag: 'markdown',
+      content: `Example:\n\n\`\`\`python\n${code}\n\`\`\`\n\nDone.`,
+    }]);
+  });
+
+  it('still collapses blank lines in prose that follows a code fence in an earlier element', () => {
+    const input = ['```text', 'x', '```', '', '| a |', '|---|', '| 1 |', '', '- a', '', '', '', '  b'].join('\n');
+    expect(buildCardBodyElements(input).at(-1)).toEqual({ tag: 'markdown', content: '- a\n\n  b' });
+  });
+
   it('lifts a code fence out of an ordered list into its own card element', () => {
     const input = [
       '1. Read the value.',
@@ -367,6 +381,22 @@ describe('buildCardBodyElements', () => {
       { c0: 'a1', c1: 'b1' },
       { c0: 'a2', c1: 'b2' },
     ]);
+  });
+
+  it('keeps five native tables per card and preserves overflow in place across image rows', () => {
+    const table = (n: number) => `| Item | Count |\n| --- | --- |\n| item-${n} | 0 |\n| last-${n} | 2 |`;
+    const first = [1, 2, 3, 4, 5].map(table).join('\n\n');
+    const markdown = [first, '![](img_v2_a) ![](img_v2_b)', table(6), 'between', table(7), 'end'].join('\n\n');
+    const elements = JSON.parse(buildCanonicalFinalReplyCard({ markdown })).body.elements;
+    const tables = elements.filter((e: any) => e.tag === 'table');
+    expect(tables).toHaveLength(5);
+    expect(tables[4].rows[0].c0).toBe('item-5');
+    expect(elements[5].tag).toBe('column_set');
+    expect(elements[6].text).toEqual({ tag: 'plain_text', content: 'Item | Count\nitem-6 | 0\nlast-6 | 2' });
+    expect(elements[7].content).toContain('between');
+    expect(elements[8].text.content).toContain('last-7 | 2');
+    expect(elements[9].content).toContain('end');
+    expect(buildCardBodyElements(first).filter(e => e.tag === 'table')).toHaveLength(5);
   });
 
   it('native table auto-sizes wrapped rows instead of single-line ellipsis clipping', () => {

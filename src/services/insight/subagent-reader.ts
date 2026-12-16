@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { lstatNoFollowUnderRoot, readSafeBoundedFileSync, statSafeRegularFile } from '../safe-transcript-open.js';
 import { parseClaudeInsight } from './claude-span-reader.js';
 import { isInteractiveWaitTool, isReadPhase, isWritePhase } from './classify.js';
 import { safeTextPreview } from './safe-detail.js';
@@ -7,11 +8,16 @@ import { INSIGHT_PHASES, type InsightPhase, type SafeSubagentLane } from './type
 
 const MAX_SUBAGENTS = 40;
 const MAX_SUBAGENT_BYTES = 32 * 1024 * 1024;
+const MAX_SUBAGENT_META_BYTES = 256 * 1024;
 
 interface SubagentMeta {
   agentType?: string;
   description?: string;
   toolUseId?: string;
+}
+
+export interface BuildSubagentLanesOptions {
+  writableTreeRoot?: string;
 }
 
 /** Claude stores each delegated sub-agent's transcript under
@@ -22,9 +28,22 @@ function subagentsDir(mainPath: string): string {
   return join(dirname(mainPath), basename(mainPath, '.jsonl'), 'subagents');
 }
 
-function readMeta(metaPath: string): SubagentMeta {
+function isSafeSubagentsDir(dir: string, writableTreeRoot?: string): boolean {
+  if (writableTreeRoot) {
+    return lstatNoFollowUnderRoot(writableTreeRoot, dir, 'directory') !== null;
+  }
   try {
-    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as SubagentMeta;
+    return lstatSync(dirname(dir)).isDirectory() && lstatSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function readMeta(metaPath: string, writableTreeRoot?: string): SubagentMeta {
+  try {
+    const read = readSafeBoundedFileSync(metaPath, MAX_SUBAGENT_META_BYTES, writableTreeRoot);
+    if (!read) return {};
+    const parsed = JSON.parse(read.content.toString('utf8')) as SubagentMeta;
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
@@ -48,13 +67,20 @@ type SubagentParse = (path: string) => { spans?: LaneSpan[] } | null;
  *  it parses one extra file per sub-agent, so never call it for the overview. */
 export function buildSubagentLanes(
   mainPath: string,
-  parse: SubagentParse = parseClaudeInsight,
+  parse?: SubagentParse,
+  opts: BuildSubagentLanesOptions = {},
 ): SafeSubagentLane[] {
+  const writableTreeRoot = opts.writableTreeRoot;
+  const parseFn: SubagentParse = parse
+    ?? (p => parseClaudeInsight(p, writableTreeRoot ? { writableTreeRoot } : {}));
   const dir = subagentsDir(mainPath);
-  if (!existsSync(dir)) return [];
+  if (!isSafeSubagentsDir(dir, writableTreeRoot)) return [];
   let files: string[];
   try {
-    files = readdirSync(dir).filter(f => f.endsWith('.jsonl'));
+    files = readdirSync(dir, { withFileTypes: true })
+      // Dirent.isFile() rejects symlinks, directories, and FIFOs before stat/open.
+      .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map(entry => entry.name);
   } catch {
     return [];
   }
@@ -65,24 +91,24 @@ export function buildSubagentLanes(
   const candidates: Array<{ jsonlPath: string; metaPath: string; mtimeMs: number }> = [];
   for (const file of files) {
     const jsonlPath = join(dir, file);
-    try {
-      const st = statSync(jsonlPath);
-      if (st.size > MAX_SUBAGENT_BYTES) continue;
-      candidates.push({ jsonlPath, metaPath: join(dir, file.replace(/\.jsonl$/, '.meta.json')), mtimeMs: st.mtimeMs });
-    } catch {
-      continue;
-    }
+    const st = statSafeRegularFile(jsonlPath, writableTreeRoot);
+    if (!st || st.size > MAX_SUBAGENT_BYTES) continue;
+    candidates.push({
+      jsonlPath,
+      metaPath: join(dir, file.replace(/\.jsonl$/, '.meta.json')),
+      mtimeMs: st.mtimeMs,
+    });
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const lanes: SafeSubagentLane[] = [];
   for (const { jsonlPath, metaPath } of candidates.slice(0, MAX_SUBAGENTS)) {
     let spans: LaneSpan[];
     try {
-      spans = parse(jsonlPath)?.spans ?? [];
+      spans = parseFn(jsonlPath)?.spans ?? [];
     } catch {
       continue;
     }
-    const meta = readMeta(metaPath);
+    const meta = readMeta(metaPath, writableTreeRoot);
     const phase = emptyPhase();
     let reads = 0;
     let edits = 0;

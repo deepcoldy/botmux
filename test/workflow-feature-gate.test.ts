@@ -41,9 +41,12 @@ import { isWorkflowFeatureEnabled } from '../src/global-config.js';
 const WF = WORKFLOW_FEATURE_SKILL_NAMES; // [botmux-workflow-create, botmux-workflow, botmux-goal-ask]
 
 describe('workflow feature gate — prompt skill catalog (builtinSkillEntries)', () => {
-  afterEach(() => { delete process.env.BOTMUX_WORKFLOW_ENABLED; });
+  afterEach(() => { delete process.env.BOTMUX_WORKFLOW_ENABLED; delete process.env.BOTMUX_MULTI_TOPIC_ENABLED; });
 
   it('never advertises the workflow family, ON or OFF — it is read on demand', () => {
+    // botmux-orchestrate is gated by the SEPARATE multi-topic switch; this test
+    // pins the workflow gate's independence from it, so keep orchestration on.
+    process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
     process.env.BOTMUX_WORKFLOW_ENABLED = 'true';
     const on = builtinSkillEntries({ asksViaHook: false }).map((e) => e.name);
     process.env.BOTMUX_WORKFLOW_ENABLED = 'false';
@@ -89,6 +92,8 @@ describe('workflow feature gate — botmux skill show content resolution', () =>
 
   it('resolves no workflow skill at all while the feature is disabled', () => {
     // The accessor is env-driven here so we do not need a config file on disk.
+    // Keep the independent multi-topic gate open so orchestrate content resolves.
+    process.env.BOTMUX_MULTI_TOPIC_ENABLED = 'true';
     process.env.BOTMUX_WORKFLOW_ENABLED = 'true';
     try {
       // A non-gated skill always resolves.
@@ -108,6 +113,7 @@ describe('workflow feature gate — botmux skill show content resolution', () =>
       expect(builtinSkillContent('botmux-send')).toContain('name: botmux-send');
     } finally {
       delete process.env.BOTMUX_WORKFLOW_ENABLED;
+      delete process.env.BOTMUX_MULTI_TOPIC_ENABLED;
     }
   });
 });

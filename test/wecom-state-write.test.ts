@@ -58,7 +58,7 @@ function harness(stateFile: string) {
     interrupt: vi.fn(async () => {}),
   };
   const transport = { reply: vi.fn(async () => {}), send: vi.fn(async () => {}) };
-  const create = () => new WecomBridge({
+  const create = (onStateWriteFailure?: () => void) => new WecomBridge({
     botId: 'bot',
     allowedUsers: ['alice'],
     stateFile,
@@ -66,6 +66,7 @@ function harness(stateFile: string) {
     core,
     peerRoot: tempRoot(),
     log: line => lines.push(line),
+    onStateWriteFailure,
   });
   return { core, transport, lines, create, state: () => JSON.parse(readFileSync(stateFile, 'utf8')) };
 }
@@ -138,14 +139,18 @@ describe('writing state.json', () => {
     const root = tempRoot();
     const stateFile = join(root, 'state.json');
     const h = harness(stateFile);
-    const bridge = h.create();
+    // Restore the path immediately after the first failure. A retry inside
+    // the command would now persist a grant even though it reported failure.
+    const bridge = h.create(() => unblock());
     await bridge.receive(message('a1', 'private-marker'));
     const unblock = blockWecomStateWrites(stateFile);
-    // A refused /grant saves again in its failure path: two failed writes.
+    // A failed grant write must propagate without sending a misleading reply.
+    h.transport.reply.mockClear();
     const failed = await bridge.receive(message('g1', '/grant bob talk')).then(() => undefined, (error: unknown) => error);
     expect(failed).toMatchObject({ code: 'EISDIR' });
+    expect(h.transport.reply).not.toHaveBeenCalled();
     await expect(bridge.tick()).rejects.toThrow(/状态写入失败/);
-    unblock();
+    expect(h.create().capability({ ...message('check'), userId: 'bob' })).toBe('denied');
     expect(h.lines).toHaveLength(1);
     expect(h.lines[0]).toContain('EISDIR');
     // The state directory is no credential: it says where to look.

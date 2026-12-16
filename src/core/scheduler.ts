@@ -1,5 +1,6 @@
 import { Cron } from 'croner';
 import { randomUUID } from 'node:crypto';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { realpathSync } from 'node:fs';
 import * as scheduleStore from '../services/schedule-store.js';
 import type { ScheduleOwner, ScheduleReasoningEffort } from '../services/schedule-store.js';
@@ -17,6 +18,8 @@ import type { ScheduleRunTargetResult } from '../services/schedule-run-log-store
 import type { ScheduledTaskPreconditionOutcome } from '../services/schedule-precondition-gate.js';
 import { scheduleTimeZone, zonedTomorrowAt } from '../utils/timezone.js';
 import { emitHookEvent } from '../services/hook-runner.js';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildScheduleSettledObservation } from './plugins/observations/emitters.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import type {
@@ -30,7 +33,9 @@ import type {
   ScheduleMessageTrigger,
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
+import { parseChineseCronStep } from './schedule-cron-step.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
+import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
 import {
   completeUntilDone,
   isUntilDoneClosed,
@@ -638,6 +643,34 @@ export function getScheduleAuthorityRecord(
   return authorityStore.getRecord(effectiveAppId, id);
 }
 
+export function getSchedulePersonalRunAuthorization(id: string, appId: string):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot | undefined {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) return undefined;
+  return authorityStore.personalRunAuthorization(appId, id);
+}
+
+export function setSchedulePersonalRunAuthorization(id: string, appId: string,
+  input: import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationUpdate):
+  import('./schedule-personal-run-authorization.js').SchedulePersonalRunAuthorizationSnapshot {
+  if (authorityUnavailable || !authorityStore?.isInitialized(appId)) throw new Error('schedule_authority_unavailable');
+  return authorityStore.setPersonalRunAuthorization(appId, id, input);
+}
+
+let afterPersonalDefinitionInvalidationTestHook: (() => void) | undefined;
+export function __setSchedulePersonalDefinitionInvalidationTestHook(hook?: () => void): void {
+  if (process.env.NODE_ENV !== 'test') throw new Error('schedule personal definition hook is test-only');
+  afterPersonalDefinitionInvalidationTestHook = hook;
+}
+
+export function invalidateSchedulePersonalRunAuthorizationForDefinitionChange(id: string, appId: string): void {
+  if (authorityUnavailable) throw new Error('schedule_authority_unavailable');
+  // Projection-only apps cannot hold a personal grant; preserve their legacy
+  // precondition toggle. An explicitly unavailable store still fails closed.
+  if (!authorityStore?.isInitialized(appId)) return;
+  authorityStore.invalidatePersonalRunAuthorizationForDefinitionChange(appId, id);
+  afterPersonalDefinitionInvalidationTestHook?.();
+}
+
 export function registerBackgroundExecution(job: import('./background-execution-policy.js').BackgroundExecutionRegistration): void {
   if (authorityUnavailable || !authorityStore) throw new Error('schedule_authority_unavailable');
   authorityStore.registerBackgroundExecution(job);
@@ -687,6 +720,7 @@ function mutateRuntimeTask(
   id: string,
   mutate: (task: ScheduledTask) => ScheduledTask | undefined,
   appId?: string,
+  expectedFingerprint?: string,
 ): ScheduledTask | undefined {
   if (!authorityStore) {
     const before = scheduleStore.getTask(id, appId);
@@ -697,13 +731,16 @@ function mutateRuntimeTask(
     for (const key of new Set([...Object.keys(before), ...Object.keys(next)])) {
       if (!Object.is((before as any)[key], (next as any)[key])) patch[key] = (next as any)[key];
     }
-    if (appId === undefined) scheduleStore.updateTask(id, patch);
+    if (expectedFingerprint !== undefined) scheduleStore.updateTask(id, patch, appId, expectedFingerprint);
+    else if (appId === undefined) scheduleStore.updateTask(id, patch);
     else scheduleStore.updateTask(id, patch, appId);
     return next;
   }
   const effectiveAppId = authorityAppId(appId);
   if (effectiveAppId && authorityStore?.isInitialized(effectiveAppId)) {
-    const task = authorityStore.updateTask(effectiveAppId, id, mutate);
+    const task = expectedFingerprint === undefined
+      ? authorityStore.updateTask(effectiveAppId, id, mutate)
+      : authorityStore.updateTask(effectiveAppId, id, mutate, undefined, expectedFingerprint);
     return task ? project(task) : undefined;
   }
   return undefined;
@@ -714,7 +751,12 @@ const ONESHOT_GRACE_SECONDS = 120;        // one-shots fire even if <2min late
 const MIN_GRACE_SECONDS = 120;            // catch-up window lower bound
 const MAX_GRACE_SECONDS = 2 * 60 * 60;    // catch-up window upper bound (2h)
 
-function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'skipped', error?: unknown): void {
+function emitScheduleFiredHook(
+  task: ScheduledTask,
+  status: 'ok' | 'error' | 'skipped',
+  error?: unknown,
+  runId?: string,
+): void {
   const chatIds = task.chatIds
     ? scheduleStore.effectiveScheduleChatIds(task)
     : [task.chatId];
@@ -734,6 +776,11 @@ function emitScheduleFiredHook(task: ScheduledTask, status: 'ok' | 'error' | 'sk
     larkAppId: task.larkAppId,
     runAt: Date.now(),
   });
+  const obsAppId = task.larkAppId ?? ownerAppId ?? scheduleStore.getScheduleScope();
+  if (obsAppId) {
+    emitPluginObservationLazy(obsAppId, 'schedule.run', () =>
+      buildScheduleSettledObservation({ task, status, runId, error }));
+  }
 }
 
 export function setExecuteCallback(
@@ -879,9 +926,19 @@ function cleanupRemovedTaskRunLogs(task: ScheduledTask): void {
   }
 }
 
+let removedObserver: ((task: ScheduledTask) => void) | undefined;
+
+/** Registers the one observer told about every removed task, including tasks a finished run removed. */
+export function setScheduleRemovedObserver(observer: typeof removedObserver): void { removedObserver = observer; }
+
 function cleanupRemovedTaskSidecars(task: ScheduledTask): void {
   cleanupRemovedTaskPrecondition(task);
   cleanupRemovedTaskRunLogs(task);
+  try {
+    removedObserver?.(task);
+  } catch (error) {
+    logger.warn(`[scheduler] removal observer failed for task ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function cleanupIfTaskWasAutoRemoved(task: ScheduledTask): void {
@@ -1192,7 +1249,7 @@ function recordDispatchOutcome(
     publishDurableSettlement(current, context.runId, 'error');
     dashboardEventBus.publish({ type: 'schedule.fired', body: {
       id: task.id, runAt: Date.now(), status: 'error', error: current.lastDeliveryError } });
-    emitScheduleFiredHook(task, 'error', current.lastDeliveryError);
+    emitScheduleFiredHook(task, 'error', current.lastDeliveryError, context.runId);
     return;
   }
   if (runHasTerminalOutcome(current, context.runId)) return;
@@ -1226,7 +1283,7 @@ function recordDispatchOutcome(
     type: 'schedule.fired',
     body: { id: task.id, runAt: Date.now(), status },
   });
-  emitScheduleFiredHook(task, status);
+  emitScheduleFiredHook(task, status, undefined, context.runId);
 }
 
 // ─── Deferred runs (managed-runtime handoff) ────────────────────────────────
@@ -1258,7 +1315,7 @@ const DEFERRED_CONTEXT_KEYS: ReadonlyArray<keyof ScheduledTaskDeferredContext> =
   'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
   'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
   'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
-  'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive',
+  'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive', 'resultDelivery',
 ];
 
 /** Snapshot the execution-relevant fields of the task row. */
@@ -1267,7 +1324,7 @@ export function freezeDeferredContext(task: ScheduledTask): ScheduledTaskDeferre
   for (const key of DEFERRED_CONTEXT_KEYS) {
     const value = (task as any)[key];
     if (value === undefined) continue;
-    (context as any)[key] = Array.isArray(value) ? [...value] : value;
+    (context as any)[key] = key === 'resultDelivery' ? structuredClone(value) : Array.isArray(value) ? [...value] : value;
   }
   return context;
 }
@@ -1494,7 +1551,7 @@ export function settleParkedRunOnce(
     type: 'schedule.fired',
     body: { id, runAt: Date.now(), status: 'error', error: reason },
   });
-  emitScheduleFiredHook(settled, 'error', reason);
+  emitScheduleFiredHook(settled, 'error', reason, runId);
   return true;
 }
 
@@ -1669,7 +1726,18 @@ export function noteWorkerRuntimeAccepted(
   turnId: string,
   appId?: string,
 ): boolean {
-  return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  const deferred = runtimeTask(id, appId)?.deferredRun;
+  if (deferred?.runId !== runId) return markDeferredTargetAccepted(id, runId, chatId, turnId, appId);
+  // The receipt names the session's execution chat, which is not always the
+  // target key: a private result task runs in its virtual anchor
+  // (`schedule-private:<taskId>`) while its parked target is keyed by the task
+  // chat. Filed under the anchor, the acceptance leaves the real target held
+  // until the handoff timeout fails a run that actually executed. The exact
+  // turn id identifies its one target; a turn no target owns accepts nothing.
+  const targetChatId = Object.entries(deferred.targetTurnIds ?? {})
+    .find(([, parkedTurnId]) => parkedTurnId === turnId)?.[0];
+  if (!targetChatId) return false;
+  return markDeferredTargetAccepted(id, runId, targetChatId, turnId, appId);
 }
 
 /** Restart recovery: a `dispatching` target may or may not have reached the
@@ -1902,11 +1970,22 @@ const WEEKDAY_MAP: Record<string, number> = {
 
 function parseTimeHM(s: string): { hour: number; minute: number; rest: string } | null {
   let m = s.match(/^(\d{1,2})[::：](\d{2})\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: parseInt(m[2]), rest: m[3] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute, rest: m[3] } : null;
+  }
   m = s.match(/^(\d{1,2})点(\d{1,2})分?\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: parseInt(m[2]), rest: m[3] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    const minute = parseInt(m[2], 10);
+    return hour <= 23 && minute <= 59 ? { hour, minute, rest: m[3] } : null;
+  }
   m = s.match(/^(\d{1,2})点\s*(.*)/s);
-  if (m) return { hour: parseInt(m[1]), minute: 0, rest: m[2] };
+  if (m) {
+    const hour = parseInt(m[1], 10);
+    return hour <= 23 ? { hour, minute: 0, rest: m[2] } : null;
+  }
   return null;
 }
 
@@ -1918,14 +1997,20 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   let m = s.match(/^(?:每个?工作日|工作日每[天日])\s*(.*)/);
   if (m) {
     const t = parseTimeHM(m[1]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * 1-5`, `工作日 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * 1-5`, `工作日 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每天/每日 HH:MM
   m = s.match(/^每[天日]\s*(.*)/);
   if (m) {
     const t = parseTimeHM(m[1]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * *`, `每天 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * *`, `每天 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每周X HH:MM
@@ -1933,34 +2018,27 @@ function parseChineseSchedule(input: string): { parsed: ParsedSchedule; rest: st
   if (m) {
     const day = WEEKDAY_MAP[m[1]] ?? 1;
     const t = parseTimeHM(m[2]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} * * ${day}`, `每周${m[1]} ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} * * ${day}`, `每周${m[1]} ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
   // 每月X号 HH:MM
   m = s.match(/^每月(\d{1,2})[号日]\s*(.*)/);
   if (m) {
-    const dom = parseInt(m[1]);
+    const dom = parseInt(m[1], 10);
     const t = parseTimeHM(m[2]);
-    if (t) return { parsed: cronPS(`${t.minute} ${t.hour} ${dom} * *`, `每月${dom}号 ${t.hour}:${String(t.minute).padStart(2,'0')}`), rest: t.rest };
+    if (dom >= 1 && dom <= 31 && t) {
+      const parsed = validatedCronPS(`${t.minute} ${t.hour} ${dom} * *`, `每月${dom}号 ${t.hour}:${String(t.minute).padStart(2,'0')}`);
+      if (parsed) return { parsed, rest: t.rest };
+    }
   }
 
-  // 每N小时 — keep as cron to preserve wall-clock alignment ("0 */N * * *")
-  m = s.match(/^每(\d+)小时\s*(.*)/);
-  if (m) {
-    const h = parseInt(m[1]);
-    const expr = h === 1 ? '0 * * * *' : `0 */${h} * * *`;
-    return { parsed: cronPS(expr, `每 ${h} 小时`), rest: m[2] };
-  }
-
-  // 每小时
-  m = s.match(/^每小时\s*(.*)/);
-  if (m) return { parsed: cronPS('0 * * * *', '每小时'), rest: m[1] };
-
-  // 每N分钟 — keep as cron for wall-clock alignment ("*/N * * * *")
-  m = s.match(/^每(\d+)分钟\s*(.*)/);
-  if (m) {
-    const min = parseInt(m[1]);
-    return { parsed: cronPS(`*/${min} * * * *`, `每 ${min} 分钟`), rest: m[2] };
+  const step = parseChineseCronStep(s);
+  if (step) {
+    const parsed = validatedCronPS(step.expr, step.display);
+    if (parsed) return { parsed, rest: step.rest };
   }
 
   // N分钟后
@@ -1998,6 +2076,16 @@ function cronPS(expr: string, display: string): ParsedSchedule {
   return { kind: 'cron', expr, display };
 }
 
+function validatedCronPS(expr: string, display: string): ParsedSchedule | null {
+  try {
+    const job = new Cron(expr, { timezone: scheduleTimeZone() });
+    if (!job.nextRun()) return null;
+    return cronPS(expr, display);
+  } catch {
+    return null;
+  }
+}
+
 // ─── Public parser: arbitrary schedule string → ParsedSchedule ──────────────
 
 /**
@@ -2024,6 +2112,14 @@ export function parseSchedule(input: string): ParsedSchedule {
   let m = s.match(/^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i);
   if (m) {
     const minutes = durationToMinutes(m[1], m[2]);
+    if (minutes <= 0) {
+      throw new Error(`invalid schedule '${input}': interval minutes must be a positive integer`);
+    }
+    // Reject steps so large that the next-run instant exceeds the Date range
+    // (e.g. `every 99999999d`); otherwise computeNextRun would throw RangeError.
+    if (!Number.isFinite(minutes) || Number.isNaN(new Date(Date.now() + minutes * 60_000).getTime())) {
+      throw new Error(`invalid schedule '${input}': interval is too large to compute a future run`);
+    }
     return { kind: 'interval', minutes, display: `every ${minutes}m` };
   }
 
@@ -2031,7 +2127,10 @@ export function parseSchedule(input: string): ParsedSchedule {
   const parts = s.split(/\s+/);
   if (parts.length === 5 && parts.every(p => /^[\d*\-,/]+$/.test(p))) {
     try {
-      new Cron(s);
+      const job = new Cron(s, { timezone: scheduleTimeZone() });
+      if (!job.nextRun()) {
+        throw new Error('expression never produces a future run');
+      }
       return { kind: 'cron', expr: s, display: s };
     } catch (err: any) {
       throw new Error(`invalid cron expression '${s}': ${err.message}`);
@@ -2193,9 +2292,12 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): stri
   }
 
   if (parsed.kind === 'interval') {
-    if (!parsed.minutes) return null;
+    if (!parsed.minutes || !Number.isFinite(parsed.minutes)) return null;
     const base = lastRunAt ? new Date(lastRunAt).getTime() : now;
-    return new Date(base + parsed.minutes * 60_000).toISOString();
+    const next = new Date(base + parsed.minutes * 60_000);
+    // An absurd step (e.g. `every 99999999d`) overflows the Date range; treat
+    // it as "no computable next run" so callers reject rather than hit RangeError.
+    return Number.isNaN(next.getTime()) ? null : next.toISOString();
   }
 
   if (parsed.kind === 'cron') {
@@ -2601,7 +2703,7 @@ async function tick(): Promise<void> {
         id: claimedTask.id, runAt: Date.now(), status, calendarCheck,
         error: status === 'error' ? calendarCheck.reason : undefined,
       } });
-      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined);
+      emitScheduleFiredHook(claimedTask, status, status === 'error' ? calendarCheck.reason : undefined, executionContext.runId);
       continue;
     }
     if (calendarCheck) {
@@ -2642,7 +2744,7 @@ function runClaimedExecution(
             error: err instanceof Error ? err.message : String(err),
           },
         });
-        emitScheduleFiredHook(claimedTask, 'error', err);
+        emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
       });
     inFlightScheduleAdmissions.add(admission);
     void admission.finally(() => { inFlightScheduleAdmissions.delete(admission); });
@@ -2911,6 +3013,7 @@ export function addTask(params: {
   repeat?: { times: number | null; completed: number };
   deliver?: 'origin' | 'local' | 'new-topic';
   silent?: boolean;
+  resultDelivery?: ScheduleResultDelivery;
   /** See ScheduledTask.followActive. Requires executionPosition 'topic'. */
   followActive?: boolean;
   /** See ScheduledTask.model — per-task CLI model for this task's own runs. */
@@ -2926,14 +3029,19 @@ export function addTask(params: {
    *  request body). Recorded in the authority row's target_turn_id column only —
    *  not in the task JSON — and counted against maxTasksPerTurn. */
   directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number };
+  /** Internal consent supplied by a verified human creation entry, never by a task body. */
+  personalRunAuthorizationActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor;
   /** The live turn whose agent creates this task; the creation observer reads what that turn published. */
   creatingTurn?: ScheduleCreatingTurn;
 }): ScheduledTask {
   assertScheduleAuthorityAvailable();
-  if (audit?.directTurn && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
+  if ((audit?.directTurn || audit?.personalRunAuthorizationActor)
+    && !(params.larkAppId && authorityStore?.isInitialized(params.larkAppId))) {
     throw new Error('schedule_authority_unavailable');
   }
-  const targets = params.chatIds === undefined
+  const resultDelivery = normalizeScheduleResultDelivery(params.resultDelivery);
+  const privateDelivery = isSchedulePrivateDelivery(resultDelivery);
+  const targets = privateDelivery ? { chatId: SCHEDULE_PRIVATE_CHAT_ID } : params.chatIds === undefined
     ? { chatId: params.chatId }
     : scheduleStore.normalizeScheduleChatTargets({
         chatId: params.chatId,
@@ -2941,6 +3049,8 @@ export function addTask(params: {
       });
   assertScheduleChatTargetLimit(targets.chatIds ?? [targets.chatId]);
   const parsed = params.parsed ?? parseSchedule(params.schedule);
+  if (resultDelivery && (targets.chatIds?.length ?? 1) > 1) throw new Error('schedule_result_requires_single_execution_chat');
+  if (resultDelivery && params.deliver === 'local') throw new Error('schedule_result_local_conflict');
   const calendar = normalizeCalendarBinding(params.calendar);
   const dayType = normalizeCalendarDayType(params.calendarDayType);
   if (!calendar && dayType === 'restday') throw new Error('calendar_required');
@@ -2954,12 +3064,18 @@ export function addTask(params: {
     nowMs: Date.now(),
   });
   const nextRunAt = computeNextRun(parsed) ?? undefined;
+  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+    throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
+  }
   const executionPosition: ScheduleExecutionPosition = params.executionPosition
+    ?? resultDelivery?.position
     ?? (params.deliver === 'new-topic'
       ? 'new-topic'
       : params.scope === 'chat'
         ? 'top-level'
         : params.rootMessageId ? 'topic' : 'top-level');
+  if (privateDelivery && executionPosition === 'topic') throw new Error('schedule_private_topic_unsupported');
+  if (!privateDelivery && targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) throw new Error('schedule_group_required');
   if (executionPosition === 'topic' && (targets.chatIds?.length ?? 1) > 1) {
     throw new Error('multiple_chats_topic_unsupported');
   }
@@ -2976,7 +3092,7 @@ export function addTask(params: {
   if (params.followActive === true && executionPosition !== 'topic') {
     throw new Error('follow_active_requires_topic');
   }
-  const topicTitle = normalizeTopicTitle(params.topicTitle, {
+  const topicTitle = normalizeTopicTitle(params.topicTitle ?? resultDelivery?.topicTitle, {
     executionPosition,
     rootMessageId: executionPosition === 'task' ? undefined : params.rootMessageId,
     silent: params.silent,
@@ -3018,11 +3134,12 @@ export function addTask(params: {
     // local-vs-chat distinction; schedule-store also normalizes legacy values.
     deliver: params.deliver === 'local' ? 'local' : 'origin',
     silent: params.silent,
+    resultDelivery,
     followActive: params.followActive === true ? true : undefined,
     model: params.model?.trim() || undefined,
     reasoningEffort: params.reasoningEffort,
     ...untilDoneConfig,
-  }, authoritativeCreateFor(params.larkAppId, audit?.directTurn));
+  }, authoritativeCreateFor(params.larkAppId, audit?.directTurn, audit?.personalRunAuthorizationActor));
   logger.info(`[scheduler] Added task "${task.name}" (${task.id}) — ${task.parsed.display}, next: ${task.nextRunAt ?? 'N/A'}`);
   try {
     createdObserver?.(task, audit?.creatingTurn);
@@ -3039,10 +3156,11 @@ export function addTask(params: {
 export function authoritativeCreateFor(
   appId: string | undefined,
   directTurn?: { turnId: string; maxTasksPerTurn: number; maxLiveTasksPerOwner?: number },
+  personalRunActor?: import('./schedule-personal-run-authorization.js').SchedulePersonalRunActor,
 ): ((task: ScheduledTask) => ScheduledTask) | undefined {
   assertScheduleAuthorityAvailable();
   return appId && authorityStore?.isInitialized(appId)
-    ? candidate => project(authorityStore!.createDirect(candidate, directTurn))
+    ? candidate => project(authorityStore!.createDirect(candidate, directTurn, personalRunActor))
     : undefined;
 }
 
@@ -3078,6 +3196,7 @@ export function commitDelegatedTask(input: {
   if (position !== 'top-level' && position !== 'topic') throw new Error('delegated_schedule_position_denied');
   if (position === 'topic' && !params.rootMessageId?.trim()) throw new Error('topic_root_required');
   if (params.followActive || params.deliver === 'new-topic') throw new Error('delegated_schedule_position_denied');
+  if (params.resultDelivery !== undefined) throw new Error('delegated_schedule_result_delivery_denied');
   const controllerBoundToolIdentity = input.controllerBoundToolIdentity === true;
   const scheduleChildGrant = input.grantId.startsWith('schedule-child:');
   if (controllerBoundToolIdentity !== scheduleChildGrant
@@ -3087,6 +3206,10 @@ export function commitDelegatedTask(input: {
     || (input.control.runScopes ?? []).length !== 0
     || input.control.selfManage !== false
   ))) throw new Error('delegated_schedule_controller_binding_invalid');
+  const nextRunAt = computeNextRun(parsed) ?? undefined;
+  if (parsed.kind !== 'once' && nextRunAt === undefined) {
+    throw new Error(`invalid_schedule: cannot compute next run for '${params.schedule}'`);
+  }
   const createdAt = new Date().toISOString();
   const task: ScheduledTask = {
     id: params.id,
@@ -3116,7 +3239,7 @@ export function commitDelegatedTask(input: {
     ownerUnionId: undefined,
     enabled: true,
     createdAt,
-    nextRunAt: computeNextRun(parsed) ?? undefined,
+    nextRunAt,
     repeat: params.repeat,
     deliver: 'origin',
     silent: params.silent === true ? true : undefined,
@@ -3171,13 +3294,19 @@ export function resolveTaskExecutionPosition(
   return task.rootMessageId ? 'topic' : 'top-level';
 }
 
-export function removeTask(id: string): boolean {
+export function removeTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   const appId = authorityAppId(task.larkAppId);
-  const removed = appId && authorityStore?.isInitialized(appId)
-    ? authorityStore.revoke(appId, id)
-    : scheduleStore.removeTask(id);
+  const useAuthority = !!(appId && authorityStore?.isInitialized(appId));
+  const removed = useAuthority
+    ? (expectedFingerprint === undefined
+        ? authorityStore!.revoke(appId!, id)
+        : authorityStore!.revoke(appId!, id, expectedFingerprint))
+    : (expectedFingerprint === undefined
+        ? scheduleStore.removeTask(id)
+        : scheduleStore.removeTask(id, undefined, expectedFingerprint));
   if (removed && task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   if (removed && appId && authorityStore?.isInitialized(appId)) {
     scheduleStore.removeAuthoritativeTaskProjection(id, appId);
@@ -3188,47 +3317,63 @@ export function removeTask(id: string): boolean {
   return removed;
 }
 
-export function enableTask(id: string): boolean {
+export function enableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   // A finished (done / expired) until-done task is closed for good.
   if (isUntilDoneClosed(task)) return false;
   if (durableScheduleGate && finiteRepeatTimes(task)
     && (task.repeat?.completed ?? 0) >= finiteRepeatTimes(task)!) return false;
   // Repeating resume must not move a pending manual request to a future tick.
-  if (task.enabled && task.manualRunRequested) return true;
+  // With an authorization fingerprint even this no-op needs a locked check:
+  // otherwise a concurrent transfer+disable could be reported as success.
+  if (task.enabled && task.manualRunRequested) {
+    if (expectedFingerprint === undefined) return true;
+    const appId = authorityAppId(task.larkAppId);
+    if (appId && authorityStore?.isInitialized(appId)) {
+      return authorityStore.updateTask(appId, id, () => undefined, undefined, expectedFingerprint) !== undefined;
+    }
+    return scheduleStore.updateTask(id, {}, undefined, expectedFingerprint);
+  }
   const next = durableScheduleGate && finiteRepeatTimes(task) && task.nextRunAt
     ? task.nextRunAt
     : untilDoneResumeNextRunAt(task, Date.now()) ?? computeNextRun(task.parsed);
   if (!authorityStore) {
-    scheduleStore.updateTask(id, {
-      enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
-    });
+    const updates = {
+      enabled: true as const, disabledReason: undefined, nextRunAt: next ?? undefined, manualRunRequested: undefined,
+    };
+    if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
+    else scheduleStore.updateTask(id, updates, undefined, expectedFingerprint);
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
     enabled: true, disabledReason: undefined, nextRunAt: next ?? undefined,
-    manualRunRequested: undefined }));
+    manualRunRequested: undefined }), undefined, expectedFingerprint);
   return true;
 }
 
-export function disableTask(id: string): boolean {
+export function disableTask(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   if (!authorityStore) {
-    scheduleStore.updateTask(id, { enabled: false, disabledReason: 'manual', manualRunRequested: undefined });
+    const updates = { enabled: false as const, disabledReason: 'manual' as const, manualRunRequested: undefined };
+    if (expectedFingerprint === undefined) scheduleStore.updateTask(id, updates);
+    else scheduleStore.updateTask(id, updates, undefined, expectedFingerprint);
     if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
     return true;
   }
   mutateRuntimeTask(id, current => ({ ...current,
-    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }));
+    enabled: false, disabledReason: 'manual', manualRunRequested: undefined, manualRunAuthorization: undefined }), undefined, expectedFingerprint);
   if (task.deferredRun) cancelParkedRunForOperator(task, task.deferredRun.runId);
   return true;
 }
 
-export function runTaskNow(id: string): boolean {
+export function runTaskNow(id: string, expectedFingerprint?: string): boolean {
   const task = runtimeTask(id);
   if (!task) return false;
+  assertScheduleTaskGeneration(task, expectedFingerprint);
   if (task.lastStatus === 'running') return false;
   // Ask the owning daemon to execute ASAP by advancing nextRunAt.  Its tick
   // (< 30s) will pick it up.  Previously we invoked executeCallback inline,
@@ -3238,10 +3383,12 @@ export function runTaskNow(id: string): boolean {
   // parked on the closing retry (unlike runNow, this path cannot bypass
   // the tick, so no separate check is needed here).
   if (!authorityStore) {
-    const requested = scheduleStore.requestRunNow(id);
+    const requested = expectedFingerprint === undefined
+      ? scheduleStore.requestRunNow(id)
+      : scheduleStore.requestRunNow(id, undefined, undefined, expectedFingerprint);
     if (!requested.ok) return false;
   } else if (!mutateRuntimeTask(id, current => current.lastStatus === 'running'
-    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true })) return false;
+    ? undefined : { ...current, nextRunAt: new Date().toISOString(), manualRunRequested: true }, undefined, expectedFingerprint)) return false;
   logger.info(`[scheduler] Marked "${task.name}" (${task.id}) for immediate run`);
   return true;
 }
@@ -3268,23 +3415,25 @@ export type ClaimTaskRunAsResult =
 
 /**
  * Record `claim` as the task's run-as identity (claim card). Compare-and-set
- * on the claim the clicked card was rendered for — `expectedClaimedAt` is that
- * claim's time, or null for a card that showed no claim — evaluated inside the
- * authority write transaction, so of two near-simultaneous clicks only the
- * first lands and a stale card can never overwrite a newer claim.
+ * on both the authorization generation and claim the clicked card was rendered
+ * for, evaluated inside the authority write transaction. A Dashboard creator
+ * edit can clear a claim without changing `null` into another claimedAt; the
+ * fingerprint keeps that edit from being overwritten after a platform wait.
  */
 export function claimTaskRunAs(
   id: string,
   appId: string,
   claim: ScheduleRunAsClaim,
   expectedClaimedAt: string | null,
+  expectedFingerprint?: string,
 ): ClaimTaskRunAsResult {
   assertScheduleAuthorityAvailable();
   let refusal: Extract<ClaimTaskRunAsResult, { ok: false }> | undefined;
   let previous: ScheduleRunAsClaim | undefined;
   const task = mutateRuntimeTask(id, current => {
     const existing = parseScheduleRunAsClaim(current.runAsClaim);
-    if ((existing?.claimedAt ?? null) !== expectedClaimedAt) {
+    if ((expectedFingerprint !== undefined && scheduleTaskAuthorizationFingerprint(current) !== expectedFingerprint)
+      || (existing?.claimedAt ?? null) !== expectedClaimedAt) {
       refusal = { ok: false, error: 'stale', ...(existing ? { current: existing } : {}) };
       return undefined;
     }
@@ -3610,7 +3759,7 @@ function dispatchClaimedRun(
         type: 'schedule.fired',
         body: { id: claimedTask.id, runAt: Date.now(), status: 'error', error: msg },
       });
-      emitScheduleFiredHook(claimedTask, 'error', err);
+      emitScheduleFiredHook(claimedTask, 'error', err, executionContext.runId);
     },
   );
 }
@@ -3750,6 +3899,7 @@ export function updateTask(
     schedule?: string;
     deliver?: 'origin' | 'new-topic';
     silent?: boolean;
+    resultDelivery?: ScheduleResultDelivery | null;
     executionPosition?: ScheduleExecutionPosition;
     rootMessageId?: string;
     topicTitle?: string;
@@ -3792,7 +3942,13 @@ export function updateTask(
   } catch { return { ok: false, error: 'invalid_calendar_day_type' }; }
   if (calendar) {
     try {
-      const effectiveParsed = updates.schedule !== undefined ? parseSchedule(updates.schedule) : task.parsed;
+      // Mirror the main schedule branch's trim-aware change test: the Dashboard
+      // submits schedule together with calendar on every edit, so an unchanged
+      // legacy invalid schedule must not be re-parsed and block unrelated edits.
+      let effectiveParsed = task.parsed;
+      if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
+        effectiveParsed = parseSchedule(updates.schedule);
+      }
       if (effectiveParsed.kind === 'once') return { ok: false, error: 'calendar_once_unsupported' };
     } catch (error) {
       return { ok: false, error: `invalid_schedule: ${error instanceof Error ? error.message : String(error)}` };
@@ -3822,6 +3978,11 @@ export function updateTask(
     // dashboard row keeps showing the model the user just removed.
     eventPatch.model = patch.model ?? null;
   }
+  if (updates.resultDelivery !== undefined) {
+    try { patch.resultDelivery = normalizeScheduleResultDelivery(updates.resultDelivery); }
+    catch { return { ok: false, error: 'invalid_schedule_result_delivery' }; }
+    eventPatch.resultDelivery = patch.resultDelivery ?? null;
+  }
   if (updates.reasoningEffort !== undefined) {
     patch.reasoningEffort = updates.reasoningEffort ?? undefined;
     eventPatch.reasoningEffort = patch.reasoningEffort ?? null;
@@ -3830,8 +3991,8 @@ export function updateTask(
   const legacyPosition = updates.deliver === 'new-topic'
     ? 'new-topic'
     : undefined;
-  const executionPosition = updates.executionPosition ?? legacyPosition;
-  const targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
+  const executionPosition = updates.executionPosition ?? legacyPosition ?? updates.resultDelivery?.position;
+  let targetUpdate = updates.chatId !== undefined || updates.chatIds !== undefined;
   let targets: scheduleStore.ScheduleChatTargets;
   try {
     targets = targetUpdate
@@ -3852,8 +4013,22 @@ export function updateTask(
   const storedPosition: ScheduleExecutionPosition = task.executionPosition === 'task'
     ? 'task'
     : resolveTaskExecutionPosition(task);
-  const finalExecutionPosition = executionPosition ?? storedPosition;
+  const finalExecutionPosition = executionPosition ?? updates.resultDelivery?.position ?? storedPosition;
+  const finalResultDelivery = updates.resultDelivery === null ? undefined
+    : updates.resultDelivery ?? task.resultDelivery;
+  const privateDelivery = isSchedulePrivateDelivery(finalResultDelivery);
+  if (privateDelivery) {
+    targets = { chatId: SCHEDULE_PRIVATE_CHAT_ID };
+    targetUpdate = true;
+    if (finalExecutionPosition === 'topic') return { ok: false, error: 'schedule_private_topic_unsupported' };
+  } else if (targets.chatId === SCHEDULE_PRIVATE_CHAT_ID) {
+    if (!finalResultDelivery?.chats.length) return { ok: false, error: 'schedule_group_required' };
+    targets = { chatId: finalResultDelivery.chats[0]! };
+    targetUpdate = true;
+  }
   const targetChatIds = targets.chatIds ?? [targets.chatId];
+  if (finalResultDelivery && targetChatIds.length > 1) return { ok: false, error: 'schedule_result_requires_single_execution_chat' };
+  if (finalResultDelivery && task.deliver === 'local') return { ok: false, error: 'schedule_result_local_conflict' };
   if (finalExecutionPosition === 'topic' && targetChatIds.length > 1) {
     return { ok: false, error: 'multiple_chats_topic_unsupported' };
   }
@@ -3905,15 +4080,16 @@ export function updateTask(
     // multi-chat array when an edit collapses back to one target.
     eventPatch.chatIds = targets.chatIds ?? null;
   }
+  const topicTitleUpdate = updates.topicTitle ?? updates.resultDelivery?.topicTitle;
   if (
-    updates.topicTitle !== undefined
+    topicTitleUpdate !== undefined
     || updates.silent !== undefined
     || executionPosition !== undefined
     || targetUpdate
   ) {
     try {
       const normalizedTopicTitle = normalizeTopicTitle(
-        updates.topicTitle !== undefined ? updates.topicTitle : task.topicTitle,
+        topicTitleUpdate !== undefined ? topicTitleUpdate : task.topicTitle,
         {
           executionPosition: finalExecutionPosition,
           rootMessageId: rootAfterPatch,
@@ -3921,7 +4097,7 @@ export function updateTask(
           ownerOpenId: task.ownerOpenId,
         },
       );
-      if (updates.topicTitle !== undefined) patch.topicTitle = normalizedTopicTitle;
+      if (topicTitleUpdate !== undefined) patch.topicTitle = normalizedTopicTitle;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -3960,7 +4136,10 @@ export function updateTask(
   }
 
   // Re-parse + recompute next run when the schedule expression changes.
-  if (updates.schedule !== undefined && updates.schedule !== task.schedule) {
+  // Compare trimmed forms: a legacy row may carry surrounding whitespace while
+  // the PATCH route trims the incoming value; otherwise an unchanged schedule
+  // would look "changed" and the new guard would block unrelated field edits.
+  if (updates.schedule !== undefined && updates.schedule.trim() !== task.schedule.trim()) {
     let parsed: ParsedSchedule;
     try {
       parsed = parseSchedule(updates.schedule);
@@ -3985,9 +4164,12 @@ export function updateTask(
       && Date.parse(parsed.runAt) > Date.parse(task.untilDone.deadline)) {
       return { ok: false, error: 'until_done_deadline_before_first_run' };
     }
+    const next = computeNextRun(parsed);
+    if (parsed.kind !== 'once' && next === null) {
+      return { ok: false, error: `invalid_schedule: cannot compute next run for '${updates.schedule}'` };
+    }
     patch.schedule = updates.schedule;
     patch.parsed = parsed;
-    const next = computeNextRun(parsed);
     patch.nextRunAt = next ?? undefined;
     patch.manualRunRequested = undefined;
   }

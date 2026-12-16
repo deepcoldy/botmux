@@ -41,6 +41,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import {
+  isLinuxZombie,
   readLinuxBootIdentity,
   readProcessStartIdentity,
 } from './process-identity.js';
@@ -59,6 +60,9 @@ const MIN_STALE_AGE_MS = 100;
 // conservative grace period so crash recovery cannot deadlock forever.
 const MIN_INVALID_HOLDER_STALE_AGE_MS = 1_000;
 const STALE_CLAIM_PREFIX = '.botmux-stale-claim-';
+export function isFileLockArtifactName(name: string, target: string): boolean {
+  return name === `${target}.lock` || name.startsWith(STALE_CLAIM_PREFIX);
+}
 const STALE_CLAIM_OWNER_SUFFIX = '.owner-';
 const STALE_CLAIM_OWNER_WIDTH = 12;
 const STALE_CLAIM_OWNER_CANDIDATE_SUFFIX = '.candidate-';
@@ -166,6 +170,11 @@ function validatedParentLockHolder(raw: unknown): Pick<LockHolder, 'parent'> {
 
 async function isHolderAlive(holder: LockHolder): Promise<boolean> {
   if (holder.parent && await isHolderAlive(holder.parent)) return true;
+  // A zombie has exited and released every userspace resource; its /proc birth
+  // record stays readable and equal until reaped, so the identity check below
+  // would otherwise call it alive and wedge stale-break until the parent reaps.
+  // The live parent delegation above still protects a child the parent owns.
+  if (isLinuxZombie(holder.pid)) return false;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;
@@ -183,6 +192,7 @@ async function isHolderAlive(holder: LockHolder): Promise<boolean> {
 
 function isHolderAliveSync(holder: LockHolder): boolean {
   if (holder.parent && isHolderAliveSync(holder.parent)) return true;
+  if (isLinuxZombie(holder.pid)) return false;
   if (holder.bootId) {
     const liveBoot = readLinuxBootIdentity();
     if (liveBoot === undefined) return true;

@@ -206,6 +206,22 @@ test(${JSON.stringify(label)}, async () => {
     expect(result.output).not.toContain('unrequested failure');
   });
 
+  it('uses recorded durations to split medium-weight files into separate real batches', async () => {
+    const dir = fixture({
+      'test/a.test.ts': passing,
+      'test/b.test.ts': passing,
+      'test/c.test.ts': passing,
+      'test/bun-shard-timings.json': JSON.stringify({
+        perFileOverhead: 0,
+        files: { 'test/a.test.ts': 6, 'test/b.test.ts': 6, 'test/c.test.ts': 6 },
+      }),
+    });
+    const result = await launch(dir, []).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain('3 batchable in 3 batch(es) of <=50, 0 isolated');
+    expect(result.output).toContain('3/3 files green');
+  });
+
   it('keeps completed-file timings after cancellation and leaves the report incomplete', async () => {
     const dir = fixture({
       'test/a.test.ts': passing,
@@ -233,11 +249,38 @@ test(${JSON.stringify(label)}, async () => {
   });
 
   it('checkpoints each completed retry before cancellation finishes a failed batch fallback', async () => {
+    // Bun does not execute explicit argv files in argv order: it enumerates the
+    // directory (getdents/readdir), whose order is ext4 dir_index hash order and
+    // varies with the filesystem seed. On a freshly formatted runner disk z can
+    // run FIRST inside the initial shared batch; the old "clean env => hang" gate
+    // then slept 30s in the batch itself and hit this deadline before any isolated
+    // retry existed (#5278, reproduced deterministically on such a disk). z thus
+    // tells its two lives apart with a marker in the fixture root: its first run
+    // is always the initial batch (write the marker, pass immediately), and the
+    // second run is the sorted a -> b -> z isolated retry (marker present plus a
+    // fresh clean process env => hang). a/b still make the batch red via shared
+    // env pollution: whichever runs second observes polluted-* and fails, while
+    // each alone sees a clean env in its own isolated retry.
     const dir = fixture({
       'test/helpers/state.ts': 'export const setValue = next => { process.env.BUN_BATCH_RETRY_FIXTURE = next; }; export const getValue = () => process.env.BUN_BATCH_RETRY_FIXTURE ?? "clean";',
       'test/a.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-a'); });`,
       'test/b.test.ts': `import { test, expect } from 'bun:test'; import { getValue, setValue } from './helpers/state'; test('passes alone and pollutes the next file', () => { expect(getValue()).toBe('clean'); setValue('polluted-b'); });`,
-      'test/z.test.ts': `import { test, expect } from 'bun:test'; import { getValue } from './helpers/state'; test('hangs only in its clean isolated retry', async () => { if (getValue() === 'clean') await new Promise(r => setTimeout(r, 30000)); expect(1).toBe(1); });`,
+      'test/z.test.ts': `import { test, expect } from 'bun:test';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getValue } from './helpers/state';
+// The first z run is always the shared initial batch (the selector only reads
+// source text and never executes this file); the run after the marker exists is
+// the one-file isolated retry after the batch failed.
+const marker = join(import.meta.dir, '..', 'z-batch-seen');
+test('hangs only in its clean isolated retry', async () => {
+  if (!existsSync(marker)) {
+    writeFileSync(marker, 'batch');
+    return;
+  }
+  if (getValue() === 'clean') await new Promise(r => setTimeout(r, 30000));
+  expect(1).toBe(1);
+});`,
     });
     const output = join(dir, 'bun-shard-1.json');
     const running = launch(dir, [`--timings-output=${output}`]);

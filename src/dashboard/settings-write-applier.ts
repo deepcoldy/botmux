@@ -16,6 +16,16 @@ import type {
   MaintenanceConfig,
 } from '../global-config.js';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { getLoadedConfigPath } from '../bot-registry.js';
+import { config } from '../config.js';
+import { resolveBotsConfigFile } from '../core/config-dir.js';
+import {
+  normalizeCompiledWikiConfig,
+  validateCompiledWikiHostRoot,
+  type CompiledWikiConfig,
+} from '../core/wiki/index.js';
+import { resolveDashboardCompiledWikiHostDenyRoots } from '../services/compiled-wiki-config-store.js';
 import {
   normalizeGroupNamePrefix,
   normalizeWorktreeRoot,
@@ -175,6 +185,8 @@ export interface ResolvedDashboardSettingsView {
   /** Machine-wide automatic continuation after transient provider failures;
    *  null = not configured (off). Bots override it field by field. */
   providerRecovery: ProviderRecoveryConfig | null;
+  /** Machine-wide Compiled Wiki L1 index defaults; null = not configured (off). */
+  compiledWiki: CompiledWikiConfig | null;
   /** 定时自动清理空闲会话。默认关闭。olderThanHours/intervalMinutes 反映当前
    *  生效值（含默认回退），供设置页回显。 */
   sessionCleanup: {
@@ -183,7 +195,7 @@ export interface ResolvedDashboardSettingsView {
     olderThanHours: SessionCleanupHours;
     intervalMinutes: number;
   };
-  /** Machine-wide multi-topic orchestration switch. Default ON. The nested
+  /** Machine-wide multi-topic orchestration switch. Default OFF. The nested
    *  task-tree card switch is default OFF and optional. */
   multiTopic: { enabled: boolean; taskTreeCard?: boolean };
   /** Machine-wide task-routing config; enabled defaults false. */
@@ -284,6 +296,13 @@ export interface SettingsWriteApplierDeps {
   installCodexNotifierHook?: () => void;
   /** locked_only currently depends on macOS IORegistry. */
   isCodexNotifierPlatformSupported?: () => boolean;
+  /** Optional host path context for validating `compiledWiki.root` deny boundaries. */
+  compiledWikiHostContext?: {
+    homeDir?: string;
+    dataDir?: string;
+    loadedBotsConfigPath?: string;
+    extraDenyRoots?: readonly string[];
+  };
 }
 
 /** Production deps wiring — call once per dashboard process. */
@@ -400,6 +419,8 @@ export type ApplySettingsWriteError =
   | 'invalid_executionConcurrency'
   | 'invalid_promptCache'
   | 'invalid_providerRecovery'
+  | 'invalid_compiledWiki'
+  | 'compiled_wiki_denied_root'
   | 'invalid_sessionCleanup'
   | 'invalid_sessionCleanup_enabled'
   | 'invalid_sessionCleanup_archiveCodex'
@@ -604,6 +625,41 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_sessionTmpIdleMaxDays' };
     }
     sessionTmpIdleMaxDaysPatch = obj.sessionTmpIdleMaxDays === 0 ? null : obj.sessionTmpIdleMaxDays;
+  }
+
+  let compiledWikiPatch: CompiledWikiConfig | null | undefined;
+  if ('compiledWiki' in obj) {
+    if (obj.compiledWiki === null) {
+      compiledWikiPatch = null;
+    } else {
+      const next = normalizeCompiledWikiConfig(obj.compiledWiki, { strictBounds: true });
+      if (!next) {
+        return { ok: false, error: 'invalid_compiledWiki' };
+      }
+      const hostCtx = deps.compiledWikiHostContext;
+      const homeDir = hostCtx?.homeDir ?? homedir();
+      const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
+        homeDir,
+        dataDir: hostCtx?.dataDir ?? config.session.dataDir,
+        loadedBotsConfigPath: hostCtx?.loadedBotsConfigPath ?? (getLoadedConfigPath() ?? resolveBotsConfigFile()),
+        protectedMcpCapabilities: deps.readGlobalConfig().protectedMcpCapabilities,
+        extraDenyRoots: hostCtx?.extraDenyRoots,
+      });
+      if (!extraDenyRoots) return { ok: false, error: 'invalid_compiledWiki' };
+      const hostCheck = validateCompiledWikiHostRoot(next.root, {
+        homeDir,
+        extraDenyRoots,
+      });
+      if (!hostCheck.ok) {
+        return {
+          ok: false,
+          error: hostCheck.reason === 'wiki_root_denied'
+            ? 'compiled_wiki_denied_root'
+            : 'invalid_compiledWiki',
+        };
+      }
+      compiledWikiPatch = next;
+    }
   }
 
   const patch: DashboardGlobalConfig = {};
@@ -1307,6 +1363,11 @@ export async function applySettingsWrite(
 
   if (sessionTmpIdleMaxDaysPatch !== undefined) {
     deps.mergeGlobalConfig({ sessionTmpIdleMaxDays: sessionTmpIdleMaxDaysPatch });
+    touched = true;
+  }
+
+  if (compiledWikiPatch !== undefined) {
+    deps.mergeGlobalConfig({ compiledWiki: compiledWikiPatch });
     touched = true;
   }
 

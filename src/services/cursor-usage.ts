@@ -1,6 +1,6 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { estimateCostCny, type ResolvedModelPricing } from './model-pricing.js';
+import { estimateCostUsd, type ResolvedModelPricing } from './model-pricing.js';
 import type { SessionContextUsage, SessionUsageSnapshot } from '../core/cost-calculator.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
 import { cursorUsageJournalPath, isCursorChatId, parseCursorTurnUsage, type CursorTurnUsage } from './cursor-usage-hook.js';
@@ -140,10 +140,10 @@ function readJournal(path: string | null, chatId: string, pricing?: ResolvedMode
     if (!latest) return snapshot;
     const tokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
       in: 0, out: 0, turns: turns.size, model: latest.model };
-    let costCny: number | null = 0;
+    let costUsd: number | null = pricing ? 0 : null;
     for (const value of turns.values()) {
-      const cost = estimateCostCny(value, pricing);
-      costCny = costCny !== null && cost !== null ? costCny + cost : null;
+      const cost = estimateCostUsd(value, pricing);
+      costUsd = costUsd !== null && cost !== null ? costUsd + cost : null;
       tokens.inputTokens += value.inputTokens; tokens.outputTokens += value.outputTokens;
       tokens.cacheReadTokens += value.cacheReadTokens; tokens.cacheCreateTokens += value.cacheCreateTokens;
     }
@@ -153,7 +153,11 @@ function readJournal(path: string | null, chatId: string, pricing?: ResolvedMode
     snapshot.tokens = tokens;
     snapshot.turnTokens = { in: latest.inputTokens + latest.cacheReadTokens + latest.cacheCreateTokens, out: latest.outputTokens };
     if (latest.model) snapshot.model = latest.model;
-    if (costCny !== null && Number.isFinite(costCny)) snapshot.costCny = costCny;
+    if (costUsd !== null && Number.isFinite(costUsd)) {
+      snapshot.costUsd = costUsd;
+      const costCny = costUsd * pricing!.usdCny;
+      if (Number.isFinite(costCny)) snapshot.costCny = costCny;
+    }
     return snapshot;
   } catch { return snapshot; }
   finally { if (fd !== undefined) closeSync(fd); }

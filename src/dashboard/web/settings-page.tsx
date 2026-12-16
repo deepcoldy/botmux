@@ -21,12 +21,19 @@ import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js'
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
+import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
@@ -144,6 +151,7 @@ interface DashboardSettings {
   executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
+  compiledWiki: CompiledWikiConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
   taskRouting: import('../../core/task-routing/model.js').TaskRoutingGlobalConfig & {
     enabled: boolean;
@@ -156,8 +164,11 @@ interface DashboardSettings {
     }>;
   };
   remoteAccess: boolean;
-  /** OAuth 回跳基址；'' = 未配置（退回 127.0.0.1 粘贴流程）。 */
+  /** 持久化的手填 OAuth 回跳基址；'' = 未手填。 */
   oauthRedirectBase: string;
+  /** 实际生效的 OAuth 回跳基址；null = 本机回环。 */
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   /** GitHub Release 下载代理（二进制自更新）；'' = 未配置（读 HTTPS_PROXY / HTTP_PROXY）。 */
   httpProxy: string;
   scheduleTimeZone: string;
@@ -380,7 +391,8 @@ export function parseSettings(s: any): DashboardSettings {
       ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
-    multiTopic: { enabled: s?.multiTopic?.enabled !== false, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
+    compiledWiki: normalizeCompiledWikiConfig(s?.compiledWiki) ?? null,
+    multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
       enabled: s?.taskRouting?.enabled === true,
@@ -388,6 +400,14 @@ export function parseSettings(s: any): DashboardSettings {
     },
     remoteAccess: s?.remoteAccess === true,
     oauthRedirectBase: typeof s?.oauthRedirectBase === 'string' ? s.oauthRedirectBase : '',
+    effectiveOAuthRedirectBase: typeof s?.effectiveOAuthRedirectBase === 'string' && s.effectiveOAuthRedirectBase
+      ? s.effectiveOAuthRedirectBase
+      : null,
+    oauthRedirectBaseSource: s?.oauthRedirectBaseSource === 'manual'
+      || s?.oauthRedirectBaseSource === 'platform_auto'
+      || s?.oauthRedirectBaseSource === 'loopback'
+      ? s.oauthRedirectBaseSource
+      : (typeof s?.oauthRedirectBase === 'string' && s.oauthRedirectBase.trim() ? 'manual' : 'loopback'),
     httpProxy: typeof s?.httpProxy === 'string' ? s.httpProxy : '',
     scheduleTimeZone: typeof s?.scheduleTimeZone === 'string' ? s.scheduleTimeZone : '',
     hostTimeZone: typeof s?.hostTimeZone === 'string' && s.hostTimeZone ? s.hostTimeZone : 'UTC',
@@ -1073,11 +1093,18 @@ export function SettingsBody(props: {
           ) : null}
           <OAuthRedirectBaseRow
             value={settings.oauthRedirectBase}
+            effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
+            oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
               { oauthRedirectBase: value },
-              s => ({ ...s, oauthRedirectBase: value }),
+              s => ({
+                ...s,
+                oauthRedirectBase: value,
+                effectiveOAuthRedirectBase: value || null,
+                oauthRedirectBaseSource: value ? 'manual' : 'loopback',
+              }),
             )}
           />
         </SettingsBlock>
@@ -1539,6 +1566,14 @@ export function SettingsBody(props: {
             value={settings.executionConcurrency}
             disabled={dis || savingKey === 'executionConcurrency'}
             onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-compiled-wiki" title={tr('settings.sectionCompiledWiki')}>
+          <p className="settings-help">{tr('settings.compiledWikiNote')}</p>
+          <CompiledWikiSettingsRow
+            value={settings.compiledWiki}
+            disabled={dis || savingKey === 'compiledWiki'}
+            onSave={next => props.onSave('compiledWiki', { compiledWiki: next }, s => ({ ...s, compiledWiki: next }))}
           />
         </SettingsBlock>
       </SettingsGroup>
@@ -2204,6 +2239,51 @@ export function TaskRoutingSettingsEditor(props: {
   );
 }
 
+// Move the decimal point of a decimal string by `places` (positive shifts right
+// = ×10^places, negative shifts left = ÷10^|places|). Done on the string so the
+// typed digits survive binary conversion: `92.3 / 100` lands on the neighboring
+// double 0.9229999999999999, and a fixed toPrecision cap would truncate genuine
+// precision such as 99.9999999999999 (rounded to 100).
+function shiftDecimalPoint(text: string, places: number): string {
+  const negative = text.startsWith('-');
+  const t = negative ? text.slice(1) : text;
+  const dot = t.indexOf('.');
+  const intPart = dot === -1 ? t : t.slice(0, dot);
+  const fracPart = dot === -1 ? '' : t.slice(dot + 1);
+  const digits = intPart + fracPart;
+  const dotAt = intPart.length + places;
+  let out: string;
+  if (dotAt <= 0) out = `0.${'0'.repeat(-dotAt)}${digits}`;
+  else if (dotAt >= digits.length) out = `${digits}${'0'.repeat(dotAt - digits.length)}`;
+  else out = `${digits.slice(0, dotAt)}.${digits.slice(dotAt)}`;
+  return (negative ? '-' : '') + out;
+}
+
+// Display a stored fraction as a percent. Start from the exact shortest decimal
+// of the double shifted to a percent (no multiplication artifact), then collapse
+// only provable binary noise: accept a 15-significant-digit rounding solely when
+// it moves the value by at most one ULP. A larger move is real precision the
+// user entered and is shown unchanged. Legacy saves can hold division noise
+// like 0.9229999999999999 for 92.3%; that is exactly one ULP from 92.3 and is
+// cleaned, while 0.999999999999999 (nine ULPs from 1) is preserved.
+const memFracToPct = (frac: number): number => {
+  const asString = String(frac);
+  const pct = /[eE]/.test(asString) ? frac * 100 : Number(shiftDecimalPoint(asString, 2));
+  const rounded = Number(pct.toPrecision(15));
+  const ulp = Number.EPSILON * 2 ** Math.floor(Math.log2(Math.abs(pct) || 1));
+  return Math.abs(rounded - pct) <= ulp ? rounded : pct;
+};
+
+// Save a typed percent as a fraction by shifting the decimal string, so no
+// precision is capped and no division artifact is introduced.
+const memPctToFrac = (draft: string): number => {
+  const trimmed = draft.trim();
+  // <input type="number"> sanitizes to fixed-point decimal; exponent notation
+  // is the only other form and is rare enough for the numeric fallback.
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return Number(trimmed) / 100;
+  return Number(shiftDecimalPoint(trimmed, -2));
+};
+
 export function HostOverloadAlertSettingsEditor(props: {
   value: DashboardSettings['hostOverloadAlert'];
   disabled: boolean;
@@ -2229,9 +2309,10 @@ export function HostOverloadAlertSettingsEditor(props: {
   // until a target is chosen; the editor is how you choose one.
   // Local draft for the threshold inputs so typing doesn't fire a save per keystroke.
   const [loadDraft, setLoadDraft] = useState(String(props.value.enterLoadRatio));
-  const [memDraft, setMemDraft] = useState(String(Math.round(props.value.enterMemUsedFrac * 100)));
+  const storedMemPct = memFracToPct(props.value.enterMemUsedFrac);
+  const [memDraft, setMemDraft] = useState(String(storedMemPct));
   useEffect(() => { setLoadDraft(String(props.value.enterLoadRatio)); }, [props.value.enterLoadRatio]);
-  useEffect(() => { setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100))); }, [props.value.enterMemUsedFrac]);
+  useEffect(() => { setMemDraft(String(storedMemPct)); }, [storedMemPct]);
 
   const commitLoad = () => {
     const n = Number(loadDraft);
@@ -2240,9 +2321,11 @@ export function HostOverloadAlertSettingsEditor(props: {
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    const frac = pct / 100;
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && frac !== props.value.enterMemUsedFrac) void props.onSave({ enterMemUsedFrac: frac });
-    else setMemDraft(String(Math.round(props.value.enterMemUsedFrac * 100)));
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
+    } else {
+      setMemDraft(String(storedMemPct));
+    }
   };
 
   return (
@@ -2286,7 +2369,7 @@ export function HostOverloadAlertSettingsEditor(props: {
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.hostOverloadAlertEnterMemHelp')}>{tr('settings.hostOverloadAlertEnterMem')}</FieldTitle>
             <input
-              type="number" min={1} max={100} step={1} className="settings-text-input"
+              type="number" min={1} max={100} step="any" className="settings-text-input"
               value={memDraft} disabled={controlsDisabled}
               onChange={e => setMemDraft(e.currentTarget.value)}
               onBlur={commitMem}
@@ -2350,7 +2433,7 @@ function ToggleRow(props: Omit<ComponentProps<typeof BaseToggleRow>, 'TitleCompo
 
 const GROUP_NAME_PREFIX_INPUT_MAX_LENGTH = 32;
 
-/** 定时自动清理空闲会话：开关 + 空闲阈值（自动清理仅 24H/72H/7d；手动清理另有 1H 与全部）+ 检查频率。 */
+/** 定时自动清理空闲会话：开关 + 空闲阈值（自动清理仅 24H/72H/7d/14d/30d；手动清理另有 1H 与全部）+ 检查频率。 */
 function SessionCleanupRow(props: {
   value: { archiveCodex?: boolean; enabled: boolean; olderThanHours: IdleCleanupHours; intervalMinutes: number };
   disabled: boolean;
@@ -2564,6 +2647,141 @@ export function WorktreeRootRow(props: {
         >
           {tr('settings.worktreeRootSave')}
         </button>
+      </div>
+    </div>
+  );
+}
+
+export function CompiledWikiSettingsRow(props: {
+  value: CompiledWikiConfig | null;
+  disabled: boolean;
+  onSave(value: CompiledWikiConfig | null): Promise<void> | void;
+}) {
+  const tr = useT();
+  const savedRoot = props.value?.root ?? '';
+  const savedMaxLines = props.value?.maxIndexLines != null ? String(props.value.maxIndexLines) : '';
+  const savedMaxBytes = props.value?.maxIndexBytes != null ? String(props.value.maxIndexBytes) : '';
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+    setLocalError(null);
+  }, [savedRoot, savedMaxLines, savedMaxBytes]);
+
+  const submit = () => {
+    if (props.disabled) return;
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedBytes = n;
+    }
+    const next: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(next, { strictBounds: true })) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    setLocalError(null);
+    void props.onSave(next);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiRootHelp')}>{tr('settings.compiledWikiRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.root"
+          type="text"
+          value={root}
+          placeholder={tr('settings.compiledWikiRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => { setRoot(event.currentTarget.value); setLocalError(null); }}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxLinesHelp')}>{tr('settings.compiledWikiMaxLines')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexLines"
+          type="number"
+          min={1}
+          max={WIKI_L1_HARD_MAX_LINES}
+          step={1}
+          value={maxLines}
+          placeholder={String(WIKI_L1_HARD_MAX_LINES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxLines(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxBytesHelp')}>{tr('settings.compiledWikiMaxBytes')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexBytes"
+          type="number"
+          min={1024}
+          max={WIKI_L1_HARD_MAX_BYTES}
+          step={1}
+          value={maxBytes}
+          placeholder={String(WIKI_L1_HARD_MAX_BYTES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxBytes(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-compiled-wiki-hint>
+        {props.value
+          ? tr('settings.compiledWikiCurrent', { path: props.value.root })
+          : tr('settings.compiledWikiDisabled')}
+      </p>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          data-action="compiled-wiki-save"
+          disabled={props.disabled || !root.trim()}
+          onClick={submit}
+        >
+          {tr('settings.compiledWikiSave')}
+        </button>
+        {props.value ? (
+          <button
+            type="button"
+            data-action="compiled-wiki-clear"
+            disabled={props.disabled}
+            onClick={() => { setLocalError(null); void props.onSave(null); }}
+          >
+            {tr('settings.compiledWikiClear')}
+          </button>
+        ) : null}
+        {localError ? <small className="is-error" data-compiled-wiki-error>{`✗ ${localError}`}</small> : null}
       </div>
     </div>
   );
@@ -2815,26 +3033,34 @@ export function isValidOAuthRedirectBase(raw: string): boolean {
   }
 }
 
-/** OAuth 回跳基址：配了之后授权链接回跳 `<base>/oauth/callback`，Dashboard 自动收下，
- *  用户不用再复制粘贴回调 URL。留空 = 退回 127.0.0.1 粘贴流程。 */
+/** OAuth 回跳基址：手工值与平台自动派生值分开展示，清除时显式选择本机回环。 */
 export function OAuthRedirectBaseRow(props: {
   value: string;
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
   const tr = useT();
-  const [draft, setDraft] = useState(props.value);
-  useEffect(() => setDraft(props.value), [props.value]);
+  const automatic = props.oauthRedirectBaseSource === 'platform_auto';
+  const displayedValue = automatic ? (props.effectiveOAuthRedirectBase ?? '') : props.value;
+  const [draft, setDraft] = useState(displayedValue);
+  useEffect(() => setDraft(displayedValue), [props.value, props.effectiveOAuthRedirectBase, props.oauthRedirectBaseSource]);
 
   // 与服务端同款归一：削尾斜杠。这样「保存的」和「看到的」是同一个串，也不会因为
   // 多一条斜杠让保存按钮永远亮着（服务端存的是削过的）。
   const trimmed = draft.trim().replace(/\/+$/, '');
-  // 空串是合法输入（=清除配置），只有「填了但不是 http(s) origin」才拦。
+  // 空串是合法输入（=明确选择本机回环），只有「填了但不是 http(s) origin」才拦。
   const valid = trimmed === '' || isValidOAuthRedirectBase(trimmed);
-  const dirty = trimmed !== props.value.trim().replace(/\/+$/, '');
+  // 自动地址只是展示值，不是待保存的手填值；编辑后才允许保存为 manual。
+  const dirty = trimmed !== displayedValue.trim().replace(/\/+$/, '');
   const submit = () => {
     if (props.disabled || !dirty || !valid) return;
     void props.onSave(trimmed);
+  };
+  const useLoopback = () => {
+    if (props.disabled) return;
+    void props.onSave('');
   };
 
   return (
@@ -2853,11 +3079,13 @@ export function OAuthRedirectBaseRow(props: {
         />
       </div>
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
-        {trimmed === ''
-          ? tr('settings.oauthRedirectBaseUnset')
-          : valid
-            ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
-            : tr('settings.oauthRedirectBaseInvalid')}
+        {automatic && !dirty && trimmed
+          ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
+          : trimmed === ''
+            ? tr('settings.oauthRedirectBaseLoopback')
+            : valid
+              ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
+              : tr('settings.oauthRedirectBaseInvalid')}
       </p>
       <div className="actions">
         <button
@@ -2868,6 +3096,16 @@ export function OAuthRedirectBaseRow(props: {
         >
           {tr('settings.oauthRedirectBaseUseCurrent')}
         </button>
+        {automatic ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-base-use-loopback"
+            disabled={props.disabled}
+            onClick={useLoopback}
+          >
+            {tr('settings.oauthRedirectBaseUseLoopback')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"

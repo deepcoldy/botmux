@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,6 +19,7 @@ import {
   listSnapshots,
   replaceState,
   invalidateCustomizationCache,
+  customizationsRoot,
   MAX_SKILL_BODY_BYTES,
 } from '../src/services/customization-store.js';
 import {
@@ -196,6 +197,39 @@ describe('history / rollback (non-destructive)', () => {
     expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('keep-me');
     expect(readSkillOverrideBody(BUILTIN_SKILLS[0].name)).toBe('skill-body');
   });
+
+  it('restores skill bodies when rolling back to the oldest snapshot of a full history', () => {
+    const name = BUILTIN_SKILLS[0].name;
+    setSkillOverrideBody(name, 'body-A');
+    setSkillOverrideBody(name, 'body-B');
+    const holdsA = listSnapshots()[0];
+    for (let i = 0; i < 100 && listSnapshots().at(-1)?.id !== holdsA.id; i++) {
+      setPromptOverride('zh', 'ai.routing.intro', `fill-${i}`);
+    }
+    expect(listSnapshots().at(-1)?.id).toBe(holdsA.id);
+
+    rollbackToSnapshot(holdsA.id);
+    invalidateCustomizationCache();
+    expect(readCustomizationState().builtinSkills?.[name]?.body).toBeDefined();
+    expect(readSkillOverrideBody(name)).toBe('body-A');
+  });
+
+  it('clears a leftover skills.rollback staging dir before staging the target', () => {
+    const name = BUILTIN_SKILLS[0].name;
+    setSkillOverrideBody(name, 'target-body');
+    setSkillOverrideBody(name, 'current-body'); // its pre-write snapshot holds target-body
+    const target = listSnapshots()[0];
+    const root = customizationsRoot();
+    const staged = join(root, 'skills.rollback');
+    mkdirSync(join(staged, 'junk'), { recursive: true });
+    writeFileSync(join(staged, 'junk', 'leftover.txt'), 'junk');
+
+    rollbackToSnapshot(target.id);
+    invalidateCustomizationCache();
+    expect(readSkillOverrideBody(name)).toBe('target-body');
+    expect(existsSync(staged)).toBe(false);
+    expect(existsSync(join(root, 'skills', 'junk', 'leftover.txt'))).toBe(false);
+  });
 });
 
 describe('replaceState (bundle import)', () => {
@@ -214,5 +248,19 @@ describe('replaceState (bundle import)', () => {
     expect(readCustomizationState().promptOverrides?.en?.['ai.routing.intro']).toBe('imported');
     expect(readSkillOverrideBody(name)).toBe('imported-skill-body');
     expect(effectiveBuiltinSkillContent(name, 'SHIPPED')).toBe('imported-skill-body');
+  });
+
+  it('keeps the master switch as it was', () => {
+    const next = { schemaVersion: 1 as const, promptOverrides: { zh: { 'ai.routing.intro': 'imported' } } };
+    setCustomizationEnabled(false);
+    replaceState(next, {}, 'import bundle');
+    invalidateCustomizationCache();
+    expect(customizationEnabled()).toBe(false);
+    expect(readCustomizationState().promptOverrides?.zh?.['ai.routing.intro']).toBe('imported');
+
+    setCustomizationEnabled(true);
+    replaceState(next, {}, 'import bundle');
+    invalidateCustomizationCache();
+    expect(customizationEnabled()).toBe(true);
   });
 });

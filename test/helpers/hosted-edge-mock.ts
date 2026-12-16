@@ -80,6 +80,14 @@ export interface MockStackControls {
   uploadFaults: UploadFault[];
   /** Optional application-info scope payload for setup/daemon self-checks. */
   applicationScopes?: Array<string | { scope: string; token_types?: string[] }>;
+  /** Script one OAuth response without involving the mock Feishu upstream. */
+  oauthResponder?: (operation: string, body: Record<string, unknown>) => {
+    status?: number;
+    headers?: Record<string, string>;
+    body: unknown;
+  };
+  /** Optional message read fixtures for real CLI history/quoted proxy tests. */
+  messageItems?: Array<Record<string, unknown>>;
 }
 
 export interface MockStack {
@@ -288,6 +296,23 @@ export async function startMockStack(): Promise<MockStack> {
         rec.bodyText = bodyText;
         res.writeHead(fault.status, { 'content-type': 'application/json; charset=utf-8', ...(fault.headers ?? {}) });
         res.end(bodyText);
+        return;
+      }
+
+      // Optional message.read fixtures. Kept opt-in so existing unknown-route
+      // probes retain their original 404 behaviour.
+      if (stack.controls.messageItems && req.method === 'GET' && url.pathname === '/open-apis/im/v1/messages') {
+        sendJson(res, 200, {
+          code: 0, msg: 'success',
+          data: { items: stack.controls.messageItems, has_more: false },
+        });
+        return;
+      }
+      const messageDetailMatch = /^\/open-apis\/im\/v1\/messages\/([^/]+)$/.exec(url.pathname);
+      if (stack.controls.messageItems && req.method === 'GET' && messageDetailMatch) {
+        const messageId = decodeURIComponent(messageDetailMatch[1]!);
+        const items = stack.controls.messageItems.filter(item => item.message_id === messageId);
+        sendJson(res, 200, { code: 0, msg: 'success', data: { items, has_more: false } });
         return;
       }
 
@@ -522,10 +547,11 @@ export async function startMockStack(): Promise<MockStack> {
   // 这次换票已由 upstream handler 记入 stack.tokenExchanges（body 含平台专属 secret canary）。
 
   // ---------- mock Hosted Edge 平台代理 ----------
-  const edgeServer = http.createServer((req, res) => {
+  const edgeServer = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const proxyMatch = /^\/v1\/machine\/hosted-bots\/([^/]+)\/lark-proxy(\/.*)?$/.exec(url.pathname);
-    if (!proxyMatch) {
+    const oauthMatch = /^\/v1\/machine\/hosted-bots\/([^/]+)\/lark-oauth\/([^/]+)$/.exec(url.pathname);
+    if (!proxyMatch && !oauthMatch) {
       stack.requests.push({
         id: ++requestSeq, role: 'machine->edge', method: req.method ?? 'GET', url: req.url ?? '/',
         path: url.pathname, headers: req.headers, at: Date.now(),
@@ -533,8 +559,8 @@ export async function startMockStack(): Promise<MockStack> {
       sendJson(res, 404, { error: 'unknown_edge_route' });
       return;
     }
-    const appId = decodeURIComponent(proxyMatch[1]);
-    const upstreamPath = proxyMatch[2] || '/';
+    const appId = decodeURIComponent((proxyMatch ?? oauthMatch)![1]);
+    const upstreamPath = proxyMatch?.[2] || '/';
 
     const machineRecord: RecordedRequest = {
       id: ++requestSeq, role: 'machine->edge', method: req.method ?? 'GET', url: req.url ?? '/',
@@ -559,6 +585,45 @@ export async function startMockStack(): Promise<MockStack> {
       || typeof req.headers['x-botmux-request-id'] !== 'string'
     ) {
       sendJson(res, 400, { error: 'hosted_auth_failed', reason: 'bad_hosted_headers' });
+      return;
+    }
+
+    if (oauthMatch) {
+      const operation = oauthMatch[2];
+      const raw = await readBody(req, 64 * 1024);
+      machineRecord.bodyText = raw.toString('utf8');
+      machineRecord.bodyBytes = raw.length;
+      let body: Record<string, unknown>;
+      try { body = JSON.parse(machineRecord.bodyText) as Record<string, unknown>; }
+      catch {
+        sendJson(res, 400, { error: 'invalid_request' });
+        return;
+      }
+      if (req.method !== 'POST' || url.search || !String(req.headers['content-type'] ?? '').startsWith('application/json')) {
+        sendJson(res, 400, { error: 'invalid_request' });
+        return;
+      }
+      const scripted = stack.controls.oauthResponder?.(operation, body);
+      if (scripted) {
+        sendJson(res, scripted.status ?? 200, scripted.body, scripted.headers);
+        return;
+      }
+      if (operation === 'device-begin') {
+        sendJson(res, 200, {
+          device_code: 'hosted-device-code', verification_uri_complete: 'https://accounts.example.test/device?code=hosted',
+          expires_in: 300, interval: 1,
+        });
+      } else if (operation === 'h5-exchange') {
+        sendJson(res, 200, { openId: 'ou_hosted_h5', unionId: 'on_hosted_h5' });
+      } else if (operation === 'exchange' || operation === 'refresh' || operation === 'device-poll') {
+        sendJson(res, 200, {
+          access_token: `hosted-${operation}-access`, refresh_token: `hosted-${operation}-refresh`,
+          token_type: 'Bearer', expires_in: 3600, refresh_token_expires_in: 7200,
+          scope: 'im:message:readonly offline_access',
+        });
+      } else {
+        sendJson(res, 404, { error: 'unknown_oauth_operation' });
+      }
       return;
     }
 

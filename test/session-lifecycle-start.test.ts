@@ -12,6 +12,7 @@ import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js
 import { WorkerOwnerDiagnostics } from '../src/core/worker-owner-diagnostic.js';
 import { acceptSessionGroupTitle } from '../src/services/session-group-title.js';
 import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
+import { agentPushRequests } from '../src/dashboard/agent-profiles-model.js';
 const sharedOpenMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/core/shared-thread-opening.js', () => ({
   SharedThreadClient: class {
@@ -133,7 +134,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
     config: {
@@ -459,6 +460,64 @@ describe('new topics on the existing shared server', () => {
     return ds;
   }
 
+  it.each(['app_test', 'app_other'])('resolves a reused Agent execution profile before thread creation for %s', async appId => {
+    const ds = setup();
+    ds.larkAppId = appId;
+    ds.session.larkAppId = appId;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const push = agentPushRequests({ exec: {
+      cliId: 'codex', model: 'gpt-5.4', reasoningEffort: 'medium', configDir: '',
+    } }, appId).find(request => request.section === 'exec')!;
+    // Agent templates use the existing Bot /agent API; its materialized values
+    // must reach the same launch resolver as manually configured Bot defaults.
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      larkAppId: appId, wrapperCli: undefined, ...push.body,
+    }));
+    expect(ds.session.model).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (_method: string, _params: unknown) => ({
+      thread: { id: 'agent-default-thread', name: 'Existing name' },
+    }));
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.4',
+      config: { model_reasoning_effort: 'medium' },
+    });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+    });
+  });
+
+  it('passes effective group effort and a one-turn model override before worker launch', async () => {
+    const ds = setup();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      wrapperCli: undefined, model: 'gpt-5.4', reasoningEffort: undefined,
+    }));
+    ds.session.groupDefaultModels = { codex: { model: 'gpt-5.4', reasoningEffort: 'high' } };
+    ds.spawnModelOverride = 'gpt-5.3-codex';
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      if (method === 'thread/start') expect(forkMock).not.toHaveBeenCalled();
+      return { thread: { id: 'resolved-default-thread', name: 'Existing name' } };
+    });
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.3-codex',
+      config: { model_reasoning_effort: 'high' },
+    });
+  });
+
   function replacementAfterClose(oldDs: DaemonSession): DaemonSession {
     const replacement = {
       ...oldDs,
@@ -559,6 +618,93 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initConfig).toMatchObject({ cliSessionId: 'native-test',
       existingAppServerEndpoint: 'unix:///tmp/shared-test.sock', resume: true, prompt: 'first' });
   });
+
+  it.each(['top-level', 'nested-authority'] as const)(
+    'accepts enqueue-time-only drift with %s key reordering while keeping the durable timestamp',
+    async order => {
+    const ds = setup();
+    const t0 = 1_700_000_001_000;
+    const t1 = t0 + 10_000;
+    const caller = { requestUserOpenId: 'ou_opening', requestLarkAppId: 'app_test', senderType: 'user' as const };
+    const controller = { requestUserOpenId: 'ou_controller', requestLarkAppId: 'app_test', senderType: 'user' as const };
+    let release!: () => void;
+    sharedOpenMock.mockImplementation(() => new Promise<void>(resolve => {
+      release = () => {
+        ds.session.cliSessionId = 'native-test';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        resolve();
+      };
+    }));
+    const first: any = {
+      content: 'first', codexAppSteerable: true,
+      trustedCaller: caller, trustedController: controller, enqueuedAt: t0,
+    };
+    forkWorker(ds, first, 'first-turn');
+    expect(ds.session.queuedActivationInput).toMatchObject({ content: 'first', enqueuedAt: t0 });
+
+    // Rebuild identical values with a new timestamp and different top-level or
+    // nested-authority key insertion order. Neither is semantic drift.
+    const retry: any = order === 'top-level'
+      ? {
+          trustedController: { ...controller }, enqueuedAt: t1,
+          trustedCaller: { ...caller }, content: 'first', codexAppSteerable: true,
+        }
+      : {
+          content: 'first', codexAppSteerable: true,
+          trustedCaller: {
+            senderType: 'user', requestLarkAppId: 'app_test', requestUserOpenId: 'ou_opening',
+          },
+          trustedController: { ...controller }, enqueuedAt: t1,
+        };
+    expect(() => forkWorker(ds, retry, 'first-turn')).not.toThrow();
+    await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+    expect(ds.session.queuedActivationInput).toMatchObject({
+      content: 'first', enqueuedAt: t0, trustedCaller: caller, trustedController: controller,
+      codexAppSteerable: true,
+    });
+
+    release();
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({ prompt: 'first', enqueuedAt: t0 });
+    await new Promise(resolve => setImmediate(resolve));
+  });
+
+  it.each(['content', 'trustedCaller', 'trustedController', 'codexAppSteerable'] as const)(
+    'rejects shared-opening %s drift even when the enqueue timestamp also differs', async field => {
+      const ds = setup();
+      const t0 = 1_700_000_001_000;
+      const payload = (): any => ({
+        content: 'first',
+        codexAppSteerable: true,
+        trustedCaller: { requestUserOpenId: 'ou_opening', requestLarkAppId: 'app_test', senderType: 'user' },
+        trustedController: { requestUserOpenId: 'ou_controller', requestLarkAppId: 'app_test', senderType: 'user' },
+        enqueuedAt: t0,
+      });
+      sharedOpenMock.mockImplementation(async () => {
+        ds.session.cliSessionId = 'native-test';
+        ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
+        return 'native-test';
+      });
+      const first = payload();
+      forkWorker(ds, first, 'first-turn');
+      const retry = payload();
+      retry.enqueuedAt = t0 + 10_000;
+      if (field === 'content') retry.content = 'changed';
+      if (field === 'trustedCaller') retry.trustedCaller.requestUserOpenId = 'ou_changed';
+      if (field === 'trustedController') retry.trustedController.requestUserOpenId = 'ou_changed';
+      if (field === 'codexAppSteerable') delete retry.codexAppSteerable;
+
+      expect(() => forkWorker(ds, retry, 'first-turn')).toThrow('Shared opening turn payload changed');
+      expect(ds.session.queuedActivationInput).toMatchObject({
+        content: 'first', enqueuedAt: t0,
+        trustedCaller: first.trustedCaller, trustedController: first.trustedController,
+        codexAppSteerable: true,
+      });
+      // Let the first single-flight opener settle before the next fixture starts.
+      await vi.waitFor(() => expect(sharedOpenMock).toHaveBeenCalledOnce());
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  );
 
   it('preserves the opening input when remote creation fails', async () => {
     const ds = setup();
@@ -8117,6 +8263,45 @@ describe('Codex App clean-input feature gate', () => {
     }));
   });
 
+  it('derives Qoder images from attachments before staging an attachments-only retry into the activation tail', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'qodercli' }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true, hasHistory: true });
+    Object.assign(ds.session, {
+      cliId: 'qodercli',
+      queuedActivationPending: true,
+      queuedActivationToken: 'opening-token-qoder',
+      queuedActivationInput: { content: 'OPENING_Q' },
+      queuedActivationTurnId: 'turn-opening-q',
+    });
+    const image = { type: 'image' as const, path: '/tmp/attach-only.png', name: 'attach-only.png', resourceKey: 'k' };
+
+    // An attachments-only retry (the shape retry_last_task//retry now send)
+    // must derive localImages at staging time so the durable tail keeps them.
+    expect(sendWorkerInput(ds, {
+      content: 'attachments only',
+      attachments: [image],
+    }, 'turn-qoder-tail')).toBe(true);
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.[0]?.cliInput.localImages).toEqual(['/tmp/attach-only.png']);
+
+    // Promote after the opening ACK: the promoted worker IPC must carry the path.
+    Object.assign(ds.session, {
+      queuedActivationPending: undefined,
+      queuedActivationToken: undefined,
+      queuedActivationInput: undefined,
+      queuedActivationTurnId: undefined,
+      queuedActivationDispatchAttempt: undefined,
+      queuedActivationResume: undefined,
+    });
+    expect(promoteQueuedActivationTail(ds)).toBe(true);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'message',
+      turnId: 'turn-qoder-tail',
+      localImages: ['/tmp/attach-only.png'],
+    }));
+  });
+
   it('retries the exact pre-init activation sidecar after the live gate flips off', () => {
     let cleanInputEnabled = true;
     vi.mocked(getBot).mockImplementation(() => defaultBot({
@@ -8938,6 +9123,20 @@ describe('bot→bot queue marker', () => {
     expect(worker.send).toHaveBeenLastCalledWith(expect.objectContaining({
       turnId: 'om_bot', queueAfterActiveTurn: true, foreignBotInput: true,
     }));
+  });
+
+  it('preserves both bot queue provenance and the bounded source identity for followed replies', () => {
+    const { ds, worker } = claudeSession();
+    const taskContinuation = {
+      appId: 'app_test', openId: 'owner', sourceSessionId: ds.session.sessionId, sourceTurnId: 'om_source',
+    };
+    expect(sendWorkerInput(ds, 'result', 'om_reply', {
+      trustedCaller: { ...peerBot, taskContinuation }, foreignBotSender: true,
+    })).toBe(true);
+    expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({
+      turnId: 'om_reply', queueAfterActiveTurn: true, foreignBotInput: true,
+      trustedCaller: { senderType: 'bot', taskContinuation },
+    });
   });
 
   it('keeps a workflow main-topic handoff on its own serial rule', () => {
@@ -11571,6 +11770,43 @@ describe('worker startup failure delivery', () => {
       expect(ds.initConfig?.cliSessionId).toBe('original-cli-session');
     }
     expect(ds.adoptedFrom).toEqual(adopted);
+  });
+
+  it('retries managed B before ready instead of returning to retained adopt A', async () => {
+    vi.useFakeTimers();
+    const adoptedFrom = {
+      source: 'tmux' as const, tmuxTarget: 'original:0.0', originalCliPid: 4242,
+      sessionId: 'native-a', cliId: 'codex' as const, cwd: REPO,
+    };
+    const ds = makeDs({ adoptedFrom, hasHistory: true });
+    ds.session.adoptedFrom = adoptedFrom;
+    ds.session.cliId = 'codex';
+    ds.session.cliSessionId = 'native-b';
+    ds.session.projectImportSource = 'resume_import';
+    ds.session.pendingSharedResumeImport = 'native-b';
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: REPO, cliSessionId: 'native-a', adoptedFrom, title: 'A', hasHistory: true,
+    };
+
+    forkWorker(ds, '', true);
+    const first = ds.worker as any;
+    const firstInit = first.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(firstInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(firstInit.adoptMode).not.toBe(true);
+    expect(ds.adoptedFrom).toBeUndefined();
+    first.emit('message', { type: 'error', message: 'spawnSync tmux ETIMEDOUT' });
+    await vi.advanceTimersByTimeAsync(0);
+    first.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const replacement = ds.worker as any;
+    expect(replacement).not.toBe(first);
+    const retryInit = replacement.send.mock.calls.map(([msg]: any[]) => msg).find((msg: any) => msg.type === 'init');
+    expect(retryInit).toMatchObject({ cliSessionId: 'native-b', resume: true });
+    expect(retryInit.adoptMode).not.toBe(true);
+    expect(retryInit.adoptTmuxTarget).toBeUndefined();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(ds.session.adoptedFrom).toBeUndefined();
   });
 
   it('keeps an adopted startup retry bounded without launching a managed CLI', async () => {
@@ -14229,12 +14465,12 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.some(call => String(call[1]).includes('LATE_PROGRESS'))).toBe(false);
   });
 
-  it('delivers Antigravity background text without followUpReply and retries through a superseded terminal', async () => {
+  it('delivers Antigravity background text without followUpReply in zero-prompt mode and retries through a superseded terminal', async () => {
     vi.useFakeTimers();
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', followUpReply: false }));
     const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply')
       .mockRejectedValueOnce(new Error('lark transient failure'));
-    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const { ds, worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
     worker.emit('message', { ...reply('om_bg', 'Completed report'), progress: true, backgroundProgress: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(sessionReply).toHaveBeenCalledTimes(1);
@@ -14245,6 +14481,47 @@ describe('folded-turn reply relay', () => {
     expect(sessionReply.mock.calls.map(call => (call[5] as { uuid: string }).uuid)[1])
       .toBe((sessionReply.mock.calls[0][5] as { uuid: string }).uuid);
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered', turnId: 'om_bg' }));
+  });
+
+  it('skips a speculative Antigravity background preview in explicit send mode when followUpReply is off and releases the worker wait', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    worker.emit('message', { ...reply('om_bg_send_off', 'Waiting for build (task-193) to finish.'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_send_off',
+    }));
+  });
+
+  it('delivers an Antigravity preserved final after a pre-intent speculative skip following a live policy flip', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'antigravity', replyDelivery: 'send', followUpReply: false }));
+    const sessionReply = vi.fn(async (..._args: unknown[]) => 'om_reply');
+    const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+    const preview = {
+      ...reply('om_bg_preserved', '完整结论：唤醒前的实质正文不能丢。', 'text', 'preserved-uuid'),
+      progress: true,
+      backgroundProgress: true,
+    } as const;
+    worker.emit('message', preview);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_skipped',
+      turnId: 'om_bg_preserved',
+    }));
+
+    worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'absorbed_reply_delivered',
+      turnId: 'om_bg_preserved',
+    }));
   });
 
   it('delivers the entire long background report as a file and acknowledges only after the file succeeds', async () => {
@@ -14259,7 +14536,7 @@ describe('folded-turn reply relay', () => {
         return 'om_reply';
       });
       let fileFailed = false;
-      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity' } }, sessionReply);
+      const { worker } = forkWithReply({ session: { ...makeDs().session, cliId: 'antigravity', promptInjection: 'none' } }, sessionReply);
       const report = `${'完整报告😀'.repeat(2000)}TAIL_OF_FULL_REPORT`;
       worker.emit('message', { ...reply('om_long_bg', report), progress: true, backgroundProgress: true });
       await vi.advanceTimersByTimeAsync(0);

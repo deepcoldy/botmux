@@ -7,7 +7,8 @@
  */
 
 import { parseAskQuestions } from './ask-questions.js';
-import type { AskOption } from './ask-types.js';
+import type { AskCardTemplate, AskOption } from './ask-types.js';
+import { ASK_CARD_TEMPLATES, ASK_TITLE_MAX_CHARS, MAX_ASK_BODY_MARKDOWN_BYTES, isAskCardTemplate } from './ask-types.js';
 
 export class AskArgsError extends Error {
   constructor(
@@ -19,7 +20,13 @@ export class AskArgsError extends Error {
       | 'options_duplicate_key'
       | 'timeout_out_of_range'
       | 'timeout_not_number'
-      | 'mention_not_open_id',
+      | 'mention_not_open_id'
+      | 'answerer_label_invalid'
+      | 'title_invalid'
+      | 'template_invalid'
+      | 'body_invalid'
+      | 'layout_invalid'
+      | 'timeout_default_invalid',
     message: string,
   ) {
     super(message);
@@ -189,12 +196,121 @@ export function findMissingAskEnv(
   return null;
 }
 
-/** Shared with the daemon validator so file input cannot silently lose defaults. */
+export const ASK_ANSWERER_LABEL_MAX_CHARS = 64;
+
+function cleanAskLine(raw: string): string {
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Sanitize and bound a human-readable responder display label for toast copy.
+ *  Replaces CR/LF/TAB with space, strips ASCII/C1 control characters and
+ *  Unicode bidi overrides, collapses whitespace, trims, and caps to 64 code points. */
+export function sanitizeAskAnswererLabel(raw: string): string | undefined {
+  const cleaned = cleanAskLine(raw);
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length <= ASK_ANSWERER_LABEL_MAX_CHARS
+    ? cleaned
+    : chars.slice(0, ASK_ANSWERER_LABEL_MAX_CHARS).join('').trim();
+}
+
+/** Parse `--answerer-label <text>` → sanitized bounded display label. */
+export function parseAskAnswererLabel(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const sanitized = sanitizeAskAnswererLabel(raw);
+  if (!sanitized) {
+    throw new AskArgsError('answerer_label_invalid', '--answerer-label 不能为空或仅包含控制字符');
+  }
+  return sanitized;
+}
+
+/** Shared with the daemon validator so file input preserves omitted defaults without coercing to []. */
 export function parseAskQuestionsFile(raw: string) {
   let input: unknown;
   try { input = JSON.parse(raw); }
   catch { throw new AskArgsError('questions_invalid', '--questions-file 必须是有效 JSON 问题数组'); }
   const questions = parseAskQuestions(input);
   if (typeof questions === 'string') throw new AskArgsError('questions_invalid', `--questions-file: ${questions}`);
-  return questions.map(q => q.input || q.inputMode === 'text' ? q : ({ ...q, defaultSelectedKeys: q.defaultSelectedKeys ?? [] }));
+  return questions;
+}
+
+/** Sanitize a card title: one line of plain text (same cleaning as the answerer label,
+ *  without its length cap). Returns undefined when nothing printable is left. */
+export function sanitizeAskTitle(raw: string): string | undefined {
+  return cleanAskLine(raw) || undefined;
+}
+
+/** Parse `--title <text>` → sanitized title of at most 60 code points. */
+export function parseAskTitle(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const title = sanitizeAskTitle(raw);
+  if (!title) throw new AskArgsError('title_invalid', '--title 不能为空或仅包含控制字符');
+  if ([...title].length > ASK_TITLE_MAX_CHARS) {
+    throw new AskArgsError('title_invalid', `--title 最多 ${ASK_TITLE_MAX_CHARS} 字，收到 ${[...title].length}`);
+  }
+  return title;
+}
+
+/** Parse `--template <color>` against the Feishu header colour list. */
+export function parseAskTemplate(raw: string | undefined): AskCardTemplate | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!isAskCardTemplate(value)) {
+    throw new AskArgsError('template_invalid', `--template 只接受 ${ASK_CARD_TEMPLATES.join('/')}，收到 "${raw}"`);
+  }
+  return value;
+}
+
+/** Remove every `<at …>` mention (and its closing tag) from caller Markdown: only `--mention`
+ *  may notify anyone, so a body file can never @ a person or the whole group by accident. */
+export function stripAskBodyMentions(markdown: string): string {
+  // Repeat until stable: removing an inner tag can splice the outer text into a
+  // new one (`<a<at>t id=all>` → `<at id=all>`), so a single pass is bypassable.
+  let prev: string;
+  let out = markdown;
+  do {
+    prev = out;
+    out = out.replace(/<at\b[^>]*>[^<]*<\/at\s*>/gi, '').replace(/<\/?at\b[^>]*>/gi, '');
+  } while (out !== prev);
+  return out;
+}
+
+/** Validate `--body-file` content (already read as UTF-8): ≤ 8 KiB, mentions removed,
+ *  not blank. Shared with the daemon validator so both sides store the same bytes. */
+export function parseAskBodyMarkdown(raw: string): string {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_ASK_BODY_MARKDOWN_BYTES) {
+    throw new AskArgsError('body_invalid', `--body-file 不能超过 ${MAX_ASK_BODY_MARKDOWN_BYTES / 1024} KiB`);
+  }
+  const body = stripAskBodyMentions(raw).replace(/\r\n?/g, '\n').trim();
+  if (!body) throw new AskArgsError('body_invalid', '--body-file 内容为空');
+  return body;
+}
+
+/** Parse `--layout <value>`; only `row` exists. */
+export function parseAskLayout(raw: string | undefined): 'row' | undefined {
+  if (raw === undefined) return undefined;
+  if (raw.trim() !== 'row') throw new AskArgsError('layout_invalid', `--layout 只支持 row，收到 "${raw}"`);
+  return 'row';
+}
+
+/** Check `--timeout-default <key>`: a key of `--options`, single choice, and a real deadline. */
+export function parseAskTimeoutDefault(
+  raw: string | undefined,
+  context: { options: ReadonlyArray<AskOption> | undefined; multiSelect: boolean; timeoutMs: number },
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const key = raw.trim();
+  if (!context.options) {
+    throw new AskArgsError('timeout_default_invalid', '--timeout-default 只能配合 --options 使用（不支持 --questions-file）');
+  }
+  if (context.multiSelect) throw new AskArgsError('timeout_default_invalid', '--timeout-default 不能与 --multi 混用');
+  if (context.timeoutMs === 0) throw new AskArgsError('timeout_default_invalid', '--timeout-default 需要有限的 --timeout，不能配 --timeout 0');
+  if (!context.options.some(option => option.key === key)) {
+    throw new AskArgsError('timeout_default_invalid', `--timeout-default 的 key 必须在 --options 里，收到 "${raw}"`);
+  }
+  return key;
 }

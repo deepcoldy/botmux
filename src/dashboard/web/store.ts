@@ -97,6 +97,9 @@ export function mergeSessionUpdatePatch(
   if (Object.prototype.hasOwnProperty.call(patch, 'runtimeMode') && (patch.runtimeMode === null || patch.runtimeMode === undefined)) {
     delete next.runtimeMode;
   }
+  if (Object.prototype.hasOwnProperty.call(patch, 'qoderModeBypassBlocked') && (patch.qoderModeBypassBlocked === null || patch.qoderModeBypassBlocked === undefined)) {
+    delete next.qoderModeBypassBlocked;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'qoderAvailableCommands') && (patch.qoderAvailableCommands === null || patch.qoderAvailableCommands === undefined)) {
     delete next.qoderAvailableCommands;
   }
@@ -152,6 +155,23 @@ export class Store {
   // Run history is intentionally not part of Schedule rows. The schedules page
   // uses this narrow signal to refresh its task-local, read-only log preview.
   private scheduleRunLogListeners = new Set<(taskId?: string) => void>();
+  private scheduleObservationSeq = 0;
+  private scheduleObservations = new Map<string, number>();
+
+  /** Local observation generation used to stop a delayed mutation response from
+   * overwriting any newer SSE/snapshot/delete observation for the same task. */
+  scheduleVersion(id: string): number {
+    return this.scheduleObservations.get(id) ?? 0;
+  }
+
+  private noteScheduleObservation(id: string): void {
+    this.scheduleObservations.set(id, ++this.scheduleObservationSeq);
+  }
+
+  private noteScheduleSnapshot(schedules: Schedule[] | null): void {
+    for (const id of this.scheduleObservations.keys()) this.noteScheduleObservation(id);
+    for (const schedule of schedules ?? []) this.noteScheduleObservation(schedule.id);
+  }
 
   setScheduleTimeZone(tz: string) {
     if (typeof tz === 'string' && tz && this.scheduleTimeZone !== tz) {
@@ -168,6 +188,7 @@ export class Store {
   replaceSnapshot(rows: Session[], schedules: Schedule[] | null, scheduleTimeZone?: string,
     history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
     this.replaceSessionRows(rows, history);
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -187,6 +208,7 @@ export class Store {
   }
 
   replaceSchedulesSnapshot(schedules: Schedule[] | null, timezone?: string) {
+    this.noteScheduleSnapshot(schedules);
     this.schedules.clear();
     for (const schedule of schedules ?? []) this.schedules.set(schedule.id, schedule);
     this.schedulesAvailable = schedules !== null;
@@ -194,6 +216,19 @@ export class Store {
     if (timezone) this.scheduleTimeZone = timezone;
     this.emit();
     if (schedules !== null) for (const fn of this.scheduleRunLogListeners) fn();
+  }
+
+  /** Install the authoritative composed row returned by a successful schedule
+   * mutation only if no newer observation arrived after `expectedVersion`. */
+  upsertSchedule(schedule: Schedule, expectedVersion?: number): boolean {
+    if (!schedule || typeof schedule.id !== 'string' || !schedule.id
+      || expectedVersion !== undefined && this.scheduleVersion(schedule.id) !== expectedVersion) return false;
+    this.schedules.set(schedule.id, schedule);
+    this.noteScheduleObservation(schedule.id);
+    this.schedulesAvailable = true;
+    this.schedulesReady = true;
+    this.emit();
+    return true;
   }
 
   private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
@@ -412,15 +447,19 @@ export class Store {
           queuedActivationPending: null,
           queuedActivationTailCount: null,
           runtimeMode: null,
+          qoderModeBypassBlocked: null,
           qoderAvailableCommands: null,
         }));
       }
     } else if (type === 'schedule.created') {
+      this.noteScheduleObservation(body.schedule.id);
       this.schedules.set(body.schedule.id, body.schedule);
     } else if (type === 'schedule.updated') {
+      this.noteScheduleObservation(body.id);
       const cur = this.schedules.get(body.id);
       if (cur) this.schedules.set(body.id, { ...cur, ...body.patch });
     } else if (type === 'schedule.deleted') {
+      this.noteScheduleObservation(body.id);
       this.schedules.delete(body.id);
     } else if (type === 'schedule.fired') {
       if (typeof body?.id === 'string') {
@@ -608,7 +647,7 @@ export const SSE_HIDDEN_SUSPEND_MS = 60_000;
 /** `EventSource.OPEN`。不读静态常量，测试替身不必实现它。 */
 const EVENT_SOURCE_OPEN = 1;
 
-export async function bootstrap(options: DashboardBootstrapOptions = {}) {
+export async function bootstrap(options: DashboardBootstrapOptions = {}, targetStore: Store = store) {
   const canReadSchedules = options.canReadSchedules ?? (() => true);
   // Establish SSE before fetching snapshots, then buffer events while each
   // authoritative snapshot is installed.
@@ -645,7 +684,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = await response.json();
-          store.replaceSessionsSnapshot(s.sessions ?? [], s);
+          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
           options.onBoardSnapshot?.(s);
           options.onSessionSnapshot?.(s);
           sessionsReady = true;
@@ -655,17 +694,17 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const scheduleEvents = [];
           for (const event of buffered.splice(0)) {
             if (event.type.startsWith('schedule.')) scheduleEvents.push(event);
-            else store.applySse(event.type, event.body);
+            else targetStore.applySse(event.type, event.body);
           }
           buffered.push(...scheduleEvents);
           const sch = await schedules;
-          store.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
+          targetStore.replaceSchedulesSnapshot(sch?.schedules ?? null, sch?.timezone);
           completedReconcile = generation;
         } finally {
           snapshotReady = true;
           sessionsReady = true;
           for (const event of buffered.splice(0)) {
-            store.applySse(event.type, event.body);
+            targetStore.applySse(event.type, event.body);
           }
         }
       }
@@ -695,7 +734,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
           const body = await response.json();
           if (!canRead() || !Array.isArray(body?.sessions)) continue;
           const providerIds = Array.isArray(body.wecomSessionIds) ? body.wecomSessionIds : undefined;
-          store.replaceProviderRows(body.sessions, providerIds);
+          targetStore.replaceProviderRows(body.sessions, providerIds);
           options.onSessionSnapshot?.(body);
         } catch {
           // 下一次提示或对齐会再读。
@@ -729,7 +768,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
   let rosterDigest: string | null = null;
 
   const deliver = (type: string, body: any): void => {
-    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) store.applySse(type, body);
+    if (snapshotReady || (sessionsReady && !type.startsWith('schedule.'))) targetStore.applySse(type, body);
     else buffered.push({ type, body });
   };
 
@@ -783,7 +822,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       });
     }
     source.onerror = () => {
-      if (live === stream) store.setOnline(false);
+      if (live === stream) targetStore.setOnline(false);
     };
     source.onopen = () => {
       if (live !== stream) return;
@@ -794,7 +833,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
       stream.realtime = false;
       stream.lastHeartbeat = null;
       stream.lastFrameAt = Date.now();
-      store.setOnline(true);
+      targetStore.setOnline(true);
       // Reconcile on EVERY open, first one included. Constructing an EventSource
       // does not mean the server-side listener exists yet, so a snapshot taken
       // before this point can miss whatever happened in that window; a reconnect
@@ -829,7 +868,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}) {
     if (Date.now() - stream.lastFrameAt < SSE_STALE_MS) return;
     // close() 会中止那条挂死的请求、把连接还给浏览器。
     disconnect();
-    store.setOnline(false);
+    targetStore.setOnline(false);
     reconnect();
   }, SSE_WATCHDOG_TICK_MS);
 

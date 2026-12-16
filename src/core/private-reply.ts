@@ -4,23 +4,32 @@ import { readRoleReplyPrivately, readRolePrivateReplyNotice } from './role-resol
 import { pickTurnReplyTarget } from './reply-target.js';
 import { classifyStreamingCardPostError } from './streaming-card-post-slot.js';
 import { logger } from '../utils/logger.js';
+import type { TurnSendKind } from '../services/turn-send-ledger.js';
+import { scheduledResultDeliveryForTurn, sendScheduledResult } from './schedule-result-delivery.js';
 
 // Reuse the group session and its existing per-turn sender record.
 type ReplySession = Pick<Session, 'sessionId' | 'larkAppId' | 'chatId' | 'chatType' | 'scope'
   | 'rootMessageId' | 'replyTargets' | 'currentReplyTarget' | 'quoteTargetId'
-  | 'quoteTargetSenderOpenId' | 'quoteTargetSenderIsBot'> & {
+  | 'quoteTargetSenderOpenId' | 'quoteTargetSenderIsBot' | 'scheduledRun' | 'scheduledRuns' | 'scheduledResultRouting'> & {
   turnReplyContexts?: Record<string, { replyTargetSenderIsBot?: boolean }>;
 };
 
-export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId' | 'chatType' | 'scope'>): boolean {
+export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId' | 'chatType' | 'scope'>
+  & Partial<Pick<ReplySession, 'sessionId' | 'scheduledRun' | 'scheduledRuns' | 'scheduledResultRouting'>>, turnId?: string): boolean {
+  if (scheduledResultDeliveryForTurn(s as ReplySession, turnId)) return true;
   return s.chatType === 'group' && s.scope !== 'chat' && !!s.larkAppId
     && readRoleReplyPrivately(s.larkAppId, s.chatId);
 }
 
 /** Undefined resumes the existing group reply path, including when private delivery fails. */
 export async function sendPrivateReply(
-  s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string, options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean; beforeWrite?: () => void | Promise<void> },
+  s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string,
+  options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
+    beforeWrite?: () => void | Promise<void>; responseKind?: TurnSendKind },
 ): Promise<string | undefined> {
+  const scheduled = await sendScheduledResult(s, turnId, content, msgType, uuid,
+    options?.beforeWrite, options?.responseKind ?? 'final');
+  if (scheduled !== undefined) return scheduled;
   if (!privateReplyEnabled(s) || !turnId) return undefined;
   const sender = options?.senderOpenId ?? pickTurnReplyTarget(s, turnId)?.senderOpenId;
   const senderIsBot = options?.senderIsBot ?? s.turnReplyContexts?.[turnId]?.replyTargetSenderIsBot

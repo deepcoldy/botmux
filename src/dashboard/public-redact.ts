@@ -158,6 +158,10 @@ export function redactSchedulesForPublic(schedules: unknown[]): unknown[] {
       ownerOpenId: _ownerOpenId,
       ownerUnionId: _ownerUnionId,
       runAsClaim: _runAsClaim,
+      personalRunAuthorizationTaskKey: _personalRunAuthorizationTaskKey,
+      personalRunAuthorizationRevision: _personalRunAuthorizationRevision,
+      personalRunAuthorization: _personalRunAuthorization,
+      personalRunAuthorizationMode: _personalRunAuthorizationMode,
       ...rest
     } = projected as Record<string, unknown>;
     // An until-done completion note is free text the model wrote about the
@@ -180,6 +184,8 @@ const PRIVATE_SESSION_FIELDS = new Set([
   'runtimeId',
   'runtimeDisplayName',
   'runtimeMode',
+  'qoderModeBypassBlocked',
+  'qoderModeTerminal',
   'qoderAvailableCommands',
   'previewUserText',
   'previewBotText',
@@ -385,7 +391,9 @@ export function redactSettingsForPublic(settings: unknown): unknown {
     larkOpenApiBaseUrls: _privateOpenApiBaseUrls,
     scheduleBotGrants: _privateScheduleGrants, taskRouting: _privateTaskRouting,
     // Per-initiator execution limits contain app-scoped user/bot identities.
-    executionConcurrency: _privateExecutionConcurrency, ...publicSettings
+    executionConcurrency: _privateExecutionConcurrency,
+    // Compiled Wiki configuration embeds host filesystem paths.
+    compiledWiki: _privateCompiledWiki, ...publicSettings
   } = source;
   return publicSettings;
 }

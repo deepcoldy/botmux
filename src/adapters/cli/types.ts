@@ -110,6 +110,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
@@ -129,6 +131,9 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  /** Optional local image file paths for runner adapters that load and encode
+   *  vision attachments directly at the runner boundary (avoiding base64 over tmux). */
+  localImages?: readonly string[];
   /** Asked right before each submit key: has the CLI's input surface been
    *  taken over meanwhile — TRAE's question page popping up between the paste
    *  and its Enter — so the key would answer that page instead of submitting?
@@ -180,7 +185,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -231,6 +236,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
@@ -422,6 +428,13 @@ export interface CliAdapter {
     modelBackendVariant?: 'standard' | 'max';
     /** When true, do not add adapter-default flags that bypass CLI approvals or disable sandboxing. */
     disableCliBypass?: boolean;
+    /** Qoder CLI only: startup permission mode ('default' | 'acceptEdits' | 'auto' | 'dontAsk' | 'yolo').
+     *  Subject to `disableCliBypass` as a hard ceiling (never emits 'yolo' when disableCliBypass is true). */
+    qoderPermissionMode?: string;
+    /** True when spawning an unattended workflow-node session. Adapters that support
+     *  configurable startup permission modes (Qoder) use this to avoid stalling on
+     *  interactive Ask cards unless `disableCliBypass` explicitly caps elevation. */
+    workflowNodeSession?: boolean;
     /** Version of the CLI binary this spawn will run ("1.17.11", "2.1.4", …), as
      *  last probed by the daemon (`getCurrentCliVersion`). Adapters use it to gate
      *  flags that only newer releases accept — passing an unknown flag makes some
@@ -1151,6 +1164,16 @@ export interface CliAdapter {
    *  combine with `programStatusSubmitAwaitsBusy`. */
   readonly programStatusFollowsInputCycle?: boolean;
 
+  /** Every input this CLI accepts reports OSC 7501 `working` (or `blocked`)
+   *  within moments, so once the CLI has reported program status this spawn,
+   *  a write followed by no busy report was not taken. The submit-failure
+   *  chain then stops reading plain PTY output (status line refreshes, idle
+   *  repaints, OSC reports themselves) as evidence that the input is still
+   *  being processed. Only set for CLIs verified not to defer the busy report
+   *  past the deferred recheck window (e.g. a cold bootstrap that queues input
+   *  before reporting anything). */
+  readonly programStatusProvesSubmitStart?: boolean;
+
   /** While OSC 7501 reports `blocked` (an approval dialog owns the input),
    *  queued input is not typed ahead into the running turn: Enter would pick
    *  the dialog's default answer. It goes in after the turn's terminal report,
@@ -1505,6 +1528,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
@@ -1576,6 +1601,9 @@ export interface StructuredBridgeDrainResult {
   /** Byte offset of the last fully parsed line; hand it back as the next `offset`. */
   newOffset: number;
   pendingTail: string;
+  /** Cursor preamble result; `skip` means no real rollout read occurred
+   *  (missing/unreadable/shrunk). Used by fail-closed stale recovery. */
+  readKind?: 'read' | 'idle' | 'skip';
   /** Driver-owned incremental state. The worker hands it back verbatim as
    *  {@link StructuredBridgeDrainContext.state} and never looks inside. */
   state?: unknown;
@@ -1698,7 +1726,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

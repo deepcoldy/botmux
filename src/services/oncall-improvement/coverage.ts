@@ -10,6 +10,7 @@ const gapReasons: Record<string, [zh: string, en: string]> = {
   expansion_list_unavailable: ['无法列出可扩展的群', 'Could not list additional groups'],
   expansion_selection_unavailable: ['AI 没有返回有效的挑选结果', 'AI did not return a valid selection'],
   history_permission_denied: ['飞书拒绝读取群或话题历史', 'Feishu denied access to group or thread history'],
+  bot_not_in_chat: ['机器人不在群内，已跳过该群', 'The bot is not in this group, so it was skipped'],
   history_unavailable: ['群历史读取失败', 'Group history unavailable'],
   history_scan_limit: ['历史或话题未扫完', 'History or threads only partly scanned'],
   thread_unavailable: ['话题回复读取失败', 'Thread replies unavailable'],

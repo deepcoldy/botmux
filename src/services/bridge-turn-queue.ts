@@ -75,10 +75,11 @@ import {
   type TranscriptEvent,
 } from './claude-transcript.js';
 import type { ClaudeOpenTurnQueueEvidence } from './claude-open-turn-watchdog.js';
+import { BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS } from './bridge-turn-journal.js';
 
 // Re-export so existing callers (worker.ts, tests) don't need to change
 // their import path now that these helpers live in claude-transcript.ts.
-export { normaliseForFingerprint };
+export { normaliseForFingerprint, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS };
 
 /** How long the worker's provisional-exit watchdog waits for a fresh turn's
  *  closing records when NO idle edge ever fires (a background task can keep
@@ -93,8 +94,23 @@ function assistantHasVisibleText(content: unknown): boolean {
   return content.some((block: any) => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0);
 }
 
+export interface BridgeNativeAttributionScope {
+  nativeSessionId: string;
+  physicalId: string;
+  jsonlPath: string;
+}
+
 export interface BridgePendingTurn {
   turnId: string;
+  /** A process-fenced, already-submitted capacity input. Attribution only:
+   * never expires or retries, and only a unique whole native input may bind. */
+  /** Ordinary managed Claude input pinned to its own live process/transcript.
+   * This is an attribution candidate, never evidence of native acceptance. */
+  nativeAttributionScope?: BridgeNativeAttributionScope;
+  nativeEnqueueConfirmedAtMs?: number;
+  nativeAttributionQuarantined?: boolean;
+  attributionWarningSent?: boolean;
+  capacityObservation?: { nativeSessionId?: string; nativeUserUuid?: string; awaitingLiveFrontier?: boolean };
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   started: boolean;
@@ -245,6 +261,9 @@ export interface BridgePendingTurn {
    *  queue (`queue-operation enqueue`). While it sits there the mark is not
    *  stranded: see {@link isHeldInCliQueue}. */
   cliQueuedAtMs?: number;
+  /** A unique, whole exact native enqueue proves acceptance beyond the bounded
+   * speculative hold. Dequeue/remove/queue-drained evidence ends this hold. */
+  cliQueueExactContent?: boolean;
   /** When the input left that queue (`dequeue` / `remove`), or the queue stopped
    *  being observable. The record that binds the mark follows right behind, so
    *  the normal TTL runs again from here. */
@@ -254,6 +273,17 @@ export interface BridgePendingTurn {
    *  chunked write can outlast the TTL, and expiring it then would leave the
    *  reply that follows the eventual submit without a Lark turn. */
   writeInFlight?: boolean;
+  /** Wall-clock millis when {@link BridgeTurnQueue.holdForWrite} armed
+   *  `writeInFlight`. Bounds the hold to {@link WRITE_IN_FLIGHT_HOLD_MAX_MS}
+   *  so a leaked flag cannot block strict FIFO expiry indefinitely (#4960). */
+  writeHoldStartedAtMs?: number;
+  /** Latch the TTL start for a `markTimeMs` that is non-finite or far in the
+   *  future (host clock jump / tampered journal). This is deliberately SEPARATE
+   *  from `markTimeMs`: the latter is the attribution/replay lower bound for
+   *  fingerprint scans and history cutoff and must keep its original stamped
+   *  value, while TTL expiry needs a sane anchor (#4960 R2 P2-1). Set explicitly
+   *  by journal restore at its reference time, or latched on the first prune. */
+  expiryAnchorMs?: number;
   /** When that write settled; the TTL runs from here like from a queue release. */
   writeSettledAtMs?: number;
   /** Last prune at which an earlier turn was still running when this mark was
@@ -263,6 +293,9 @@ export interface BridgePendingTurn {
    *  CLI is itself proof the input cannot have been consumed yet. The normal
    *  TTL runs again from the moment the CLI stopped being busy. */
   heldWhileBusyAtMs?: number;
+  /** Latest native end timestamp used to reconstruct the pending grace.
+   * Replayed/out-of-order older markers cannot move that deadline backwards. */
+  nativePendingGraceAtMs?: number;
   /** Set when this mark was re-created from the durable turn journal after a
    *  worker/daemon restart interrupted the turn. The emit path prefixes the
    *  delivered fallback with an "interrupted by restart" notice so the user
@@ -328,12 +361,17 @@ export interface BridgePendingTurn {
   absorbedTurns?: BridgePendingTurn[];
 }
 
-/** Upper bound on holding a mark for an input in Claude's own queue. The queue
+/** Upper bound on a speculative queue/busy hold without unique whole-exact native acceptance. The queue
  *  normally lets go at the next tool boundary or turn end (longest seen: 27
  *  minutes), and the hold also ends when Claude returns to its prompt. The bound
  *  covers an input dropped without any record while Claude stays busy: a stale
  *  mark at the queue head keeps later Lark turns from binding. */
 export const CLI_QUEUE_HOLD_MAX_MS = 30 * 60_000;
+/** Upper bound on holding an unstarted mark while the worker is still writing
+ *  its input ({@link BridgeTurnQueue.holdForWrite}). Normal chunked writes
+ *  settle well inside a few minutes; bounding the hold ensures a leaked
+ *  writeInFlight flag cannot block strict FIFO expiry indefinitely (#4960). */
+export const WRITE_IN_FLIGHT_HOLD_MAX_MS = 10 * 60_000;
 /** Same allowance as the fingerprint scan's floor: an enqueue record is written
  *  after the mark, but clocks and write order can differ slightly. */
 const CLI_QUEUE_MARK_SKEW_MS = 5_000;
@@ -438,6 +476,44 @@ export const BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS = 30_000;
  *  running. Either way the rotation fallback scan only needs the rare cadence. */
 export function isHeldPendingMark(turn: BridgePendingTurn): boolean {
   return !turn.started && (isHeldInCliQueue(turn) || turn.heldWhileBusyAtMs !== undefined);
+}
+
+/** True while an in-flight write hold is still within {@link WRITE_IN_FLIGHT_HOLD_MAX_MS}.
+ *  Once exceeded, the hold stops shielding the mark so a leaked writeInFlight
+ *  flag participates in normal TTL expiry instead of blocking strict FIFO (#4960). */
+function isWriteHoldActive(turn: BridgePendingTurn, now: number): boolean {
+  if (!turn.writeInFlight) return false;
+  const startedAt = turn.writeHoldStartedAtMs ?? turn.markTimeMs;
+  if (startedAt === undefined || !Number.isFinite(startedAt)) return false;
+  return now - startedAt <= WRITE_IN_FLIGHT_HOLD_MAX_MS;
+}
+
+/** Read-only counterpart of the prune-time future clamp for a hold-cap anchor
+ *  that is stamped from a transcript clock (`cliQueuedAtMs`, residue-conflict
+ *  `sinceMs`). A non-finite or far-future anchor is read as `now`, so its age
+ *  is never negative — a negative age would make `age <= cap` true forever and
+ *  stall strict FIFO until the wall clock catches up. `peekExpired` cannot
+ *  mutate the anchor, hence the `Math.min` here (#4960). */
+function holdAnchorAgeMs(anchorMs: number | undefined, now: number): number {
+  if (anchorMs === undefined || !Number.isFinite(anchorMs)) return 0;
+  return now - Math.min(anchorMs, now);
+}
+
+/** TTL anchor for a turn's mark. The attribution `markTimeMs` is never rewritten
+ *  (it bounds fingerprint scans / replay cutoff); for a non-finite or far-future
+ *  stamp we use the latched {@link BridgePendingTurn.expiryAnchorMs}, or — for a
+ *  read-only preview before the first prune latches it — `now` so the age is
+ *  non-negative and a future mark cannot make TTL never elapse (#4960 R2 P2-1). */
+function markTtlAnchorMs(turn: BridgePendingTurn, now: number, skewMs: number): number {
+  if (turn.expiryAnchorMs !== undefined && Number.isFinite(turn.expiryAnchorMs)) {
+    // A clock rollback can leave the latched anchor in the future. Clamp it to
+    // `now` so a negative age cannot stretch TTL until the wall clock catches
+    // up; pruneExpired persists the reset, and this keeps read-only peekExpired
+    // consistent with it (#5216).
+    return Math.min(turn.expiryAnchorMs, now);
+  }
+  if (turn.markTimeMs === undefined || !Number.isFinite(turn.markTimeMs) || turn.markTimeMs > now + skewMs) return now;
+  return turn.markTimeMs;
 }
 
 /** Inputs folded into `host` whose reply `ev` may have completed. Feeds `ev` —
@@ -932,6 +1008,9 @@ export class BridgeTurnQueue {
    * competitor behind to accept a late line as legacy full-content proof. */
   private residueConflictGroups: ResidueConflictGroup[] = [];
   private queue: BridgePendingTurn[] = [];
+  private capacityObservationAttributionBlocked = false;
+  private retiredAttributionCandidates: BridgePendingTurn[] = [];
+  private capacityObservationNativeSessionId?: string;
   private collecting: BridgePendingTurn | null = null;
   private lastLocalTurnId?: string;
   /** Turn id of the most recent Lark turn that actually STARTED (its user
@@ -1446,8 +1525,22 @@ export class BridgeTurnQueue {
       restoredFromJournal?: boolean;
       linkRefMode?: 'observe' | 'enabled';
       extraExactContents?: readonly string[];
+      /** Sanitized TTL anchor for a far-future/non-finite `markTimeMs`. The
+       *  original `markTimeMs` is preserved for attribution; this only drives
+       *  expiry (#4960 R2 P2-1). */
+      expiryAnchorMs?: number;
+      nativeAttributionScope?: BridgeNativeAttributionScope;
+      capacityObservation?: BridgePendingTurn['capacityObservation'];
     },
   ): string {
+    const safeMarkTimeMs = Number.isFinite(markTimeMs) ? markTimeMs : Date.now();
+    if (opts?.capacityObservation?.nativeSessionId) {
+      if (this.capacityObservationNativeSessionId
+        && this.capacityObservationNativeSessionId !== opts.capacityObservation.nativeSessionId) {
+        throw new Error('Capacity observation native input attribution is ambiguous');
+      }
+      this.capacityObservationNativeSessionId = opts.capacityObservation.nativeSessionId;
+    }
     this.queue.push({
       turnId,
       dispatchAttempt,
@@ -1457,10 +1550,54 @@ export class BridgeTurnQueue {
       contentFingerprint,
       contentNormalized,
       ...(opts?.extraExactContents?.length ? { extraExactContents: opts.extraExactContents } : {}),
-      markTimeMs,
+      markTimeMs: safeMarkTimeMs,
+      ...(opts?.expiryAnchorMs !== undefined && Number.isFinite(opts.expiryAnchorMs)
+        ? { expiryAnchorMs: opts.expiryAnchorMs }
+        : {}),
       ...(opts?.restoredFromJournal ? { restoredFromJournal: true } : {}),
+      ...(opts?.nativeAttributionScope ? { nativeAttributionScope: { ...opts.nativeAttributionScope } } : {}),
+      ...(opts?.capacityObservation ? { capacityObservation: { ...opts.capacityObservation } } : {}),
     });
     return turnId;
+  }
+
+  /** The frozen transcript prefix was replayed; previously unconsumed inputs
+   * may now bind only to new records beyond that frontier. */
+  finishCapacityObservationReplay(): void {
+    for (const turn of this.queue) {
+      if (turn.capacityObservation) turn.capacityObservation.awaitingLiveFrontier = false;
+    }
+  }
+
+  private nextMarkForNativeEvent(ev: TranscriptEvent, sourceJsonlPath?: string, nativeScope?: BridgeNativeAttributionScope, skip?: BridgePendingTurn): BridgePendingTurn | undefined {
+    const pending = this.queue.filter(turn => !turn.started && turn !== skip);
+    const first = pending[0];
+    if (!pending.some(turn => turn.capacityObservation || turn.nativeAttributionScope)) return first;
+    const exact = normaliseTranscriptFingerprintCandidateSet(extractTurnStartText(ev)).exactCandidates;
+    const matches = pending.filter(turn => {
+      const observation = turn.capacityObservation;
+      if (observation?.awaitingLiveFrontier) return false;
+      const scope = turn.nativeAttributionScope;
+      if (scope && (!nativeScope || scope.physicalId !== nativeScope.physicalId
+        || scope.nativeSessionId !== nativeScope.nativeSessionId || scope.jsonlPath !== nativeScope.jsonlPath
+        || scope.jsonlPath !== sourceJsonlPath || scope.nativeSessionId !== ev.sessionId)) return false;
+      if (observation?.nativeSessionId && observation.nativeSessionId !== ev.sessionId) return false;
+      if (observation?.nativeUserUuid && observation.nativeUserUuid !== ev.uuid) return false;
+      return exact.some(text => !!turn.contentNormalized && text === turn.contentNormalized
+        || turn.extraExactContents?.includes(text));
+    });
+    if (!first?.capacityObservation && !first?.nativeAttributionScope
+      && !matches.some(turn => turn.capacityObservation || turn.nativeAttributionScope)) return first;
+    if (matches.length !== 1 || !(matches[0]!.capacityObservation || matches[0]!.nativeAttributionScope)) return undefined;
+    const selected = matches[0]!;
+    // Transcript order, not the old mark FIFO, orders consumed inputs.
+    const index = this.queue.indexOf(selected);
+    const firstUnstarted = this.queue.findIndex(turn => !turn.started);
+    if (index !== firstUnstarted) {
+      this.queue.splice(index, 1);
+      this.queue.splice(firstUnstarted, 0, selected);
+    }
+    return selected;
   }
 
   private noteResidueConflict(turns: readonly BridgePendingTurn[], sinceMs: number): void {
@@ -1514,6 +1651,9 @@ export class BridgeTurnQueue {
    *  reliably attribute future events (e.g. baseline raced with a turn
    *  already in flight) and wants to clear the slate. */
   clearPending(): BridgePendingTurn[] {
+    this.capacityObservationAttributionBlocked = false;
+    this.retiredAttributionCandidates = [];
+    this.capacityObservationNativeSessionId = undefined;
     this.managedHttpAppendWindow = undefined;
     this.lastLocalTurnId = undefined;
     this.pendingBackgroundWake = undefined;
@@ -1523,6 +1663,17 @@ export class BridgeTurnQueue {
     const dropped = this.queue.splice(0);
     if (this.collecting && dropped.includes(this.collecting)) this.collecting = null;
     return dropped;
+  }
+
+  /** A submit warning is not negative receipt evidence for type-ahead input.
+   * Keep the mark under the existing native-queue/busy hold and expiry owner;
+   * warning timers must not bypass its late-receipt grace or bounded rescans.
+   * This predicate does not confirm submission or extend any hold deadline. */
+  hasPendingInputHold(turnId: string, dispatchAttempt?: number): boolean {
+    const turn = this.queue.find(t => t.turnId === turnId
+      && t.dispatchAttempt === dispatchAttempt && !t.started);
+    return !!turn && (isHeldPendingMark(turn)
+      || (!!this.collecting && !this.collecting.terminalObserved));
   }
 
   /** Drop one exact pending delivery attempt iff it has not yet started
@@ -1538,7 +1689,8 @@ export class BridgeTurnQueue {
     const idx = this.queue.findIndex(t =>
       t.turnId === turnId
       && t.dispatchAttempt === dispatchAttempt
-      && !t.started,
+      && !t.started && !t.capacityObservation && t.nativeEnqueueConfirmedAtMs === undefined
+      && !(t.cliQueueExactContent && isHeldInCliQueue(t)),
     );
     if (idx === -1) return null;
     const [dropped] = this.queue.splice(idx, 1);
@@ -1549,11 +1701,45 @@ export class BridgeTurnQueue {
     return dropped;
   }
 
-  /** Hold one exact unstarted mark while the worker writes its input. */
-  holdForWrite(turnId: string, dispatchAttempt?: number): void {
+  /** A missing submit receipt does not prove the input was never queued.
+   * Retain only this process/path-bound exact candidate, without replay or ACK. */
+  quarantineUnconfirmedPendingTurn(turnId: string, dispatchAttempt?: number): 'new' | 'retained' | undefined {
+    const turn = this.queue.find(t => t.turnId === turnId && t.dispatchAttempt === dispatchAttempt
+      && !t.started && t.nativeAttributionScope && t.nativeEnqueueConfirmedAtMs === undefined);
+    if (!turn) return;
+    if (turn.nativeAttributionQuarantined) return 'retained';
+    turn.nativeAttributionQuarantined = true;
+    return 'new';
+  }
+
+  takeRetiredAttributionCandidates(): BridgePendingTurn[] {
+    return this.retiredAttributionCandidates.splice(0);
+  }
+
+  /** One bounded diagnostic per unresolved candidate; no execution receipt. */
+  takeUnconsumedAttributionWarnings(now = Date.now()): BridgePendingTurn[] {
+    const warnings = this.queue.filter(t => (t.capacityObservation || t.nativeAttributionScope)
+      && !t.started && !t.writeInFlight && !t.attributionWarningSent && t.markTimeMs !== undefined
+      && now - t.markTimeMs >= CLI_QUEUE_HOLD_MAX_MS);
+    for (const turn of warnings) {
+      turn.attributionWarningSent = true;
+      if (turn.nativeAttributionScope && turn.nativeEnqueueConfirmedAtMs === undefined) {
+        turn.nativeAttributionQuarantined = true;
+      }
+    }
+    return warnings;
+  }
+
+  /** Hold one exact unstarted mark while the worker writes its input.
+   *  Bounded by {@link WRITE_IN_FLIGHT_HOLD_MAX_MS} so a leaked hold cannot
+   *  stall strict FIFO expiry indefinitely (#4960). */
+  holdForWrite(turnId: string, dispatchAttempt?: number, now?: number): void {
     const turn = this.queue.find(t =>
       t.turnId === turnId && t.dispatchAttempt === dispatchAttempt && !t.started);
-    if (turn) turn.writeInFlight = true;
+    if (!turn) return;
+    turn.writeInFlight = true;
+    const anchor = now ?? turn.markTimeMs ?? Date.now();
+    turn.writeHoldStartedAtMs = Number.isFinite(anchor) ? anchor : Date.now();
   }
 
   /** The write of a held mark settled: its TTL starts now. */
@@ -1562,7 +1748,8 @@ export class BridgeTurnQueue {
       t.turnId === turnId && t.dispatchAttempt === dispatchAttempt && t.writeInFlight);
     if (!turn) return;
     turn.writeInFlight = undefined;
-    turn.writeSettledAtMs = now;
+    turn.writeHoldStartedAtMs = undefined;
+    turn.writeSettledAtMs = Number.isFinite(now) ? now : Date.now();
   }
 
   /**
@@ -1641,36 +1828,87 @@ export class BridgeTurnQueue {
     ignoreBusyForTurn?: BridgePendingTurn,
   ): BridgePendingTurn[] {
     const dropped: BridgePendingTurn[] = [];
+    const retire = (turn: BridgePendingTurn): boolean => {
+      if (turn.nativeAttributionScope) {
+        if (!turn.nativeAttributionQuarantined) this.retiredAttributionCandidates.push(turn);
+        turn.nativeAttributionQuarantined = true;
+        return true;
+      }
+      dropped.push(turn);
+      return false;
+    };
     // An earlier turn is still running: type-ahead input waits behind it.
     const busy = !!this.collecting && !this.collecting.terminalObserved;
     this.queue = this.queue.filter(t => {
+      if (t.capacityObservation || t.nativeEnqueueConfirmedAtMs !== undefined) return true;
       if (t.started) return true;
       if (t.markTimeMs === undefined) return true;
+      const maxValidMs = now + BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS;
+      // A far-future/non-finite mark must not stall TTL, but we must NOT rewrite
+      // `markTimeMs`: it is also the fingerprint-scan lower bound and replay
+      // cutoff (attribution evidence). Latch a separate expiry anchor once so
+      // the TTL window starts at first observation while the original stamp is
+      // preserved for attribution (#4960 R2 P2-1).
+      if (!Number.isFinite(t.markTimeMs) || t.markTimeMs > maxValidMs) {
+        if (t.expiryAnchorMs === undefined) t.expiryAnchorMs = now;
+      }
+      // A clock rollback (or a restored future anchor) can leave an existing
+      // latched anchor in the future. Persist the correction to the rolled-back
+      // present so TTL is not stalled until the wall clock catches up (#5216).
+      if (t.expiryAnchorMs !== undefined
+        && (!Number.isFinite(t.expiryAnchorMs) || t.expiryAnchorMs > now)) {
+        t.expiryAnchorMs = now;
+      }
+      if (t.writeHoldStartedAtMs !== undefined && (!Number.isFinite(t.writeHoldStartedAtMs) || t.writeHoldStartedAtMs > maxValidMs)) {
+        t.writeHoldStartedAtMs = now;
+      }
+      if (t.cliQueuedAtMs !== undefined && (!Number.isFinite(t.cliQueuedAtMs) || t.cliQueuedAtMs > maxValidMs)) {
+        // Stamped from the CLI transcript's own timestamp (not the worker
+        // clock): a skewed/future enqueue time must not stretch the 30-minute
+        // CLI-queue hold cap by the clock offset (#4960).
+        t.cliQueuedAtMs = now;
+      }
+      if (t.cliQueueReleasedAtMs !== undefined && (!Number.isFinite(t.cliQueueReleasedAtMs) || t.cliQueueReleasedAtMs > maxValidMs)) {
+        t.cliQueueReleasedAtMs = now;
+      }
+      if (t.writeSettledAtMs !== undefined && (!Number.isFinite(t.writeSettledAtMs) || t.writeSettledAtMs > maxValidMs)) {
+        t.writeSettledAtMs = now;
+      }
+      if (t.heldWhileBusyAtMs !== undefined && (!Number.isFinite(t.heldWhileBusyAtMs) || t.heldWhileBusyAtMs > maxValidMs)) {
+        t.heldWhileBusyAtMs = now;
+      }
       const conflict = this.residueConflictGroupFor(t);
       // Group expiry is atomic and therefore outranks an individual write
       // hold: retaining only the writer would erase the conflict and let a
       // competitor's late line become its legacy full-content proof.
       if (conflict) {
+        // `sinceMs` is stamped from transcript event timestamps (CLI clock), so
+        // a skewed/future value must be clamped like the turn anchors or the
+        // 30-minute atomic-group cap is stretched by the clock offset (#4960).
+        if (!Number.isFinite(conflict.sinceMs) || conflict.sinceMs > maxValidMs) conflict.sinceMs = now;
         if (skipFingerprintBearing && this.queue.some(turn => conflict.turns.has(turn) && !!turn.contentFingerprint)) return true;
         if (onlyTurn && !conflict.turns.has(onlyTurn)) return true;
         if (now - conflict.sinceMs <= CLI_QUEUE_HOLD_MAX_MS) return true;
-        dropped.push(t);
-        return false;
+        return retire(t);
       }
-      if (skipFingerprintBearing && t.contentFingerprint) return true;
+      if (skipFingerprintBearing && t.contentFingerprint && !t.nativeAttributionScope) return true;
       if (onlyTurn && t !== onlyTurn) return true;
-      if (t.writeInFlight) return true;
-      if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) return true;
-      if (busy && t !== ignoreBusyForTurn && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
+      if (t.writeInFlight) {
+        if (isWriteHoldActive(t, now)) return true;
+        t.writeInFlight = undefined;
+        t.writeHoldStartedAtMs = undefined;
+      }
+      if (isHeldInCliQueue(t) && (t.cliQueueExactContent || now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS)) return true;
+      const markAnchorMs = markTtlAnchorMs(t, now, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS);
+      if (busy && t !== ignoreBusyForTurn && now - markAnchorMs <= CLI_QUEUE_HOLD_MAX_MS) { t.heldWhileBusyAtMs = now; return true; }
       const ttlStartMs = Math.max(
-        t.markTimeMs,
+        markAnchorMs,
         t.cliQueueReleasedAtMs ?? 0,
         t.writeSettledAtMs ?? 0,
         t.heldWhileBusyAtMs ?? 0,
       );
       if (now - ttlStartMs <= maxAgeMs) return true;
-      dropped.push(t);
-      return false;
+      return retire(t);
     });
     for (const turn of dropped) this.resolveResidueConflictFor(turn);
     this.discardInactiveResidueConflictGroups();
@@ -1689,17 +1927,19 @@ export class BridgeTurnQueue {
     const busy = !!this.collecting && !this.collecting.terminalObserved;
     const out: BridgePendingTurn[] = [];
     for (const t of this.queue) {
+      if (t.capacityObservation || t.nativeAttributionScope) continue;
       if (t.started || t.markTimeMs === undefined) continue;
       const conflict = this.residueConflictGroupFor(t);
       if (conflict) {
-        if (now - conflict.sinceMs > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
+        if (holdAnchorAgeMs(conflict.sinceMs, now) > CLI_QUEUE_HOLD_MAX_MS) out.push(t);
         continue;
       }
-      if (t.writeInFlight) continue;
-      if (isHeldInCliQueue(t) && now - t.cliQueuedAtMs! <= CLI_QUEUE_HOLD_MAX_MS) continue;
-      if (busy && now - t.markTimeMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
+      if (isWriteHoldActive(t, now)) continue;
+      if (isHeldInCliQueue(t) && (t.cliQueueExactContent || holdAnchorAgeMs(t.cliQueuedAtMs, now) <= CLI_QUEUE_HOLD_MAX_MS)) continue;
+      const markAnchorMs = markTtlAnchorMs(t, now, BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS);
+      if (busy && now - markAnchorMs <= CLI_QUEUE_HOLD_MAX_MS) continue;
       const ttlStartMs = Math.max(
-        t.markTimeMs,
+        markAnchorMs,
         t.cliQueueReleasedAtMs ?? 0,
         t.writeSettledAtMs ?? 0,
         t.heldWhileBusyAtMs ?? 0,
@@ -1783,6 +2023,22 @@ export class BridgeTurnQueue {
     };
   }
 
+  /** Validate the entire batch before callbacks or attribution. The binding
+   * persists after an observed turn drains, until the observer is detached. */
+  validateCapacityObservationEvents(events: readonly TranscriptEvent[]): void {
+    const nativeId = this.capacityObservationNativeSessionId;
+    if (nativeId && events.some(event => event.isSidechain !== true && (
+      (event.sessionId !== undefined && event.sessionId !== nativeId)
+      || ((event.type === 'assistant' || isClaudeTurnDurationEvent(event)
+        || isMeaningfulUserEvent(event) || isMeaningfulQueuedCommand(event)
+        || isMidTurnAbsorbedQueuedCommand(event)) && event.sessionId !== nativeId)))) {
+      this.capacityObservationAttributionBlocked = true;
+    }
+    if (this.capacityObservationAttributionBlocked) {
+      throw new Error('Capacity observation native input attribution is ambiguous');
+    }
+  }
+
   /** Process newly-appended events. Idempotent on uuid: events with seen
    *  uuids are skipped, so callers can safely replay.
    *
@@ -1820,9 +2076,18 @@ export class BridgeTurnQueue {
       /** Expiry preview proved the immediate successor owns the next record.
        *  Keep the expired legacy mark in the queue until the authoritative
        *  drain succeeds, but do not let it consume that record first. */
+      nativeAttributionScope?: BridgeNativeAttributionScope;
       skipFingerprintlessHead?: BridgePendingTurn;
     },
   ): TranscriptEvent[] {
+    if (events.length && this.queue.some(turn => {
+      const scope = turn.nativeAttributionScope;
+      const current = internal?.nativeAttributionScope;
+      return turn.started && !turn.closedByDurationMarker && scope
+        && (!current || current.physicalId !== scope.physicalId || current.nativeSessionId !== scope.nativeSessionId
+          || current.jsonlPath !== scope.jsonlPath || sourceJsonlPath !== scope.jsonlPath);
+    })) throw new Error('Native attribution runtime changed');
+    this.validateCapacityObservationEvents(events);
     if (!internal?.skipRawObserver && sourceJsonlPath && events.length > 0) {
       this.onEventsRead?.(events, sourceJsonlPath);
     }
@@ -1859,7 +2124,7 @@ export class BridgeTurnQueue {
     const authorityExcluded = fallback ? new Set([fallback.orphanFinal]) : undefined;
     for (const ev of events) {
       if (ev.type === 'queue-operation') {
-        this.observeCliQueueOperation(ev);
+        this.observeCliQueueOperation(ev, sourceJsonlPath, internal?.nativeAttributionScope);
         this.settleBackgroundTasksFromEvent(ev, true);
         continue;
       }
@@ -1908,6 +2173,17 @@ export class BridgeTurnQueue {
       }
       const uuid = ev.uuid;
       if (!uuid || this.seen.has(uuid)) continue;
+      // While an observed input is still unbound, a readonly observer cannot
+      // repair unknown input by guessing FIFO or by treating a later terminal as
+      // completion of the frozen owner. Started observation marks stay queued
+      // for terminal accounting, but must not block ordinary follow-ups after
+      // every observed input has bound its exact native user record.
+      if (this.queue.some(turn => turn.capacityObservation && !turn.started)
+        && (isMeaningfulUserEvent(ev) || isMeaningfulQueuedCommand(ev) || isMidTurnAbsorbedQueuedCommand(ev))
+        && !this.nextMarkForNativeEvent(ev, sourceJsonlPath, internal?.nativeAttributionScope)?.capacityObservation) {
+        this.capacityObservationAttributionBlocked = true;
+        throw new Error('Capacity observation native input attribution is ambiguous');
+      }
       this.seen.add(uuid);
       batchMadeUuidProgress = true;
       const fallbackOrphanDuration = fallback && isClaudeTurnDurationEvent(ev)
@@ -2158,7 +2434,7 @@ export class BridgeTurnQueue {
         this.clearPendingBackgroundWake(pendingWakeObserver);
         const excludedMark = fallback && !isCurrentManagedHttpUser(ev, fallback) ? fallback.mark : undefined;
         if (excludedMark) authorityExcluded?.add(ev);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, excludedMark, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead, internal?.nativeAttributionScope);
       } else if (ev.type === 'attachment' && ev.attachment?.type === 'queued_command') {
         this.noteAbsorbedBackgroundNotice(ev);
         this.settleBackgroundTasksFromEvent(ev, false);
@@ -2180,7 +2456,7 @@ export class BridgeTurnQueue {
           // fail open by disarming the Monitor wake so its answer is delivered.
           const beforeHost = this.collecting;
           if (this.pendingBackgroundWake) this.pendingBackgroundWake.nonTerminalMonitor = false;
-          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver);
+          const matched = this.handleAbsorbedInput(ev, sourceJsonlPath, pendingWakeObserver, internal?.nativeAttributionScope);
           if (this.collecting === beforeHost) {
             this.disarmCollectingMonitorWake();
           }
@@ -2206,7 +2482,7 @@ export class BridgeTurnQueue {
           continue;
         }
         this.clearPendingBackgroundWake(pendingWakeObserver);
-        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead);
+        this.handleTurnStart(uuid, ev, sourceJsonlPath, undefined, internal?.directSubmitLive === true, internal?.skipFingerprintlessHead, internal?.nativeAttributionScope);
       } else if (isIntraTurnAttachmentEvent(ev)) {
         if (isClaudeStopHookStoppedContinuationEvent(ev)) {
           if (this.collecting && !this.collecting.closedByDurationMarker) {
@@ -2567,6 +2843,21 @@ export class BridgeTurnQueue {
         // as the next-turn-start compatibility boundary below.
         if (isClaudeTurnDurationEvent(ev)) {
           this.durationMarkerSeen = true;
+          // The native end record is durable even after its predecessor's
+          // journal entry was settled. Reconstruct the SAME grace on replay
+          // from this timestamp, never from worker restart/ingest time. This
+          // grants no input receipt or terminal credit to the pending mark.
+          const endedAtMs = eventTimeMs(ev);
+          if (endedAtMs !== undefined && endedAtMs <= Date.now()) {
+            for (const turn of this.queue) {
+              if (turn.started || turn.capacityObservation || turn.dispatchAttempt !== undefined
+                || turn.markTimeMs === undefined || endedAtMs < turn.markTimeMs
+                || endedAtMs - turn.markTimeMs > CLI_QUEUE_HOLD_MAX_MS
+                || endedAtMs < (turn.nativePendingGraceAtMs ?? turn.markTimeMs)) continue;
+              turn.nativePendingGraceAtMs = endedAtMs;
+              turn.heldWhileBusyAtMs = endedAtMs;
+            }
+          }
           // Flush any anchor CoT buffered during a text-less pre-text wake
           // (even if the wake was later disarmed mid-turn) before clearing it.
           this.clearPendingBackgroundWake(pendingWakeObserver);
@@ -3040,7 +3331,7 @@ export class BridgeTurnQueue {
 
   /** Queue records have no uuid, so they are deduped on their own identity: a
    *  transcript switch can replay them. They never start a turn. */
-  private observeCliQueueOperation(ev: TranscriptEvent): void {
+  private observeCliQueueOperation(ev: TranscriptEvent, sourceJsonlPath?: string, nativeScope?: BridgeNativeAttributionScope): void {
     const atMs = typeof ev.timestamp === 'string' ? Date.parse(ev.timestamp) : NaN;
     if (!Number.isFinite(atMs)) return;
     const candidateSet = typeof ev.content === 'string'
@@ -3061,7 +3352,23 @@ export class BridgeTurnQueue {
       this.seen.add(key);
     }
     if (ev.operation === 'enqueue') {
-      const eligible = this.queue.filter(t => !(t.started || t.cliQueuedAtMs !== undefined
+      // Only an owned full-content native queue record proves admission. Empty
+      // queue records, shared prefixes, residue and write attempts prove none.
+      const exactMatches = this.queue.filter(turn => !turn.started
+        && candidateSet.exactCandidates.some(candidate => !!candidate
+          && (candidate === turn.contentNormalized || turn.extraExactContents?.includes(candidate))));
+      if (exactMatches.length === 1) {
+        const exact = exactMatches[0]!;
+        const scope = exact.nativeAttributionScope;
+        if (scope && nativeScope && sourceJsonlPath === scope.jsonlPath
+          && nativeScope.jsonlPath === scope.jsonlPath && nativeScope.physicalId === scope.physicalId
+          && nativeScope.nativeSessionId === scope.nativeSessionId && ev.sessionId === scope.nativeSessionId
+          && exact.markTimeMs !== undefined && atMs >= exact.markTimeMs - CLI_QUEUE_MARK_SKEW_MS) {
+          exact.nativeEnqueueConfirmedAtMs = atMs;
+          exact.nativeAttributionQuarantined = false;
+        }
+      }
+      const eligible = this.queue.filter(t => !(t.capacityObservation || t.nativeAttributionScope || t.started || t.cliQueuedAtMs !== undefined
         || t.markTimeMs === undefined || atMs < t.markTimeMs - CLI_QUEUE_MARK_SKEW_MS
         || !t.contentNormalized || t.contentNormalized.length < TRUNCATION_MATCH_MIN_CHARS));
       const evaluations = evaluateMarksAgainstTranscript(this.attributionMatchTurns(eligible), candidateSet);
@@ -3071,7 +3378,17 @@ export class BridgeTurnQueue {
       const conflict = first ? residueAttributionConflictTurns(evaluations, first) : [];
       if (conflict.length > 0) this.noteResidueConflict(conflict, atMs);
       const turn = first && conflict.length === 0 ? first.turn : undefined;
-      if (turn) turn.cliQueuedAtMs = atMs;
+      if (turn) {
+        turn.cliQueuedAtMs = atMs;
+        // Include already-held and otherwise ineligible marks: one enqueue
+        // cannot give an indistinguishable second submission durable ownership.
+        const allMatches = evaluateMarksAgainstTranscript(
+          this.attributionMatchTurns(this.queue.filter(candidate => !candidate.started)), candidateSet);
+        const exact = allMatches.filter(candidate => candidate.match.legacyExactContentMatch);
+        turn.cliQueueExactContent = first!.match.legacyExactContentMatch
+          && exact.length === 1 && exact[0]!.turn === turn
+          && residueAttributionConflictTurns(allMatches, first!).length === 0;
+      }
       this.cliQueue.push({ text, candidates, ...(turn ? { turn } : {}) });
       return;
     }
@@ -3112,8 +3429,9 @@ export class BridgeTurnQueue {
     ev: TranscriptEvent,
     sourceJsonlPath?: string,
     pendingWakeObserver?: PendingWakeCotObserver,
+    nativeScope?: BridgeNativeAttributionScope,
   ): boolean {
-    const next = this.queue.find(t => !t.started);
+    const next = this.nextMarkForNativeEvent(ev, sourceJsonlPath, nativeScope);
     if (!next?.contentFingerprint) return false;
     const evaluations = evaluateMarksAgainstTranscript(
       this.attributionMatchTurns(this.queue.filter(turn => !turn.started)),
@@ -3124,9 +3442,9 @@ export class BridgeTurnQueue {
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
     const conflict = residueAttributionConflictTurns(evaluations, evaluation);
     if (conflict.length > 0) this.noteResidueConflict(conflict, eventTimeMs);
-    if ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch)
-      || conflict.length > 0) return false;
-    const fullContentMatch = evaluation.match.legacyFullContentMatch;
+    if (next.capacityObservation || next.nativeAttributionScope ? !evaluation.match.legacyExactContentMatch
+      : ((!evaluation.match.fingerprintMatch && !evaluation.match.truncationMatch) || conflict.length > 0)) return false;
+    const fullContentMatch = next.capacityObservation || next.nativeAttributionScope ? true : evaluation.match.legacyFullContentMatch;
     const exactContentMatch = evaluation.match.legacyExactContentMatch;
     next.started = true;
     next.fullContentMatch = fullContentMatch;
@@ -3227,6 +3545,7 @@ export class BridgeTurnQueue {
     excludedMark?: BridgePendingTurn,
     directSubmitLive = false,
     skipFingerprintlessHead?: BridgePendingTurn,
+    nativeScope?: BridgeNativeAttributionScope,
   ): void {
     this.pendingBackgroundWake = undefined;
     this.recentUnobservedTurn = null;
@@ -3236,7 +3555,7 @@ export class BridgeTurnQueue {
     // the TUI's prompt-looking screen. Keep the turn queued so an empty/silent
     // durable delivery still produces its terminal receipt.
     if (this.collecting && !this.collecting.terminalObserved) {
-      if (this.collecting.dispatchAttempt !== undefined || this.collecting.hasAssistantActivity) {
+      if (this.collecting.capacityObservation || this.collecting.nativeAttributionScope || this.collecting.dispatchAttempt !== undefined || this.collecting.hasAssistantActivity) {
         this.collecting.terminalObserved = true;
         this.collecting = null;
       }
@@ -3265,12 +3584,21 @@ export class BridgeTurnQueue {
     }
     const tsParsed = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
     const eventTimeMs = Number.isFinite(tsParsed) ? tsParsed : Date.now();
-    const next = this.queue.find(t => !t.started && t !== skipFingerprintlessHead);
+    const next = this.nextMarkForNativeEvent(ev, sourceJsonlPath, nativeScope, skipFingerprintlessHead);
     let consumedNext = false;
     let fullContentMatch = false;
     let exactContentMatch = false;
     if (next && next !== excludedMark) {
-      if (next.contentFingerprint) {
+      if (next.capacityObservation || next.nativeAttributionScope) {
+        // nextMarkForNativeEvent already required one whole exact match and
+        // the frozen native UUID when replaying a known consumed input.
+        next.started = true;
+        next.sourceJsonlPath ??= sourceJsonlPath;
+        next.markTimeMs = eventTimeMs;
+        this.collecting = next;
+        consumedNext = true;
+        fullContentMatch = exactContentMatch = true;
+      } else if (next.contentFingerprint) {
         // The mark keeps its legacy identity. Transcript text additionally
         // gets a residue-tolerant candidate, but only the legacy candidate
         // can prove full-content consumption.
@@ -3400,6 +3728,7 @@ export class BridgeTurnQueue {
     while (this.queue.length > 0) {
       const head = this.queue[0];
       if (!head.started) break;
+      if ((head.capacityObservation || head.nativeAttributionScope) && !head.terminalObserved) break;
       // Identity gate: a bounded caller (the no-idle watchdog) may release its
       // own turn only, never a follower that became the head.
       if (opts.onlyTurn

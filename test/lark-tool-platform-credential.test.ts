@@ -251,6 +251,15 @@ describe('platformAuthRequestRedirect', () => {
     expect(await redirect(bot({ enabled: true, tools: ['lark-cli'] }), 'bot-app-token')).toBeNull();
   });
 
+  it('legacy auto can force a platform check without reading the local grant first', async () => {
+    const out = await platformAuthRequestRedirect({
+      bot: bot({ enabled: true, tools: ['lark-cli'], credentialSource: 'auto' }),
+      openId: 'ou_person', delegated: false, scopes: ['lark:read'], forcePlatformCheck: true,
+      botAppToken: async () => { throw new Error('platform-first must not short-circuit on the local grant'); },
+    });
+    expect(out).toMatchObject({ authorizeUrl: `${PAGE}?scope=lark%3Aread` });
+  });
+
   it('auto: a person without one is sent to the platform page', async () => {
     const out = await redirect(bot({ enabled: true, tools: ['lark-cli'] }), null);
     expect(out).toMatchObject({ authorizeUrl: PAGE });

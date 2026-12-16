@@ -1,6 +1,7 @@
 // 平台绑定状态：存在 ~/.botmux/platform.json。
 // v1 是单平台对象；v2 同时保存多平台列表与主平台镜像，旧版本仍能读顶层字段。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -18,6 +19,8 @@ export interface PlatformBinding {
   platformUrl: string;
   /** 本机稳定标识（在同一平台内重绑保持不变） */
   machineId: string;
+  /** 用于 pending 条件清理的请求别名；重绑时保留仍可能未清理的旧代际。 */
+  requestMachineId?: string;
   /** 隧道凭证（自包含签名，平台验签） */
   machineToken: string;
   /** 机器展示名（默认机器名） */
@@ -54,6 +57,8 @@ export const PLATFORM_BINDING_REVISION_PATH = join(homedir(), '.botmux', 'platfo
 export const PLATFORM_BINDING_MAX_BYTES = 256 * 1024;
 /** Durable record of remote-unbound deletes whose local persistence kept failing. */
 export const PLATFORM_PENDING_REMOVALS_PATH = join(homedir(), '.botmux', 'platform-pending-removals.json');
+/** Durable per-platform pending machineId allocated before network bind requests. */
+export const PLATFORM_PENDING_MACHINE_ID_PATH = join(homedir(), '.botmux', 'platform-pending-machine-id.json');
 
 /** Exact identity plus one independent revocation operation generation. */
 export interface PendingPlatformRemoval {
@@ -62,6 +67,8 @@ export interface PendingPlatformRemoval {
   platformUrl: string;
   machineId: string;
   machineToken: string;
+  /** 本次解绑操作开始时的请求侧 pending ID；缺失的旧记录绝不猜删新代际。 */
+  requestMachineId?: string;
 }
 
 export type PendingPlatformRemovalInput = Omit<PendingPlatformRemoval, 'removalId'> & {
@@ -145,6 +152,9 @@ function normalizeBinding(raw: unknown, mode: 'read' | 'write' = 'write'): Platf
       machineId,
       machineToken: value.machineToken,
     };
+    if (typeof value.requestMachineId === 'string' && value.requestMachineId.trim()) {
+      binding.requestMachineId = value.requestMachineId.trim();
+    }
     if (typeof value.name === 'string') binding.name = value.name;
     const teams = normalizeTeams(value.teams);
     if (teams) binding.teams = teams;
@@ -254,6 +264,7 @@ function serializedState(state: PlatformBindingState): string {
     platformUrl: mirrored.platformUrl,
     machineId: mirrored.machineId,
     machineToken: mirrored.machineToken,
+    ...(mirrored.requestMachineId !== undefined ? { requestMachineId: mirrored.requestMachineId } : {}),
     ...(mirrored.name !== undefined ? { name: mirrored.name } : {}),
     ...(mirrored.teams !== undefined ? { teams: mirrored.teams } : {}),
   }, null, 2)}\n`;
@@ -341,19 +352,35 @@ export function writePlatformBinding(binding: PlatformBinding): void {
 /** 按规范化 platformUrl 新增或覆盖一个平台；默认不改变已有主平台。 */
 export function upsertPlatformBinding(
   binding: PlatformBinding,
-  opts: { makePrimary?: boolean; expectedRevision?: number } = {},
+  opts: { makePrimary?: boolean; expectedRevision?: number; pendingMachineId?: string } = {},
 ): { primary: string; bindings: PlatformBinding[] } {
   const normalized = normalizeBinding(binding);
   if (!normalized) throw new Error('平台绑定字段无效');
-  return withLockedBindingState((state, parent) => {
+  const cleanupRequestIds = new Set<string>();
+  const saved = withLockedBindingState((state, parent) => {
     if (opts.expectedRevision !== undefined && state.revision !== opts.expectedRevision) {
       throw new Error('平台绑定状态已在 URL 登录期间变化；本次未覆盖其他操作，请重新执行 bind');
     }
     const previousPrimary = primaryOf(state);
     const index = state.bindings.findIndex(item => item.platformUrl === normalized.platformUrl);
     const existing = index >= 0 ? state.bindings[index] : undefined;
+    const legacyPending = existing && existing.requestMachineId === undefined
+      ? capturePendingMachineIdForCleanup(normalized.platformUrl)
+      : {};
+    // Keep the older request alias while its pending cleanup may still be
+    // outstanding. A same-credential rebind can use the server-assigned ID as
+    // its request ID without proving that the original request pending is gone.
+    // For a legacy binding, learn the actual pending ID instead of guessing it
+    // from the new request. If the leaf is unreadable, leave the alias unknown
+    // so a later remove must re-capture rather than settling against the wrong ID.
+    const requestMachineId = existing?.requestMachineId
+      ?? legacyPending.requestMachineId
+      ?? (legacyPending.error !== undefined ? undefined : opts.pendingMachineId ?? normalized.requestMachineId);
+    cleanupRequestIds.add(requestMachineId ?? normalized.machineId);
+    if (opts.pendingMachineId) cleanupRequestIds.add(opts.pendingMachineId);
     const next: PlatformBinding = {
       ...normalized,
+      ...(requestMachineId !== undefined ? { requestMachineId } : {}),
       ...(normalized.name === undefined && existing?.name !== undefined ? { name: existing.name } : {}),
       ...(normalized.teams === undefined && existing?.teams !== undefined ? { teams: existing.teams } : {}),
     };
@@ -369,6 +396,15 @@ export function upsertPlatformBinding(
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
     return { primary, bindings };
   });
+  // Conditional cleanup covers both the outstanding alias preserved across a
+  // rebind and the ID used by this request. Each entry must still match exactly:
+  // a delayed completion must never delete a newer generation's pending record.
+  for (const requestId of cleanupRequestIds) {
+    try {
+      clearPendingPlatformMachineId(normalized.platformUrl, requestId);
+    } catch { /* best effort: platform.json is already durably committed */ }
+  }
+  return saved;
 }
 
 /** 切换主平台；只改变 primary 与 v1 镜像，不重排或丢弃其他平台。 */
@@ -390,15 +426,53 @@ export function setPrimaryPlatformBinding(platformUrl: string): PlatformBinding 
 }
 
 /**
+ * A binding mutation may already be durable, but its request-side pending
+ * cleanup failed. The captured request alias lets supervisor persist the exact
+ * retry generation instead of guessing from the server-assigned machineId.
+ */
+export class PlatformPendingCleanupError extends Error {
+  constructor(readonly requestMachineId: string | undefined, cause?: unknown) {
+    super(
+      `平台绑定已解除，但待完成 machineId 状态清理失败，将重试: ${cause instanceof Error ? cause.message : String(cause ?? '未知错误')}`,
+      { cause },
+    );
+    this.name = 'PlatformPendingCleanupError';
+  }
+}
+
+function capturePendingMachineIdForCleanup(platformUrl: string): {
+  requestMachineId?: string;
+  error?: unknown;
+} {
+  if (!pendingMachineIdFileExists()) return {};
+  try {
+    const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+    const { entries, corrupt } = parsePendingMachineIds(raw);
+    const current = Object.prototype.hasOwnProperty.call(entries, platformUrl) ? entries[platformUrl] : undefined;
+    if (current !== undefined) return { requestMachineId: current };
+    if (corrupt) return { error: new Error('待完成 machineId 文件损坏，无法确认目标代际') };
+    return {};
+  } catch (error) {
+    return { error };
+  }
+}
+
+/**
  * 解绑一个平台；省略 URL 表示全部解绑。删除主平台后首个剩余平台自动顺延。
  * 空绑定会删除 platform.json，并清理平台下发的客户端默认值。
  */
 export function removePlatformBinding(
   platformUrl?: string,
-  expected: { machineId?: string; machineToken?: string } = {},
+  expected: { machineId?: string; machineToken?: string; requestMachineId?: string } = {},
 ): { removed: PlatformBinding[]; remaining: PlatformBinding[] } {
   const normalized = platformUrl === undefined ? undefined : normalizePersistedPlatformUrl(platformUrl);
-  return withLockedBindingState((state, parent) => {
+  const result = withLockedBindingState((state, parent): {
+    removed: PlatformBinding[];
+    remaining: PlatformBinding[];
+    cleanup: 'none' | 'all' | 'removed-url' | 'absent-url';
+    requestMachineId?: string;
+    error?: unknown;
+  } => {
     const previousPrimary = primaryOf(state);
     const candidate = normalized === undefined
       ? undefined
@@ -406,14 +480,23 @@ export function removePlatformBinding(
     // A delayed frame from a replaced tunnel must not delete the new identity.
     if (candidate && ((expected.machineId !== undefined && candidate.machineId !== expected.machineId)
       || (expected.machineToken !== undefined && candidate.machineToken !== expected.machineToken))) {
-      return { removed: [], remaining: state.bindings };
+      // A replacement identity is present: never touch its pending record.
+      return { removed: [], remaining: state.bindings, cleanup: 'none' as const };
     }
     const removed = normalized === undefined
       ? [...state.bindings]
       : state.bindings.filter(binding => binding.platformUrl === normalized);
     if (normalized !== undefined && removed.length === 0) {
-      return { removed: [], remaining: state.bindings };
+      // Already absent (idempotent retry after a prior partial cleanup). The
+      // pending reconciliation below must still run so a leftover record from a
+      // failed first cleanup gets retried instead of being skipped forever.
+      return { removed: [], remaining: state.bindings, cleanup: 'absent-url' as const };
     }
+    const removalCleanup = normalized === undefined || !candidate
+      ? {}
+      : candidate.requestMachineId !== undefined || expected.requestMachineId !== undefined
+        ? { requestMachineId: expected.requestMachineId ?? candidate.requestMachineId }
+        : capturePendingMachineIdForCleanup(normalized);
     const remaining = normalized === undefined
       ? []
       : state.bindings.filter(binding => binding.platformUrl !== normalized);
@@ -422,7 +505,11 @@ export function removePlatformBinding(
       writeRevision(state.revision + 1);
       parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
       clearPlatformClientDefaults();
-      return { removed, remaining };
+      return {
+        removed, remaining,
+        ...removalCleanup,
+        cleanup: normalized === undefined ? ('all' as const) : ('removed-url' as const),
+      };
     }
     const primary = previousPrimary && remaining.some(binding => binding.platformUrl === previousPrimary.platformUrl)
       ? previousPrimary.platformUrl
@@ -433,8 +520,75 @@ export function removePlatformBinding(
     const data = serializeCommit({ revision: nextRevision, primary, bindings: remaining });
     writeRevision(nextRevision);
     parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
-    return { removed, remaining };
+    return {
+      removed, remaining,
+      ...removalCleanup,
+      cleanup: normalized === undefined ? ('all' as const) : ('removed-url' as const),
+    };
   });
+  // A remote removal may only delete the request-side pending generation that
+  // was captured when that operation started. In particular, an absent-url
+  // retry must never confuse a newer pending record with its own leftover.
+  if (result.cleanup === 'removed-url' && result.error !== undefined) {
+    throw new PlatformPendingCleanupError(result.requestMachineId, result.error);
+  }
+  if (result.cleanup === 'all') {
+    try {
+      clearPendingPlatformMachineId();
+    } catch (error) {
+      throw new PlatformPendingCleanupError(undefined, error);
+    }
+  } else if (result.cleanup === 'removed-url') {
+    if (result.requestMachineId !== undefined) {
+      try {
+        clearPendingPlatformMachineId(normalized, result.requestMachineId);
+      } catch (error) {
+        throw new PlatformPendingCleanupError(result.requestMachineId, error);
+      }
+    }
+    // No pending record existed when the binding was removed. Do not touch a
+    // record that a newer bind may create after the binding lock is released.
+  } else if (result.cleanup === 'absent-url') {
+    const hasExpectedIdentity = expected.machineId !== undefined
+      || expected.machineToken !== undefined
+      || expected.requestMachineId !== undefined;
+    if (!hasExpectedIdentity) {
+      // A direct, explicit unbind is authoritative; remote/supervisor callers
+      // always provide the expected identity and take the guarded path below.
+      try {
+        clearPendingPlatformMachineId(normalized);
+      } catch (error) {
+        throw new PlatformPendingCleanupError(expected.requestMachineId, error);
+      }
+    } else {
+      const expectedRequestId = expected.requestMachineId ?? expected.machineId;
+      try {
+        if (expectedRequestId === undefined) {
+          const current = capturePendingMachineIdForCleanup(normalized!);
+          if (current.error !== undefined) throw current.error;
+          if (current.requestMachineId !== undefined) {
+            throw new PlatformPendingCleanupError(undefined, new Error('旧解绑记录缺少请求 machineId 别名，无法确认待清理代际'));
+          }
+        } else {
+          const cleared = clearPendingPlatformMachineId(normalized, expectedRequestId);
+          if (!cleared && expected.requestMachineId === undefined) {
+            // Legacy durable rows have no request alias. A missing target means
+            // the old cleanup is done; a different target is not proof of
+            // ownership, so keep the durable retry instead of deleting it.
+            const current = capturePendingMachineIdForCleanup(normalized!);
+            if (current.error !== undefined) throw current.error;
+            if (current.requestMachineId !== undefined) {
+              throw new PlatformPendingCleanupError(undefined, new Error('旧解绑记录缺少请求 machineId 别名，无法确认待清理代际'));
+            }
+          }
+        }
+      } catch (error) {
+        if (error instanceof PlatformPendingCleanupError) throw error;
+        throw new PlatformPendingCleanupError(expected.requestMachineId, error);
+      }
+    }
+  }
+  return result;
 }
 
 /** 旧的全量解绑接口：文件不存在或删除失败均按已清理处理。 */
@@ -444,6 +598,11 @@ export function clearPlatformBinding(): void {
   } catch {
     // Preserve the legacy best-effort cleanup contract on unsafe/broken stores.
     try { unlinkSecureHostFileSync(PLATFORM_BINDING_PATH); } catch { /* ignore */ }
+  }
+  try {
+    clearPendingPlatformMachineId();
+  } catch {
+    try { unlinkSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH); } catch { /* ignore */ }
   }
   clearPlatformClientDefaults();
 }
@@ -555,16 +714,23 @@ function normalizePendingRemoval(raw: unknown): PendingPlatformRemoval {
     throw new Error('平台待删除记录文件损坏');
   }
   try {
+    const requestMachineId = record.requestMachineId === undefined
+      ? undefined
+      : typeof record.requestMachineId === 'string' && record.requestMachineId.trim()
+        ? record.requestMachineId.trim()
+        : null;
+    if (requestMachineId === null) throw new Error('平台待删除记录文件损坏');
     const identity = {
       platformUrl: normalizePersistedPlatformUrl(record.platformUrl),
       machineId: record.machineId.trim(),
       machineToken: record.machineToken,
+      ...(requestMachineId !== undefined ? { requestMachineId } : {}),
     };
     if (record.removalId === undefined) {
       // R3 v1 rows had only an identity triple. A deterministic migration ID
       // lets their cleanup coexist with newer revocation generations.
       const digest = createHash('sha256').update(JSON.stringify([
-        identity.platformUrl, identity.machineId, identity.machineToken,
+        identity.platformUrl, identity.machineId, identity.machineToken, identity.requestMachineId ?? null,
       ])).digest('base64url');
       return { removalId: `legacy-${digest}`, ...identity };
     }
@@ -585,7 +751,8 @@ function pendingRemovalKey(item: PendingPlatformRemoval): string {
 function samePendingIdentity(left: PendingPlatformRemoval, right: PendingPlatformRemoval): boolean {
   return left.platformUrl === right.platformUrl
     && left.machineId === right.machineId
-    && left.machineToken === right.machineToken;
+    && left.machineToken === right.machineToken
+    && left.requestMachineId === right.requestMachineId;
 }
 
 function parsePendingPlatformRemovals(raw: string | null): PendingPlatformRemoval[] {
@@ -655,4 +822,297 @@ export function removePendingPlatformRemoval(item: PendingPlatformRemovalInput):
     else parent.writeLeaf(serializePendingPlatformRemovals(remaining), PLATFORM_BINDING_MAX_BYTES);
     return true;
   }));
+}
+
+interface PendingMachineIdsParseResult {
+  entries: Record<string, string>;
+  corrupt: boolean;
+}
+
+function parsePendingMachineIds(raw: string | null): PendingMachineIdsParseResult {
+  if (raw === null) return { entries: {}, corrupt: false };
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { entries: {}, corrupt: true };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { entries: {}, corrupt: true };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1 || !record.entries || typeof record.entries !== 'object' || Array.isArray(record.entries)) {
+    return { entries: {}, corrupt: true };
+  }
+  const entries: Record<string, string> = {};
+  let corrupt = false;
+  for (const [rawUrl, rawMachineId] of Object.entries(record.entries as Record<string, unknown>)) {
+    if (typeof rawMachineId !== 'string') {
+      corrupt = true;
+      continue;
+    }
+    const machineId = rawMachineId.trim();
+    if (!machineId) {
+      corrupt = true;
+      continue;
+    }
+    try {
+      const normalized = normalizePersistedPlatformUrl(rawUrl);
+      if (normalized !== rawUrl) corrupt = true;
+      entries[normalized] = machineId;
+    } catch {
+      corrupt = true;
+    }
+  }
+  return { entries, corrupt };
+}
+
+function serializePendingMachineIds(entries: Record<string, string>): string {
+  const data = `${JSON.stringify({ version: 1, entries }, null, 2)}\n`;
+  if (Buffer.byteLength(data, 'utf8') > PLATFORM_BINDING_MAX_BYTES) {
+    throw new Error(`平台待完成绑定状态超过 ${PLATFORM_BINDING_MAX_BYTES} 字节上限，本次未写入`);
+  }
+  return data;
+}
+
+function pendingMachineIdFileExists(): boolean {
+  try {
+    lstatSync(PLATFORM_PENDING_MACHINE_ID_PATH);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    return true;
+  }
+}
+
+/**
+ * Durably allocate or reuse a per-platform pending machineId BEFORE sending
+ * network bind requests so retries after crashes/timeouts stay idempotent.
+ * Recovers cleanly from corrupt/truncated JSON while still failing closed on
+ * unsafe host-authority shapes (symlinks, non-0600 modes).
+ */
+export function ensurePendingPlatformMachineId(
+  platformUrl: string,
+  generate?: () => string,
+): string {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
+    const { entries, corrupt } = parsePendingMachineIds(parent.readLeaf(PLATFORM_BINDING_MAX_BYTES));
+    if (Object.prototype.hasOwnProperty.call(entries, normalized)) {
+      if (corrupt) {
+        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      }
+      return entries[normalized]!;
+    }
+    const machineId = (generate ? generate() : randomBytes(8).toString('hex')).trim();
+    if (!machineId) throw new Error('生成的机器 ID 不能为空');
+    entries[normalized] = machineId;
+    parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+    return machineId;
+  }));
+}
+
+/**
+ * Resolve the stable machineId for a platform atomically across BOTH the
+ * committed binding store and the pre-request pending store.
+ *
+ * The read-and-allocate runs inside the same `platform.json` leaf lock that
+ * serializes {@link upsertPlatformBinding} commits. Without that critical
+ * section a concurrent bind could commit its binding and clear the pending
+ * entry between a caller's "read existing" and its pending allocation, making
+ * the late caller mint a second machineId. A committed binding always wins.
+ */
+export function resolvePendingPlatformMachineId(
+  platformUrl: string,
+  generate?: () => string,
+): string {
+  const normalized = normalizePlatformUrl(platformUrl);
+  return withLockedBindingState(state => {
+    const committed = state.bindings.find(binding => binding.platformUrl === normalized);
+    if (committed?.machineId) return committed.machineId;
+    return ensurePendingPlatformMachineId(normalized, generate);
+  });
+}
+
+/**
+ * Clear one platform's pending machineId (or all when platformUrl is omitted).
+ *
+ * When `expectedMachineId` is supplied for a single-URL clear, the entry is
+ * deleted only if it still holds that exact id. This is the generation guard
+ * for a stale bind-completion cleanup: an old attempt must never remove a
+ * newer generation's pending allocation. Omit it for an explicit unbind that
+ * has already advanced the generation tombstone.
+ */
+export function clearPendingPlatformMachineId(
+  platformUrl?: string,
+  expectedMachineId?: string,
+): boolean {
+  let normalized: string | undefined;
+  if (platformUrl !== undefined) {
+    try {
+      normalized = normalizePersistedPlatformUrl(platformUrl);
+    } catch {
+      return false;
+    }
+  }
+  if (!pendingMachineIdFileExists()) return false;
+  return withSecureHostParentSync(PLATFORM_PENDING_MACHINE_ID_PATH, parent => parent.withLeafLock(() => {
+    if (normalized === undefined) {
+      return parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+    }
+    const raw = parent.readLeaf(PLATFORM_BINDING_MAX_BYTES);
+    if (raw === null) return false;
+    const { entries, corrupt } = parsePendingMachineIds(raw);
+    const current = Object.prototype.hasOwnProperty.call(entries, normalized) ? entries[normalized]! : undefined;
+    if (expectedMachineId !== undefined) {
+      // Conditional cleanup from a bind completion. A missing or mismatched
+      // entry belongs to a newer generation and must be preserved.
+      if (current === undefined || current !== expectedMachineId) return false;
+      // Exact match: remove the target. If a sibling entry was corrupt, the
+      // parsed `entries` already dropped it; rewrite the surviving valid rows so
+      // the corrupt sibling is purified instead of freezing the whole file.
+      delete entries[normalized];
+      if (Object.keys(entries).length === 0) {
+        parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+      } else {
+        parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+      }
+      return true;
+    }
+    const hadEntry = current !== undefined;
+    delete entries[normalized];
+    if (Object.keys(entries).length === 0) {
+      parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+      return hadEntry;
+    }
+    if (hadEntry || corrupt) {
+      parent.writeLeaf(serializePendingMachineIds(entries), PLATFORM_BINDING_MAX_BYTES);
+    }
+    return hadEntry;
+  }));
+}
+
+export type PlatformUnbindScope =
+  | { mode: 'all' }
+  | { mode: 'url'; url: string }
+  | { mode: 'sole' };
+
+export type PlatformUnbindOutcome =
+  | { kind: 'multiple'; bindings: PlatformBinding[] }
+  | { kind: 'all'; removed: PlatformBinding[]; pendingCleared: boolean }
+  | { kind: 'removed'; platformUrl: string; removed: PlatformBinding[]; pendingCleared: boolean }
+  | { kind: 'pending-only'; platformUrl: string | null; pendingCleared: boolean }
+  | { kind: 'empty' };
+
+/** Snapshot the pending store for the invalidation decision; never throws on corrupt content. */
+function inspectPendingForUnbind(normalizedUrl: string | undefined): {
+  fileExists: boolean;
+  relevant: boolean;
+} {
+  if (!pendingMachineIdFileExists()) return { fileExists: false, relevant: false };
+  let raw: string | null;
+  try {
+    raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+  } catch {
+    // Unsafe host shape (symlink/0644): fail closed as relevant so the generation
+    // is advanced; the subsequent clear re-raises for the caller to surface.
+    return { fileExists: true, relevant: true };
+  }
+  const { entries, corrupt } = parsePendingMachineIds(raw);
+  if (normalizedUrl === undefined) {
+    return { fileExists: true, relevant: corrupt || Object.keys(entries).length > 0 };
+  }
+  return {
+    fileExists: true,
+    relevant: corrupt || Object.prototype.hasOwnProperty.call(entries, normalizedUrl),
+  };
+}
+
+/**
+ * Atomically perform a CLI unbind,收口 three writes that must agree:
+ * committed-binding deletion, pending machineId cleanup, and generation
+ * revision advance.
+ *
+ * Everything runs inside the single `platform.json` leaf lock. The revision
+ * tombstone is persisted BEFORE either delete (write-ahead), so a crash at any
+ * point leaves the generation invalidated and the operation retryable: the
+ * dangerous half-state "pending removed but revision not advanced" is
+ * structurally unreachable. A corrupt pending record still invalidates the
+ * generation rather than being silently ignored.
+ *
+ * `sole` preserves the multi-platform guard under the lock: >1 bindings yields
+ * `multiple` without mutating; 1 removes that binding; 0 clears orphan pending.
+ */
+export function unbindPlatformAtomic(scope: PlatformUnbindScope): PlatformUnbindOutcome {
+  let requestedUrl: string | undefined;
+  if (scope.mode === 'url') requestedUrl = normalizePersistedPlatformUrl(scope.url);
+
+  return withLockedBindingState((state, parent) => {
+    if (scope.mode === 'sole' && state.bindings.length > 1) {
+      return { kind: 'multiple', bindings: state.bindings };
+    }
+
+    const removeAll = scope.mode === 'all'
+      || (scope.mode === 'sole' && state.bindings.length === 0);
+    // For `sole` with exactly one binding, target that binding's URL.
+    const normalizedUrl = scope.mode === 'url'
+      ? requestedUrl
+      : (!removeAll && scope.mode === 'sole' ? state.bindings[0]!.platformUrl : undefined);
+
+    const removed = removeAll
+      ? [...state.bindings]
+      : state.bindings.filter(binding => binding.platformUrl === normalizedUrl);
+    const remaining = removeAll
+      ? []
+      : state.bindings.filter(binding => binding.platformUrl !== normalizedUrl);
+    const hasBinding = removed.length > 0;
+
+    const pendingScopeUrl = removeAll ? undefined : normalizedUrl;
+    const pending = inspectPendingForUnbind(pendingScopeUrl);
+
+    // Explicit --all always invalidates (historical behaviour). For a targeted /
+    // sole unbind, invalidate when a binding or relevant pending record exists.
+    const invalidate = scope.mode === 'all' || hasBinding || pending.relevant;
+
+    // Write-ahead generation tombstone before any deletion.
+    const nextRevision = state.revision + 1;
+    if (invalidate) writeRevision(nextRevision);
+
+    if (hasBinding) {
+      const previousPrimary = primaryOf(state);
+      if (remaining.length === 0) {
+        parent.removeLeaf(PLATFORM_BINDING_MAX_BYTES);
+        clearPlatformClientDefaults();
+      } else {
+        const primary = previousPrimary && remaining.some(b => b.platformUrl === previousPrimary.platformUrl)
+          ? previousPrimary.platformUrl
+          : remaining[0]!.platformUrl;
+        const nextPrimary = remaining.find(binding => binding.platformUrl === primary)!;
+        if (!sameIdentity(previousPrimary, nextPrimary)) clearPlatformClientDefaultsForRebind();
+        const data = serializeCommit({ revision: nextRevision, primary, bindings: remaining });
+        parent.writeLeaf(data, PLATFORM_BINDING_MAX_BYTES);
+      }
+    }
+
+    // Clear pending after the revision is durable. Nested pending lock; lock
+    // order is always binding -> pending (no reverse nesting exists).
+    const pendingCleared = clearPendingPlatformMachineId(pendingScopeUrl);
+
+    if (scope.mode === 'all') {
+      return { kind: 'all', removed, pendingCleared };
+    }
+    if (hasBinding) {
+      return {
+        kind: 'removed',
+        platformUrl: normalizedUrl ?? removed[0]!.platformUrl,
+        removed,
+        pendingCleared,
+      };
+    }
+    if (invalidate) {
+      return { kind: 'pending-only', platformUrl: normalizedUrl ?? null, pendingCleared };
+    }
+    return { kind: 'empty' };
+  });
 }

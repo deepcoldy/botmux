@@ -18,6 +18,7 @@ import {
   parseWorkflowDaemonMutationBody,
 } from './daemon-ipc-body.js';
 import type { ScheduledTask } from '../../types.js';
+import type { ScheduleExecutionSession } from '../../core/schedule-execution-target.js';
 import type { V3WorkflowGateOrigin } from './event-contract.js';
 import {
   authorizeV3RunEditForCurrentTuple,
@@ -52,7 +53,7 @@ export function isV3SessionRunMutation(value: string): value is V3SessionRunMuta
  *  sandboxed main sessions. */
 export type V3RelayScheduleAuth = Pick<
   V3SessionRelayAuthInput,
-  'loadScheduledTask' | 'isScheduleOwnerAllowed' | 'isScheduledTurnLive'
+  'loadScheduledTask' | 'isScheduleOwnerAllowed' | 'isScheduledTurnLive' | 'scheduleExecutionSession'
 >;
 
 /** Single construction point for the scheduled-turn primitives of every
@@ -61,11 +62,13 @@ export function v3ScheduleTurnRelayAuth(input: {
   loadTask: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   isOwnerAllowed: (larkAppId: string, ownerOpenId: string) => boolean;
   isTurnLive: (turnId: string) => boolean;
+  executionSession?: ScheduleExecutionSession;
 }): V3RelayScheduleAuth {
   return {
     loadScheduledTask: input.loadTask,
     isScheduleOwnerAllowed: input.isOwnerAllowed,
     isScheduledTurnLive: input.isTurnLive,
+    ...(input.executionSession ? { scheduleExecutionSession: input.executionSession } : {}),
   };
 }
 
@@ -156,6 +159,7 @@ export interface V3SessionRelayAuthInput {
    *  sandboxed CLI behind this relay can write. Required only when a
    *  `schedule:` turn is presented; absent → fail closed. */
   loadScheduledTask?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
+  scheduleExecutionSession?: ScheduleExecutionSession;
   /**
    * Live owner gate for scheduled turns: must return true iff the task's
    * creator (ownerOpenId) is still authorized for the bot. The daemon injects
@@ -307,6 +311,7 @@ function authenticateRelaySession(input: V3SessionRelayAuthInput): RelayAuthenti
       loadTask: input.loadScheduledTask,
       sessionLarkAppId: current.larkAppId,
       sessionChatId: current.chatId,
+      executionSession: input.scheduleExecutionSession,
       isOwnerAllowed: gate,
       ...(input.isScheduledTurnLive
         ? { isScheduledTurnLive: input.isScheduledTurnLive }

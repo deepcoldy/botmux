@@ -34,7 +34,7 @@ import { FinalOutputHandoffHost, FinalOutputRejectedError } from '../src/service
 import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
-import { privateGuidance, type GuidanceIo } from '../src/services/private-guidance.js';
+import { privateGuidance, recordLateGuidanceFailure, recordLateGuidanceFinal, type GuidanceIo } from '../src/services/private-guidance.js';
 import { productionFunction } from './helpers/codex-async-answer-function-harness.js';
 import {
   decideFailureDispatcherMention,
@@ -72,6 +72,9 @@ vi.mock('../src/im/lark/client.js', () => ({
   MessageWithdrawnError: class MessageWithdrawnError extends Error {
     constructor(id: string) { super(`withdrawn: ${id}`); this.name = 'MessageWithdrawnError'; }
   },
+  MessageUpdateExpiredError: class MessageUpdateExpiredError extends Error {
+    constructor(id: string) { super(`expired: ${id}`); this.name = 'MessageUpdateExpiredError'; }
+  },
 }));
 
 vi.mock('../src/im/lark/doc-comment.js', () => ({
@@ -90,7 +93,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
@@ -187,7 +190,7 @@ import {
   __testOnly_resetOrdinaryImDeliveries,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
-import { MessageWithdrawnError } from '../src/im/lark/client.js';
+import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { markRetryAttempt } from '../src/services/failed-turn-retry.js';
 import { holdPurgeClickRollback, PURGE_CONTINUATION_WITHHELD, PURGE_IMAGES_NOT_APPLIED } from '../src/services/image-purge-recovery.js';
 import { emitSessionLifecycleHook } from '../src/services/session-lifecycle-hooks.js';
@@ -382,7 +385,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
-  it('persists a late duty final through the real no-waiter final_output branch after restart', async () => {
+  it.each(['final', 'failure', 'live failure'])('persists a private %s before acknowledging worker delivery', async outcome => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.session.larkAppId = 'app_test';
@@ -397,17 +400,114 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const running = await call({ op: 'open' });
     const turn = running.turns[0]!;
     expect(turn.state).toBe('running');
-    ds.pendingWaitPromises = undefined; // daemon restart drops the expired waiter
+    const id = turn.dispatchTurnId!;
+    if (outcome === 'live failure') {
+      ds.pendingWaitPromises = new Map([[id, { resolve: vi.fn(), reject: () => {
+        if (!recordLateGuidanceFailure(config.session.dataDir, ds.session, id)) throw new Error('missing private record');
+      } }]]);
+    } else {
+      ds.pendingWaitPromises = undefined; // Restart drops the in-memory waiter.
+    }
     const sessionReply = vi.fn(async () => 'om_should_not_send');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const complete = vi.fn();
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
-    deliver(ds, { ...finalOutputMsg(), turnId: turn.dispatchTurnId!, content: 'late after restart' }, 'tag', 0, complete);
-    expect(complete).toHaveBeenCalledExactlyOnceWith(true);
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'late after restart', turnFailed: outcome !== 'final' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(false);
+    if (outcome === 'live failure') expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
     expect(sessionReply).not.toHaveBeenCalled();
-    expect((await call({ op: 'open' })).turns[0]).toMatchObject({
-      answer: 'late after restart', answeredAt: expect.any(Number),
-    });
+    const saved = (await call({ op: 'open' })).turns[0];
+    expect(saved).toMatchObject(outcome === 'final' ? { answer: msg.content, answeredAt: expect.any(Number) }
+      : { state: 'failed', answer: '', answeredAt: expect.any(Number) });
+  });
+
+  it('keeps a live private success waiter retryable when the record write fails', async () => {
+    // The background-history waiter installs a retained sink whose resolve
+    // persists the guidance record. A failed durable write must surface as
+    // onComplete(false) (never escape the delivery contract) and keep the
+    // exact waiter so a redelivered final can persist the body.
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = 'app_test';
+    ds.session.sessionId = 'sid-duty-live-success-write';
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    await call({ op: 'append', revision: opened.revision, text: 'long task' });
+    const turn = (await call({ op: 'open' })).turns[0]!;
+    const id = turn.dispatchTurnId!;
+    ds.pendingWaitPromises = new Map([[id, {
+      resolve: (text: string) => {
+        if (!recordLateGuidanceFinal(config.session.dataDir, ds.session, id, text)) {
+          throw new Error('missing private record');
+        }
+        ds.pendingWaitPromises?.delete(id); // retained sink's drop()
+      },
+      reject: vi.fn(),
+    }]]);
+    initWorkerPool({ sessionReply: vi.fn(async () => 'om_noop'), getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const msg = { ...finalOutputMsg(), turnId: id, content: 'live answer' };
+    const folder = join(config.session.dataDir, 'duty-sessions');
+    renameSync(folder, folder + '-offline');
+    expect(() => deliver(ds, msg, 'tag', 0, complete)).not.toThrow();
+    expect(complete).toHaveBeenLastCalledWith(false);
+    expect(ds.pendingWaitPromises?.has(id)).toBe(true);
+    renameSync(folder + '-offline', folder);
+    deliver(ds, msg, 'tag', 0, complete);
+    expect(complete).toHaveBeenLastCalledWith(true);
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: 'live answer' });
+  });
+
+  it.each(['native', 'handoff'] as const)('restores a private answer without a live waiter through %s', async transport => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.larkAppId = ds.larkAppId;
+    ds.session.sessionId = `sid-duty-${transport}`;
+    const io: GuidanceIo = {
+      context: async () => ({ question: 'question' }), conversation: async () => [],
+      generate: async () => ({ answer: '', draft: '', waiting: true }), publish: vi.fn(),
+    };
+    const call = (input: object) => privateGuidance(config.session.dataDir, ds.session, input, io);
+    const opened = await call({ op: 'open' });
+    const queued = await call({ op: 'append', revision: opened.revision, text: 'queued private input' });
+    const turnId = queued.turns[0]!.dispatchTurnId!;
+    const sessionReply = vi.fn(async () => 'om_should_not_send');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const base = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, content: 'recovered answer' };
+    if (transport === 'native') {
+      ds.session.cliId = 'codex-app';
+      ds.session.codexAppDispatchLedger = [{ dispatchId: 'private-dispatch', turnId, state: 'prepared',
+        content: '', deliverySink: 'http_wait' }];
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      await ds.worker!.listeners('message')[0]({
+        ...base, codexAppSettlement: { requestId: 'private-settle', generation: 'private-generation', seq: 1,
+          dispatchId: 'private-dispatch' },
+      });
+      expect(ds.worker!.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId: 'private-settle', ok: true,
+      }));
+    } else {
+      ds.initConfig = { ...ds.initConfig, finalOutputHandoff: { version: 2, token: 'private-handoff' } };
+      __testOnly_setupWorkerHandlers(ds, ds.worker!);
+      const snapshot = outputSnapshot(ds.larkAppId, base);
+      await ds.worker!.listeners('message')[0]({
+        ...base, handoff: { version: 2, token: 'private-handoff', id: snapshot.id, fingerprint: snapshot.fingerprint },
+      });
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(snapshot.id)?.state).toBe('settled');
+    }
+    expect((await call({ op: 'open' })).turns[0]).toMatchObject({ answer: base.content });
+    expect(sessionReply).not.toHaveBeenCalled();
   });
 
   it.each([3_000_000, 8_000_000])('delivers a %i-byte MiniMax final as one Markdown file after a transient send failure', async size => {
@@ -485,13 +585,14 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const msg = { ...finalOutputMsg(), content: unresolved, linkRefMode: 'enabled' as const };
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
 
-    deliver(ds, msg, 'tag', 0);
-    await vi.advanceTimersByTimeAsync(30_000);
+    const delivered = new Promise<boolean>(resolve => deliver(ds, msg, 'tag', 0, resolve));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await delivered).toBe(true);
 
     expect(sessionReply).toHaveBeenCalledOnce();
     expect(sessionReply.mock.calls[0][1]).toContain(fullUrl);
     expect(sessionReply.mock.calls[0][1]).not.toContain('{{botmux_link:');
-    await vi.waitFor(() => expect(clearPendingDraft).toHaveBeenCalledOnce());
+    expect(clearPendingDraft).toHaveBeenCalledOnce();
     expect(msg.content).toBe(unresolved);
   });
 
@@ -8310,5 +8411,65 @@ describe('purge-and-continue on the daemon side', () => {
     expect(sendWorkerInput(ds, { content: 'continue' }, 'retry-purge', { purgeUndersizedImages: true })).toBe(false);
     expect(ds.session.queuedActivationTail ?? []).toHaveLength(0);
     expect((ds.worker as any).send).not.toHaveBeenCalled();
+  });
+});
+
+describe('streaming card PATCH failure handling in bridge-final-output-retry client mock (#5192)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    updateMessageMock.mockReset();
+    updateMessageMock.mockImplementation(async () => {});
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    setActiveSessionsRegistry(undefined);
+  });
+
+  it('handles a rejected streaming card PATCH without throwing a missing MessageUpdateExpiredError export', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_patch';
+    ds.currentTurnId = 'om_turn_patch';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new Error('transient patch failure'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 1',
+      status: 'working',
+      turnId: 'om_turn_patch',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBe('om_stream_patch');
+  });
+
+  it('clears ds.streamCardId cleanly when a streaming card PATCH fails with MessageUpdateExpiredError', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.streamCardId = 'om_stream_expired';
+    ds.currentTurnId = 'om_turn_expired';
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any, { ready: true, failureNotified: false });
+    updateMessageMock.mockRejectedValueOnce(new MessageUpdateExpiredError('om_stream_expired'));
+
+    (ds.worker as any).emit('message', {
+      type: 'screen_update',
+      content: 'running step 2',
+      status: 'working',
+      turnId: 'om_turn_expired',
+    } satisfies Extract<WorkerToDaemon, { type: 'screen_update' }>);
+
+    await vi.waitFor(() => expect(updateMessageMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false));
+    expect(ds.streamCardId).toBeUndefined();
   });
 });

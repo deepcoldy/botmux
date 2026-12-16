@@ -24,7 +24,7 @@
  * last drain (trajectory is always >= assignment in write activity). Per-file
  * byte frontiers live in the drainer state.
  */
-import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
+import { constants, existsSync, fstatSync, openSync, closeSync, readFileSync, readdirSync, readSync, statSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJsonlWindow } from './jsonl-cursor.js';
@@ -42,6 +42,141 @@ import {
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
 const TRAJECTORY_FILE = 'trajectory.jsonl';
+
+// The native interaction.ask dialog can leave an apparently idle composer
+// visible for 120s. Allow for delivery of the result, but don't hold an
+// abandoned tool forever if the CLI never writes the matching row.
+const DOUBAO_QUESTION_HOLD_MS = 150_000;
+
+class DoubaoToolState {
+  // A legacy checkpoint can include several possible openings of the same
+  // request. Deduplicate within each occurrence and across all live replays.
+  private readonly seen = new Map<string, number>();
+  readonly questions = new Map<string, number>();
+  liveCount = 0;
+
+  record(entries: readonly CodexCotEntry[], restoredDeadline?: number, occurrence = 0): void {
+    for (const entry of entries) {
+      if (entry?.kind === 'tool_result') {
+        // The bounded recovery window can contain a result without its call.
+        if (restoredDeadline !== undefined) this.seen.set(entry.id, occurrence);
+        this.questions.delete(entry.id);
+        continue;
+      }
+      if (entry?.kind !== 'tool_call' || typeof entry.id !== 'string' || !entry.id) continue;
+      const prior = this.seen.get(entry.id);
+      if (prior !== undefined && (restoredDeadline === undefined || prior === occurrence)) continue;
+      this.seen.set(entry.id, occurrence);
+      // Historical calls suppress replays but never contribute to export status.
+      if (restoredDeadline === undefined) this.liveCount++;
+      if (entry.name === 'interaction.ask') {
+        this.questions.set(entry.id, restoredDeadline ?? Date.now() + DOUBAO_QUESTION_HOLD_MS);
+      }
+    }
+  }
+}
+
+/** The live CLI can keep appending while we recover. Only publish a complete
+ *  checkpoint window from one regular file. On growth compare the same bytes
+ *  once, without consuming the new tail or retrying until the writer stops. */
+function scanQuestionWindow(path: string, from: number, frontier: number, initial: Stats,
+  onLine: (line: string, offset: number) => void): boolean {
+  const unchangedOrGrown = (before: Stats, after: Stats) => before.dev === after.dev && before.ino === after.ino
+    && (after.size > before.size || (after.size === before.size
+      && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs));
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || !unchangedOrGrown(initial, opened)) return false;
+    const readWindow = () => {
+      const bytes = Buffer.alloc(frontier - from);
+      return readSync(fd, bytes, 0, bytes.length, from) === bytes.length ? bytes : undefined;
+    };
+    const bytes = readWindow();
+    if (!bytes || bytes.at(-1) !== 0x0a) return false;
+    let cursor = 0;
+    while (cursor < bytes.length) {
+      const end = bytes.indexOf(0x0a, cursor);
+      onLine(bytes.toString('utf8', cursor, end), from + cursor);
+      cursor = end + 1;
+    }
+    const after = statSync(path);
+    if (!unchangedOrGrown(opened, after)) return false;
+    if (after.size === initial.size) return true;
+    return readWindow()?.equals(bytes) === true && unchangedOrGrown(after, statSync(path));
+  } finally { closeSync(fd); }
+}
+
+/** Only observe calls attributed by the queue. No question text or answers
+ *  are needed. Scope by turn object so a stop or retry cannot inherit a wait. */
+export class DoubaoTurnTools {
+  private readonly states = new WeakMap<CodexPendingTurn, DoubaoToolState>();
+
+  observe(turn: CodexPendingTurn, entries: readonly CodexCotEntry[]): void {
+    let state = this.states.get(turn);
+    if (!state) this.states.set(turn, state = new DoubaoToolState());
+    state.record(entries);
+  }
+
+  count(turn: CodexPendingTurn): number {
+    return this.states.get(turn)?.liveCount ?? 0;
+  }
+
+  /** Only called after doubaoLiveUser proved the surviving execution. The
+   *  checkpoint has already consumed these rows. Restore the wait without
+   *  replaying progress or changing the export status count. Native rows lack
+   *  timestamps. Neither a reattach nor a post-checkpoint append can date
+   *  a question that was already observed at the saved frontier. */
+  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number,
+    journalPath?: string, exportOnly = false): void {
+    if (this.states.has(turn) || !Number.isSafeInteger(mark) || !Number.isSafeInteger(frontier)
+      || mark < 0 || mark >= frontier) return;
+    try {
+      const stat = statSync(path);
+      const checkpointTime = journalPath ? statSync(journalPath).mtimeMs : stat.mtimeMs;
+      const lastWrite = Math.min(stat.mtimeMs, checkpointTime);
+      if (stat.size < frontier || Math.floor(lastWrite) > Date.now()) return;
+      const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
+      let state = new DoubaoToolState();
+      const start = Math.max(mark, frontier - 1024 * 1024);
+      // An old submit cursor may precede several matching rows or even
+      // start on a tool, just like a new pinned cursor. A cropped prefix
+      // can already contain progress from the current turn.
+      const request = turn.nativeInputText;
+      let opening = start === mark ? undefined : start;
+      // Probe one delimiter byte so a complete row exactly at the window
+      // boundary is not discarded as a partial line.
+      const complete = scanQuestionWindow(path, start === mark ? start : start - 1, frontier, stat,
+        (line, offset) => {
+          if (offset < start) return;
+          const event = parseTrajectoryLine(path, line, offset);
+          if (!event) return;
+          if ('userRow' in event) {
+            // A match can be an echo in a later poll. Preserve any already
+            // attributed waits, but let a reused ID start a new question.
+            if (request && userRowOpens(event.userRow, request)) {
+              if (opening === undefined) state = new DoubaoToolState();
+              opening = offset;
+            }
+            return;
+          }
+          if (event.kind === 'cot' && turn.nativeUserProof) opening ??= offset;
+          if (event.kind === 'assistant_final' && !exportOnly) state.questions.clear();
+          else if (event.cotEntries) state.record(event.cotEntries, deadline, opening);
+        });
+      // Keep seen IDs even for answered or expired asks replayed past the cursor.
+      if (complete) this.states.set(turn, state);
+    } catch { /* Missing evidence cannot block the normal idle recovery. */ }
+  }
+
+  waiting(turn: CodexPendingTurn): boolean {
+    const pending = this.states.get(turn)?.questions;
+    if (!pending || !turn.started || turn.finalText !== undefined) return false;
+    const now = Date.now();
+    for (const deadline of pending.values()) if (now < deadline) return true;
+    return false;
+  }
+}
 
 /** A turn heading: `## [2026-11-02T05:40:07.661657173Z] 需求`. */
 const SECTION_HEADING_RE = /^## \[([^\]]+)\]\s*需求\s*$/;
@@ -343,7 +478,8 @@ export interface DoubaoExportFrontier {
  * plus the exact attributed section can prove an occurrence (including repeats).
  * Read the history in bounded chunks and retain only its rolling digest, never
  * every historical prompt. */
-export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): DoubaoExportFrontier | undefined {
+export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
+  onQuery?: (text: string) => void): DoubaoExportFrontier | undefined {
   // Local turns are synthesized from an admitted assignment user event. Its
   // UUID is retained in the turn ID, and its full text/time remain on the turn.
   const localInput = turn.isLocal && turn.turnId.startsWith('codex-local-')
@@ -378,6 +514,7 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn): Doub
       if (!text.trim()) invalid = true;
       else {
         const entry = history.add(text);
+        onQuery?.(text);
         const uuid = `${assignment}:${current.start}`;
         if (uuid === proof.uuid) {
           if (target) invalid = true;
@@ -479,6 +616,56 @@ export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unk
   }
   if (history.digest() !== frontier.queryHistoryHash) return;
   return typeof response === 'string' && response.trim() ? response : undefined;
+}
+
+/** One status paragraph Doubao writes into an export `response` per tool call:
+ *  a single line in one of the shapes observed in 2.39/2.40 (#5225). A bare
+ *  已…/正在… prefix is not enough: answers often open with 已修复… or 已完成…,
+ *  so only these shapes count, and never a line ending like a sentence. */
+const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
+  + '已使用相关工具'
+  + '|已读取 [^\\n]{1,300} 技能'
+  + '|已获取[^\\s。！？.!?]{1,30}'
+  + '|已查找文件 [^\\n]{1,300} in [^\\n]{1,300}'
+  + '|(?:已|正在)阅读内容: [^\\n]{1,300}'
+  + ')$', 'u');
+const SENTENCE_END_RE = /[。！？!?]$/u;
+const ASCII_DOT_END_RE = /\.$/u;
+// The file-search shape names a directory after ` in `. The directory may be
+// the current/parent directory (`.`, `..`, `…/.`, `…/..`), whose tail is a
+// dot even though it is a path, not an English sentence terminator.
+const DOUBAO_FILE_SEARCH_TAIL_RE = /^已查找文件 [^\n]{1,300} in ([^\n]{1,300})$/u;
+const DOT_DIRECTORY_TAIL_RE = /(?:^|\/)\.{1,2}$/u;
+
+/** True when a paragraph that otherwise matches a status shape ends like a
+ *  finished sentence and must therefore be kept as answer text. The two broad
+ *  `… in <path>` / `阅读内容: <target>` tails accept any character, so an ASCII
+ *  period is a sentence terminator; only a literal dot-directory file-search
+ *  tail is exempt. */
+function statusParagraphEndsLikeSentence(paragraph: string): boolean {
+  if (SENTENCE_END_RE.test(paragraph)) return true;
+  if (!ASCII_DOT_END_RE.test(paragraph)) return false;
+  const tail = DOUBAO_FILE_SEARCH_TAIL_RE.exec(paragraph)?.[1];
+  return tail === undefined || !DOT_DIRECTORY_TAIL_RE.test(tail);
+}
+
+/** Doubao CLI 2.39/2.40 `--export` joins one status paragraph per tool call of
+ *  the turn in front of the final answer, separated by blank lines (#5225).
+ *  Remove exactly `toolCalls` leading paragraphs, the number of tool calls the
+ *  trajectory attributed to this turn. Every removed paragraph must look like a
+ *  status line and the answer after them must be non-empty; otherwise the
+ *  response is returned unchanged, so an unknown format or a CLI version that
+ *  no longer writes these lines never loses answer text. */
+export function stripDoubaoExportToolStatus(response: string, toolCalls: number): string {
+  if (!Number.isSafeInteger(toolCalls) || toolCalls <= 0) return response;
+  let rest = response;
+  for (let i = 0; i < toolCalls; i++) {
+    const cut = rest.indexOf('\n\n');
+    const paragraph = rest.slice(0, cut);
+    if (cut < 0 || !DOUBAO_EXPORT_TOOL_STATUS_RE.test(paragraph) || statusParagraphEndsLikeSentence(paragraph)) return response;
+    rest = rest.slice(cut + 2).replace(/^\n+/, '');
+  }
+  return rest.trim() ? rest : response;
 }
 
 /** One parsed trajectory row: a bridge event, or the whitespace-normalised

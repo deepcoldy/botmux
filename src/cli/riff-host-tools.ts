@@ -1,22 +1,42 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, extname, join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { writeAndFlush } from './stdout-flush.js';
 import {
-  RIFF_HOST_BINDING_ENV, RIFF_HOST_MAX_BYTES, riffHostFileArguments,
+  RIFF_HOST_BINDING_ENV, RIFF_HOST_MAX_BYTES, LOCAL_HOST_TOOLS_BINDING_FILE, LOCAL_HOST_TOOLS_SOCKET_PREFIX,
+  allowsLocalHostedHostToolRelay, riffHostFileArguments,
   type RiffHostBinding, type RiffHostRequest, type RiffHostResult,
 } from '../services/riff-host-tools.js';
 import { RIFF_HOST_UNREACHABLE_HINT } from '../services/riff-host-hint.js';
 import { RIFF_UPLOAD_PREFIX } from '../services/riff-upload-placeholder.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation } from './send-invocation.js';
 
+export function isLocalHostedHostTools(env: NodeJS.ProcessEnv): boolean {
+  return env.BOTMUX_READ_ISOLATION === '1' && env.BOTMUX_LARK_HOSTED === '1' && !!env.BOTMUX_SEND_RELAY?.trim();
+}
+
+export type LocalHostedHostToolDisposition = 'relay' | 'local' | 'reject';
+
+/** Keep existing relay/capability routes intact and expose only the reviewed
+ * current-session command surface through the generic host executor. */
+export function localHostedHostToolDisposition(argv: string[], env: NodeJS.ProcessEnv): LocalHostedHostToolDisposition {
+  if (!isLocalHostedHostTools(env)) return 'local';
+  const command = argv[0] ?? '';
+  if (['send', 'dispatch', 'history', 'quoted'].includes(command)) return 'local';
+  if (allowsLocalHostedHostToolRelay(argv)) return 'relay';
+  if (['bots', 'chat', 'workflow', 'create-group', 'riff-host-bind'].includes(command)) return 'reject';
+  if (command === 'vc-agent') return ['speak', 'tat-gate', 'poll'].includes(argv[1] ?? '') ? 'reject' : 'local';
+  return 'local';
+}
+
 function bindingPath(env: NodeJS.ProcessEnv): string {
   if (!env.BOTMUX_SESSION_ID) throw new Error('riff_host_session_missing');
+  if (isLocalHostedHostTools(env)) return join(env.BOTMUX_SEND_RELAY!, LOCAL_HOST_TOOLS_BINDING_FILE);
   return env[RIFF_HOST_BINDING_ENV] ?? join(resolveBotmuxDataDir({ env }), 'riff-host-bindings',
     `${createHash('sha256').update(env.BOTMUX_SESSION_ID).digest('hex')}.json`);
 }
@@ -24,7 +44,7 @@ function bindingPath(env: NodeJS.ProcessEnv): string {
 export function installRiffHostBinding(encoded: string, env = process.env): void {
   const b = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as RiffHostBinding;
   const url = new URL(b.url);
-  if (b.sessionId !== env.BOTMUX_SESSION_ID || !b.turnId || !/^[A-Za-z0-9_-]{43}$/.test(b.token)
+  if (b.sessionId !== env.BOTMUX_SESSION_ID || !b.turnId || !/^[A-Za-z0-9_-]{43}$/.test(b.token) || b.socketPath !== undefined
     || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('riff_host_binding_invalid');
   const path = bindingPath(env);
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
@@ -99,15 +119,16 @@ export interface RiffHostHttpResponse { status: number; text(): Promise<string> 
 // A host capability is sent directly to its deployment-owned endpoint. Bun's
 // global fetch snapshots proxy variables at startup and can hand private IPv6
 // addresses (and their credentials) to the sandbox's HTTP egress proxy.
-async function riffHostDirectFetch(url: string, init: RequestInit): Promise<RiffHostHttpResponse> {
+async function riffHostDirectFetch(url: string, init: RequestInit, socketPath?: string): Promise<RiffHostHttpResponse> {
   const endpoint = new URL(url);
-  if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('riff_host_endpoint_invalid');
+  if (!['http:', 'https:'].includes(endpoint.protocol) || socketPath && endpoint.protocol !== 'http:') throw new Error('riff_host_endpoint_invalid');
   const headers = Object.fromEntries(new Headers(init.headers).entries());
   const body = typeof init.body === 'string' ? init.body : undefined;
   if (body !== undefined) headers['content-length'] = String(Buffer.byteLength(body));
   return new Promise((resolve, reject) => {
     const req = (endpoint.protocol === 'https:' ? httpsRequest : httpRequest)(endpoint, {
       method: init.method, headers, signal: init.signal ?? undefined,
+      ...(socketPath ? { socketPath } : {}),
     }, res => {
       const chunks: Buffer[] = []; let size = 0;
       res.on('data', (chunk: Buffer) => {
@@ -171,8 +192,9 @@ function riffHostTransportCause(error: unknown): string | undefined {
 }
 
 export async function callRiffHostTool(binding: RiffHostBinding, request: RiffHostRequest,
-  fetchImpl: (url: string, init: RequestInit) => Promise<RiffHostHttpResponse> = riffHostDirectFetch): Promise<RiffHostResult> {
+  fetchImpl?: (url: string, init: RequestInit) => Promise<RiffHostHttpResponse>): Promise<RiffHostResult> {
   const headers = { 'x-riff-host-token': binding.token, 'content-type': 'application/json' };
+  const fetcher = fetchImpl ?? ((url: string, init: RequestInit) => riffHostDirectFetch(url, init, binding.socketPath));
   const deadline = Date.now() + 62 * 60_000;
   let posted = false, transportFailures = 0;
   while (Date.now() < deadline) {
@@ -182,7 +204,7 @@ export async function callRiffHostTool(binding: RiffHostBinding, request: RiffHo
     const url = posted ? `${binding.url}?operationId=${encodeURIComponent(request.operationId)}` : binding.url;
     posted = true;
     let response: RiffHostHttpResponse;
-    try { response = await fetchImpl(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) }); }
+    try { response = await fetcher(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) }); }
     catch (error) {
       if (++transportFailures >= 3) {
         const cause = riffHostTransportCause(error);
@@ -228,27 +250,48 @@ export function restoreRiffHostAttachments(result: RiffHostResult): RiffHostResu
  * completes on the host or fails explicitly; it never edits sandbox-local state. */
 export async function maybeRunRiffHostTool(argv: string[], readStdin: () => Promise<string>, env = process.env): Promise<boolean> {
   if (env.BOTMUX_HOST_RELAY_AUTHORIZED === '1' || !env.BOTMUX_SESSION_ID) return false;
-  if (argv[0] === 'riff-host-bind') {
+  const localHosted = isLocalHostedHostTools(env);
+  if (argv[0] === 'riff-host-bind' && !localHosted) {
     if (argv.length !== 2) throw new Error('riff_host_binding_invalid');
     installRiffHostBinding(argv[1]!, env);
     return true;
   }
   const path = bindingPath(env);
-  if (env.BOTMUX_RIFF_HOST_TOOLS !== '1') return false;
+  if (env.BOTMUX_RIFF_HOST_TOOLS !== '1' && !localHosted) return false;
   if (['--version', '-v', '--help', '-h', 'help', 'capabilities', 'skill'].includes(argv[0] ?? '')
     || (argv[0] === 'send' && argv.includes('--dry-run'))) return false;
+  if (localHosted) {
+    const disposition = localHostedHostToolDisposition(argv, env);
+    if (disposition === 'local') return false;
+    if (disposition === 'reject') {
+      throw new Error(`hosted_sandbox_command_unsupported:${argv.slice(0, 2).join(' ')}；请在宿主会话或 Dashboard 中执行`);
+    }
+  }
   let raw: string;
   try { raw = readFileSync(path, 'utf8'); }
   catch (error) {
     // A missing binding means this turn's bootstrap did not finish; a bare
     // ENOENT sends the reader looking at the file system instead of that line.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (localHosted) throw new Error('hosted_sandbox_binding_unavailable: owning worker 的宿主工具尚未就绪，请在会话恢复后重试');
       throw new Error('riff_host_binding_missing: run this turn\'s <botmux_host_tools> bootstrap command first and check its error output');
     }
     throw error;
   }
   const b = JSON.parse(raw) as RiffHostBinding;
   if (b.sessionId !== env.BOTMUX_SESSION_ID) throw new Error('riff_host_session_mismatch');
+  if (localHosted) {
+    const endpoint = new URL(b.url);
+    const socketName = basename(b.socketPath ?? '');
+    if (!b.turnId || !/^[A-Za-z0-9_-]{43}$/.test(b.token)
+      || endpoint.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)
+      || endpoint.username || endpoint.password || endpoint.search || endpoint.hash
+      || !socketName.startsWith(LOCAL_HOST_TOOLS_SOCKET_PREFIX)
+      || !/^[A-Za-z0-9_-]{8}\.sock$/.test(socketName.slice(LOCAL_HOST_TOOLS_SOCKET_PREFIX.length))
+      || resolve(b.socketPath ?? '') !== resolve(join(env.BOTMUX_SEND_RELAY!, socketName))) {
+      throw new Error('riff_host_binding_invalid');
+    }
+  }
   let request: RiffHostRequest;
   try {
     request = await prepareRiffHostRequest(argv, readStdin);

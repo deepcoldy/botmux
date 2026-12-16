@@ -10,7 +10,7 @@
  * the real logged-in account's session store.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -21,15 +21,20 @@ import {
   doubaoSystemDirForSession,
   drainDoubaoTranscript,
   doubaoLiveUser,
+  DoubaoTurnTools,
   doubaoWorkspaceForSession,
   doubaoExportAnswer,
   doubaoExportFrontier,
+  stripDoubaoExportToolStatus,
 } from '../src/services/doubao-transcript.js';
-import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, DoubaoExportUnsupportedError, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { legacyDoubaoReply, legacyReplySnapshot } from '../src/services/doubao-legacy-reply.js';
 import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
 import { CodexBridgeQueue, wholeInputHash } from '../src/services/codex-bridge-queue.js';
+import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { readBridgeTurnJournal, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = '38459999999999999';
@@ -96,6 +101,57 @@ describe('Doubao export recovery authority', () => {
     }
   });
 
+  it('strips one leading export status paragraph per tool call of the turn, and nothing it cannot prove', () => {
+    // Shape of a Doubao 2.39/2.40 export response after tool calls (#5225).
+    const answer = '最终回答第一段\n\n最终回答第二段';
+    const exported = `已读取 demo 技能\n\n已使用相关工具\n\n正在阅读内容: https://example.com/a\n\n${answer}`;
+    expect(stripDoubaoExportToolStatus(exported, 3)).toBe(answer);
+    // Fewer known calls than status lines: remove only that many.
+    expect(stripDoubaoExportToolStatus(exported, 1)).toBe(`已使用相关工具\n\n正在阅读内容: https://example.com/a\n\n${answer}`);
+    // No tool calls known (none ran, or the count was lost on restart): unchanged.
+    expect(stripDoubaoExportToolStatus(exported, 0)).toBe(exported);
+    expect(stripDoubaoExportToolStatus('已完成部署。\n\n详情见下文', 0)).toBe('已完成部署。\n\n详情见下文');
+    // More calls than status lines: the answer would be eaten, so nothing is removed.
+    expect(stripDoubaoExportToolStatus(exported, 4)).toBe(exported);
+    expect(stripDoubaoExportToolStatus(exported, 5)).toBe(exported);
+    // A CLI that stopped writing status lines: the answer's own first paragraph stays.
+    expect(stripDoubaoExportToolStatus(answer, 1)).toBe(answer);
+    // Answers that open with 已… are not status lines, even when the count is too high.
+    expect(stripDoubaoExportToolStatus('已修复登录超时问题。\n\n改动：auth.ts 的超时从 5s 调到 30s。', 1))
+      .toBe('已修复登录超时问题。\n\n改动：auth.ts 的超时从 5s 调到 30s。');
+    expect(stripDoubaoExportToolStatus('已使用相关工具\n\n已完成部署。\n\n详情见下文', 2))
+      .toBe('已使用相关工具\n\n已完成部署。\n\n详情见下文');
+    expect(stripDoubaoExportToolStatus('已完成检查\n\n结论', 1)).toBe('已完成检查\n\n结论');
+    // A shape-matching line that ends with sentence punctuation is a real
+    // sentence, not a status line; the broad `in …` / `阅读内容: …` tails
+    // otherwise accept the trailing punctuation.
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in src。\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in src。\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已阅读内容: https://example.com/a。\n\n真正的回答', 1))
+      .toBe('已阅读内容: https://example.com/a。\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('正在阅读内容: https://example.com/a？\n\n真正的回答', 1))
+      .toBe('正在阅读内容: https://example.com/a？\n\n真正的回答');
+    // An ASCII period is also a sentence terminator for the broad tails; a real
+    // answer that happens to match the shape must survive (review P2).
+    expect(stripDoubaoExportToolStatus('已阅读内容: https://example.com/a.\n\n真正的回答', 1))
+      .toBe('已阅读内容: https://example.com/a.\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in src.\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in src.\n\n真正的回答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in foo.\n\n真正的回答', 1))
+      .toBe('已查找文件 "a.ts" in foo.\n\n真正的回答');
+    // Narrow exemption: a file-search status whose directory is `.`/`..` (or
+    // ends in `/.`/`/..`) legitimately ends in a dot and is still stripped.
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in .\n\n答', 1)).toBe('答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in ..\n\n答', 1)).toBe('答');
+    expect(stripDoubaoExportToolStatus('已查找文件 "a.ts" in /home/u/..\n\n答', 1)).toBe('答');
+    // Every observed status shape is recognised.
+    expect(stripDoubaoExportToolStatus('已获取精确时间\n\n已查找文件 "a.ts" in src\n\n已阅读内容: https://example.com/b\n\n答', 3)).toBe('答');
+    // A multi-line first paragraph is never a status line.
+    expect(stripDoubaoExportToolStatus('已完成以下改动\n- a\n\n结论', 1)).toBe('已完成以下改动\n- a\n\n结论');
+    // Nothing left after the status lines: keep the original rather than send an empty reply.
+    expect(stripDoubaoExportToolStatus('已使用相关工具\n\n   ', 1)).toBe('已使用相关工具\n\n   ');
+  });
+
   it.each(['export-hang', 'export-held-pipes'])('bounds export settlement despite %s', async mode => {
     const root = mkdtempSync(join(tmpdir(), 'doubao-export-bounded-'));
     const { trajectory } = makeSession(root);
@@ -149,8 +205,8 @@ describe('Doubao export recovery authority', () => {
         answer: turn.finalText, status: turn.terminalStatus
       });
     };
-    const request = (id: string, text: string, nativeText = text) => {
-      q.mark(id, text, now);
+    const request = (id: string, text: string, nativeText = text, mark?: number) => {
+      q.mark(id, text, now, undefined, mark === undefined ? undefined : { jsonlPath: trajectory, offsetAtMark: mark });
       appendFileSync(assignment, `## [${new Date(now).toISOString()}] 需求\n${nativeText}\n\n`);
       exported.push({ query: nativeText, response: '' });
       drain();
@@ -171,7 +227,8 @@ describe('Doubao export recovery authority', () => {
       if (answer === undefined) turn.terminalStatus = 'ambiguous';
       collect();
     });
-    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, quietKey, legacyTimeout, syncLocalTurns, turns: q.peek() }));
+    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, quietKey, legacyTimeout, syncLocalTurns, turns: q.peek(),
+      exportOnlyOffset: doubaoExportOwnsTerminals(root, trajectory) ? offset : undefined }));
     const expire = vi.fn(() => false);
     const recovery = new DoubaoExportRecovery({
       view,
@@ -187,6 +244,192 @@ describe('Doubao export recovery authority', () => {
       setLocalSync: (value: boolean) => { syncLocalTurns = value; },
     };
   }
+
+  const user = (content: string) => ({ role: 'user', content });
+  const final = (content: string) => ({ role: 'assistant', content });
+  const call = { role: 'assistant', content: 'not a final', tool_calls: [{ id: 'a', function: { name: 'Read' } }] };
+  const result = { role: 'tool', tool_call_id: 'a', content: 'done' };
+  function legacy(rows: unknown[], opts: { prior?: string; current?: string; before?: number; noMark?: boolean } = {}) {
+    const r = rig();
+    r.readExport.mockRejectedValue(new DoubaoExportUnsupportedError());
+    commitDoubaoExportMode(r.root, r.trajectory);
+    writeFileSync(r.assignment, '## [1970-01-01T00:01:00Z] 需求\n' + (opts.prior ?? 'old') + '\n\n');
+    const lines = rows.map(row => JSON.stringify(row) + '\n');
+    const before = opts.before ?? 1;
+    const history = lines.slice(0, before).join('');
+    writeFileSync(r.trajectory, history);
+    const current = opts.current ?? 'now';
+    r.request('current', current, current, opts.noMark ? undefined : Buffer.byteLength(history));
+    appendFileSync(r.trajectory, lines.slice(before).join(''));
+    r.drain();
+    return r;
+  }
+
+  it.each([true, false])('uses a closed legacy history exactly once (first request present=%s)', async first => {
+    const r = legacy([...(first ? [user('old')] : []), final('OLD'), user('now'), call, result, final('NEW')],
+      { before: first ? 2 : 1 });
+    await r.eligible(); await r.recovery.tick(); r.advance(70_000); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+    expect(r.settle).toHaveBeenCalledTimes(1);
+    expect(doubaoExportOwnsTerminals(r.root, r.trajectory)).toBe(true);
+  });
+
+  it.each([
+    ['解释 \uFFFD', 'NEW'],
+    ['now', '原文 \uFFFD 📝'],
+  ])('recovers literal U+FFFD in a legacy exchange verbatim: %s → %s', async (current, answer) => {
+    const r = legacy([final('OLD'), user(current), final(answer)], { current });
+    await r.eligible(); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer }]);
+    expect(r.settle).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['high surrogate in request', '问\uD800', '答\uFFFD📝'],
+    ['low surrogate in request', '问\uDEAD', '答\uFFFD📝'],
+    ['unpaired surrogate in answer', '问\uFFFD', '答\uD800'],
+  ])('rejects malformed legacy JSON escapes: %s', async (_, input, answer) => {
+    const r = legacy([final('OLD'), user(input), final(answer)], { current: '问\uFFFD' });
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each(['OLD', 'NEW'])('declines invalid UTF-8 in a legacy %s answer even when JSON still parses', async text => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const bytes = readFileSync(r.trajectory);
+    const at = bytes.indexOf(text);
+    expect(at).toBeGreaterThan(0);
+    bytes[at] = 0xff;
+    writeFileSync(r.trajectory, bytes);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+    r.advance(100_000); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: '', status: 'ambiguous' }]);
+  });
+
+  it.each([
+    ['old retry before submission', { before: 3 }],
+    ['history arriving after submission', { before: 0 }],
+    ['same input reused', { prior: 'now' }],
+    ['missing submit cursor', { noMark: true }],
+  ] as const)('requires a unique legacy request at the submit cursor: %s', async (_, opts) => {
+    const r = legacy([final('OLD'), user('now'), final('POSSIBLY_STALE')], opts);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it('refuses to recover a request that is not the last assignment section', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NEW'), user('next'), final('NEXT')]);
+    appendFileSync(r.assignment, '## [1970-01-01T00:09:00Z] 需求\nnext\n\n');
+    r.drain();
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each([
+    ['local', (turn: { isLocal?: boolean }) => { turn.isLocal = true; }],
+    ['passed successor', (turn: { passedBySuccessor?: boolean }) => { turn.passedBySuccessor = true; }],
+    ['another transcript path', (turn: { recoveryJsonlPathAtMark?: string }, path: string) => {
+      turn.recoveryJsonlPathAtMark = `${path}.other`;
+    }],
+  ])('never verifies a legacy reply for a %s turn', (_, mutate) => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const turn = r.q.peek()[0] as any;
+    mutate(turn, r.trajectory);
+    const frontier = doubaoExportFrontier(r.trajectory, turn);
+    expect(frontier).toBeDefined();
+    const before = legacyReplySnapshot(r.trajectory, statSync(r.trajectory).size);
+    expect(before).toBeDefined();
+    expect(legacyDoubaoReply(r.trajectory, turn, frontier!, before!)).toBeUndefined();
+  });
+
+  it.each([
+    ['late answer after a missing final', [user('old'), user('now'), final('LATE')]],
+    ['missing user boundary', [final('OLD'), final('NEW')]],
+    ['mismatched history', [user('other'), final('OLD'), user('now'), final('NEW')]],
+    ['partial match', [final('OLD'), user('now please'), final('OTHER')]],
+    ['extra terminal', [final('OLD'), user('now'), final('LATE'), final('NEW')]],
+    ['replayed old terminal', [final('OLD'), user('now'), final('OLD')]],
+    ['unanswered call', [final('OLD'), user('now'), call, final('EARLY')]],
+    ['orphan result', [final('OLD'), user('now'), result, final('NEW')]],
+    ['partial tool', [final('OLD'), user('now'), { ...call, tool_calls: [{}] }, final('EARLY')]],
+    ['unknown row', [final('OLD'), user('now'), { role: 'unknown' }, final('NEW')]],
+  ] as const)('refuses ambiguous legacy history: %s', async (_, rows) => {
+    const r = legacy([...rows]);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+    r.advance(100_000); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: '', status: 'ambiguous' }]);
+  });
+
+  it.each(['stop', 'replace', 'append', 'new owner', 'generation', 'quiet key', 'new assignment'] as const)(
+    'rechecks legacy evidence after a concurrent %s', async change => {
+      const r = legacy([final('OLD'), user('now'), final('NEW')]);
+      await r.eligible();
+      const reading = r.recovery.tick();
+      expect(r.readExport).toHaveBeenCalledOnce();
+      if (change === 'stop') expect(r.q.dropPendingTurn('current', undefined, true)).not.toBeNull();
+      if (change === 'replace') {
+        renameSync(r.trajectory, r.trajectory + '.old');
+        writeFileSync(r.trajectory, readFileSync(r.trajectory + '.old'));
+      }
+      if (change === 'append') appendFileSync(r.trajectory, '{"role":');
+      if (change === 'new owner') r.q.mark('next', 'next', Date.now());
+      if (change === 'generation') r.changeGeneration();
+      if (change === 'quiet key') r.changeQuietKey();
+      if (change === 'new assignment') appendFileSync(r.assignment, '## [1970-01-01T00:19:00Z] 需求\nnext\n');
+      await reading;
+      expect(r.settle).not.toHaveBeenCalled();
+      expect(r.emitted).toEqual([]);
+    });
+
+  it('retries a torn legacy final only after the reader consumes the complete row', async () => {
+    const r = legacy([final('OLD'), user('now')]);
+    appendFileSync(r.trajectory, JSON.stringify(final('NEW')));
+    r.drain();
+    await r.eligible(); await r.recovery.tick();
+    expect(r.settle).not.toHaveBeenCalled();
+    appendFileSync(r.trajectory, '\n');
+    r.advance(5_001); await r.recovery.tick();
+    expect(r.settle).not.toHaveBeenCalled();
+    r.drain();
+    r.advance(5_001); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+  });
+
+  it('rejects the old read across a busy tick even if the same quiet screen returns', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    let finish!: () => void;
+    r.readExport.mockImplementationOnce(() => new Promise((_, reject) => {
+      finish = () => reject(new DoubaoExportUnsupportedError());
+    }));
+    await r.eligible();
+    const reading = r.recovery.tick();
+    r.setIdle(false); await r.recovery.tick();
+    r.setIdle(true); await r.eligible();
+    finish(); await reading;
+    expect(r.settle).not.toHaveBeenCalled();
+    await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+  });
+
+  it('does not bypass a transient or successful export with a native candidate', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NATIVE')]);
+    const ctlDir = join(r.root, 'ctl');
+    const fake = writeFakeDoubaoTui(r.root, { systemDir: dirname(r.trajectory), ctlDir, inputLog: join(r.root, 'inputs') });
+    writeFileSync(join(ctlDir, 'export-unsupported'), 'invalid_arguments: invalid session');
+    r.readExport.mockImplementation(() => exportDoubaoSession(fake, SID, { cwd: r.root, targetIndex: 1, rowCount: 2 }));
+    await r.eligible(); await r.recovery.tick();
+    expect(r.emitted).toEqual([]);
+    r.readExport.mockResolvedValue([{ query: 'old', response: 'OLD' }, { query: 'now', response: 'EXPORT' }]);
+    r.advance(5_001); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'EXPORT' }]);
+  });
 
   it('uses the exact assignment occurrence, not a response to an old identical input', async () => {
     const r = rig();
@@ -452,6 +695,183 @@ describe('Doubao export recovery authority', () => {
 });
 
 describe('Doubao live submission proof', () => {
+  const question = { kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' } as const;
+  const askRow = { role: 'assistant', tool_calls: [{ id: question.id, function: { name: question.name, arguments: '{}' } }] };
+  const answerRow = { role: 'tool', tool_call_id: question.id, content: 'selected' };
+  const request = { role: 'user', content: 'Inspect the workspace' };
+  function reconnect(rows: readonly unknown[], age = 100_000, detachedReplay = false) {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-question-replay-'));
+    const { trajectory } = makeSession(root);
+    const journal = join(root, 'journal.json');
+    const content = rows.map(row => JSON.stringify(row) + '\n').join('');
+    writeFileSync(trajectory, content);
+    writeFileSync(journal, '{}');
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    utimesSync(journal, start, start);
+    if (detachedReplay) {
+      appendFileSync(trajectory, JSON.stringify(askRow) + '\n');
+      const later = new Date(start.getTime() + age);
+      utimesSync(trajectory, later, later);
+    }
+    const turn = { turnId: 'reattach', started: true, nativeInputText: request.content };
+    const tools = new DoubaoTurnTools();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + age);
+    try {
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content), journal);
+      return { tools, turn, clock, start: start.getTime() };
+    } catch (error) { clock.mockRestore(); throw error; }
+  }
+
+  it('keeps an open question through a native continuation without renewing its deadline on replay', () => {
+    const { tools, turn, clock, start } = reconnect([request, askRow, { role: 'user', content: 'Continue with the plan.' }]);
+    try {
+      expect(tools.waiting(turn)).toBe(true);
+      tools.observe(turn, [question]);
+      expect(tools.count(turn)).toBe(0);
+      clock.mockReturnValue(start + 151_000);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('drops calls before the matching request but not later native continuations', () => {
+    const { tools, turn, clock } = reconnect([askRow, request]);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('keeps a reused question in a legacy window even if a continuation quotes the request', () => {
+    const { tools, turn, clock, start } = reconnect([
+      request, askRow, answerRow, request, askRow, { role: 'user', content: request.content + ' again.' },
+    ]);
+    try {
+      expect(tools.waiting(turn)).toBe(true);
+      clock.mockReturnValue(start + 151_000);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each(['append', 'rewrite and grow', 'replace', 'truncate'] as const)(
+    'uses only the unchanged checkpoint prefix during a concurrent %s', change => {
+      const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-changing-log-')));
+      const line = JSON.stringify(askRow);
+      const original = line + '\n';
+      const frontier = Buffer.byteLength(original);
+      const result = JSON.stringify(answerRow) + '\n';
+      writeFileSync(trajectory, original);
+      const written = new Date(Date.now() - 1_000);
+      utimesSync(trajectory, written, written);
+      const turn = { turnId: 'live', started: true };
+      const tools = new DoubaoTurnTools();
+      // Mutate the real file while its first row is being decoded. The
+      // matching result belongs to the next live drain, never the checkpoint.
+      let changed = false;
+      const parse = JSON.parse;
+      const decoding = vi.spyOn(JSON, 'parse').mockImplementation((text, reviver) => {
+        if (text === line && !changed) {
+          changed = true;
+          if (change === 'append') appendFileSync(trajectory, result);
+          if (change === 'rewrite and grow') writeFileSync(trajectory, original.replace('"q"', '"z"') + result);
+          if (change === 'replace') {
+            renameSync(trajectory, trajectory + '.old');
+            writeFileSync(trajectory, original + result);
+          }
+          if (change === 'truncate') writeFileSync(trajectory, '');
+        }
+        return parse(text, reviver);
+      });
+      try {
+        tools.restoreQuestions(turn, trajectory, 0, frontier);
+      } finally { decoding.mockRestore(); }
+      expect(changed).toBe(true);
+      expect(tools.waiting(turn)).toBe(change === 'append');
+      expect(tools.count(turn)).toBe(0);
+      if (change === 'append') {
+        const next = drainDoubaoTranscript(trajectory, frontier, {
+          openTurns: 1, state: { assignmentOffset: 0, trajectoryOffset: frontier },
+        });
+        for (const event of next.events) tools.observe(turn, event.cotEntries ?? []);
+        expect(tools.waiting(turn)).toBe(false);
+      }
+    });
+
+  it.each([true, false])('requires a row boundary at the start of the suffix (complete=%s)', complete => {
+    const pad = { role: 'tool', tool_call_id: 'other', content: '' };
+    const bytes = Buffer.byteLength(JSON.stringify(askRow) + '\n' + JSON.stringify(pad) + '\n');
+    pad.content = 'x'.repeat(1024 * 1024 - bytes);
+    const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-question-edge-')));
+    const prefix = complete ? JSON.stringify(request) + '\n' : 'incomplete row: ';
+    const content = prefix + JSON.stringify(askRow) + '\n' + JSON.stringify(pad) + '\n';
+    writeFileSync(trajectory, content);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    try {
+      const tools = new DoubaoTurnTools();
+      const turn = { turnId: 'edge', started: true };
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content));
+      expect(tools.waiting(turn)).toBe(complete);
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([
+    ['before the checkpoint', [askRow, answerRow, askRow], 100_000, false],
+    ['after the checkpoint', [askRow, answerRow], 100_000, false],
+    ['after expiry', [askRow], 160_000, false],
+    ['written during detachment after expiry', [askRow], 160_000, true],
+    ['with only the answer in the scan window', [askRow, { role: 'tool', tool_call_id: 'large', content: 'x'.repeat(1024 * 1024) }, answerRow], 100_000, false],
+    ['after a terminal answer', [askRow, { role: 'assistant', content: 'Done' }], 100_000, false],
+  ] as const)('ignores a question replay %s while counting new calls', (_, rows, age, detached) => {
+    const { tools, turn, clock } = reconnect(rows, age, detached);
+    try {
+      expect(tools.waiting(turn)).toBe(false);
+      tools.observe(turn, [question]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ ...question, id: 'new' }]);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(1);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'new', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('recovers only open questions within the verified mark and never renews them on reattach', () => {
+    const { trajectory } = makeSession(mkdtempSync(join(tmpdir(), 'doubao-live-question-')));
+    const ask = (id: string) => JSON.stringify({ role: 'assistant', tool_calls: [
+      { id, function: { name: 'interaction.ask', arguments: '{}' } },
+    ] }) + '\n';
+    const done = (id: string) => JSON.stringify({ role: 'tool', tool_call_id: id, content: 'selected' }) + '\n';
+    const history = ask('old');
+    const complete = history + ask('closed') + done('closed');
+    const pending = complete + ask('live');
+    writeFileSync(trajectory, pending + done('live'));
+    const start = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, start, start);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start.getTime() + 110_000);
+    const turn = { turnId: 'live', started: true };
+    const restore = (prefix: string) => {
+      const tools = new DoubaoTurnTools();
+      tools.restoreQuestions(turn, trajectory, Buffer.byteLength(history), Buffer.byteLength(prefix));
+      return tools;
+    };
+    try {
+      expect(restore(complete).waiting(turn)).toBe(false);
+      const tools = restore(pending);
+      expect(tools.waiting(turn)).toBe(true);
+      expect(tools.count(turn)).toBe(0);
+      tools.observe(turn, [{ kind: 'tool_result', id: 'live', result: 'selected' }]);
+      expect(tools.waiting(turn)).toBe(false);
+      expect(restore(pending + done('live')).waiting(turn)).toBe(false);
+      const reattached = restore(pending);
+      clock.mockReturnValue(start.getTime() + 180_000);
+      expect(reattached.waiting(turn)).toBe(false);
+      expect(restore(pending).waiting(turn)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
+
   const stamp = Date.parse('2026-11-12T00:00:00Z');
   const proof = (text: string, path: string) => ({ uuid: `${path}:0`, hash: createHash('sha256').update(text).digest('hex'), timestampMs: stamp });
   it.each(['Inspect the docs', '<session_id>session-live</session_id>\n<message_location message_id="om_live" />\n<user_message>Read</user_message>'])('requires exact persisted native input: %s', text => {
@@ -575,6 +995,122 @@ describe('Doubao request rows as turn boundaries', () => {
     const advance = (ms: number) => { now += ms; };
     return { q, drain, section, row, request, tool, mark, advance, emitted, state: () => state as Record<string, unknown>, assignment, trajectory };
   }
+
+  const prompt = { role: 'user', content: 'Continue' };
+  const wrapped = { role: 'user', content: '[env] Continue' };
+  const continuation = { role: 'user', content: 'Continue with the plan.' };
+  const ask = (id: string) => ({ role: 'assistant', tool_calls: [
+    { id, function: { name: 'interaction.ask', arguments: '{}' } },
+  ] });
+  const answer = (id: string) => ({ role: 'tool', tool_call_id: id, content: 'selected' });
+  const large = { role: 'tool', tool_call_id: 'large', content: 'x'.repeat(1024 * 1024) };
+  it.each([
+    ['exact echo in the next poll', [prompt, ask('q')], prompt],
+    ['wrapped echo in the next poll', [wrapped, ask('q')], continuation],
+    ['answered call before the actual request', [prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['wrapped request reusing an answered ID', [prompt, ask('q'), answer('q'), wrapped, ask('q')], continuation],
+    ['two matching rows after a cropped prefix', [large, prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['stale progress before both matching rows', [answer('old'), prompt, ask('q'), answer('q'), prompt, ask('q')], prompt],
+    ['stale result at the submit cursor', [answer('q'), prompt, ask('q')], prompt],
+    ['stale tool at the submit cursor', [ask('q'), answer('q'), prompt, ask('q')], prompt],
+  ] as const)('keeps a pending question across legacy checkpoints: %s', (_, rows, echo) => {
+    const r = rig();
+    const live = new DoubaoTurnTools();
+    r.q.setCotObserver((entries, turn) => live.observe(turn, entries));
+    r.mark('om_live', prompt.content);
+    r.section(prompt.content);
+    for (const row of rows) r.row(row);
+    r.drain();
+    r.row(echo);
+    const next = r.drain();
+    expect(next.events).toEqual([]);
+    const owner = r.q.peek()[0]!;
+    expect(live.waiting(owner)).toBe(true);
+    const journal = join(dirname(r.trajectory), 'legacy.json');
+    const frontier = next.state.trajectoryOffset;
+    // The pre-upgrade writer retained the submit cursor before the user row.
+    writeBridgeTurnJournal(journal, [{
+      turnId: owner.turnId, markTimeMs: owner.markTimeMs!, jsonlPath: r.trajectory, offsetAtMark: 0,
+      fingerprint: owner.contentFingerprint, nativeUserProof: { ...owner.nativeUserProof!, trajectoryOffset: frontier },
+    }]);
+    const now = Date.now() + 5_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        const entry = readBridgeTurnJournal(journal)[0]!;
+        const user = doubaoLiveUser(r.trajectory, entry.nativeUserProof)!;
+        const queue = new CodexBridgeQueue();
+        queue.mark(entry.turnId, user.text, user.timestampMs, undefined,
+          { jsonlPath: r.trajectory, offsetAtMark: frontier });
+        queue.ingest([user]);
+        const turn = queue.peek()[0]!;
+        const restored = new DoubaoTurnTools();
+        restored.restoreQuestions(turn, r.trajectory, entry.offsetAtMark, entry.nativeUserProof!.trajectoryOffset, journal);
+        expect(restored.waiting(turn)).toBe(true);
+        expect(restored.count(turn)).toBe(0);
+        if (pass === 0) checkpointCodexAdoptTurns(journal, r.trajectory, queue, frontier, true);
+        else {
+          restored.observe(turn, [{ kind: 'tool_result', id: 'q', result: 'selected' }]);
+          expect(restored.waiting(turn)).toBe(false);
+          restored.observe(turn, [{ kind: 'tool_call', id: 'q', name: 'interaction.ask', args: '{}' }]);
+          expect(restored.waiting(turn)).toBe(false);
+          expect(restored.count(turn)).toBe(0);
+        }
+      }
+    } finally { clock.mockRestore(); }
+  });
+
+  it.each([
+    ['opening outside the scan window', [prompt, large, ask('q')], continuation, true],
+    ['answered stale call reusing the live ID', [prompt, ask('q'), answer('q'), prompt, ask('q')], continuation, true],
+    ['old pending call before a completed question', [prompt, ask('old'), prompt, ask('q'), answer('q')], continuation, false],
+    ['wrapped opening after a stale exact row', [prompt, ask('q'), answer('q'), wrapped, ask('q')], continuation, true],
+    ['wrapped opening before a matching continuation', [wrapped, ask('q')], continuation, true],
+    ['same text echoed in a later poll', [prompt, ask('q')], prompt, true],
+    ['both occurrences inside a truncated window', [large, prompt, ask('q'), answer('q'), prompt, ask('q')], continuation, true],
+  ] as const)('restores the same question as the live queue: %s', (_, rows, later, waiting) => {
+    const r = rig();
+    const journal = join(dirname(r.trajectory), 'journal.json');
+    const live = new DoubaoTurnTools();
+    r.q.setCotObserver((entries, turn) => live.observe(turn, entries));
+    r.mark('om_live', prompt.content);
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, 0, true);
+    r.section(prompt.content);
+    for (const row of rows) r.row(row);
+    const first = r.drain();
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, first.state.trajectoryOffset, true);
+    r.row(later);
+    const next = r.drain();
+    checkpointCodexAdoptTurns(journal, r.trajectory, r.q, next.state.trajectoryOffset, true);
+    const entry = readBridgeTurnJournal(journal)[0]!;
+    const proof = entry.nativeUserProof!;
+    const user = doubaoLiveUser(r.trajectory, proof)!;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
+    try {
+      expect(live.waiting(r.q.peek()[0]!)).toBe(waiting);
+      const queue = new CodexBridgeQueue();
+      queue.mark(entry.turnId, user.text, user.timestampMs, undefined,
+        { jsonlPath: r.trajectory, offsetAtMark: proof.trajectoryOffset });
+      queue.ingest([user]);
+      const owner = queue.peek()[0]!;
+      const restored = new DoubaoTurnTools();
+      restored.restoreQuestions(owner, r.trajectory, entry.offsetAtMark, proof.trajectoryOffset, journal);
+      expect(restored.waiting(owner)).toBe(waiting);
+      expect(restored.count(owner)).toBe(0);
+      // A new queue's first progress must not move the saved start on a
+      // second reconnect. It still needs the original question.
+      r.tool('later');
+      const more = drainDoubaoTranscript(r.trajectory, next.newOffset, { state: next.state, openTurns: 1 });
+      queue.ingest(more.events);
+      checkpointCodexAdoptTurns(journal, r.trajectory, queue, more.state.trajectoryOffset, true);
+      const saved = readBridgeTurnJournal(journal)[0]!;
+      const again = new DoubaoTurnTools();
+      again.restoreQuestions(owner, r.trajectory, saved.offsetAtMark, saved.nativeUserProof!.trajectoryOffset, journal);
+      expect(again.waiting(owner)).toBe(waiting);
+      restored.observe(owner, [{ kind: 'tool_result', id: 'q', result: 'selected' }]);
+      expect(restored.waiting(owner)).toBe(false);
+    } finally { clock.mockRestore(); }
+  });
 
   /** Turn 1 of the session establishes that requests open with a user row. */
   function firstTurn(r: ReturnType<typeof rig>, text = 'first task: inspect the build') {

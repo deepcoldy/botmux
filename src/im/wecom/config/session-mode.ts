@@ -31,11 +31,21 @@ export function validateWecomSessionMode(raw: unknown): WecomSessionMode {
 }
 
 /** Native routing identity, disjoint from Lark app/chat identifiers. Epochs
- * prevent a later mode switch from resurrecting a stale conversation route. */
+ * prevent a later mode switch from resurrecting a stale conversation route.
+ *
+ * 频道（topic）按帖子分会话：`[topic, topicId, postId]`，一个帖子一个任务，
+ * 帖子下的回复与 @ 都归入同一个会话。群和私聊维持原有键。 */
 export function wecomRouteForMessage(
-  message: Pick<WecomInboundMessage, 'chatType' | 'conversationId' | 'userId'>,
+  message: Pick<WecomInboundMessage, 'chatType' | 'conversationId' | 'userId' | 'topicPostId'>,
   policy: { sessionMode?: WecomSessionMode; sessionModeEpoch?: string },
 ): string {
+  if (message.chatType === 'topic') {
+    const route: unknown[] = ['topic', message.conversationId, message.topicPostId ?? ''];
+    if (policy.sessionModeEpoch) {
+      route.push(policy.sessionModeEpoch);
+    }
+    return JSON.stringify(route);
+  }
   const shared = message.chatType === 'group' && policy.sessionMode?.regularGroupReplyMode === 'chat';
   const route: unknown[] = [message.chatType, message.conversationId, shared ? { scope: 'shared' } : message.userId];
   if (policy.sessionModeEpoch) {

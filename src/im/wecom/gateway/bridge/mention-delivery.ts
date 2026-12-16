@@ -110,9 +110,20 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
     if (intent.status !== 'pending' || (intent.nextAttemptAt ?? 0) > Date.now()) {
       continue;
     }
-    if (task.revoked || task.stopRequested || !bridge.taskAllowed(task)) {
+    if (task.revoked || !bridge.taskAllowed(task)) {
       settle(intent, 'rejected', 'cancelled');
       bridge.save();
+      continue;
+    }
+    if (bridge.isTaskStopAuthoritative(task)) {
+      // Only a lane-confirmed/host stop may permanently cancel the intent.
+      settle(intent, 'rejected', 'cancelled');
+      bridge.save();
+      continue;
+    }
+    if (bridge.isTaskStopPending(task)) {
+      // Speculative stop awaiting lane decision: keep the intent pending so a
+      // denied /stop still delivers the mention on a later tick.
       continue;
     }
     if (!bridge.peerAccepted(intent.peerId, 'mention')) {
@@ -215,7 +226,7 @@ async function tellUntaken(bridge: WecomBridge, task: Task): Promise<void> {
           intent.noticeSent = true;
         }
       },
-      send: () => text ? bridge.options.transport.send(bridge.recipient(task), text) : Promise.resolve(),
+      send: () => text ? bridge.sendToTask(task, text) : Promise.resolve(),
       onFailure: 'ignore',
     });
   }

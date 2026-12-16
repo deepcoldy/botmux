@@ -1,3 +1,6 @@
+import type { BotConfig } from '../../bot-registry.js';
+import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
+import { readTraceSummary } from '../oncall-trace-report.js';
 import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
@@ -8,7 +11,7 @@ import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvi
 import type { Session } from '../../types.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
 
-export type Evidence = EvidenceRef & { text: string; context?: true };
+export type Evidence = EvidenceRef & { text: string; context?: true; archivedTrace?: true };
 export type ReadLark = (resource: 'messages' | 'message' | 'chats', parameters: URLSearchParams) => Promise<any>;
 const groupId = /^oc_[\w-]+$/;
 const messageId = /^om_[\w-]+$/;
@@ -17,7 +20,8 @@ const threadId = /^omt_[\w-]+$/;
 const historyPermissionErrors = new Set([99991672, 99991677, 99991679, 230027]);
 
 function historyGap(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message === 'history_permission_denied' ? error.message : fallback;
+  return error instanceof Error && ['history_permission_denied', 'bot_not_in_chat'].includes(error.message)
+    ? error.message : fallback;
 }
 
 // Keep the existing page safety bound while allowing every eligible group on those pages.
@@ -133,6 +137,7 @@ async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: 
     if (state.cursor) params.set('page_token', state.cursor);
     const response = await input.read('messages', params);
     input.signal.throwIfAborted();
+    if (response.code === 230002) throw new Error('bot_not_in_chat');
     if (historyPermissionErrors.has(response.code)) throw new Error('history_permission_denied');
     if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
     const items: HistoryItem[] = [];
@@ -288,14 +293,15 @@ async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?:
 
 export async function collectImprovementEvidence(input: {
   appId: string; botOpenId?: string; owner: string; from: number; to: number; groups: string[]; sessions: Session[];
-  expansion?: ImprovementExpansion; read: ReadLark; signal: AbortSignal;
+  expansion?: ImprovementExpansion; read: ReadLark; readChats?: ReadLark; readFallback?: ReadLark; signal: AbortSignal;
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
+  traceBot?: BotConfig;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
   const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
   type SizedEvidence = { entry: Evidence; bytes: number; order: number };
-  const groupAnchors: SizedEvidence[] = [];
+  const selectedEvidence: SizedEvidence[] = [];
   const otherEvidence: SizedEvidence[] = [];
   const groupsWithEvidence = new Set<string>();
   const seen = new Set<string>();
@@ -318,28 +324,56 @@ export async function collectImprovementEvidence(input: {
   let anchorBytes = 0;
   let otherBytes = 0;
   let order = 0;
-  function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
+  function sizeEvidence(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true): SizedEvidence | undefined {
     if (seen.has(identity)) return;
     const text = evidenceText(raw);
     if (!text) return;
     const entry = { ...ref, id: sha256(identity).slice(0, 24), text, ...(context ? { context } : {}) };
-    const bytes = Buffer.byteLength(improvementEvidenceJson(entry)) + 1;
+    return { entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1, order: order++ };
+  }
+
+  function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
+    const item = sizeEvidence(ref, identity, raw, context);
+    if (!item) return;
+    const { bytes } = item;
     const chatId = ref.chatId;
     if (chatId && !groupsWithEvidence.has(chatId)) {
       if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
       anchorBytes += bytes;
-      groupAnchors.push({ entry, bytes, order: order++ });
+      selectedEvidence.push(item);
       groupsWithEvidence.add(chatId);
     } else {
       if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
       otherBytes += bytes;
-      otherEvidence.push({ entry, bytes, order: order++ });
+      otherEvidence.push(item);
     }
     seen.add(identity);
   }
   const chats = new Map<string, ChatSource>();
   const candidates: Array<{ chatId: string; name?: string }> = [];
-  for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion, input.read, input.signal,
+  const chatReaders = new Map<string, ReadLark>();
+  function readerFor(chatId: string, source: ChatSource): ReadLark {
+    const cached = chatReaders.get(chatId);
+    if (cached) return cached;
+    let useFallback = false;
+    const reader: ReadLark = async (resource, parameters) => {
+      if (resource === 'chats') return (input.readChats ?? input.read)(resource, parameters);
+      if (useFallback && input.readFallback) return input.readFallback(resource, parameters);
+      const response = await input.read(resource, parameters);
+      // A legacy owner grant is only a compatibility fallback for expansion
+      // groups the Bot has not joined. Bound Oncall groups always stay on the
+      // Bot identity so their setup problems remain visible.
+      if (source === 'expansion' && input.readFallback && response?.code === 230002) {
+        useFallback = true;
+        return input.readFallback(resource, parameters);
+      }
+      return response;
+    };
+    chatReaders.set(chatId, reader);
+    return reader;
+  }
+  for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion,
+    input.readChats ?? input.read, input.signal,
     () => gap('', 'expansion_list_unavailable'), () => truncateChat('', 'directory_scan_limit'))) {
     if (source === 'oncall') chats.set(chatId, source);
     else {
@@ -384,7 +418,7 @@ export async function collectImprovementEvidence(input: {
         const index = next++;
         const { chatId, name } = candidates[index]!;
         try {
-          directory[index] = await summarizeChat(input, chatId, name, oldRoots.get(chatId) ?? [],
+          directory[index] = await summarizeChat({ ...input, read: readerFor(chatId, 'expansion') }, chatId, name, oldRoots.get(chatId) ?? [],
             reason => gap(chatId, reason), () => truncateChat(chatId, 'directory_sample_limit'), () => {
               if (readsLeft > reservedAnchorReads && takeRead()) return true;
               truncateChat(chatId, 'directory_read_budget');
@@ -439,7 +473,8 @@ export async function collectImprovementEvidence(input: {
   async function scan(chatId: string, source: ChatSource, thread?: string,
     scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
     const { history, threads } = scanState;
-    for await (const items of historyPages(input, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
+    const chatInput = { ...input, read: readerFor(chatId, source) };
+    for await (const items of historyPages(chatInput, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
       for (const { item: raw, at } of items) {
         const item = input.protection.redactMessage(raw, chatId);
         if (!item) continue;
@@ -477,6 +512,7 @@ export async function collectImprovementEvidence(input: {
   }
   for (const [chatId, { scan: scanState, source }] of mainScans) {
     input.signal.throwIfAborted();
+    const chatInput = { ...input, read: readerFor(chatId, source) };
     const roots = oldRoots.get(chatId) ?? [];
     try {
       if (!scanState.history.done) {
@@ -487,7 +523,7 @@ export async function collectImprovementEvidence(input: {
         if (roots.length || scanState.threads.size) truncateChat(chatId, 'evidence_budget');
         continue;
       }
-      const threadIds = await includeOlderThreads(input, chatId, roots, scanState.threads,
+      const threadIds = await includeOlderThreads(chatInput, chatId, roots, scanState.threads,
         reason => gap(chatId, reason), () => truncateChat(chatId, 'history_scan_limit'), () => takeChatRead(chatId));
       for (const thread of threadIds) {
         if (groupBudgetSpent(chatId, source)) {
@@ -528,13 +564,46 @@ export async function collectImprovementEvidence(input: {
     }
   }
 
-  // Leave one observation per readable group in the budget before filling
-  // what remains. A large private transcript must not crowd out the selected groups.
+  // Reserve an observation per readable group before selecting the remaining
+  // evidence. Trace context can only supplement that final selection.
   let bytes = anchorBytes;
-  for (const item of otherEvidence) {
-    if (bytes + item.bytes > budget) { truncateChat(item.entry.chatId ?? '', 'evidence_budget'); continue; }
+  function includeWithinBudget(item: SizedEvidence): boolean {
+    if (bytes + item.bytes > budget) {
+      truncateChat(item.entry.chatId ?? '', 'evidence_budget');
+      return false;
+    }
     bytes += item.bytes;
-    groupAnchors.push(item);
+    selectedEvidence.push(item);
+    return true;
   }
-  return { evidence: groupAnchors.sort((a, b) => a.order - b.order).map(item => item.entry), coverage };
+  for (const item of otherEvidence) includeWithinBudget(item);
+
+  const bot = input.traceBot;
+  if (bot?.larkAppId === input.appId && !bot.protectedResults && bot.defaultOncall?.enabled && bot.defaultOncall.traceDir) {
+    const root = validateOncallTraceDir(bot.defaultOncall.traceDir);
+    const admitted = new Set(selectedEvidence.filter(x => !x.entry.context).map(x => x.entry.sessionId));
+    if (root.ok) for (const session of sessions.slice(0, 150)) {
+      input.signal.throwIfAborted();
+      if (!session.oncallTraceDir || !admitted.has(session.sessionId) || session.protectedResults
+        || session.chatType !== 'group' || !chats.has(session.chatId)) continue;
+      try {
+        if (input.protection.sessionHasProtection(input.appId, session.sessionId)) continue;
+        withStoredOncallTrace(bot, session, root.resolvedPath, (files, meta) => {
+          if (meta.status !== 'closed' || !meta.closedAt || meta.expired || ('protectedGap' in meta && meta.protectedGap)) return;
+          const at = Date.parse(meta.closedAt);
+          if (!(at >= input.from && at <= input.to)) return;
+          const report = readTraceSummary(files, meta);
+          if (!report) return;
+          const identity = 'trace:' + session.sessionId;
+          const item = sizeEvidence({ source: 'session', sessionId: session.sessionId, at }, identity,
+            JSON.stringify({ signal: report.signal ?? report.problem, finding: report.finding }), true);
+          if (!item) return;
+          item.entry.archivedTrace = true;
+          if (includeWithinBudget(item)) seen.add(identity);
+        });
+      } catch { /* Missing, changing or inaccessible archives supply no context. */ }
+    }
+  }
+
+  return { evidence: selectedEvidence.sort((a, b) => a.order - b.order).map(item => item.entry), coverage };
 }

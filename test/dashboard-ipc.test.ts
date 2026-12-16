@@ -26,7 +26,7 @@ import { ipcRoute, startIpcServer, setLarkAppId, setIpcAuthSecret, setBotRenamer
 } from '../src/core/dashboard-ipc-server.js';
 import { rmwBotEntry } from '../src/services/config-store.js';
 import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
-import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import * as groupsStore from '../src/services/groups-store.js';
 import * as runAsModule from '../src/core/run-as.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
@@ -84,6 +84,7 @@ import { writeRoleComposition, writeRoleFile, writeTeamRoleFile } from '../src/c
 import {
   _allAskIds,
   _resetForTest as resetAskBrokerForTest,
+  listPendingAsks,
   registerAsk,
   setCardDispatcher,
 } from '../src/core/ask-broker.js';
@@ -1583,6 +1584,48 @@ describe('Desktop ask IPC', () => {
     expect(duplicate.status).toBe(409);
     expect(await duplicate.json()).toEqual({ ok: false, error: 'already_settled' });
   });
+
+  it('hides patch-bearing review asks from the desktop pending surface', async () => {
+    setCardDispatcher({ send: async () => ({ messageId: 'om_dashboard_ask' }) });
+    const baseQuestion = {
+      larkAppId: 'app-one',
+      chatId: 'oc-chat',
+      rootMessageId: 'om-root',
+      sessionId: 'session-one',
+      timeoutMs: 30_000,
+    };
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{ prompt: '普通确认？', options: [{ key: 'yes', label: '继续' }], multiSelect: false }],
+    });
+    void registerAsk({
+      ...baseQuestion,
+      questions: [{
+        prompt: '采纳配置变更？',
+        options: [{ key: 'yes', label: '采纳' }],
+        multiSelect: false,
+        diff: '--- a/config.json\n+++ b/config.json\n@@ -1 +1 @@\n-a\n+b\n',
+      }],
+    });
+    // Let both async dispatches settle their bookkeeping.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const [normalId, diffId] = _allAskIds();
+    expect(normalId).toBeTruthy();
+    expect(diffId).toBeTruthy();
+    expect(listPendingAsks()).toHaveLength(2);
+
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const base = `http://127.0.0.1:${handle.port}`;
+    const pendingPath = '/api/asks/pending';
+    const pending = await fetch(`${base}${pendingPath}`, {
+      headers: trustedHostHeaders('GET', pendingPath, handle.port),
+    });
+    expect(pending.status).toBe(200);
+    const body = await pending.json() as { asks: Array<{ askId: string }> };
+    expect(body.asks.map(ask => ask.askId)).toEqual([normalId]);
+    expect(body.asks.some(ask => ask.askId === diffId)).toBe(false);
+  });
 });
 
 describe('POST /api/session-origin/attest', () => {
@@ -1783,6 +1826,27 @@ describe('POST /api/session-origin/attest', () => {
         expect(response.status).toBe(200);
         const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
         expect(proof.allowArbitraryMention).toBe(allowed === true);
+        expect(proof.larkAppId).toBe('app-managed-origin');
+      }
+    } finally { fixture.cleanup(); }
+  });
+
+  it('attests the owning bot live transport and reflects an apiOnly flip', async () => {
+    const fixture = installManagedOriginFixture();
+    try {
+      registerBot({ larkAppId: 'app-managed-origin', larkAppSecret: 'test-secret' });
+      const bot = getBot('app-managed-origin');
+      setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      for (const apiOnly of [false, true]) {
+        bot.config.apiOnly = apiOnly;
+        const nonce = randomBytes(32).toString('hex');
+        const response = await postAttestation(handle.port, {
+          sessionId: fixture.sessionId, channelId: CHANNEL, originCapability: CAPABILITY, nonce,
+        });
+        expect(response.status).toBe(200);
+        const proof = JSON.parse(readFileSync(fixture.proofPath(nonce), 'utf8'));
+        expect(proof.larkTransportEnabled).toBe(!apiOnly);
         expect(proof.larkAppId).toBe('app-managed-origin');
       }
     } finally { fixture.cleanup(); }
@@ -3643,6 +3707,17 @@ describe('PUT /api/bot-reply-delivery — 最终回复投递方式', () => {
       expect(initial).toMatchObject({ replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: false });
       expect('replyDelivery' in persisted(configPath)).toBe(false);
     }, { sandbox: 'oncall' });
+  });
+
+  it.each(['opencode', 'opencode2'])('%s + oncall + custom XDG_DATA_HOME：GET 回 send/unsupported，PUT transcript 不落盘', async cliId => {
+    await withBot(cliId, async (base, configPath) => {
+      const initial = await (await fetch(`${base}/api/bot-default-oncall`)).json();
+      expect(initial).toMatchObject({ replyDelivery: 'send', replyDeliveryDefault: 'send', replyDeliverySupported: false });
+      const rejected = await put(base, 'transcript');
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ ok: false, error: 'reply_delivery_unsupported' });
+      expect('replyDelivery' in persisted(configPath)).toBe(false);
+    }, { sandbox: 'oncall', env: { XDG_DATA_HOME: '/custom/data' } });
   });
 
   it('antigravity（无转写采集）: GET 缺省 send、开关 unsupported', async () => {
@@ -6300,6 +6375,7 @@ describe('GET /api/sessions', () => {
         .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
         .map(event => event.body.patch);
       expect(closePatches.some(patch => patch?.status === 'closed' && patch.restoreFailed === null)).toBe(true);
+      events.length = 0;
 
       const resumeRes = await fetch(`${base}/sessions/${row.sessionId}/resume`, {
         method: 'POST',
@@ -6309,15 +6385,13 @@ describe('GET /api/sessions', () => {
       expect(resumeRes.status).toBe(200);
       expect(await resumeRes.json()).toMatchObject({ ok: true });
 
-      // The resume patches must explicitly drop the client-side marker: the
-      // browser store shallow-merges session.update patches, so omitting the
-      // key would leave restoreFailed:true and the label would reappear once
-      // status flips back to active.
-      const resumePatches = events
-        .filter(event => event.type === 'session.update' && event.body?.sessionId === row.sessionId)
-        .map(event => event.body.patch)
-        .filter(patch => patch?.status === 'active');
-      expect(resumePatches.some(patch => patch.restoreFailed === null)).toBe(true);
+      // Resume upserts the full live row, which replaces the closed row in the
+      // browser store and must not carry the restore-failure marker.
+      const resumeRows = events
+        .filter(event => event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId)
+        .map(event => event.body.session);
+      expect(resumeRows).toContainEqual(expect.objectContaining({ status: 'dormant' }));
+      expect(resumeRows.some(resumed => 'restoreFailed' in resumed)).toBe(false);
 
       // After resume the session is registered as a live runtime row and the
       // detail projection carries no failure marker.
@@ -8194,6 +8268,8 @@ describe('POST /api/sessions/:sessionId/resume', () => {
     const prevConfigDataDir = config.session.dataDir;
     const registry = new Map<string, any>();
     const forkSpy = vi.spyOn(workerPool, 'forkWorker').mockImplementation(() => {});
+    const events: DashboardEvent[] = [];
+    const off = dashboardEventBus.subscribe(event => events.push(event));
     try {
       config.session.dataDir = dataDir;
       sessionStore.init('test-app');
@@ -8218,7 +8294,25 @@ describe('POST /api/sessions/:sessionId/resume', () => {
       expect(body).toMatchObject({ ok: true, sessionId: session.sessionId, wake: false });
       expect(registry.get(sessionKey('om_resume', ''))?.session.sessionId).toBe(session.sessionId);
       expect(forkSpy).not.toHaveBeenCalled();
+
+      const detail = await requestJson(handle.port, `/api/sessions/${session.sessionId}`);
+      expect(detail.json?.session).toMatchObject({ status: 'dormant' });
+      // The live row must match the snapshot: no worker means dormant, and the
+      // closed row's closedAt-based lastMessageAt must not survive the upsert.
+      const rows = events.flatMap(event => event.type === 'session.spawned' && event.body.session?.sessionId === session.sessionId
+        ? [event.body.session]
+        : []);
+      expect(rows).toHaveLength(1);
+      expect(detail.json.session.lastMessageAt).toEqual(expect.any(Number));
+      expect(rows[0]).toMatchObject({
+        status: detail.json.session.status,
+        lastMessageAt: detail.json.session.lastMessageAt,
+      });
+      expect(rows[0].closedAt).toBeUndefined();
+      expect(events.some(event => event.type === 'session.update' && event.body.sessionId === session.sessionId
+        && event.body.patch?.status !== undefined)).toBe(false);
     } finally {
+      off();
       forkSpy.mockRestore();
       workerPool.setActiveSessionsRegistry(new Map());
       sessionStore.init('test-app');
@@ -9704,6 +9798,53 @@ describe('schedule dedicated task execution position', () => {
 });
 
 describe('POST /api/schedules execution position', () => {
+  describe('personal schedule API', () => {
+    afterEach(() => {
+      vi.mocked(scheduler.addTask).mockRestore();
+      vi.mocked(larkClient.resolveAllowedUsersWithMap).mockRestore();
+    });
+    it('returns personal recipients after creating a task without a group binding', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({
+        map: new Map([['alice@example.com', 'ou_alice'], ['ou_bob', 'ou_bob']]),
+        resolved: ['ou_alice', 'ou_bob'],
+      } as any);
+      vi.spyOn(scheduler, 'addTask').mockImplementation((params: any) => ({
+        ...params, id: 'abcdef12', parsed: { kind: 'interval', minutes: 30, display: 'every 30m' },
+        enabled: true, createdAt: new Date().toISOString(), deliver: 'origin',
+      }));
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), executionPosition: 'task',
+          resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } }),
+      });
+      expect(res.status).toBe(200);
+      const created = (await res.json()).task;
+      expect(created).toMatchObject({ chatId: 'schedule-private', executionPosition: 'task',
+        resultDelivery: { users: ['alice@example.com', 'ou_bob'], chats: [] } });
+      expect(created.feishuChatLink).toBeFalsy();
+    });
+
+    it('refuses personal creation before saving when a recipient cannot be resolved by the selected bot', async () => {
+      setLarkAppId('cli_schedule_test');
+      vi.spyOn(larkClient, 'resolveAllowedUsersWithMap').mockResolvedValue({ map: new Map(), resolved: [] } as any);
+      const addSpy = vi.spyOn(scheduler, 'addTask');
+      addSpy.mockClear();
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/schedules`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Personal report', schedule: 'every 30m', prompt: 'Generate report',
+          workingDir: process.cwd(), resultDelivery: { users: ['ou_unresolved'], chats: [] } }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('schedule_result_user_unresolved');
+      expect(addSpy).not.toHaveBeenCalled();
+    });
+
+  });
+
   it('returns protected precondition values to management across create, keep, pause, replace, resume, and clear', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-schedule-precondition-'));
     const previousDataDir = config.session.dataDir;
@@ -9767,12 +9908,18 @@ describe('POST /api/schedules execution position', () => {
         body: JSON.stringify({ name: '带门禁巡检（已编辑）' }),
       });
       expect(ordinaryEditResponse.status).toBe(200);
-      expect((await ordinaryEditResponse.json()).task).toMatchObject({
+      const ordinaryEdited = (await ordinaryEditResponse.json()).task;
+      expect(ordinaryEdited).toMatchObject({
         name: '带门禁巡检（已编辑）',
         hasPrecondition: true,
         preconditionEnabled: true,
         preconditionSource: 'inline',
         preconditionScript: 'printf 1',
+      });
+      expect(preconditionEvents.filter(event => event.type === 'schedule.updated'
+        && Object.hasOwn(event.body.patch, 'personalRunAuthorizationTaskKey')).at(-1)?.body.patch).toEqual({
+        personalRunAuthorizationTaskKey: ordinaryEdited.personalRunAuthorizationTaskKey,
+        personalRunAuthorizationMode: null,
       });
       expect(resolveSchedulePrecondition(scheduleStore.getTask(created.id, appId)!, appId)).toMatchObject({
         kind: 'configured',
@@ -16065,6 +16212,24 @@ describe('PUT /api/bot-card-prefs — unified card tool visibility', () => {
         body: JSON.stringify({ replyCardNativeCot: 'true' }),
       });
       expect(invalidNative.status).toBe(400);
+
+      for (const showThinking of [false, true]) {
+        const saved = await fetch(url, {
+          method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ cotShowThinking: showThinking }),
+        });
+        expect(saved.status).toBe(200);
+        expect(await saved.json()).toMatchObject({ ok: true, cotShowThinking: showThinking });
+        expect(getBot(appId).config.cotShowThinking !== false).toBe(showThinking);
+        const stored = loadBotConfigs()[0];
+        if (!showThinking) expect(stored.cotShowThinking).toBe(false);
+        else expect(stored.cotShowThinking).toBeUndefined();
+      }
+      const invalidShowThinking = await fetch(url, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cotShowThinking: 'false' }),
+      });
+      expect(invalidShowThinking.status).toBe(400);
     } finally {
       if (handle) await handle.close();
       handle = null;
@@ -16123,18 +16288,21 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}`;
       const save = (body: unknown) => fetch(`${base}/api/bot-card-prefs`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const disabled = await save({ replyFooterEnabled: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      const disabled = await save({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
       expect(disabled.status).toBe(200);
-      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(await disabled.json()).toMatchObject({ ok: true, replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect((await save({ replyFooterConsole: 'false' })).status).toBe(400);
       expect((await save({ replyFooterEffortSource: 'false' })).status).toBe(400);
       const invalid = await save({ replyFooterEnabled: 'true', replyFooterModel: true });
       expect(invalid.status).toBe(400);
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterModel: false });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterEnabled: false, replyFooterConsole: false, replyFooterModel: false });
       const enabled = await save({ replyFooterEnabled: true });
       expect(enabled.status).toBe(200);
       const readback = await (await fetch(`${base}/api/bot-default-oncall`)).json();
-      expect(readback).toMatchObject({ replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
-      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect(readback).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterEffortSource: false, replyFooterUsage: false, showReplyTiming: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({ replyFooterConsole: false, replyFooterModel: false, replyFooterUsage: false, brandLabel: 'KEEP' });
+      expect((await save({ replyFooterConsole: true })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
     } finally {

@@ -16,7 +16,7 @@ const roots: string[] = [];
 afterEach(() => { hooks.afterRead = undefined; for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 const config = (rules = {}) => ({ schema: 'botmux.bytedcli-operation-policy.v1', cliVersion: '0.199.0', catalogVersion: '2026-11-26.1', rules });
 function setup() {
-  const root = fs.mkdtempSync(join(tmpdir(), 'bytedcli-host-policy-')); roots.push(root);
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'bytedcli-host-policy-'))); roots.push(root);
   const reader = createBytedcliHostOperationPolicyReader(root);
   return { root, reader, directory: join(root, 'policy'), file: join(root, 'policy', 'operation-policy.json') };
 }
@@ -29,11 +29,21 @@ describe('fixed private host policy', () => {
   });
   it('creates only on invocation and detects missing → created → deleted revisions independently of request files', () => {
     const s = setup(); expect(fs.readdirSync(s.root)).toEqual([]);
-    const before = s.reader(); expect(before.errorCode).toBeUndefined(); expect(before.policy).toBeUndefined();
+    const initial = s.reader();
+    expect(initial.errorCode).toBeUndefined();
+    expect(initial.policy).toBeUndefined();
+    // Give the empty directory a distinct mtime even when create and unlink share a filesystem tick.
+    fs.utimesSync(s.directory, 1, 1);
+    const before = s.reader();
     fs.mkdirSync(join(s.root, 'request-fake'), { mode: 0o700 }); expect(s.reader().revision).toBe(before.revision);
     fs.writeFileSync(s.file, JSON.stringify(config({ 'codebase.mr.list': 'actor' })), { mode: 0o600 });
     const created = s.reader(); expect(created.policy?.rules['codebase.mr.list']).toBe('actor'); expect(created.revision).not.toBe(before.revision);
-    fs.unlinkSync(s.file); expect(s.reader().revision).not.toBe(before.revision); expect(s.reader().revision).not.toBe(created.revision);
+    fs.unlinkSync(s.file);
+    const deleted = s.reader();
+    expect(deleted.errorCode).toBeUndefined();
+    expect(deleted.policy).toBeUndefined();
+    expect(deleted.revision).not.toBe(before.revision);
+    expect(deleted.revision).not.toBe(created.revision);
     expect(Object.isFrozen(created)).toBe(true); expect(Object.isFrozen(created.policy?.rules)).toBe(true);
     expect(Buffer.byteLength(created.revision)).toBeLessThanOrEqual(256);
   });

@@ -33,6 +33,80 @@ afterEach(() => {
 });
 
 describe('OpenCode 2 authoritative turn completion', () => {
+  it('reads ordered OpenCode 2.5.1 parts for the final message only, after its tool completes', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'tool-calls', time: { completed: now }, content: [] });
+    row(3, 'assistant', { finish: 'stop', time: { completed: now }, content: [] });
+    idle(4);
+    const insert = db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)');
+    insert.run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'preamble' }));
+    insert.run('ses_own-2', 'ses_own', 1, 'tool', JSON.stringify({ type: 'tool', state: { status: 'running' } }));
+    insert.run('ses_own-3', 'ses_own', 2, 'text', JSON.stringify({ type: 'text', text: 'answer' }));
+    insert.run('ses_own-3', 'ses_own', 0, 'reasoning', JSON.stringify({ type: 'reasoning', text: 'private' }));
+    insert.run('ses_own-3', 'ses_own', 1, 'text', JSON.stringify({ type: 'text', text: 'final ' }));
+    expect(drainOpenCode2Session(source, -1).newOffset).toBe(-1);
+    db.prepare("UPDATE session_part SET data=? WHERE type='tool'").run(JSON.stringify({ type: 'tool', state: { status: 'completed' } }));
+    const updateLast = db.prepare("UPDATE session_part SET data=? WHERE message_id='ses_own-3' AND ordinal=2");
+    updateLast.run('null');
+    expect(drainOpenCode2Session(source, -1)).toEqual({ events: [], newOffset: -1 });
+    updateLast.run(JSON.stringify({ type: 'text', text: 'answer' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'final answer']);
+    expect(result.newOffset).toBe(4);
+    expect(drainOpenCode2Session(source, result.newOffset).events).toEqual([]);
+  });
+
+  it('reads parts when content is null (not only an empty array)', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: null });
+    idle(3);
+    db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)')
+      .run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'from parts' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'from parts']);
+    expect(result.newOffset).toBe(3);
+  });
+
+  it('reads parts when content is an empty string (not only an empty array)', () => {
+    db.exec('CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: '' });
+    idle(3);
+    db.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?)')
+      .run('ses_own-2', 'ses_own', 0, 'text', JSON.stringify({ type: 'text', text: 'from empty-string row' }));
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.map(event => event.text)).toEqual([prompt, 'from empty-string row']);
+    expect(result.newOffset).toBe(3);
+  });
+
+  it('does not let unrelated session_part schema drift block a complete inline reply', () => {
+    // Table exists but is missing columns; the assistant reply already has full inline content,
+    // so the part table must never be queried and the reply must settle normally.
+    db.exec('CREATE TABLE session_part (message_id TEXT)');
+    user();
+    answer(2, 'complete inline answer');
+    idle(3);
+    const result = drainOpenCode2Session(source, -1);
+    expect(result.events.at(-1)).toMatchObject({ kind: 'assistant_final', text: 'complete inline answer' });
+    expect(result.newOffset).toBe(3);
+  });
+
+  it('keeps the cursor and never confirms an empty success when session_part schema drifts', () => {
+    // Table exists but lacks the columns the reader expects (cross-version drift).
+    // The empty inline content must not be promoted to a completed empty reply,
+    // otherwise the unreadable parts are permanently lost.
+    db.exec('CREATE TABLE session_part (message_id TEXT)');
+    user();
+    row(2, 'assistant', { finish: 'stop', time: { completed: now }, content: [] });
+    idle(3);
+    const result = drainOpenCode2Session(source, -1);
+    expect(result).toEqual({ events: [], newOffset: -1 });
+    // Retry stays blocked until the schema/DB heals; it must not advance.
+    expect(drainOpenCode2Session(source, -1).newOffset).toBe(-1);
+  });
+
   it('does not settle on a completed tool-step preamble or a quiet long tool', () => {
     user(); answer(2, 'I will run a command', 'tool-calls');
     const result = drainOpenCode2Session(source, -1);

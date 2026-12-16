@@ -47,9 +47,9 @@ import { dmLeaseKey, holdLeaseForPage } from './chat-lease.js';
 import {
   localTestDaemonEnabled,
   readDmModeViaDaemon,
-  readGroupModeViaDaemon,
+  readGroupModeWithUiFallback,
   restoreDmModeViaDaemon,
-  restoreGroupModeViaDaemon,
+  restoreGroupModeWithUiFallback,
   testBotLarkAppIds,
 } from './feishu-test-daemon.js';
 import { cleanupE2ESessionGroups, resolveDismissSessionError } from './e2e-group-cleanup.js';
@@ -421,10 +421,7 @@ async function withGroupSetting(
       MODE_REPLY_MS,
       reopen,
     );
-  const original = await baselineMode(`${kind}:${bot}`, async () => {
-    if (localTestDaemonEnabled()) {
-      return readGroupModeViaDaemon(bot, getGroupChatName(), kind);
-    }
+  const readViaChat = async (): Promise<string> => {
     const [, label] = await sendAndAwaitReply(
       page,
       () => sendMentionMessage(page, agent, bot, setting.command),
@@ -434,16 +431,25 @@ async function withGroupSetting(
       reopen,
     );
     return label;
+  };
+  const restoreViaChat = async (): Promise<void> => {
+    await backToGroup(session);
+    await set(original);
+  };
+  const original = await baselineMode(`${kind}:${bot}`, async () => {
+    if (localTestDaemonEnabled()) {
+      return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
+    }
+    return readViaChat();
   });
   await set(mode);
   await withRestore(run, () =>
     restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
       if (localTestDaemonEnabled()) {
-        await restoreGroupModeViaDaemon(bot, getGroupChatName(), kind, original);
+        await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
         return;
       }
-      await backToGroup(session);
-      await set(original);
+      await restoreViaChat();
     }),
   );
 }

@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -58,6 +58,10 @@ async function ready(predicate: () => boolean, why: string, bound = 5000) {
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
 }
+// Negative-only observation window after B is observed; spans two ~250ms
+// journal-poll beats so a late forbidden A start is caught. It cannot cause
+// the positive-timeout flake the condition wait removes.
+const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
   if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
   const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
@@ -116,7 +120,10 @@ async function setupReceiver(disabled: boolean, nativeLease = false, expectedRes
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'v3-startup-races-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers();
+  // The receiver requires a canonical attempt path. macOS tmpdir() can start with /var rather than /private/var.
+  dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'v3-startup-races-')));
+  oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
@@ -990,8 +997,14 @@ describe('per-node remote acknowledgement progress', () => {
       const gate = events().find(e => e.type === 'gateDispatched' && e.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
       expect(gate).toBeDefined();
       appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId, waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
-      await sleep(400);
-      captureStartup(`ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection() });
+      // Same journal-control wake path as V3-DAG-JOURNAL-GATE (~250ms poll
+      // plus multi-tick dispatch): poll for the real start instead of a fixed
+      // 400ms window that can red under full-suite load.
+      await ready(() => nativeStarts.includes('B'), `independent ready B after ${phase} ACK withheld`);
+      // Negative window: A is still behind the withheld ACK barrier and must not
+      // appear on a later poll beat before the barrier is released.
+      await sleep(NEGATIVE_OBSERVE_MS);
+      captureStartup(`ASYNC-${phase}-held`, aPrepared()!, { phase, hit, nativeWorkers: nativeChildProjection(), negativeObserveMs: NEGATIVE_OBSERVE_MS });
       expect(nativeStarts, 'independent ready B must not wait behind A remote IPC').toContain('B');
       expect(nativeStarts).not.toContain('A');
       release(); await ready(() => nativeStarts.includes('A'), 'A after original ACK delivery'); await finishSuccess();

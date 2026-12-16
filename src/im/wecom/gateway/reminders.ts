@@ -49,11 +49,11 @@ interface ReminderDeps {
   state: WecomReminderState;
   tasks(): ReminderTask[];
   policy(): WecomMessageConfig;
-  allowed(userId: string): boolean;
+  allowed(userId: string, task: ReminderTask): boolean;
   current(task: ReminderTask): boolean;
   recipient?(task: ReminderTask): string;
   reminderState?(sessionId: string, triggerId: string): Promise<CoreOnlyReminderState | undefined>;
-  send(recipient: string, text: string): Promise<void>;
+  send(recipient: string, text: string, task?: ReminderTask): Promise<void>;
   sanitize(text: string): string;
   save(): void;
   now(): number;
@@ -73,7 +73,7 @@ export class WecomReminderController {
   }
 
   /** One latched notice (bridge/outbox.ts) whose record is the cycle itself. */
-  private async deliver(cycle: ReminderDelivery, recipient: string, text: string): Promise<void> {
+  private async deliver(cycle: ReminderDelivery, recipient: string, text: string, task?: ReminderTask): Promise<void> {
     const prior = cycle.lastAt;
     await deliverLatchedNotice({
       intend: () => {
@@ -81,7 +81,7 @@ export class WecomReminderController {
         cycle.status = 'sending';
         delete cycle.retryAt;
       },
-      send: () => this.deps.send(recipient, this.deps.sanitize(text)),
+      send: () => this.deps.send(recipient, this.deps.sanitize(text), task),
       sent: () => {
         cycle.lastAt = this.deps.now();
         cycle.status = 'sent';
@@ -105,7 +105,7 @@ export class WecomReminderController {
       || task.revoked
       || task.stopRequested
       || !this.deps.current(task)
-      || !this.deps.allowed(task.message.userId)
+      || !this.deps.allowed(task.message.userId, task)
       || progress.turnId !== task.triggerId
       || progress.workerGeneration !== task.progressGeneration
       || progress.executionStartedAtMs === undefined
@@ -139,7 +139,7 @@ export class WecomReminderController {
       || task.delivered
       || task.revoked
       || task.stopRequested
-      || !this.deps.allowed(task.message.userId)) {
+      || !this.deps.allowed(task.message.userId, task)) {
       return;
     }
     const dueMinutes = cycle.lastAt === undefined ? current.thresholdMinutes : current.intervalMinutes;
@@ -150,6 +150,7 @@ export class WecomReminderController {
       cycle,
       this.deps.recipient?.(task) ?? task.message.conversationId,
       `任务已执行 ${Math.floor((this.deps.now() - progress.executionStartedAtMs) / 60_000)} 分钟，仍在运行。`,
+      task,
     );
   }
 
@@ -180,7 +181,7 @@ export class WecomReminderController {
     const seen = new Set<string>();
     for (const [sessionId, task] of latest) {
       const owner = this.deps.state.sessionOwners?.[sessionId];
-      if (!owner || task.revoked || !this.deps.current(task) || !this.deps.allowed(owner.userId)) {
+      if (!owner || task.revoked || !this.deps.current(task) || !this.deps.allowed(owner.userId, task)) {
         delete cycles[sessionId];
         continue;
       }
@@ -199,7 +200,7 @@ export class WecomReminderController {
         || (!state.workerGeneration && !state.states.includes('pending_repo'))
         || task.revoked
         || !this.deps.current(task)
-        || !this.deps.allowed(owner.userId)
+        || !this.deps.allowed(owner.userId, task)
         || this.deps.state.sessionOwners?.[sessionId]?.userId !== owner.userId
         || !state.states.some(value => policy.states.includes(value))) {
         delete cycles[sessionId];

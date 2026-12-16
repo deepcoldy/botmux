@@ -130,6 +130,7 @@ import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import {
   QoderAvailableCommandsPanel,
+  QoderRuntimeModeControl,
   RuntimeModeBadge,
   type DashboardQoderAvailableCommand,
 } from './session-qoder-metadata.js';
@@ -161,6 +162,7 @@ type SessionRow = Record<string, any> & {
   credits?: number | null;
   contextUsage?: SessionRowContextUsage | null;
   runtimeMode?: string | null;
+  qoderModeBypassBlocked?: boolean;
   qoderAvailableCommands?: DashboardQoderAvailableCommand[] | null;
 };
 
@@ -1776,6 +1778,8 @@ export function SessionDetailsDrawer(props: {
   onOpenTerminal?: (row:any) => void;
   interruptSession?: (row: any, button?: HTMLButtonElement) => Promise<boolean>;
   suspendSession?: (row:any,button?:HTMLButtonElement)=>Promise<boolean>;
+  authed?: boolean;
+  onQoderModeApplied?: (sessionId: string, mode: string) => void;
 }): React.JSX.Element {
   const row = props.row;
   // A control request may settle after this drawer has been dismissed and
@@ -1812,7 +1816,7 @@ export function SessionDetailsDrawer(props: {
               <StatusBadge row={row} />
               <TodoBadge row={row} />
               <LockChip row={row} />
-              <RuntimeModeBadge row={row} />
+              <QoderRuntimeModeControl row={row} authed={props.authed} onModeApplied={props.onQoderModeApplied} />
             </span>
             <p className="drawer-session-id"><code title={row.sessionId}>{row.sessionId}</code><CopyButton value={row.sessionId} /></p>
           </header>
@@ -2847,8 +2851,13 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
-  const assistantSession = ui.authed && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
-  const assistantNotes = useAssistantNotes(assistantSession, refreshHistoryModal);
+  // hostTerminal (legacy owner) is an authoritative fallback: if the
+  // /api/workbench/capabilities probe transiently fails and leaves the parsed
+  // capabilities all-false, the owner must not lose the private composer until
+  // a reload. Platform co-managers still rely on canAppendPrivateHistory.
+  const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
+  const assistantSession = canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
   const historyWithNotes = historyState && historyNotes.length ? {
@@ -2987,7 +2996,11 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body?.ok === false) {
-        if (r.status !== 401) toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
+          toast(body.message, { kind: 'warning' });
+        } else if (r.status !== 401) {
+          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+        }
         return false;
       }
       if (body?.archiveError) {
@@ -3115,6 +3128,11 @@ export function SessionsPage(): React.JSX.Element {
       if (button) button.disabled = false;
     }
   }, []);
+
+  const handleQoderModeApplied = useCallback((sessionId: string, mode: string) => {
+    store.applySse('session.update', { sessionId, patch: { runtimeMode: mode } });
+    refresh();
+  }, [store, refresh]);
 
   const suspendSession = useCallback(async (row: any, button?: HTMLButtonElement): Promise<boolean> => {
     if (!isWecomSource(row) || !sessionSupports(row, 'suspend')) return false;
@@ -3705,6 +3723,7 @@ export function SessionsPage(): React.JSX.Element {
         onOpenTerminal={openTerminalModal}
         interruptSession={interruptSession}
         suspendSession={suspendSession}
+        onQoderModeApplied={handleQoderModeApplied}
       />
       <TerminalModal state={termState} onClose={() => setTermState(null)} onRename={persistRename} />
       <HistoryModal
@@ -3721,6 +3740,7 @@ export function SessionsPage(): React.JSX.Element {
           if (!view || !turn) return null;
           const target = (turn.target ? turn.target.mode === 'thread' : historyState?.scope === 'thread') ? '原话题' : '原群';
           if (turn.published) return <span className="fh-private-publish">{turn.publishedBy === 'agent' ? '已由助手代发到' : '已发到'}{target}</span>;
+          if (!ui.hostTerminal) return null;
           return <button className="fh-private-publish" type="button"
             disabled={sending || view.busy || historyRow?.status === 'closed'} onClick={async () => {
               if (await request('publish-answer', { turnId: turn.id, revision: view.revision }) && assistantSession) {
@@ -3736,6 +3756,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}
             onMessageSent={msg => appendHistoryOptimisticMessage(historyState.sessionId, msg)}

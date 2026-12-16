@@ -64,7 +64,7 @@ const gatewayCaller = compile(extract(gateway, 'currentGatewayCallerOpenId'), 'c
 });
 const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId ?? originSender;');
 const gateSource = ipc.slice(gateStart, ipc.indexOf('  const cached =', gateStart));
-const larkSenderGate = new Function('delegated', 'originSender', 'jsonRes', 'res', gateSource + '; return {status:200,sender};');
+const larkSenderGate = new Function('delegated', 'originSender', 'jsonRes', 'res', 'ephemeralWorkflow', gateSource + '; return {status:200,sender};');
 const callerSource = extract(daemon, 'startAutoWorktreePending');
 
 const helperSource = extract(card, 'runAutoWorktreeCommit');
@@ -123,6 +123,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     resolveBotToBotSerialInput,
     readGlobalConfig: () => ({}),
   });
+  assert(Number.isFinite(ds.pendingPromptEnqueuedAt), 'opening admission records its queue timestamp');
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
 
@@ -210,7 +211,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
         send: (value: any) => {msg=value;}});
       const callerOpenId=originCaller(msg,ds,gatewayCaller);
       ds.managedTurnOrigin = {turnId, trustedCaller:msg.trustedCaller,callerOpenId};
-      const decision=larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{});
+      const decision=larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{},false);
       const probe={prepared, trustedCallerAtFork:trustedCaller??null,
         publishedTrustedCaller:msg.trustedCaller, callerAfterPublication:callerOpenId??null,
         replyTargetSender:ds.session.replyTargets[turnId].senderOpenId,

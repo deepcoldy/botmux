@@ -70,7 +70,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'Claude'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
     resolvedAllowedUsers: [],
@@ -1771,6 +1771,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
     const ds = makeDs({
       worker: fakeWorker,
       pendingRawInput: '/goal ship the onboarding flow',
+      pendingRawInputEnqueuedAt: 1_700_000_001_000,
     } as Partial<DaemonSession>);
 
     setupActiveWorkerHandlers(ds, fakeWorker);
@@ -1779,9 +1780,12 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship the onboarding flow',
+      enqueuedAt: 1_700_000_001_000,
     });
     expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawInputEnqueuedAt).toBeUndefined();
 
     fakeWorker.send.mockClear();
     fakeWorker.emit('message', { type: 'prompt_ready' });
@@ -1822,6 +1826,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal RESTORED_RAW_N',
       queuedActivationToken: 'raw-activation-token',
       turnId: 'turn-raw-n',
@@ -1846,10 +1851,13 @@ describe('Worker ready: set_display_mode re-sync', () => {
     const ds = makeDs({
       worker: fakeWorker,
       pendingRawInput: '/goal ship the onboarding flow',
+      pendingRawInputEnqueuedAt: 1_700_000_001_000,
       pendingRawTurnId: 'om_goal_turn',
       pendingFollowUpInput: {
         userPrompt: '另外帮我顺手看下 CI',
         cliInput: '<user_message>另外帮我顺手看下 CI</user_message>',
+        displayText: '另外帮我顺手看下 CI',
+        enqueuedAt: 1_700_000_002_000,
         turnId: 'om_followup_turn',
       },
     } as Partial<DaemonSession>);
@@ -1863,9 +1871,13 @@ describe('Worker ready: set_display_mode re-sync', () => {
     expect(fakeWorker.send).toHaveBeenCalledTimes(1);
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship the onboarding flow',
+      enqueuedAt: 1_700_000_001_000,
       turnId: 'om_goal_turn',
       followUpContent: '<user_message>另外帮我顺手看下 CI</user_message>',
+      followUpDisplayText: '另外帮我顺手看下 CI',
+      followUpEnqueuedAt: 1_700_000_002_000,
       followUpTurnId: 'om_followup_turn',
     });
     expect(ds.pendingRawInput).toBeUndefined();
@@ -1897,6 +1909,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship',
       followUpContent: '<user_message>legacy</user_message>',
       followUpCodexAppInput: { text: 'clean' },
@@ -1928,6 +1941,7 @@ describe('Worker ready: set_display_mode re-sync', () => {
 
     expect(fakeWorker.send).toHaveBeenCalledWith({
       type: 'raw_input',
+      queueHandoffId: expect.any(String),
       content: '/goal ship',
       followUpContent: '<user_message>legacy</user_message>',
     });
@@ -3096,5 +3110,127 @@ describe('R5 retained source live contradiction acceptance (control)', () => {
     expect(ds.retainedCaptureSource).toEqual({ turnId: 'om_new_public_P' });
     expect(displayableStreamingCardImageKey(ds)).toBe('img_new_public_P');
     expect(canExpectFreshStreamingScreenshot(ds)).toBe(true);
+  });
+});
+
+describe('managed resume-import adoption handoff', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getBotMock.mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'traex' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_unused'),
+      getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn(),
+    });
+    setActiveSessionsRegistry(new Map());
+  });
+
+  const adoptedFrom = {
+    source: 'tmux' as const, tmuxTarget: 'old:0.0', cliId: 'traex' as const,
+    sessionId: 'native-a', cwd: '/repo',
+  };
+
+  function makeImportDs(worker: any) {
+    return makeDs({
+      worker,
+      adoptedFrom,
+      confirmedTraeHome: '/old/trae',
+      initConfig: { cliId: 'traex', cliSessionId: 'native-a', adoptMode: true } as any,
+      session: {
+        ...makeDs().session,
+        cliId: 'traex', cliSessionId: 'native-b', adoptedFrom,
+        projectImportSource: 'resume_import',
+      } as any,
+    });
+  }
+
+  function authorizeManagedReplacement(ds: DaemonSession): void {
+    ds.session.pendingSharedResumeImport = 'native-b';
+    ds.session.pendingSharedResumeImportGeneration = ds.workerGeneration;
+    ds.initConfig = {
+      ...ds.initConfig, adoptMode: false, allowSharedResumeImport: true, cliSessionId: 'native-b',
+    } as any;
+  }
+
+  it('clears adoption when the authorized managed replacement is ready', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+
+    worker.emit('message', { type: 'ready', persistentReattach: false, traeHome: '/new/trae' });
+    await flush();
+
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+    expect(ds.initConfig?.adoptMode).toBe(false);
+    expect(ds.confirmedTraeHome).toBe('/new/trae');
+    expect(vi.mocked(buildStreamingCard)).toHaveBeenCalled();
+    expect(vi.mocked(buildStreamingCard).mock.calls.at(-1)?.[10]).toBe(false);
+    expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('clears adoption on ready after the native-id receipt consumed the import intent', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    worker.emit('message', { type: 'ready', persistentReattach: false, traeHome: '/new/trae' });
+    await flush();
+
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+  });
+
+  it('keeps persistent ready atomic before and after the authorized native-id receipt', async () => {
+    const worker = makeFakeWorker();
+    const ds = makeImportDs(worker);
+    setupActiveWorkerHandlers(ds, worker);
+    authorizeManagedReplacement(ds);
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: '/repo', cliSessionId: 'native-a', adoptedFrom, title: 'A', hasHistory: true,
+    };
+
+    worker.emit('message', { type: 'ready', persistentReattach: true, traeHome: '/old/trae' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    expect(ds.session.pendingSharedResumeImportPrevious).toBeDefined();
+    expect(ds.session.adoptedFrom).toEqual(adoptedFrom);
+    expect(ds.initConfig?.allowSharedResumeImport).toBe(true);
+
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+    await flush();
+    expect(ds.session.pendingSharedResumeImport).toBeUndefined();
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.adoptedFrom).toBeUndefined();
+
+    worker.emit('message', { type: 'ready', persistentReattach: true, traeHome: '/new/trae' });
+    await flush();
+    expect(ds.adoptedFrom).toBeUndefined();
+    expect(ds.session.cliSessionId).toBe('native-b');
+  });
+
+  it('keeps adoption for persistent reattach and for an old deferred worker ready', async () => {
+    for (const persistentReattach of [true, false]) {
+      const worker = makeFakeWorker();
+      const ds = makeImportDs(worker);
+      ds.session.pendingSharedResumeImport = 'native-b';
+      ds.session.pendingSharedResumeImportGeneration = undefined;
+      setupActiveWorkerHandlers(ds, worker);
+
+      worker.emit('message', { type: 'ready', persistentReattach, traeHome: '/old/trae' });
+      await flush();
+
+      expect(ds.adoptedFrom).toEqual(adoptedFrom);
+      expect(ds.session.adoptedFrom).toEqual(adoptedFrom);
+      expect(ds.initConfig?.adoptMode).toBe(true);
+      expect(ds.session.pendingSharedResumeImport).toBe('native-b');
+    }
   });
 });

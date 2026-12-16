@@ -33,6 +33,7 @@ import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
@@ -273,9 +274,10 @@ export interface WorkflowConcurrencyConfig {
 export type WorkflowNodeExecutorMode = 'ephemeral' | 'bot';
 
 export interface MultiTopicGlobalConfig {
-  /** Machine-wide multi-topic orchestration switch. Missing means enabled for
-   *  backwards compatibility. When disabled, botmux-orchestrate is hidden and
-   *  `botmux dispatch` may only append to an existing topic via `--into`. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  means disabled (default OFF); set enabled: true to opt in. When disabled,
+   *  botmux-orchestrate is hidden and `botmux dispatch` may only append to an
+   *  existing topic via `--into`. */
   enabled?: boolean;
   /** Dispatch task-tree card. Default OFF (missing !== true): the first
    *  dispatch posts no card, no dispatch-task-tree-cards.json is written, and
@@ -302,7 +304,7 @@ export interface WorkerConfig {
  *  "all"); never align the two — a 0 leaking into unattended sweeps means
  *  "close every eligible session". The invariant is
  *  AUTO_CLEANUP_HOUR_OPTIONS === SESSION_CLEANUP_HOUR_OPTIONS (unit-tested). */
-export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168] as const;
+export const SESSION_CLEANUP_HOUR_OPTIONS = [24, 72, 168, 336, 720] as const;
 export type SessionCleanupHours = typeof SESSION_CLEANUP_HOUR_OPTIONS[number];
 /** Bounds for the check cadence. A 5-minute floor keeps a hand-edited config
  *  from turning the sweep into a hot loop; the default matches "once an hour". */
@@ -315,7 +317,7 @@ export interface SessionCleanupGlobalConfig {
   archiveCodex?: boolean;
   /** 定时自动清理空闲会话开关。缺省关闭 —— 不开启则完全保持既有（纯手动）行为。 */
   enabled?: boolean;
-  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168；手动清理按钮另提供
+  /** 空闲阈值（小时）。定时自动清理仅接受 24 / 72 / 168 / 336 / 720；手动清理按钮另提供
    *  1 与 0（全部）。缺省 168（7 天）。 */
   olderThanHours?: SessionCleanupHours;
   /** 检查频率（分钟）。缺省 60，最小 5（低于则回退到最小值）。 */
@@ -501,8 +503,9 @@ export interface GlobalConfig {
    *  feature OFF; set true to enable it host-wide. The
    *  `BOTMUX_WORKFLOW_ENABLED` env var overrides this when set. */
   workflow?: WorkflowFeatureGlobalConfig;
-  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== false
-   *  preserves legacy behavior. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
+  /** Machine-wide multi-topic orchestration switch. Missing / enabled !== true
+   *  keeps the feature OFF (default closed since 2026-12); explicit
+   *  `enabled: true` opts in. `BOTMUX_MULTI_TOPIC_ENABLED` overrides it. */
   multiTopic?: MultiTopicGlobalConfig;
   /** Machine-wide task routing (`botmux assign`). Missing / enabled !== true keeps
    *  the feature OFF by default. */
@@ -513,16 +516,21 @@ export interface GlobalConfig {
    *  the manager's own proxy settings. Form: `http://host:port` or
    *  `http://user:pass@host:port`. */
   httpProxy?: string;
-  /** OAuth redirect base for user authorization (/login). When set (e.g.
-   *  `http://10.1.2.3:7891`, typically this host's dashboard origin), auth
-   *  links redirect to `<base>/oauth/callback`, which the dashboard receives
-   *  and completes automatically — the zero-copy-paste flow for daemons that
-   *  do NOT run on the user's own machine. Missing → the legacy
-   *  `http://127.0.0.1:9768/callback` paste-back flow. */
-  oauthRedirectBase?: string;
+  /** OAuth redirect base for user authorization (/login). A non-empty value
+   *  redirects to `<base>/oauth/callback`. Undefined means never configured and
+   *  may derive the bound platform's machine Dashboard origin while remote
+   *  access is enabled. Null (or a legacy empty string) is an explicit loopback
+   *  choice and must survive upgrades, restarts and later bind operations. */
+  oauthRedirectBase?: string | null;
+  /** Internal provenance for a value written by `botmux bind`. Absent on every
+   *  user-saved value; manual Dashboard writes clear this marker. */
+  oauthRedirectBaseSource?: 'platform_auto';
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
+  /** Machine-wide Compiled Wiki fallback configuration. Per-bot `compiledWiki`
+   *  in `bots.json` overrides this when configured. */
+  compiledWiki?: CompiledWikiConfig;
   /** Plugin ids enabled for every bot. Per-bot plugin ids are additive. */
   plugins?: string[];
   /** Operator-owned bindings for optional protected local MCP capabilities. */
@@ -1188,8 +1196,8 @@ function readHostOverloadAlert(raw: unknown): HostOverloadAlertGlobalConfig | un
 
 /** Parse `sessionCleanup` from config. Whitelist known keys; drop invalid
  *  values so a hand-edited config degrades to defaults rather than crashing.
- *  `olderThanHours` accepts only the three scheduled-sweep thresholds
- *  24 / 72 / 168 — deliberately NOT the manual button's full set (which also
+ *  `olderThanHours` accepts only the scheduled-sweep thresholds
+ *  24 / 72 / 168 / 336 / 720 — deliberately NOT the manual button's full set (which also
  *  offers 1 and 0 = all); `intervalMinutes` is clamped to a 5-minute floor. The
  *  tick (dashboard/auto-cleanup.ts) layers defaults over whatever survives
  *  here. */
@@ -1533,12 +1541,19 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const taskRouting = readGlobalTaskRoutingConfigFromRaw(raw.taskRouting);
   if (taskRouting) out.taskRouting = taskRouting;
   if (typeof raw.httpProxy === 'string' && raw.httpProxy.trim()) out.httpProxy = raw.httpProxy.trim();
-  // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
-  if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
+  // Keep an explicit null/empty value: unlike an absent key, it opts out of
+  // platform auto derivation and pins the loopback paste-back flow.
+  if (raw.oauthRedirectBase === null
+    || (typeof raw.oauthRedirectBase === 'string' && !raw.oauthRedirectBase.trim())) {
+    out.oauthRedirectBase = null;
+  } else if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
     out.oauthRedirectBase = raw.oauthRedirectBase.trim();
   }
+  if (raw.oauthRedirectBaseSource === 'platform_auto') out.oauthRedirectBaseSource = 'platform_auto';
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;
+  const compiledWiki = normalizeCompiledWikiConfig(raw.compiledWiki);
+  if (compiledWiki) out.compiledWiki = compiledWiki;
   const plugins = normalizePluginIdList(raw.plugins);
   if (plugins) out.plugins = plugins;
   const protectedMcpCapabilities = normalizeProtectedMcpCapabilities(raw.protectedMcpCapabilities);
@@ -1957,16 +1972,18 @@ export function workflowHandoffIdentityEnabled(): boolean {
   return readGlobalConfig().workflow?.handoffIdentity === true;
 }
 
-/** Machine-wide multi-topic orchestration switch. Defaults ON for backwards
- * compatibility. The env override is also injected into managed CLI sessions
- * so sandboxed commands agree with the host daemon. */
+/** Machine-wide multi-topic orchestration switch. Defaults OFF: a fresh install
+ *  does not expose botmux-orchestrate or new-topic dispatch; explicit
+ *  `multiTopic.enabled: true` opts in (existing configs that already set true
+ *  keep working). The env override is also injected into managed CLI sessions
+ *  so sandboxed commands agree with the host daemon. */
 export function isMultiTopicOrchestrationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const flag = env.BOTMUX_MULTI_TOPIC_ENABLED;
   if (flag != null && flag !== '') {
     const v = flag.trim().toLowerCase();
     return v === 'true' || v === '1' || v === 'yes' || v === 'on';
   }
-  return readGlobalConfig().multiTopic?.enabled !== false;
+  return readGlobalConfig().multiTopic?.enabled === true;
 }
 
 /** Machine-wide dispatch task-tree card switch. Defaults OFF: a fresh install
@@ -1996,9 +2013,8 @@ export function isDispatchTaskTreeCardEnabled(env: NodeJS.ProcessEnv = process.e
  * allowlist alone only forwards whatever stale value is already present). Pass
  * the resolved env explicitly so tests can stub it instead of process.env.
  * Covers the workflow feature, multi-topic orchestration and dispatch
- * task-tree card switches (the latter two default the opposite way: multiTopic
- * is on unless false, the card is off unless true — the readers already encode
- * that, so this only stringifies their result).
+ * task-tree card switches (all three default off unless explicitly enabled;
+ * the readers already encode that, so this only stringifies their result).
  */
 export function paneSwitchEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   return {
@@ -2018,7 +2034,8 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 
 /** Merge a patch into the on-disk config, preserving unknown keys. Creates
  *  the file (and parent dir) on first write. Use `null` to explicitly delete
- *  a known key from the file. */
+ *  a known key from the file. Exception: `oauthRedirectBase:null` is persisted
+ *  as an explicit loopback choice, distinct from a never-configured absent key. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
@@ -2026,6 +2043,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
+  // A normal settings write is manual by definition. bind passes the source
+  // explicitly, so its auto-derived value remains distinguishable after reload.
+  if (Object.hasOwn(patch, 'oauthRedirectBase') && !Object.hasOwn(patch, 'oauthRedirectBaseSource')) {
+    delete current.oauthRedirectBaseSource;
+  }
   if (Object.hasOwn(patch, 'sessionTmpRoot')) {
     const previousRoot = normalizeSessionTmpRoot(current.sessionTmpRoot);
     const nextRoot = normalizeSessionTmpRoot(patch.sessionTmpRoot);
@@ -2037,7 +2059,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
     if (history.size > 0) current.sessionTmpRootHistory = [...history];
   }
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null || v === undefined) delete current[k];
+    // Most nulls delete a key. oauthRedirectBase is deliberately tri-state:
+    // persisted null means "explicit loopback", while absent means "never
+    // configured" and therefore eligible for platform auto derivation.
+    if (k === 'oauthRedirectBase' && v === null) current[k] = null;
+    else if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
   normalizeExecutionConcurrencyConfig(current.executionConcurrency);

@@ -4,8 +4,8 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { getBot, normalizeUsageDisplay } from '../bot-registry.js';
 import { localeForBot } from '../i18n/index.js';
 import { getAskSnapshot } from './ask-broker.js';
-import type { AskResult, CreateAskInput, PendingAsk } from './ask-types.js';
-import { NATIVE_STANDALONE_ASK_ORIGIN } from './ask-types.js';
+import type { AskCardShell, AskResult, CreateAskInput, PendingAsk } from './ask-types.js';
+import { NATIVE_STANDALONE_ASK_ORIGIN, hasAskCardShell } from './ask-types.js';
 import { isHookPermissionAskWithAutoApprove } from './ask-hook/types.js';
 import type { DaemonSession } from './types.js';
 import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked } from './turn-reply-card.js';
@@ -27,10 +27,13 @@ const DRAFTLESS_PRESENTATIONS: ReadonlySet<AskPresentation> = new Set(['quick', 
  * progress/phase/tool update, and Feishu replaces the whole card, so unsubmitted ticks and notes
  * of a form (choice or input) would be reset. Forms are sent as their own card instead.
  * Large choice sets retain standalone presentation without truncation.
- * A mention needs a new message: an inline Ask arrives by PATCH, which never notifies. */
+ * A mention needs a new message: an inline Ask arrives by PATCH, which never notifies.
+ * A caller-chosen card shell (title, colour, body, button row, timeout default) only exists on
+ * the standalone card, so such an Ask is never embedded. */
 export function replyCardAskTarget(
   ds: DaemonSession | undefined,
-  input: Pick<CreateAskInput, 'sessionId' | 'larkAppId' | 'chatId' | 'rootMessageId' | 'questions' | 'mentionedOpenId' | 'originKind'>,
+  input: Pick<CreateAskInput, 'sessionId' | 'larkAppId' | 'chatId' | 'rootMessageId' | 'questions' | 'mentionedOpenId' | 'originKind'
+    | keyof AskCardShell>,
   origin: { originTurnId?: unknown; originDispatchAttempt?: unknown },
 ): CreateAskInput['replyCardTarget'] {
   if (input.originKind === NATIVE_STANDALONE_ASK_ORIGIN) return undefined;
@@ -44,6 +47,8 @@ export function replyCardAskTarget(
     || input.sessionId !== ds.session.sessionId || input.larkAppId !== ds.larkAppId || input.chatId !== ds.chatId
     || !sameAnchor
     || input.mentionedOpenId
+    || hasAskCardShell(input)
+    || input.questions[0]?.diff !== undefined // only the standalone Ask can display a patch
     || !DRAFTLESS_PRESENTATIONS.has(askPresentation(input))
     || input.questions.reduce((sum, q) => sum + q.options.length, 0) > 16
     || Buffer.byteLength(JSON.stringify(input.questions), 'utf8') > 3000) return undefined;

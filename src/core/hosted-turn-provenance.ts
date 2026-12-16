@@ -209,6 +209,50 @@ export class HostedTurnProvenanceStore {
     };
   }
 
+  /** Platform reference of a captured interaction, bound or not. Registering a
+   * scheduled task names the person's own turn through it. */
+  sourceGrant(sourceRef: string): { turnProof?: string; turnGrantId: string } | null {
+    const entry = this.entries.get(sourceRef);
+    const now = this.now();
+    if (!entry || entry.expiresAtMs <= now) return null;
+    return {
+      ...(entry.claims.exp * 1000 > now ? { turnProof: entry.capture.turnProof } : {}),
+      turnGrantId: entry.capture.turnGrantId,
+    };
+  }
+
+  /**
+   * Credential-request material for a captured ingress interaction that is
+   * handled as a daemon command BEFORE dispatch binding (e.g. `/login` in a
+   * fresh topic/DM, where no CLI turn exists yet). Unlike {@link resolveTurn}
+   * this neither requires nor creates a session/turn binding: the digest is
+   * computed over the exact wire session/turn ids the caller will send.
+   *
+   * Fail-closed on every identity mismatch: unknown/expired ref, another app,
+   * or a source whose authenticated message id is not the inbound message the
+   * caller is acting on.
+   */
+  sourceRequestGrant(
+    sourceRef: string,
+    expected: { appId: string; messageId: string; sessionId: string; turnId: string },
+  ): HostedTurnGrantMaterial | null {
+    const entry = this.entries.get(sourceRef);
+    if (!entry) return null;
+    const now = this.now();
+    if (entry.expiresAtMs <= now) {
+      this.delete(sourceRef);
+      return null;
+    }
+    if (entry.capture.appId !== expected.appId) return null;
+    const sourceMessageId = entry.claims.messageId || entry.capture.messageId;
+    if (!sourceMessageId || sourceMessageId !== expected.messageId) return null;
+    return {
+      ...(entry.claims.exp * 1000 > now ? { turnProof: entry.capture.turnProof } : {}),
+      turnGrantId: entry.capture.turnGrantId,
+      requestDigest: hostedCredentialRequestDigest(entry.claims, expected.sessionId, expected.turnId),
+    };
+  }
+
   private sourceMessageId(entry: Entry): string {
     return entry.claims.messageId || entry.claims.eventId;
   }

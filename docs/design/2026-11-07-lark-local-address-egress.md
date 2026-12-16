@@ -45,9 +45,9 @@ Dashboard 设置项如下（合成 Bot 的隔离页面截图，不是线上配�
 
 ## 接入位置
 
-以下都在开关开启时生效。正文替换只在模型输出入口做：`botmux send`、`botmux card stream`、`botmux card patch`、自动 final、unified 回复卡和原生思考消息（CoT），以及自动文档评论。这个策略要防的是模型把打不开的本机地址交给用户，不改写宿主自己的界面。
+以下都在开关开启时生效。模型输出的正文替换在这些入口做：`botmux send`、`botmux card stream`、`botmux card patch`、自动 final、unified 回复卡和原生思考消息（CoT），以及自动文档评论。这个策略要防的是模型把打不开的本机地址交给用户。另有一层宿主回执保护：点名宿主路径的回执经 `worktree-notice-privacy` 按受众脱敏；群聊与未知受众隐藏路径，只有严格 allowlist 管理员的私聊保留原值。
 
-飞书 `client.ts` 的普通发送、回复、私信、临时卡片、消息更新及三种卡片流式写入是所有正文的共同出口，宿主写的正文也经过这里，因此这里只检查卡片链接字段（`linkFieldContext`）：指向本机的链接字段按下文形状放行，其余拒发；正文原样发出。宿主生成的会话结束卡恢复命令、`/status` 的 Terminal 与 CWD、adopt 选择卡、worktree 清理卡、流式卡终端快照，以及 `/dashboard link` 私发给管理员的管理首页链接都不改写。`botmux card stream` 的 write 正文和 open/reanchor/finish 摘要、`botmux card patch` 的替换卡片属于模型输出：都在 LinkRef 展开后、进入 CardKit/updateMessage 前按会话工作目录做完整净化，开关关闭时原样保留。这样避免只在展开前检查而漏掉 LinkRef 引入的本机地址，同时不改变公共传输层的宿主正文语义。outbound hooks 与已发布群上下文记录使用实际发送的展示副本。
+飞书 `client.ts` 的普通发送、回复、私信、临时卡片、消息更新及三种卡片流式写入是所有正文的共同出口，宿主写的正文也经过这里，因此这里只检查卡片链接字段（`linkFieldContext`）：指向本机的链接字段按下文形状放行，其余拒发；正文原样发出。宿主生成的会话结束卡恢复命令、`/status` 的 Terminal 与 CWD、adopt 选择卡、流式卡终端快照，以及 `/dashboard link` 私发给管理员的管理首页链接不在公共传输层改写；适用宿主回执保护的 worktree 清理结果卡在进入传输层之前已经按受众处理。`botmux card stream` 的 write 正文和 open/reanchor/finish 摘要、`botmux card patch` 的替换卡片属于模型输出：都在 LinkRef 展开后、进入 CardKit/updateMessage 前按会话工作目录做完整净化，开关关闭时原样保留。这样避免只在展开前检查而漏掉 LinkRef 引入的本机地址，同时不改变公共传输层的宿主正文语义。outbound hooks 与已发布群上下文记录使用实际发送的展示副本。
 
 `card stream bind-runtime --labels-json` 的标签在 LinkRef 展开后仍以原始文本持久化，daemon 每次实际状态 publish 时按当前开关和会话工作目录处理，因此开关中途切换不会丢失原文。绑定记录的可选 `lastLabel` 保存最近一次实际发布的展示文本：旧记录没有该游标，下一次 publish 即使状态未变也会自愈；配置变化导致展示文本变化时同样重写，reanchor 清空游标以覆盖新卡片。正文与图片更新完成后才推进游标，部分失败可由后续状态事件重试；完全重复的状态、图片和展示文本仍保持零 provider 写入。
 
@@ -55,7 +55,7 @@ Dashboard 设置项如下（合成 Bot 的隔离页面截图，不是线上配�
 
 `botmux send` 在 link-ref 展开后处理正文、准备文本、自定义卡片和完成提案，随后再校验、上传、记录发送账本。自动 final 在冻结投递正文前处理；unified 回复卡的渲染、发送、PATCH 与自动生成的长回复附件也处理；worker 断开或 daemon 重启后结算回复卡时，记录里保存的是模型原文，重新渲染的卡片和补发的附件同样处理，重启时按会话记录取工作目录。冻结记录重放仍经 SDK 出口的链接字段检查，已校验正文自身的链接按下文沿用。自动文档评论会话在分块前处理回复正文，一般文档工具的执行输入不变。
 
-提示词边界：`ai.routing.no_local_addresses` 与 `ai.followup.no_local_addresses` 两个 i18n 键、提示片段目录条目及所有投放参数已删除，`hideLocalAddresses` 不再传给提示构建器。所有本地、远程和零注入 CLI 都不再收到这两条规则；地址处理只由上述模型输出入口与传输层链接检查承担。零注入与 HTTP 程序输出仍保持既有语义，进入飞书时按所经的入口处理。
+提示词边界：`ai.routing.no_local_addresses` 与 `ai.followup.no_local_addresses` 两个 i18n 键、提示片段目录条目及所有投放参数已删除，`hideLocalAddresses` 不再传给提示构建器。所有本地、远程和零注入 CLI 都不再收到这两条规则；地址处理只由上述模型输出入口、宿主回执保护与传输层链接检查承担。零注入与 HTTP 程序输出仍保持既有语义，进入飞书时按所经的入口处理。
 
 ## 投递失败与兼容性
 

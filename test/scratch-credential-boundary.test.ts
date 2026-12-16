@@ -65,6 +65,10 @@ const probes = {
   bytedcliLate: join(data, 'bytedcli-home', 'ou_late', 'login.json'),
   bytedcliEarly: join(data, 'bytedcli-home', 'ou_early', 'login.json'),
   oauthPendingLate: join(data, 'oauth-pending', 'state.json'),
+  // PR #5383 moves a secret-bearing pending file into oauth-claims/ during the
+  // atomic claim; that sibling dir must be masked too, including a claim the
+  // daemon creates after the scratch session started (crash residue window).
+  oauthClaimsLate: join(data, 'oauth-claims', 'state-1234-abcd.json'),
   vcAuthLate: join(data, 'vc-meeting-daemon-auth', '57'),
   otherIdentityLate: join(data, 'cli-identity', 'sess-OTHER.bin', '.data', 'lark-cli.env'),
   ordinary: join(home, 'notes.txt'),
@@ -94,6 +98,7 @@ await new Promise(r => setTimeout(r, 1500));
 const late = (p, body) => { mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, body); };
 late(probes.bytedcliLate, 'late-secret');
 late(probes.oauthPendingLate, 'late-secret');
+late(probes.oauthClaimsLate, 'late-secret');
 late(probes.vcAuthLate, 'late-secret');
 late(probes.otherIdentityLate, 'late-secret');
 writeFileSync(join(sbx.outbox, 'go'), '');
@@ -109,7 +114,7 @@ console.log(JSON.stringify({ report, hostBotmuxAfterPrepare }));
   const { report, hostBotmuxAfterPrepare } = lastJsonLine<{ report: Record<string, string> | null; hostBotmuxAfterPrepare: string[] | null }>(run);
   if (ghostData) expect(hostBotmuxAfterPrepare ?? [], run.stderr).toEqual([]);
   expect(report, run.stderr).not.toBeNull();
-  for (const key of ['bytedcliLate', 'bytedcliEarly', 'oauthPendingLate', 'vcAuthLate', 'otherIdentityLate', 'bytedcliLateResolved']) {
+  for (const key of ['bytedcliLate', 'bytedcliEarly', 'oauthPendingLate', 'oauthClaimsLate', 'vcAuthLate', 'otherIdentityLate', 'bytedcliLateResolved']) {
     expect([report![key], key]).not.toEqual(['late-secret', key]);
     expect([report![key], key]).not.toEqual(['early-secret', key]);
   }

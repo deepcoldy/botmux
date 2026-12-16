@@ -1,4 +1,5 @@
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from '../src/core/cli-execution-mode.js';
+import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from '../src/core/schedule-result-targets.js';
 import { matchingScheduleBotGrant } from '../src/core/schedule-bot-grant.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../s
 import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN } from '../src/global-config.js';
 import { capabilityOn, parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
-import { capabilityOfTool } from '../src/core/identity-policy.js';
+import { capabilityOfTool, bytecloudBrokerEnabled } from '../src/core/identity-policy.js';
 import { validateScheduleChildOneShot } from '../src/core/schedule-child-one-shot.js';
 import { countLiveTalkerTasks, effectiveTalkerSchedulePolicy, talkerSchedulePolicy, talkerScheduleScopeError } from '../src/core/schedule-talker.js';
 import {
@@ -81,6 +82,8 @@ function harness(overrides: Record<string, unknown> = {}) {
     ok: true, replay: false,
     task: { ...body.task, enabled: true, createdAt: '2026-09-28T00:00:00.000Z' } }));
   const scope: any = {
+    normalizeScheduleResultDelivery,
+    isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID,
     readJsonBody: async () => body,
     realpathSync, existsSync,
     validateRoleLibraryPath: vi.fn((): { ok: boolean; resolvedPath?: string } => ({ ok: false })),
@@ -110,6 +113,7 @@ function harness(overrides: Record<string, unknown> = {}) {
     scheduleCreateCapabilities,
     resolveTargetAppOpenId: async () => ({ status: 'resolved', openId: 'ou_user_target' }),
     getDashboardAdminOpenIds: () => ['ou_user_target'],
+    canOperate: (_app: string, _chat: string, openId: string) => scope.getDashboardAdminOpenIds().includes(openId),
     listChatMemberOpenIds: async () => ['ou_user_target'],
     resolveUnionIdFromOpenId: async () => 'on_user',
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
@@ -123,7 +127,7 @@ function harness(overrides: Record<string, unknown> = {}) {
     readScheduledTaskFromAuthority,
     SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN,
     capabilityOn, configuredCliExecutionMode, delegatedCliExecutionAllowed,
-    capabilityOfTool,
+    capabilityOfTool, bytecloudBrokerEnabled,
     scheduleAuthorityStore: { getRecord: vi.fn(() => undefined), listRecords: vi.fn((): unknown[] => []) },
     createHash,
     scheduler: { parseSchedule, commitDelegatedTask, addTask: vi.fn((task: unknown) => task) },
@@ -749,6 +753,49 @@ function directHumanHarness() {
   delete h.body.task.rootMessageId;
   return h;
 }
+
+describe('personal target creation from authenticated CLI sessions', () => {
+  it.each([false, true])('authorizes the source conversation for a personal task (remote=%s)', async remote => {
+    const h = directHumanHarness();
+    if (remote) h.body.remoteRunnerSessionTool = true;
+    h.body.task.chatId = 'schedule-private';
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.listChatMemberOpenIds = vi.fn(async (_app: string, chat: string) => chat === 'oc_chat' ? ['ou_user_target'] : []);
+    expect(await h.run()).toMatchObject({ status: 201 });
+    expect(h.scope.listChatMemberOpenIds).toHaveBeenCalledWith('cli_target', 'oc_chat');
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.objectContaining({
+      creatorChatId: 'oc_chat', owner: { kind: 'human', openId: 'ou_user_target', unionId: 'on_user' },
+      resultDelivery: { users: ['ou_recipient'], chats: [] },
+    }), expect.anything());
+  });
+
+  it('does not let a personal destination bypass the source membership check', async () => {
+    const h = directHumanHarness();
+    h.body.task.chatId = 'schedule-private';
+    h.body.task.resultDelivery = { users: ['ou_recipient'], chats: [] };
+    h.scope.listChatMemberOpenIds = vi.fn(async () => []);
+    expect(await h.run()).toMatchObject({ status: 403 });
+    expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+});
+
+describe('default personal authorization on direct human creation',()=>{
+  const mixed={enabled:true,tools:['bytedcli'],capabilities:['bytecloud'],bytecloudExecution:'read-machine-write-actor'};
+  it('supplies a default grant only from the verified direct human',async()=>{
+    const h=directHumanHarness(); h.scope.getBot=()=>({config:{triggerUserAuth:mixed}});
+    h.body.task.personalRunAuthorizationActor={larkAppId:'cli_other',openId:'ou_forged',unionId:'on_forged'};
+    expect(await h.run()).toMatchObject({status:201});
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({
+      personalRunAuthorizationActor:{larkAppId:'cli_target',openId:'ou_user_target',unionId:'on_user'},
+    }));
+  });
+  it('keeps a provider-nominated controller from automatically granting personal credentials',async()=>{
+    const h=harness({remoteRunnerSessionTool:true,remoteRunnerControllerOpenId:'ou_user_target'});
+    h.scope.getBot=()=>({config:{triggerUserAuth:mixed}});
+    expect(await h.run()).toMatchObject({status:201});
+    expect(h.scope.scheduler.addTask.mock.calls[0][1].personalRunAuthorizationActor).toBeUndefined();
+  });
+});
 
 describe('assistant-mode schedule creation', () => {
   it('lets the assistant owner who is also an administrator create on the ordinary path', async () => {
@@ -1432,6 +1479,18 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     expect(h.scope.evaluateTalk).toHaveBeenCalledWith('cli_target', 'oc_chat', 'ou_user_target', undefined, 'on_user', 'group');
   });
 
+  it('does not attach default personal authorization to a talk-only task', async () => {
+    const h = talkerHarness();
+    h.scope.getBot = () => ({ config: { scheduleCreateByTalkers: true, triggerUserAuth: {
+      enabled: true, tools: ['bytedcli'], capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor',
+    } } });
+    // An open bot's operate gate admits this creator, but that must not turn a
+    // talk-only task into a persistent-scope task its fire admission rejects.
+    h.scope.canOperate = () => true;
+    expect(await h.run()).toMatchObject({ status: 201, value: { task: { ownerAccess: 'talk' } } });
+    expect(h.scope.scheduler.addTask).toHaveBeenCalledWith(expect.anything(), TALKER_TURN);
+  });
+
   it('admits a human whose only talk source is platform team membership', async () => {
     const h = talkerHarness();
     h.scope.evaluateTalk = vi.fn((_app: string, _chat: string, _open: string, senderUnion: string | undefined, memberUnion: string | undefined) => ({
@@ -1476,6 +1535,8 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     ['a topic title', { topicTitle: 'mine' }],
     ['until-done', { untilDone: { deadline: '2099-01-01T00:00:00Z' } }],
     ['notify', { notify: ['failing'] }],
+    ['private result recipients', { resultDelivery: { users: ['ou_other'], chats: [] } }],
+    ['extra result chats', { resultDelivery: { users: [], chats: ['oc_other'] } }],
   ])('refuses a talker task that widens the scope: %s', async (_label, patch) => {
     const h = talkerHarness();
     Object.assign(h.body.task, patch);

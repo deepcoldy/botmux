@@ -84,15 +84,43 @@ Bun standalone binary 直接加载 TSP/ZTI helper 时，可能触发原生 NAPI 
 
 | 字段 | 说明 |
 |------|------|
-| `psm` | 已在 TSP 平台绑定 Lark 应用的服务 PSM |
+| `identity` | 身份类型：`workload`（默认，服务 PSM 身份）或 `personal`（个人 ZTI 身份，`psm` 可省，且 `doas` 自动省略 `--psm` 并默认启用 `--no-interaction`） |
+| `psm` | 已在 TSP 平台绑定 Lark 应用的服务 PSM；`identity: "personal"` 时可省略（自动从 `SEC_TOKEN_STRING` 的 JWT `sub` 解析），也可显式填用户名 |
 | `mode` | `auto` / `in-process` / `external-node`；Bun binary 建议 `external-node` |
-| `env` | 传给 TSP SDK 的环境，例如 `BOE`、`I18N-TT` |
+| `env` | 传给 TSP SDK 的环境，例如 `CN`、`BOE`、`I18N-TT` |
 | `runtimeEnv` | TSP runtime，例如 `ByteDance` |
-| `helperCwd` | Node helper 的工作目录，应指向 botmux 项目或安装目录，确保能找到依赖 |
+| `helperCwd` | Node helper 的工作目录，应指向安装了 `@byted/tsp-creds-provider` 的目录 |
 | `doas.env` | doas/ZTI 区域，例如 `boe`、`row`、`cn` 等，按实际环境选择 |
 | `doas.type` | doas token 类型，通常为 `zti` |
+| `doas.noInteraction` | 可选，传给 `doas` 的 `--no-interaction`（`identity: "personal"` 默认 `true`，避免后台进程阻塞等待交互登录） |
 | `nodeBin` | 可选，指定 Node 可执行文件；不填时使用 `node` |
 | `timeoutMs` | 可选，external helper 超时时间，默认 15 秒 |
+
+### 个人身份（Personal / User-federated）与自定义 OAuth 域名
+
+若应用绑定的是个人 ZTI 身份（无服务 PSM），或需要使用自定义的 OAuth 换票基址，可以在 `clientAssertion` 顶层配置 `oauthBaseUrl` 并将 `tsp.identity` 设为 `"personal"`：
+
+```json
+{
+  "larkAppId": "cli_xxx",
+  "clientAssertion": {
+    "oauthBaseUrl": "https://oauth.example.com",
+    "tsp": {
+      "identity": "personal",
+      "mode": "external-node",
+      "env": "CN",
+      "runtimeEnv": "ByteDance",
+      "helperCwd": "/path/to/tsp-deps",
+      "doas": {
+        "env": "cn",
+        "type": "zti"
+      }
+    }
+  }
+}
+```
+
+`clientAssertion` 内置按 `(appId, aud)` 的断言缓存与到期前主动续期（结合并发请求 single-flight 去重），`Lark.Client`（OAuth 换票）与 `Lark.WSClient`（长连接发现）各自独立缓存并自动续期。
 
 ## 运行前提
 

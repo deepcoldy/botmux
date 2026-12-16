@@ -711,8 +711,17 @@ describe('Worker tail isolation, reattach type-ahead gate, Case B settlement, an
       finalHandoffAdmissionEnabled: false,
       finalHandoffAdmissions: new Set(),
       pendingMessages: [],
+      pendingAdoptMessages: [],
+      pendingRawInputs: [],
+      sessionId: 'sess_queue_handoff',
+      initPromptMaterialized: true,
+      publishedWorkerQueueState: '',
+      lastCompletedQueueHandoffId: undefined,
       ordinaryImTurnDedupe: { release: vi.fn() },
     };
+    scope.workerQueueStateKey = loadWorkerFunction('workerQueueStateKey', scope);
+    scope.workerQueueState = loadWorkerFunction('workerQueueState', scope);
+    scope.publishWorkerQueueState = loadWorkerFunction('publishWorkerQueueState', scope);
     const handleMessage = loadWorkerMessageHandler('message', scope);
 
     // Cross-principal promoted tail message MUST NOT be rejected or call markNewTurn
@@ -721,12 +730,17 @@ describe('Worker tail isolation, reattach type-ahead gate, Case B settlement, an
       content: 'tail from user B',
       turnId: 'om_turn_tail_2',
       queuedActivationToken: 'tok-tail-2',
+      queueHandoffId: 'handoff-tail-2',
       trustedCaller: userB,
     });
     expect(rejectOrdinaryImTurn).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_rejected' }));
     expect(markNewTurn).not.toHaveBeenCalled();
     expect(beginTurn).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith({
+      type: 'worker_queue_state', pendingCount: 0, oldestEnqueuedAt: null,
+      queueHandoffId: 'handoff-tail-2',
+    });
     expect(sendToPty).toHaveBeenCalledWith(
       'tail from user B',
       'om_turn_tail_2',
@@ -1652,7 +1666,12 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
 
     // A pre-ready cancellation tombstone also covers a reconciled opening whose
     // init envelope carries the exact turn only in reconcileQueuedActivation.
-    const hCancelled = buildInitScope({ cancelledQueuedTurnIds: new Set(['om_turn_cancelled']) });
+    const discardedRestored = vi.fn();
+    const hCancelled = buildInitScope({
+      cancelledQueuedTurnIds: new Set(['om_turn_cancelled']),
+      takeUnsentInputsFromPredecessor: () => [{ content: 'cancelled restored input', turnId: 'om_turn_cancelled' }],
+      discardRestoredUnsentInput: discardedRestored,
+    });
     await hCancelled.handleInit({
       type: 'init',
       sessionId: 'sess-init-1',
@@ -1669,6 +1688,7 @@ describe('Adapter & backend parity (RemoteRunner, OpenCode/MiMoCode, Pi, Hybrid 
       reconcileQueuedActivation: { turnId: 'om_turn_cancelled', phase: 'succeeded' },
     });
     expect(hCancelled.pendingMessages).toEqual([]);
+    expect(discardedRestored).toHaveBeenCalledWith({ content: 'cancelled restored input', turnId: 'om_turn_cancelled' });
     expect(hCancelled.acked).toEqual([]);
     expect(hCancelled.scope.acknowledgeTurnInputCommitted).not.toHaveBeenCalled();
     expect(hCancelled.sent.map(m => m.type)).toEqual(['ready']);
@@ -2315,6 +2335,7 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
       pendingFollowUpInput: {
         userPrompt: 'EARLIER_FOLLOWUP_MSG',
         cliInput: 'EARLIER_FOLLOWUP_MSG',
+        displayText: 'EARLIER_DISPLAY_TEXT',
         turnId: 'om_earlier_followup',
       },
     });
@@ -2350,6 +2371,11 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     const messageContents = wRaw.sent.filter((m: any) => m.type === 'message').map((m: any) => m.content);
     expect(wRaw.sent.filter((m: any) => m.type === 'raw_input')).toEqual([]);
     expect(messageContents).toEqual(['EARLIER_FOLLOWUP_MSG', 'LATER_TAIL_MSG']);
+    // Daemon-side skip of the already-submitted raw command delivers the
+    // follow-up alone via `message` IPC; its original display text must survive.
+    const earlierFollowUpMsg = wRaw.sent.find((m: any) =>
+      m.type === 'message' && m.content === 'EARLIER_FOLLOWUP_MSG');
+    expect(earlierFollowUpMsg?.displayText).toBe('EARLIER_DISPLAY_TEXT');
 
     // 3. Real turn_input_rejected(reason='execution_reconciliation_required') clears pendingOrdinaryImDeliveries with ZERO retry!
     const sRej = makeSession({ backendType: 'tmux' });
@@ -2608,5 +2634,82 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     await restoreActiveSessions(new Map());
     expect(spawnCalls).not.toHaveBeenCalled();
     expect(sessionStore.getSession(sRestore.sessionId)?.queuedActivationPending).toBeUndefined();
+  });
+});
+
+describe('raw_input bundled follow-up image forwarding (skip already-submitted branch)', () => {
+  it.each(['qodercli', 'onlyloops'])('forwards %s metadata when an already-submitted raw input is skipped', async cliId => {
+    const displayText = cliId === 'onlyloops' ? 'original question' : undefined;
+    const sendToPty = vi.fn(() => true);
+    const acknowledgeQueuedActivationToken = vi.fn();
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId },
+      isCodexAppCliId: () => false,
+      decideRawInputSubmissionReconciliation,
+      workerSessionEventScope: {
+        currentBinding: () => undefined,
+        inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'accepted' }),
+      },
+      acknowledgeQueuedActivationToken,
+      sendToPty,
+      log: vi.fn(),
+    };
+    const handle = loadWorkerMessageHandler('raw_input', scope);
+    await handle({
+      type: 'raw_input',
+      content: 'already submitted main turn',
+      turnId: 'om_main',
+      queuedActivationToken: 'tok-skip-image',
+      followUpContent: 'bundled follow-up with image',
+      followUpTurnId: 'om_follow',
+      followUpDisplayText: displayText,
+      followUpLocalImages: ['/tmp/follow-image.png'],
+    });
+    expect(acknowledgeQueuedActivationToken).toHaveBeenCalledWith('tok-skip-image');
+    expect(sendToPty).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledWith(
+      'bundled follow-up with image',
+      'om_follow',
+      expect.objectContaining({ ...(displayText ? { displayText } : {}), localImages: ['/tmp/follow-image.png'] }),
+    );
+  });
+
+  it('forwards followUpDisplayText through the observe_only settlement branch', async () => {
+    const sendToPty = vi.fn(() => true);
+    const observeUnconfirmedQueuedActivation = vi.fn((_item: unknown, opts: {
+      onSettledExtra?: (proof: unknown, redrive: () => void) => void;
+    }) => {
+      // Simulate authoritative settlement: the deferred follow-up fires, then redrive.
+      opts.onSettledExtra?.(undefined, () => {});
+    });
+    const scope: Record<string, any> = {
+      lastInitConfig: { cliId: 'onlyloops' },
+      isCodexAppCliId: () => false,
+      decideRawInputSubmissionReconciliation,
+      observeUnconfirmedQueuedActivation,
+      workerSessionEventScope: {
+        currentBinding: () => undefined,
+        inspectSubmissionGate: () => ({ canSubmit: false, reason: 'persisted_non_queued', phase: 'reconciling' }),
+      },
+      sendToPty,
+      log: vi.fn(),
+    };
+    const handle = loadWorkerMessageHandler('raw_input', scope);
+    await handle({
+      type: 'raw_input',
+      content: 'unconfirmed main turn',
+      turnId: 'om_main',
+      followUpContent: 'deferred follow-up',
+      followUpTurnId: 'om_follow',
+      followUpDisplayText: 'deferred original text',
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(observeUnconfirmedQueuedActivation).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledTimes(1);
+    expect(sendToPty).toHaveBeenCalledWith(
+      'deferred follow-up',
+      'om_follow',
+      expect.objectContaining({ displayText: 'deferred original text' }),
+    );
   });
 });

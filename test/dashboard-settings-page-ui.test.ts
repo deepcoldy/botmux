@@ -231,6 +231,16 @@ describe('GroupNamePrefixRow & WorktreeRootRow', () => {
   });
 });
 
+describe('Multi-topic default in settings parse', () => {
+  it('resolves an absent/non-boolean multiTopic.enabled to off and preserves explicit true', () => {
+    expect(parseSettings({}).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: {} }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: 'yes' } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: false } }).multiTopic?.enabled).toBe(false);
+    expect(parseSettings({ multiTopic: { enabled: true } }).multiTopic?.enabled).toBe(true);
+  });
+});
+
 describe('Session temporary directory settings', () => {
   it('parses safe defaults and persisted values', () => {
     expect(parseSettings({}).sessionTmpRoot).toBe('');
@@ -337,7 +347,9 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
 
     const onSave = vi.fn();
     vi.stubGlobal('location', { href: 'https://m-abc.platform.example/settings' });
-    const r = mount(React.createElement(OAuthRedirectBaseRow, { value: '', disabled: false, onSave }));
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback', disabled: false, onSave,
+    }));
     const input = () => r.root.findByProps({ 'data-input': 'oauthRedirectBase' });
     const saveBtn = () => r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' });
     const useCur = () => r.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' });
@@ -360,16 +372,95 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
     act(() => saveBtn().props.onClick());
     expect(onSave).toHaveBeenCalledWith('https://m-abc.platform.example');
 
-    const clear = mount(React.createElement(OAuthRedirectBaseRow, { value: 'https://botmux.example.com', disabled: false, onSave }));
+    const clear = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://botmux.example.com', effectiveOAuthRedirectBase: 'https://botmux.example.com',
+      oauthRedirectBaseSource: 'manual', disabled: false, onSave,
+    }));
     act(() => clear.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.onChange({ currentTarget: { value: '' } }));
     expect(clear.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(false);
     act(() => clear.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
     expect(onSave).toHaveBeenLastCalledWith('');
 
-    const ro = mount(React.createElement(OAuthRedirectBaseRow, { value: 'https://botmux.example.com', disabled: true, onSave: vi.fn() }));
+    const ro = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://botmux.example.com', effectiveOAuthRedirectBase: 'https://botmux.example.com',
+      oauthRedirectBaseSource: 'manual', disabled: true, onSave: vi.fn(),
+    }));
     expect(ro.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow displays the derived platform address without turning it into a manual value', () => {
+    const parsed = parseSettings({
+      oauthRedirectBase: null,
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+    expect(parsed).toMatchObject({
+      oauthRedirectBase: '',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+    // A response from an older daemon still keeps the existing manual editor behavior.
+    expect(parseSettings({ oauthRedirectBase: 'https://legacy-manual.example.com' })).toMatchObject({
+      oauthRedirectBase: 'https://legacy-manual.example.com',
+      effectiveOAuthRedirectBase: null,
+      oauthRedirectBaseSource: 'manual',
+    });
+
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: parsed.oauthRedirectBase,
+      effectiveOAuthRedirectBase: parsed.effectiveOAuthRedirectBase,
+      oauthRedirectBaseSource: parsed.oauthRedirectBaseSource,
+      disabled: false,
+      onSave: vi.fn(),
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://m-machine.platform.example');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('已由平台绑定自动启用');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('https://m-machine.platform.example/oauth/callback');
+    expect(r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow switches an automatic callback to loopback by saving an empty string', () => {
+    const onSave = vi.fn();
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'platform_auto',
+      disabled: false,
+      onSave,
+    }));
+    const useLoopback = r.root.findByProps({ 'data-action': 'oauth-redirect-base-use-loopback' });
+    expect(useLoopback.children.join('')).toContain('切回本机回环');
+    act(() => useLoopback.props.onClick());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith('');
+
+    const loopback = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback', disabled: false, onSave,
+    }));
+    expect(loopback.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('当前使用本机回环');
+    expect(loopback.root.findAllByProps({ 'data-action': 'oauth-redirect-base-use-loopback' })).toHaveLength(0);
+  });
+
+  it('OAuthRedirectBaseRow keeps the persisted manual value authoritative over the effective field', () => {
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: 'https://manual.example.com',
+      effectiveOAuthRedirectBase: 'https://m-machine.platform.example',
+      oauthRedirectBaseSource: 'manual',
+      disabled: false,
+      onSave: vi.fn(),
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://manual.example.com');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .toContain('https://manual.example.com/oauth/callback');
+    expect(r.root.findByProps({ 'data-oauth-redirect-base-preview': true }).children.join(''))
+      .not.toContain('m-machine.platform.example');
+    expect(r.root.findAllByProps({ 'data-action': 'oauth-redirect-base-use-loopback' })).toHaveLength(0);
   });
 });
 
@@ -477,6 +568,63 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     }));
     return { settings, onSave, renderer };
   }
+
+  function renderOverloadThresholds(enterMemUsedFrac: number) {
+    const view = renderBody({ hostOverloadAlert: { enterMemUsedFrac, enterLoadRatio: 1.55 } });
+    const [loadInput, memInput] = view.renderer.root.findByProps({ id: 'settings-overload' })
+      .findAllByType('input').filter(input => input.props.type === 'number');
+    return { loadInput, memInput, onSave: view.onSave };
+  }
+
+  it('shows saved memory thresholds as percentages without rounding or float noise', () => {
+    expect(renderOverloadThresholds(0.925).memInput.props.value).toBe('92.5');
+    expect(renderOverloadThresholds(0.923).memInput.props.value).toBe('92.3');
+    expect(renderOverloadThresholds(0.92).memInput.props.value).toBe('92');
+    expect(renderOverloadThresholds(0.9229999999999999).memInput.props.value).toBe('92.3');
+  });
+
+  it('does not save unedited overload thresholds on blur', () => {
+    const { loadInput, memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => loadInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+    const noisy = renderOverloadThresholds(0.9229999999999999);
+    act(() => noisy.memInput.props.onBlur());
+    expect(noisy.onSave).not.toHaveBeenCalled();
+  });
+
+  it('saves a decimal memory percentage as a fraction on blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.3' } }));
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.923 } }, expect.any(Function));
+  });
+
+  it('keeps extra memory threshold decimals instead of rounding them away', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.925);
+    act(() => memInput.props.onChange({ currentTarget: { value: '92.50001' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.9250001 } }, expect.any(Function));
+    expect(renderOverloadThresholds(0.9250001).memInput.props.value).toBe('92.50001');
+  });
+
+  it('does not truncate genuinely precise memory thresholds near 100%', () => {
+    // A fixed toPrecision cap rounded 99.9999999999999 down to 100, silently
+    // turning a just-below-100% line into exactly 100% on save.
+    expect(renderOverloadThresholds(0.999999999999999).memInput.props.value).toBe('99.9999999999999');
+    const { memInput, onSave } = renderOverloadThresholds(0.92);
+    act(() => memInput.props.onChange({ currentTarget: { value: '99.9999999999999' } }));
+    act(() => memInput.props.onBlur());
+    expect(onSave).toHaveBeenCalledWith('hostOverloadAlert', { hostOverloadAlert: { enterMemUsedFrac: 0.999999999999999 } }, expect.any(Function));
+  });
+
+  it('does not rewrite a precise memory threshold on an unedited blur', () => {
+    const { memInput, onSave } = renderOverloadThresholds(0.999999999999999);
+    act(() => memInput.props.onBlur());
+    expect(onSave).not.toHaveBeenCalled();
+  });
 
   it('reads brand-scoped OpenAPI origins, clears them, and blocks invalid input', () => {
     const view = renderBody({ larkOpenApiBaseUrls: {

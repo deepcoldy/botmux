@@ -224,6 +224,12 @@ export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]!));
 }
 
+/** Look up a closed label map only for its own keys. A JSON-parsed string
+ *  such as "constructor" or "__proto__" must not reach Object.prototype. */
+export function ownLabel<K extends string>(map: Record<K, string>, key: string): string | undefined {
+  return Object.hasOwn(map, key) ? map[key as K] : undefined;
+}
+
 export function relTime(ms: number): string {
   if (!ms) return '-';
   const diff = Date.now() - ms;
@@ -400,6 +406,19 @@ export function overrideBotAvatar(larkAppId: string, name: string | undefined, u
 
 /** 名称 / 头像映射每次从服务端刷新成功就 +1；按会话行缓存展示文本的地方（⌘K 面板）据此失效。 */
 let nameMapsGeneration = 0;
+
+/** Reset page-lifetime name/avatar state, then hydrate from the current storage. */
+export function __testOnly_resetNameMaps(): void {
+  botAvatarByAppId.clear();
+  botAvatarByName.clear();
+  botNameByAppId.clear();
+  registryBotAppIds.clear();
+  chatNameById.clear();
+  chatAvatarById.clear();
+  nameMapsPromise = null;
+  nameMapsGeneration = 0;
+  hydrateAvatarCache();
+}
 
 export function nameMapsVersion(): number {
   return nameMapsGeneration;

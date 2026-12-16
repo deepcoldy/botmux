@@ -42,7 +42,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
-import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath } from '../utils/child-env.js';
+import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
 import { capabilityOn, capabilitiesOf, type TriggerUserAuthCapability as Capability, type TriggerUserAuthConfig, type TriggerUserAuthTool } from '../services/trigger-user-auth.js';
@@ -1530,6 +1530,35 @@ export function clearSessionIdentity(
   } catch { /* best-effort: absence is the desired state */ }
 }
 
+/** Capture the exact identity body an asynchronous publication may later retire. */
+export function readSessionIdentityBodyForInvalidation(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+): string | undefined {
+  if (model === 'proven') return recallProvenIdentityContent(sessionDataDir, sessionId, turnId ?? '', tool);
+  try { return readFileSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), 'utf8'); }
+  catch { return undefined; }
+}
+
+/** Clear only if no newer publication replaced the captured body. The read and
+ * delete are synchronous, so another async publication cannot interleave here. */
+export function clearSessionIdentityIfUnchanged(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+  expectedBody: string | undefined,
+): boolean {
+  const current = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, model);
+  if (current !== expectedBody) return false;
+  clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, model);
+  return true;
+}
+
 /** Drop every identity for a session (teardown). Proven contents are memory
  *  only; single-snapshot files and any on-disk leftovers from an older layout
  *  are removed as well. */
@@ -2708,6 +2737,11 @@ export function installLoginShellPathShim(
     ] : []),
     'if [ -n "${BOTMUX_IDENTITY_BIN:-}" ]; then',
     '  __botmux_tool_path="$BOTMUX_IDENTITY_BIN${__botmux_tool_path:+:$__botmux_tool_path}"',
+    'fi',
+    // Diagnostic capture must remain outside the identity wrapper: that wrapper
+    // execs its real binary directly and would otherwise bypass the trace shim.
+    `if [ -n "\${${ONCALL_BYTEDCLI_TRACE_BIN_ENV}:-}" ] && [ -d "$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}" ]; then`,
+    `  __botmux_tool_path="$${ONCALL_BYTEDCLI_TRACE_BIN_ENV}\${__botmux_tool_path:+:$__botmux_tool_path}"`,
     'fi',
     // Restore one ordered prefix so repeated startup hooks do not prepend
     // the identity and command directories in front of each other forever.

@@ -1,8 +1,8 @@
 import type { PendingAsk, AskResult } from '../../core/ask-types.js';
 import { t, type Locale } from '../../i18n/index.js';
 import {
-  askEyebrow, askFooter, askForm, buildAskSettledBody, deadlineLine, escapeQuestion, optionControls, questionBlock, questionHeading,
-  submitButton, submittedByLine, type AskDensity,
+  askEyebrow, askFooter, askForm, askReplyHint, buildAskSettledBody, deadlineLine, escapeQuestion, optionControls, questionBlock,
+  questionHeading, shellPendingFooterLine, shellSettledFooterLine, submitButton, submittedByLine, type AskDensity,
 } from './ask-card-look.js';
 
 // Shared by standalone and inline cards. Choice changes stay client-side inside
@@ -20,6 +20,10 @@ export interface AskFormOptions {
   density?: AskDensity;
   /** Formats question prompt text (defaults to preserving web links with every tag inert). */
   prompt?: (text: string) => string;
+  /** Bold question line (a card with `--body-file`). */
+  boldQuestion?: boolean;
+  /** The Ask set a card shell field: one-line shell footers instead of the form instructions. */
+  shell?: boolean;
 }
 
 /**
@@ -36,13 +40,18 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   const approvalDisclaimer = ask.answererOpenId ? ''
     : en ? 'Answering does not grant business approval.' : '作答不代表具备业务批准权。';
   if (result) {
-    const detail = result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
-      : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
-        : undefined;
-    const body = buildAskSettledBody(ask, result, { locale, prompt: formatPrompt, descriptionCap, valueCap, detail, density: extras.density });
-    return { descriptionsTruncated: body.descriptionsTruncated, elements: [...body.elements, askFooter(result.kind === 'answered'
-      ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale),
-    result.kind === 'answered' ? [] : [approvalDisclaimer])] };
+    // A shell card says how it ended in its footer (see shellSettledFooterLine), not in the body.
+    const detail = extras.shell ? undefined
+      : result.kind === 'timedOut' ? (en ? 'Timed out — no approval was given.' : '等待已超时，未获得确认。')
+        : result.kind === 'invalidated' ? `${en ? 'Invalidated' : '已失效'}：${safe(result.reason.length > valueCap ? `${result.reason.slice(0, valueCap)}…` : result.reason)}`
+          : undefined;
+    const body = buildAskSettledBody(ask, result, { locale, prompt: formatPrompt, descriptionCap, valueCap, detail, density: extras.density,
+      boldQuestion: extras.boldQuestion });
+    return { descriptionsTruncated: body.descriptionsTruncated, elements: [...body.elements, extras.shell
+      ? askFooter(shellSettledFooterLine(ask, result, locale))
+      : askFooter(result.kind === 'answered'
+        ? submittedByLine(result.by, ask, locale) : deadlineLine(ask, locale),
+      result.kind === 'answered' ? [] : [approvalDisclaimer])] };
   }
   const density = extras.density ?? 'rows';
   let descriptionsTruncated = false;
@@ -50,7 +59,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
     const children: Array<Record<string, any>> = [];
     if (q.input) {
       children.push(askEyebrow(q, locale, q.input.required === false ? 'card.ask.how.optional' : 'card.ask.how.required'));
-      children.push(...questionHeading(formatPrompt(q.prompt), i, total));
+      children.push(...questionHeading(formatPrompt(q.prompt), i, total, extras.boldQuestion));
       // number uses text transport intentionally: validate decimals server-side
       // without coercion/precision loss or inventing a platform-specific widget.
       children.push({ tag: 'input', name: `q${i}`, input_type: q.input.type === 'number' ? 'text' : 'multiline_text',
@@ -58,7 +67,7 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
         placeholder: plain(q.input.placeholder ?? (q.input.type === 'number' ? (en ? 'Enter a number' : '请输入数值') : (en ? 'Enter your answer' : '请输入内容'))) });
     } else {
       children.push(askEyebrow(q, locale, q.multiSelect ? 'card.ask.how.multi' : 'card.ask.how.single'));
-      children.push(...questionHeading(formatPrompt(q.prompt), i, total));
+      children.push(...questionHeading(formatPrompt(q.prompt), i, total, extras.boldQuestion));
       const selected = new Set(ask.selections?.[i] ?? q.defaultSelectedKeys ?? []);
       const controls = optionControls(q, i, selected, locale, density, descriptionCap);
       descriptionsTruncated ||= controls.truncated;
@@ -71,9 +80,14 @@ export function renderAskFormBody(ask: PendingAsk, locale: Locale, result?: AskR
   return { descriptionsTruncated, elements: [
     ...(extras.mention ? [{ tag: 'markdown', content: extras.mention }] : []),
     askForm(ask, [...blocks, submit]),
-    askFooter(deadlineLine(ask, locale), [
-      en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
-        : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。',
+    extras.shell ? askFooter(shellPendingFooterLine(ask, locale, askReplyHint(ask, locale)), [
+      descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
+    ]) : askFooter(deadlineLine(ask, locale), [
+      ask.allowTextReply === false
+        ? (en ? 'Submit choices and inputs together; unsent defaults are not answers.'
+          : '选项与输入一起提交；未提交的预选不算回答。')
+        : (en ? 'Submit choices and inputs together. A chat reply replaces the whole form; unsent defaults are not answers.'
+          : '选项与输入一起提交。也可在话题里写完整答案替代整张表单；未提交的预选不算回答。'),
       approvalDisclaimer,
       descriptionsTruncated ? t('card.ask.descriptions_truncated', undefined, locale) : '',
     ]),

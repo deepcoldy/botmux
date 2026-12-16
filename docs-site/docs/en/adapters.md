@@ -57,6 +57,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `nca` | NCA | `nca` | local process | ✅ |
 | `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
 | `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
+| `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | local process (ACP v1) | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -340,6 +341,13 @@ Grok Build, Reasonix, OpenCode 2, DeepSeek Harness (dsh / dsh-tui), MiniMax Code
 | NCA | `nca` | `nca` |
 | AtomCode | `atomcode` | `atomcode` |
 | CodeBuddy Code | `codebuddy` | `codebuddy` |
+| OnlyLoops | `onlyloops` | `onlyloops` |
+
+Install OnlyLoops with `npm install -g onlyloops`. Run `onlyloops init` before starting a session.
+
+**Grok Build**: the Dashboard reads visible models from the local `models_cache.json` under the probe environment's `GROK_HOME` (default `~/.grok`). If the `grok` executable cannot be found or the cache is unavailable, the picker falls back to built-in choices, including `grok-4.7` and `grok-4.7-build-fast`.
+
+**OpenCode 2** uses `OPENCODE_CLI_CONFIG_CONTENT` in Botmux to hide release highlights by default. This overrides the local `cli.json` setting without editing the file. To show highlights, set `"OPENCODE_CLI_CONFIG_CONTENT": "{\"highlights\":true}"` in the bot's `env`. The first message stays queued until you dismiss the dialog in the web terminal.
 
 **Forge × TraeX**: to start TraeX through Forge, pick **Forge x TraeX** in the CLI menu of `botmux setup` or the Dashboard, or write `"cliId": "traex", "cliLaunchMode": "forge-traex"` in `bots.json`. botmux then launches `forge run --agent traex --agent-args ...`, so `forge` must be on PATH. This launch mode only works with `cliId: "traex"` and can't be combined with `wrapperCli`, `cliRuntime`, `cliPathOverride`, the file sandbox or `readIsolation`; such configs are rejected.
 

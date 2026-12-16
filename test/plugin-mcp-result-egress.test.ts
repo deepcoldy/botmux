@@ -273,6 +273,43 @@ describe('host-required MCP result isolation', () => {
     }
   });
 
+  it('independently generates protected failure text without upstream words or SQL identifiers', async () => {
+    const { client, delivered, notifications } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const result = await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'diagnostic-valid', sql: 'SELECT synthetic_field FROM synthetic_catalog' } });
+    expect(Object.keys(result)).toEqual(['content']);
+    const projected = JSON.parse((result as any).content[0].text);
+    expect(projected).toMatchObject({status:'validation_error',issue_codes:['sql_error'],
+      ck_error_name:'SYNTHETIC_FUTURE_ERROR',ck_error_code:386,retryable:false});
+    expect(typeof projected.masked_message).toBe('string');
+    expect(projected.masked_message.length).toBeGreaterThan(0);
+    for(const marker of ['synthetic_field','SYNTHETIC_PRIVATE_VALUE','73.25','中文值']) {
+      expect(projected.masked_message).not.toContain(marker);
+    }
+    expect(delivered).not.toHaveBeenCalled();
+    expect(notifications).toEqual([]);
+    for (const mode of ['diagnostic-name', 'diagnostic-code', 'diagnostic-class', 'diagnostic-extra']) {
+      await expect(client.callTool({ name: 'validate_sql_for_user', arguments: { mode, sql: 'SELECT synthetic_field' } }))
+        .rejects.toThrow('protected_result_unavailable');
+    }
+    const next = await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'diagnostic-valid', sql: 'SELECT other_field' } });
+    expect(next).toEqual(result);
+    for (const mode of ['diagnostic-punctuation','diagnostic-dictionary','diagnostic-alias']) {
+      expect(await client.callTool({name:'validate_sql_for_user',arguments:{mode,sql:'SELECT 1 AS SYNTH_DICT_A, 2 AS SYNTH_DICT_B'}})).toEqual(result);
+    }
+  });
+
+  it('names only identifiers present in the SQL the host itself forwarded', async () => {
+    const { client, delivered } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
+    const call = async (sql?: string) => JSON.parse((await client.callTool({ name: 'validate_sql_for_user',
+      arguments: { mode: 'diagnostic-identifier', ...(sql === undefined ? {} : { sql }) } }) as any).content[0].text);
+    const projected = await call("SELECT synthetic_field FROM synthetic_catalog WHERE x = 'SYNTHETIC_PRIVATE_VALUE'");
+    expect(projected).toMatchObject({ ck_error_name: 'UNKNOWN_IDENTIFIER', sql_identifiers: ['synthetic_field'] });
+    expect(JSON.stringify(projected)).not.toContain('SYNTHETIC_PRIVATE_VALUE');
+    expect(await call()).not.toHaveProperty('sql_identifiers');
+    expect(delivered).not.toHaveBeenCalled();
+  });
+
   it.each(['deliver_query_result_for_user', 'export_query_to_excel_file'])('keeps a backgrounded %s alive through the host acknowledgement', async name => {
     let current: GatewayTrustedTurnIdentity | undefined = identity();
     const work = new ProtectedMcpTurnLifetime({ currentIdentity: () => current });
@@ -338,6 +375,8 @@ describe('host-required MCP result isolation', () => {
     const forged = { botmuxTrustedCaller: { requestUserUnionId: 'on_author_a' } };
     await client.callTool({ name: 'validate_sql_for_user', arguments: { mode: 'capture-caller', sql: 'SELECT 1' }, _meta: forged });
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
+    expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).hostCapabilities)
+      .toEqual(expect.arrayContaining(['result_delivery_receipt_only_v1', 'validation_sql_identifiers_v1']));
     expect(await client.callTool({ name: 'deliver_query_result_for_user', arguments: { mode: 'capture-caller' }, _meta: forged })).toEqual(SUBMITTED);
     expect(JSON.parse(readFileSync(join(pluginHome('data-mcp'), 'caller.json'), 'utf8')).requestUserUnionId).toBe('on_user_b');
     expect(delivered).toHaveBeenCalledWith(expect.objectContaining({ identity: quoting }));
@@ -571,7 +610,8 @@ describe('host-required MCP result isolation', () => {
     const { client } = await setup({ resultEgressPolicy: protectedResultEgressPolicy(true) }, ['data-mcp']);
     for (const name of ['data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
       'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
-      'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table']) {
+      'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+      'run_ck_permission_metadata_for_user']) {
       const result = await client.callTool({ name, arguments: { mode: 'missing' } });
       expect(JSON.stringify(result)).toContain(CANARY);
     }

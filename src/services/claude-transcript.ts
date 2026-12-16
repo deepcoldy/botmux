@@ -495,9 +495,30 @@ export class ClaudeModelFallbackTracker {
   /** Last serving model reported to the daemon, normalised. `undefined` = none
    *  reported yet for the bound session, so the first one always ships. */
   private reportedServingModel: string | undefined;
+  /** True while `reportedServingModel` was only populated from a historical
+   *  `seed()` scan and has not yet been confirmed by a live `observe()` turn.
+   *  The daemon keeps `statuslineActiveModelStale` raised on `seeded: true`
+   *  observations after a restart/resume, so the FIRST live assistant turn on
+   *  the same model must still ship once (non-seeded) to clear the stale fence,
+   *  while subsequent live turns and repeated seeds remain deduplicated. */
+  private reportedServingModelFromSeed = false;
+  /** Earliest event timestamp (ms) that may count as a genuine LIVE model
+   *  proof for the current bridge generation. Set at watcher start / jsonl
+   *  switches from the stronger of the mark cutoff and the current CLI process
+   *  start. Persisted across drains so a truncation-triggered offset-0 re-read
+   *  cannot feed pre-floor history back as a non-seeded proof. `undefined` = no
+   *  floor (fresh tracker / adopt), in which case every observed event is live. */
+  private liveProofFloorMs: number | undefined;
 
   get boundClaudeSessionId(): string {
     return this.claudeSessionId;
+  }
+
+  /** Raise the live-proof floor to at least `floorMs` (monotonic within a
+   *  generation). A lower/undefined value is ignored. */
+  advanceLiveProofFloor(floorMs: number | undefined): void {
+    if (typeof floorMs !== 'number' || !Number.isFinite(floorMs)) return;
+    this.liveProofFloorMs = Math.max(this.liveProofFloorMs ?? -Infinity, floorMs);
   }
 
   /** Bind to `claudeSessionId`, returning true when that was a SWITCH. A
@@ -512,14 +533,28 @@ export class ClaudeModelFallbackTracker {
   bind(claudeSessionId: string): boolean {
     if (claudeSessionId === this.claudeSessionId) return false;
     this.claudeSessionId = claudeSessionId;
-    this.reset();
+    // A native-session switch resets dedupe/model state but NOT the live-proof
+    // floor: the floor bounds the current CLI PROCESS generation, which is
+    // unchanged by /clear or a pid/fd SID correction. Dropping it here would
+    // let a weaker switch cutoff admit history older than the watcher/process
+    // boundary. A new process generation clears the floor via {@link reset}.
+    this.resetSessionState();
     return true;
   }
 
-  /** Forget everything remembered about the bound session. */
-  reset(): void {
+  /** Forget everything about the bound session while keeping the
+   *  process-generation live-proof floor. */
+  private resetSessionState(): void {
     this.seenUuids.clear();
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
+  }
+
+  /** Forget everything remembered, including the live-proof floor. Used on
+   *  CLI generation teardown / a fresh spawn. */
+  reset(): void {
+    this.resetSessionState();
+    this.liveProofFloorMs = undefined;
   }
 
   /** Fold newly-drained events in, newest last, and return what the daemon has
@@ -530,7 +565,16 @@ export class ClaudeModelFallbackTracker {
    *  positive "no notice here" the daemon clears on.
    *
    *  Whatever the batch holds, the NEWEST session-scoped record in it decides:
-   *  an older one is only reported when no newer record follows it here. */
+   *  an older one is only reported when no newer record follows it here.
+   *
+   *  `liveProofFloorMs` (see {@link advanceLiveProofFloor}) is used at a jsonl
+   *  switch / restart: the whole drained file is folded (so switch records
+   *  beyond the bounded seed tail are still recovered and the newest-record
+   *  decision stays correct), but assistant models at or before the floor are
+   *  HISTORY and must not act as the non-seeded live confirmation that clears
+   *  the restart stale fence. Under a floor, events without a usable timestamp
+   *  also cannot prove liveness (fail closed); without a floor every event is
+   *  live, matching the default tail-drain path. */
   observe(events: readonly TranscriptEvent[]): ModelFallbackObservation | null {
     let fallback: ClaudeModelFallbackRecord | null | undefined;
     let servingModel: string | undefined;
@@ -562,9 +606,26 @@ export class ClaudeModelFallbackTracker {
         continue;
       }
       const serving = servingModelFromAssistantEvent(ev);
-      if (serving) servingModel = serving;
+      // Under a live-proof floor (restart/switch generation), pre-floor assistant
+      // replies are history and must not be folded as a live (non-seeded)
+      // confirmation of the stale fence. Switch records above are still processed
+      // regardless of the floor.
+      if (serving && this.isLiveServingEvent(ev)) servingModel = serving;
     }
-    return this.report(fallback, servingModel);
+    return this.report(fallback, servingModel, false);
+  }
+
+  /** Whether an assistant event is post-floor LIVE evidence. With no floor set
+   *  every event is live (the default tail-drain / adopt path). With a floor,
+   *  the event must carry a finite timestamp strictly after it; a missing or
+   *  unparseable timestamp fails closed because it cannot prove the current
+   *  process answered. */
+  private isLiveServingEvent(ev: TranscriptEvent): boolean {
+    const floorMs = this.liveProofFloorMs;
+    if (floorMs === undefined) return true;
+    if (typeof ev.timestamp !== 'string') return false;
+    const ms = Date.parse(ev.timestamp);
+    return Number.isFinite(ms) && ms > floorMs;
   }
 
   /** Bind to `claudeSessionId` and report what the transcript tail can show
@@ -588,7 +649,7 @@ export class ClaudeModelFallbackTracker {
       this.acceptSwitch(seeded.fallback.uuid);
       fallback = seeded.fallback;
     }
-    return this.report(fallback, seeded.servingModel)
+    return this.report(fallback, seeded.servingModel, true)
       ?? { claudeSessionId: this.claudeSessionId };
   }
 
@@ -604,15 +665,23 @@ export class ClaudeModelFallbackTracker {
   private acceptSwitch(uuid: string): void {
     this.rememberUuid(uuid);
     this.reportedServingModel = undefined;
+    this.reportedServingModelFromSeed = false;
   }
 
   private report(
     fallback: ClaudeModelFallbackRecord | null | undefined,
     servingModel: string | undefined,
+    seeded = false,
   ): ModelFallbackObservation | null {
     const normalized = normalizeClaudeModelId(servingModel);
-    const servingChanged = normalized !== undefined && normalized !== this.reportedServingModel;
-    if (servingChanged) this.reportedServingModel = normalized;
+    const servingChanged = normalized !== undefined && (
+      normalized !== this.reportedServingModel
+      || (!seeded && this.reportedServingModelFromSeed)
+    );
+    if (servingChanged) {
+      this.reportedServingModel = normalized;
+      this.reportedServingModelFromSeed = seeded;
+    }
     if (fallback === undefined && !servingChanged) return null;
     return {
       claudeSessionId: this.claudeSessionId,
@@ -1482,6 +1551,9 @@ export class BackgroundTaskTracker {
     return this.mainTurnOpen ? 0 : this.pending(nowMs);
   }
 
+  /** Native main-turn state, independent of how many background tasks remain. */
+  hasOpenMainTurn(): boolean { return this.mainTurnOpen; }
+
   /** Background agents dispatched since the latest genuine prompt. */
   pendingTurnAgents(): number {
     let n = 0;
@@ -1864,6 +1936,51 @@ export function extractCotEntries(event: TranscriptEvent): TranscriptCotEntry[] 
     }
   }
   return entries;
+}
+
+/**
+ * Buffers trailing `text` blocks per Claude turn so only mid-turn narration
+ * (proved by a subsequent tool call, tool result, or thinking block) enters
+ * the CoT channel, while the closing answer text stays exclusively in the
+ * final reply card instead of duplicating as exposed CoT text right above it.
+ *
+ * Claude Code frequently emits each content block (`text`, `tool_use`, …) on
+ * its own JSONL line, so a single `extractCotEntries(event)` call cannot tell
+ * whether a `text` block is narration or the closing answer. Holding trailing
+ * `text` until the next non-`text` entry in the same turn preserves exact
+ * transcript order with zero latency when a tool call follows, and silently
+ * drops the closing answer when the turn ends.
+ */
+export class ClaudeCotNarrationBuffer {
+  private turnKey: string | undefined;
+  private pending: TranscriptCotEntry[] = [];
+
+  push(turnKey: string, entries: readonly TranscriptCotEntry[]): TranscriptCotEntry[] {
+    if (this.turnKey !== turnKey) {
+      this.turnKey = turnKey;
+      this.pending = [];
+    }
+    const out: TranscriptCotEntry[] = [];
+    for (const entry of entries) {
+      if (entry.kind === 'text') {
+        this.pending.push(entry);
+      } else {
+        if (this.pending.length > 0) {
+          out.push(...this.pending);
+          this.pending = [];
+        }
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  clear(turnKey?: string): void {
+    if (turnKey === undefined || this.turnKey === turnKey) {
+      this.turnKey = undefined;
+      this.pending = [];
+    }
+  }
 }
 
 /** Convenience: filter+extract a list of events into a single concatenated string. */

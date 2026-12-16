@@ -72,6 +72,19 @@ export type WriteSessionResult =
   | { kind: 'conflict'; current?: DurableSessionRecord }
   | { kind: 'stale_lease' };
 
+export interface DeleteSessionInput {
+  /** lease.sessionKey 必须与目标 sessionKey 相同。 */
+  lease: SessionLease;
+  /** 仅当存储当前 revision 精确匹配时才删除，防止误删并发恢复/复活的新记录。 */
+  expectedRevision: number;
+}
+
+export type DeleteSessionResult =
+  | { kind: 'deleted' }
+  | { kind: 'not_found' }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' };
+
 /**
  * 与 canonical Session 分表保存的内部共享状态。
  *
@@ -163,6 +176,15 @@ export interface RetryInboxClaimInput {
 export type InboxClaimMutationResult =
   | { kind: 'applied'; claim?: InboxClaim }
   | { kind: 'stale' };
+
+export type DurableInboxState = 'queued' | 'claimed' | 'completed';
+
+export interface DurableInboxStatus {
+  eventId: string;
+  state: DurableInboxState;
+  updatedAt: number;
+  completedAt?: number;
+}
 
 export const DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND = 'lark-close-command' as const;
 export type DurableOutboxFifoLane = 'main' | typeof DURABLE_OUTBOX_FIFO_LANE_LARK_CLOSE_COMMAND;
@@ -295,6 +317,10 @@ export interface DurableControlOperationRecord extends DurableControlOperation {
   state: ControlOperationState;
   originEpoch: number;
   attempts: number;
+  /** Exact Session-lease identity that began the current attempt. Used to bind a
+   *  close effect fence to the precise attempt generation (not just its number). */
+  attemptOwnerId?: string;
+  attemptEpoch?: number;
   result?: DurableJson;
   /** 最近一次 backend 对账的结论与证据。 */
   reconciliation?: DurableJson;
@@ -378,6 +404,22 @@ export interface ReconcileControlOperationInput {
   outcome: ControlOperationReconciliationOutcome;
 }
 
+export interface CommitControlOperationCanonicalInput {
+  lease: SessionLease;
+  operationId: string;
+  /** CAS anchor for both the canonical value and its permanent operation proof. */
+  expectedRevision: number;
+  value: DurableJson;
+  /** Idempotent user-visible output committed in the same transaction. */
+  outbox: DurableOutboxMessage[];
+}
+
+export type CommitControlOperationCanonicalResult =
+  | { kind: 'written'; record: DurableSessionRecord }
+  | { kind: 'conflict'; current?: DurableSessionRecord }
+  | { kind: 'stale_lease' }
+  | { kind: 'outbox_conflict'; messageId: string };
+
 export type ReconcileControlOperationResult =
   | { kind: 'applied'; record: DurableControlOperationRecord }
   | { kind: 'stale' }
@@ -411,6 +453,12 @@ export interface DurableSessionStateStore {
     nextSessionKey?: string;
   }>;
   writeSession(input: WriteSessionInput): Promise<WriteSessionResult>;
+  /**
+   * 按租约与 revision CAS 安全删除 canonical Session 记录；可选以兼容旧 provider。
+   * 实现必须保证同一 sessionKey 删除后重建时不会复用历史 revision（revision 单调递增），
+   * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
+   */
+  deleteSession?(input: DeleteSessionInput): Promise<DeleteSessionResult>;
 }
 
 /**
@@ -445,6 +493,20 @@ export interface DurableAuxiliaryStateStore {
   }>;
   writeAuxiliaryState(input: WriteAuxiliaryStateInput): Promise<WriteAuxiliaryStateResult>;
   /**
+   * Atomically write an auxiliary row at `stateKey` while validating a
+   * *different* lease (`lease.sessionKey`, e.g. the real Session lease) inside
+   * the same transaction. This linearizes the generation/lease check with the
+   * commit so a read-then-write TOCTOU cannot let a stale attempt write a
+   * fence after takeover. Optional capability: stores without it use the
+   * best-effort snapshot path and rely on reconcile identity/timeout safety.
+   */
+  writeAuxiliaryStateConditionalOnLease?(input: {
+    lease: SessionLease;
+    stateKey: string;
+    expectedRevision: number | null;
+    value: DurableJson;
+  }): Promise<WriteAuxiliaryStateResult>;
+  /**
    * 按租约与 revision CAS 安全删除辅助状态；可选以兼容旧 provider。
    * 实现必须保证同一 stateKey 删除后重建时不会复用历史 revision（revision 单调递增），
    * 以防止过期 GC 持有旧 expectedRevision 误删新 incarnation（ABA）。
@@ -462,6 +524,13 @@ export interface DurableInboxStore {
    *  or `undefined` when there is no such row. Optional: a store without it
    *  leaves every row that needs it a barrier. */
   readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null } | undefined>;
+  /**
+   * Optional read-only status probe for an Inbox row, used by admission-evidence
+   * TTL GC to verify that the corresponding Inbox event is terminal (`completed`)
+   * before pruning its auxiliary evidence record. Returns `undefined` when no
+   * Inbox row exists for `eventId`.
+   */
+  readInboxStatus?(eventId: string): Promise<DurableInboxStatus | undefined>;
 }
 
 export interface DurableFencedInboxStore extends DurableInboxStore {
@@ -521,6 +590,65 @@ export interface DurableControlOperationStore {
     input: ReconcileControlOperationInput,
   ): Promise<ReconcileControlOperationResult>;
   readControlOperation(operationId: string): Promise<DurableControlOperationRecord | undefined>;
+  /** Atomically CAS canonical Session, record its permanent operation proof, and enqueue output. */
+  commitControlOperationCanonical?(
+    input: CommitControlOperationCanonicalInput,
+  ): Promise<CommitControlOperationCanonicalResult>;
+}
+
+export interface DurableCoordinationQueueStats {
+  /** Authoritative store timestamp (Unix ms) when this snapshot was sampled. */
+  sampledAt: number;
+  inbox: {
+    queued: number;
+    claimed: number;
+    expiredClaims: number;
+    completed: number;
+    /** Oldest `visibleAt` (Unix ms) among currently claimable (`queued` with visibleAt<=now or expired claim) rows. */
+    oldestQueuedAt?: number;
+  };
+  outbox: {
+    pending: number;
+    reserved: number;
+    attempting: number;
+    ambiguous: number;
+    delivered: number;
+    /**
+     * Oldest `visibleAt` (Unix ms) among rows currently deliverable:
+     * `pending` with visibleAt<=now, or `reserved` whose claim lease expired
+     * (the reclaim predicate in reserveNextOutbox). Expired `attempting` rows
+     * are excluded because they must first be reconciled to `ambiguous`.
+     */
+    oldestPendingAt?: number;
+    /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
+    oldestAmbiguousAt?: number;
+    /**
+     * `reserved` rows whose claim lease has expired and are immediately
+     * reclaimable. Required by the `readCoordinationQueueStats` capability:
+     * a provider that advertises the capability must report the full
+     * contract; a missing/partial value is rejected at the protocol boundary
+     * instead of being synthesized into a healthy zero.
+     */
+    expiredReserved: number;
+    /**
+     * `attempting` rows whose claim lease has expired. The side effect may
+     * have happened, so the outcome is unknown; the next reserveNextOutbox
+     * reaper moves these to `ambiguous`. Derived read-only so a stopped pump
+     * cannot hide them behind a raw `attempting` count. Required for the same
+     * reason as `expiredReserved`.
+     */
+    expiredAttempting: number;
+    /** Oldest `updatedAt` (Unix ms) among expired `attempting` rows. */
+    oldestExpiredAttemptingAt?: number;
+  };
+  controlOperations: {
+    pending: number;
+    attempting: number;
+    ambiguous: number;
+    completed: number;
+    /** Oldest `updatedAt` (Unix ms) among `ambiguous` rows. */
+    oldestAmbiguousAt?: number;
+  };
 }
 
 export interface DurableCoordinationStore
@@ -530,5 +658,11 @@ export interface DurableCoordinationStore
     DurableFencedInboxStore,
     DurableOutboxStore,
     DurableControlOperationStore {
+  /**
+   * Optional read-only aggregate backlog & health counts across durable_inbox,
+   * durable_outbox, and durable_control_operations for cluster observability
+   * and Prometheus alerting. Negotiated via external provider `hello.capabilities`.
+   */
+  readCoordinationQueueStats?(): Promise<DurableCoordinationQueueStats>;
   close(): Promise<void>;
 }

@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -59,6 +59,12 @@ async function ready(predicate: () => boolean, why: string, bound = 5000) {
   while (!predicate() && Date.now() < end) await sleep(10);
   if (!predicate()) throw new Error(`fixture setup did not reach ${why}`);
 }
+// Negative-only observation window after the positive fact is already observed.
+// The journal/admission scheduler wakes on a ~250ms poll; watch two beats so a
+// forbidden dispatch/lease that lands just after the positive event is seen.
+// This window only watches for an unwanted event, so a slow scheduler cannot
+// turn it into the positive-timeout failure this change removes.
+const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
   if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
   const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
@@ -116,7 +122,7 @@ async function setupReceiver(disabled: boolean) {
   return remote;
 }
 beforeEach(() => {
-  vi.useRealTimers(); dataDir = mkdtempSync(join(tmpdir(), 'v3-dag-')); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+  vi.useRealTimers(); dataDir = realpathSync(mkdtempSync(join(tmpdir(), 'v3-dag-'))); oldConfig = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
   const global = join(dataDir, 'global.json'); writeFileSync(global, JSON.stringify({ worker: { memoryAdmissionEnabled: false } }));
   process.env.BOTMUX_GLOBAL_CONFIG_FILE = global; invalidateGlobalConfigCache();
   acquired = []; nativeStarts = []; timeline = []; executions = []; ordinary = undefined; running = undefined; child = undefined;
@@ -243,16 +249,37 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
   });
   it('V3-DAG-A-FULL-B-FREE: one durable capacity wait cannot block an independent free B in the SAME workflow', async () => {
     await fixture('v3-same-dag', ['A', 'B']); await durableAWait();
-    await sleep(500); capture('V3-DAG-A-FULL-B-FREE', { boundedObservationMs: 500 });
+    // The scheduler notices journal/queue progress on a ~250ms poll cadence; a
+    // one-shot 500ms sleep is only two beats and reds under full-suite load.
+    // Wait for the positive fact (B actually dispatched) instead of a wall clock.
+    await ready(() => nativeStarts.includes('B'), 'independent free B dispatch while A remains capacity-blocked');
+    // Keep the post-positive negative observation window: a late forbidden A
+    // dispatch on a later poll beat must still fail this case.
+    await sleep(NEGATIVE_OBSERVE_MS);
+    capture('V3-DAG-A-FULL-B-FREE', { readiness: 'nativeStarts includes B', boundMs: 5000, negativeObserveMs: NEGATIVE_OBSERVE_MS });
     expect(nativeStarts, 'real ready B must dispatch while A has zero attempt lease/worker').toEqual(['B']);
     expect(acquired.filter(b => b.attemptId.startsWith('A#'))).toEqual([]);
     expect(acquired.filter(b => b.attemptId.startsWith('B#'))).toHaveLength(1);
+    // Negative invariant re-checked after B moved: A is still durably queued with
+    // no token, and the unrelated ordinary holder was never released.
+    expect(aRow()?.phase).toBe('waiting_for_capacity');
+    expect(aRow()?.token).toBeUndefined();
+    expect(sqlState(observerA!)!.records[ordinary!.id].token).toBe(ordinary!.token);
   });
   it('V3-DAG-JOURNAL-CANCEL: a durable journal cut must cancel pending admission without releasing the unrelated ordinary holder', async () => {
     await fixture('v3-journal-cancel', ['A', 'B']); await durableAWait();
     const holder = { ...ordinary! };
     appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'runCancelRequested', cancelRequestId: 'v3-durable-cancel', by: 'ou_v3_controller' });
-    await sleep(500); capture('V3-DAG-JOURNAL-CANCEL', { boundedObservationMs: 500 });
+    // Cancellation traverses the 250ms journal wake poll, the pending-capacity
+    // withdrawal (durable prepare number + ledger write) and a second tick
+    // before runCancelled is appended. Under full-suite load that chain can
+    // exceed 500ms (CI run 49084209667 / job 150987140663 observed
+    // 'cancelling' at the fixed 500ms mark); poll for the terminal state.
+    await ready(() => materialize(events()).runStatus === 'cancelled' && aRow()?.phase === 'cancelled',
+      'durable journal cancel reaches terminal cancelled and withdraws the pending row');
+    // Negative window: the unrelated ordinary holder must survive a later tick.
+    await sleep(NEGATIVE_OBSERVE_MS);
+    capture('V3-DAG-JOURNAL-CANCEL', { readiness: 'runStatus cancelled + row cancelled', boundMs: 5000, negativeObserveMs: NEGATIVE_OBSERVE_MS });
     expect(materialize(events()).runStatus, 'scheduler must consume journal controls while capacity reserve is unresolved').toBe('cancelled');
     expect(aRow().phase).toBe('cancelled'); expect(aRow().token).toBeUndefined();
     expect(sqlState(observerA!)!.records[holder.id].token).toBe(holder.token);
@@ -265,7 +292,12 @@ describe('v3 pending admission through native DAG/journal and two receiver SQLit
     const gate = events().find(event => event.type === 'gateDispatched' && event.nodeId === 'B') as Extract<ReturnType<typeof events>[number], { type: 'gateDispatched' }>;
     appendEventDurable(join(runDir, 'journal.ndjson'), { type: 'gateResolved', nodeId: 'B', instanceId: gate.instanceId,
       waitId: gate.waitId, resolution: 'approved', by: 'ou_v3_owner' });
-    await sleep(500); capture('V3-DAG-JOURNAL-GATE');
+    // Gate resolution is another journal-control wake through the same ~250ms
+    // poll; wait for the real dispatch instead of a fixed 500ms observation.
+    await ready(() => nativeStarts.includes('B'), 'gate resolution wakes the scheduler and dispatches free B');
+    // Negative window: A must not start on a later poll beat after B.
+    await sleep(NEGATIVE_OBSERVE_MS);
+    capture('V3-DAG-JOURNAL-GATE', { readiness: 'nativeStarts includes B', boundMs: 5000, negativeObserveMs: NEGATIVE_OBSERVE_MS });
     expect(nativeStarts, 'ordinary journal controls must wake the scheduler, not only cancellation/revision').toEqual(['B']);
     expect(aRow().phase).toBe('waiting_for_capacity'); expect(acquired.filter(binding => binding.attemptId.startsWith('A#'))).toEqual([]);
   });

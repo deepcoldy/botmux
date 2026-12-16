@@ -48,7 +48,7 @@
  * CLI sessions of that core (core/native-gateway-session.ts).
  */
 import {
-  existsSync, mkdirSync, readFileSync, rmSync, cpSync,
+  existsSync, mkdirSync, readFileSync, rmSync, cpSync, renameSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -138,7 +138,7 @@ interface HistoryIndex {
 
 const SCHEMA_VERSION = 1 as const;
 /** Cap retained snapshots so an active editor can't grow history unbounded. */
-const MAX_SNAPSHOTS = 50;
+export const MAX_SNAPSHOTS = 50;
 /** Per-skill body cap — mirrors the spirit of role-resolver's MAX_ROLE_BYTES. */
 export const MAX_SKILL_BODY_BYTES = 64 * 1024;
 /** Per prompt-override value cap. Individual fragments are short; this is a
@@ -292,11 +292,55 @@ export function invalidateCustomizationCache(): void {
   readCache.clear();
 }
 
-function writeStateUnlocked(root: string, state: CustomizationState): void {
+function writeStateUnlocked(root: string, state: CustomizationState, commitToken?: string): void {
   ensureRoot(root);
-  const next: CustomizationState = { ...state, schemaVersion: SCHEMA_VERSION, updatedAt: nowIso() };
+  // `__rollbackTx` is a WAL correlation token read only by swap recovery; all
+  // normal reads go through coerceState, which drops unknown fields.
+  const next: Record<string, unknown> = {
+    ...state,
+    schemaVersion: SCHEMA_VERSION,
+    updatedAt: nowIso(),
+    ...(commitToken ? { __rollbackTx: commitToken } : {}),
+  };
   atomicWriteFileSync(statePath(root), JSON.stringify(next, null, 2) + '\n');
   readCache.delete(root);
+}
+
+/** Read the raw rollback correlation token from state.json without coercion.
+ *  Distinguishes a successfully-read state with no token (uncommitted) from an
+ *  unreadable/unparseable state (caller must fail closed). */
+function readRawRollbackToken(root: string): { status: 'ok'; token?: string } | { status: 'unreadable' } {
+  const fp = statePath(root);
+  let raw: string;
+  try {
+    raw = readFileSync(fp, 'utf-8');
+  } catch (err) {
+    // ENOENT is the natural state before the first commit (a rollback can be
+    // interrupted before state.json is created): treat it as "no token". Other
+    // read failures (EIO/EACCES) are ambiguous and must fail closed.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { status: 'ok', token: undefined };
+    return { status: 'unreadable' };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    // A valid JSON value that is not a CustomizationState object (null, array,
+    // string, number) is corruption: it must fail closed, not read as "no token".
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { status: 'unreadable' };
+    }
+    const state = parsed as Record<string, unknown>;
+    // The property being absent is the legitimate uncommitted state. A present
+    // but malformed token (null/number/bool/array/object/empty string) is
+    // corruption and must fail closed rather than be read as "no token".
+    if (!Object.prototype.hasOwnProperty.call(state, '__rollbackTx')) {
+      return { status: 'ok', token: undefined };
+    }
+    const token = state.__rollbackTx;
+    if (typeof token !== 'string' || token.length === 0) return { status: 'unreadable' };
+    return { status: 'ok', token };
+  } catch {
+    return { status: 'unreadable' };
+  }
 }
 
 function nowIso(): string {
@@ -321,7 +365,165 @@ function assertSkillsScope(scope: CustomizationScope): void {
 function withStateLock<T>(root: string, fn: () => T): T {
   assertWritable();
   ensureRoot(root);
-  return withFileLockSync(statePath(root), fn, { maxWaitMs: LOCK_TIMEOUT_MS });
+  return withFileLockSync(statePath(root), () => {
+    // Recover a body swap interrupted between the two renames (live dir moved
+    // to skills.pre-rollback but the replacement never landed). Without this,
+    // a later rollback would delete the backup that holds the only live bodies.
+    recoverInterruptedSkillsSwap(root);
+    return fn();
+  }, { maxWaitMs: LOCK_TIMEOUT_MS });
+}
+
+/** Name of the directory the rollback swap moves the live `skills/` aside to. */
+const SKILLS_BACKUP_DIRNAME = 'skills.pre-rollback';
+/** Persistent rollback transaction record. Its `tx` is also embedded in
+ *  state.json atomically at commit, so recovery can tell a committed rollback
+ *  from an interrupted one even if the marker record lagged. */
+const SKILLS_SWAP_MARKER = 'skills-swap.json';
+/** Swap phases. `prepared` = marker written before any rename; `moved` = the
+ *  complete live dir was atomically renamed to backup; `activated` = the
+ *  staged target was renamed into live. Phase updates are best-effort and may
+ *  lag, so recovery always cross-checks the actual directories. */
+type SkillsSwapPhase = 'prepared' | 'moved' | 'activated';
+interface SkillsSwapMarker {
+  tx: string;
+  targetId: string;
+  undoId?: string;
+  hadLive: boolean;
+  phase?: SkillsSwapPhase;
+}
+function skillsBackupDir(root: string): string {
+  return join(root, SKILLS_BACKUP_DIRNAME);
+}
+function skillsSwapMarkerPath(root: string): string {
+  return join(root, SKILLS_SWAP_MARKER);
+}
+function writeSkillsSwapMarker(root: string, marker: SkillsSwapMarker): void {
+  atomicWriteFileSync(skillsSwapMarkerPath(root), JSON.stringify(marker) + '\n');
+}
+function updateSkillsSwapPhase(root: string, marker: SkillsSwapMarker, phase: SkillsSwapPhase): void {
+  try {
+    writeSkillsSwapMarker(root, { ...marker, phase });
+  } catch {
+    // A stale earlier phase is conservative; directory presence is authoritative.
+  }
+}
+function readSkillsSwapMarker(root: string): SkillsSwapMarker | undefined {
+  const fp = skillsSwapMarkerPath(root);
+  if (!existsSync(fp)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(fp, 'utf-8')) as Partial<SkillsSwapMarker>;
+    if (typeof parsed.tx !== 'string' || typeof parsed.targetId !== 'string' || typeof parsed.hadLive !== 'boolean') return undefined;
+    return { tx: parsed.tx, targetId: parsed.targetId, undoId: parsed.undoId, hadLive: parsed.hadLive, phase: parsed.phase };
+  } catch {
+    return undefined;
+  }
+}
+function clearSkillsSwapMarker(root: string): void {
+  try { rmSync(skillsSwapMarkerPath(root), { force: true }); } catch { /* best-effort */ }
+}
+/** Remove the marker as a required resolution step. Unlike best-effort cleanup,
+ *  a failure propagates so the caller does not proceed to write while a stale
+ *  marker could be re-resolved and clobber the new state on the next mutation. */
+function removeSkillsSwapMarkerRequired(root: string): void {
+  rmSync(skillsSwapMarkerPath(root), { force: true });
+}
+
+/** Resolve an uncommitted swap from the authoritative on-disk directories.
+ *
+ *  The backup is created by an atomic rename of the ENTIRE live directory, so
+ *  when it exists it is the complete previous body set and must be restored.
+ *  When there is no backup but a live directory exists, the move never
+ *  completed (or an in-process restore already put the complete old dir back);
+ *  we must NOT delete that live or overwrite it with the best-effort, possibly
+ *  partial undo snapshot. Returns a short action label for diagnostics. Throws
+ *  only when a previously-present live is gone together with its backup, an
+ *  unrecoverable loss that requires fail-closed preservation. */
+function resolveUncommittedSwap(root: string, marker: SkillsSwapMarker): string {
+  const skills = skillsDir(root);
+  const backup = skillsBackupDir(root);
+  const liveExists = existsSync(skills);
+  const backupExists = existsSync(backup);
+
+  // hadLive=false first: there was no previous live dir, so any live present at
+  // recovery can only be the uncommitted activated target and must be removed.
+  if (!marker.hadLive) {
+    if (backupExists) {
+      // Defensive: a backup should not exist without a prior live, but it is
+      // the authoritative complete copy if it does.
+      if (liveExists) rmSync(skills, { recursive: true, force: true });
+      renameSync(backup, skills);
+      return 'restored-backup';
+    }
+    if (liveExists) rmSync(skills, { recursive: true, force: true });
+    return 'removed-activated-live';
+  }
+
+  if (backupExists) {
+    if (liveExists) rmSync(skills, { recursive: true, force: true });
+    renameSync(backup, skills);
+    return 'restored-backup';
+  }
+  if (liveExists) {
+    // hadLive=true, no backup: the move did not complete (or an in-process
+    // restore already put the complete old dir back). The live is the intact
+    // previous content; never overwrite it with the partial best-effort undo.
+    return 'kept-intact-live';
+  }
+  // had live but neither live nor backup remains: cannot recover reliably
+  // (the captured undo copy is best-effort and may be incomplete). Fail closed.
+  throw new Error('skills_restore_source_missing');
+}
+
+/** Reconcile a body swap left by an interrupted/failed rollback. Runs under the
+ *  state lock at the start of every mutation. The token correlation between the
+ *  marker and atomically-written state.json decides whether the rollback
+ *  committed. When the record is unreadable or the commit cannot be determined,
+ *  fail closed: preserve backup/undo/marker and throw rather than deleting the
+ *  last body copy or restoring stale bodies over committed state. */
+function recoverInterruptedSkillsSwap(root: string): void {
+  const markerPath = skillsSwapMarkerPath(root);
+  const backup = skillsBackupDir(root);
+
+  if (!existsSync(markerPath)) {
+    // No transaction marker: a backup can only be a stale leftover from a
+    // committed rollback whose cleanup failed (marker cleared after commit).
+    // It must be removed BEFORE any new transaction publishes a marker, or a
+    // later interrupted rollback could mistake this unrelated backup for its
+    // own old bodies. Removal is strict: a failure aborts the mutation rather
+    // than proceeding into an ambiguous state.
+    if (existsSync(backup)) rmSync(backup, { recursive: true, force: true });
+    return;
+  }
+
+  const marker = readSkillsSwapMarker(root);
+  if (!marker) throw new Error('skills_swap_marker_unreadable');
+
+  const tokenRead = readRawRollbackToken(root);
+  if (tokenRead.status === 'unreadable') {
+    // We cannot tell whether the state commit landed. Fail closed and preserve
+    // marker/backup/undo rather than restoring stale bodies or deleting data.
+    throw new Error('skills_swap_state_unreadable');
+  }
+
+  if (tokenRead.token === marker.tx) {
+    // State commit landed; activation precedes the state write, so live bodies
+    // are already the target. The backup is the stale old copy. It MUST be
+    // removed before the marker is cleared: otherwise a later transaction could
+    // mistake this unrelated backup for its own old bodies. A removal failure
+    // aborts before clearing the marker so the pair stays linked and is retried.
+    rmSync(backup, { recursive: true, force: true });
+    removeSkillsSwapMarkerRequired(root);
+    return;
+  }
+
+  // State was successfully read but never committed this transaction: resolve
+  // the bodies from the authoritative directories (never overwrite an intact
+  // live with a partial undo), then remove the marker. Marker removal is strict:
+  // if it fails the mutation must not proceed, or the next lock entry would
+  // re-resolve and overwrite whatever this mutation writes.
+  resolveUncommittedSwap(root, marker);
+  removeSkillsSwapMarkerRequired(root);
 }
 
 // ─── Master enabled flag ─────────────────────────────────────────────────────
@@ -362,11 +564,29 @@ function summarize(state: CustomizationState): CustomizationSnapshot['summary'] 
   return { promptKeys, skills, enabled: state.enabled !== false };
 }
 
-/** Capture the CURRENT on-disk state (+ its skill bodies) as a new snapshot.
- *  Must be called *before* a mutation writes the new state, so the snapshot
- *  preserves the prior point-in-time. Prunes to MAX_SNAPSHOTS. Best-effort:
- *  a snapshot failure never blocks the mutation itself (caller ignores throw). */
-function snapshotCurrentUnlocked(root: string, label: string): CustomizationSnapshot {
+/** Enforce the snapshot cap against an in-memory index and commit it. The
+ *  trimmed index is written FIRST; only after that succeeds are the dropped
+ *  directories removed. A failed index write therefore leaves every indexed
+ *  snapshot's directory intact (no dangling entries), and a failed directory
+ *  removal leaves an unlisted orphan rather than a broken index entry. */
+function commitHistoryIndexUnlocked(root: string, index: HistoryIndex): void {
+  const dropped: CustomizationSnapshot[] = [];
+  while (index.snapshots.length > MAX_SNAPSHOTS) {
+    const droppedSnap = index.snapshots.pop();
+    if (droppedSnap) dropped.push(droppedSnap);
+  }
+  writeHistoryIndex(root, index);
+  for (const snap of dropped) {
+    try { rmSync(snapshotDir(root, snap.id), { recursive: true, force: true }); } catch { /* unlisted orphan */ }
+  }
+}
+
+/** Create a snapshot's directory + files for the CURRENT on-disk state but do
+ *  NOT add it to the index. The rollback path captures its undo point this way
+ *  and commits the index only once (add undo + prune target together) after
+ *  the new state has committed, so a failed rollback leaves no index
+ *  compensation to undo. Best-effort body copy. */
+function captureSnapshotUnlocked(root: string, label: string): CustomizationSnapshot {
   const current = existsSync(statePath(root)) ? readStateFromDisk(root) : emptyState();
   const id = `snap_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const dir = snapshotDir(root, id);
@@ -377,16 +597,46 @@ function snapshotCurrentUnlocked(root: string, label: string): CustomizationSnap
   if (existsSync(skillsDir(root))) {
     try { cpSync(skillsDir(root), join(dir, 'skills'), { recursive: true }); } catch { /* best-effort */ }
   }
-  const snap: CustomizationSnapshot = { id, at: nowIso(), label: label.slice(0, 200), summary: summarize(current) };
+  return { id, at: nowIso(), label: label.slice(0, 200), summary: summarize(current) };
+}
+
+/** Capture the current state as a new indexed snapshot and enforce the cap.
+ *  Must be called *before* a mutation writes the new state, so the snapshot
+ *  preserves the prior point-in-time. Best-effort: a snapshot failure never
+ *  blocks the mutation itself (caller ignores throw). */
+function snapshotCurrentUnlocked(root: string, label: string): CustomizationSnapshot {
+  const snap = captureSnapshotUnlocked(root, label);
   const index = readHistoryIndex(root);
   index.snapshots.unshift(snap);
-  // Prune oldest beyond the cap and delete their dirs.
-  while (index.snapshots.length > MAX_SNAPSHOTS) {
-    const dropped = index.snapshots.pop();
-    if (dropped) { try { rmSync(snapshotDir(root, dropped.id), { recursive: true, force: true }); } catch { /* ignore */ } }
-  }
-  writeHistoryIndex(root, index);
+  commitHistoryIndexUnlocked(root, index);
   return snap;
+}
+
+/** Best-effort removal of a snapshot directory that was captured but never
+ *  committed to the index (a failed rollback's undo point). Never touches the
+ *  index. */
+function discardUnindexedSnapshot(root: string, id: string | undefined): void {
+  if (!id) return;
+  try { rmSync(snapshotDir(root, id), { recursive: true, force: true }); } catch { /* orphan is harmless */ }
+}
+
+/** Release a failed swap after the previous bodies have been restored. The
+ *  marker must be removed BEFORE the undo directory is discarded: if marker
+ *  deletion fails we keep the marker and the undo so the next lock entry can
+ *  recover from the undo snapshot instead of failing permanently. Returns
+ *  whether the recovery record was fully released. */
+function releaseRestoredFailedSwap(root: string, undoId: string | undefined, staged: string): boolean {
+  let markerCleared = false;
+  try {
+    removeSkillsSwapMarkerRequired(root);
+    markerCleared = true;
+  } catch {
+    markerCleared = false;
+  }
+  if (!markerCleared) return false;
+  discardUnindexedSnapshot(root, undoId);
+  try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+  return true;
 }
 
 /** Uncached direct disk read — used inside locked sections where the TTL cache
@@ -599,21 +849,134 @@ export function resetAllToFactory(scope: CustomizationScope = DEFAULT_CUSTOMIZAT
 }
 
 /** Roll the current state back to a snapshot's contents. Non-destructive: the
- *  pre-rollback state is snapshotted first, so a rollback can itself be undone
- *  by rolling forward to that new snapshot. */
+ *  pre-rollback state is captured as an undo snapshot, so a rollback can
+ *  itself be undone by rolling forward to that new snapshot.
+ *
+ *  Fault-ordering guarantees:
+ *  - Target bodies are staged first; the target snapshot is never pruned until
+ *    the rollback has committed (the index commit that adds the undo snapshot
+ *    and drops the target happens in ONE atomic index write, after state is
+ *    written). A failed rollback therefore leaves the target retryable.
+ *  - The live directory is renamed aside (never deleted in place). If the
+ *    activation rename or the state write fails, the previous bodies are moved
+ *    back. If that restore also fails, the backup and the captured undo
+ *    directory are kept; the next locked mutation recovers the backup first
+ *    ({@link recoverInterruptedSkillsSwap}) instead of deleting the only copy.
+ *  - The undo snapshot directory is captured but not indexed until commit, so a
+ *    failed rollback needs no index compensation (no dangling index entry). */
 export function rollbackToSnapshot(id: string, scope: CustomizationScope = DEFAULT_CUSTOMIZATION_SCOPE): CustomizationState {
-  const target = readSnapshotState(id, scope);
-  if (!target) throw new Error('snapshot_not_found');
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
-    try { snapshotCurrentUnlocked(root, `rollback to ${id}`); } catch { /* best-effort */ }
-    // Restore skill bodies from the snapshot dir.
-    try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
+    const target = readSnapshotState(id, scope);
+    if (!target) throw new Error('snapshot_not_found');
+    // Stage the target's skill bodies before touching the live directory. The
+    // target snapshot stays on disk until commit, so the staged copy is always
+    // re-derivable if a prior attempt left one behind.
+    const staged = join(root, 'skills.rollback');
+    const backup = skillsBackupDir(root);
     const snapSkills = join(snapshotDir(root, id), 'skills');
-    if (existsSync(snapSkills)) {
-      try { cpSync(snapSkills, skillsDir(root), { recursive: true }); } catch { /* best-effort */ }
+    const hasBodies = existsSync(snapSkills);
+    rmSync(staged, { recursive: true, force: true });
+    if (hasBodies) {
+      try {
+        cpSync(snapSkills, staged, { recursive: true });
+      } catch (err) {
+        try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
+      }
     }
-    writeStateUnlocked(root, target);
+
+    // Capture the undo point of the current state as an UNINDEXED directory. It
+    // is committed to the index only after the rollback commits, so a failure
+    // leaves no index entry to compensate.
+    let undo: CustomizationSnapshot | undefined;
+    try {
+      undo = captureSnapshotUnlocked(root, `rollback to ${id}`);
+    } catch { /* best-effort: the backup still protects the swap window */ }
+    const undoId = undo?.id;
+
+    // Persist the transaction record before moving anything. Its `tx` is also
+    // embedded in state.json at commit, so recovery can authoritatively tell
+    // whether the state commit landed even across a crash.
+    const tx = `rollback_${randomUUID().replace(/-/g, '')}`;
+    const hadLive = existsSync(skillsDir(root));
+    const marker: SkillsSwapMarker = { tx, targetId: id, undoId, hadLive, phase: 'prepared' };
+    writeSkillsSwapMarker(root, marker);
+
+    // Swap via two renames. Moving the live directory aside first means a
+    // failed activation can rename it back instead of leaving bodies deleted.
+    let movedCurrent = false;
+    try {
+      rmSync(backup, { recursive: true, force: true });
+      if (existsSync(skillsDir(root))) {
+        renameSync(skillsDir(root), backup);
+        movedCurrent = true;
+        updateSkillsSwapPhase(root, marker, 'moved');
+      }
+      if (hasBodies) {
+        renameSync(staged, skillsDir(root));
+        updateSkillsSwapPhase(root, marker, 'activated');
+      }
+    } catch (err) {
+      // Restore the previous bodies. Only when that is confirmed may we drop
+      // the unindexed undo directory and the marker; otherwise leave both so
+      // the next locked mutation recovers the backup and the bodies stay reachable.
+      let restored = !movedCurrent;
+      if (movedCurrent) {
+        try {
+          if (!existsSync(skillsDir(root))) renameSync(backup, skillsDir(root));
+          restored = existsSync(skillsDir(root));
+        } catch { restored = false; }
+      }
+      if (restored) {
+        // Only discard the undo after the marker is durably removed; otherwise
+        // keep both for the next lock entry's undo-snapshot recovery.
+        releaseRestoredFailedSwap(root, undoId, staged);
+      }
+      throw err;
+    }
+
+    // State write is atomic (temp + rename). If it fails, the activation rename
+    // has already landed (skills = target), even when there was no previous
+    // live directory (movedCurrent=false). Undo it to match the unchanged prior
+    // state: always remove the activated directory first, then restore the
+    // moved-aside previous bodies if there was one.
+    try {
+      writeStateUnlocked(root, target, tx);
+    } catch (err) {
+      let restored = false;
+      try {
+        rmSync(skillsDir(root), { recursive: true, force: true });
+        if (movedCurrent && existsSync(backup)) renameSync(backup, skillsDir(root));
+        // With a backup the previous dir is back; without one the prior state
+        // had no live skills dir, so removal itself is the restore.
+        restored = movedCurrent ? existsSync(skillsDir(root)) : !existsSync(skillsDir(root));
+      } catch { restored = false; }
+      if (restored) {
+        // Marker-first release so a failed marker deletion leaves the undo in
+        // place for recovery instead of a dangling marker.
+        releaseRestoredFailedSwap(root, undoId, staged);
+      }
+      throw err;
+    }
+
+    // Committed: state and bodies are the target. Commit the undo entry and cap
+    // in a single atomic index write (add undo, drop target). Retention is
+    // housekeeping: a failure here must not turn a successful rollback into an
+    // error, and commitHistoryIndexUnlocked writes the index before deleting
+    // dirs so there is never a dangling entry.
+    try {
+      const index = readHistoryIndex(root);
+      if (undo) index.snapshots.unshift(undo);
+      commitHistoryIndexUnlocked(root, index);
+    } catch { /* retention best-effort; the unindexed undo dir is an orphan */ }
+
+    // State now carries the commit token, so even if the marker is left behind
+    // the next recovery recognizes the rollback as committed and only removes
+    // the stale backup. Clean up best-effort and clear the marker.
+    try { rmSync(backup, { recursive: true, force: true }); } catch { /* retry at next lock entry */ }
+    try { rmSync(staged, { recursive: true, force: true }); } catch { /* ignore */ }
+    clearSkillsSwapMarker(root);
     return target;
   });
 }
@@ -631,7 +994,10 @@ export function replaceState(
   const root = customizationsRoot(scope);
   return withStateLock(root, () => {
     try { snapshotCurrentUnlocked(root, label); } catch { /* best-effort */ }
+    const prior = readStateFromDisk(root);
     const clean = coerceState(next);
+    // A bundle carries content only; keep the master switch as reset-all does.
+    if (prior.enabled !== undefined) clean.enabled = prior.enabled;
     // Rewrite skill body files to exactly match the incoming set.
     try { rmSync(skillsDir(root), { recursive: true, force: true }); } catch { /* ignore */ }
     if (clean.builtinSkills) {

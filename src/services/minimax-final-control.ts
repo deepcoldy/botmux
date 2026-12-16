@@ -7,7 +7,22 @@ const CHUNK_BYTES = 16 * 1024;
 
 type Payload = Record<string, unknown>;
 type Turn = { turnId?: string; dispatchAttempt?: number };
+type DeferredOwner = { turnId: string; dispatchAttempt?: number };
+interface DeferredFinalFrame {
+  kind: string;
+  payload: Payload;
+  owner: DeferredOwner;
+  bytes: number;
+  overflowFailure?: true;
+}
+export interface MinimaxFinalDeferralOptions {
+  /** Only exact queued turns may be deferred; arbitrary mismatches stay rejected. */
+  shouldDefer(owner: DeferredOwner): boolean;
+  maxFrames?: number;
+  maxBytes?: number;
+}
 const sameTurn = (a: Turn, b: Turn) => a.turnId === b.turnId && a.dispatchAttempt === b.dispatchAttempt;
+const ownerKey = (owner: DeferredOwner) => `${owner.turnId}\0${owner.dispatchAttempt ?? ''}`;
 
 /** A partially received final belongs to the worker turn that accepted its
  * start. Settle it before changing that identity, or after transport silence. */
@@ -16,11 +31,16 @@ export class MinimaxFinalReceiver {
   private pending?: { id: string; owner: Turn };
   private timer?: ReturnType<typeof setTimeout>;
   private settled?: Turn;
+  private deferredFrames: DeferredFinalFrame[] = [];
+  private readonly deferredChunkOwners = new Map<string, DeferredOwner>();
+  private readonly deferredOverflowOwners = new Set<string>();
+  private deferredBytes = 0;
 
   constructor(
     private readonly deliver: (payload: Payload) => void,
     private readonly logMismatch?: (message: string) => void,
     private readonly cliLabel: () => string = () => 'MiniMax Code',
+    private readonly deferral?: MinimaxFinalDeferralOptions,
   ) {}
 
   private clearPending(): void {
@@ -37,15 +57,109 @@ export class MinimaxFinalReceiver {
     this.deliver({ ...payload, ...owner });
   }
 
+  private replaceWithOverflowFailure(owner: DeferredOwner): void {
+    const firstOwnerIndex = this.deferredFrames.findIndex(frame => sameTurn(frame.owner, owner));
+    const kept = this.deferredFrames.filter(frame => !sameTurn(frame.owner, owner));
+    // Data bytes account only for real runner frames. Overflow outcomes are
+    // compact fixed-size records, at most one per exact live queued turn, and
+    // are removed on retirement or replay. They never re-enter the data cap.
+    this.deferredBytes = kept.reduce((sum, frame) => sum + frame.bytes, 0);
+    const failure: DeferredFinalFrame = {
+      kind: 'final',
+      owner,
+      bytes: 0,
+      overflowFailure: true,
+      payload: {
+        ...owner,
+        content: `${this.cliLabel()} 最终回答暂存超过上限。`,
+        errorCode: 'execution_failed',
+      },
+    };
+    const insertAt = firstOwnerIndex < 0 ? kept.length : Math.min(firstOwnerIndex, kept.length);
+    kept.splice(insertAt, 0, failure);
+    this.deferredFrames = kept;
+    for (const [id, chunkOwner] of this.deferredChunkOwners) {
+      if (sameTurn(chunkOwner, owner)) this.deferredChunkOwners.delete(id);
+    }
+    this.deferredOverflowOwners.add(ownerKey(owner));
+  }
+
+  private deferFrame(kind: string, payload: Payload, current: Turn): boolean {
+    if (!this.deferral) return false;
+    let owner: DeferredOwner | undefined;
+    if (typeof payload.turnId === 'string' && payload.turnId) {
+      owner = {
+        turnId: payload.turnId,
+        ...(typeof payload.dispatchAttempt === 'number' ? { dispatchAttempt: payload.dispatchAttempt } : {}),
+      };
+    } else if (kind === 'final-chunk' && typeof payload.id === 'string') {
+      // Chunks do not repeat turn identity; inherit it from their deferred start.
+      owner = this.deferredChunkOwners.get(payload.id);
+    }
+    if (!owner || sameTurn(owner, current) || !this.deferral.shouldDefer(owner)) return false;
+    // Once an owner has an overflow failure queued, all its late fragments are
+    // consumed by that terminal outcome rather than leaking into another turn.
+    if (this.deferredOverflowOwners.has(ownerKey(owner))) return true;
+
+    const bytes = Buffer.byteLength(JSON.stringify(payload));
+    const maxFrames = this.deferral.maxFrames ?? 2048;
+    const maxBytes = this.deferral.maxBytes ?? MINIMAX_FINAL_MAX_BYTES * 2;
+    const regularFrameCount = this.deferredFrames.reduce((count, frame) => count + (frame.overflowFailure ? 0 : 1), 0);
+    if (regularFrameCount >= maxFrames || this.deferredBytes + bytes > maxBytes) {
+      this.logMismatch?.(`deferred final buffer overflow for turn ${owner.turnId.slice(0, 12)}; queueing an explicit failure`);
+      this.replaceWithOverflowFailure(owner);
+      return true;
+    }
+    this.deferredFrames.push({ kind, payload, owner, bytes });
+    this.deferredBytes += bytes;
+    const id = typeof payload.id === 'string' && payload.id ? payload.id : undefined;
+    if (kind === 'final-start' && id) this.deferredChunkOwners.set(id, owner);
+    if ((kind === 'final' || kind === 'final-end') && id) this.deferredChunkOwners.delete(id);
+    return true;
+  }
+
+  /** Replay only the exact current identity, preserving the original frame and
+   *  turn order. A fail-closed promotion can therefore defer safely without
+   *  weakening the mismatch guard for any other marker. */
+  replayDeferred(current: Turn): void {
+    while (this.deferredFrames.length > 0) {
+      const next = this.deferredFrames[0]!;
+      if (!sameTurn(next.owner, current)) return;
+      this.deferredFrames.shift();
+      this.deferredBytes -= next.bytes;
+      if (next.overflowFailure) this.deferredOverflowOwners.delete(ownerKey(next.owner));
+      this.accept(next.kind, next.payload, current);
+    }
+  }
+
+  dropDeferred(owner: DeferredOwner): void {
+    if (this.deferredFrames.length === 0 && this.deferredChunkOwners.size === 0 && this.deferredOverflowOwners.size === 0) return;
+    const kept = this.deferredFrames.filter(frame => !sameTurn(frame.owner, owner));
+    this.deferredBytes = kept.reduce((sum, frame) => sum + frame.bytes, 0);
+    this.deferredFrames = kept;
+    this.deferredOverflowOwners.delete(ownerKey(owner));
+    for (const [id, chunkOwner] of this.deferredChunkOwners) {
+      if (sameTurn(chunkOwner, owner)) this.deferredChunkOwners.delete(id);
+    }
+  }
+
+  clearDeferred(): void {
+    this.deferredFrames = [];
+    this.deferredChunkOwners.clear();
+    this.deferredOverflowOwners.clear();
+    this.deferredBytes = 0;
+  }
+
   interrupt(): void {
     if (this.pending) this.finish(this.pending.owner, {
       errorCode: 'execution_failed', content: `${this.cliLabel()} 最终回答传输不完整。`,
     });
   }
 
-  reset(): void {
+  reset(options?: { preserveDeferred?: boolean }): void {
     this.interrupt();
     this.settled = undefined;
+    if (!options?.preserveDeferred) this.clearDeferred();
   }
 
   accept(kind: string, payload: Payload | undefined, current: Turn): boolean {
@@ -54,6 +168,7 @@ export class MinimaxFinalReceiver {
       return false;
     }
     if (!payload) { this.interrupt(); return true; }
+    if (this.deferFrame(kind, payload, current)) return true;
     if (payload.turnId !== undefined && payload.turnId !== current.turnId) {
       this.logMismatch?.(`rejected final marker with mismatched turn (marker=${String(payload.turnId).slice(0, 12)}, current=${current.turnId?.slice(0, 12) ?? '-'})`);
       return true;

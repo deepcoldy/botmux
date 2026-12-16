@@ -44,6 +44,7 @@ function createRuntime(
     ...(exchangeCallback ? { exchangeCallback } : {}),
     diagnostics: async () => ({
       appPermissions: { status: 'granted', scopes: [] },
+      userPermissions: { status: 'granted', scopes: [] },
       redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
       publication: { status: 'published' },
     }),

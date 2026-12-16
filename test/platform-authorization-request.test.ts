@@ -8,12 +8,17 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   askPlatformToAuthorize,
+  platformAuthorizationReplyAnchorFor,
   __resetPlatformAuthorizationRequestForTest,
 } from '../src/core/platform-authorization-request.js';
 import { LINK_RESEND_MS } from '../src/core/provider-auth-request.js';
+import { __resetPlatformScopeFallbackForTest, activePlatformScopeFallbacks } from '../src/core/lark-scope-fallback.js';
+import { bumpCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import type { CredentialRequest, CredentialRequestResult } from '../src/platform/credential-request-client.js';
 import type { TriggerUserAuthCredentialSourceConfig } from '../src/services/trigger-user-auth.js';
 import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
+import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
+import { hostedTurnGrantSourceFromIngressRef } from '../src/core/platform-credential-source.js';
 
 const turnGolden = JSON.parse(readFileSync(new URL('./fixtures/hosted-turn-proof-golden.json', import.meta.url), 'utf8')) as {
   iat: number;
@@ -38,7 +43,34 @@ function setup(results: CredentialRequestResult[] = [{ ok: true, status: 'sent',
   return { requests, deps, advance: (ms: number) => { at += ms; } };
 }
 
-beforeEach(() => __resetPlatformAuthorizationRequestForTest());
+beforeEach(() => {
+  __resetPlatformAuthorizationRequestForTest();
+  __resetPlatformScopeFallbackForTest();
+});
+
+describe('platformAuthorizationReplyAnchorFor', () => {
+  it('uses the requested speaker turn, not the mutable latest reply target', () => {
+    const ds = {
+      scope: 'chat', chatId: 'oc_group',
+      currentReplyTarget: { turnId: 'om_a', rootMessageId: 'om_root_a', updatedAt: '2026-01-01T00:00:00Z' },
+      session: {
+        rootMessageId: 'om_seed',
+        currentReplyTarget: { turnId: 'om_a', rootMessageId: 'om_root_a', updatedAt: '2026-01-01T00:00:00Z' },
+        turnReplyContexts: {
+          om_a: { target: { mode: 'plain', chatId: 'oc_group' }, sourceMessageId: 'om_a', inThread: false },
+          om_b: { target: { mode: 'thread', rootMessageId: 'om_root_b' }, sourceMessageId: 'om_b' },
+        },
+      },
+    } as any;
+    expect(platformAuthorizationReplyAnchorFor(ds, 'om_b')).toEqual({
+      replyToMessageId: 'om_b', rootMessageId: 'om_root_b', replyInThread: true,
+    });
+    expect(platformAuthorizationReplyAnchorFor(ds, 'om_a')).toEqual({
+      replyToMessageId: 'om_a', replyInThread: false,
+    });
+    expect(platformAuthorizationReplyAnchorFor(ds, 'trg_synthetic')).toBeUndefined();
+  });
+});
 
 describe('askPlatformToAuthorize', () => {
   it('asks for every platform-backed governed tool, not only the refused one', async () => {
@@ -161,6 +193,123 @@ describe('askPlatformToAuthorize', () => {
     expect(await askPlatformToAuthorize({ botConfig: bot(['lark-user']), openId: 'ou_a' }, deps)).toEqual(expected);
   });
 
+  it('retries only the non-Lark tools after an atomic disabled-scope rejection', async () => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:message.group_msg:get_as_user'] },
+      { ok: true, status: 'sent', deduped: false },
+    ]);
+    const result = await askPlatformToAuthorize({
+      botConfig: bot(['lark-user', 'bytecloud']), openId: 'ou_a',
+      scopes: ['im:message.group_msg:get_as_user'], isCurrent: () => true,
+    }, deps);
+    expect(result).toEqual({
+      kind: 'scope_not_enabled',
+      notEnabledScopes: ['im:message.group_msg:get_as_user'],
+      otherToolsResult: { kind: 'sent', deduped: false },
+    });
+    expect(requests).toEqual([
+      { unionId: 'on_alice', appId: 'cli_bot', tools: ['lark-cli', 'bytedcli'], scopes: ['im:message.group_msg:get_as_user'] },
+      { unionId: 'on_alice', appId: 'cli_bot', tools: ['bytedcli'] },
+    ]);
+  });
+
+  it('does not dispatch the remaining tools after the caller becomes stale', async () => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+    ]);
+    let current = true;
+    deps.request.mockImplementation(async req => {
+      requests.push(req);
+      current = false;
+      return { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] };
+    });
+    expect(await askPlatformToAuthorize({
+      botConfig: bot(['lark-user', 'bytecloud']), openId: 'ou_a', scopes: ['docx:document:readonly'], isCurrent: () => current,
+    }, deps)).toEqual({ kind: 'unavailable', guardRefused: true });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('rechecks the caller after the non-Lark follow-up finishes', async () => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+      { ok: true, status: 'sent', deduped: false },
+    ]);
+    let current = true;
+    deps.request.mockImplementation(async req => {
+      requests.push(req);
+      if (requests.length === 2) current = false;
+      return requests.length === 1
+        ? { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] }
+        : { ok: true, status: 'sent', deduped: false };
+    });
+    expect(await askPlatformToAuthorize({
+      botConfig: bot(['lark-user', 'bytecloud']), openId: 'ou_a', scopes: ['docx:document:readonly'], isCurrent: () => current,
+    }, deps)).toEqual({ kind: 'unavailable', guardRefused: true });
+    expect(requests).toHaveLength(2);
+  });
+
+  it('does not write fallback memory when person epochs advance during the non-Lark follow-up', async () => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+      { ok: true, status: 'sent', deduped: false },
+    ]);
+    deps.request.mockImplementation(async req => {
+      requests.push(req);
+      if (requests.length === 2) {
+        bumpCliAuthEpoch('ou_a');
+        bumpCliAuthEpoch('on_alice');
+      }
+      return requests.length === 1
+        ? { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] }
+        : { ok: true, status: 'sent', deduped: false };
+    });
+    expect(await askPlatformToAuthorize({
+      botConfig: bot(['lark-user', 'bytecloud']), openId: 'ou_a', scopes: ['docx:document:readonly'], isCurrent: () => true,
+    }, deps)).toEqual({ kind: 'unavailable', guardRefused: true });
+    expect(activePlatformScopeFallbacks({
+      platformUrl: 'https://platform.example.test', appId: 'cli_bot', openId: 'ou_a', unionId: 'on_alice',
+    })).toEqual([]);
+  });
+
+  it('does not record or return a scope refusal after the platform binding changes', async () => {
+    const platform = await import('../src/core/platform-credential-source.js');
+    const binding = vi.spyOn(platform, 'activePlatformCredentialBindingKey')
+      .mockReturnValueOnce('binding-before').mockReturnValue('binding-after');
+    try {
+      const { requests, deps } = setup([
+        { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+      ]);
+      expect(await askPlatformToAuthorize({
+        botConfig: bot(['lark-user']), openId: 'ou_a', scopes: ['docx:document:readonly'], isCurrent: () => true,
+      }, deps)).toEqual({ kind: 'unavailable', guardRefused: true });
+      expect(requests).toHaveLength(1);
+    } finally { binding.mockRestore(); }
+  });
+
+  it.each([
+    [{ botConfig: bot(['bytecloud']), openId: 'ou_a', scopes: ['docx:document:readonly'] }, 'non-Lark-only request'],
+    [{ botConfig: bot(['lark-user']), openId: 'ou_a' }, 'Lark request without scopes'],
+  ])('does not recurse or fall back for a scope refusal outside scoped Lark: %s', async (args, _label) => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+    ]);
+    expect(await askPlatformToAuthorize(args, deps)).toEqual({ kind: 'unavailable' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not cache a disabled-scope answer as a recent card or outage', async () => {
+    const { requests, deps } = setup([
+      { ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] },
+      { ok: true, status: 'ready' },
+    ]);
+    const ask = () => askPlatformToAuthorize({
+      botConfig: bot(['lark-user']), openId: 'ou_a', scopes: ['docx:document:readonly'],
+    }, deps);
+    expect(await ask()).toEqual({ kind: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] });
+    expect(await ask()).toEqual({ kind: 'ready' });
+    expect(requests).toHaveLength(2);
+  });
+
   it('coalesces a burst of refusals into one request', async () => {
     const { requests, deps } = setup();
     const ask = () => askPlatformToAuthorize({ botConfig: bot(['lark-user']), openId: 'ou_a' }, deps);
@@ -180,6 +329,19 @@ describe('askPlatformToAuthorize', () => {
     expect(requests).toHaveLength(1);
     advance(2);
     await ask();
+    expect(requests).toHaveLength(2);
+  });
+
+  it('a sent card does not pin a later authorization retry after the resend window', async () => {
+    const { requests, deps, advance } = setup([
+      { ok: true, status: 'sent', deduped: false },
+      { ok: true, status: 'ready' },
+    ]);
+    const ask = () => askPlatformToAuthorize({ botConfig: bot(['lark-user']), openId: 'ou_a' }, deps);
+    expect(await ask()).toEqual({ kind: 'sent', deduped: false });
+    expect(await ask()).toEqual({ kind: 'sent', deduped: true });
+    advance(LINK_RESEND_MS + 1);
+    expect(await ask()).toEqual({ kind: 'ready' });
     expect(requests).toHaveLength(2);
   });
 
@@ -243,7 +405,7 @@ describe('askPlatformToAuthorize', () => {
     expect(requests).toHaveLength(1);
   });
 
-  it('binds hosted authorization to the current source and preserves its metadata on dedup', async () => {
+  it('revalidates a hosted sent card on retry and preserves its metadata through ready', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(turnGolden.iat * 1000 + 1000);
     const sessionId = 'sess-hosted';
@@ -259,8 +421,14 @@ describe('askPlatformToAuthorize', () => {
         turnGrantId: turnClaims.turnGrantId as string,
         authorizeUrl: 'https://platform.example.test/credentials?hostedTurn=grant-2026-0001', expiresAt: 2_000_000,
       };
-      const { requests, deps } = setup([{ ok: true, status: 'sent', deduped: false,
-        requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn }]);
+      const { requests, deps } = setup([
+        { ok: true, status: 'sent', deduped: false,
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+        { ok: true, status: 'sent', deduped: true,
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+        { ok: true, status: 'ready',
+          requestId: 'cr_hosted', expiresAt: 1_999_000, turnGrantId: hostedTurn.turnGrantId, hostedTurn },
+      ]);
       const config = { ...bot(['lark-user']), larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' } };
       const args = { botConfig: config, unionId: 'on_alice', sessionId, turnId };
       expect(await askPlatformToAuthorize(args, deps)).toEqual({
@@ -275,14 +443,176 @@ describe('askPlatformToAuthorize', () => {
       expect(await askPlatformToAuthorize(args, deps)).toMatchObject({
         kind: 'sent', deduped: true, requestId: 'cr_hosted', hostedTurn,
       });
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(2);
+      expect(await askPlatformToAuthorize(args, deps)).toMatchObject({
+        kind: 'ready', requestId: 'cr_hosted', hostedTurn,
+      });
+      expect(requests).toHaveLength(3);
       expect(await askPlatformToAuthorize({ ...args, turnId: 'om_without_source' }, deps))
         .toEqual({ kind: 'unavailable' });
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(3);
     } finally {
       hostedTurnProvenance.clearSession(sessionId);
       vi.useRealTimers();
     }
+  });
+
+  it('keeps a principal and a steered speaker on their own hosted proofs and reply anchors', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(turnGolden.iat * 1000 + 1000);
+    const sessionId = 'sess-hosted-speakers';
+    const principalTurnId = turnClaims.messageId as string;
+    const steerTurnId = 'om_steer_b';
+    const steerGrantId = 'grant-steer-b-0001';
+    const steerProof = issueHostedTurnProofForTest({
+      eventId: 'evt-steer-b-0001', messageId: steerTurnId,
+      turnGrantId: steerGrantId, jti: 'AAAAAAAAAAAAAAAAAAAAAA',
+    });
+    try {
+      const config = { ...bot(['lark-user']), larkAppId: 'cli_example', larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' } };
+      for (const [turnId, turnProof, turnGrantId, eventId] of [
+        [principalTurnId, turnGolden.token, turnClaims.turnGrantId as string, turnClaims.eventId as string],
+        [steerTurnId, steerProof, steerGrantId, 'evt-steer-b-0001'],
+      ] as const) {
+        const sourceRef = hostedTurnProvenance.capture({
+          appId: 'cli_example', eventId, eventType: turnClaims.eventType as string,
+          messageId: turnId, bodySha256: turnClaims.bodySha256 as string,
+          generation: 42, incarnation: 7, turnProof, turnGrantId,
+        });
+        hostedTurnProvenance.bind(sourceRef, { appId: 'cli_example', sessionId, turnId, dispatchAttempt: 1 });
+      }
+      const { requests, deps } = setup();
+      await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_a', sessionId, turnId: principalTurnId,
+        replyAnchor: { replyToMessageId: principalTurnId, rootMessageId: 'om_root', replyInThread: true },
+      }, deps);
+      await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_b', sessionId, turnId: steerTurnId,
+        replyAnchor: { replyToMessageId: steerTurnId, rootMessageId: 'om_root', replyInThread: true },
+      }, deps);
+      expect(requests).toHaveLength(2);
+      expect(requests[0]).toMatchObject({
+        unionId: 'on_a', turnId: principalTurnId,
+        hostedTurn: { turnProof: turnGolden.token, turnGrantId: turnClaims.turnGrantId },
+        replyAnchor: { replyToMessageId: principalTurnId },
+      });
+      expect(requests[1]).toMatchObject({
+        unionId: 'on_b', turnId: steerTurnId,
+        hostedTurn: { turnProof: steerProof, turnGrantId: steerGrantId },
+        replyAnchor: { replyToMessageId: steerTurnId },
+      });
+      expect(requests[1]!.hostedTurn?.requestDigest).not.toBe(requests[0]!.hostedTurn?.requestDigest);
+    } finally {
+      hostedTurnProvenance.clearSession(sessionId);
+      vi.useRealTimers();
+    }
+  });
+
+  describe('sessionless /login ingress source', () => {
+    const config = {
+      ...bot(['lark-user']),
+      larkAppId: 'cli_example',
+      larkTransport: { mode: 'hosted' as const, platformUrl: 'https://platform.example.test' },
+    };
+
+    function captureLoginSource(messageId = 'om_login_1') {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const turnGrantId = `grant-login-${messageId}`;
+      const proof = issueHostedTurnProofForTest({
+        appId: 'cli_example',
+        eventId: `evt-${messageId}`,
+        eventType: 'im.message.receive_v1',
+        messageId,
+        turnGrantId,
+        hostedGeneration: 42,
+        hostedIncarnation: 7,
+        iat: nowSec - 1,
+        exp: nowSec + 59,
+        jti: 'AAAAAAAAAAAAAAAAAAAAAA',
+      });
+      const sourceRef = hostedTurnProvenance.capture({
+        appId: 'cli_example',
+        eventId: `evt-${messageId}`,
+        eventType: 'im.message.receive_v1',
+        messageId,
+        generation: 42,
+        incarnation: 7,
+        turnProof: proof,
+        turnGrantId,
+      });
+      return { sourceRef, proof, turnGrantId };
+    }
+
+    it('resolves the ALS ingress ref into digest material bound to the wire ids', () => {
+      const messageId = 'om_login_resolve_1';
+      const { sourceRef, proof, turnGrantId } = captureLoginSource(messageId);
+      const material = hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId, sessionId: messageId, turnId: messageId,
+      });
+      expect(material).toMatchObject({ turnGrantId });
+      expect(material?.turnProof).toBe(proof);
+      expect(material?.requestDigest).toMatch(/^[a-f0-9]{64}$/);
+    });
+
+    it.each([
+      ['non-hosted transport', { larkTransport: { mode: 'direct' as const } }, 'any-ref', undefined],
+      ['hosted without an ALS ref', config, undefined, null],
+    ])('returns the right sentinel for %s', (_label, cfg, ref, expected) => {
+      const result = hostedTurnGrantSourceFromIngressRef(cfg as any, ref, {
+        messageId: 'om_login_1', sessionId: 'om_login_1', turnId: 'om_login_1',
+      });
+      expect(result).toBe(expected);
+    });
+
+    it('fails closed when the ref belongs to another app or another message', () => {
+      const { sourceRef } = captureLoginSource('om_login_1');
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_1', sessionId: 'sess-1', turnId: 'om_login_1',
+      })).not.toBeNull();
+      expect(hostedTurnGrantSourceFromIngressRef({ ...config, larkAppId: 'other_app' }, sourceRef, {
+        messageId: 'om_login_1', sessionId: 'sess-1', turnId: 'om_login_1',
+      })).toBeNull();
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_other', sessionId: 'sess-1', turnId: 'om_login_other',
+      })).toBeNull();
+    });
+
+    it('rejects wire ids outside the platform credentialGrantID shape', () => {
+      const { sourceRef } = captureLoginSource('om_login_badid');
+      expect(hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId: 'om_login_badid', sessionId: 'bad session id!', turnId: 'om_login_badid',
+      })).toBeNull();
+    });
+
+    it('sends an explicit ingress source even though no dispatch turn is bound', async () => {
+      const messageId = 'om_login_send_1';
+      const { sourceRef, turnGrantId } = captureLoginSource(messageId);
+      // No bind()/bindForDispatch(): resolveTurn would be null.
+      const hostedTurn = hostedTurnGrantSourceFromIngressRef(config, sourceRef, {
+        messageId, sessionId: messageId, turnId: messageId,
+      });
+      const { requests, deps } = setup();
+      const result = await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_alice',
+        sessionId: messageId, turnId: messageId, hostedTurn,
+      }, deps);
+      expect(result.kind).toBe('sent');
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        sessionId: messageId, turnId: messageId, platformUrl: 'https://platform.example.test',
+        hostedTurn: { turnGrantId, requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+    });
+
+    it('does not send when the caller explicitly resolves null (no valid ingress proof)', async () => {
+      const { requests, deps } = setup();
+      const result = await askPlatformToAuthorize({
+        botConfig: config, unionId: 'on_alice',
+        sessionId: 'sess-x', turnId: 'om_login_none', hostedTurn: null,
+      }, deps);
+      expect(result).toEqual({ kind: 'unavailable' });
+      expect(requests).toHaveLength(0);
+    });
   });
 });
 

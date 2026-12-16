@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { isHeldBotInput } from '../src/utils/pending-input-queue.js';
+import { isHeldBotInput, mergeQueuedCliInput, type PendingCliInput } from '../src/utils/pending-input-queue.js';
+import type { TaskContinuationSourceRegistry } from '../src/core/task-continuation-caller.js';
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
@@ -38,45 +39,51 @@ describe('unsent input journal', () => {
 
   it('a taker that died before writing them leaves them unconfirmed for the next one — never typed in twice, never dropped silently', () => {
     const path = join(dir, 'e.unsent.json');
-    saveUnsentInputs(path, [{ content: 'check the deploy', turnId: 'om_1' }], 1_000);
+    const input = { content: 'check the deploy', turnId: 'om_1' };
+    saveUnsentInputs(path, [input], 1_000);
     expect(takeUnsentInputs(path, { nowMs: 2_000 }).inputs).toHaveLength(1);
     // (process killed here — no save, no settle)
     expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
-      inputs: [], expired: [], unconfirmed: [{ content: 'check the deploy', turnId: 'om_1' }],
+      inputs: [], expired: [], unconfirmed: [input],
     });
     expect(takeUnsentInputs(path, { nowMs: 4_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
   });
 
   it('reports instead of delivering inputs saved too long ago', () => {
     const path = join(dir, 'b.unsent.json');
-    saveUnsentInputs(path, [{ content: 'old', turnId: 'om_old' }], 0);
+    const input = { content: 'old', turnId: 'om_old' };
+    saveUnsentInputs(path, [input], 0);
     expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
-      inputs: [], expired: [{ content: 'old', turnId: 'om_old' }], unconfirmed: [],
+      inputs: [], expired: [input], unconfirmed: [],
     });
   });
 
   it('appending keeps what an earlier worker saved, first', () => {
     const path = join(dir, 'f.unsent.json');
+    const first = { content: 'first', turnId: 'om_1' };
+    const second = { content: 'second', turnId: 'om_2' };
     expect(appendUnsentInputs(path, [{ content: 'durable', dispatchAttempt: 1 }], 0)).toBe(0);
     expect(existsSync(path)).toBe(false);
-    saveUnsentInputs(path, [{ content: 'first', turnId: 'om_1' }], 1_000);
+    saveUnsentInputs(path, [first], 1_000);
     expect(appendUnsentInputs(path, [], 2_000)).toBe(0);
-    expect(appendUnsentInputs(path, [{ content: 'second', turnId: 'om_2' }], 3_000)).toBe(1);
+    expect(appendUnsentInputs(path, [second], 3_000)).toBe(1);
     expect(takeUnsentInputs(path, { nowMs: 4_000 })).toEqual({
-      inputs: [{ content: 'first', turnId: 'om_1' }, { content: 'second', turnId: 'om_2' }], expired: [], unconfirmed: [],
+      inputs: [first, second], expired: [], unconfirmed: [],
     });
   });
 
   it('each input ages from its own save: one appended behind a day-old input is still delivered, and only it is held as taken', () => {
     const path = join(dir, 'g.unsent.json');
-    saveUnsentInputs(path, [{ content: 'old', turnId: 'om_old' }], 0);
-    appendUnsentInputs(path, [{ content: 'recent', turnId: 'om_recent' }], UNSENT_INPUT_MAX_AGE_MS + 1_000);
+    const old = { content: 'old', turnId: 'om_old' };
+    const recent = { content: 'recent', turnId: 'om_recent' };
+    saveUnsentInputs(path, [old], 0);
+    appendUnsentInputs(path, [recent], UNSENT_INPUT_MAX_AGE_MS + 1_000);
     expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 2_000 })).toEqual({
-      inputs: [{ content: 'recent', turnId: 'om_recent' }], expired: [{ content: 'old', turnId: 'om_old' }], unconfirmed: [],
+      inputs: [recent], expired: [old], unconfirmed: [],
     });
     // (taker died before writing it)
     expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 3_000 })).toEqual({
-      inputs: [], expired: [], unconfirmed: [{ content: 'recent', turnId: 'om_recent' }],
+      inputs: [], expired: [], unconfirmed: [recent],
     });
   });
 
@@ -131,6 +138,23 @@ it('refreshes an existing legacy scheduledRun with host trigger and recovery evi
   expect(restored[0].scheduledRun).toMatchObject({ trigger: 'dashboard', recoveryOfTurnId: originalTurn });
 });
 
+it('leaves predecessor input bytes unclaimed during capacity observation and available to an ordinary owner', () => {
+  const path = join(dir, 'capacity-observer.unsent.json');
+  const inputs = [{ turnId: 'om_unknown', content: 'original uncertain input' }];
+  saveUnsentInputs(path, inputs);
+  const before = readFileSync(path);
+  const sent: unknown[] = [];
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(),
+    unsentInputJournalPath: () => path, takeUnsentInputs, removeTakenUnsentInputs,
+    settleTakenUnsentInputs, log: () => {}, send: (message: unknown) => sent.push(message), t: (x: string) => x };
+  const restore = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope);
+  expect(restore({ cliId: 'claude-code', executionCapacityObservation: { identity: {} } })).toEqual([]);
+  expect(readFileSync(path)).toEqual(before);
+  expect(scope.restoredUnsentInputs.size).toBe(0);
+  expect(sent).toEqual([]);
+  expect(restore({ cliId: 'claude-code' })).toEqual(inputs);
+});
+
 it('compacts 341 legacy scheduled inputs at worker restore and never resurrects discarded inputs after another restart', () => {
   const path = join(dir, 'restore341.unsent.json');
   const taskId = 'a1b2c3d4';
@@ -152,4 +176,341 @@ it('compacts 341 legacy scheduled inputs at worker restore and never resurrects 
   const afterCrash = takeUnsentInputs(path);
   expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+});
+
+describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () => {
+  const sourceTurnId = 'om_source_turn';
+  const sourceSessionId = 'sess_source';
+  const appId = 'cli_source';
+  const sourceHuman = 'ou_source_human';
+
+  function continuationItem(): PendingCliInput {
+    return {
+      content: 'cross-chat follow-up report',
+      turnId: 'om_report',
+      foreignBotInput: true,
+      queueAfterActiveTurn: true,
+      trustedCaller: {
+        requestUserOpenId: 'ou_peer_bot',
+        requestLarkAppId: appId,
+        senderType: 'bot',
+        taskContinuation: {
+          appId,
+          openId: sourceHuman,
+          sourceSessionId,
+          sourceTurnId,
+        },
+      },
+    };
+  }
+
+  function sourceRegistry(): TaskContinuationSourceRegistry {
+    return {
+      status: 'active',
+      replyTargets: {
+        [sourceTurnId]: {
+          updatedAt: '2026-12-15T00:00:00.000Z',
+          senderOpenId: sourceHuman,
+          participants: [{ openId: sourceHuman, isBot: false }],
+        },
+      },
+    };
+  }
+
+  function restore(path: string, registry?: TaskContinuationSourceRegistry): {
+    inputs: PendingCliInput[];
+    scope: Record<string, any>;
+  } {
+    const scope: Record<string, any> = {
+      sessionId: sourceSessionId,
+      restoredUnsentInputs: new Set(),
+      unsentInputJournalPath: () => path,
+      takeUnsentInputs: (journalPath: string) => takeUnsentInputs(journalPath, { nowMs: 2_000 }),
+      removeTakenUnsentInputs,
+      settleTakenUnsentInputs,
+      log: () => {},
+      send: () => {},
+      t: (key: string) => key,
+    };
+    const inputs = loadWorkerFunction<(cfg: any) => PendingCliInput[]>('takeUnsentInputsFromPredecessor', scope)({
+      cliId: 'claude-code', sessionId: sourceSessionId, larkAppId: appId,
+      taskContinuationSourceRegistry: registry,
+    });
+    return { inputs, scope };
+  }
+
+  function prepareCancelScope(scope: Record<string, any>, inputs: PendingCliInput[], alreadyWritten = false): any[] {
+    const sent: any[] = [];
+    Object.assign(scope, {
+      pendingMessages: [...inputs],
+      pendingRawInputs: [],
+      noteCancelledQueuedTurn: () => {},
+      turnInputCommitDeferredForMaterialization: new WeakSet(),
+      queuedActivationReceipts: { cancel: () => {} },
+      lastInitConfig: { cliId: 'claude-code' },
+      currentBotmuxTurnId: undefined,
+      initPromptMaterialized: false,
+      effectiveBackendType: 'pty',
+      inflightInputs: { hasLiveTurn: () => alreadyWritten, retireTurn: () => {} },
+      backend: undefined,
+      remoteRunnerRecoveredTurnIdentity: undefined,
+      rpcTurnMayHaveBeenSubmitted: () => false,
+      send: (message: any) => sent.push(message),
+      isPromptReady: false,
+      flushPending: () => {},
+    });
+    return sent;
+  }
+
+  it('saves and takes back the report together with a later human input', () => {
+    const path = join(dir, 'continuation-save-take.unsent.json');
+    const report = continuationItem();
+    const human: PendingCliInput = { content: 'plain human follow-up', turnId: 'om_human' };
+    expect(isUnsentInputReplayable(report)).toBe(true);
+    expect(saveUnsentInputs(path, [report, human], 1_000)).toBe(2);
+    expect(takeUnsentInputs(path, { nowMs: 2_000 })).toEqual({
+      inputs: [report, human], expired: [], unconfirmed: [],
+    });
+  });
+
+  it('keeps legacy continuation records in expired and unconfirmed recovery evidence', () => {
+    const expiredPath = join(dir, 'continuation-expired.unsent.json');
+    const expiredReport = continuationItem();
+    saveUnsentInputs(expiredPath, [expiredReport], 0);
+    expect(takeUnsentInputs(expiredPath, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
+      inputs: [], expired: [expiredReport], unconfirmed: [],
+    });
+
+    const takenPath = join(dir, 'continuation-unconfirmed.unsent.json');
+    const unconfirmedReport = continuationItem();
+    saveUnsentInputs(takenPath, [unconfirmedReport], 1_000);
+    expect(takeUnsentInputs(takenPath, { nowMs: 2_000 }).inputs).toEqual([unconfirmedReport]);
+    // The first taker died before settling: the next worker must still see the evidence.
+    expect(takeUnsentInputs(takenPath, { nowMs: 3_000 })).toEqual({
+      inputs: [], expired: [], unconfirmed: [unconfirmedReport],
+    });
+  });
+
+  it('revalidates a live continuation at the worker restore boundary', () => {
+    const path = join(dir, 'continuation-valid-restore.unsent.json');
+    const report = continuationItem();
+    delete report.queueAfterActiveTurn;
+    saveUnsentInputs(path, [report], 1_000);
+
+    const { inputs, scope } = restore(path, sourceRegistry());
+
+    expect(inputs).toEqual([{ ...report, queueAfterActiveTurn: true }]);
+    expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
+  });
+
+  it('downgrades a stale continuation without dropping its body or serial constraint', () => {
+    const path = join(dir, 'continuation-stale-restore.unsent.json');
+    const report = continuationItem();
+    saveUnsentInputs(path, [report], 1_000);
+    const registry = sourceRegistry();
+    registry.status = 'closed';
+
+    const { inputs } = restore(path, registry);
+
+    expect(inputs).toEqual([{
+      ...report,
+      trustedCaller: {
+        requestUserOpenId: 'ou_peer_bot',
+        requestLarkAppId: appId,
+        senderType: 'bot',
+      },
+    }]);
+    expect(inputs[0]?.content).toBe(report.content);
+    expect(inputs[0]?.queueAfterActiveTurn).toBe(true);
+    expect(isHeldBotInput(inputs[0]!)).toBe(true);
+  });
+
+  it('fails closed when an older worker supplied no registry evidence', () => {
+    const path = join(dir, 'continuation-no-registry.unsent.json');
+    const report = continuationItem();
+    saveUnsentInputs(path, [report], 1_000);
+
+    const { inputs } = restore(path);
+
+    expect(inputs[0]?.trustedCaller?.taskContinuation).toBeUndefined();
+    expect(inputs[0]?.trustedCaller?.requestUserOpenId).toBe('ou_peer_bot');
+    expect(inputs[0]?.queueAfterActiveTurn).toBe(true);
+  });
+
+  it('cancelling a restored input retires its taken evidence before a crash', () => {
+    const path = join(dir, 'continuation-cancel-after-restore.unsent.json');
+    saveUnsentInputs(path, [continuationItem()], 1_000);
+    const { inputs, scope } = restore(path, sourceRegistry());
+    const sent = prepareCancelScope(scope, inputs);
+
+    loadWorkerFunction<(requestId: string, turnId: string) => void>('handleQueuedTurnCancel', scope)('cancel-1', 'om_report');
+
+    expect(sent).toEqual([{ type: 'queued_turn_cancel_result', requestId: 'cancel-1', turnId: 'om_report', status: 'queued_removed' }]);
+    expect(scope.pendingMessages).toEqual([]);
+    expect(scope.restoredUnsentInputs.size).toBe(0);
+    // No graceful handoff after the cancellation: the predecessor crashes here.
+    expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+  });
+
+  it('keeps restored evidence when cancellation finds the turn may already be written', () => {
+    const path = join(dir, 'continuation-cancel-restart-required.unsent.json');
+    const original = continuationItem();
+    saveUnsentInputs(path, [original], 1_000);
+    const { inputs, scope } = restore(path, sourceRegistry());
+    const sent = prepareCancelScope(scope, inputs, true);
+
+    loadWorkerFunction<(requestId: string, turnId: string) => void>('handleQueuedTurnCancel', scope)('cancel-2', 'om_report');
+
+    expect(sent).toEqual([{ type: 'queued_turn_cancel_result', requestId: 'cancel-2', turnId: 'om_report', status: 'restart_required' }]);
+    expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
+    expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
+      inputs: [], expired: [], unconfirmed: [original],
+    });
+  });
+
+  it('retains restart_required evidence through the worker retirement handoff', () => {
+    const path = join(dir, 'continuation-restart-required-handoff.unsent.json');
+    const original = continuationItem();
+    saveUnsentInputs(path, [original], 1_000);
+    const { inputs, scope } = restore(path, sourceRegistry());
+    prepareCancelScope(scope, inputs, true);
+    loadWorkerFunction<(requestId: string, turnId: string) => void>('handleQueuedTurnCancel', scope)('cancel-3', 'om_report');
+    const unrelated = { content: 'unrelated pending input', turnId: 'om_next' };
+    scope.pendingMessages.push(unrelated);
+    scope.handOverFailedTurnRewind = () => {};
+    scope.saveUnsentInputs = saveUnsentInputs;
+
+    loadWorkerFunction<(reason: string) => void>('saveUnsentInputsForSuccessor', scope)('cancel retirement');
+
+    expect(scope.restoredUnsentInputs).toEqual(new Set(inputs));
+    expect(takeUnsentInputs(path, { nowMs: 3_000 })).toEqual({
+      inputs: [unrelated], expired: [], unconfirmed: [original],
+    });
+  });
+
+  it('a saved successor supersedes its old taken evidence even after continuation downgrade', () => {
+    const path = join(dir, 'continuation-save-before-settle.unsent.json');
+    saveUnsentInputs(path, [continuationItem()], 1_000);
+    const first = restore(path);
+    expect(first.inputs[0]?.trustedCaller?.taskContinuation).toBeUndefined();
+
+    // saveUnsentInputsForSuccessor commits the new main file, then crashes before
+    // settleTakenUnsentInputs removes the predecessor's .taken file.
+    saveUnsentInputs(path, first.inputs, 3_000);
+    const next = takeUnsentInputs(path, { nowMs: 4_000 });
+
+    expect(next.inputs).toEqual(first.inputs);
+    expect(next.expired).toEqual([]);
+    expect(next.unconfirmed).toEqual([]);
+  });
+
+  it('does not supersede a different journal record merely because its turnId matches', () => {
+    const path = join(dir, 'continuation-distinct-same-turn.unsent.json');
+    const old = continuationItem();
+    saveUnsentInputs(path, [old], 1_000);
+    expect(takeUnsentInputs(path, { nowMs: 2_000 }).inputs).toEqual([old]);
+    const distinct = { ...continuationItem(), content: 'a distinct accepted input' };
+
+    saveUnsentInputs(path, [distinct], 3_000);
+    const next = takeUnsentInputs(path, { nowMs: 4_000 });
+
+    expect(next.inputs).toEqual([distinct]);
+    expect(next.unconfirmed).toEqual([old]);
+  });
+
+  it('keeps the other record unconfirmed when corrupt taken entries share a recovery id', () => {
+    const path = join(dir, 'continuation-duplicate-id.unsent.json');
+    const first = { content: 'first old record', turnId: 'om_old_a' };
+    const second = { content: 'second old record', turnId: 'om_old_b' };
+    writeFileSync(`${path}.taken`, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [first, second], inputIds: [['shared-id'], ['shared-id']],
+    })}\n`);
+    writeFileSync(path, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [first], inputIds: [['shared-id']],
+    })}\n`);
+
+    const next = takeUnsentInputs(path, { nowMs: 2_000 });
+
+    expect(next.inputs.map(input => input.content)).toEqual(['first old record']);
+    expect(next.expired).toEqual([]);
+    expect(next.unconfirmed.map(input => input.content)).toEqual(['second old record']);
+  });
+
+  it('keeps a partially handed-on merged record unconfirmed', () => {
+    const path = join(dir, 'continuation-partial-id-overlap.unsent.json');
+    const oldMerged = { content: 'old merged record', turnId: 'om_old_merged' };
+    const newSingle = { content: 'new single record', turnId: 'om_new_single' };
+    writeFileSync(`${path}.taken`, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [oldMerged], inputIds: [['id-a', 'id-b']],
+    })}\n`);
+    writeFileSync(path, `${JSON.stringify({
+      version: 1, savedAtMs: 1_000, inputs: [newSingle], inputIds: [['id-a']],
+    })}\n`);
+
+    const next = takeUnsentInputs(path, { nowMs: 2_000 });
+
+    expect(next.inputs.map(input => input.content)).toEqual(['new single record']);
+    expect(next.unconfirmed.map(input => input.content)).toEqual(['old merged record']);
+  });
+
+  it('resolves merged restore lineages across a confirmed write and a second handoff', () => {
+    const path = join(dir, 'merged-restore-two-handoffs.unsent.json');
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestLarkAppId: appId, senderType: 'user' as const,
+    };
+    saveUnsentInputs(path, [
+      { content: 'first restored input', turnId: 'om_first', trustedCaller },
+      { content: 'second restored input', turnId: 'om_second', trustedCaller },
+    ], 1_000);
+    const taken = takeUnsentInputs(path, { nowMs: 2_000 });
+    const restored = new Set(taken.inputs);
+    const pending = [...taken.inputs];
+    const absorbed = pending.pop()!;
+    expect(mergeQueuedCliInput(pending, absorbed)).toBe(true);
+    const merged = pending[0]!;
+    const scope: Record<string, any> = {
+      sessionId: sourceSessionId,
+      restoredUnsentInputs: restored,
+      pendingMessages: pending,
+      unsentInputJournalPath: () => path,
+      saveUnsentInputs,
+      settleTakenUnsentInputs,
+      takeUnsentInputs,
+      removeTakenUnsentInputs,
+      predecessorUnsentInputsTaken: true,
+      lastInitConfig: { cliId: 'claude-code' },
+      handOverFailedTurnRewind: () => {},
+      writtenInputs: { noteWritten: () => {} },
+      log: () => {},
+      send: () => {},
+      t: (key: string) => key,
+    };
+    const handoff = loadWorkerFunction<(reason: string) => void>('saveUnsentInputsForSuccessor', scope);
+
+    handoff('merged restored input handoff');
+    expect(restored.size).toBe(0);
+    pending.splice(0);
+    loadWorkerFunction<(item: PendingCliInput) => void>('noteCliInputWritten', scope)(merged);
+    handoff('after merged input was written');
+
+    expect(takeUnsentInputs(path, { nowMs: 5_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+  });
+
+  it('preserves first-save age across repeated restore and graceful handoff', () => {
+    const path = join(dir, 'continuation-age-across-handoffs.unsent.json');
+    const report = continuationItem();
+    saveUnsentInputs(path, [report], 1_000);
+    const first = takeUnsentInputs(path, { nowMs: 2_000 });
+    expect(first.inputs).toEqual([report]);
+
+    saveUnsentInputs(path, first.inputs, 12 * 60 * 60 * 1000);
+    const second = takeUnsentInputs(path, { nowMs: 13 * 60 * 60 * 1000 });
+    expect(second.inputs).toEqual([report]);
+    expect(second.unconfirmed).toEqual([]);
+    saveUnsentInputs(path, second.inputs, 23 * 60 * 60 * 1000);
+
+    expect(takeUnsentInputs(path, { nowMs: 1_000 + UNSENT_INPUT_MAX_AGE_MS + 1 })).toEqual({
+      inputs: [], expired: [report], unconfirmed: [],
+    });
+  });
 });

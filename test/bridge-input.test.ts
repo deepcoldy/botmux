@@ -52,6 +52,18 @@ describe('buildBridgeInputContent', () => {
     expect(out).toContain('@Codex');
   });
 
+  it('withholds host attachment paths from bridge prose under a runtime plugin', () => {
+    const att: LarkAttachment[] = [{ type: 'file', name: 'report.pdf', path: '/host/attachments/a/report.pdf' }];
+    vi.stubEnv('BOTMUX_RUNTIME_PLUGIN', '/opt/botmux/runtime.mjs');
+    try {
+      const out = buildBridgeInputContent('look at this', { attachments: att });
+      expect(out).toContain('report.pdf');
+      expect(out).not.toContain('/host/attachments');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('strips leading self mention and omits it from mention prose', () => {
     const mentions: LarkMention[] = [{ key: '@_1', name: 'Codex', openId: 'ou_self' }];
     const out = buildBridgeInputContent('@Codex hello', {
