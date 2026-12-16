@@ -261,6 +261,7 @@ export function buildBotmuxShellHints(
   const hints = (transcript
     ? [
       t('ai.shell.intro_transcript', undefined, locale),
+      ...(cliId === 'doubao' ? [t('ai.doubao.ask_in_reply', undefined, locale)] : []),
       t('ai.shell.helpers', undefined, locale),
       t('ai.shell.when_to_send_transcript', undefined, locale),
       ...(opts.hasNativeSkillChannel === false && transcriptPromptTeachesSend(cliId)
