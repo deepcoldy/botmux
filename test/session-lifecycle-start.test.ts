@@ -15276,3 +15276,22 @@ describe('shared resume-import replacement generation', () => {
     },
   );
 });
+
+describe('frozen oncall launch shape', () => {
+  // protected-topic migration admits only the boolean representation because
+  // this fork boundary drops string 'oncall'. If the string case changes,
+  // migration eligibility must be revisited in the same change.
+  it.each([
+    { persisted: true as const, expected: true },
+    { persisted: 'oncall' as const, expected: undefined },
+  ])('passes persisted sandbox=$persisted through the real forkWorker init', ({ persisted, expected }) => {
+    const ds = makeDs();
+    ds.session.sandbox = persisted;
+    ds.session.protectedResults = true;
+    ds.session.sandboxWithholdBotSecret = true;
+    forkWorker(ds, 'probe', 'probe-turn');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    const init = vi.mocked(worker.send).mock.calls[0][0];
+    expect(init.sandbox).toBe(expected);
+  });
+});

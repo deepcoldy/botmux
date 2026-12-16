@@ -9,13 +9,13 @@
  * Exclusion has two layers, both held from the at-rest check to the commit:
  *
  * 1. Stop window ({@link StopWindow}). The host holds the fleet mutation lock
- *    (every supervisor launch — `start`, watchdog, `restart` — and every
- *    `start-bot` / `stop-bot` / member command enqueue takes it) and the bot
- *    config locks (every bots.json / global config writer takes them), then
- *    requires the bot to be at rest with no queued command for it. With the
- *    bot stopped and nothing able to start it or change its config, no daemon
- *    can load the store during the migration — whether or not that daemon
- *    would have managed to record its occupancy lease.
+ *    (CLI lifecycle/command enqueue and the supervisor bugfix auto-restart),
+ *    then the bot config locks, and requires the bot to be at rest with no
+ *    queued command for it. Crash-backoff starts do not take that file lock;
+ *    their durable `launching` row makes the at-rest check refuse instead.
+ *    bots.json writers use the config lock. Global config has additional
+ *    writers that do not, so `globalPlugins` is a fresh eligibility snapshot,
+ *    not an immutable-until-commit guarantee.
  * 2. Store ownership: the write runs through {@link runSessionRowStepUnowned}
  *    (host `delete`/`prune` path) — refused while a lease or fresh descriptor
  *    holds the store, lease re-read inside BEGIN IMMEDIATE. This catches a
@@ -30,6 +30,8 @@
  * "Latest" is decided by the table's commit order (rowid), never by clock.
  */
 import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Session } from '../types.js';
 import type { DatabaseSyncLike } from './sqlite-compat.js';
 import { runSessionRowStepUnowned, type UnownedRowBlocked } from './session-store.js';
@@ -56,6 +58,7 @@ export interface ProtectedTopicBotFacts {
   sandboxWithholdBotSecret?: boolean;
   assistantMode?: boolean;
   protectedResults?: boolean;
+  protectedResultTools?: Record<string, string[]>;
   larkToolBinding?: boolean;
   apiOnly?: boolean;
   plugins?: readonly string[];
@@ -73,9 +76,29 @@ const MIGRATION_DDL = `CREATE TABLE IF NOT EXISTS ops_protected_migrations(
   session_id TEXT NOT NULL,
   original_present INTEGER NOT NULL,
   original_value TEXT,
+  original_tools_present INTEGER,
+  original_tools_value TEXT,
+  migrated_tools_present INTEGER,
+  migrated_tools_value TEXT,
   state TEXT NOT NULL,
   applied_at TEXT NOT NULL,
   rolled_back_at TEXT)`;
+
+/** Add the tool-snapshot columns to stores written by the first migration
+ * implementation. They stay nullable for legacy rows; rollback of those rows
+ * fails closed because their tool policy was never recorded. */
+function ensureMigrationSchema(db: DatabaseSyncLike): void {
+  db.exec(MIGRATION_DDL);
+  const columns = new Set((db.prepare('PRAGMA table_info(ops_protected_migrations)').all() as Array<{ name: string }>).map(c => c.name));
+  for (const [name, type] of [
+    ['original_tools_present', 'INTEGER'],
+    ['original_tools_value', 'TEXT'],
+    ['migrated_tools_present', 'INTEGER'],
+    ['migrated_tools_value', 'TEXT'],
+  ] as const) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE ops_protected_migrations ADD COLUMN ${name} ${type}`);
+  }
+}
 
 // ─── Stop window ────────────────────────────────────────────────────────────
 
@@ -128,6 +151,9 @@ export function fleetStopWindow(opts: {
 }): StopWindow {
   return {
     hold<T>(fn: () => T): T {
+      for (const target of [opts.fleetLockTarget, ...opts.configLockTargets]) {
+        mkdirSync(dirname(target), { recursive: true });
+      }
       const nest = (i: number): T => i >= opts.configLockTargets.length
         ? fn()
         : withFileLockSync(opts.configLockTargets[i], () => nest(i + 1));
@@ -169,9 +195,11 @@ export function workerProtectedProfileAvailable(
   bot: ProtectedTopicBotFacts | undefined,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (!bot) return false;
-  let sandboxMode: string;
-  try { sandboxMode = normalizeSandboxMode(row.sandbox); } catch { return false; }
+  if (!bot || row.sandbox !== true) return false;
+  // The daemon's fork mapping currently preserves only boolean true for oncall.
+  // A string 'oncall' reaches worker init as undefined and must not be admitted
+  // here even though normalizeSandboxMode regards it as the same display mode.
+  const sandboxMode = 'oncall';
   const managedBinding = usesLarkToolBinding({
     sessionId: row.sessionId,
     larkAppId: bot.larkAppId,
@@ -214,6 +242,7 @@ export function protectedRowRefusals(
   let frozenMode: string;
   try { frozenMode = normalizeSandboxMode(row.sandbox); } catch { frozenMode = 'invalid'; }
   if (frozenMode !== 'oncall') reasons.push('row_sandbox_not_oncall');
+  else if (row.sandbox !== true) reasons.push('row_sandbox_init_shape_unsupported');
   if (row.sandboxWithholdBotSecret !== true) reasons.push('row_secret_not_withheld');
   if (!workerProtectedProfileAvailable(row, bot, platform)) reasons.push('row_worker_profile_unavailable');
   reasons.push(...executorRefusals(row, probe));
@@ -255,7 +284,8 @@ export function enableProtectedTopic(input: {
   return input.window.hold(() => {
     const atRest = input.window.refusals();
     if (atRest.length) return refused(atRest);
-    // Config locks are held: no writer can switch the profile until commit.
+    // bots.json is locked. Global plugins are read fresh, but unrelated global
+    // config writers are not all lock participants (see the header contract).
     const cfg = input.loadConfig();
     const botReasons = protectedBotRefusals(cfg);
     if (botReasons.length) return refused(botReasons);
@@ -269,10 +299,25 @@ export function enableProtectedTopic(input: {
         const id = newMigrationId(at);
         const originalPresent = Object.prototype.hasOwnProperty.call(current, 'protectedResults');
         const originalValue = (current as { protectedResults?: unknown }).protectedResults;
-        db.exec(MIGRATION_DDL);
-        db.prepare('INSERT INTO ops_protected_migrations(id, session_id, original_present, original_value, state, applied_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .run(id, input.sessionId, originalPresent ? 1 : 0, JSON.stringify(originalValue ?? null), 'applied', at.toISOString());
+        const originalToolsPresent = Object.prototype.hasOwnProperty.call(current, 'protectedResultTools');
+        const originalToolsValue = current.protectedResultTools;
+        const migratedTools = cfg.bot?.protectedResultTools
+          ? structuredClone(cfg.bot.protectedResultTools)
+          : undefined;
+        const migratedToolsPresent = migratedTools !== undefined;
+        const migratedToolsValue = JSON.stringify(migratedTools ?? null);
+        ensureMigrationSchema(db);
+        db.prepare('INSERT INTO ops_protected_migrations(id, session_id, original_present, original_value, original_tools_present, original_tools_value, migrated_tools_present, migrated_tools_value, state, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(
+            id, input.sessionId,
+            originalPresent ? 1 : 0, JSON.stringify(originalValue ?? null),
+            originalToolsPresent ? 1 : 0, JSON.stringify(originalToolsValue ?? null),
+            migratedToolsPresent ? 1 : 0, migratedToolsValue,
+            'applied', at.toISOString(),
+          );
         current.protectedResults = true;
+        if (migratedToolsPresent) current.protectedResultTools = migratedTools;
+        else delete current.protectedResultTools;
         return { publish: true, result: { outcome: 'applied', migrationId: id, sessionId: input.sessionId, originalPresent, originalValue } };
       },
     );
@@ -301,8 +346,18 @@ export function rollbackProtectedTopic(input: {
         const no = (r: string) => ({ publish: false, result: refused([r]) });
         const hasTable = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='ops_protected_migrations'").get();
         if (!hasTable) return no('migration_unknown');
-        const m = db.prepare('SELECT session_id, original_present, original_value, state FROM ops_protected_migrations WHERE id = ?')
-          .get(input.migrationId) as { session_id: string; original_present: number; original_value: string; state: string } | undefined;
+        ensureMigrationSchema(db);
+        const m = db.prepare('SELECT session_id, original_present, original_value, original_tools_present, original_tools_value, migrated_tools_present, migrated_tools_value, state FROM ops_protected_migrations WHERE id = ?')
+          .get(input.migrationId) as {
+            session_id: string;
+            original_present: number;
+            original_value: string;
+            original_tools_present: number | null;
+            original_tools_value: string | null;
+            migrated_tools_present: number | null;
+            migrated_tools_value: string | null;
+            state: string;
+          } | undefined;
         if (!m) return no('migration_unknown');
         if (m.session_id !== input.sessionId) return no('migration_session_mismatch');
         if (m.state !== 'applied') return no(`migration_${m.state}`);
@@ -311,11 +366,23 @@ export function rollbackProtectedTopic(input: {
           .get(input.sessionId) as { id: string };
         if (latest.id !== input.migrationId) return no('migration_superseded');
         if (current.protectedResults !== true) return no('row_changed_since_migration');
+        if (m.original_tools_present === null || m.original_tools_value === null
+            || m.migrated_tools_present === null || m.migrated_tools_value === null) {
+          return no('migration_tools_unrecorded');
+        }
+        const currentToolsPresent = Object.prototype.hasOwnProperty.call(current, 'protectedResultTools');
+        if (currentToolsPresent !== (m.migrated_tools_present === 1)
+            || JSON.stringify(current.protectedResultTools ?? null) !== m.migrated_tools_value) {
+          return no('row_tools_changed_since_migration');
+        }
         const executor = executorRefusals(current, probe);
         if (executor.length) return { publish: false, result: refused(executor) };
         const present = m.original_present === 1;
         if (present) (current as { protectedResults?: unknown }).protectedResults = JSON.parse(m.original_value);
         else delete (current as { protectedResults?: unknown }).protectedResults;
+        const originalToolsPresent = m.original_tools_present === 1;
+        if (originalToolsPresent) current.protectedResultTools = JSON.parse(m.original_tools_value);
+        else delete current.protectedResultTools;
         const changed = db.prepare("UPDATE ops_protected_migrations SET state = 'rolled_back', rolled_back_at = ? WHERE id = ? AND state = 'applied'")
           .run(now().toISOString(), input.migrationId);
         if (Number(changed.changes) !== 1) return no('migration_state_raced');

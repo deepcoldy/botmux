@@ -24,6 +24,8 @@ vi.mock('../src/utils/logger.js', () => ({
 
 import { init, listSessions, getSession, updateSession, readSessionRowSnapshot, __testOnly_setBeforeUnownedRowBegin } from '../src/services/session-store.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
+import { runSupervisorBugfixRestart } from '../src/core/supervisor-bugfix-restart.js';
+import { protectedResultEgressPolicy, requiresResultIsolation } from '../src/core/plugins/mcp/result-egress-policy.js';
 import {
   enableProtectedTopic,
   rollbackProtectedTopic,
@@ -49,7 +51,7 @@ function oldTopic(extra: Record<string, unknown> = {}): Record<string, unknown> 
   return {
     sessionId: SID, larkAppId: APP, chatId: 'oc_chat', rootMessageId: 'om_root', title: 't',
     status: 'active', createdAt: '2026-01-01T00:00:00.000Z',
-    backendType: 'tmux', sandbox: 'oncall', sandboxWithholdBotSecret: true, ...extra,
+    backendType: 'tmux', sandbox: true, sandboxWithholdBotSecret: true, ...extra,
   };
 }
 
@@ -175,6 +177,119 @@ describe('stop window: mutual exclusion with daemon start', () => {
     expect(ledger()).toEqual([]);
   });
 
+  it('enable: refuses when an external daemon claims the lease between the pre-check and BEGIN IMMEDIATE', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    __testOnly_setBeforeUnownedRowBegin(() => {
+      init(APP, { occupancy: { bootId: 'boot-raced', pid: process.pid } });
+      listSessions();
+    });
+    expect(enable()).toEqual({ outcome: 'owned', heldBy: 'lease' });
+    expect(rows()[SID].protectedResults).toBeUndefined();
+    expect(ledger()).toEqual([]);
+  });
+
+  it('rollback: refuses the same pre-BEGIN lease race and preserves the migrated row', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const r = enable();
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    init('test-app');
+    __testOnly_setBeforeUnownedRowBegin(() => {
+      init(APP, { occupancy: { bootId: 'boot-raced', pid: process.pid } });
+      listSessions();
+    });
+    expect(rollback(r.migrationId)).toEqual({ outcome: 'owned', heldBy: 'lease' });
+    expect(rows()[SID].protectedResults).toBe(true);
+    expect(ledger()).toMatchObject([{ state: 'applied' }]);
+  });
+
+  it('enable: a lease-less daemon cannot erase migrated protection with a stale-row rename', () => {
+    const bot = protectedBot({
+      plugins: ['data-mcp', 'report-plugin'],
+      protectedResultTools: { 'report-plugin': ['sensitive_report'] },
+    });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    __testOnly_setBeforeUnownedRowBegin(() => {
+      init(APP, {});
+      listSessions();
+    });
+    expect(enable({ bot: () => bot }).outcome).toBe('applied');
+    daemonRenamesTopic();
+    expect(rows()[SID]).toMatchObject({
+      title: 'renamed-by-daemon',
+      protectedResults: true,
+      protectedResultTools: { 'report-plugin': ['sensitive_report'] },
+    });
+    expect(ledger()).toMatchObject([{ state: 'applied' }]);
+  });
+
+  it('rollback: a lease-less daemon cannot resurrect protection with a stale-row rename', () => {
+    const bot = protectedBot({ protectedResultTools: { 'report-plugin': ['sensitive_report'] } });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const r = enable({ bot: () => bot });
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    init('test-app');
+    __testOnly_setBeforeUnownedRowBegin(() => {
+      init(APP, {});
+      listSessions();
+    });
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+    daemonRenamesTopic();
+    const restored = rows()[SID];
+    expect(restored.title).toBe('renamed-by-daemon');
+    expect('protectedResults' in restored).toBe(false);
+    expect('protectedResultTools' in restored).toBe(false);
+    expect(ledger()).toMatchObject([{ state: 'rolled_back' }]);
+  });
+
+  it('bugfix auto-restart waits for the fleet lock before entering the supervisor queue', async () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const steps: string[] = [];
+    let restarted: Promise<void> | undefined;
+    __testOnly_setBeforeUnownedRowBegin(() => {
+      restarted = runSupervisorBugfixRestart({
+        fleetLockTarget: fleetLock(),
+        exclusive: async fn => { steps.push('exclusive'); return fn(); },
+        restart: async () => {
+          steps.push('lease-less-load');
+          init(APP, {});
+          listSessions();
+        },
+      });
+    });
+    expect(enable().outcome).toBe('applied');
+    // The migration still holds the file lock here. Entering the in-process
+    // exclusive queue before this point would invert the CLI lock/wait order.
+    expect(steps).toEqual([]);
+    await restarted;
+    expect(steps).toEqual(['exclusive', 'lease-less-load']);
+    daemonRenamesTopic();
+    expect(rows()[SID]).toMatchObject({ title: 'renamed-by-daemon', protectedResults: true });
+  });
+
+  it('bugfix auto-restart creates a missing fleet-lock parent directory', async () => {
+    const fleetLockTarget = join(tempDir, 'bugfix-new-home', 'nested', 'pm2-fleet-mutation');
+    const steps: string[] = [];
+    await runSupervisorBugfixRestart({
+      fleetLockTarget,
+      exclusive: async fn => { steps.push('exclusive'); return fn(); },
+      restart: async () => { steps.push('restart'); },
+    });
+    expect(steps).toEqual(['exclusive', 'restart']);
+  });
+
+  it('creates missing parent directories for stop-window locks', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const root = join(tempDir, 'new-home', 'nested');
+    const w = fleetStopWindow({
+      fleetLockTarget: join(root, 'fleet', 'pm2-fleet-mutation'),
+      configLockTargets: [join(root, 'bots', 'bots.json'), join(root, 'global', 'config.json')],
+      member: { appId: APP, name: 'bot-a' },
+      readStatus: () => AT_REST,
+      readCommands: () => [],
+    });
+    expect(enable({ window: w }).outcome).toBe('applied');
+  });
+
   it('refuses unless the bot is at rest with nothing queued for it', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     for (const status of ['online', 'launching']) {
@@ -240,6 +355,14 @@ describe('eligibility', () => {
     expect(enable()).toMatchObject({ outcome: 'refused', reasons: expect.arrayContaining(['row_sandbox_not_oncall']) });
   });
 
+  it('refuses string oncall rows because the current fork mapping cannot transmit them', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ sandbox: 'oncall' }) });
+    expect(enable()).toMatchObject({ outcome: 'refused', reasons: expect.arrayContaining([
+      'row_sandbox_init_shape_unsupported', 'row_worker_profile_unavailable',
+    ]) });
+    expect(rows()[SID].protectedResults).toBeUndefined();
+  });
+
   it('refuses while the executor still exists or cannot be probed', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     expect(enable({ probe: () => 'exists' })).toMatchObject({ reasons: ['row_executor_alive'] });
@@ -301,13 +424,25 @@ describe('eligibility', () => {
 
 describe('ledger and rollback', () => {
   it('commits the field and the ledger row together; a failing ledger write leaves both unchanged', () => {
-    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResultTools: { 'old-plugin': ['old_tool'] } }) });
     // Make the ledger insert fail inside the transaction.
     const db = new DatabaseSync(sessionStorePath(tempDir, APP));
     db.exec('CREATE TABLE ops_protected_migrations(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, original_present INTEGER NOT NULL, original_value TEXT, state TEXT NOT NULL CHECK(state = \'never\'), applied_at TEXT NOT NULL, rolled_back_at TEXT)');
     db.close();
     expect(() => enable()).toThrow();
     expect(rows()[SID].protectedResults).toBeUndefined();
+    expect(rows()[SID].protectedResultTools).toEqual({ 'old-plugin': ['old_tool'] });
+    expect(ledger()).toEqual([]);
+  });
+
+  it('rolls back the ledger and preserves the original shape when the session update fails', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResultTools: { 'old-plugin': ['old_tool'] } }) });
+    const db = new DatabaseSync(sessionStorePath(tempDir, APP));
+    db.exec("CREATE TRIGGER deny_session_update BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'simulated session write failure'); END;");
+    db.close();
+    expect(() => enable()).toThrow(/simulated session write failure/);
+    expect(rows()[SID].protectedResults).toBeUndefined();
+    expect(rows()[SID].protectedResultTools).toEqual({ 'old-plugin': ['old_tool'] });
     expect(ledger()).toEqual([]);
   });
 
@@ -331,6 +466,61 @@ describe('ledger and rollback', () => {
     if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
     rollback(r.migrationId);
     expect(rows()[SID].protectedResults).toBe(false);
+  });
+
+  it('freezes additional protected tools and rolls back to an absent tool table', () => {
+    const bot = protectedBot({
+      plugins: ['data-mcp', 'report-plugin'],
+      protectedResultTools: { 'report-plugin': ['sensitive_report'] },
+    });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const r = enable({ bot: () => bot });
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    const migrated = rows()[SID];
+    expect(migrated.protectedResultTools).toEqual({ 'report-plugin': ['sensitive_report'] });
+    const policy = protectedResultEgressPolicy(true, migrated.protectedResultTools)!;
+    expect(requiresResultIsolation(policy, 'report-plugin', 'sensitive_report')).toBe(true);
+    expect(requiresResultIsolation(policy, 'data-mcp', 'run_query_for_user')).toBe(true);
+    // Later live-config edits must not mutate the frozen session snapshot.
+    bot.protectedResultTools!['report-plugin']!.push('later_live_tool');
+    expect(rows()[SID].protectedResultTools).toEqual({ 'report-plugin': ['sensitive_report'] });
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+    const restored = rows()[SID];
+    expect('protectedResults' in restored).toBe(false);
+    expect('protectedResultTools' in restored).toBe(false);
+  });
+
+  it('restores the original tool table and refuses to overwrite tools changed after migration', () => {
+    const originalTools = { 'old-plugin': ['old_tool'] };
+    const migratedTools = { 'new-plugin': ['new_tool'] };
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResultTools: originalTools }) });
+    const bot = protectedBot({ protectedResultTools: migratedTools });
+    const r = enable({ bot: () => bot });
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    expect(rows()[SID].protectedResultTools).toEqual(migratedTools);
+    expect(ledger()).toMatchObject([{
+      original_tools_present: 1,
+      migrated_tools_present: 1,
+    }]);
+
+    const changed = rows()[SID];
+    seedPersistedSessionRows(tempDir, APP, { [SID]: { ...changed, protectedResultTools: { 'new-plugin': ['changed_later'] } } });
+    expect(rollback(r.migrationId)).toMatchObject({ outcome: 'refused', reasons: ['row_tools_changed_since_migration'] });
+
+    seedPersistedSessionRows(tempDir, APP, { [SID]: { ...changed, protectedResultTools: migratedTools } });
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+    expect(rows()[SID].protectedResultTools).toEqual(originalTools);
+  });
+
+  it('fails closed when a legacy migration has no tool snapshot', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResults: true }) });
+    const db = new DatabaseSync(sessionStorePath(tempDir, APP));
+    db.exec('CREATE TABLE ops_protected_migrations(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, original_present INTEGER NOT NULL, original_value TEXT, state TEXT NOT NULL, applied_at TEXT NOT NULL, rolled_back_at TEXT)');
+    db.prepare('INSERT INTO ops_protected_migrations(id, session_id, original_present, original_value, state, applied_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('pm-legacy', SID, 0, 'null', 'applied', new Date().toISOString());
+    db.close();
+    expect(rollback('pm-legacy')).toMatchObject({ outcome: 'refused', reasons: ['migration_tools_unrecorded'] });
+    expect(rows()[SID].protectedResults).toBe(true);
   });
 
   it('refuses unknown ids, ids of another topic, and rollback while the executor exists', () => {

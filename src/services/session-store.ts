@@ -2357,6 +2357,18 @@ function persistRow(session: Session, options: {
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
     }
+    // These fields are frozen with the sandbox decision. Ordinary whole-row
+    // writers may hold a pre-migration or pre-rollback snapshot: carrying the
+    // latest durable values prevents them from erasing OR resurrecting the
+    // protected delivery policy. The dedicated unowned migration transaction
+    // bypasses this merge deliberately; an intervening commit is still caught
+    // by updateExact's raw-row CAS below.
+    if (durable.sandbox !== undefined) {
+      session = { ...session,
+        protectedResults: durable.protectedResults,
+        protectedResultTools: durable.protectedResultTools,
+      };
+    }
     if (durable.protectedHttpEgressPolicy !== undefined) {
       if (session.protectedHttpEgressPolicy !== undefined
         && !isDeepStrictEqual(
