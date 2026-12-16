@@ -647,12 +647,12 @@ export function truncateField(text: string | undefined, max: number): string {
   return `${clean.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** 去掉首尾空行与行尾空白，保留段落、缩进和代码块结构。 */
+/** 去掉首尾空行与末尾行尾空白，保留段落、缩进和代码块结构。 */
 function trimOuterBlankLines(text: string): string {
   return text
     .replace(/^(?:[ \t]*\n)+/, '')
-    .replace(/[ \t]*\n+$/, '')
-    .replace(/[ \t]+$/, '');
+    // 末尾可能是「最后一行的空格 + 若干空白行」，一次性剥到最后一个非空白字符，保证幂等。
+    .replace(/[ \t\n]+$/, '');
 }
 
 /** 归一化卡片 Markdown：统一 LF，去掉首尾空行/行尾空白，但保留段落、缩进和代码块。 */
@@ -687,149 +687,149 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
-/** 修复截断点留下的未闭合 Markdown 标记（代码块 / 行内代码 / 加粗 / 链接），避免标记裸露。 */
-function repairOpenMarkdown(head: string): string {
-  let current = head;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const openFence = openFenceAtEnd(current);
-    if (openFence) {
-      return `${current.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
-    }
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
 
-    let inlineCodeMarker: string | undefined;
-    let boldOpen = false;
-    const linkStarts: number[] = [];
-    let fence: MarkdownFenceState | undefined;
-    let i = 0;
-    let atLineStart = true;
-    while (i < current.length) {
-      if (atLineStart) {
-        const nl = current.indexOf('\n', i);
-        const line = current.slice(i, nl === -1 ? current.length : nl);
-        const match = MARKDOWN_FENCE_RE.exec(line);
-        if (!fence && match) {
-          fence = { char: match[1]![0]!, length: match[1]!.length };
-          i = nl === -1 ? current.length : nl + 1;
-          atLineStart = true;
-          continue;
-        }
-        if (fence && match && match[1]![0] === fence.char && match[1]!.length >= fence.length && (match[2] ?? '').trim() === '') {
-          fence = undefined;
-          i = nl === -1 ? current.length : nl + 1;
-          atLineStart = true;
-          continue;
-        }
-        atLineStart = false;
-      }
-      if (fence) {
-        const nl = current.indexOf('\n', i);
-        i = nl === -1 ? current.length : nl + 1;
+/** 若切点把一个高/低代理对分到两侧，回退到该代理对之前，避免输出孤立代理项。 */
+function surrogateAwareCut(text: string, cut: number): number {
+  if (cut > 0 && cut < text.length) {
+    const high = text.charCodeAt(cut - 1);
+    const low = text.charCodeAt(cut);
+    if (isHighSurrogate(high) && isLowSurrogate(low)) return cut - 1;
+  }
+  return cut;
+}
+
+/** 返回不超过 max 个 UTF-16 码元、且不切开代理对的前缀。 */
+function safePrefix(text: string, max: number): string {
+  const cut = surrogateAwareCut(text, Math.max(0, Math.min(max, text.length)));
+  return text.slice(0, cut);
+}
+
+/**
+ * 修复截断点留下的「会吞掉后续内容」的未闭合 Markdown 标记：代码块围栏、行内代码、加粗。
+ * 未闭合的方括号在 Markdown 里按字面量渲染、不会吞掉后文，因此不做删除——早先实现从最早的
+ * 未闭合 '[' 起整段切掉，正文开头一个孤立 '[' 就会让上万字报告塌缩成省略号。
+ */
+function repairOpenMarkdown(head: string): string {
+  const openFence = openFenceAtEnd(head);
+  if (openFence) {
+    return `${head.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
+  }
+
+  let inlineCodeMarker: string | undefined;
+  let boldOpen = false;
+  let fence: MarkdownFenceState | undefined;
+  let i = 0;
+  let atLineStart = true;
+  while (i < head.length) {
+    if (atLineStart) {
+      const nl = head.indexOf('\n', i);
+      const line = head.slice(i, nl === -1 ? head.length : nl);
+      const match = MARKDOWN_FENCE_RE.exec(line);
+      if (!fence && match) {
+        fence = { char: match[1]![0]!, length: match[1]!.length };
+        i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
       }
-      const ch = current[i]!;
-      if (ch === '\\') {
-        i += 2;
-        continue;
-      }
-      if (ch === '\n') {
-        i += 1;
+      if (fence && match && match[1]![0] === fence.char && match[1]!.length >= fence.length && (match[2] ?? '').trim() === '') {
+        fence = undefined;
+        i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
       }
-      if (ch === '`') {
+      atLineStart = false;
+    }
+    if (fence) {
+      const nl = head.indexOf('\n', i);
+      i = nl === -1 ? head.length : nl + 1;
+      atLineStart = true;
+      continue;
+    }
+    const ch = head[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '\n') {
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (head[i + run] === '`') run += 1;
+      const marker = '`'.repeat(run);
+      if (!inlineCodeMarker) inlineCodeMarker = marker;
+      else if (inlineCodeMarker === marker) inlineCodeMarker = undefined;
+      i += run;
+      continue;
+    }
+    if (!inlineCodeMarker) {
+      if (ch === '*') {
         let run = 1;
-        while (current[i + run] === '`') run += 1;
-        const marker = '`'.repeat(run);
-        if (!inlineCodeMarker) inlineCodeMarker = marker;
-        else if (inlineCodeMarker === marker) inlineCodeMarker = undefined;
+        while (head[i + run] === '*') run += 1;
+        if (run >= 2) boldOpen = !boldOpen;
         i += run;
         continue;
       }
-      if (!inlineCodeMarker) {
-        if (ch === '*') {
-          let run = 1;
-          while (current[i + run] === '*') run += 1;
-          if (run >= 2) boldOpen = !boldOpen;
-          i += run;
-          continue;
-        }
-        if (ch === '[') {
-          linkStarts.push(i);
-          i += 1;
-          continue;
-        }
-        if (ch === ']') {
-          const start = linkStarts.pop();
-          if (current[i + 1] === '(') {
-            const closeParen = current.indexOf(')', i + 2);
-            if (closeParen !== -1) {
-              i = closeParen + 1;
-              continue;
-            }
-            // 链接目标被截断：保留未闭合的 '[' 作为回退位置
-            if (start !== undefined) linkStarts.push(start);
-            i += 1;
-            continue;
-          }
-          i += 1;
-          continue;
-        }
+      // 跳过完整链接的目标段，避免 URL 里的 ` 或 * 干扰标记计数；目标被截断时直接跳到末尾。
+      if (ch === ']' && head[i + 1] === '(') {
+        const closeParen = head.indexOf(')', i + 2);
+        i = closeParen !== -1 ? closeParen + 1 : head.length;
+        continue;
       }
-      i += 1;
     }
-
-    if (linkStarts.length > 0) {
-      current = current.slice(0, linkStarts[0]).replace(/[ \t]+$/, '');
-      continue;
-    }
-    let closing = '';
-    if (inlineCodeMarker) closing += inlineCodeMarker;
-    if (boldOpen) closing += '**';
-    return `${current.replace(/[ \t]+$/, '')}${closing}`;
+    i += 1;
   }
-  return current.replace(/[ \t]+$/, '');
+
+  let closing = '';
+  if (inlineCodeMarker) closing += inlineCodeMarker;
+  if (boldOpen) closing += '**';
+  return `${head.replace(/[ \t]+$/, '')}${closing}`;
+}
+
+const CARD_TRUNCATE_SUFFIX = '\n\n…';
+
+/** 在预算内优先选段落/换行/空格边界；都不满足时退回硬切点。 */
+function chooseMarkdownBoundaryCut(text: string, budget: number): number {
+  let cut = budget;
+  const minCut = Math.floor(budget * 0.5);
+  const paragraphBreak = text.lastIndexOf('\n\n', cut);
+  if (paragraphBreak >= minCut) return paragraphBreak;
+  const lineBreak = text.lastIndexOf('\n', cut);
+  if (lineBreak >= minCut) return lineBreak;
+  const space = text.lastIndexOf(' ', cut);
+  if (space >= minCut) return space;
+  return cut;
 }
 
 /**
  * 卡片 Markdown 截断：保留换行、段落、列表层级、缩进和代码块；超长时优先在段落/换行边界截断，
  * 并补齐未闭合的代码块或行内标记，避免出现半截语法或标记裸露。
+ *
+ * 长度保证：最终结果（含后缀与修复追加的闭合符）一定不超过 max，且不含孤立代理项。
+ * 修复可能追加很长的围栏闭合符（围栏标记本身可任意长），所以超长时回退的是「源文本切点」
+ * 而不是修复后的字符串——否则每次只裁掉刚追加的闭合符、源切点不动，会形成永不收敛的不动点。
  */
 export function truncateMarkdown(text: string | undefined, max: number): string {
   const normalized = normalizeCardMarkdown(text);
   if (max <= 0) return '';
   if (normalized.length <= max) return normalized;
+  // 连后缀都放不下时无法附省略号，直接返回不切代理对的安全前缀。
+  if (max <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, max);
 
-  const suffix = '\n\n…';
-  const reserve = suffix.length + 16;
-  const budget = Math.max(0, max - reserve);
-  if (budget === 0) return normalized.slice(0, max);
-
-  let cut = budget;
-  if (cut > 0 && isLowSurrogate(normalized.charCodeAt(cut))) cut -= 1;
-  const minCut = Math.floor(budget * 0.5);
-  const paragraphBreak = normalized.lastIndexOf('\n\n', cut);
-  if (paragraphBreak >= minCut) {
-    cut = paragraphBreak;
-  } else {
-    const lineBreak = normalized.lastIndexOf('\n', cut);
-    if (lineBreak >= minCut) {
-      cut = lineBreak;
-    } else {
-      const space = normalized.lastIndexOf(' ', cut);
-      if (space >= minCut) cut = space;
-    }
-  }
-  if (cut > 0 && isLowSurrogate(normalized.charCodeAt(cut))) cut -= 1;
+  const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
+  let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
 
   let head = repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t]+$/, ''));
-  let result = `${head}${suffix}`;
-  while (result.length > max && head.length > 0) {
-    const overflow = result.length - max;
-    head = head.slice(0, Math.max(0, head.length - overflow));
-    if (head.length > 0 && isLowSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
-    head = repairOpenMarkdown(head.replace(/[ \t\n]+$/, ''));
-    result = `${head}${suffix}`;
+  while (head.length + CARD_TRUNCATE_SUFFIX.length > max) {
+    const overflow = head.length + CARD_TRUNCATE_SUFFIX.length - max;
+    // cut 每轮严格减小（overflow >= 1），cut=0 时修复结果为空、循环必然结束。
+    cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
+    head = repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t]+$/, ''));
   }
-  return result;
+  return `${head}${CARD_TRUNCATE_SUFFIX}`;
 }

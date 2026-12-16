@@ -228,8 +228,9 @@ describe('superagent card markdown rendering', () => {
     const longLink = `前文 [很长的链接文字 ${'说明 '.repeat(80)}](https://example.test/path) 后文`;
     const linkOut = truncateMarkdown(longLink, 160);
     expect(linkOut.length).toBeLessThanOrEqual(160);
-    expect(linkOut).not.toContain('[很长的链接文字');
-    expect((linkOut.match(/\[/g) ?? []).length).toBe((linkOut.match(/\]/g) ?? []).length);
+    // 截断落在链接文字中间时保留可读正文；未闭合的方括号按字面量渲染，不能把前文一起删掉。
+    expect(linkOut).toContain('前文');
+    expect(linkOut).toContain('[很长的链接文字');
 
     const emoji = truncateMarkdown('😀'.repeat(200), 120);
     expect(emoji.length).toBeLessThanOrEqual(120);
@@ -241,6 +242,76 @@ describe('superagent card markdown rendering', () => {
         i += 1;
       } else {
         expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+      }
+    }
+  });
+
+  it('truncateMarkdown 对任意小 max 都不输出孤立代理项', () => {
+    for (const max of [0, 1, 2, 3, 4, 5, 8, 16]) {
+      for (const sample of ['😀', 'a😀b', '``[😀)a', '中😀'.repeat(10)]) {
+        const out = truncateMarkdown(sample, max);
+        expect(out.length).toBeLessThanOrEqual(max);
+        for (let i = 0; i < out.length; i += 1) {
+          const code = out.charCodeAt(i);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            const next = out.charCodeAt(i + 1);
+            expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+            i += 1;
+          } else {
+            expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  it('truncateMarkdown 遇到超长围栏标记必须收敛且不超长（回归不动点死循环）', () => {
+    // 17 个反引号的围栏开标记 + 20k 上限：旧实现在收缩循环里反复追加同等长度的闭合符，永不收敛。
+    for (const markerLen of [16, 17, 20, 600]) {
+      const prefixLen = 19_980 - 1 - markerLen;
+      const source = `${'a'.repeat(prefixLen)}\n${'`'.repeat(markerLen)}\n${'x'.repeat(300)}`;
+      const out = truncateMarkdown(source, 20_000);
+      expect(out.length).toBeLessThanOrEqual(20_000);
+      const fences = out.match(/^ {0,3}(`{3,}|~{3,})/gm) ?? [];
+      expect(fences.length % 2).toBe(0);
+      expect(out.endsWith('…')).toBe(true);
+    }
+  });
+
+  it('truncateMarkdown 不会因正文开头一个未闭合方括号把整段报告塌缩成省略号', () => {
+    const report = `${'正文内容 '.repeat(5_000)}`;
+    const source = `今天的结论：见 [附录说明。\n\n${report}`;
+    const out = truncateMarkdown(source, 20_000);
+    expect(out.length).toBeLessThanOrEqual(20_000);
+    // 旧实现只保留 '今天的结论：见'（约 8 字）；修复后应保留绝大部分正文。
+    expect(out.length).toBeGreaterThan(15_000);
+    expect(out).toContain('今天的结论：见');
+    expect(out).toContain('正文内容');
+  });
+
+  it('truncateMarkdown 在固定种子的混合 Markdown 语料上始终满足长度与代理对不变量', () => {
+    const alphabet = ['a', ' ', '\n', '`', '*', '[', ']', '(', ')', '\\', '~', '😀', '中'];
+    let seed = 20261216;
+    const rnd = () => {
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
+      return seed / 0x7fffffff;
+    };
+    for (let iter = 0; iter < 3_000; iter += 1) {
+      const len = Math.floor(rnd() * 1200);
+      let source = '';
+      for (let i = 0; i < len; i += 1) source += alphabet[Math.floor(rnd() * alphabet.length)];
+      const max = [1, 2, 3, 4, 10, 80, 260, 20_000][Math.floor(rnd() * 8)]!;
+      const out = truncateMarkdown(source, max);
+      expect(out.length).toBeLessThanOrEqual(max);
+      for (let i = 0; i < out.length; i += 1) {
+        const code = out.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = out.charCodeAt(i + 1);
+          expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+          i += 1;
+        } else {
+          expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+        }
       }
     }
   });
