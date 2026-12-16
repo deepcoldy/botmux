@@ -30,7 +30,13 @@ export function resolveFileBridgePath(
   const { sessionId, cwd, pid } = opts;
 
   if (sessionId) {
-    const bySid = spec.locate.bySessionId(sessionId, cwd, opts.nativeSessionDir, opts.adapterSessionId);
+    // Forward the optional adapter-session key only when present so the call
+    // shape stays exactly (sessionId, cwd, nativeSessionDir) for locators and
+    // callers that do not use post-rotation id mapping (strict call-shape
+    // assertions in both test engines pin this).
+    const bySid = opts.adapterSessionId !== undefined
+      ? spec.locate.bySessionId(sessionId, cwd, opts.nativeSessionDir, opts.adapterSessionId)
+      : spec.locate.bySessionId(sessionId, cwd, opts.nativeSessionDir);
     if (bySid) return bySid;
   }
   if (pid != null && Number.isInteger(pid) && pid > 0) {
