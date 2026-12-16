@@ -249,7 +249,7 @@ describe('Doubao export recovery authority', () => {
   const final = (content: string) => ({ role: 'assistant', content });
   const call = { role: 'assistant', content: 'not a final', tool_calls: [{ id: 'a', function: { name: 'Read' } }] };
   const result = { role: 'tool', tool_call_id: 'a', content: 'done' };
-  function legacy(rows: unknown[], opts: { prior?: string; before?: number; noMark?: boolean } = {}) {
+  function legacy(rows: unknown[], opts: { prior?: string; current?: string; before?: number; noMark?: boolean } = {}) {
     const r = rig();
     r.readExport.mockRejectedValue(new DoubaoExportUnsupportedError());
     commitDoubaoExportMode(r.root, r.trajectory);
@@ -258,7 +258,8 @@ describe('Doubao export recovery authority', () => {
     const before = opts.before ?? 1;
     const history = lines.slice(0, before).join('');
     writeFileSync(r.trajectory, history);
-    r.request('current', 'now', 'now', opts.noMark ? undefined : Buffer.byteLength(history));
+    const current = opts.current ?? 'now';
+    r.request('current', current, current, opts.noMark ? undefined : Buffer.byteLength(history));
     appendFileSync(r.trajectory, lines.slice(before).join(''));
     r.drain();
     return r;
@@ -271,6 +272,41 @@ describe('Doubao export recovery authority', () => {
     expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
     expect(r.settle).toHaveBeenCalledTimes(1);
     expect(doubaoExportOwnsTerminals(r.root, r.trajectory)).toBe(true);
+  });
+
+  it.each([
+    ['解释 \uFFFD', 'NEW'],
+    ['now', '原文 \uFFFD 📝'],
+  ])('recovers literal U+FFFD in a legacy exchange verbatim: %s → %s', async (current, answer) => {
+    const r = legacy([final('OLD'), user(current), final(answer)], { current });
+    await r.eligible(); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer }]);
+    expect(r.settle).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['high surrogate in request', '问\uD800', '答\uFFFD📝'],
+    ['low surrogate in request', '问\uDEAD', '答\uFFFD📝'],
+    ['unpaired surrogate in answer', '问\uFFFD', '答\uD800'],
+  ])('rejects malformed legacy JSON escapes: %s', async (_, input, answer) => {
+    const r = legacy([final('OLD'), user(input), final(answer)], { current: '问\uFFFD' });
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each(['OLD', 'NEW'])('declines invalid UTF-8 in a legacy %s answer even when JSON still parses', async text => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const bytes = readFileSync(r.trajectory);
+    const at = bytes.indexOf(text);
+    expect(at).toBeGreaterThan(0);
+    bytes[at] = 0xff;
+    writeFileSync(r.trajectory, bytes);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+    r.advance(100_000); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: '', status: 'ambiguous' }]);
   });
 
   it.each([

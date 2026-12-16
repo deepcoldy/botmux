@@ -55,9 +55,13 @@ export function legacyDoubaoReply(path: string, turn: CodexPendingTurn, frontier
   const reject = (): never => { throw new Error('ambiguous Doubao trajectory'); };
   const scan = scanJsonlFromOffset(path, 0, {
     expectedStat: before.trajectory, endOffset: before.trajectory.size,
+    strictUtf8: true,
     onLine(line, start) {
-      if (index >= queries.length || line.includes('\uFFFD')) reject();
+      if (index >= queries.length) reject();
       const row = JSON.parse(line);
+      // JSON escapes can introduce lone surrogates even in valid UTF-8.
+      // Hashing or forwarding them as UTF-8 would silently substitute U+FFFD.
+      if (typeof row.content === 'string' && /[\uD800-\uDFFF]/u.test(row.content)) reject();
       if (row.role === 'user') {
         // Require all prior turns to have closed before this exact submit,
         // and never recover a pair already present when the mark was armed.
