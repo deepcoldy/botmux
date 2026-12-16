@@ -244,15 +244,24 @@ export interface OverloadState {
   lastEnteredAlertAt: number;
   /** The preceding healthy sample satisfied both memory entry conditions. */
   memoryPressurePending?: boolean;
+  /**
+   * The `enterMemUsedFrac` under which {@link memoryPressurePending} was armed.
+   * Thresholds are re-read every tick and can change live (Dashboard/env), so a
+   * pending confirmation must not be stitched across two different thresholds:
+   * a raised enter line would otherwise let one sample under the old line count
+   * as the first of two samples under the new line.
+   */
+  pendingEnterMemFrac?: number;
   /** A single missed read after valid PSI should not flip to usage-only alerting. */
   hadMemoryPsi?: boolean;
   /**
    * Whether the current overloaded episode's entered edge actually produced an
-   * alert action. A rate-suppressed re-entry is silent, so its recovery must
-   * stay silent too: otherwise a bursty host emits one "recovered" DM per burst
-   * while the matching "entered" DM was suppressed (recovery is never
-   * rate-limited). Absent on states built before this field existed ⇒ treat as
-   * announced to preserve the always-announce-recovery contract.
+   * alert action. A rate-suppressed re-entry starts silent; while it persists
+   * past the re-alert window the machine re-emits an entered alert (cross-window
+   * renotify) and flips this to true. Its recovery is announced only when the
+   * episode was announced, so a burst of short suppressed cycles cannot emit one
+   * "recovered" DM per burst. Absent on states built before this field existed ⇒
+   * treat as announced to preserve the always-announce-recovery contract.
    */
   enterAnnounced?: boolean;
 }
@@ -285,6 +294,13 @@ function memUsedFrac(reading: HostReading): number {
   if (reading.memTotalBytes <= 0) return 0;
   const used = reading.memTotalBytes - (reading.memAvailableBytes ?? reading.memFreeBytes);
   return Math.max(0, Math.min(1, used / reading.memTotalBytes));
+}
+
+/** Current PSI pressure whether either stall metric clears the enter bar. */
+function psiPressureHigh(reading: HostReading): boolean {
+  const psi = reading.memoryPsi;
+  return psi !== undefined
+    && (psi.someAvg60 >= MEMORY_PSI_ENTER.someAvg60 || psi.fullAvg60 >= MEMORY_PSI_ENTER.fullAvg60);
 }
 
 function swapUsedFrac(reading: HostReading): number | undefined {
@@ -349,9 +365,12 @@ function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertA
  *
  * Transitions:
  *  - healthy → overloaded: any enter reason trips. Emit `entered` UNLESS a prior
- *    entered-alert fired within `minReAlertMs` (then flip state silently).
+ *    entered-alert fired within `minReAlertMs` (then flip state silently and
+ *    mark the episode unannounced). A silent episode that stays overloaded past
+ *    the window gets one cross-window `entered` renotify.
  *  - overloaded → healthy: only once `fullyRecovered` (all dims under exit bar).
- *    Always emit `recovered`.
+ *    Emit `recovered` only when the episode was announced; a short suppressed
+ *    cycle that never crossed the window clears silently (paired edges).
  *  - no change: no action.
  */
 export function evaluateOverload(
@@ -363,18 +382,34 @@ export function evaluateOverload(
   if (!prev.overloaded) {
     const psi = reading.memoryPsi;
     const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
-    const pressureHigh = memoryHigh && psi !== undefined
-      && (psi.someAvg60 >= MEMORY_PSI_ENTER.someAvg60 || psi.fullAvg60 >= MEMORY_PSI_ENTER.fullAvg60);
+    const pressureHigh = memoryHigh && psi !== undefined && psiPressureHigh(reading);
     // Confirm sustained stalls across two watcher ticks. Without PSI, keep the
-    // usage-only behavior used on other platforms and older kernels.
+    // usage-only behavior used on other platforms and older kernels. A pending
+    // armed under a different live enter threshold is invalidated so the two
+    // samples can't be stitched across a threshold change.
+    const pendingMatchesThreshold = prev.memoryPressurePending === true
+      && prev.pendingEnterMemFrac === thresholds.enterMemUsedFrac;
     const memoryOverloaded = psi === undefined
       ? memoryHigh && !prev.hadMemoryPsi
-      : pressureHigh && prev.memoryPressurePending === true;
+      : pressureHigh && pendingMatchesThreshold;
     const reasons = enterReasons(reading, thresholds, memoryOverloaded);
     if (reasons.length === 0) {
       const hadMemoryPsi = psi !== undefined;
-      if (pressureHigh === !!prev.memoryPressurePending && hadMemoryPsi === !!prev.hadMemoryPsi) return { nextState: prev };
-      return { nextState: { ...prev, memoryPressurePending: pressureHigh, hadMemoryPsi } };
+      const pending = pressureHigh;
+      const pendingFrac = pressureHigh ? thresholds.enterMemUsedFrac : undefined;
+      if (pending === !!prev.memoryPressurePending
+        && pendingFrac === prev.pendingEnterMemFrac
+        && hadMemoryPsi === !!prev.hadMemoryPsi) {
+        return { nextState: prev };
+      }
+      return {
+        nextState: {
+          ...prev,
+          memoryPressurePending: pending,
+          pendingEnterMemFrac: pendingFrac,
+          hadMemoryPsi,
+        },
+      };
     }
     // healthy → overloaded edge.
     const suppressed = now - prev.lastEnteredAlertAt < thresholds.minReAlertMs && prev.lastEnteredAlertAt > 0;
@@ -392,7 +427,27 @@ export function evaluateOverload(
   }
 
   // Currently overloaded: stay until fully recovered.
-  if (!fullyRecovered(reading, thresholds)) return { nextState: prev };
+  if (!fullyRecovered(reading, thresholds)) {
+    // A suppressed (silent) re-entry whose episode persists past the re-alert
+    // window gets exactly one fresh "entered" alert, so a long episode is never
+    // invisible just because its first enter was rate-limited. The anchor is the
+    // last ANNOUNCED enter (preserved across suppression), matching the window
+    // used on the enter edge. After renotify enterAnnounced flips true, so this
+    // fires at most once per continuous episode.
+    if (prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
+      && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs) {
+      const psi = reading.memoryPsi;
+      const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
+      const memoryPressureNow = psi === undefined ? memoryHigh : memoryHigh && psiPressureHigh(reading);
+      const reasons = enterReasons(reading, thresholds, memoryPressureNow);
+      const nextState: OverloadState = { ...prev, enterAnnounced: true, lastEnteredAlertAt: now };
+      return {
+        nextState,
+        action: { kind: 'entered', reasons, reading, metrics: metricsFor(reading, thresholds) },
+      };
+    }
+    return { nextState: prev };
+  }
   // An enter that was rate-suppressed never notified the owner; pairing the
   // recovery edge with the enter edge keeps a bursty host from sending a
   // "recovered" DM for every suppressed re-entry within the re-alert window.

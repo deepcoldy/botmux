@@ -158,6 +158,58 @@ describe('evaluateOverload — min re-alert window', () => {
     expect(step(healthy({ load15: 20 }), 16 * 60_000)).toBe('entered');
     expect(step(healthy({ load15: 5 }), 17 * 60_000)).toBe('recovered');
   });
+
+  it('re-alerts once when a suppressed episode persists past the window and pairs its recovery', () => {
+    // Kimi R2 P2-1: entered@0, recovered@1, suppressed re-enter@5, then the
+    // episode stays overloaded until minute 121. The silent episode must get a
+    // cross-window entered renotify (at the first tick >= 15min after the last
+    // ANNOUNCED enter) and a matching recovered; it must not stay invisible.
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    let state = INITIAL_OVERLOAD_STATE;
+    const kinds: Array<string | undefined> = [];
+    const step = (load15: number, min: number) => {
+      const r = evaluateOverload(state, healthy({ load15 }), t, 1_000 + min * 60_000);
+      state = r.nextState;
+      kinds.push(r.action?.kind);
+    };
+    step(20, 0); // entered
+    step(5, 1); // recovered
+    step(20, 4); // arm
+    step(20, 5); // suppressed re-enter (within window)
+    expect(state.overloaded).toBe(true);
+    expect(state.enterAnnounced).toBe(false);
+    // Hold high across the window; the renotify fires on the first tick past it.
+    for (let min = 6; min <= 15; min += 1) step(20, min);
+    expect(kinds).toContain('entered');
+    const renotifyIndex = kinds.lastIndexOf('entered');
+    expect(renotifyIndex).toBeGreaterThan(1); // not the first entered
+    expect(state.enterAnnounced).toBe(true);
+    // Exactly one renotify while continuously overloaded.
+    const enteredCount = kinds.filter(k => k === 'entered').length;
+    for (let min = 16; min <= 120; min += 1) step(20, min);
+    expect(kinds.filter(k => k === 'entered').length).toBe(enteredCount);
+    step(5, 121); // recovery paired with the renotify
+    expect(kinds[kinds.length - 1]).toBe('recovered');
+    // The recovery must come after the renotify.
+    expect(kinds.lastIndexOf('recovered')).toBeGreaterThan(renotifyIndex);
+  });
+
+  it('does not renotify a short suppressed episode that recovers inside the window', () => {
+    // The burst-spam guard: a suppressed re-entry that clears before the window
+    // stays silent on both edges (no renotify, no recovery DM).
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    let state = INITIAL_OVERLOAD_STATE;
+    const step = (reading: HostReading, now: number) => {
+      const r = evaluateOverload(state, reading, t, now);
+      state = r.nextState;
+      return r.action?.kind;
+    };
+    step(healthy({ load15: 20 }), 1_000); // entered
+    step(healthy({ load15: 5 }), 2_000); // recovered
+    step(healthy({ load15: 20 }), 4 * 60_000); // arm
+    expect(step(healthy({ load15: 20 }), 5 * 60_000)).toBeUndefined(); // suppressed enter
+    expect(step(healthy({ load15: 5 }), 6 * 60_000)).toBeUndefined(); // silent recovery
+  });
 });
 
 describe('evaluateOverload — edge cases', () => {

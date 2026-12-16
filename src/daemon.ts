@@ -45327,7 +45327,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         })();
       } catch (err) {
         if (overloadState.memoryPressurePending) {
-          overloadState = { ...overloadState, memoryPressurePending: false };
+          overloadState = { ...overloadState, memoryPressurePending: false, pendingEnterMemFrac: undefined };
         }
         logger.warn(`[overload] sample failed: ${err instanceof Error ? err.message : String(err)}`);
       }

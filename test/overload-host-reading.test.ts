@@ -192,6 +192,39 @@ describe('Linux memory PSI alert', () => {
     expect(JSON.stringify(card.elements[0])).toContain('7.25%');
   });
 
+  it('ignores a pending confirmation armed under a different live memory threshold', () => {
+    // Kimi R2 P2-2: thresholds are re-read every tick. A pending armed at 92%
+    // must not be confirmable by a single sample after the enter line is raised
+    // to 99%; the two-sample sequence restarts under the new threshold.
+    const total = 16 * 1024 ** 3;
+    const readingAt = (frac: number) => ({
+      load15: 1,
+      memTotalBytes: total,
+      memFreeBytes: total * (1 - frac),
+      memAvailableBytes: total * (1 - frac),
+      memoryPsi: { someAvg60: 7, fullAvg60: 1.5 },
+    });
+    const t92 = { ...thresholds, enterMemUsedFrac: 0.92 };
+    const t99 = { ...thresholds, enterMemUsedFrac: 0.99 };
+
+    let state = INITIAL_OVERLOAD_STATE;
+    let r = evaluateOverload(state, readingAt(0.93), t92, 1_000);
+    state = r.nextState;
+    expect(r.action).toBeUndefined();
+    expect(state.memoryPressurePending).toBe(true);
+    expect(state.pendingEnterMemFrac).toBe(0.92);
+
+    // Threshold raised live; the 99% sample must re-arm, not confirm.
+    r = evaluateOverload(state, readingAt(0.99), t99, 31_000);
+    state = r.nextState;
+    expect(r.action).toBeUndefined();
+    expect(state.pendingEnterMemFrac).toBe(0.99);
+
+    // A second sample under the new threshold confirms.
+    r = evaluateOverload(state, readingAt(0.99), t99, 61_000);
+    expect(r.action?.reasons).toEqual(['memory']);
+  });
+
   it('continues to alert immediately on high load while a PSI sample is pending', () => {
     const reading = { ...sample(7, 1.5), load15: 100 };
     const result = evaluateOverload(INITIAL_OVERLOAD_STATE, reading, thresholds, 1_000);
