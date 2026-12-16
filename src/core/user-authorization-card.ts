@@ -150,9 +150,12 @@ interface CardRecord {
   error?: string;
   timer?: ReturnType<typeof setTimeout>;
   polling?: boolean;
+  disposed?: boolean;
 }
 
 const cards = new Map<string, CardRecord>();
+const activeRecords = new Set<CardRecord>();
+let resetGeneration = 0;
 
 function cardJson(record: CardRecord): string {
   return JSON.stringify(buildUserAuthorizationCard({
@@ -164,9 +167,10 @@ function cardJson(record: CardRecord): string {
 }
 
 async function patchRecord(record: CardRecord): Promise<void> {
-  if (!record.messageId) return;
+  if (record.disposed || !record.messageId) return;
   if (record.delivery === 'ephemeral' && record.chatId) {
     await deleteEphemeralCard(record.appId, record.messageId);
+    if (record.disposed) return;
     record.messageId = await sendEphemeralCard(record.appId, record.chatId, record.openId, cardJson(record));
   } else if (record.delivery === 'dm' || record.delivery === 'inline') {
     await updateMessage(record.appId, record.messageId, cardJson(record));
@@ -188,10 +192,11 @@ function terminalFor(result: Extract<UserAuthorizationPollResult, { status: 'fai
 }
 
 async function settle(record: CardRecord, terminal: Terminal, patch = true): Promise<void> {
-  if (record.terminal) return;
+  if (record.disposed || record.terminal) return;
   record.terminal = terminal;
   record.error = undefined;
   stop(record);
+  activeRecords.delete(record);
   if (!patch) return;
   try { await patchRecord(record); }
   catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
@@ -199,20 +204,23 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
 
 function schedule(record: CardRecord): void {
   stop(record);
-  if (record.terminal || record.delivery === 'platform_dm') return;
+  if (record.disposed || record.terminal || record.delivery === 'platform_dm') return;
+  activeRecords.add(record);
   const tick = async () => {
     const state = record.authorization.state;
-    if (record.terminal || (state && cards.get(state) !== record)) return;
+    if (record.disposed || record.terminal || !activeRecords.has(record) || (state && cards.get(state) !== record)) return;
+    const authorization = record.authorization;
     try {
-      const authorization = record.authorization;
       const result = await authorization.poll();
-      // A 20029 rebind stops timers but cannot cancel an await already in
-      // flight. Its late result must neither retire nor reschedule this card.
-      if (record.authorization !== authorization) return;
+      // A 20029 rebind or reset stops timers but cannot cancel an await already
+      // in flight. Its late result must neither retire nor reschedule this card.
+      if (record.disposed || !activeRecords.has(record) || record.authorization !== authorization) return;
       if (result.status === 'ready') await settle(record, { kind: 'success' });
       else if (result.status === 'failed') await settle(record, terminalFor(result));
     } catch { /* the next tick retries transient local reads */ }
-    if (!record.terminal) record.timer = setTimeout(tick, 1_000).unref();
+    if (!record.disposed && !record.terminal && activeRecords.has(record) && record.authorization === authorization) {
+      record.timer = setTimeout(tick, 1_000).unref();
+    }
   };
   record.timer = setTimeout(tick, 1_000).unref();
 }
@@ -237,6 +245,7 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
   delivery: AuthLinkDelivery;
   messageId?: string;
 }> {
+  const generation = resetGeneration;
   const record: CardRecord = {
     appId: input.appId, botName: input.botName, openId: input.openId, ...(input.locale ? { locale: input.locale } : {}),
     ...(input.notice ? { notice: input.notice } : {}),
@@ -284,6 +293,10 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
   }
   record.delivery = delivery;
   if ((delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral') && record.messageId) {
+    if (generation !== resetGeneration) {
+      record.disposed = true;
+      return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
+    }
     if (input.authorization.state) cards.set(input.authorization.state, record);
     schedule(record);
   }
@@ -311,6 +324,7 @@ function owns(record: CardRecord | undefined, appId: string, openId: string | un
 }
 
 function rebind(record: CardRecord, authorization: UserAuthorizationRequest, rebindSessionRequest = true): void {
+  if (record.disposed) return;
   const previous = record.authorization.state;
   stop(record);
   if (previous && rebindSessionRequest) sessionAuthRequests.rebindAuthorizationState(previous, authorization);
@@ -327,6 +341,7 @@ function restartRecord(record: CardRecord): Promise<UserAuthorizationRequest> {
   const previous = record.authorization;
   const pending = (async () => {
     const replacement = await record.restart!(previous, record.delivery);
+    if (record.disposed) throw new Error('authorization card disposed');
     if (!replacement.state) throw new Error('authorization request has no state');
     if (record.authorization !== previous) throw new Error('authorization generation changed');
     // IPC restart installs a fresh tracker itself: the previous request may
@@ -395,6 +410,15 @@ export async function handleUserAuthorizationCardAction(data: CardActionData, la
 
 /** Test isolation only: stop every card watcher and discard message bindings. */
 export function __testOnly_resetUserAuthorizationCards(): void {
-  for (const record of cards.values()) stop(record);
+  resetGeneration += 1;
+  for (const record of activeRecords) {
+    record.disposed = true;
+    stop(record);
+  }
+  activeRecords.clear();
+  for (const record of cards.values()) {
+    record.disposed = true;
+    stop(record);
+  }
   cards.clear();
 }

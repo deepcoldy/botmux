@@ -295,4 +295,88 @@ describe('user authorization Card 2.0', () => {
     expect(deleteEphemeralCard).toHaveBeenCalledWith(APP, 'om_ephemeral_1');
     expect(sendEphemeralCard).toHaveBeenLastCalledWith(APP, 'oc_group', USER, expect.stringContaining('✅ 授权已完成'));
   });
+
+  it('stops stateless device-flow card watchers on reset instead of leaking polls into later tests', async () => {
+    vi.useFakeTimers();
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'target-app-grant' }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    });
+
+    __testOnly_resetUserAuthorizationCards();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('ignores an in-flight poll that resolves after reset without patching or rescheduling', async () => {
+    vi.useFakeTimers();
+    let finishPoll!: (result: { status: 'pending' } | { status: 'ready'; token: string }) => void;
+    const poll = vi.fn(() => new Promise<{ status: 'pending' } | { status: 'ready'; token: string }>(resolve => {
+      finishPoll = resolve;
+    }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=inflight',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(poll).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishPoll({ status: 'pending' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).toHaveBeenCalledOnce();
+    expect(updateMessage).not.toHaveBeenCalled();
+
+    let finishReady!: (result: { status: 'ready'; token: string }) => void;
+    const readyPoll = vi.fn(() => new Promise<{ status: 'ready'; token: string }>(resolve => {
+      finishReady = resolve;
+    }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=inflight-ready',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll: readyPoll,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(readyPoll).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishReady({ status: 'ready', token: 'late-token' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not arm a watcher when delivery finishes after reset', async () => {
+    vi.useFakeTimers();
+    let finishReply!: (messageId: string) => void;
+    const replyCard = vi.fn(() => new Promise<string>(resolve => { finishReply = resolve; }));
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'late-delivery-token' }));
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
+      authorization: {
+        authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=late-delivery',
+        expiresIn: 600,
+        scopes: ['offline_access', 'im:chat:read'],
+        flow: 'device_code',
+        poll,
+      },
+      replyText: vi.fn(async () => 'om_text'),
+      replyCard,
+    });
+
+    __testOnly_resetUserAuthorizationCards();
+    finishReply('om_card');
+    await pending;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
 });
