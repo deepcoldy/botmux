@@ -92,9 +92,12 @@ describe('dispatch completion protocol as hidden turn context', () => {
 
   it('waits for the binding when the Lark event overtakes the send response', async () => {
     let releaseSend!: (id: string) => void;
-    const sending = deliver(() => new Promise<string>(resolve => { releaseSend = resolve; }));
-    // The pending record is written before the post starts.
-    await new Promise(resolve => setTimeout(resolve, 50));
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const sending = deliver(() => new Promise<string>(resolve => { releaseSend = resolve; started(); }));
+    // The pending record is written before the post starts; wait for that
+    // barrier instead of a fixed delay so releaseSend is always assigned.
+    await ready;
     const receiving = inbound({ waitMs: 2000 });
     setTimeout(() => releaseSend('om_kickoff'), 100);
     await sending;
@@ -383,11 +386,17 @@ describe('bound dispatch kickoff as proof of a dispatch topic', () => {
   it('does not count a pending (never posted) kickoff', async () => {
     await expect(deliver(async () => { throw new Error('reply failed'); })).rejects.toThrow();
     let release!: (id: string) => void;
-    const sending = deliver(() => new Promise<string>(resolve => { release = resolve; }));
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(proof()).toBe(false);
-    release('om_kickoff');
-    await sending;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const sending = deliver(() => new Promise<string>(resolve => { release = resolve; started(); }));
+    // The pending record must exist before checking that it is not bound.
+    await ready;
+    try {
+      expect(proof()).toBe(false);
+    } finally {
+      release('om_kickoff');
+      await sending;
+    }
     expect(proof()).toBe(true);
   });
 });

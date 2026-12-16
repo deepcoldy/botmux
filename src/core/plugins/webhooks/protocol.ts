@@ -161,6 +161,7 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
   commands?: { endpoint: string };
   imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string } };
   substituteIntent?: { endpoint: string };
+  observations?: { endpoint?: string };
 }): string[] {
   const endpoints: string[] = [...PLUGIN_RESERVED_HOST_CALLBACK_PREFIXES];
   if (contributions?.cardActions) endpoints.push(contributions.cardActions.endpoint);
@@ -176,6 +177,15 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
     }
   }
   if (contributions?.substituteIntent) endpoints.push(contributions.substituteIntent.endpoint);
+  if (contributions?.observations) {
+    const obsEndpoint = contributions.observations.endpoint;
+    if (typeof obsEndpoint !== 'string' || !obsEndpoint) {
+      // Fail closed if a tampered registry drops or corrupts the endpoint.
+      endpoints.push('/');
+    } else {
+      endpoints.push(obsEndpoint);
+    }
+  }
   return endpoints;
 }
 

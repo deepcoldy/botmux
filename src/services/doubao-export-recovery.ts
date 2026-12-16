@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { doubaoExportAnswer, doubaoExportFrontier, type DoubaoExportFrontier } from './doubao-transcript.js';
 import { DOUBAO_EXPORT_MAX_ROW_BYTES, parseDoubaoExportFile } from './doubao-export-json.js';
+import { legacyDoubaoReply, legacyReplySnapshot } from './doubao-legacy-reply.js';
 import type { CodexPendingTurn } from './codex-bridge-queue.js';
 
 // A terminal-less log cannot disambiguate a late final from the next turn's
-// final. Once export owns a native log, keep it as its only terminal source,
-// including after reattach. This is NOT a delivered marker: publication still
+// final. Keep the incremental drainer barred, including after reattach. Only
+// the recovery path can prove ownership. This is NOT a delivered marker: publication still
 // uses the existing queue, output journal and daemon delivery deduper.
 function modePath(dataDir: string, path: string): string {
   return join(dataDir, 'doubao-export', createHash('sha256').update(path).digest('hex'));
@@ -24,6 +25,10 @@ export function commitDoubaoExportMode(dataDir: string, path: string): void {
   const marker = modePath(dataDir, path);
   mkdirSync(join(dataDir, 'doubao-export'), { recursive: true });
   atomicWriteFileSync(marker, 'export-only\n', { mode: 0o600, durable: true, followTargetSymlink: false });
+}
+
+export class DoubaoExportUnsupportedError extends Error {
+  constructor() { super('doubao_export_unsupported'); }
 }
 
 export function exportDoubaoSession(bin: string, sessionId: string, options: {
@@ -40,6 +45,7 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
     let outputMonitor: ReturnType<typeof setInterval> | undefined;
     let settled = false;
     let stderrBytes = 0;
+    const diagnostic: Buffer[] = [];
     let outputLimit = 0;
     const cleanup = () => {
       if (directory) { try { rmSync(directory, { recursive: true, force: true }); } catch { } }
@@ -94,11 +100,23 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
       child.stderr?.on('data', (chunk: Buffer) => {
         if (settled) return;
         stderrBytes += chunk.length;
+        if (stderrBytes <= 1024) diagnostic.push(chunk);
         if (stderrBytes > 4 * 1024 * 1024) abort();
       });
       child.once('error', abort);
       child.once('close', (code, signal) => {
         if (settled) return;
+        // 2.31.4 exits 2 with this diagnostic for an unknown option. A
+        // timeout, an ordinary export failure or broken JSON proves nothing.
+        if (code === 2 && !signal && !child?.killed && stderrBytes <= 1024) {
+          const reason = Buffer.concat(diagnostic).toString('utf8').trim();
+          if (reason === 'invalid_arguments: 未知命令或选项，请运行 `doubao --help` 查看用法'
+            || /^(?:Error: )?unknown flag: --export$/i.test(reason)) {
+            try {
+              if (statSync(outputPath!).size === 0) { finish(new DoubaoExportUnsupportedError()); return; }
+            } catch { /* Fall through to the ordinary failure. */ }
+          }
+        }
         if (code !== 0 || signal || child?.killed) { finish(new Error('doubao_export_unavailable')); return; }
         try {
           if (stderrBytes > 4 * 1024 * 1024 || statSync(outputPath!).size > outputLimit) {
@@ -124,6 +142,8 @@ export function exportDoubaoSession(bin: string, sessionId: string, options: {
 }
 
 export interface DoubaoRecoveryView {
+  /** Only set for a transcript already skipping raw terminal records. */
+  exportOnlyOffset?: number;
   path: string;
   sessionId: string;
   generation: string;
@@ -147,7 +167,7 @@ export class DoubaoExportRecovery {
     view: () => DoubaoRecoveryView | undefined;
     readExport: (sessionId: string, frontier: DoubaoExportFrontier) => Promise<unknown>;
     commitMode: (path: string) => void;
-    settle: (turn: CodexPendingTurn, answer: string | undefined) => void;
+    settle: (turn: CodexPendingTurn, answer: string | undefined, source?: 'trajectory') => void;
     /** Route an ordinary turn's deadline through the existing notice/terminal
      * settlement. False means its exact target is no longer currently eligible;
      * keep the wait so a transient revalidation mismatch cannot drop ownership. */
@@ -189,12 +209,26 @@ export class DoubaoExportRecovery {
       this.flight = true;
       wait.retryAt = now + 5_000;
       try {
-        const exported = await this.hooks.readExport(view.sessionId, frontier);
+        const before = view.exportOnlyOffset !== undefined && view.turns.length === 1
+          ? legacyReplySnapshot(view.path, view.exportOnlyOffset) : undefined;
+        const exported = await this.hooks.readExport(view.sessionId, frontier).catch(error => {
+          if (error instanceof DoubaoExportUnsupportedError) return error;
+          throw error;
+        });
         const current = this.hooks.view();
         if (!current?.idle || current.path !== view.path || current.sessionId !== view.sessionId
           || current.generation !== view.generation || current.quietKey !== view.quietKey
           || !current.turns.includes(turn) || turn.finalText !== undefined
           || turn.isLocal && current.syncLocalTurns !== true) continue;
+        if (exported instanceof DoubaoExportUnsupportedError) {
+          if (!before || current.turns.length !== 1 || current.exportOnlyOffset !== view.exportOnlyOffset
+            || this.waits.get(turn) !== wait) continue;
+          const answer = legacyDoubaoReply(view.path, turn, frontier, before);
+          if (answer === undefined) continue;
+          this.hooks.settle(turn, answer, 'trajectory');
+          this.waits.delete(turn);
+          continue;
+        }
         const rechecked = doubaoExportFrontier(current.path, turn);
         if (!rechecked || rechecked.assignmentHash !== frontier.assignmentHash || rechecked.index !== frontier.index) continue;
         const answer = doubaoExportAnswer(frontier, exported);
