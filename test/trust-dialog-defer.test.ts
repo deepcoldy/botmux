@@ -46,6 +46,7 @@ let trustHandledValue = false;
 let restrictedGateHandledValue = false;
 let restrictedArmedValue = false;
 let authoritativeScreen = RESTRICTED_GATE;
+let mutationAuthoritative = true;
 let invalidateEvidence: ReturnType<typeof vi.fn>;
 
 function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): void {
@@ -69,6 +70,9 @@ function installGlobals(backend: unknown, workflow = false, cliId = 'codex'): vo
   g.codexRestrictedGateOptionPresent = codexRestrictedGateOptionPresent;
   g.codexRestrictedGateReadyToConfirm = codexRestrictedGateReadyToConfirm;
   g.isCodexFamilyCliId = isCodexFamilyCliId;
+  // Evidence-authority gates the production timer consults before sending.
+  g.backendScreenEvidenceIsAuthoritativeForMutation = () => mutationAuthoritative;
+  g.isRemoteBackendType = (type: string | undefined) => type === 'remote-runner';
   // The deferred Enter re-captures the authoritative viewport; tests drive it.
   g.captureBackendScreen = () => authoritativeScreen;
   g.isWorkflowWorker = () => workflow;
@@ -120,6 +124,7 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     restrictedGateHandledValue = false;
     restrictedArmedValue = false;
     authoritativeScreen = RESTRICTED_GATE;
+    mutationAuthoritative = true;
   });
 
   afterEach(() => {
@@ -323,6 +328,77 @@ describe('trust dialog Enter deferral (Codex 0.149 key-handler race)', () => {
     vi.advanceTimersByTime(1_000);
     expect(first).not.toHaveBeenCalled();
     expect(second).not.toHaveBeenCalled();
+  });
+
+  it('keeps a stale generation timer from clearing the new generation pending or double-confirming', () => {
+    // Kimi R2 overlap: gen0 arms; respawn to gen1 (teardown clears pending, gen
+    // bumps, backend swaps) which arms again; the gen0 timer fires first and
+    // must not clear gen1's pending, so a repeated chunk cannot arm a 2nd Enter.
+    const oldSend = vi.fn();
+    const newSend = vi.fn();
+    installGlobals({ sendSpecialKeys: oldSend });
+    const handler = extractTrustHandler();
+
+    handler(RESTRICTED_GATE); // gen0 arm, timer due at 400
+    expect(restrictedArmedValue).toBe(true);
+
+    vi.advanceTimersByTime(40); // respawn at ~40ms
+    (globalThis as Record<string, unknown>).restrictedGateConfirmPending = false; // teardown reset
+    (globalThis as Record<string, unknown>).cliSpawnGeneration = 1;
+    (globalThis as Record<string, unknown>).backend = { sendSpecialKeys: newSend };
+
+    handler(RESTRICTED_GATE); // gen1 arm, timer due at 440
+    expect(restrictedArmedValue).toBe(true);
+
+    vi.advanceTimersByTime(360); // t=400: gen0 timer fires
+    expect(restrictedArmedValue, 'stale timer must not clear the new gen pending').toBe(true);
+    expect(newSend).not.toHaveBeenCalled();
+
+    handler(RESTRICTED_GATE); // repeated gen1 chunk while pending
+    vi.advanceTimersByTime(40); // t=440: gen1 timer fires
+    expect(newSend).toHaveBeenCalledTimes(1);
+    expect(newSend).toHaveBeenCalledWith('Enter');
+
+    vi.advanceTimersByTime(2_000);
+    expect(newSend).toHaveBeenCalledTimes(1);
+    expect(oldSend).not.toHaveBeenCalled();
+  });
+
+  it('does not send Enter from a non-authoritative ZMX historical snapshot', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    mutationAuthoritative = false;
+    // The historical viewport contains the old gate even though the live screen
+    // is already the composer; the authority gate must refuse to act on it.
+    authoritativeScreen = `${RESTRICTED_GATE}\n› Ask Codex to do anything`;
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('does not send Enter for a remote backend without a local authoritative viewport', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    (globalThis as Record<string, unknown>).lastInitConfig = { cliId: 'codex', backendType: 'remote-runner' };
+    const handler = extractTrustHandler();
+    handler(RESTRICTED_GATE);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('confirms a wrapped (80-column) authoritative gate', () => {
+    const sendSpecialKeys = vi.fn();
+    installGlobals({ sendSpecialKeys });
+    const wrapped = readFileSync(
+      join(process.cwd(), 'test/fixtures/startup-blockers/codex-0.177-folder-access-restricted-w80.txt'),
+      'utf8',
+    );
+    authoritativeScreen = wrapped;
+    const handler = extractTrustHandler();
+    handler(wrapped);
+    vi.advanceTimersByTime(400);
+    expect(sendSpecialKeys).toHaveBeenCalledTimes(1);
   });
 
   it('can re-arm after a failed recheck and then confirm a later real gate', () => {

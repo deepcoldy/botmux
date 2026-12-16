@@ -46,6 +46,15 @@ function dialogLine(text: string): RegExp {
   return new RegExp(String.raw`^[ \t│┃]*(?:[❯›●○◉][ \t]*)?(?:\d+[.)][ \t]*)?` + text, 'm');
 }
 
+/**
+ * The "Opening will not change saved trust." assurance line. Word gaps are
+ * `\s+` (not single spaces) because narrow terminals wrap the sentence:
+ * measured on codex 0.177.4 at 80 columns the break is before "trust.", at
+ * 40 columns after "Opening". A literal-space match silently failed both the
+ * send-authorisation and the blocker card on common narrow viewports.
+ */
+const CODEX_RESTRICTED_TRUST_ASSURANCE = /Opening\s+will\s+not\s+change\s+saved\s+trust\./;
+
 const RULES: readonly StartupBlockerRule[] = [
   {
     // Grok Build ≥1.0.64 (captured on 1.0.67 / 1.0.70):
@@ -101,7 +110,7 @@ const RULES: readonly StartupBlockerRule[] = [
     all: [
       /^[ \t]*Folder access[ \t]*$/m,
       dialogLine(String.raw`Open restricted`),
-      /Opening will not change saved trust\./,
+      CODEX_RESTRICTED_TRUST_ASSURANCE,
     ],
   },
   {
@@ -291,7 +300,7 @@ export function codexRestrictedGateReadyToConfirm(rawScreen: string): boolean {
   if (!screen) return false;
   return /^[ \t]*Folder access[ \t]*$/m.test(screen)
     && CODEX_RESTRICTED_DEFAULT_ROW.test(screen)
-    && /Opening will not change saved trust\./.test(screen);
+    && CODEX_RESTRICTED_TRUST_ASSURANCE.test(screen);
 }
 
 /** Identity of a blocker for "notify once" bookkeeping. */

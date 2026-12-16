@@ -182,4 +182,17 @@ describe('isCodexRestrictedFolderGateScreen', () => {
       'Opening will not change saved trust.',
     ].join('\n'))).toBe(false);
   });
+
+  it.each([80, 40])('authorises and classifies the gate when the assurance wraps at %i columns', width => {
+    const screen = fixture(`codex-0.177-folder-access-restricted-w${width}.txt`);
+    // Real codex 0.177.4 captures at narrow widths wrap the assurance sentence
+    // ("…saved / trust." at 80, "Opening / will not…" at 40). A literal-space
+    // match missed both the key authorisation and the blocker card.
+    expect(screen).toMatch(/Opening\s+will\s+not\s+change\s+saved\s+trust\./);
+    expect(codexRestrictedGateReadyToConfirm(screen)).toBe(true);
+    expect(detectCliStartupBlocker(screen)).toEqual({
+      kind: 'folder_restricted',
+      rule: 'codex-folder-access-restricted',
+    });
+  });
 });

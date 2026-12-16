@@ -34843,9 +34843,20 @@ function handleVisibleStartupInteraction(data: string): boolean {
     // Same short delay as the trust dialog: the TUI key handler is not ready in
     // the instant the frame first renders (upstream openai/codex#39487).
     setTimeout(() => {
-      restrictedGateConfirmPending = false;
+      // A stale timer (respawn / backend replacement) must return BEFORE
+      // clearing the shared pending flag: it may belong to the older generation
+      // while a newer one has already armed, and clearing here would let a
+      // repeated chunk arm a second Enter. Only the current owner clears it.
       if (backend !== restrictedBackendAtSchedule || cliSpawnGeneration !== restrictedGenerationAtSchedule) return;
       if (!backend) return;
+      if (restrictedFolderGateHandled) return;
+      restrictedGateConfirmPending = false;
+      // Never authorize a key from non-authoritative screen evidence: ZMX
+      // captureViewport can return a historical snapshot that still contains
+      // the old gate after the human moved on, and remote backends have no
+      // local authoritative viewport. Same evidence gate as probeStartupBlocker.
+      if (lastInitConfig?.backendType && isRemoteBackendType(lastInitConfig.backendType)) return;
+      if (!backendScreenEvidenceIsAuthoritativeForMutation()) return;
       let currentScreen = '';
       try {
         currentScreen = captureBackendScreen(backend);
