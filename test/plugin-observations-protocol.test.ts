@@ -505,6 +505,14 @@ describe('plugin observations protocol & host security boundaries', () => {
       // Multiple URLs in one fragment: a later capability link must be found.
       'see https://example.com/docs,http://192.168.1.5:3456/?token=WRITE_SECRET',
       'first http://example.com/a then http://[fe80::1]:9/?%74oken=Z',
+      // Public hosts with non-root paths are also accepted by worker/Dashboard auth
+      // (worker binds 0.0.0.0; WEB_EXTERNAL_HOST allows public IP/DNS; neither
+      // server restricts pathname).
+      'http://203.0.113.10:3456/health?token=WRITE_SECRET',
+      'http://terminal.example.com:3456/health?token=WRITE_SECRET',
+      'http://[2001:db8::1]:3456/health?token=WRITE_SECRET',
+      'http://dashboard.example.com:9768/workbench?t=DASHBOARD_SECRET',
+      'http://dashboard.example.com:9768/workbench?%74=DASHBOARD_SECRET',
       // Dashboard admin token `?t=` (buildDashboardUrl emits root; auth is path-independent).
       'http://192.168.1.5:9768/?t=DASHBOARD_SECRET',
       'http://127.0.0.1:9768/?t=DASHBOARD_SECRET',
@@ -515,6 +523,10 @@ describe('plugin observations protocol & host security boundaries', () => {
       '`http://localhost:9768/?code=SECRET`',
       '回调地址：http://127.0.0.1:9768?code=SECRET',
       'redirect=http://localhost:9768/callback?code=SECRET',
+      // Relative OAuth callback paths (plain and percent-encoded).
+      '/oauth/callback?code=SECRET',
+      '/oauth/callback?%63ode=SECRET',
+      '/auth/callback#access_token=SECRET',
     ]) {
       expect(containsSensitiveCallbackSecret(sensitive)).toBe(true);
       const evt = buildImMessageObservation({
@@ -535,19 +547,21 @@ describe('plugin observations protocol & host security boundaries', () => {
       'https://t-box.example.com/s/sess1?state=open',
       'https://notlocalhost.example.com/?code=1',
       'check https://github.com/org/repo/pull/42',
-      // Non-root query paths carrying a generic token on a PUBLIC host are not
-      // botmux capability links; local/private hosts are covered below because
-      // the worker accepts token/viewToken under any path prefix.
-      'https://example.com/api?token=abc123',
+      'https://example.com/api?page=2&lang=zh',
+      'https://docs.example.com/guide#t=section-1',
+      '/oauth/callback',
+      '/oauth/callback?foo=1',
     ]) {
       expect(containsSensitiveCallbackSecret(benign)).toBe(false);
     }
 
-    // Strict O(N) non-backtracking guarantee against adversarial ReDoS inputs.
+    // Strict O(N) non-backtracking guarantee against adversarial ReDoS / quadratic inputs.
     const redosStart = Date.now();
     expect(containsSensitiveCallbackSecret('http://127.0.0.1/'.repeat(10_000))).toBe(false);
     expect(containsSensitiveCallbackSecret('localhost?'.repeat(10_000))).toBe(false);
     expect(containsSensitiveCallbackSecret(`https://example.com/${'&token=1'.repeat(10_000)}`)).toBe(false);
+    expect(containsSensitiveCallbackSecret('/oauth/callback'.repeat(10_000))).toBe(false);
+    expect(containsSensitiveCallbackSecret(`${'/oauth/callback'.repeat(10_000)}?foo=1`)).toBe(false);
     expect(Date.now() - redosStart).toBeLessThan(250);
 
     // Schedule error & VC transcript emitters must also redact sensitive URLs.
@@ -581,7 +595,7 @@ describe('plugin observations protocol & host security boundaries', () => {
 
     // Prototype keys are ignored without consuming metadata key budget, and secret-bearing values are dropped.
     const rawMeta = JSON.parse(
-      '{"__proto__":"bad","constructor":"bad","oauth":"http://127.0.0.1:9768/callback?code=SECRET","term":"http://192.168.1.50:3456/health?token=SECRET","dash":"http://192.168.1.5:9768/?t=DASH_SECRET","encoded":"http://192.168.1.5:3456/?%74oken=ENC","safe":"ok"}',
+      '{"__proto__":"bad","constructor":"bad","oauth":"http://127.0.0.1:9768/callback?code=SECRET","term":"http://192.168.1.50:3456/health?token=SECRET","pubTerm":"http://terminal.example.com:3456/health?token=SECRET","pubV6Term":"http://[2001:db8::1]:3456/health?token=SECRET","dash":"http://192.168.1.5:9768/?t=DASH_SECRET","pubDash":"http://dashboard.example.com:9768/workbench?t=DASH_SECRET","encoded":"http://192.168.1.5:3456/?%74oken=ENC","safe":"ok"}',
     ) as Record<string, unknown>;
     const sanitizedMeta = sanitizeObservationMeta(rawMeta);
     expect(sanitizedMeta).toEqual({ safe: 'ok' });

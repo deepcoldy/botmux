@@ -60,6 +60,7 @@ function trimTrailingWrappers(candidate: string): string {
 
 /** Linear fallback for path-only callback forms (`/oauth/callback?code=…`). */
 function hasRelativeCallbackSecret(raw: string): boolean {
+  if ((!raw.includes('?') && !raw.includes('#')) || !raw.includes('=')) return false;
   const lower = raw.toLowerCase();
   for (const marker of RELATIVE_CALLBACK_MARKERS) {
     let from = 0;
@@ -69,8 +70,31 @@ function hasRelativeCallbackSecret(raw: string): boolean {
       while (start > 0 && !isUrlDelimiterChar(raw[start - 1]!)) start -= 1;
       let end = idx + marker.length;
       while (end < raw.length && !isUrlDelimiterChar(raw[end]!)) end += 1;
-      if (CALLBACK_SECRET_PARAM_RE.test(raw.slice(start, end))) return true;
-      from = idx + marker.length;
+      const span = raw.slice(start, end);
+      if (CALLBACK_SECRET_PARAM_RE.test(span)) return true;
+      // Also check percent-decoded query/fragment parameter names on the span.
+      const qIdx = span.indexOf('?');
+      const hIdx = span.indexOf('#');
+      if (qIdx !== -1 || hIdx !== -1) {
+        try {
+          const fakeUrl = new URL(`http://callback.invalid${qIdx !== -1 ? span.slice(qIdx) : span.slice(hIdx)}`);
+          const params = urlParams(fakeUrl);
+          if (
+            params.has('code')
+            || params.has('state')
+            || params.has('access_token')
+            || params.has('id_token')
+            || params.has('token')
+          ) {
+            return true;
+          }
+        } catch {
+          // Malformed relative span; continue to next delimiter-bounded span.
+        }
+      }
+      // Advance past the entire checked delimiter-bounded span so repeated
+      // markers inside one span are never rescanned (strict O(N)).
+      from = end;
       idx = lower.indexOf(marker, from);
     }
   }
@@ -121,10 +145,6 @@ function isCallbackPath(pathname: string): boolean {
   return /^\/(?:oauth|auth|login)\/callback(?:\/|$)/i.test(pathname);
 }
 
-function isTerminalSessionPath(pathname: string): boolean {
-  return /^\/s\/[^/]+(?:\/|$)/.test(pathname);
-}
-
 /**
  * Decode both the query and the fragment (implicit OAuth flow puts tokens in
  * the fragment) into one parameter map. URLSearchParams percent-decodes names
@@ -144,19 +164,16 @@ function urlParams(url: URL): URLSearchParams {
 function urlHasSensitiveSecret(url: URL): boolean {
   const local = isLocalHostname(url.hostname);
   const callback = isCallbackPath(url.pathname);
-  const terminalSession = isTerminalSessionPath(url.pathname);
-  const rootPath = url.pathname === '/' || url.pathname === '';
   const params = urlParams(url);
 
-  // Botmux-specific terminal capability parameter names are sensitive on any
-  // host/path (the worker accepts them under any prefix).
+  // Botmux terminal write/read capabilities (`token`, `viewToken`,
+  // `cardViewToken`) and Dashboard admin token (`t`) are accepted by the
+  // servers on ANY host (worker binds 0.0.0.0; WEB_EXTERNAL_HOST allows
+  // public IP/DNS) and ANY pathname. Match server-accepted semantics across
+  // all hosts and paths without carving out a public non-root bypass.
   if (params.has('viewToken') || params.has('cardViewToken')) return true;
-  // Dashboard admin token (`?t=`): the generated entry is root on any host;
-  // the auth check itself is path-independent, so local hosts match any path.
-  if (params.has('t') && (local || rootPath)) return true;
-  // Terminal write token: path-independent on local worker hosts, `/s/<id>`
-  // reverse-proxy links on any host, and root direct-worker links on any host.
-  if (params.has('token') && (local || terminalSession || rootPath)) return true;
+  if (url.searchParams.has('t') && url.searchParams.getAll('t').some(v => v.length > 0)) return true;
+  if (params.has('token') && params.getAll('token').some(v => v.length > 0)) return true;
   // OAuth credentials are only meaningful on local callback flows or the
   // canonical `/oauth|auth|login/callback` paths (never a generic public `?code=`).
   if (
