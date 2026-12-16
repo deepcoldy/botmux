@@ -8,7 +8,7 @@ import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from 
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
-import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
+import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { normalizeHerdrBackendConfig, type HerdrBackendConfig } from '../adapters/backend/types.js';
@@ -37,6 +37,10 @@ import {
   normalizeQoderPermissionMode,
   type QoderPermissionMode,
 } from '../services/qoder-permission-mode.js';
+import {
+  normalizeCompiledWikiConfig,
+  type CompiledWikiConfig,
+} from '../core/wiki/index.js';
 
 /** Shared parser so a malformed payload can't reach the selector half-shaped;
  *  anything invalid degrades to the registry default (`inherit`). */
@@ -84,6 +88,12 @@ export interface DashboardBotDescriptor {
   dshProfile?: string | null;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR). */
   cliConfigDir?: string | null;
+  /** Saved zero-injection mode from bots.json; offline recovery rows rely on it
+   *  because the daemon oncall payload (`j`) is unavailable. */
+  promptInjection?: 'none' | 'default';
+  /** Saved Compiled Wiki L1 index configuration from bots.json (private admin
+   *  Bot Defaults payload only — never emitted on summary/status projections). */
+  compiledWiki?: CompiledWikiConfig;
 }
 
 /**
@@ -187,6 +197,15 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
   const resolvedQoderPermissionMode = j && Object.prototype.hasOwnProperty.call(j, 'qoderPermissionMode')
     ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
     : (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? null);
+  // Daemon oncall value wins when present; error/offline rows have no usable `j`,
+  // so fall back to the saved bots.json mode. Computed once and placed in `base`
+  // so the `error` early-return (IPC non-2xx / fetch throw) carries it too.
+  const resolvedPromptInjection: 'none' | 'default' = j?.promptInjection === 'none' || j?.promptInjection === 'default'
+    ? j.promptInjection
+    : bot.promptInjection === 'none' ? 'none' : 'default';
+  const resolvedCompiledWiki: CompiledWikiConfig | null = j && Object.prototype.hasOwnProperty.call(j, 'compiledWiki')
+    ? (normalizeCompiledWikiConfig(j.compiledWiki) ?? null)
+    : (normalizeCompiledWikiConfig(bot.compiledWiki) ?? null);
   const base = {
     larkAppId: bot.larkAppId,
     botName: bot.botName,
@@ -227,6 +246,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // cliId、丢失 wrapper 语义（重载后下拉复位、再保存会把 wrapper 剥掉）。
     ...(bot.cliId ? { agentSelectionKey: selectionKeyForBot(bot.cliId, bot.wrapperCli, bot.cliLaunchMode) } : {}),
     online: true,
+    promptInjection: resolvedPromptInjection,
+    compiledWiki: resolvedCompiledWiki,
   };
   if (error) return { ...base, error };
   return {
@@ -313,6 +334,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     showReplyTiming: j?.showReplyTiming === true,
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
+    costDisplay: normalizeCostDisplay(j ?? {}),
+    costDisplaySupported: j?.costDisplaySupported === true,
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
@@ -364,6 +387,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // env + built-in default); the editor shows this when the bot has no override.
     botLoopBreakerDefault: resolveBotLoopBreaker({ global: readGlobalConfig().botLoopBreaker }),
     cotEnabled: normalizeCotEnabled(j),
+    cotShowThinking: j?.cotShowThinking !== false,
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
     senderTag: j?.senderTag !== false,
@@ -441,7 +465,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
     replyDelivery: j?.replyDelivery === 'transcript' ? 'transcript' : 'send',
-    promptInjection: j?.promptInjection === 'none' ? 'none' : 'default',
+    promptInjection: resolvedPromptInjection,
     replyDeliveryDefault: j?.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send',
     replyDeliverySupported: j?.replyDeliverySupported === true,
     codexAuthSync: j?.codexAuthSync === 'isolated' ? 'isolated' : 'shared',
@@ -516,11 +540,13 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
   disableStreamingCard: boolean;
+  costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
   replyCardRecap: boolean;
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
   streamingCardAutoTitle: boolean | undefined;
+  cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
   receivedReactionEmoji: string | null;
@@ -540,6 +566,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   superAgent: unknown;
   sessionOwnerReminder: SessionOwnerReminderConfig | null;
   sessionTag: ReturnType<typeof normalizeSessionTagConfig> | null;
+  compiledWiki: CompiledWikiConfig | null;
   herdr: HerdrBackendConfig | null;
 } {
   return {
@@ -558,6 +585,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // The privacy controls depend on this master switch, including offline
     // rows. Match the loader's migration of the retired final-only mode.
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
+      ? undefined
+      : normalizeCostDisplay(rawEntry ?? {}),
     replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     // Offline rows need the same context-dependent effective/default pair as
     // the live daemon, including a preserved isolated explicit true.
@@ -567,6 +597,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
       ? rawEntry.streamingCardFoldedLayout : undefined,
     streamingCardAutoTitle: typeof rawEntry?.streamingCardAutoTitle === 'boolean'
       ? rawEntry.streamingCardAutoTitle : undefined,
+    cotShowThinking: typeof rawEntry?.cotShowThinking === 'boolean'
+      ? rawEntry.cotShowThinking : undefined,
     foldBackgroundUpdates: typeof rawEntry?.foldBackgroundUpdates === 'boolean'
       ? rawEntry.foldBackgroundUpdates : undefined,
     // 静默恢复回执是默认关的 opt-in 布尔：离线稀疏聚合必须原样带回，否则已保存的 true
@@ -609,6 +641,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
     sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(rawEntry?.compiledWiki) ?? null,
     // herdr 放置块同样要在 daemon 离线时从 bots.json 带回（#4994）：否则离线恢复行
     // 会把已保存的放置配置显示成空草稿，用户再保存即覆盖。走与注册表解析同一个归一器，
     // 手改的非法键/空白在这里被裁掉；缺省或全空 → null（与在线投影的缺省形状一致）。
@@ -684,5 +717,8 @@ export function mergeBotOncallFields(d: DashboardBotDescriptor, j: Record<string
       ? (normalizeQoderPermissionMode(j.qoderPermissionMode) ?? null)
       : d.qoderPermissionMode,
     disableCliBypass: own('disableCliBypass') ? j.disableCliBypass === true : d.disableCliBypass,
+    compiledWiki: own('compiledWiki')
+      ? normalizeCompiledWikiConfig(j.compiledWiki)
+      : d.compiledWiki,
   };
 }

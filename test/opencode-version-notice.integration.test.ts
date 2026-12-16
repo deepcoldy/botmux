@@ -316,7 +316,11 @@ it('passes the opening-turn session-contract queued-execution path before delive
     'contract admission, visible delivery, ACK and ready barrier', 15_000);
     expect(h.launches()[0]).not.toContain('--auto');
     expect(h.launches()[0]).toContain('--prompt');
-    expect(h.launches()[0]).toContain('opening task');
+    // The per-spawn opening-attempt correlation marker may suffix the prompt;
+    // the logical opening task must still be present in the --prompt value.
+    const openingArgv = h.launches()[0]!;
+    const openingPrompt = openingArgv[openingArgv.indexOf('--prompt') + 1] ?? '';
+    expect(openingPrompt).toContain('opening task');
     // Worker-scoping may admit immediately or defer until binding; both are
     // valid, but the opening execution is still queued and no runtime is claimed.
     expect(h.admissions[0]).toMatchObject({ executionPhase: 'queued', hasRuntime: false });

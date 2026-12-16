@@ -33,6 +33,7 @@ import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import type { VcMeetingConsumerProfileConfig } from './types.js';
 import { normalizePluginIdList } from './core/plugins/ids.js';
+import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
@@ -515,16 +516,21 @@ export interface GlobalConfig {
    *  the manager's own proxy settings. Form: `http://host:port` or
    *  `http://user:pass@host:port`. */
   httpProxy?: string;
-  /** OAuth redirect base for user authorization (/login). When set (e.g.
-   *  `http://10.1.2.3:7891`, typically this host's dashboard origin), auth
-   *  links redirect to `<base>/oauth/callback`, which the dashboard receives
-   *  and completes automatically — the zero-copy-paste flow for daemons that
-   *  do NOT run on the user's own machine. Missing → the legacy
-   *  `http://127.0.0.1:9768/callback` paste-back flow. */
-  oauthRedirectBase?: string;
+  /** OAuth redirect base for user authorization (/login). A non-empty value
+   *  redirects to `<base>/oauth/callback`. Undefined means never configured and
+   *  may derive the bound platform's machine Dashboard origin while remote
+   *  access is enabled. Null (or a legacy empty string) is an explicit loopback
+   *  choice and must survive upgrades, restarts and later bind operations. */
+  oauthRedirectBase?: string | null;
+  /** Internal provenance for a value written by `botmux bind`. Absent on every
+   *  user-saved value; manual Dashboard writes clear this marker. */
+  oauthRedirectBaseSource?: 'platform_auto';
   /** Machine-wide user skill registry policy. Skill package storage itself lives under
    *  ~/.botmux/skills and is managed by services/skill-registry-store.ts. */
   skills?: GlobalSkillConfig;
+  /** Machine-wide Compiled Wiki fallback configuration. Per-bot `compiledWiki`
+   *  in `bots.json` overrides this when configured. */
+  compiledWiki?: CompiledWikiConfig;
   /** Plugin ids enabled for every bot. Per-bot plugin ids are additive. */
   plugins?: string[];
   /** Operator-owned bindings for optional protected local MCP capabilities. */
@@ -1535,12 +1541,19 @@ export function normalizeGlobalConfig(rawInput: unknown): GlobalConfig {
   const taskRouting = readGlobalTaskRoutingConfigFromRaw(raw.taskRouting);
   if (taskRouting) out.taskRouting = taskRouting;
   if (typeof raw.httpProxy === 'string' && raw.httpProxy.trim()) out.httpProxy = raw.httpProxy.trim();
-  // Lenient http(s) origin check; resolveOAuthRedirectUri re-validates shape.
-  if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
+  // Keep an explicit null/empty value: unlike an absent key, it opts out of
+  // platform auto derivation and pins the loopback paste-back flow.
+  if (raw.oauthRedirectBase === null
+    || (typeof raw.oauthRedirectBase === 'string' && !raw.oauthRedirectBase.trim())) {
+    out.oauthRedirectBase = null;
+  } else if (typeof raw.oauthRedirectBase === 'string' && /^https?:\/\//.test(raw.oauthRedirectBase.trim())) {
     out.oauthRedirectBase = raw.oauthRedirectBase.trim();
   }
+  if (raw.oauthRedirectBaseSource === 'platform_auto') out.oauthRedirectBaseSource = 'platform_auto';
   const skills = readGlobalSkills(raw.skills);
   if (skills) out.skills = skills;
+  const compiledWiki = normalizeCompiledWikiConfig(raw.compiledWiki);
+  if (compiledWiki) out.compiledWiki = compiledWiki;
   const plugins = normalizePluginIdList(raw.plugins);
   if (plugins) out.plugins = plugins;
   const protectedMcpCapabilities = normalizeProtectedMcpCapabilities(raw.protectedMcpCapabilities);
@@ -2021,7 +2034,8 @@ export function repoPickerScanOptions(): ProjectScanOptions {
 
 /** Merge a patch into the on-disk config, preserving unknown keys. Creates
  *  the file (and parent dir) on first write. Use `null` to explicitly delete
- *  a known key from the file. */
+ *  a known key from the file. Exception: `oauthRedirectBase:null` is persisted
+ *  as an explicit loopback choice, distinct from a never-configured absent key. */
 export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>): void {
   assertDurableConfigMutationAllowed('global');
   if (Object.hasOwn(patch, 'executionConcurrency')) normalizeExecutionConcurrencyConfig(patch.executionConcurrency);
@@ -2029,6 +2043,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   const path = globalConfigPath();
   const dir = dirname(path);
   const current = readRawConfig(true);
+  // A normal settings write is manual by definition. bind passes the source
+  // explicitly, so its auto-derived value remains distinguishable after reload.
+  if (Object.hasOwn(patch, 'oauthRedirectBase') && !Object.hasOwn(patch, 'oauthRedirectBaseSource')) {
+    delete current.oauthRedirectBaseSource;
+  }
   if (Object.hasOwn(patch, 'sessionTmpRoot')) {
     const previousRoot = normalizeSessionTmpRoot(current.sessionTmpRoot);
     const nextRoot = normalizeSessionTmpRoot(patch.sessionTmpRoot);
@@ -2040,7 +2059,11 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
     if (history.size > 0) current.sessionTmpRootHistory = [...history];
   }
   for (const [k, v] of Object.entries(patch)) {
-    if (v === null || v === undefined) delete current[k];
+    // Most nulls delete a key. oauthRedirectBase is deliberately tri-state:
+    // persisted null means "explicit loopback", while absent means "never
+    // configured" and therefore eligible for platform auto derivation.
+    if (k === 'oauthRedirectBase' && v === null) current[k] = null;
+    else if (v === null || v === undefined) delete current[k];
     else current[k] = v;
   }
   normalizeExecutionConcurrencyConfig(current.executionConcurrency);

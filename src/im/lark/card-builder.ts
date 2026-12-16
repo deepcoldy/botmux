@@ -41,6 +41,7 @@ import {
 import { modelPinText } from '../../core/model-pin.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
+import { limitModelOptions } from '../../core/model-value-pattern.js';
 import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
@@ -1355,9 +1356,9 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
+  opts: { cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
-  const { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
+  const { cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
   if (waiting) {
@@ -1374,10 +1375,14 @@ function pushStreamBody(
   if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
+    const hint = (cliId === 'codex-app' || cliId === 'antigravity')
+      && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
+      ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
+      : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}${hint}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1537,7 +1542,7 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
+  pushStreamBody(elements, { cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer
@@ -1566,10 +1571,10 @@ export function buildStreamingCard(
   }
   // 「压缩」显示判据必须调谓词，不能手写 cliId 字面量：Builder 与 handler 共用
   // cliSupportsCompactAction——remote CLI（riff/mojo）无本地终端；无 raw passthrough 面
-  // 的 CLI（codex-app/mira/mir/dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
+  // 的 CLI（mira/mir/dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
   // 一个 turn；MiniMax 经帧协议把 /compact 交给 ACP，同样由该谓词放行，但不开放任意 TUI
   // passthrough。dshRuntime='tui' 的真交互 TUI 照常显示。handler 侧另有同谓词拒绝兜底。
-  if (!hidden.has('compact') && !isRemoteCliId(cliId) && cliSupportsCompactAction(effectiveCliId, { dshRuntime })) {
+  if (!hidden.has('compact') && (effectiveCliId !== 'codex-app' || status === 'idle') && !isRemoteCliId(cliId) && cliSupportsCompactAction(effectiveCliId, { dshRuntime })) {
     primaryActions.push(callbackButton(t('card.btn.compact', undefined, locale), 'default', { action: 'compact_session', ...actionBase }));
   }
   // 「停止」仅在有 turn 可停时显示（working/analyzing/stalled）：idle 无 turn 可停，
@@ -1788,15 +1793,33 @@ export function buildStreamingCard(
     });
   }
   if (effortControl && effortControl.choices.length > 0) {
+    const onlyloops = effortControl.onlyloops;
+    if (onlyloops?.modelPicker) {
+      const current = onlyloops.currentModel;
+      const models = limitModelOptions(onlyloops.models ?? [], current);
+      const title = t('card.reply_actions.model', undefined, locale);
+      const select = {
+        tag: 'select_static',
+        placeholder: { tag: 'plain_text', content: current ? `${title}: ${current}` : title },
+        ...(current && models.includes(current) ? { initial_option: current } : {}),
+        options: models.map(model => ({ text: { tag: 'plain_text', content: `${title}: ${model}` }, value: model })),
+        value: { action: 'session_model_pick', ...actionBase, expected_model: current ?? '' },
+      };
+      if (models.length) {
+        if (foldedMorePanelElements) foldedMorePanelElements.push({ ...select, width: 'fill', margin: '6px 0px 0px 0px' });
+        else elements.push({ tag: 'action', actions: [select] });
+      }
+    }
     const claude = effortControl.claude;
-    // Keep the saved Claude selection visible while the usage line reports
-    // the live runtime. Codex continues to show the executor's current effort.
-    const candidate = claude ? effortControl.selected : usage?.reasoningEffort;
+    // Show a queued OnlyLoops selection even while the previous turn is running.
+    const candidate = claude || effortControl.onlyloops ? effortControl.selected : usage?.reasoningEffort;
     const displayedEffort = effortControl.choices.find(effort => effort === candidate)
-      ?? effortControl.choices.find(effort => effort === effortControl.selected);
+      ?? effortControl.choices.find(effort => effort === (effortControl.onlyloops ? usage?.reasoningEffort : effortControl.selected));
     const effortSelect = {
       tag: 'select_static',
-      placeholder: { tag: 'plain_text', content: t('card.effort.select', undefined, locale) },
+      placeholder: { tag: 'plain_text', content: onlyloops && !displayedEffort
+        ? `${t('card.effort.select', undefined, locale)}: ${t('card.config.default', undefined, locale)}`
+        : t('card.effort.select', undefined, locale) },
       ...(displayedEffort ? { initial_option: displayedEffort } : {}),
       ...(claude?.disabledBy ? { disabled: true } : {}),
       options: effortControl.choices.map(effort => ({

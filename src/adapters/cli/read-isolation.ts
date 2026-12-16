@@ -140,11 +140,20 @@ export function writeSendCredFile(path: string, json: string, lockTarget?: strin
 
 /** A sandboxed worker's write of its own bot's send-cred.json (in place, under
  *  the host-private lock — see writeSendCredFile). The file is per BOT, not per
- *  session: a worker that carries no secret (HTTP-virtual / apiOnly session, see
- *  larkTransportEnabled) must leave it alone, or it erases the secret a live
+ *  session: a NON-apiOnly worker that carries no secret (HTTP-virtual session,
+ *  see larkTransportEnabled) must leave it alone, or it erases the secret a live
  *  transport session of the same bot still sends with. Such a worker's sandbox
- *  is denied this file anyway. */
-export function writeWorkerSendCred(sessionDataDir: string, cred: {
+ *  is denied this file anyway.
+ *
+ *  apiOnly is deliberately different: the WHOLE BOT has no live transport, so a
+ *  pre-flip direct secret must never survive. Always replace it IN PLACE with a
+ *  secret-free apiOnly tombstone, even when the input carries an old secret or
+ *  hosted/clientAssertion material. The same inode keeps a running Linux mask
+ *  attached, and the tombstone lets a read-isolated CLI fail closed even if its
+ *  host BOTMUX_API_ONLY marker is later stripped. This is defense in depth,
+ *  not an ordering primitive between different worker generations; preventing
+ *  a late pre-flip writer from winning requires a Bot-level transport epoch. */
+export interface WorkerSendCred {
   larkAppId: string;
   larkAppSecret?: string;
   larkHosted?: boolean;
@@ -153,10 +162,21 @@ export function writeWorkerSendCred(sessionDataDir: string, cred: {
   brand?: string;
   apiOnly?: boolean;
   feedback?: unknown;
-}): void {
-  if (!cred.larkHosted && !cred.clientAssertion && !cred.larkAppSecret?.trim()) return;
+}
+
+export function writeWorkerSendCred(sessionDataDir: string, cred: WorkerSendCred): void {
+  if (cred.apiOnly !== true && !cred.larkHosted && !cred.clientAssertion && !cred.larkAppSecret?.trim()) return;
   const credPath = sendCredFilePath(sessionDataDir, cred.larkAppId);
   mkdirSync(dirname(credPath), { recursive: true });
+  if (cred.apiOnly === true) {
+    writeSendCredFile(credPath, JSON.stringify({
+      larkAppId: cred.larkAppId,
+      apiOnly: true as const,
+      ...(cred.brand ? { brand: cred.brand } : {}),
+      ...(cred.feedback !== undefined ? { feedback: cred.feedback } : {}),
+    }), sendCredUpdateLockTarget(sessionDataDir, credPath));
+    return;
+  }
   // Hosted BOT_HOME carries only a host-relay descriptor. In particular, never
   // serialize the hbt credentialRef or a leftover direct secret into this file.
   const body = cred.larkHosted ? {
@@ -167,6 +187,27 @@ export function writeWorkerSendCred(sessionDataDir: string, cred: {
     ...(cred.feedback !== undefined ? { feedback: cred.feedback } : {}),
   } : cred;
   writeSendCredFile(credPath, JSON.stringify(body), sendCredUpdateLockTarget(sessionDataDir, credPath));
+}
+
+/** Synchronize the per-bot credential at the worker spawn boundary. Sandboxed
+ *  transport sessions retain the historical best-effort write. apiOnly instead
+ *  revokes stale authority on EVERY spawn (including sandbox off), and a failed
+ *  revocation aborts that spawn rather than silently leaving a direct secret
+ *  available to a read-isolated fallback. */
+export function syncWorkerSendCredForSpawn(input: {
+  sessionDataDir: string;
+  sandboxRequested: boolean;
+  cred: WorkerSendCred;
+  onWarning?: (error: Error) => void;
+}): void {
+  const { sessionDataDir, sandboxRequested, cred, onWarning } = input;
+  if (cred.apiOnly !== true && !sandboxRequested) return;
+  try {
+    writeWorkerSendCred(sessionDataDir, cred);
+  } catch (error) {
+    if (cred.apiOnly === true) throw error;
+    onWarning?.(error instanceof Error ? error : new Error(String(error)));
+  }
 }
 
 /** Serialize the feedback read-modify-write with worker writes to the same

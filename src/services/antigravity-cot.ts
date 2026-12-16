@@ -138,10 +138,14 @@ export function extractAntigravityCotEntriesFromRecord(
     if (typeof d.thinking === 'string' && d.thinking.trim().length > 0) {
       entries.push({ kind: 'thinking', text: d.thinking });
     }
-    if (typeof d.content === 'string' && d.content.trim().length > 0) {
+    // Only include `content` as mid-turn narration when this step also invokes
+    // tools; a tool-less PLANNER_RESPONSE carries the turn's final reply,
+    // which is delivered on the reply card and must not duplicate in CoT.
+    const hasToolCalls = Array.isArray(d.tool_calls) && d.tool_calls.some((tc: unknown) => tc && typeof tc === 'object');
+    if (hasToolCalls && typeof d.content === 'string' && d.content.trim().length > 0) {
       entries.push({ kind: 'text', text: d.content });
     }
-    if (Array.isArray(d.tool_calls)) {
+    if (hasToolCalls) {
       d.tool_calls.forEach((tc: any, idx: number) => {
         if (!tc || typeof tc !== 'object') return;
         const toolName = typeof tc.name === 'string' && tc.name ? tc.name : 'tool';

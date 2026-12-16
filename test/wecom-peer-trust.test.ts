@@ -15,9 +15,12 @@ import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
 import { wecomBotRoot } from '../src/im/wecom/config/runtime.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
+import { cleanupFallbacks } from '../src/im/wecom/gateway/bridge/peer.js';
+import { CoreRejectedError } from '../src/im/wecom/gateway/core-client.js';
 import type { NativePeerRequest } from '../src/im/wecom/gateway/native-peers.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
+import { blockWecomStateWrites } from './helpers/wecom-state-writes.js';
 
 const side = (allowedUsers: string[], extra: Partial<WecomPeerSide> = {}): WecomPeerSide => ({ allowedUsers, ...extra });
 const accepts = (target: WecomPeerSide | undefined, source: WecomPeerSide | undefined, operation: 'directory' | 'fallback' | 'result' | 'interrupt' = 'fallback', sameConnection = false) =>
@@ -178,6 +181,161 @@ describe('the quota-limit hand-over between two connections', () => {
   // A new session also asks trusted peers for a directory (botToBotSameDir is on by default); only the hand-over counts here.
   const handovers = () => peerCalls.filter(call => call.operation !== 'directory');
 
+  // Keep the backup core's response in flight while permissions change on the target.
+  async function pendingFallback(personal = false) {
+    vi.useFakeTimers();
+    b.write({ grantDefaultDurationMs: 5000 });
+    await target.receive(groupMessage('grant', 'alice', personal ? '/grant guest' : '/grant'));
+    const body: NativePeerRequest = {
+      operation: 'fallback', sourceId: a.id, sourceBotId: 'source-bot', sourceUser: 'guest',
+      sourceChat: 'room', chatType: 'group', requestId: 'guest-turn', trace: [a.id, b.id],
+      request: { envelope: { rawText: 'question' } },
+    };
+    const turn = { sessionId: 'peer-sid', triggerId: 'peer-turn' };
+    let release!: () => void;
+    const started = new Promise<void>(resolve => {
+      targetCore.trigger.mockImplementationOnce(() => new Promise(finish => {
+        release = () => finish({ ok: true, target: { kind: 'turn', sessionId: turn.sessionId }, triggerId: turn.triggerId });
+        resolve();
+      }));
+    });
+    const pending = target.receivePeer(body);
+    await started;
+    return { body, pending, release, turn };
+  }
+
+  it.each(['group revoked and reopened', 'source no longer trusted', 'personal grant expired'] as const)(
+    'interrupts the late fallback on the target and refuses replay after restart: %s',
+    async change => {
+      const { body, pending, release, turn } = await pendingFallback(change === 'personal grant expired');
+      if (change === 'group revoked and reopened') {
+        await target.receive(groupMessage('close', 'alice', '/revoke'));
+        await target.receive(groupMessage('reopen', 'alice', '/grant'));
+      } else if (change === 'source no longer trusted') {
+        a.write({}, ['alice', 'mallory']);
+      } else {
+        vi.setSystemTime(Date.now() + 5000);
+      }
+      release();
+      await expect(pending).rejects.toThrow();
+      expect(targetCore.interrupt).toHaveBeenCalledWith(turn.sessionId, turn.triggerId);
+      // Restore access for *new* work. The old request must stay closed even when
+      // the source is trusted again, including after the backup gateway restarts.
+      if (change === 'source no longer trusted') a.write({}, ['alice']);
+      if (change === 'personal grant expired') await target.receive(groupMessage('renew', 'alice', '/grant guest'));
+      for (const bridge of [target, new WecomBridge(target.options)]) {
+        expect(bridge.capability(groupMessage('new', 'guest'))).toBe('talk');
+        await expect(bridge.receivePeer(body)).rejects.toThrow();
+        await expect(bridge.receivePeer({ ...body, operation: 'result', ...turn })).rejects.toThrow();
+      }
+      expect(targetCore.trigger).toHaveBeenCalledTimes(1);
+      expect(targetCore.result).not.toHaveBeenCalled();
+      expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('retries a failed interrupt after restart without re-dispatching or overlapping the first attempt', async () => {
+    const { body, pending, release, turn } = await pendingFallback();
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    await target.receive(groupMessage('reopen', 'alice', '/grant'));
+    let fail!: () => void;
+    const started = new Promise<void>(resolve => {
+      targetCore.interrupt.mockImplementationOnce(() => new Promise((_done, reject) => {
+        fail = () => reject(new Error('timeout'));
+        resolve();
+      }));
+    });
+    release();
+    await started;
+    // Simulate a crash here, before any other operation can flush the intent.
+    const recovered = new WecomBridge(target.options);
+    vi.setSystemTime(Date.now() + 60000);
+    await target.tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    fail();
+    await expect(pending).rejects.toThrow();
+    await target.tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    await recovered.tick();
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, turn.sessionId, turn.triggerId);
+    vi.setSystemTime(Date.now() + 60000);
+    await new WecomBridge(target.options).tick();
+    await expect(recovered.receivePeer(body)).rejects.toThrow();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+    expect(targetCore.trigger).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a transferring session on a later tick and stops once the turn is terminal', async () => {
+    const { pending, release, turn } = await pendingFallback();
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    targetCore.interrupt
+      .mockRejectedValueOnce(new CoreRejectedError('transfer', 409, 'trigger_failed', 'session transfer in progress'))
+      .mockRejectedValueOnce(new CoreRejectedError('done', 409, 'trigger_failed', 'async trigger is already terminal'));
+    release();
+    await expect(pending).rejects.toThrow();
+    vi.setSystemTime(Date.now() + 60000);
+    await target.tick();
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, turn.sessionId, turn.triggerId);
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+  });
+
+  it('interrupts the exact turn even if persisting the cancellation intent fails', async () => {
+    const { pending, release, turn } = await pendingFallback();
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    const save = vi.spyOn(target, 'save').mockImplementationOnce(() => { throw new Error('disk full'); });
+    release();
+    await expect(pending).rejects.toThrow('disk full');
+    expect(targetCore.interrupt).toHaveBeenCalledWith(turn.sessionId, turn.triggerId);
+    save.mockRestore();
+  });
+
+  it('persists the exact retry if storage recovers during a failed interrupt', async () => {
+    const { pending, release, turn } = await pendingFallback();
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    const file = target.options.stateFile;
+    target.options.stateFile = join(file, 'unwritable.json');
+    targetCore.interrupt.mockImplementationOnce(async () => {
+      target.options.stateFile = file;
+      throw new Error('timeout');
+    });
+    release();
+    await expect(pending).rejects.toThrow();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, turn.sessionId, turn.triggerId);
+  });
+
+  it('does not duplicate an in-flight source interrupt when the target revokes the group', async () => {
+    const { body, pending, release, turn } = await pendingFallback();
+    release();
+    await pending;
+    let finish!: () => void;
+    targetCore.interrupt.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const stopping = target.receivePeer({ ...body, operation: 'interrupt', ...turn });
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    vi.setSystemTime(Date.now() + 60000);
+    await target.tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    finish();
+    await stopping;
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('keeps a valid fallback when the group stays open (repeat /grant: %s)', async repeat => {
+    const { body, pending, release, turn } = await pendingFallback();
+    if (repeat) await target.receive(groupMessage('repeat', 'alice', '/grant'));
+    release();
+    await expect(pending).resolves.toMatchObject({ ok: true, triggerId: turn.triggerId });
+    const restarted = new WecomBridge(target.options);
+    await expect(restarted.receivePeer(body)).resolves.toMatchObject({ ok: true, triggerId: turn.triggerId });
+    await expect(restarted.receivePeer({ ...body, operation: 'result', ...turn })).resolves.toMatchObject({ ok: true });
+    expect(targetCore.result).toHaveBeenCalledWith(turn.sessionId, turn.triggerId);
+    expect(targetCore.trigger).toHaveBeenCalledTimes(1);
+    expect(targetCore.interrupt).not.toHaveBeenCalled();
+  });
+
   // Mutation: skipping the self-check before the hand-over (peerAccepted) turns the refusal cases red.
   it('hands over when the target accepts, and the source bot delivers the result', async () => {
     await source.receive(groupMessage('m1'));
@@ -193,6 +351,121 @@ describe('the quota-limit hand-over between two connections', () => {
     await source.tick();
     expect(replies).toContain('answer from the backup bot');
     expect(sourceTask()).toMatchObject({ delivered: true, peer: { id: b.id } });
+  });
+
+  async function handOverGuestTurn(personal = false) {
+    vi.useFakeTimers();
+    if (personal) b.write({ grantDefaultDurationMs: 5000 });
+    await source.receive(groupMessage('open-source', 'alice', '/grant'));
+    await target.receive(groupMessage('open-target', 'alice', personal ? '/grant guest' : '/grant'));
+    await source.receive(groupMessage('m1', 'guest'));
+    await source.tick();
+    limit = true;
+    sourceCore.result.mockResolvedValueOnce({ ok: true, state: 'running' });
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ peer: { id: b.id, sessionId: 'peer-sid', triggerId: 'peer-turn' } });
+  }
+
+  it.each([
+    ['group reopened between ticks', false, async () => {
+      await target.receive(groupMessage('close', 'alice', '/revoke'));
+      await target.receive(groupMessage('reopen', 'alice', '/grant'));
+      expect(target.capability(groupMessage('next', 'guest'))).toBe('talk');
+    }],
+    ['personal grant revoked', true, () => target.receive(groupMessage('close', 'alice', '/revoke guest'))],
+    ['personal grant expired', true, async () => {
+      vi.setSystemTime(Date.now() + 5000);
+      await source.tick(); // The source polls before the target gets a chance to clean up.
+      expect(handovers().at(-1)?.operation).toBe('result');
+    }],
+    ['guest blocked while group open', false, () => {
+      writeFileSync(b.file, JSON.stringify({ ...JSON.parse(readFileSync(b.file, 'utf8')), blockedUsers: ['guest'] }));
+    }],
+    ['target trust disabled', false, () => b.write({ trustSameOwnerBots: false })],
+  ] as const)('stops an accepted fallback on the target and ends source polling: %s', async (_, personal, change) => {
+    await handOverGuestTurn(personal);
+    await change();
+    targetCore.interrupt.mockRejectedValueOnce(new Error('core unavailable'));
+    await target.tick();
+    expect(targetCore.interrupt.mock.calls).toEqual([['peer-sid', 'peer-turn']]);
+    target = new WecomBridge(target.options);
+    await target.tick();
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, 'peer-sid', 'peer-turn');
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+    const requests = handovers().length;
+    vi.setSystemTime(Date.now() + 1000);
+    await target.tick();
+    await source.tick();
+    expect(handovers()).toHaveLength(requests);
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+    expect(targetCore.result).not.toHaveBeenCalled();
+    expect([...replies, ...sent.map(message => message.text)].join('\n')).not.toContain('answer from the backup bot');
+  });
+
+  it('leaves a completed fallback alone when the target group closes after the source fetched its result', async () => {
+    await handOverGuestTurn();
+    await source.tick();
+    expect(replies).toContain('answer from the backup bot');
+    expect(sourceTask()).toMatchObject({ delivered: true });
+    await target.receive(groupMessage('close', 'alice', '/revoke'));
+    await target.tick();
+    await source.tick();
+    expect(targetCore.interrupt).not.toHaveBeenCalled();
+    expect(targetCore.result).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries the exact fallback interrupt after the source alone revoked its group and stopped polling', async () => {
+    await handOverGuestTurn();
+    targetCore.interrupt.mockRejectedValueOnce(new Error('timeout'));
+    await source.receive(groupMessage('close-source', 'alice', '/revoke'));
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, 'peer-sid', 'peer-turn');
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+    expect(targetCore.result).not.toHaveBeenCalled();
+  });
+
+  it('interrupts once on source-only revoke even when the target cannot save the intent', async () => {
+    await handOverGuestTurn();
+    const unblock = blockWecomStateWrites(target.options.stateFile);
+    try {
+      await source.receive(groupMessage('close-source', 'alice', '/revoke'));
+      await source.tick();
+      expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+      expect(targetCore.interrupt.mock.calls).toEqual([['peer-sid', 'peer-turn']]);
+    } finally {
+      unblock();
+    }
+    target = new WecomBridge(target.options);
+    await target.tick();
+    await source.tick();
+    expect(handovers().map(call => call.operation)).toEqual(['fallback', 'interrupt']);
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(1);
+    expect(targetCore.result).not.toHaveBeenCalled();
+  });
+
+  it('recovers a source-only revoke when the target disk recovers during an interrupt timeout', async () => {
+    await handOverGuestTurn();
+    const unblock = blockWecomStateWrites(target.options.stateFile);
+    targetCore.interrupt.mockImplementationOnce(async () => {
+      unblock();
+      throw new Error('timeout');
+    });
+    await source.receive(groupMessage('close-source', 'alice', '/revoke'));
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+    expect(targetCore.interrupt.mock.calls).toEqual([['peer-sid', 'peer-turn']]);
+    // Restart immediately after cleanup, before the first tick's prune can
+    // mask a missing completion write by saving the state a second time.
+    await cleanupFallbacks(new WecomBridge(target.options));
+    expect(targetCore.interrupt).toHaveBeenNthCalledWith(2, 'peer-sid', 'peer-turn');
+    await new WecomBridge(target.options).tick();
+    expect(targetCore.interrupt).toHaveBeenCalledTimes(2);
+    expect(targetCore.trigger).toHaveBeenCalledTimes(1);
   });
 
   // Mutation: dropping nativeGatewayShowsAsks from wecomTurnRequest, or adding it to the peer request, turns this red.
@@ -264,6 +537,13 @@ describe('the quota-limit hand-over between two connections', () => {
     change();
     release({ ok: true, state: 'completed', output: { content: 'SENSITIVE' } });
     await expect(pending).rejects.toThrow('wecom_peer_authority_changed');
+    peerResult = async () => ({ ok: true, state: 'completed', output: { content: 'SENSITIVE' } });
+    b.write({});
+    target = new WecomBridge(target.options);
+    await source.tick();
+    expect(sourceTask()).toMatchObject({ revoked: true, delivered: true });
+    expect(targetCore.result).toHaveBeenCalledTimes(1);
+    expect([...replies, ...sent.map(message => message.text)].join('\n')).not.toContain('SENSITIVE');
   });
 
   // Mutation: dropping the source's own re-check after the peer answered (peerCall) turns this red.

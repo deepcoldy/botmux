@@ -17,11 +17,14 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { InputDeliveryEvidenceTracker } from '../src/services/input-delivery-evidence.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import * as tokens from '../src/utils/user-token.js';
+import * as larkClient from '../src/im/lark/client.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
+  __testOnly_resetUserAuthorizationCards();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -596,7 +599,7 @@ describe('tracked ordinary input admits authority before private worker IPC', ()
 
 
 it('authorizes the real bound auth-request route from the human origin produced by tracked delivery', async () => {
-  const h = fixture(); h.ds.chatType = 'p2p';
+  const h = fixture(); h.ds.chatType = 'p2p'; h.ds.session.rootMessageId = 'om_auth_root';
   expect(h.tracked()).toBe(true); h.receive(); await h.drain();
   expect(h.ds.managedTurnOrigin?.callerOpenId).toBe('ou_human');
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's1' ? h.ds : undefined);
@@ -604,8 +607,9 @@ it('authorizes the real bound auth-request route from the human origin produced 
     triggerUserAuth: { enabled: true, tools: ['lark-cli'] } } } as any);
   vi.spyOn(identities, 'getIdentity').mockReturnValue({ openId: 'ou_human', type: 'user', source: 'sender', updatedAt: 0 });
   vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(undefined);
-  const oauth = vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({ authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=test',
+  vi.spyOn(tokens, 'requestUserAuthorization').mockResolvedValue({ authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=test',
     scopes: ['offline_access', 'im:chat:read'], expiresIn: 600, poll: vi.fn().mockResolvedValue({ status: 'pending' }) } as any);
+  const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_auth_card');
   setIpcAuthSecret('tracked-auth-test-secret'); cleanups.push(() => setIpcAuthSecret(null));
   const ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true }); cleanups.push(() => ipc.close());
   const accessKey = 'bd'.repeat(32); const path = larkToolBindingPath(config.session.dataDir, 's1');
@@ -617,6 +621,12 @@ it('authorizes the real bound auth-request route from the human origin produced 
     method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': accessKey },
     body: JSON.stringify({ scopes: ['im:chat:read'] }),
   });
-  expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true, authUrl: expect.any(String) });
-  expect(oauth).toHaveBeenCalledOnce(); expect(oauth.mock.calls[0]?.[4]).toBe('ou_human');
+  expect(response.status).toBe(200);
+  const body = await response.json() as Record<string, unknown>;
+  expect(body).toMatchObject({ ok: true, delivery: 'inline' });
+  expect(typeof body.requestId).toBe('string');
+  expect(body.authUrl).toBeUndefined();
+  expect(reply).toHaveBeenCalledWith(h.ds.larkAppId, 'om_auth_root', expect.stringContaining('user_code=test'), 'interactive', true);
+  expect(tokens.requestUserAuthorization).toHaveBeenCalledOnce();
+  expect(vi.mocked(tokens.requestUserAuthorization).mock.calls[0]?.[4]).toBe('ou_human');
 });

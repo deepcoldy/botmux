@@ -2,6 +2,7 @@
  * peer, actor, operation effect and executable are exclusively host derived. */
 import {parseBytedcliCommandDeclaration,type BytedcliCustomCommandRule} from '../core/bytedcli-command-declaration.js';
 import {bytedcliPolicyArray} from '../core/bytedcli-command-path.js';
+import {containsCredentialMaterial} from '../core/credential-shapes.js';
 export const BYTEDCLI_EXEC_SCHEMA = 'botmux.bytedcli-exec.v1' as const;
 export const BYTEDCLI_EXEC_ROUTE = '/api/bytedcli-exec' as const;
 export const BYTEDCLI_EXEC_LIMITS = Object.freeze({
@@ -39,6 +40,13 @@ export interface BytedcliEffectiveIdentity {
   /** Opaque safe host-produced hash, never an email, grant or provider body. */
   readonly accountFingerprint?: string;
 }
+/** Closed upstream metadata only. Provider bodies, headers and messages never
+ * belong in this credential-free response or the durable audit. */
+export interface BytedcliUpstreamDiagnostics {
+  readonly httpStatus?: number;
+  readonly businessCode?: string;
+  readonly logId?: string;
+}
 export interface BytedcliExecResponse {
   readonly schema: typeof BYTEDCLI_EXEC_SCHEMA;
   readonly requestId: string;
@@ -53,6 +61,9 @@ export interface BytedcliExecResponse {
   readonly stderrBase64: string;
   readonly exitCode: number;
   readonly errorCode?: BytedcliExecErrorCode;
+  /** Original failure before an uncertain write overrides errorCode. */
+  readonly failureCode?: BytedcliExecErrorCode;
+  readonly upstream?: BytedcliUpstreamDiagnostics;
 }
 export class BytedcliExecProtocolError extends Error {
   constructor(message: string) { super(message); this.name = 'BytedcliExecProtocolError'; }
@@ -71,6 +82,21 @@ function text(value: unknown, field: string, pattern?: RegExp): string {
 }
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstreamDiagnostics {
+  const rec = record(raw, ['httpStatus', 'businessCode', 'logId'], 'upstream diagnostics');
+  if (rec.httpStatus !== undefined && (!Number.isInteger(rec.httpStatus) || (rec.httpStatus as number) < 100
+    || (rec.httpStatus as number) > 599)) fail('upstream HTTP status');
+  const businessCode = rec.businessCode === undefined ? undefined
+    : text(rec.businessCode, 'upstream business code', /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/);
+  // Anywhere in the field: a prefixed/empty-segment JWT or known token shape
+  // must never reach the wire or the durable audit.
+  if (businessCode && containsCredentialMaterial(businessCode)) fail('upstream business code');
+  const logId = rec.logId === undefined ? undefined : text(rec.logId, 'upstream logId', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+  if (logId && containsCredentialMaterial(logId)) fail('upstream logId');
+  return Object.freeze({ ...(rec.httpStatus !== undefined ? { httpStatus: rec.httpStatus as number } : {}),
+    ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}) });
+}
 
 /** Canonical padded RFC4648 only: Buffer's permissive decoder is insufficient.
  * The length check precedes allocation. Returned bytes are owned by the caller. */
@@ -138,7 +164,7 @@ export function parseBytedcliExecRequest(raw: unknown): BytedcliExecRequest {
 }
 export function parseBytedcliExecResponse(raw: unknown): BytedcliExecResponse {
   const rec = record(decodeJson(raw, 4 * Math.ceil(BYTEDCLI_EXEC_LIMITS.outputBytes / 3) + BYTEDCLI_EXEC_LIMITS.responseMetadataBytes),
-    ['schema', 'requestId', 'operationId', 'operationEffect', 'commandDeclarations', 'effectiveIdentity', 'outcome', 'stdoutBase64', 'stderrBase64', 'exitCode', 'errorCode'], 'response');
+    ['schema', 'requestId', 'operationId', 'operationEffect', 'commandDeclarations', 'effectiveIdentity', 'outcome', 'stdoutBase64', 'stderrBase64', 'exitCode', 'errorCode', 'failureCode', 'upstream'], 'response');
   if (rec.schema !== BYTEDCLI_EXEC_SCHEMA) fail('schema');
   const identity = record(rec.effectiveIdentity, ['kind', 'accountFingerprint'], 'effectiveIdentity');
   if (!['machine', 'actor', 'none'].includes(identity.kind as string)) fail('identity kind');
@@ -153,6 +179,9 @@ export function parseBytedcliExecResponse(raw: unknown): BytedcliExecResponse {
   if (!['completed', 'rejected', 'failed', 'write_outcome_unknown'].includes(rec.outcome as string)) fail('outcome');
   if (!Number.isInteger(rec.exitCode) || (rec.exitCode as number) < 0 || (rec.exitCode as number) > 255) fail('exitCode');
   if (rec.errorCode !== undefined && !(BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(rec.errorCode)) fail('errorCode');
+  if (rec.failureCode !== undefined && (!(BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(rec.failureCode)
+    || rec.outcome === 'completed')) fail('failureCode');
+  const upstream = rec.upstream === undefined ? undefined : parseBytedcliUpstreamDiagnostics(rec.upstream);
   if (rec.outcome !== 'completed' && (rec.exitCode === 0 || rec.errorCode === undefined)) fail('failure result');
   if (rec.outcome === 'write_outcome_unknown'
     && (rec.errorCode !== 'write_outcome_unknown' || !['actor', 'machine'].includes(effectiveIdentity.kind))) fail('unknown write result');
@@ -173,5 +202,7 @@ export function parseBytedcliExecResponse(raw: unknown): BytedcliExecResponse {
     ...(commandDeclarations ? {commandDeclarations} : {}),
     outcome: rec.outcome as BytedcliExecOutcome, stdoutBase64: rec.stdoutBase64 as string,
     stderrBase64: rec.stderrBase64 as string, exitCode: rec.exitCode as number,
-    ...(rec.errorCode !== undefined ? { errorCode: rec.errorCode as BytedcliExecErrorCode } : {}) });
+    ...(rec.errorCode !== undefined ? { errorCode: rec.errorCode as BytedcliExecErrorCode } : {}),
+    ...(rec.failureCode !== undefined ? { failureCode: rec.failureCode as BytedcliExecErrorCode } : {}),
+    ...(upstream ? { upstream } : {}) });
 }

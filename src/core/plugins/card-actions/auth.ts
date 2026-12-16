@@ -18,6 +18,7 @@ import {
   pluginCardActionTokenPath,
   pluginHome,
   pluginImUserBridgeTokenPath,
+  pluginObservationsTokenPath,
   pluginPrivateDir,
   pluginSubstituteIntentTokenPath,
   pluginWebhookTokenPath,
@@ -138,3 +139,9 @@ export const readPluginSubstituteIntentToken = (pluginId: string): string =>
 
 export const getOrCreatePluginSubstituteIntentToken = (pluginId: string): string =>
   getOrCreatePrivatePluginToken(pluginId, pluginSubstituteIntentTokenPath, 'plugin_substitute_intent_token');
+
+export const readPluginObservationsToken = (pluginId: string): string =>
+  readPrivatePluginToken(pluginId, pluginObservationsTokenPath, 'plugin_observations_token');
+
+export const getOrCreatePluginObservationsToken = (pluginId: string): string =>
+  getOrCreatePrivatePluginToken(pluginId, pluginObservationsTokenPath, 'plugin_observations_token');

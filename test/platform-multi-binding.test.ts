@@ -1,4 +1,9 @@
 import './helpers/require-fenced-data-dir.js';
+import {
+  activePlatformCredentialBindingKey,
+  platformAuthorizeUrl,
+  platformBindingUrlForTransport,
+} from '../src/core/platform-credential-source.js';
 import { existsSync, lstatSync, chmodSync, readFileSync, statSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -234,5 +239,25 @@ describe('multi-platform binding store', () => {
     expect(result.removed).toHaveLength(1);
     expect(existsSync(PLATFORM_BINDING_PATH)).toBe(false);
     expect(readPlatformBindings()).toEqual([]);
+  });
+});
+
+describe('hosted transport platform binding URL helpers (#5299)', () => {
+  it('resolves binding key and authorize URL for a non-primary hosted platform instead of the primary binding', () => {
+    upsertPlatformBinding(binding(A, 'primary-machine'));
+    upsertPlatformBinding(binding(B, 'secondary-machine'));
+    setPrimaryPlatformBinding(A);
+
+    const secondaryUrl = platformBindingUrlForTransport({ mode: 'hosted', platformUrl: B });
+    expect(secondaryUrl).toBe(B);
+    expect(platformBindingUrlForTransport({ mode: 'direct' })).toBeUndefined();
+
+    const primaryKey = activePlatformCredentialBindingKey();
+    const secondaryKey = activePlatformCredentialBindingKey(secondaryUrl);
+    expect(secondaryKey).toBe(JSON.stringify([B, 'secondary-machine']));
+    expect(secondaryKey).not.toBe(primaryKey);
+
+    expect(platformAuthorizeUrl(secondaryUrl)).toContain(B);
+    expect(platformAuthorizeUrl()).toContain(A);
   });
 });

@@ -109,6 +109,44 @@ describe('botmux bind <platform-url>', () => {
     expect(output).toContain('[主平台]');
   });
 
+  it.each([
+    {
+      name: 'never configured',
+      current: {},
+      expected: {
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      },
+    },
+    {
+      name: 'existing remote-access user',
+      current: { remoteAccess: true },
+      expected: {
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      },
+    },
+  ])('automatically enables the platform OAuth callback for $name', async ({ current, expected }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+    await cmdBind([A, '--no-open'], deps({ readGlobalConfig: () => current, mergeGlobalConfig }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith(expected);
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain(`OAuth 回调地址: https://m-${MACHINE_A}.platform.example.com/oauth/callback`);
+  });
+
+  it.each([
+    { name: 'explicit loopback', current: { remoteAccess: true, oauthRedirectBase: null } },
+    { name: 'manual origin', current: { remoteAccess: true, oauthRedirectBase: 'https://oauth.example.com' } },
+    { name: 'remote access disabled', current: { remoteAccess: false } },
+  ])('does not overwrite $name', async ({ current }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+    await cmdBind([A, '--no-open'], deps({ readGlobalConfig: () => current, mergeGlobalConfig }));
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
   it('reuses the same-platform machine ID and supports --name / --primary', async () => {
     seed(A, 'existing-machine');
     seed(B, MACHINE_B);
@@ -229,6 +267,70 @@ describe('botmux bind <platform-url>', () => {
     await pending;
     expect(process.exitCode).toBe(1);
     expect(h.bindings).toEqual([]);
+  });
+
+  it('clears an auto-derived callback on unbind without creating a permanent opt-out', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: undefined, oauthRedirectBaseSource: null,
+    });
+  });
+
+  it('pins loopback when unbinding a manually configured matching callback', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({
+        remoteAccess: true, oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+      }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({ oauthRedirectBase: null });
+  });
+
+  it('retries matching callback cleanup after the first config write fails', async () => {
+    seed(A, MACHINE_A);
+    let config = {
+      remoteAccess: true,
+      oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com` as string | null,
+    };
+    let failNextWrite = true;
+    const mergeGlobalConfig = vi.fn((patch: { oauthRedirectBase?: string | null }) => {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error('injected config write failure');
+      }
+      config = { ...config, ...patch };
+    });
+    const retryDeps = deps({ readGlobalConfig: () => config, mergeGlobalConfig });
+    await cmdUnbind([A], retryDeps);
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+    expect(config.oauthRedirectBase).toBe(`https://m-${MACHINE_A}.platform.example.com`);
+
+    process.exitCode = 0;
+    await cmdUnbind([A], retryDeps);
+    expect(config.oauthRedirectBase).toBeNull();
+    expect(mergeGlobalConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves an unrelated manual callback on unbind', async () => {
+    seed(A, MACHINE_A);
+    const mergeGlobalConfig = vi.fn();
+    await cmdUnbind([A], deps({
+      readGlobalConfig: () => ({ remoteAccess: true, oauthRedirectBase: 'https://oauth.example.com' }),
+      mergeGlobalConfig,
+    }));
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
   it('v1 zero-generation bindings cannot be resurrected after the file is deleted', async () => {

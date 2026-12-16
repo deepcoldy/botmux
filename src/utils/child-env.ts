@@ -852,6 +852,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // when bots.json is unreadable.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy snapshot for a sandboxed `botmux send`.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -863,6 +867,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // `botmux send` consume this same session value; it must never enter a
   // co-tenant tmux server's ambient environment.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path (worker-injected per session
+  // when compiledWiki is configured and promptInjection !== 'none'; unset when
+  // absent or zero-injection so stale values never leak across panes).
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // Pi deferred long-first-prompt extension reads one exact per-session file.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   // The Pi extension consumes this default only when a resume opens a new conversation.
@@ -1044,6 +1053,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // env is never a config input for them.
   'BOTMUX_USAGE_DISPLAY',
   'BOTMUX_SHOW_USAGE_QUOTA',
+  'BOTMUX_COST_DISPLAY',
+  // Host-resolved pricing overrides (custom usdCny / model prices) as JSON, so
+  // sandboxed offline sends render the same amount as the host card.
+  'BOTMUX_CARD_PRICING',
   'BOTMUX_REPLY_FOOTER',
   // Per-bot local-address policy, from the worker's init snapshot per session.
   'BOTMUX_HIDE_LOCAL_ADDRESSES',
@@ -1052,6 +1065,9 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // Spawn-time normalized reply style; unset/scrub at every session boundary to
   // avoid cross-bot guide/card drift through a shared persistent backend.
   'BOTMUX_REPLY_STYLE',
+  // Compiled Wiki read-only root & L1 index path; resolved per session from bot/global config.
+  'BOTMUX_WIKI_ROOT',
+  'BOTMUX_WIKI_INDEX',
   // One-shot per-session artifacts and launch values.
   'BOTMUX_PI_INITIAL_PROMPT_FILE',
   'BOTMUX_PI_RESUME_FALLBACK_THINKING',

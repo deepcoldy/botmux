@@ -71,6 +71,9 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
     'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
   ] },
+  { id: 'settings-compiled-wiki', module: 'settings.moduleGeneral', section: 'settings.sectionCompiledWiki', fields: [
+    'settings.compiledWikiRoot', 'settings.compiledWikiMaxLines', 'settings.compiledWikiMaxBytes',
+  ] },
   // 表格型区块在「通用设置」的瀑布流之后单独占满一行，所以排在通用设置最后。
   { id: 'settings-session-env', module: 'settings.moduleGeneral', section: 'sessionEnv.sectionTitle', fields: ['sessionEnv.tmuxTitle'] },
   { id: 'settings-api-tokens', module: 'settings.moduleGeneral', section: 'apiTokens.sectionTitle', fields: [] },

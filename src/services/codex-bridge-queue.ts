@@ -396,6 +396,7 @@ export class CodexBridgeQueue {
   private nextRestoredMarkOrder = 0;
   private lastTranscriptEventTimeMs: number | undefined;
   private collecting: CodexPendingTurn | null = null;
+  private readonly firstProgress = new WeakMap<CodexPendingTurn, NonNullable<CodexBridgeEvent['progressCursor']>>();
   private codexRolloutHandoff?: {
     predecessors: Map<CodexPendingTurn, number | undefined>;
     /** Predecessors protected at the previous observed tick. A release edge
@@ -1556,6 +1557,13 @@ export class CodexBridgeQueue {
     });
     return activeRemaining.length > 0 ? Math.max(...activeRemaining) : undefined;
   }
+  /** First tool row actually attributed to this turn, after the submit and
+   *  ownership checks. Offsets from another transcript are not comparable. */
+  firstProgressOffset(turn: CodexPendingTurn, path: string): number | undefined {
+    const cursor = this.firstProgress.get(turn);
+    return cursor?.jsonlPath === path ? cursor.offset : undefined;
+  }
+
   /** Register the CoT observer (see field doc). */
   setCotObserver(fn: (entries: readonly CodexCotEntry[], turn: CodexPendingTurn) => void): void {
     this.cotObserver = fn;
@@ -1972,6 +1980,7 @@ export class CodexBridgeQueue {
         && target.recoveryOffsetAtMark !== undefined
         && ev.progressCursor.offset < target.recoveryOffsetAtMark) return;
       if (target.sourceSessionId && ev.sourceSessionId && target.sourceSessionId !== ev.sourceSessionId) return;
+      if (ev.progressCursor && !this.firstProgress.has(target)) this.firstProgress.set(target, ev.progressCursor);
       if (this.midTurnReplyObserver) {
         try { this.midTurnReplyObserver(ev, target); } catch { /* observer channel — never break attribution */ }
       }
@@ -2318,8 +2327,13 @@ export function pruneExpiredPreStartHeadsAndEmit(
 ): CodexPendingTurn[] {
   const dropped = queue.pruneExpiredPreStartHeads(nowMs);
   if (dropped.length > 0) {
-    onDropped?.(dropped);
-    emitReady();
+    try {
+      onDropped?.(dropped);
+    } finally {
+      // Notification/terminal callbacks are fallible IPC producers too. Their
+      // failure must not strand a replayed successor that is already ready.
+      emitReady();
+    }
   }
   return dropped;
 }

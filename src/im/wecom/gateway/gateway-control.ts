@@ -4,6 +4,7 @@ import { loadDashboardSecret } from '../../../dashboard/auth.js';
 import { dashboardSecretPath } from '../../../core/dashboard-secret.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  type WecomOnboardingTipsRequest,
   type WecomSessionControlRequest,
   type WecomTerminalAuthorization,
   type WecomTerminalAuthorizeRequest,
@@ -39,6 +40,7 @@ export async function startWecomGatewayControl(options: {
         WECOM_GATEWAY_CONTROL_PATHS.sessionControl,
         WECOM_GATEWAY_CONTROL_PATHS.peer,
         WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize,
+        WECOM_GATEWAY_CONTROL_PATHS.onboardingTips,
       ].includes(req.url ?? '')) {
         return reply(404, { ok: false });
       }
@@ -54,7 +56,7 @@ export async function startWecomGatewayControl(options: {
       if (!verified.ok) {
         return reply(verified.httpStatus, { ok: false, error: 'unauthorized' });
       }
-      let body: WecomSessionControlRequest;
+      let body: WecomSessionControlRequest & Partial<WecomOnboardingTipsRequest>;
       try {
         body = JSON.parse(verified.bodyRaw);
       } catch {
@@ -64,6 +66,13 @@ export async function startWecomGatewayControl(options: {
         || (![WECOM_GATEWAY_CONTROL_PATHS.peer, WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize].includes(req.url ?? '')
           && body.coreIdentity !== options.coreIdentity)) {
         return reply(409, { ok: false, error: 'stale_instance' });
+      }
+      if (req.url === WECOM_GATEWAY_CONTROL_PATHS.onboardingTips) {
+        if (typeof body.ownerHash !== 'string' || !/^[a-f0-9]{64}$/.test(body.ownerHash)) {
+          return reply(400, { ok: false, error: 'invalid_request' });
+        }
+        const ok = await options.bridge.sendOnboardingTips(body.ownerHash).catch(() => false);
+        return reply(ok ? 200 : 409, { ok });
       }
       if (req.url === WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize) {
         // Unvalidated wire input: terminalAuthorization allows only an exact match with a live task.

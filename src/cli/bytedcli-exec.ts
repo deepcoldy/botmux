@@ -73,6 +73,13 @@ function send(port:number,body:string,signal:AbortSignal):Promise<Buffer>{
     });req.once('error',reject);req.end(body);
   });
 }
+function reportOperationDiagnostic(error: unknown, stderr: (buffer: Buffer) => void, context = ''): void {
+  if (!(error instanceof BytedcliOperationPolicyError) || !error.diagnostic) return;
+  const { operationId, missingFlags, invalidFlags } = error.diagnostic;
+  const reasons = [missingFlags.length ? `missing flags: ${missingFlags.join(', ')}` : '',
+    invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : ''].filter(Boolean);
+  stderr(Buffer.from(`bytedcli: ${context}${operationId} rejected${reasons.length ? ` (${reasons.join('; ')})` : ''}\n`));
+}
 /** No secret, caller PID, account, HOME, cwd or executable crosses the wire.
  * Routing hints are untrusted; the daemon proves the actual TCP socket holder. */
 export async function runBytedcliExecClient(options:BytedcliExecClientOptions):Promise<number>{
@@ -106,7 +113,20 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     if (operation.execution === 'host-git' && response.outcome !== 'rejected' && response.effectiveIdentity.kind !== 'actor') throw new Error('response_unverified');
     options.stdout(decodeBytedcliBase64(response.stdoutBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
     options.stderr(decodeBytedcliBase64(response.stderrBase64,BYTEDCLI_EXEC_LIMITS.outputBytes));
-    if(response.errorCode)options.stderr(Buffer.from(`bytedcli: ${response.errorCode} (requestId=${requestId})\n`));
+    if(response.errorCode){
+      options.stderr(Buffer.from(`bytedcli: ${response.errorCode} (requestId=${requestId})\n`));
+      const details = [ ...(response.failureCode ? [`failureCode=${response.failureCode}`] : []),
+        ...(response.upstream?.httpStatus !== undefined ? [`httpStatus=${response.upstream.httpStatus}`] : []),
+        ...(response.upstream?.businessCode !== undefined ? [`businessCode=${response.upstream.businessCode}`] : []),
+        ...(response.upstream?.logId !== undefined ? [`logId=${response.upstream.logId}`] : []) ];
+      if(details.length)options.stderr(Buffer.from(`bytedcli: ${details.join(' ')}\n`));
+      if (response.errorCode === 'unsupported_operation' && response.outcome === 'rejected' && !response.commandDeclarations) {
+        // The host chooses active declarations. These hints describe only the
+        // default grammar and never override an accepted manual declaration.
+        try { parseBytedcliOperation(snapshot.argv, snapshot.inputs); }
+        catch (error) { reportOperationDiagnostic(error, options.stderr, 'default grammar: '); }
+      }
+    }
     return operation.execution==='host-git' && response.outcome==='write_outcome_unknown'?75:response.exitCode;
   }catch(error){
     const unknown=submitted&&isBytedcliWriteLike(effect);
@@ -115,6 +135,7 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     const code = !submitted && error instanceof BytedcliOperationPolicyError
       ? error.code : unknown ? 'write_outcome_unknown' : 'broker_request_failed';
     options.stderr(Buffer.from(`bytedcli: ${code} (requestId=${requestId})\n`));
+    if (!submitted) reportOperationDiagnostic(error, options.stderr);
     return unknown?75:77;
   }finally{clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
 }

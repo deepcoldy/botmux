@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'n
 import { setTimeout as delay } from 'node:timers/promises';
 import { findOncallChat, type BotConfig } from '../bot-registry.js';
 import { config } from '../config.js';
+import { normalizeTraceFollowup } from '../core/oncall-trace-followup.js';
 import { turnFinishedStatus, type TurnFinishedTerminalStatus } from '../core/turn-finished-event.js';
 import { readSkillFrontmatter } from '../core/skills/frontmatter.js';
 import { directSkillNames, packIdsInPolicy } from '../core/skills/references.js';
@@ -24,6 +25,8 @@ import { oncallTraceLockDirectory } from './project-authority-paths.js';
 import {
   boundedTraceText, encodeTraceArtifact, maxArtifactBytes, persistTraceArtifact, safeTraceTurnId, traceLabel,
 } from './oncall-trace-artifact.js';
+import { maxEventBytes, reverseTraceEvents } from './oncall-trace-events.js';
+import type { FollowupCursor } from './oncall-trace-followup.js';
 import { scrubTraceArtifactText } from './oncall-trace-scrub.js';
 import { traceRepoVersions, type TraceRepoVersion } from './oncall-trace-repo.js';
 import { hashTraceSkill, type SkillHash } from './oncall-trace-skills.js';
@@ -44,6 +47,12 @@ export { suggestOncallTraceDir } from '../utils/oncall-trace-path.js';
 
 export interface OncallTraceMeta {
   schemaVersion: 1;
+  recordedFeedbackKeys?: string[];
+  interruptedFeedbackKeys?: string[];
+  threadFollowup?: FollowupCursor;
+  chatFollowup?: FollowupCursor;
+  /** Never collect replies from before a resume or a settled turn. */
+  followupAfter?: string;
   expired?: true;
   retentionBoundary?: true;
   /** Code and Skill versions when the CLI last started, before any turn. */
@@ -71,7 +80,8 @@ export interface OncallTraceMeta {
 
 type TraceDirValidation = { ok: true; resolvedPath: string } | { ok: false; error: string };
 type MessageCursor = { transcript: string; offset: number; prefixSha256?: string };
-type TraceProgress = Pick<OncallTraceMeta, 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
+type TraceProgress = Pick<OncallTraceMeta, 'recordedFeedbackKeys' | 'interruptedFeedbackKeys' | 'threadFollowup' | 'chatFollowup' | 'followupAfter'
+  | 'status' | 'updatedAt' | 'closedAt' | 'turnCount' | 'recordedTurnIds'
   | 'cliId' | 'cliSessionId' | 'transcriptPath' | 'model' | 'workingDir'>
   & TraceCursors;
 type TraceCursors = {
@@ -102,7 +112,7 @@ type DiskMeta = OncallTraceMeta & TraceCursors & {
   };
 };
 
-type TraceSession = Pick<Session, 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
+type TraceSession = Pick<Session, 'larkAppId' | 'closedAt' | 'lastTurn' | 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
   | 'createdAt' | 'rootMessageId' | 'scope' | 'workingDir' | 'cliId' | 'cliSessionId'
   | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'oncallTraceRoot' | 'status'>;
 type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>
@@ -119,7 +129,6 @@ type TraceTurn = {
   senderOpenId?: string;
 };
 
-const maxEventBytes = 64 * 1024;
 const maxMetaBytes = 512 * 1024;
 const maxSkillBytes = 64 * 1024;
 const maxTraceTranscriptBytes = 2 * 1024 * 1024;
@@ -335,7 +344,7 @@ function withTraceFiles<T>(root: string, path: string, operation: (files: TraceF
   } finally { closeSync(fd); }
 }
 
-function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'improvements' | 'changes' | 'bytedcli', operation: (files: TraceFiles) => T): T {
+function withArtifactDir<T>(parent: TraceFiles, name: 'inputs' | 'tools' | 'skills' | 'versions' | 'improvements' | 'changes' | 'bytedcli' | 'followups', operation: (files: TraceFiles) => T): T {
   const child = join(parent.dir, name);
   const path = join(parent.path, name);
   let created = false;
@@ -687,7 +696,9 @@ function prepareSessionOncallTraceDir({
       writeMeta(files, {
         ...meta, cliId, cliSessionId, transcriptPath, model, workingDir, loadedSkills, artifactCursor,
         artifactBaselineRequired, artifactBaselineEmpty, startVersionsCaptureId: captureId, startVersions: undefined,
-        status: 'active', expired: undefined, closedAt: null, updatedAt: now.toISOString(),
+        followupAfter: meta.status === 'closed' ? new Date(Math.max(now.getTime(), Date.parse(meta.closedAt!) || 0)).toISOString()
+          : meta.followupAfter,
+        status: 'active', expired: undefined, threadFollowup: undefined, chatFollowup: undefined, closedAt: null, updatedAt: now.toISOString(),
       });
       return path;
     });
@@ -722,9 +733,21 @@ function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
   if (!pending) return meta;
-  const size = fstatSync(fd).size;
+  let size = fstatSync(fd).size;
   if (size < pending.offset || size > pending.offset + pending.bytes
     || pending.bytes < 1 || pending.bytes > maxEventBytes) throw new Error('session_trace_events_changed');
+  // The daemon has no live session to re-emit an interrupted close. Recover
+  // only its exact deterministic event, never synthesize opt-in from today's
+  // settings. The usual digest check below still verifies the completed line.
+  if (size < pending.offset + pending.bytes && previous.status === 'active'
+    && pending.progress.status === 'closed' && (pending.progress.threadFollowup ?? pending.progress.chatFollowup)?.phase === 'initial') {
+    const close = Buffer.from(encodeSafeEvent({ type: 'session_closed', at: pending.progress.closedAt, reason: 'closed' }) + '\n');
+    if (close.length === pending.bytes && sha256(close) === pending.sha256) {
+      ftruncateSync(fd, pending.offset);
+      writeFileSync(fd, close);
+      size = fstatSync(fd).size;
+    }
+  }
   let recovered: DiskMeta = previous;
   if (size === pending.offset + pending.bytes) {
     const data = Buffer.alloc(pending.bytes);
@@ -735,9 +758,15 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
     for (const field of clearedProgressFields) {
       if (pending.cleared?.includes(field)) delete recovered[field];
     }
-  } else if (size > pending.offset) {
+  } else {
     // Only an incomplete record is removed. All completed history stays intact.
-    ftruncateSync(fd, pending.offset);
+    if (size > pending.offset) ftruncateSync(fd, pending.offset);
+    // A turn or close may reconcile the torn line before the card callback
+    // is retried. Keep only its receipt hash, never the comment or operator.
+    const key = pending.progress.recordedFeedbackKeys?.at(-1);
+    if (key && !previous.interruptedFeedbackKeys?.includes(key)) {
+      recovered.interruptedFeedbackKeys = [...(previous.interruptedFeedbackKeys ?? []), key].slice(-32);
+    }
   }
   fsyncSync(fd);
   writeMeta(files, recovered);
@@ -1095,6 +1124,7 @@ export async function recordOncallTraceTurn({
           const progressBase: TraceProgress = {
             cliId, cliSessionId, transcriptPath: meta.transcriptPath, model, workingDir,
             status: meta.status, closedAt: meta.closedAt, updatedAt: at,
+            followupAfter: session.scope === 'chat' ? meta.followupAfter : at,
             turnCount: meta.turnCount + Number(!alreadyRecorded),
             recordedTurnIds: alreadyRecorded
               ? meta.recordedTurnIds : [...meta.recordedTurnIds, key].slice(-maxRecordedTurns),
@@ -1272,12 +1302,77 @@ export async function recordOncallTraceTurn({
   } catch (error) { warn('record turn repository versions', error); }
 }
 
+function unchangedProgress(meta: DiskMeta): TraceProgress {
+  const { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty } = meta;
+  return { cliId, cliSessionId, transcriptPath, model, workingDir, status, closedAt, updatedAt,
+    turnCount, recordedTurnIds, messageCursor, artifactCursor, protectedGap, artifactBaselineRequired, artifactBaselineEmpty };
+}
+
+/** Only the daemon's current owned session can authorize supplementary reads
+ * or writes. Never trust an app, chat, thread or path from a trace artifact. */
+export async function withOncallTraceSupplement<T>(
+  { bot, session, protection, fresh }: TraceContext & { protection: Protection; fresh(): TraceSession | undefined },
+  use: (meta: OncallTraceMeta, writer: {
+    append(event: object, progress: Pick<TraceProgress, 'threadFollowup' | 'chatFollowup' | 'recordedFeedbackKeys' | 'interruptedFeedbackKeys'>): void;
+    save(cursor: FollowupCursor): void;
+    publish(data: string): string;
+    hasFeedback(id: string, revision: number): boolean;
+  }) => T,
+): Promise<T | undefined> {
+  const path = session.oncallTraceDir;
+  if (!path || !isOncallTraceEligible(bot, session)) return;
+  try {
+    return await withQueuedTraceLock(traceLockTarget(bot, session), () => {
+      const publish = () => {
+        const row = fresh();
+        if (!row || row.sessionId !== session.sessionId || row.chatId !== session.chatId
+          || row.larkAppId && row.larkAppId !== bot.larkAppId || row.oncallTraceDir !== path
+          || row.rootMessageId !== session.rootMessageId || row.scope !== session.scope
+          || bot.protectedResults || session.protectedResults || !isOncallTraceEligible(bot, row)
+          || isProtected(bot, row, protection)) return;
+        return withTraceFiles(sessionTraceRoot(bot, row), path, files => {
+          const stored = readMeta(files, bot, row);
+          if (stored.expired) return;
+          let result: T | undefined;
+          withEventFile(join(files.dir, 'events.jsonl'), fd => {
+            const meta = reconcileAppend(files, fd, stored);
+            if (meta.expired || meta.protectedGap || meta.rootMessageId !== row.rootMessageId) return;
+            result = use(meta, {
+              append: (event, progress) => appendEvent(files, fd, meta, encodeSafeEvent(event),
+                { ...unchangedProgress(meta), ...progress }),
+              save: cursor => writeMeta(files, { ...meta, [row.scope === 'chat' ? 'chatFollowup' : 'threadFollowup']: cursor }),
+              publish: data => withArtifactDir(files, 'followups', dir => {
+                const leaf = sha256(Buffer.from(data)) + '.json';
+                const saved = persistTraceArtifact(dir.dir, dir.fd, leaf, () => data);
+                if (JSON.stringify(saved) + '\n' !== data) throw new Error('trace_followup_changed');
+                return 'followups/' + leaf;
+              }),
+              hasFeedback: (id, revision) => {
+                for (const event of reverseTraceEvents(fd)) {
+                  if (event.type === 'feedback' && event.feedbackId === id && event.revision === revision) return true;
+                }
+                return false;
+              },
+            });
+          });
+          return result;
+        });
+      };
+      return protection.withTraceProtectionFence ? protection.withTraceProtectionFence(session.chatId, publish) : publish();
+    });
+  } catch (error) {
+    if (!isMissing(error)) warn('write supplement', error);
+  }
+}
+
 export async function recordOncallTraceClosed({
-  bot, session, reason, stillClosed, now = new Date(),
-}: TraceContext & { reason: string; stillClosed?: () => boolean }): Promise<void> {
+  bot, session, reason, stillClosed, onFollowupDue, now = new Date(),
+}: TraceContext & { reason: string; stillClosed?: () => boolean; onFollowupDue?: () => Promise<void> }): Promise<void> {
   try {
     const path = session.oncallTraceDir;
     if (!path) return;
+    let due = false;
     await withQueuedTraceLock(traceLockTarget(bot, session), () => {
       if (stillClosed && !stillClosed()) return;
       clearOncallTraceInputs(session.sessionId);
@@ -1287,17 +1382,28 @@ export async function recordOncallTraceClosed({
           const meta = reconcileAppend(files, fd, stored);
           if (meta.status === 'closed') return;
           const at = now.toISOString();
+          const chat = session.scope === 'chat';
+          const settings = normalizeTraceFollowup(chat ? bot.defaultOncall?.traceChatFollowup : bot.defaultOncall?.traceThreadFollowup);
+          // A flat chat has no thread boundary. Require a delivered reply, and
+          // measure its window from delivery even if the idle close is late.
+          const deliveredAt = session.lastTurn?.outcome === 'delivered' ? session.lastTurn.deliveredAt ?? session.lastTurn.at : NaN;
+          const start = chat ? deliveredAt : now.getTime();
+          const cursor: FollowupCursor | undefined = settings?.enabled && !meta.expired && !meta.protectedGap
+            && !bot.protectedResults && !session.protectedResults && (chat || session.rootMessageId)
+            && (!chat || (Number.isSafeInteger(start) && start >= Date.parse(session.createdAt) && start <= now.getTime()))
+            && session.rootMessageId === meta.rootMessageId && isOncallTraceEligible(bot, session)
+            ? { phase: 'initial', until: start + settings.delayHours * 3600_000,
+              sessionClosedAt: session.closedAt, nextAt: now.getTime(), failures: 0, messageKeys: [] } : undefined;
           appendEvent(files, fd, meta, encodeSafeEvent({ type: 'session_closed', at, reason }), {
-            cliId: meta.cliId, cliSessionId: meta.cliSessionId, transcriptPath: meta.transcriptPath,
-            model: meta.model, workingDir: meta.workingDir,
-            status: 'closed', closedAt: at, updatedAt: at, turnCount: meta.turnCount,
-            recordedTurnIds: meta.recordedTurnIds, messageCursor: meta.messageCursor,
-            artifactCursor: meta.artifactCursor, protectedGap: meta.protectedGap,
-            artifactBaselineRequired: meta.artifactBaselineRequired, artifactBaselineEmpty: meta.artifactBaselineEmpty,
+            ...unchangedProgress(meta), status: 'closed', closedAt: at, updatedAt: at,
+            [chat ? 'chatFollowup' : 'threadFollowup']: cursor,
           });
-      });
+          due = !!cursor;
+        });
       });
     });
+    // The durable cursor is committed before any network request or callback.
+    if (due && onFollowupDue) void onFollowupDue().catch(() => warn('start thread followup', undefined));
   } catch (error) { warn('record session close', error); }
 }
 
@@ -1319,7 +1425,8 @@ export function withStoredOncallTrace<T>(
     // Keep cursor watermarks so an explicit resume cannot re-import expired messages.
     if (expire && value === true) writeMeta(files, {
       ...meta, expired: true, retentionBoundary: true, artifactBaselineRequired: true, artifactBaselineEmpty: undefined,
-      turnCount: 0, recordedTurnIds: [], startVersions: undefined, loadedSkills: [],
+      turnCount: 0, recordedTurnIds: [], recordedFeedbackKeys: undefined, interruptedFeedbackKeys: undefined,
+      threadFollowup: undefined, chatFollowup: undefined, startVersions: undefined, loadedSkills: [],
     });
     return value;
   });

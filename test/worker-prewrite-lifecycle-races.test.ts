@@ -131,6 +131,9 @@ describe('Codex deferred-precheck lifecycle ownership', () => {
     expect(staleSettlement).not.toHaveBeenCalled();
     expect(h.scope.emitTurnTerminal).toHaveBeenCalledWith(
       'startup-turn', 'failed', 'cli_startup_failed', undefined, undefined, false,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      // 14th arg: fatal startup reconciliation retains the commit-unknown claim.
+      false,
     );
     expectNoPaste(h, backend);
   });

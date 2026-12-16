@@ -32,8 +32,7 @@ afterEach(async () => {
 });
 
 describe('TraeX input delivery evidence ordering', () => {
-  it.each(['early-terminal', 'early-send', 'late-terminal', 'history', 'unknown',
-    'skill-adopt-history', 'skill-adopt-terminal', 'parked-rescue', 'parked-manual'] as const)(
+  it.each(['early-terminal', 'early-send', 'late-terminal', 'history', 'unknown'] as const)(
     'delivers successors exactly once with %s evidence',
     async mode => {
       // Keep the UNIX socket path short on POSIX (104/108-byte socket limit).

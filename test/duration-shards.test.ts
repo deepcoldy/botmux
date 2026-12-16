@@ -142,6 +142,23 @@ describe('duration-balanced unit shards', () => {
     expect(plan.map(shard => shard.load)).toEqual([602, 602]);
   });
 
+  it('balances the critical path when a file must run after the parallel groups', () => {
+    const serial = 'test/serial.test.ts';
+    const normal = Array.from({ length: 8 }, (_, index) => `test/normal-${index}.test.ts`);
+    const t = { files: Object.fromEntries([serial, ...normal].map(file => [file, 80])) };
+    const plan = planShards([serial, ...normal], t, 2, { serialAfterFiles: new Set([serial]), parallelism: 4 });
+    const serialShard = plan.find(shard => shard.files.includes(serial))!;
+    const otherShard = plan.find(shard => !shard.files.includes(serial))!;
+    // The serial file weighs 4 × 80 only for planning. Its shard therefore gets
+    // two normal files while the other gets six: 160/4 + 80 == 480/4 == 120.
+    expect(serialShard.files.filter(file => file !== serial)).toHaveLength(2);
+    expect(otherShard.files).toHaveLength(6);
+    expect(serialShard.load / 4).toBe(otherShard.load / 4);
+    expect(serialShard.load / 4).toBe(120);
+    expect(t.files[serial]).toBe(80);
+    expect(() => planShards([serial], t, 1, { serialAfterFiles: new Set([serial]), parallelism: 0 })).toThrow();
+  });
+
   it('weighs a file the table has never seen at the median recorded duration, plus start-up cost', () => {
     const t = { perFileOverhead: 0.5, files: { 'test/a.test.ts': 10, 'test/b.test.ts': 2, 'test/c.test.ts': 1, 'test/gone.test.ts': 1000 } };
     const plan = planShards(['test/a.test.ts', 'test/b.test.ts', 'test/c.test.ts', 'test/new.test.ts'], t, 1);

@@ -445,4 +445,77 @@ describe('durable session control dispatch', () => {
     expect(events).toEqual(['execute:close', 'commit:close', 'execute:resume', 'commit:resume']);
     await store.close();
   });
+
+  it('invokes prepareAttempt only for pending operations with the exact next attempt number (#5284)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-dispatch-prepare-'));
+    tempDirs.push(dir);
+    let now = 10;
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const input = controlInput();
+
+    // Seed an attempting@1 operation from crashed owner-a.
+    const leaseA = await store.acquireSessionLease({
+      sessionKey: 'om_root::cli_test',
+      ownerId: 'owner-a',
+      leaseDurationMs: 1_000,
+    });
+    if (leaseA.kind !== 'acquired') throw new Error('expected lease');
+    await store.enqueueControlOperation({
+      lease: leaseA.lease,
+      operation: {
+        operationId: input.control.operationId,
+        sessionKey: 'om_root::cli_test',
+        payload: { action: 'close', sessionId: 'session-1' },
+        createdAt: 1,
+      },
+    });
+    await store.beginControlOperationAttempt({
+      lease: leaseA.lease,
+      operationId: input.control.operationId,
+    });
+
+    now = 5_000;
+    const preparedAttempts: number[] = [];
+    const executedAttempts: number[] = [];
+    const reconciledAttempts: number[] = [];
+    const dispatchB = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: 'owner-b',
+      resolve: async () => ({
+        kind: 'target',
+        target: {
+          sessionKey: 'om_root::cli_test',
+          operationPayload: { action: 'close', sessionId: 'session-1' },
+          prepareAttempt: async nextAttempt => { preparedAttempts.push(nextAttempt); },
+          execute: async (_signal, attempt) => {
+            executedAttempts.push(attempt.attempt);
+            return { kind: 'completed', result: { status: 'closed' } };
+          },
+          reconcile: async (_signal, operation) => {
+            reconciledAttempts.push(operation.attempts);
+            return {
+              kind: 'not_applied',
+              error: 'proved before effect',
+              evidence: { attempt: operation.attempts },
+            };
+          },
+          commit: async () => undefined,
+        },
+      }),
+    });
+
+    // Claim 1: row is attempting -> prepareAttempt MUST NOT run; fences -> reconciles attempt 1 -> pending.
+    await expect(dispatchB(input.control, input.context)).rejects.toThrow(
+      'durable session control backend proved not-applied; retrying safely',
+    );
+    expect(preparedAttempts).toEqual([]);
+    expect(reconciledAttempts).toEqual([1]);
+    expect(executedAttempts).toEqual([]);
+
+    // Claim 2: row is pending (attempts=1) -> prepareAttempt(2) runs before begin -> execute(attempt=2)!
+    await expect(dispatchB(input.control, input.context)).resolves.toEqual({ kind: 'settled' });
+    expect(preparedAttempts).toEqual([2]);
+    expect(executedAttempts).toEqual([2]);
+    await store.close();
+  });
 });

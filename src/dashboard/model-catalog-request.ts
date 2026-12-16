@@ -12,6 +12,7 @@ import {
 } from '../setup/cli-selection.js';
 
 export interface ModelCatalogProbeContext {
+  readonly dshProfile?: string;
   cliId: ReturnType<typeof resolveCliSelection>['cliId'];
   runtimeExecutable: string | undefined;
   runtimeContext: string | undefined;
@@ -95,6 +96,7 @@ export function modelCatalogProbeContext(
   return {
     cliId,
     runtimeExecutable,
+    ...(runtimeApplies && cliId === 'dsh' ? { dshProfile: botConfig.dshProfile } : {}),
     // configDir 参与身份：同一 CLI 的不同 profile 是不同账户，缓存不能混。
     runtimeContext: runtimeApplies
       ? `${botConfig.larkAppId}:${cliId}:${runtimeExecutable ?? 'default'}${configDir ? `:${configDir}` : ''}`
@@ -201,6 +203,7 @@ export function dashboardModelCatalogProbeOptions(
     probeEnv: probeContext.probeEnv,
     probeSettingsEnv: probeContext.probeSettingsEnv,
     probeConfigDir: probeContext.configDir,
+    ...(probeContext.dshProfile ? { dshProfile: probeContext.dshProfile } : {}),
     runtimeExecutable: probeContext.runtimeExecutable,
   };
 }
