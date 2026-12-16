@@ -2248,8 +2248,6 @@ export function renderIdentityWrapper(
       '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
       '      esac',
       '      exit 0 ;;',
-      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
-      '      printf \'%s\n\' "botmux: 本轮 Webhook JWT 仅由受管工具使用。" >&2; exit 77 ;;',
       '  esac',
       ...bytedcliRegionalSelection().map(line => `  ${line}`),
     ] : []),

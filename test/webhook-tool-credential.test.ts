@@ -182,3 +182,20 @@ test('bytedcli wrapper handles a Webhook Git ticket without running native login
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('bytedcli wrapper gives a Webhook turn its own ByteCloud JWT', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-webhook-cli-test-'));
+  const resolver = join(dir, 'resolver');
+  const real = join(dir, 'real');
+  const wrapper = join(dir, 'bytedcli');
+  try {
+    writeFileSync(resolver, '#!/bin/sh\nprintf \'%s\\n\' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_TURN=trg_runas_webhook_a BYTEDCLI_USER_CLOUD_JWT=cloud.person.token\n');
+    writeFileSync(real, '#!/bin/sh\nprintf \'%s %s\\n\' "$*" "$BYTEDCLI_USER_CLOUD_JWT"\n', { mode: 0o700 });
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', real, 'proven', ['/bin/sh', resolver]));
+    const result = spawnSync('/bin/sh', [wrapper, 'auth', 'get-bytecloud-jwt-token'], { encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('auth get-bytecloud-jwt-token cloud.person.token');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
