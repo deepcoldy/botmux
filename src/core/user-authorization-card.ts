@@ -290,19 +290,28 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
     }
   }
   if (!delivery) {
+    // Fold the reset generation into the shared delivery fence so a reset that
+    // lands inside the fallback (after the first send started) cancels later
+    // attempts; wrap replyInPlace too because the "sent privately" hint and the
+    // final failure notice are issued outside that fence. The generation never
+    // changes outside the test-only reset, so production is unaffected.
+    const generationCurrent = () => generation === resetGeneration && input.isCurrent?.() !== false;
     delivery = await deliverAuthLink({
       privateChat: false,
       openId: input.openId,
       text: fallbackText,
       card,
       locale: input.locale,
-      replyInPlace: input.replyText,
+      replyInPlace: async (text: string) => {
+        if (generation !== resetGeneration) return;
+        return input.replyText(text);
+      },
       sendDirect: async openId => { record.messageId = await sendUserMessage(input.appId, openId, card, 'interactive'); },
       ...(input.chatId ? { sendEphemeral: async (openId, ephemeralCard) => {
         record.messageId = await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard);
       } } : {}),
       ...(input.outOfRange ? { outOfRange: input.outOfRange } : {}),
-      ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
+      isCurrent: generationCurrent,
     });
   }
   record.delivery = delivery;

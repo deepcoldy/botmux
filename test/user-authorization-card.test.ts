@@ -503,4 +503,46 @@ describe('user authorization Card 2.0', () => {
     // poll (whose mock may reconfigure shared token mocks) must not run.
     expect(poll).not.toHaveBeenCalled();
   });
+
+  it('suppresses the sent-privately hint when reset lands while the fallback DM is in flight', async () => {
+    vi.useFakeTimers();
+    const replyCard = vi.fn(async () => { throw new Error('inline unavailable'); });
+    const replyText = vi.fn(async () => 'om_text');
+    let finishDm!: (value: string) => void;
+    vi.mocked(sendUserMessage).mockImplementation(
+      () => new Promise<string>(resolve => { finishDm = resolve; }),
+    );
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true, chatId: 'oc_group',
+      authorization: authorization(), replyText, replyCard,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendUserMessage).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishDm('om_dm');
+    await pending;
+    // The DM write already dispatched cannot be recalled, but its follow-up
+    // "sent privately" hint must not be written after teardown.
+    expect(replyText).not.toHaveBeenCalled();
+  });
+
+  it('does not start the ephemeral fallback when reset lands while the DM fails', async () => {
+    vi.useFakeTimers();
+    const replyCard = vi.fn(async () => { throw new Error('inline unavailable'); });
+    const replyText = vi.fn(async () => 'om_text');
+    let failDm!: (error: Error) => void;
+    vi.mocked(sendUserMessage).mockImplementation(
+      () => new Promise<string>((_resolve, reject) => { failDm = reject; }),
+    );
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true, chatId: 'oc_group',
+      authorization: authorization(), replyText, replyCard,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendUserMessage).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    failDm(new Error('dm refused'));
+    await pending;
+    expect(sendEphemeralCard).not.toHaveBeenCalled();
+  });
 });
