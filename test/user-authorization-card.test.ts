@@ -379,4 +379,48 @@ describe('user authorization Card 2.0', () => {
     expect(poll).not.toHaveBeenCalled();
     expect(updateMessage).not.toHaveBeenCalled();
   });
+
+  it('does not resend an ephemeral card when reset lands inside the terminal delete', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sendUserMessage).mockRejectedValue(new Error('DM unavailable'));
+    vi.mocked(sendEphemeralCard).mockResolvedValue('om_ephemeral_1');
+    let finishDelete!: (value: boolean) => void;
+    vi.mocked(deleteEphemeralCard).mockImplementation(
+      () => new Promise<boolean>(resolve => { finishDelete = resolve; }),
+    );
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: false, chatId: 'oc_group',
+      authorization: auth, replyText: vi.fn(async () => 'om_public'), replyCard: vi.fn(),
+    });
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishDelete(true);
+    await vi.advanceTimersByTimeAsync(0);
+    // The deleted ephemeral message must not be replaced by a card after teardown.
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not arm a duplicate watcher when a stale poll rejects after rebind', async () => {
+    vi.useFakeTimers();
+    let rejectOld!: (error: Error) => void;
+    const original = authorization();
+    original.poll = vi.fn(() => new Promise<{ status: 'pending' }>((_resolve, reject) => { rejectOld = reject; }));
+    const replacement = authorization(NEXT_STATE, true);
+    replacement.poll = vi.fn(() => new Promise<{ status: 'pending' }>(() => {}));
+    vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
+    await deliver(original);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(original.poll).toHaveBeenCalledOnce();
+    await handleUserAuthorizationCardAction(action(USER_OAUTH_LOOPBACK_ACTION), APP);
+    // The old poll fails after the rebind; its catch path must not reschedule a
+    // second chain that would double-poll the replacement authorization.
+    rejectOld(new Error('transient local read failure'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replacement.poll).toHaveBeenCalledTimes(1);
+  });
 });
