@@ -23644,22 +23644,25 @@ export async function transferSession(
 /** CLIs whose native fork primitive creates an independent conversation.
  *  Antigravity runs its interactive /fork before the first ready/input edge;
  *  the others can drive it at cold spawn (Claude family / Grok: `--fork-session`; Codex/TraeX
- *  terminal: `<cli> fork <id>`). App-server backends (codex-app, or a Codex-family CLI running in
+ *  terminal: `<cli> fork <id>`). Codex App uses thread/fork. Backends (a Codex-family CLI running in
  *  Hybrid RPC mode) keep state in a live app-server process + SQLite and have no
  *  byte-level fork we can reproduce — they are refused. Riff / other pure-remote
  *  backends have no local rollout to fork either. */
 const FORK_CAPABLE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
-  'claude-code', 'seed', 'relay', 'codex', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops',
+  'claude-code', 'seed', 'relay', 'codex', 'codex-app', 'traex', 'grok', 'antigravity', 'qodercli', 'onlyloops',
 ]);
 
 /** True when this session can be byte-level forked via a CLI-native primitive.
- *  Refuses codex-app outright, and refuses a plain `codex` session that is
+ *  Refuses a plain `codex` session that is
  *  running in Hybrid RPC mode (its live thread lives in the app-server, not a
  *  forkable local rollout). */
 export function isForkCapableSession(ds: DaemonSession): boolean {
   const botCfg = getBot(ds.larkAppId).config;
   const cliId = sessionCliId(ds, botCfg);
   if (!FORK_CAPABLE_CLI_IDS.has(cliId)) return false;
+  if (isCodexAppCliId(cliId)) return ds.session.status === 'active' && !isRemoteBackendSession(ds)
+    && !ds.session.existingAppServerEndpoint && !ds.session.pendingForkSession
+    && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode && ds.session.projectImportSource !== 'adopt';
   if (cliId === 'antigravity' && isRemoteBackendSession(ds)) return false;
   // agy writes its fork receipt to --log-file under ~/.gemini; the scratch
   // overlay keeps that write out of the host path the worker tails. Qoder's
@@ -23818,7 +23821,7 @@ export async function forkClosedSession(
   // RPC (a live source reads that from initConfig). Terminal-fork eligibility
   // cannot be established after the fact, so fail closed.
   const closedCliId = session.cliLaunchSnapshot?.cliId ?? session.cliId ?? getBot(source.larkAppId).config.cliId;
-  if (closedCliId === 'codex' || closedCliId === 'traex') return { ok: false, error: 'fork_unsupported_backend' };
+  if (isCodexFamilyCliId(closedCliId) || closedCliId === 'traex') return { ok: false, error: 'fork_unsupported_backend' };
   // Workspace recycling may retire (or a resume may reopen) the source while
   // this copy waits behind the target lock; re-read it right before minting.
   const revalidate = (): string | undefined => {
