@@ -2248,18 +2248,6 @@ export function renderIdentityWrapper(
       '        *) printf \'%s\n\' "$BYTEDCLI_USER_CODE_JWT" ;;',
       '      esac',
       '      exit 0 ;;',
-      // Native bytedcli treats an env JWT with <=60s left as expired and falls
-      // back to SSO, which cannot complete in an unattended webhook turn. The
-      // resolved caller JWT is already turn-bound and daemon-validated, so emit
-      // it directly like the Codebase branch; the whole daemon-valid window
-      // stays exportable instead of failing in the last 60 seconds.
-      `    ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
-      '      [ -n "$BYTEDCLI_USER_CLOUD_JWT" ] || exit 77',
-      '      case " $* " in',
-      '        *" -j "*|*" --json "*) printf \'{"status":"success","data":{"jwt":"%s"}}\n\' "$BYTEDCLI_USER_CLOUD_JWT" ;;',
-      '        *) printf \'%s\n\' "$BYTEDCLI_USER_CLOUD_JWT" ;;',
-      '      esac',
-      '      exit 0 ;;',
       '  esac',
       ...bytedcliRegionalSelection().map(line => `  ${line}`),
     ] : []),
@@ -2307,6 +2295,22 @@ export function renderIdentityWrapper(
     // every other tool keep the machine HOME. Created here, on first use: the
     // daemon publishes only the path. An unset value means the identity
     // carries no HOME and the machine HOME is kept.
+    ...(tool === 'bytedcli' ? [
+      // Native bytedcli skips an injected env JWT whose exp is within its 60s
+      // skew (ENV_JWT_EXPIRY_SKEW_MS) and falls back to SSO, which cannot
+      // complete in an unattended webhook turn. The daemon only publishes a
+      // still-valid, turn-bound caller JWT, so for the export command disable
+      // that client-side skew check and let the real binary own the whole argv
+      // contract (help, --json/--jq, unknown flags, --force-refresh). CLIs
+      // without the knob ignore it. The missing-credential invariant stays
+      // fail-closed with the wrapper's 77.
+      '__botmux_expcheck_keep=',
+      `case "$${TURN_VAR}:$__botmux_sc_w1:$__botmux_sc_w2" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*:auth:get-bytecloud-jwt-token)`,
+      '  [ -n "$BYTEDCLI_USER_CLOUD_JWT" ] || exit 77',
+      '  export BYTEDCLI_ENV_JWT_EXP_CHECK=off',
+      "  __botmux_expcheck_keep=' BYTEDCLI_ENV_JWT_EXP_CHECK' ;;",
+      'esac',
+    ] : []),
     `if [ -n "$${HOME_VAR}" ]; then`,
     `  __botmux_home=$${HOME_VAR}`,
     // `mkdir -p -m 700` modes the LAST level only; every intermediate level is
@@ -2324,7 +2328,7 @@ export function renderIdentityWrapper(
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,
-      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))} exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
+      `    __botmux_run_clean "$__botmux_home" ${shellSingleQuote(exportKeys + (tool === 'bytedcli' ? ' BYTEDCLI_CLOUD_SITE' : ''))}"\${__botmux_expcheck_keep:-}" exec ${shellSingleQuote(realBinaryPath)} "$@" ;;`,
       '  esac',
     ] : []),
     `  unset ${SNAPSHOT_EPOCH_KEYS.join(' ')} ${MODE_VAR} ${DENY_MSG_VAR} ${TURN_VAR} ${OPEN_ID_VAR} ${UNATTENDED_VAR} ${HOME_VAR}${tool === 'bytedcli' ? ` ${MEEGO_HOME_VAR} ${MEEGO_CONSENT_VAR}` : ''}`,
