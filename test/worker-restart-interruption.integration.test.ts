@@ -209,7 +209,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const env = setup('restart-started-settled', { recordTurns: true });
     const w = startWorker(env);
     const promptReadies = () => w.messages.filter(msg => msg.type === 'prompt_ready').length;
-    await waitUntil(() => promptReadies() >= 1, w.logs);
+    await waitUntil(() => promptReadies() >= 1, w.logs, STARTUP_MS);
     child!.send({ type: 'message', content: 'review PR 1650', turnId: 'om_turn1' } satisfies DaemonToWorker);
     await waitUntil(() => readFileSync(env.transcript, 'utf8').includes('review PR 1650'), w.logs);
     await new Promise(done => setTimeout(done, 1_500));
