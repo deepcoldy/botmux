@@ -739,9 +739,10 @@ jobs:
         # heaviest first-wave integration files (Traex/Grok/AGY worker fixtures)
         # six-at-a-time on one slot; run 47111895453 lost 7 heavy files across
         # shards 1/2 to fixture/hook timeouts, while the same code at 4
-        # concurrency passed them (master run 47101747801, same slot). The 3-way
-        # duration split is the 55-minute timeout fix; do not re-add a pool cap
-        # without re-running the full sharded suite under load.
+        # concurrency passed them (master run 47101747801, same slot). The
+        # duration-balanced 8-way split plus the 25-minute job cap is the
+        # long-tail fix; do not re-add a pool cap without re-running the full
+        # sharded suite under load.
         run: bun run test:bun -- --shard=${{ matrix.shard }}/8 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
