@@ -164,6 +164,7 @@ import {
 } from '../services/bot-config-store.js';
 import { formatClearedRemoteRunnerOptions, type RemoteRunnerModelOptions } from '../services/remote-runner-model-options.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
+import { deriveSessionPhase } from './session-phase.js';
 import { buildClosedSessionCardAsync } from './closed-session-card.js';
 import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
@@ -205,7 +206,9 @@ import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { modelPinText } from './model-pin.js';
-import { writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import { isSessionRestartInFlight, isSessionEffortChangeInFlight, writeSessionModelPin, sessionAcceptsDirectCommand, recordTurnExplicitMention, stopActiveWorkerTurn } from './worker-pool.js';
+import type { WorkerForkAdmission } from './worker-pool.js';
+import { isP2pForceTopicRoot } from '../services/p2p-force-topic-store.js';
 import { loadSessionCodexReasoningCatalog } from '../services/codex-bot-reasoning-catalog.js';
 import { failedTurnRewindInFlight } from './failed-turn-rewind.js';
 import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lark/message-parser.js';
@@ -2611,6 +2614,33 @@ export function resetPendingRewindPreviewsForTest(): void {
   pendingRewindPreviews.clear();
 }
 
+// A topic reset replaces a Botmux session, not just the ACP process. Check again
+// inside the anchor lock after building the old session's recovery card.
+const onlyLoopsResetInFlight = new WeakMap<DaemonSession, symbol>();
+
+function onlyLoopsResetHasUnsupportedP2pTopic(ds: DaemonSession): boolean {
+  if (ds.chatType !== 'p2p') return false;
+  // Closing a fork child removes its force-topic marker. A replacement cannot
+  // restore that routing state yet, so fail closed before touching the worker.
+  // Plain /t topics keep their marker across close, but use the same conservative
+  // boundary until reset explicitly preserves this durable routing contract.
+  return !!ds.session.forkedFrom
+    || isP2pForceTopicRoot(ds.larkAppId, sessionAnchorId(ds), ds.chatId);
+}
+
+function canResetOnlyLoops(ds: DaemonSession): boolean {
+  const phase = deriveSessionPhase(ds);
+  return (phase === 'ready' || phase === 'running' || phase === 'dormant')
+    && !onlyLoopsResetInFlight.has(ds)
+    && !onlyLoopsResetHasUnsupportedP2pTopic(ds)
+    && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
+    && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+    && !ds.session.dispatchLaunchSpec && !ds.session.headless && !ds.session.assistantOwnerOpenId
+    && !ds.session.principalLane && !isRemoteBackendSession(ds)
+    && !isSessionRestartInFlight(ds) && !isSessionEffortChangeInFlight(ds)
+    && sessionAcceptsDirectCommand(ds);
+}
+
 function canOperateForCommandMessage(larkAppId: string, chatId: string | undefined, message: LarkMessage): boolean {
   // external roster 只能走 bot 专用 operate；真人/卡片 union 即使与外部条目相同，
   // 也只能走通用 canOperate，不能借手填 union 变成 operator。
@@ -3186,6 +3216,20 @@ export async function handleCommand(
   logger.debug(`repo command`, message);
 
   try {
+    const resetOnlyLoops = cmd === '/new' || cmd === '/clear';
+    if (resetOnlyLoops || cmd === '/model') {
+      if (!ds) { await replyNoSession(replyHere, loc); return; }
+      if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId) !== 'onlyloops') return;
+      if (resetOnlyLoops && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+        await replyHere(t('daemon.cmd_allowed_users_only', { cmd }, loc)); return;
+      }
+      if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has(cmd)) {
+        await replyHere(t('daemon.passthrough_disabled_by_bot', { cmd }, loc)); return;
+      }
+      if (message.attachments?.length || (resetOnlyLoops && message.content.trim().toLowerCase() !== cmd)) {
+        await replyHere(t(resetOnlyLoops ? 'cmd.onlyloops.reset_usage' : 'cmd.onlyloops.model_usage', undefined, loc)); return;
+      }
+    }
     switch (cmd) {
       case '/tag': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
@@ -3240,17 +3284,25 @@ export async function handleCommand(
         }, loc));
         break;
       }
+      case '/model':
       case '/modelpin': {
         if (!ds) { await replyNoSession(replyHere, loc); break; }
         if (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message)) {
           await sessionReply(rootId, t('daemon.cmd_allowed_users_only', { cmd }, loc)); break;
         }
         const args = message.content.trim().split(/\s+/).slice(1);
+        if (!args.length && cmd === '/model') {
+          // Unlike top-level /models, this picker must never edit the bot default.
+          await showSessionModelPicker(ds, rootId, message.senderId, message.senderUnionId, sessionReply, loc);
+          break;
+        }
         if (!args.length) {
           await sessionReply(rootId, modelPinText(resolveSessionModelPinView(ds, getBot(ds.larkAppId).config)) ?? '未固定，跟随既有模型解析规则'); break;
         }
         if ((args[0] === '--follow-bot' && args.length !== 1) || args.length > 2) {
-          await sessionReply(rootId, '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
+          await sessionReply(rootId, cmd === '/model'
+            ? t('cmd.onlyloops.model_usage', undefined, loc)
+            : '/modelpin <model> [effort] | /modelpin --follow-bot'); break;
         }
         // Do not interrupt a business turn just to change its next launch.
         try {
@@ -5053,7 +5105,19 @@ export async function handleCommand(
         logger.info(`[${logTag}] Session renamed by /rename: ${updated.title} (agentSync=${agentSync.status})`);
         break;
       }
+      case '/new':
+      case '/clear':
       case '/repo': {
+        // Reuse the same-anchor replacement transaction, never /restart (which resumes history).
+        if (resetOnlyLoops && ds && onlyLoopsResetInFlight.has(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc)); break;
+        }
+        if (resetOnlyLoops && ds && onlyLoopsResetHasUnsupportedP2pTopic(ds)) {
+          await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc)); break;
+        }
+        if (resetOnlyLoops && (!ds || !canResetOnlyLoops(ds))) {
+          await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc)); break;
+        }
         // 个人助理模式：同 /cd，目录固定在 owner 的 work/。
         if (ds?.session.assistantOwnerOpenId) {
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
@@ -5070,7 +5134,7 @@ export async function handleCommand(
           logger.warn(`[${logTag}] Repo switch refused: remote session requires explicit close before replacement`);
           break;
         }
-        const repoArg = message.content.replace(/^\/repo\s*/, '').trim();
+        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/, '').trim();
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -5344,7 +5408,7 @@ export async function handleCommand(
             // teardown before claiming the card or mutating any state so a
             // refusal leaves the current session fully retryable.
             try {
-              teardownAuthoritativePersistentBackingBeforeClose(ds!);
+              if (!resetOnlyLoops) teardownAuthoritativePersistentBackingBeforeClose(ds!);
             } catch (err) {
               const reason = err instanceof Error ? err.message : String(err);
               logger.warn(`[${logTag}] Repo switch refused because backing teardown was not proven: ${reason}`);
@@ -5360,6 +5424,19 @@ export async function handleCommand(
             // card), so `claude --resume` later would reopen the old context in
             // the new repo's cwd. The new repo is pinned onto the fresh session
             // below instead.
+            let resetAdmission: WorkerForkAdmission | undefined;
+            let resetDeferredReplySent = false;
+            let resetFailureReplySent = false;
+            let resetNativeRenameRequested = false;
+            const requestResetNativeRename = (target: DaemonSession) => {
+              const title = target.session.nativeSessionTitle?.trim();
+              if (!title || resetNativeRenameRequested) return;
+              resetNativeRenameRequested = true;
+              const renamed = requestAgentSessionRename(target, title);
+              if (renamed.status !== 'requested') {
+                logger.warn(`[${logTag}] OnlyLoops native rename after reset was ${renamed.status}`);
+              }
+            };
             const targetSessionId = ds!.session.sessionId;
             const switched = await withBotTurnMutation(ds!.larkAppId, async () => {
               const candidate = [...activeSessions.values()].find(
@@ -5384,7 +5461,20 @@ export async function handleCommand(
                 if (hasProtectedSessionMutationOwnership(current)) {
                   return { ok: false as const, error: 'dispatch_pending' as const };
                 }
+                if (onlyLoopsResetInFlight.has(current)) {
+                  return { ok: false as const, error: 'reset_inflight' as const };
+                }
                 const closedCard = await buildClosedSessionCardAsync(current, loc);
+                if (resetOnlyLoops) {
+                  if (onlyLoopsResetHasUnsupportedP2pTopic(current)) {
+                    return { ok: false as const, error: 'reset_unsupported' as const };
+                  }
+                  if (current.session.sessionId !== targetSessionId || activeSessions.get(key) !== current
+                    || !canResetOnlyLoops(current) || !canOperateForCommandMessage(current.larkAppId, current.chatId, message)) {
+                    return { ok: false as const, error: 'session_replaced' as const };
+                  }
+                  teardownAuthoritativePersistentBackingBeforeClose(current);
+                }
                 const oldSession = current.session;
                 const closeResult = await closeWorkerPoolSession(targetSessionId);
                 // A refused close (remote cancellation unproven) leaves the row
@@ -5416,49 +5506,143 @@ export async function handleCommand(
                 current.repoCardMessageId = undefined;
 
                 const predecessorRevision = current.session.sessionRuntimeContract?.session.revision ?? 0;
-                const session = sessionStore.createSession(
-                  current.chatId,
-                  current.scope === 'chat' ? oldSession.rootMessageId : rootId,
-                  displayName,
-                  current.chatType,
-                  current.scope,
-                  { source: 'ordinary-feishu' },
-                );
+                const anchor = current.scope === 'chat' ? oldSession.rootMessageId : rootId;
+                const setReplacementFields = (session: DaemonSession['session']) => {
+                  session.workingDir = selectedPath;
+                  session.larkAppId = current.larkAppId;
+                  if (sessionContractPrimary(current.larkAppId)) {
+                    session.durablePrimaryPredecessor = {
+                      sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
+                    };
+                  }
+                  session.chatDisplayName = oldSession.chatDisplayName;
+                  session.ownerOpenId = oldSession.ownerOpenId;
+                  session.creatorOpenId = oldSession.creatorOpenId;
+                  session.lastCallerOpenId = oldSession.lastCallerOpenId;
+                };
+                let session: DaemonSession['session'];
+                if (resetOnlyLoops) {
+                  // Write the complete replacement in one transaction. A separate
+                  // update could leave a durable, unconfigured active row on failure.
+                  try {
+                    session = sessionStore.createSessionWithOwnedMutation({
+                      chatId: current.chatId, rootMessageId: anchor, title: displayName,
+                      chatType: current.chatType, scope: current.scope,
+                      intent: { source: 'ordinary-feishu' }, ownedSessionIds: [],
+                    }, (_, created) => {
+                      setReplacementFields(created);
+                      created.cliId = 'onlyloops';
+                      // Keep the launch identity used by ordinary sessions that
+                      // have no cliLaunchSnapshot. Otherwise sessionAgentConfig
+                      // re-freezes the replacement from the live Bot config.
+                      created.agentFrozen = oldSession.agentFrozen;
+                      created.cliRuntime = oldSession.cliRuntime && structuredClone(oldSession.cliRuntime);
+                      created.cliPathOverride = oldSession.cliPathOverride;
+                      created.cliConfigDir = oldSession.cliConfigDir;
+                      created.wrapperCli = oldSession.wrapperCli;
+                      created.cliLaunchMode = oldSession.cliLaunchMode;
+                      created.modelBackendVariant = oldSession.modelBackendVariant;
+                      created.ownerUnionId = oldSession.ownerUnionId;
+                      created.titleSource = oldSession.titleSource;
+                      created.titleUpdatedAt = oldSession.titleUpdatedAt;
+                      created.nativeSessionTitle = oldSession.nativeSessionTitle;
+                      created.nativeSessionTitleUserDefined = oldSession.nativeSessionTitleUserDefined;
+                      // Reset keeps the same topic and directory; keep the
+                      // current title (topic seed or manual rename) instead of
+                      // labeling the replacement with the CLI name.
+                      created.title = oldSession.title || displayName;
+                      created.model = oldSession.model;
+                      created.cliLaunchSnapshot = oldSession.cliLaunchSnapshot && structuredClone(oldSession.cliLaunchSnapshot);
+                      created.groupDefaultModels = oldSession.groupDefaultModels;
+                      created.modelPin = oldSession.modelPin && { ...oldSession.modelPin };
+                      created.reasoningEffort = oldSession.reasoningEffort;
+                      created.initialUserTurnPending = true;
+                    }).session;
+                  } catch (err) {
+                    logger.error(`[${logTag}] OnlyLoops reset failed after close: ${String(err)}`);
+                    return { ok: false as const, error: 'reset_failed' as const, closedCard };
+                  }
+                } else {
+                  session = sessionStore.createSession(current.chatId, anchor, displayName,
+                    current.chatType, current.scope, { source: 'ordinary-feishu' });
+                  setReplacementFields(session);
+                }
                 current.session = session;
                 current.lastUserPrompt = undefined;
                 current.lastCliInput = undefined;
                 current.lastCliInputTurnId = undefined;
                 current.workingDir = selectedPath;
-                session.workingDir = selectedPath;
-                session.larkAppId = current.larkAppId;
-                if (sessionContractPrimary(current.larkAppId)) {
-                  session.durablePrimaryPredecessor = {
-                    sessionId: oldSession.sessionId, contractRevision: predecessorRevision,
-                  };
-                }
-                session.chatDisplayName = oldSession.chatDisplayName;
-                session.ownerOpenId = oldSession.ownerOpenId;
-                session.creatorOpenId = oldSession.creatorOpenId;
-                session.lastCallerOpenId = oldSession.lastCallerOpenId;
                 current.streamCardId = undefined;
                 current.streamCardNonce = undefined;
                 current.streamCardPending = undefined;
                 current.streamCardPendingTurnId = undefined;
                 rehomeReplyTargetState(current);
-                sessionStore.updateSession(session);
+                if (!resetOnlyLoops) sessionStore.updateSession(session);
                 current.hasHistory = false;
                 activeSessions.set(key, current);
+                let start: WorkerForkAdmission = 'accepted';
+                if (resetOnlyLoops) {
+                  const resetToken = Symbol('onlyloops-reset');
+                  const launchSessionId = current.session.sessionId;
+                  const resetLaunch = {
+                    sessionId: launchSessionId,
+                    isCurrent: () => activeSessions.get(key) === current
+                      && current.session.sessionId === launchSessionId && current.session.status === 'active',
+                  };
+                  let forkReturned: boolean;
+                  try {
+                    forkReturned = forkWorker(current, '', false, {
+                      onAdmission: value => {
+                        if (value !== 'deferred' && onlyLoopsResetInFlight.get(current) === resetToken) {
+                          onlyLoopsResetInFlight.delete(current);
+                        }
+                        // A replay from an older replacement may settle its own
+                        // token, but must not mutate or notify the newer session.
+                        if (!resetLaunch.isCurrent()) return;
+                        resetAdmission = value;
+                        if (value === 'accepted') requestResetNativeRename(current);
+                        if (value === 'rejected' && resetDeferredReplySent && !resetFailureReplySent) {
+                          resetFailureReplySent = true;
+                          void sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc))
+                            .catch(error => logger.warn(`[${logTag}] OnlyLoops reset rejection reply failed: ${String(error)}`));
+                        }
+                      },
+                    });
+                  } catch (error) {
+                    resetAdmission = 'rejected';
+                    forkReturned = false;
+                    logger.warn(`[${logTag}] OnlyLoops reset worker start threw: ${String(error)}`);
+                  }
+                  // Real forkWorker reports terminal/deferred admission. Keep a
+                  // compatibility fallback for older adapters and test doubles.
+                  start = resetAdmission ?? (forkReturned !== false && current.worker && !current.worker.killed
+                    ? 'accepted' : 'rejected');
+                  if (start === 'deferred') onlyLoopsResetInFlight.set(current, resetToken);
+                  if (start === 'accepted' && resetLaunch.isCurrent()) requestResetNativeRename(current);
+                  markInitialUserTurnPending(current);
+                  return { ok: true as const, current, closedCard, cardToWithdraw, start, resetLaunch };
+                }
                 forkWorker(current, '', false);
                 // Brand-new CLI in a brand-new session record: it has never
                 // seen the botmux opening context either, so the next real
                 // business message is its new-topic first turn (same invariant
                 // as the pending path).
                 markInitialUserTurnPending(current);
-                return { ok: true as const, current, closedCard, cardToWithdraw };
+                return { ok: true as const, current, closedCard, cardToWithdraw, start };
               });
             });
             if (!switched.ok) {
-              if (switched.error === 'dispatch_pending') {
+              if (switched.error === 'reset_inflight') {
+                await replyHere(t('cmd.onlyloops.reset_inflight', undefined, loc));
+              } else if (switched.error === 'reset_unsupported') {
+                await replyHere(t('cmd.onlyloops.reset_unsupported', undefined, loc));
+              } else if (switched.error === 'reset_failed') {
+                await replyHere(t('cmd.onlyloops.reset_failed', undefined, loc));
+                await deliverEphemeralOrReply(ds!, message.senderId, switched.closedCard, 'interactive',
+                  () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'), deps.invocationReplyTarget);
+              } else if (resetOnlyLoops) {
+                await replyHere(t('cmd.onlyloops.reset_unavailable', undefined, loc));
+              } else if (switched.error === 'dispatch_pending') {
                 await sessionReply(
                   rootId,
                   '当前 Codex App 仍有未结算消息，暂不能切换仓库；请等待本轮完成或关闭会话。',
@@ -5499,7 +5683,28 @@ export async function handleCommand(
               () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
               deps.invocationReplyTarget,
             );
-            await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            if (resetOnlyLoops) {
+              if ('resetLaunch' in switched && switched.resetLaunch?.isCurrent() === false) {
+                logger.warn(`[${logTag}] OnlyLoops reset result superseded by another session replacement`);
+                return false;
+              }
+              const start = resetAdmission ?? switched.start;
+              if (start === 'deferred') {
+                await sessionReply(rootId, t('cmd.onlyloops.reset_deferred', undefined, loc));
+                resetDeferredReplySent = true;
+                // Cover a rejection that raced the deferred receipt itself;
+                // later rejections are delivered by onAdmission above.
+                if (resetAdmission === 'rejected' && !resetFailureReplySent) {
+                  resetFailureReplySent = true;
+                  await sessionReply(rootId, t('cmd.onlyloops.reset_start_failed', undefined, loc));
+                }
+              } else {
+                await sessionReply(rootId, t(start === 'accepted'
+                  ? 'cmd.onlyloops.reset_done' : 'cmd.onlyloops.reset_start_failed', undefined, loc));
+              }
+            } else {
+              await sessionReply(rootId, scrubRepoText(t('cmd.repo.switched_to', { name: displayName }, loc)));
+            }
             if (switched.cardToWithdraw) {
               try { await deleteMessage(switched.current.larkAppId, switched.cardToWithdraw); }
               catch { /* best-effort */ }
@@ -5512,6 +5717,11 @@ export async function handleCommand(
           logger.info(`[${logTag}] Repo selected via ${how}: ${selectedPath}`);
           return true;
         };
+
+        if (resetOnlyLoops && ds) {
+          await commitRepoSelection(ds.workingDir ?? ds.session.workingDir ?? getSessionWorkingDir(ds), 'OnlyLoops', cmd);
+          break;
+        }
 
         // `/repo wt <N|name|path> [branch]` → create a worktree off the repo's
         // remote default branch and open THAT as the session repo. Without a
@@ -9576,7 +9786,7 @@ export async function handleCommand(
           t('help.heading_session', undefined, loc),
           ...(helpCliId === 'atomcode'
             ? [t('cmd.effort.atomcode_usage', undefined, loc)]
-            : helpCliId === 'onlyloops' ? [t('cmd.effort.onlyloops_usage', undefined, loc)]
+            : helpCliId === 'onlyloops' ? [t('cmd.onlyloops.reset_usage', undefined, loc), t('cmd.onlyloops.model_usage', undefined, loc), t('cmd.effort.onlyloops_usage', undefined, loc)]
             : helpCliId === 'qodercli'
               ? [t('cmd.effort.qoder_usage', undefined, loc), t('cmd.mode.qoder_usage', undefined, loc)]
               : helpCliId === 'codex-app'
