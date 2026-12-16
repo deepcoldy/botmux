@@ -6,17 +6,23 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { child, finishFirstTurn, pause, root, sessionName, startScenario, tmuxAvailable, tmuxEnv } from './helpers/worker-doubao-scenario.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
 import { WebSocket } from './helpers/node-ws.js';
-import { doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input accepted while the CLI is busy', () => {
-  it.each(['tmux', 'pty'] as const)('keeps the original turn when interaction.ask exposes a quiet composer on %s', async backend => {
-    const s = startScenario({ fresh: true, backend });
+  it.each([['tmux', false], ['pty', false], ['tmux', true]] as const)(
+    'keeps the original turn when interaction.ask exposes a quiet composer on %s (export-only=%s)', async (backend, exportOnly) => {
+    const s = startScenario({ fresh: true, backend, exportOnly });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first native start');
+    if (exportOnly) commitDoubaoExportMode(s.dataDir, s.trajectory);
     appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', tool_calls: [
       { id: 'ask-1', function: { name: 'interaction.ask', arguments: '{}' } },
     ] }) + '\n' + JSON.stringify({ role: 'user', content: 'Continue with the plan.' }) + '\n');
     await s.waitUntil(() => s.messages.some(m => m.type === 'thinking_update'
       && m.entries.some(e => e.kind === 'tool_call' && e.id === 'ask-1')), 'question attributed');
+    if (exportOnly) {
+      // A late final from an earlier turn must stay ignored through reattach.
+      appendFileSync(s.trajectory, JSON.stringify({ role: 'assistant', content: 'STALE_FINAL' }) + '\n');
+    }
     const before = s.messages.length;
     s.control('question-1');
     if (backend === 'tmux') await s.waitUntil(() => s.pane().includes('Pick a target'), 'question page');
@@ -36,7 +42,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao input ac
     await s.waitUntil(() => s.finals('om_turn_1').length > 0, 'original answer');
     await s.waitUntil(() => s.messages.slice(before).some(m => m.type === 'prompt_ready'), 'composer released');
     expect(s.finals('om_turn_1')).toMatchObject([{ content: 'ANSWER_AFTER_QUESTION' }]);
-    expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(false);
+    expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(exportOnly);
   }, 60_000);
 
   it.each(['tmux', 'pty'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {

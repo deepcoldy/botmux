@@ -93,7 +93,8 @@ export class DoubaoTurnTools {
    *  replaying progress or changing the export status count. Native rows lack
    *  timestamps. Neither a reattach nor a post-checkpoint append can date
    *  a question that was already observed at the saved frontier. */
-  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number, journalPath?: string): void {
+  restoreQuestions(turn: CodexPendingTurn, path: string, mark: number, frontier: number,
+    journalPath?: string, exportOnly = false): void {
     if (this.states.has(turn) || !Number.isSafeInteger(mark) || mark < 0 || mark >= frontier) return;
     try {
       const stat = statSync(path);
@@ -102,25 +103,33 @@ export class DoubaoTurnTools {
       if (stat.size < frontier || lastWrite > Date.now()) return;
       const deadline = lastWrite + DOUBAO_QUESTION_HOLD_MS;
       let state = new DoubaoToolState();
-      let request = turn.nativeInputText;
       const start = Math.max(mark, frontier - 1024 * 1024);
-      const scan = scanJsonlFromOffset(path, start, {
+      // Older journals can still start before the request. Only infer a
+      // boundary if the full prefix is visible and the scan does not already
+      // start on the first tool row pinned by the live queue.
+      let request = start === mark ? turn.nativeInputText : undefined;
+      let exactOpening = false;
+      // Probe one delimiter byte so a complete row exactly at the window
+      // boundary is not discarded as a partial line.
+      const scan = scanJsonlFromOffset(path, start === mark ? start : start - 1, {
         expectedStat: stat, endOffset: frontier,
         onLine(line, offset) {
-          if (offset === start && start !== mark) return; // possibly a partial row
+          if (offset < start) return;
           const event = parseTrajectoryLine(path, line, offset);
           if (!event) return;
           if ('userRow' in event) {
-            // The mark may precede the native request. Discard ownerless
-            // calls only at its opening row. doubaoLiveUser ruled out any
-            // successor assignment, so later rows are continuations.
-            if (request && userRowOpens(event.userRow, request)) {
+            // doubaoLiveUser proves one latest section. In a complete window
+            // pair it with the last occurrence, as the live drainer does for
+            // stale repeats. A substring in later prose cannot displace an
+            // exact request already found in an earlier poll.
+            if (request && (event.userRow === request || (!exactOpening && userRowOpens(event.userRow, request)))) {
               state = new DoubaoToolState();
-              request = undefined;
+              exactOpening = event.userRow === request;
             }
             return;
           }
-          if (event.kind === 'assistant_final') state.questions.clear();
+          if (offset === mark && event.kind === 'cot' && turn.nativeUserProof) request = undefined;
+          if (event.kind === 'assistant_final' && !exportOnly) state.questions.clear();
           else if (event.cotEntries) state.record(event.cotEntries, deadline);
         },
       });
