@@ -92,9 +92,12 @@ describe('dispatch completion protocol as hidden turn context', () => {
 
   it('waits for the binding when the Lark event overtakes the send response', async () => {
     let releaseSend!: (id: string) => void;
-    const sending = deliver(() => new Promise<string>(resolve => { releaseSend = resolve; }));
-    // The pending record is written before the post starts.
-    await new Promise(resolve => setTimeout(resolve, 50));
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const sending = deliver(() => new Promise<string>(resolve => { releaseSend = resolve; started(); }));
+    // The pending record is written before the post starts; wait for that
+    // barrier instead of a fixed delay so releaseSend is always assigned.
+    await ready;
     const receiving = inbound({ waitMs: 2000 });
     setTimeout(() => releaseSend('om_kickoff'), 100);
     await sending;
