@@ -11,7 +11,7 @@
  * Run:  pnpm vitest run test/trigger-session-idempotency-e2e.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
@@ -201,6 +201,136 @@ describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
     expect(second.idempotent).toBe(true);
     expect(second.target?.sessionId).toBe(first.target?.sessionId);
     expect(mockForkWorker).toHaveBeenCalledTimes(1); // still ONE fork
+  });
+
+  it('keeps a deferred working-directory retry stable across symlink retargeting', async () => {
+    const root = join(tempDir, 'wd-root');
+    const firstDir = join(root, 'wt-a');
+    const secondDir = join(root, 'wt-b');
+    const link = join(root, 'wt-current');
+    mkdirSync(firstDir, { recursive: true });
+    mkdirSync(secondDir, { recursive: true });
+    symlinkSync(firstDir, link, 'dir');
+    const req = {
+      ...freshAsyncReq('k-wd-symlink'),
+      options: { asyncReturnSessionId: true as const, idempotencyKey: 'k-wd-symlink', workingDir: link },
+    };
+    const deps = { larkAppId: APP, activeSessions: new Map(), webhookWorkingDir: { deferred: true as const, root } };
+    const first = await triggerSessionTurn(req, deps);
+    expect(first).toMatchObject({ ok: true, idempotent: false });
+    expect(createdSessions[0]?.workingDir).toBe(realpathSync(firstDir));
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+
+    rmSync(link);
+    symlinkSync(secondDir, link, 'dir');
+    const retry = await triggerSessionTurn(req, deps);
+    expect(retry).toMatchObject({ idempotent: true, target: { sessionId: first.target!.sessionId } });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+
+    const changed = await triggerSessionTurn({ ...req, options: { ...req.options, workingDir: secondDir } }, deps);
+    expect(changed).toMatchObject({ ok: false, errorCode: 'idempotency_conflict' });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays a deferred working-directory request after its directory and root configuration disappear', async () => {
+    const root = join(tempDir, 'wd-removed-root');
+    const inside = join(root, 'wt');
+    mkdirSync(inside, { recursive: true });
+    const req = {
+      ...freshAsyncReq('k-wd-removed'),
+      options: { asyncReturnSessionId: true as const, idempotencyKey: 'k-wd-removed', workingDir: inside },
+    };
+    const activeSessions = new Map();
+    const first = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true, root },
+    });
+    expect(first).toMatchObject({ ok: true, idempotent: false });
+    rmSync(root, { recursive: true });
+
+    const { workingDir: _omitWorkingDir, ...legacyOptions } = req.options;
+    expect(await triggerSessionTurn({ ...req, options: legacyOptions }, {
+      larkAppId: APP, activeSessions,
+    })).toMatchObject({ ok: false, errorCode: 'idempotency_conflict' });
+    const retry = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true },
+    });
+    expect(retry).toMatchObject({ idempotent: true, target: { sessionId: first.target!.sessionId } });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks a pre-root lease without the directory after the root is added', async () => {
+    const root = join(tempDir, 'wd-added-root');
+    const inside = join(root, 'wt');
+    mkdirSync(inside, { recursive: true });
+    const legacyReq = freshAsyncReq('k-wd-added');
+    const activeSessions = new Map();
+    const first = await triggerSessionTurn(legacyReq, { larkAppId: APP, activeSessions });
+    expect(first).toMatchObject({ ok: true, idempotent: false });
+
+    const deferredReq = { ...legacyReq, options: { ...legacyReq.options, workingDir: inside } };
+    expect(await triggerSessionTurn(deferredReq, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true, root },
+    })).toMatchObject({ ok: false, errorCode: 'idempotency_conflict' });
+    expect(await triggerSessionTurn(legacyReq, { larkAppId: APP, activeSessions }))
+      .toMatchObject({ idempotent: true, target: { sessionId: first.target!.sessionId } });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([42, null, false, 0])('replays a pre-root non-string candidate on a lease hit and rejects it on a miss: %s', async candidate => {
+    const root = join(tempDir, 'wd-non-string-root');
+    mkdirSync(root, { recursive: true });
+    const key = `k-wd-non-string-${String(candidate)}`;
+    const legacyReq = freshAsyncReq(key);
+    const activeSessions = new Map();
+    const first = await triggerSessionTurn(legacyReq, { larkAppId: APP, activeSessions });
+    expect(first).toMatchObject({ ok: true, idempotent: false });
+
+    const deps = { larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true as const, root, candidate } };
+    expect(await triggerSessionTurn(legacyReq, deps))
+      .toMatchObject({ idempotent: true, target: { sessionId: first.target!.sessionId } });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+
+    const miss = freshAsyncReq(`${key}-miss`);
+    expect(await triggerSessionTurn(miss, deps)).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
+    expect(idempotencyStore.lookup(APP, `${key}-miss`)).toBeUndefined();
+  });
+
+  it('rejects an invalid deferred directory on a lease miss and treats a missing root as event data', async () => {
+    const root = join(tempDir, 'wd-first-root');
+    const outside = join(tempDir, 'wd-outside');
+    mkdirSync(root, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    const invalid = {
+      ...freshAsyncReq('k-wd-invalid'),
+      options: { asyncReturnSessionId: true as const, idempotencyKey: 'k-wd-invalid', workingDir: outside },
+    };
+    const activeSessions = new Map();
+    expect(await triggerSessionTurn(invalid, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true, root },
+    })).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    expect(idempotencyStore.lookup(APP, 'k-wd-invalid')).toBeUndefined();
+
+    const relative = {
+      ...freshAsyncReq('k-wd-relative'),
+      options: { asyncReturnSessionId: true as const, idempotencyKey: 'k-wd-relative', workingDir: 'relative/project' },
+    };
+    expect(await triggerSessionTurn(relative, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true, root },
+    })).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockForkWorker).not.toHaveBeenCalled();
+    expect(idempotencyStore.lookup(APP, 'k-wd-relative')).toBeUndefined();
+
+    const noRoot = {
+      ...freshAsyncReq('k-wd-no-root'),
+      options: { asyncReturnSessionId: true as const, idempotencyKey: 'k-wd-no-root', workingDir: outside },
+    };
+    expect(await triggerSessionTurn(noRoot, {
+      larkAppId: APP, activeSessions, webhookWorkingDir: { deferred: true },
+    })).toMatchObject({ ok: true, idempotent: false });
+    expect(createdSessions.at(-1)?.workingDir).toBe('/tmp');
+    expect(mockForkWorker).toHaveBeenCalledTimes(1);
   });
 
   it('replays an accepted key after alias removal and refuses a fresh delivery', async () => {

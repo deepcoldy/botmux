@@ -81,6 +81,10 @@ curl -X POST '…/webhook/<id>/<令牌>?chatId=oc_xxx' -d '{}'
 
 群不会自动解散，事情处理完需要你自己关。
 
+### 新会话的工作目录
+
+管理员给单轮对话 Webhook 设置了工作目录根 `target.workingDirRoot`（见下文「高级配置」）后，请求可以在请求体里用 `workingDir` 指定新会话的工作目录，例如 `{"prompt":"…","workingDir":"/data/worktrees/task-42"}`。它必须是绝对路径、指向已存在的目录，并且解析符号链接后仍在根目录内，否则返回 `400 bad_request`。有没有调用人身份（见下文「以调用人的身份投递」），都按同一规则处理。这个目录只用于请求新开的会话：请求落到已有会话（指定了 `rootMessageId` / `sessionId`，或并入群里已有的会话）而该会话的工作目录不同，返回 `400 bad_request`，目录相同则照常投递；话题原来的会话已结束时，在该话题新开的会话使用指定目录。Webhook 没有设置根目录时，请求体里的 `workingDir` 只作为事件数据。
+
 ## 告诉机器人该做什么
 
 ### 处理指令
@@ -345,6 +349,7 @@ curl 'http://<host>/webhook/<id>/<令牌>?capabilities=1'
 | `verify.toleranceSeconds` | HMAC 时间戳允许的误差（秒） | `300` |
 | `verify.signatureHeader` / `timestampHeader` / `nonceHeader` | HMAC 用的请求头名 | `x-botmux-signature` 等 |
 | `rotateSecret: true` | 自动生成新的令牌 / 密钥，返回体里给出新值 | — |
+| `target.workingDirRoot` | 单轮对话 Webhook 的工作目录根（已存在目录的绝对路径）。请求只能把新会话的工作目录指定在它之内，见「新会话的工作目录」；传 `null` 清除 | 无（不能指定目录） |
 
 例：每分钟最多 30 次，并从 `event.id` 取幂等键：
 
