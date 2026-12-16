@@ -1706,6 +1706,24 @@ describe('Superseded /ci dispatch cancellation', () => {
       { user: { login: 'attacker' }, body: forgedByUser },
       { user: { login: 'github-actions[bot]' }, body: poisoned },
     ])).toEqual([5002]);
+
+    // The label text itself must be anchored to the start of the structural
+    // run line. A filename that merely contains the words "Workflow run" plus a
+    // run fragment on the sensitive-paths line must not be parsed as a run line.
+    const labelInFilename = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/Workflow run/actions/runs/66666666666/step.sh' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(labelInFilename).toContain('Workflow run');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: labelInFilename },
+    ])).toEqual([5002]);
   });
 
   it('cancels only receipt run ids strictly older than the current run after workflow-path verification', async () => {
