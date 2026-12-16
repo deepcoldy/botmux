@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BOT_PROFILE_SHARED_PARTS,
   BotAgentSection,
+  CardBehaviorSection,
   LarkToolBindingSection,
   LocalAddressSection,
   OncallChatCounts,
@@ -497,5 +498,34 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     const enText = `${chipText(rEn)}\n${helpText(rEn)}`;
     expect(enText).toBe(`${en('botDefaults.oncallBound', { count: 0 })} · ${en('botDefaults.autobound', { count: 1052 })}\n${en('botDefaults.autoboundHelp')}`);
     expect(enText).not.toMatch(/[一-鿿]/);
+  });
+
+  it('CardBehaviorSection shows and saves costDisplay for Feishu bots and hides it when supportedFields narrows to WeCom', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }));
+    let feishuRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      feishuRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_feishu_cost', usageSupported: true, costDisplay: 'off' } as any,
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(feishuRenderer);
+    const dropdown = feishuRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')[0];
+    expect(dropdown).toBeDefined();
+    expect(dropdown!.props.value).toBe('off');
+    await act(async () => { dropdown!.props.onChange('usd'); });
+    expect(putCardPref).toHaveBeenCalledWith({ costDisplay: 'usd' });
+
+    let wecomRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wecomRenderer = TestRenderer.create(createElement(CardBehaviorSection, {
+        bot: { larkAppId: '', provider: 'wecom', providerBotId: 'wc_cost', usageSupported: true } as any,
+        supportedFields: ['usageDisplay'],
+        putCardPref: putCardPref as any,
+      }));
+    });
+    activeRenderers.push(wecomRenderer);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'usageDisplay')).toHaveLength(1);
+    expect(wecomRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
   });
 });

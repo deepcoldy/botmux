@@ -1,6 +1,8 @@
 import {
+  DEFAULT_COST_DISPLAY,
   loadBotConfigs,
   registerBot,
+  resolveCostDisplay,
   resolveHideLocalAddresses,
   resolveReplyFooterPreferences,
   resolveReplyStyleConfig,
@@ -158,6 +160,7 @@ export async function registerSelfFromCredFile(
   if (!cred.larkAppSecret && !cred.clientAssertion && cred.apiOnly !== true) return;
   const hideLocalAddresses = resolveHideLocalAddresses(appId);
   const showUsageQuota = resolveShowUsageQuota(appId);
+  const costDisplay = resolveCostDisplay(appId);
   registerBot({
     larkAppId: appId,
     larkAppSecret: cred.larkAppSecret ?? '',
@@ -176,6 +179,7 @@ export async function registerSelfFromCredFile(
         ? process.env.BOTMUX_USAGE_DISPLAY as UsageDisplayMode
         : undefined,
     showUsageQuota: showUsageQuota ? undefined : false,
+    costDisplay: costDisplay === DEFAULT_COST_DISPLAY ? undefined : costDisplay,
     hideLocalAddresses: hideLocalAddresses || undefined,
   });
 }
