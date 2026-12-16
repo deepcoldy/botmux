@@ -52462,7 +52462,7 @@ async function spawnCliBody(
       // the shim the sole channel for a credential-boundary value.
       requireAidenCodexShim: aidenCodexIdentityShellEnv,
       // Persist the Codex config overrides Aiden rejects from argv
-      // (shell_environment_policy.*, service_tier, tui.auto_recap); the PATH
+      // (shell_environment_policy.*, service_tier, tui.auto_recap, cwd trust); the PATH
       // shim reads them back when Aiden execs the real codex. trigger-user
       // identity / lark tool binding depend on these reaching codex's tool
       // shells — stripping silently would run tools under the machine owner's
