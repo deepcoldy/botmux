@@ -9864,16 +9864,20 @@ body.theme-menu-open .topbar-status-pop {
   opacity: 0.65;
   transition: transform 140ms ease;
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .connection-status::after,
 body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after {
   transform: translateY(-35%) rotate(225deg);
 }
+/* 弹层 portal 到 body：fixed + 行内 top/left 由 getBoundingClientRect 计算并夹紧，
+   不再挂在 .topbar-status-menu 的绝对定位上下文里，避免被移动端顶栏下方的导航栏
+   堆叠上下文遮挡或被 overflow 裁切。max-height 同样由 JS 按视口剩余高度给出。 */
 .topbar-status-pop {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 50%;
-  z-index: 70;
+  position: fixed;
+  z-index: 2000;
   width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 78px;
   align-items: center;
@@ -9888,30 +9892,27 @@ body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after
   transform-origin: top right;
   opacity: 0;
   pointer-events: none;
-  translate: -50% 0;
   transform: translateY(4px) scale(.98);
   transition:
     opacity var(--t-fast),
     transform var(--t-fast);
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .topbar-status-pop,
-body:not(.theme-menu-open) .topbar-status-menu.is-open .topbar-status-pop {
+body:not(.theme-menu-open) .topbar-status-pop.is-open {
   opacity: 1;
   pointer-events: auto;
   transform: none;
 }
-@media (hover: hover) {
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .connection-status::after,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .connection-status::after {
-    transform: translateY(-35%) rotate(225deg);
-  }
-
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .topbar-status-pop,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .topbar-status-pop {
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-  }
+/* 触发按钮上的无打扰 attention 指示点：不再自动弹层，只在有待处理项时给一个安静信号。 */
+.topbar-status-attention-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--warning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 70%, transparent);
+  flex: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar-status-pop { transition: none; }
 }
 .topbar-attention-notice {
   grid-column: 1 / -1;

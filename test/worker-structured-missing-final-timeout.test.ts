@@ -59,6 +59,7 @@ function workerRig(cliId = 'codex', opts: { attempt?: number; delivery?: 'send' 
     createHash,
     codexBridgeQueue: queue,
     codexBridgeRolloutPath: 'live-transcript',
+    structuredBridgeDriverState: undefined,
     codexBridgeBaselineDone: true,
     inputDeliveryObservedCliSessionId: undefined,
     backend: {},
@@ -312,6 +313,19 @@ describe('worker: missing structured final timeout', () => {
     expect(r.scope.retireStructuredTurnAttribution).toHaveBeenCalledOnce();
     expect(r.scope.emitReadyCodexTurns).toHaveBeenCalledOnce();
     expect(r.scope.redriveRejectedStructuredReady).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('gives an export-only Doubao owner a single recovery notice (ack=%s)', ack => {
+    const r = workerRig('doubao', { ack });
+    r.scope.structuredBridgeDriverState = { exportOnly: true, assignmentOffset: 70, trajectoryOffset: 50 };
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    r.settle();
+    clock.mockReturnValue(20_000);
+    r.settle(); r.settle();
+    expect(r.scope.send.mock.calls.map(([msg]) => msg)).toEqual([expect.objectContaining({
+      type: 'user_notify', turnId: 'om_turn', message: 'worker.doubao_export_only_not_collected',
+    })]);
+    expect(r.scope.pendingMissingFinalNotices.size).toBe(ack ? 1 : 0);
   });
 
   it('uses an ambiguous exact-attempt terminal for durable delivery without a duplicate IM notice', () => {

@@ -82,6 +82,11 @@ if (process.argv.includes('--export')) {
     process.stdout.write('[]'); process.exit(0);
   }
   if (has('export-error')) process.exit(2);
+  if (has('export-unsupported')) {
+    process.stderr.write(read('export-unsupported'));
+    process.exitCode = 2;
+    return;
+  }
   const snapshot = has('export-invalid') ? '{' : (has('export.json') ? fs.readFileSync(EXPORT, 'utf8') : '[]');
   setTimeout(() => { process.stdout.write(snapshot); process.exit(0); }, Number(read('export-delay')) || 0);
   return;
