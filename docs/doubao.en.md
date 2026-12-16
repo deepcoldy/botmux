@@ -88,6 +88,10 @@ Restart affects the Bots in that deployment. Updated configuration need not rewr
 
 Final text is harvested from local native logs: user sections in `assignment.md` and terminal assistant rows in `trajectory.jsonl`. Tool results and intermediate narration with `tool_calls` are not final answers. **The model need not run `botmux send` to deliver its final result.** HTTP wait mode uses the same bridge and returns `output.content`.
 
+After an interruption, a session can switch to relying on `--export` to keep late replies from reaching the next turn. If a legacy CLI explicitly rejects that option, Botmux checks both complete logs (up to 16 MiB each). It forwards only the current reply, and only if all earlier turns ended, the current request starts at the recorded submit position, neither the request nor the reply repeats an earlier one, and every tool call has a result. The export-only safeguard stays in place.
+
+If Botmux cannot verify the reply, check the Web terminal before repeating the task. Start a new topic to continue.
+
 Tool calls and results also feed Botmux's existing execution timeline while a task runs, including file reads, code searches, and shell commands. Updates follow the native log writes; these cosmetic events never complete a turn or replace its final reply, and private model reasoning fields are not read.
 
 To show tool activity directly inside an ordinary reply card, configure the Doubao bot with `replyCardMode: "unified"` and keep `cotEnabled` and `replyCardShowTools` enabled. Legacy mode uses Feishu's native progress bubble; a successful creation receipt alone does not prove the client displays its tool details.

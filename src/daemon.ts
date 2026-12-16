@@ -968,6 +968,7 @@ import { resolveAutoCompactPolicy } from './services/auto-compact-policy.js';
 import type { CommandHandlerDeps } from './core/command-handler.js';
 import { findInheritablePeer } from './core/inherit-peer.js';
 import { isCallbackUrl, handleCallbackUrl, resolveUserToken } from './utils/user-token.js';
+import { consumeBoundBotOAuthCallback } from './core/bound-oauth-callback.js';
 import { resolveBoundLarkUserCredential } from './core/lark-tool-platform-credential.js';
 import { protectedLarkRequestReferences, withProtectedLarkReadContext } from './core/protected-lark-read-context.js';
 import { hasExplicitProtectedResultReadIntent, runWithProtectedResultReadAuthorization } from './services/protected-result-read-authorization.js';
@@ -31599,7 +31600,7 @@ async function replyWithCallbackUrlResult(
   const stripped = stripLeadingMentions(commandLane, mentions);
   const callbackText = isCallbackUrl(text) ? text : isCallbackUrl(stripped) ? stripped : null;
   if (!callbackText) return false;
-  const result = await handleCallbackUrl(callbackText);
+  const result = await consumeBoundBotOAuthCallback(callbackText, larkAppId, handleCallbackUrl);
   if (!result) return false;
   // Route through sessionReply so chat-scope (普通群) lands as a plain chat
   // message instead of a forced new thread.

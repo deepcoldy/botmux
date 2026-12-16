@@ -848,6 +848,7 @@ import {
 } from '../im/lark/hosted/hosted-delivery.js';
 import { deliverHostedLarkEnvelope } from '../im/lark/transport/hosted-connection.js';
 import { generateAuthUrl, tryHandleCallbackUrl, getFeedGroupAuthStatus, isUsableOpenId, listAuthorizedUsers, FEED_GROUP_OAUTH_SCOPES, requestUserAuthorization, checkUserTokenScopes, HostedDeviceFlowUnsupportedError, type UserAuthorizationPollResult } from '../utils/user-token.js';
+import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
 import { HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE } from '../utils/hosted-oauth-transport.js';
 import { describeMissingUserScopes, type AppVersionReviewLookup } from '../utils/lark-app-version.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
@@ -17668,21 +17669,21 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
 
 // ─── 会话群标签授权（feed-group OAuth，Dashboard 一站式流程）────────────────
 // POST /api/oauth-callback {url} — dashboard 的 /oauth/callback 接收页把回调
-// URL 广播给各 daemon；state 在本进程 pendingLogins 里的那个完成 code→token
-// 交换，其它 daemon 返回 matched:false 让 dashboard 继续尝试下一个。
-ipcRoute('POST', '/api/oauth-callback', async (req, res) => {
+// URL 广播给各 daemon；pending 文件的 appId 与本进程绑定 Bot 相同的那个完成
+// code→token 交换，其它 daemon 返回 matched:false 让 dashboard 继续尝试下一个。
+ipcRoute('POST', '/api/oauth-callback', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{ url?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   if (typeof body.url !== 'string' || !body.url.trim()) {
     return jsonRes(res, 400, { ok: false, error: 'url_required' });
   }
-  const result = await tryHandleCallbackUrl(body.url.trim());
+  const result = await consumeBoundBotOAuthCallback(body.url.trim(), cachedLarkAppId, tryHandleCallbackUrl);
   if (!result) return jsonRes(res, 200, { ok: false, matched: false, message: 'not a callback url' });
   jsonRes(res, 200, {
     ok: result.ok, matched: result.matched, message: result.message,
     ...(result.warning ? { warning: result.warning } : {}),
   });
-});
+}));
 
 // POST /api/session-group-tag-auth — 生成带 feed-group scope 的授权链接。
 // pending state 由 generateAuthUrl 落盘（~/.botmux/data/oauth-pending/），回调既可

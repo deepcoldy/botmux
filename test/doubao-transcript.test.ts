@@ -10,7 +10,7 @@
  * the real logged-in account's session store.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,8 @@ import {
   doubaoExportFrontier,
   stripDoubaoExportToolStatus,
 } from '../src/services/doubao-transcript.js';
-import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, DoubaoExportUnsupportedError, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { legacyDoubaoReply, legacyReplySnapshot } from '../src/services/doubao-legacy-reply.js';
 import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
@@ -204,8 +205,8 @@ describe('Doubao export recovery authority', () => {
         answer: turn.finalText, status: turn.terminalStatus
       });
     };
-    const request = (id: string, text: string, nativeText = text) => {
-      q.mark(id, text, now);
+    const request = (id: string, text: string, nativeText = text, mark?: number) => {
+      q.mark(id, text, now, undefined, mark === undefined ? undefined : { jsonlPath: trajectory, offsetAtMark: mark });
       appendFileSync(assignment, `## [${new Date(now).toISOString()}] 需求\n${nativeText}\n\n`);
       exported.push({ query: nativeText, response: '' });
       drain();
@@ -226,7 +227,8 @@ describe('Doubao export recovery authority', () => {
       if (answer === undefined) turn.terminalStatus = 'ambiguous';
       collect();
     });
-    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, quietKey, legacyTimeout, syncLocalTurns, turns: q.peek() }));
+    const view = vi.fn(() => ({ path: trajectory, sessionId: SID, generation, idle, quietKey, legacyTimeout, syncLocalTurns, turns: q.peek(),
+      exportOnlyOffset: doubaoExportOwnsTerminals(root, trajectory) ? offset : undefined }));
     const expire = vi.fn(() => false);
     const recovery = new DoubaoExportRecovery({
       view,
@@ -242,6 +244,192 @@ describe('Doubao export recovery authority', () => {
       setLocalSync: (value: boolean) => { syncLocalTurns = value; },
     };
   }
+
+  const user = (content: string) => ({ role: 'user', content });
+  const final = (content: string) => ({ role: 'assistant', content });
+  const call = { role: 'assistant', content: 'not a final', tool_calls: [{ id: 'a', function: { name: 'Read' } }] };
+  const result = { role: 'tool', tool_call_id: 'a', content: 'done' };
+  function legacy(rows: unknown[], opts: { prior?: string; current?: string; before?: number; noMark?: boolean } = {}) {
+    const r = rig();
+    r.readExport.mockRejectedValue(new DoubaoExportUnsupportedError());
+    commitDoubaoExportMode(r.root, r.trajectory);
+    writeFileSync(r.assignment, '## [1970-01-01T00:01:00Z] 需求\n' + (opts.prior ?? 'old') + '\n\n');
+    const lines = rows.map(row => JSON.stringify(row) + '\n');
+    const before = opts.before ?? 1;
+    const history = lines.slice(0, before).join('');
+    writeFileSync(r.trajectory, history);
+    const current = opts.current ?? 'now';
+    r.request('current', current, current, opts.noMark ? undefined : Buffer.byteLength(history));
+    appendFileSync(r.trajectory, lines.slice(before).join(''));
+    r.drain();
+    return r;
+  }
+
+  it.each([true, false])('uses a closed legacy history exactly once (first request present=%s)', async first => {
+    const r = legacy([...(first ? [user('old')] : []), final('OLD'), user('now'), call, result, final('NEW')],
+      { before: first ? 2 : 1 });
+    await r.eligible(); await r.recovery.tick(); r.advance(70_000); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+    expect(r.settle).toHaveBeenCalledTimes(1);
+    expect(doubaoExportOwnsTerminals(r.root, r.trajectory)).toBe(true);
+  });
+
+  it.each([
+    ['解释 \uFFFD', 'NEW'],
+    ['now', '原文 \uFFFD 📝'],
+  ])('recovers literal U+FFFD in a legacy exchange verbatim: %s → %s', async (current, answer) => {
+    const r = legacy([final('OLD'), user(current), final(answer)], { current });
+    await r.eligible(); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer }]);
+    expect(r.settle).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['high surrogate in request', '问\uD800', '答\uFFFD📝'],
+    ['low surrogate in request', '问\uDEAD', '答\uFFFD📝'],
+    ['unpaired surrogate in answer', '问\uFFFD', '答\uD800'],
+  ])('rejects malformed legacy JSON escapes: %s', async (_, input, answer) => {
+    const r = legacy([final('OLD'), user(input), final(answer)], { current: '问\uFFFD' });
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each(['OLD', 'NEW'])('declines invalid UTF-8 in a legacy %s answer even when JSON still parses', async text => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const bytes = readFileSync(r.trajectory);
+    const at = bytes.indexOf(text);
+    expect(at).toBeGreaterThan(0);
+    bytes[at] = 0xff;
+    writeFileSync(r.trajectory, bytes);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+    r.advance(100_000); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: '', status: 'ambiguous' }]);
+  });
+
+  it.each([
+    ['old retry before submission', { before: 3 }],
+    ['history arriving after submission', { before: 0 }],
+    ['same input reused', { prior: 'now' }],
+    ['missing submit cursor', { noMark: true }],
+  ] as const)('requires a unique legacy request at the submit cursor: %s', async (_, opts) => {
+    const r = legacy([final('OLD'), user('now'), final('POSSIBLY_STALE')], opts);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it('refuses to recover a request that is not the last assignment section', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NEW'), user('next'), final('NEXT')]);
+    appendFileSync(r.assignment, '## [1970-01-01T00:09:00Z] 需求\nnext\n\n');
+    r.drain();
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each([
+    ['local', (turn: { isLocal?: boolean }) => { turn.isLocal = true; }],
+    ['passed successor', (turn: { passedBySuccessor?: boolean }) => { turn.passedBySuccessor = true; }],
+    ['another transcript path', (turn: { recoveryJsonlPathAtMark?: string }, path: string) => {
+      turn.recoveryJsonlPathAtMark = `${path}.other`;
+    }],
+  ])('never verifies a legacy reply for a %s turn', (_, mutate) => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const turn = r.q.peek()[0] as any;
+    mutate(turn, r.trajectory);
+    const frontier = doubaoExportFrontier(r.trajectory, turn);
+    expect(frontier).toBeDefined();
+    const before = legacyReplySnapshot(r.trajectory, statSync(r.trajectory).size);
+    expect(before).toBeDefined();
+    expect(legacyDoubaoReply(r.trajectory, turn, frontier!, before!)).toBeUndefined();
+  });
+
+  it.each([
+    ['late answer after a missing final', [user('old'), user('now'), final('LATE')]],
+    ['missing user boundary', [final('OLD'), final('NEW')]],
+    ['mismatched history', [user('other'), final('OLD'), user('now'), final('NEW')]],
+    ['partial match', [final('OLD'), user('now please'), final('OTHER')]],
+    ['extra terminal', [final('OLD'), user('now'), final('LATE'), final('NEW')]],
+    ['replayed old terminal', [final('OLD'), user('now'), final('OLD')]],
+    ['unanswered call', [final('OLD'), user('now'), call, final('EARLY')]],
+    ['orphan result', [final('OLD'), user('now'), result, final('NEW')]],
+    ['partial tool', [final('OLD'), user('now'), { ...call, tool_calls: [{}] }, final('EARLY')]],
+    ['unknown row', [final('OLD'), user('now'), { role: 'unknown' }, final('NEW')]],
+  ] as const)('refuses ambiguous legacy history: %s', async (_, rows) => {
+    const r = legacy([...rows]);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+    r.advance(100_000); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: '', status: 'ambiguous' }]);
+  });
+
+  it.each(['stop', 'replace', 'append', 'new owner', 'generation', 'quiet key', 'new assignment'] as const)(
+    'rechecks legacy evidence after a concurrent %s', async change => {
+      const r = legacy([final('OLD'), user('now'), final('NEW')]);
+      await r.eligible();
+      const reading = r.recovery.tick();
+      expect(r.readExport).toHaveBeenCalledOnce();
+      if (change === 'stop') expect(r.q.dropPendingTurn('current', undefined, true)).not.toBeNull();
+      if (change === 'replace') {
+        renameSync(r.trajectory, r.trajectory + '.old');
+        writeFileSync(r.trajectory, readFileSync(r.trajectory + '.old'));
+      }
+      if (change === 'append') appendFileSync(r.trajectory, '{"role":');
+      if (change === 'new owner') r.q.mark('next', 'next', Date.now());
+      if (change === 'generation') r.changeGeneration();
+      if (change === 'quiet key') r.changeQuietKey();
+      if (change === 'new assignment') appendFileSync(r.assignment, '## [1970-01-01T00:19:00Z] 需求\nnext\n');
+      await reading;
+      expect(r.settle).not.toHaveBeenCalled();
+      expect(r.emitted).toEqual([]);
+    });
+
+  it('retries a torn legacy final only after the reader consumes the complete row', async () => {
+    const r = legacy([final('OLD'), user('now')]);
+    appendFileSync(r.trajectory, JSON.stringify(final('NEW')));
+    r.drain();
+    await r.eligible(); await r.recovery.tick();
+    expect(r.settle).not.toHaveBeenCalled();
+    appendFileSync(r.trajectory, '\n');
+    r.advance(5_001); await r.recovery.tick();
+    expect(r.settle).not.toHaveBeenCalled();
+    r.drain();
+    r.advance(5_001); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+  });
+
+  it('rejects the old read across a busy tick even if the same quiet screen returns', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    let finish!: () => void;
+    r.readExport.mockImplementationOnce(() => new Promise((_, reject) => {
+      finish = () => reject(new DoubaoExportUnsupportedError());
+    }));
+    await r.eligible();
+    const reading = r.recovery.tick();
+    r.setIdle(false); await r.recovery.tick();
+    r.setIdle(true); await r.eligible();
+    finish(); await reading;
+    expect(r.settle).not.toHaveBeenCalled();
+    await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'NEW' }]);
+  });
+
+  it('does not bypass a transient or successful export with a native candidate', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NATIVE')]);
+    const ctlDir = join(r.root, 'ctl');
+    const fake = writeFakeDoubaoTui(r.root, { systemDir: dirname(r.trajectory), ctlDir, inputLog: join(r.root, 'inputs') });
+    writeFileSync(join(ctlDir, 'export-unsupported'), 'invalid_arguments: invalid session');
+    r.readExport.mockImplementation(() => exportDoubaoSession(fake, SID, { cwd: r.root, targetIndex: 1, rowCount: 2 }));
+    await r.eligible(); await r.recovery.tick();
+    expect(r.emitted).toEqual([]);
+    r.readExport.mockResolvedValue([{ query: 'old', response: 'OLD' }, { query: 'now', response: 'EXPORT' }]);
+    r.advance(5_001); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'current', answer: 'EXPORT' }]);
+  });
 
   it('uses the exact assignment occurrence, not a response to an old identical input', async () => {
     const r = rig();
