@@ -1,8 +1,7 @@
 import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import { dingtalkConnectionLabel, dingtalkErrorText, dingtalkStatusKey } from './dingtalk-bot-defaults-card.js';
-import { deploymentSupports, useProviderRoster, publishPluginProviderRoster, clearPluginProviderRoster } from './provider-roster.js';
-import { createPluginSummaryPoller, fetchPluginDashboardSummaries } from './plugin-dashboard-summaries.js';
-import type { PluginDashboardPluginSummary } from '../../core/plugins/dashboard-summary-contract.js';
+import { deploymentSupports, useProviderRoster } from './provider-roster.js';
+import { usePluginDashboardSummaries } from './plugin-dashboard-summaries.js';
 import { providerBotKey } from './providers/registry.js';
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -401,8 +400,6 @@ export function shouldShowZeroBotOnboardingBanner(input: {
     && input.configuredBotCount === 0;
 }
 
-/** Private plugin connection summaries never poll without the host-management UI. */
-const PLUGIN_SUMMARY_REFRESH_MS = 5_000;
 /** 有企业微信连接时，总览刷新企业微信卡片连接状态的间隔（连接状态不走 `/events`）。 */
 const WECOM_CONNECTIONS_REFRESH_MS = 5_000;
 
@@ -416,11 +413,10 @@ export function OverviewPage() {
   const [activeSortMode, setActiveSortMode] = useState<ActiveSortMode>(readActiveSortMode);
   const [collapsedN, setCollapsedN] = useState(TEAM_COLLAPSED_ROWS * TEAM_DESKTOP_COLUMNS);
   const [namesVersion, forceNamesRefresh] = useState(0);
-  const [pluginSummaries, setPluginSummaries] = useState<PluginDashboardPluginSummary[]>([]);
+  const pluginSummaries = usePluginDashboardSummaries();
   const [groupsLoaded, setGroupsLoaded] = useState(hasLoadedGroupsSnapshot);
   const [uiSnapshot, setUiSnapshot] = useState(() => ({
     authed: ui.authed,
-    hostTerminal: ui.hostTerminal,
     configuredBotCount: ui.configuredBotCount,
   }));
   const { sessions, schedules, scheduleTimeZone, schedulesAvailable, online, bootstrapped } = useStoreSelector(snapshot => ({
@@ -472,7 +468,7 @@ export function OverviewPage() {
       if (activeEffect) forceNamesRefresh(v => v + 1);
     });
     const offUi = ui.on(() => {
-      setUiSnapshot({ authed: ui.authed, hostTerminal: ui.hostTerminal, configuredBotCount: ui.configuredBotCount });
+      setUiSnapshot({ authed: ui.authed, configuredBotCount: ui.configuredBotCount });
     });
     const offBots = store.onBotsChanged(() => {
       refreshGroups(true);
@@ -490,33 +486,6 @@ export function OverviewPage() {
       window.removeEventListener(BOT_ONBOARDING_COMPLETED_EVENT, onOnboardingCompleted);
     };
   }, []);
-
-  useEffect(() => {
-    const canRead = uiSnapshot.authed && uiSnapshot.hostTerminal;
-    if (!canRead) {
-      setPluginSummaries([]);
-      clearPluginProviderRoster();
-      return;
-    }
-    const poller = createPluginSummaryPoller({
-      load: fetchPluginDashboardSummaries,
-      intervalMs: PLUGIN_SUMMARY_REFRESH_MS,
-      hidden: () => typeof document !== 'undefined' && document.hidden,
-      onRows: rows => {
-        setPluginSummaries(rows);
-        if (rows.length > 0) publishPluginProviderRoster(rows);
-        else clearPluginProviderRoster();
-      },
-      onClear: () => {
-        setPluginSummaries([]);
-        clearPluginProviderRoster();
-      },
-    });
-    return () => {
-      poller.stop();
-      clearPluginProviderRoster();
-    };
-  }, [uiSnapshot.authed, uiSnapshot.hostTerminal]);
 
   // 只在确实有企业微信连接时轮询那份很小的连接名单；飞书名称快照（数百 KB）不跟着重拉，
   // 纯飞书部署的总览不多发任何请求。

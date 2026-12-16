@@ -138,5 +138,6 @@ describe('native gateway contract routes', () => {
     });
     expect(typeof body.bootInstanceId).toBe('string');
     expect(body.bootInstanceId).not.toBe('');
+    await expect(client.result('missing-session', 'missing-turn')).resolves.toMatchObject({ ok: true, state: 'not_found' });
   });
 });

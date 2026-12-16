@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -104,6 +104,62 @@ describe('managed-core generation reclaim', () => {
       expect(signals).toEqual([]);
       expect(readNativeGatewayCoreGeneration(file)).toEqual(saved);
     }
+  });
+
+  it('keeps a legacy local-time record when inspection changes with the timezone', async () => {
+    const file = join(temp(), 'generation.json');
+    const saved = record();
+    saved.core = { ...saved.core, processStart: 'Wed Dec 16 12:00:00 2026' };
+    writeRecord(file, saved);
+    const states = orphanStates();
+    states.get(CORE_PID)!.identity = 'Wed Dec 16 20:00:00 2026';
+    const { runtime, signals } = runtimeFor(states);
+    await expect(reclaimNativeGatewayCoreGeneration({
+      file, configId: 'config-a', graceMs: 0, killWaitMs: 0, runtime,
+    })).rejects.toThrow('native_gateway_core_unverifiable');
+    expect(signals).toEqual([]);
+    expect(readNativeGatewayCoreGeneration(file)).toEqual(saved);
+  });
+
+  it('keeps a legacy record when its local-time identity changes before signal', async () => {
+    const file = join(temp(), 'generation.json');
+    const saved = record();
+    saved.core = { ...saved.core, processStart: 'Wed Dec 16 12:00:00 2026' };
+    writeRecord(file, saved);
+    const states = orphanStates();
+    const { runtime, signals } = runtimeFor(states);
+    let changed = false;
+    runtime.readIdentity = (pid, _recorded) => pid === CORE_PID
+      ? changed ? 'Wed Dec 16 20:00:00 2026' : saved.core.processStart
+      : undefined;
+    await expect(reclaimNativeGatewayCoreGeneration({
+      file, configId: 'config-a', graceMs: 0, killWaitMs: 0, runtime,
+      log: line => { if (line === 'reclaiming_previous_native_gateway_core') changed = true; },
+    })).rejects.toThrow('native_gateway_core_unverifiable');
+    expect(signals).toEqual([]);
+    expect(readNativeGatewayCoreGeneration(file)).toEqual(saved);
+  });
+
+  it('does not treat a legacy local-time change after TERM as process death', async () => {
+    const file = join(temp(), 'generation.json');
+    const saved = record();
+    saved.core = { ...saved.core, processStart: 'Wed Dec 16 12:00:00 2026' };
+    writeRecord(file, saved);
+    const states = orphanStates();
+    const { runtime, signals } = runtimeFor(states);
+    let changed = false;
+    runtime.readIdentity = pid => pid === CORE_PID
+      ? changed ? 'Wed Dec 16 20:00:00 2026' : saved.core.processStart
+      : undefined;
+    runtime.sendSignal = (pid, signal) => {
+      signals.push({ pid, signal });
+      if (signal === 'SIGTERM') changed = true;
+    };
+    await expect(reclaimNativeGatewayCoreGeneration({
+      file, configId: 'config-a', graceMs: 0, killWaitMs: 0, runtime,
+    })).rejects.toThrow('native_gateway_core_unverifiable');
+    expect(signals).toEqual([{ pid: CORE_PID, signal: 'SIGTERM' }]);
+    expect(readNativeGatewayCoreGeneration(file)).toEqual(saved);
   });
 
   it.each([
@@ -367,6 +423,7 @@ describe('managed-core direct launch and lifetime', () => {
         BOTMUX_FENCED_RUN: '1', BOTMUX_NATIVE_GATEWAY_CORE_CREDENTIAL: 'x'.repeat(43), DINGTALK_CLIENT_SECRET: 'secret',
         WECOM_SECRET: 'secret', LARK_APP_SECRET: 'secret', WORKFLOW_RUN_ID: 'workflow',
         CLAUDE_CONFIG_DIR: '/foreign', NODE_OPTIONS: '--require /tmp/evil.js', CUSTOM_IM_SECRET: 'secret',
+        LD_PRELOAD: '/tmp/evil-preload.so', LD_AUDIT: '/tmp/evil-audit.so',
       },
       secretEnv: ['CUSTOM_IM_SECRET'],
       spawn: (command, args, options) => {
@@ -383,7 +440,7 @@ describe('managed-core direct launch and lifetime', () => {
     expect(spawnArgs?.shell).toBe(false);
     expect(spawnArgs?.env.PATH).toBe('/usr/bin');
     for (const key of ['BOTMUX_SESSION_ID', 'BOTMUX', 'DINGTALK_CLIENT_SECRET', 'WECOM_SECRET',
-      'LARK_APP_SECRET', 'WORKFLOW_RUN_ID', 'CLAUDE_CONFIG_DIR', 'NODE_OPTIONS', 'CUSTOM_IM_SECRET']) {
+      'LARK_APP_SECRET', 'WORKFLOW_RUN_ID', 'CLAUDE_CONFIG_DIR', 'NODE_OPTIONS', 'CUSTOM_IM_SECRET', 'LD_PRELOAD', 'LD_AUDIT']) {
       expect(spawnArgs?.env[key]).toBeUndefined();
     }
     expect(spawnArgs?.env.BOTMUX_CORE_ONLY).toBe('1');
@@ -488,6 +545,21 @@ describe('managed-core direct launch and lifetime', () => {
     expect(fake.signals).toEqual(['SIGTERM']);
   });
 
+  it('rejects an unbounded unterminated stdout line before the ready timeout', async () => {
+    const root = temp();
+    const fake = fakeChild();
+    const { runtime } = runtimeFor(runningStates());
+    await expect(startNativeGatewayManagedCore(settingsFor(root), {
+      schemaVersion: 1, command: process.execPath, args: ['__core-only'],
+    }, {
+      generation: { file: join(root, 'generation.json'), configId: 'config-a' }, runtime,
+      startupTimeoutMs: 100,
+      spawn: () => { setImmediate(() => fake.stdout.write(Buffer.alloc(128 * 1024, 120))); return fake.child; },
+      portProbe: async () => {}, prove: async () => { throw new Error('must_not_be_called'); },
+    })).rejects.toThrow('native_gateway_core_stdout_line_too_long');
+    expect(fake.signals).toEqual(['SIGTERM']);
+  });
+
   it('fails and reaps when the generation cannot be persisted', async () => {
     const root = temp();
     const fake = fakeChild();
@@ -499,6 +571,23 @@ describe('managed-core direct launch and lifetime', () => {
       spawn: () => { setImmediate(() => fake.stdout.write('[core-only] listening on 127.0.0.1:19222 (bot local_sdk, cli codex)\n')); return fake.child; },
       portProbe: async () => {}, prove: async () => {},
     })).rejects.toThrow('native_gateway_core_generation_not_recorded');
+    expect(fake.signals).toEqual(['SIGTERM']);
+  });
+
+  it('stops an unrecorded child without waiting for the ready timeout', async () => {
+    const root = temp();
+    const fake = fakeChild();
+    const states = runningStates();
+    states.set(CORE_PID, { exists: true }); // live, but no readable birth identity
+    const { runtime } = runtimeFor(states);
+    await expect(startNativeGatewayManagedCore(settingsFor(root), {
+      schemaVersion: 1, command: process.execPath, args: ['__core-only'],
+    }, {
+      generation: { file: join(root, 'generation.json'), configId: 'config-a' }, runtime,
+      startupTimeoutMs: 100, shutdownTimeoutMs: 0, killWaitMs: 0,
+      spawn: () => fake.child, portProbe: async () => {}, prove: async () => {},
+    })).rejects.toThrow('native_gateway_core_generation_not_recorded');
+    // Waiting for readiness would produce ready_timeout instead of this error.
     expect(fake.signals).toEqual(['SIGTERM']);
   });
 
@@ -577,23 +666,80 @@ describe('managed-core direct launch and lifetime', () => {
     expect(readNativeGatewayCoreGeneration(join(root, 'generation.json'))).toBeDefined();
   });
 
+  it('preserves the startup generation when cleanup cannot confirm child exit', async () => {
+    const root = temp();
+    const file = join(root, 'generation.json');
+    const fake = fakeChild(CORE_PID, false);
+    const { runtime } = runtimeFor(runningStates());
+    let spawned = 0;
+    const options = {
+      generation: { file, configId: 'config-a' }, runtime,
+      startupTimeoutMs: 5, shutdownTimeoutMs: 0, killWaitMs: 0,
+      spawn: () => { spawned++; return fake.child; },
+      portProbe: async () => {}, prove: async () => {},
+    };
+    await expect(startNativeGatewayManagedCore(settingsFor(root), {
+      schemaVersion: 1, command: process.execPath, args: ['__core-only'],
+    }, options)).rejects.toThrow('native_gateway_core_start_failed');
+    expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(readNativeGatewayCoreGeneration(file)?.core.pid).toBe(CORE_PID);
+
+    // The still-live previous gateway/core record must fail closed on retry.
+    await expect(startNativeGatewayManagedCore(settingsFor(root), {
+      schemaVersion: 1, command: process.execPath, args: ['__core-only'],
+    }, options)).rejects.toThrow('native_gateway_core_previous_gateway_alive');
+    expect(spawned).toBe(1);
+
+    // A later confirmed exit remains sufficient to clear the exact record.
+    fake.emitExit(null, 'SIGKILL');
+    expect(readNativeGatewayCoreGeneration(file)).toBeUndefined();
+  });
+
   it('reports an unexpected post-ready exit once and cleans its exact record', async () => {
     const root = temp();
     const fake = fakeChild();
     const { runtime } = runtimeFor(runningStates());
     const exits: Array<number | null> = [];
+    const controller = new AbortController();
+    const listenerBaseline = getEventListeners(controller.signal, 'abort').length;
     const handle = await startNativeGatewayManagedCore(settingsFor(root), {
       schemaVersion: 1, command: process.execPath, args: ['__core-only'],
     }, {
       generation: { file: join(root, 'generation.json'), configId: 'config-a' }, runtime,
+      signal: controller.signal,
       spawn: () => { setImmediate(() => fake.stdout.write('[core-only] listening on 127.0.0.1:19222 (bot local_sdk, cli codex)\n')); return fake.child; },
       portProbe: async () => {}, prove: async () => {}, onExit: code => exits.push(code),
     });
     expect(handle.pid).toBe(CORE_PID);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(listenerBaseline + 1);
     fake.emitExit(7);
     fake.emitExit(8);
     expect(exits).toEqual([7]);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(listenerBaseline);
     expect(readNativeGatewayCoreGeneration(join(root, 'generation.json'))).toBeUndefined();
+  });
+
+  it('waits for port release when an attested orphan exits before TERM', async () => {
+    const root = temp();
+    const file = join(root, 'generation.json');
+    writeRecord(file, record());
+    const states = orphanStates();
+    // The replacement gateway is alive when the post-reclaim child is recorded.
+    states.set(process.pid, { exists: true, identity: 'new-gateway-birth', namespace: 'pid:[new-gateway]' });
+    const { runtime } = runtimeFor(states);
+    runtime.sendSignal = () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); };
+    const fake = fakeChild();
+    let portProbes = 0;
+    const handle = await startNativeGatewayManagedCore(settingsFor(root), {
+      schemaVersion: 1, command: process.execPath, args: ['__core-only'],
+    }, {
+      generation: { file, configId: 'config-a' }, runtime, killWaitMs: 50,
+      spawn: () => { setImmediate(() => fake.stdout.write('[core-only] listening on 127.0.0.1:19222 (bot local_sdk, cli codex)\n')); return fake.child; },
+      portProbe: async () => { if (++portProbes === 1) throw new Error('temporarily_occupied'); },
+      prove: async () => {},
+    });
+    expect(portProbes).toBe(2);
+    await handle.stop();
   });
 
   it('does not spawn or signal an incumbent when the fixed port is occupied', async () => {

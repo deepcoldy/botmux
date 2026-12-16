@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Agent } from 'node:http';
+import type { Socket } from 'node:net';
 import {
   EXPECTED_CORE_BOOT_HEADER,
   NATIVE_GATEWAY_CORE_PROOF_HEADER,
@@ -14,7 +16,7 @@ import {
   type NativeGatewaySourceIdentity,
 } from '../../../src/core/native-gateway-contract.js';
 import type { TriggerRequest, TriggerResponse } from '../../../src/services/trigger-types.js';
-import { directLoopbackRequest } from './internal/loopback.js';
+import { directLoopbackRequest, DirectLoopbackSocketIdentityError } from './internal/loopback.js';
 
 const CREDENTIAL_RE = /^[A-Za-z0-9_-]{43,256}$/;
 const CAPABILITIES = new Set<string>(NATIVE_GATEWAY_CAPABILITIES);
@@ -134,10 +136,19 @@ function proofMatches(provided: string, expected: string): boolean {
   return actual.length === wanted.length && timingSafeEqual(actual, wanted);
 }
 
+const ASYNC_TRIGGER_STATES = new Set(['running', 'completed', 'failed', 'interrupted', 'not_found']);
+
+interface VerifiedCoreJson {
+  body: Record<string, unknown>;
+  socket: Socket;
+}
+
 /**
  * Narrow client for the dedicated core launched by one native gateway.
- * Construction does no I/O. Call prove() once before every other method; prove
- * is the only request that can omit EXPECTED_CORE_BOOT_HEADER.
+ * prove() authenticates BOTH the core identity and its actual keep-alive socket.
+ * Business operations may reuse only that socket. A close/rebind invalidates the
+ * cached boot before another business body can be written; the caller must prove
+ * the replacement explicitly. No request is replayed automatically.
  */
 export class NativeGatewayCoreClient {
   readonly #port: number;
@@ -147,6 +158,14 @@ export class NativeGatewayCoreClient {
   readonly #signal: AbortSignal | undefined;
   readonly #timeoutMs: number;
   #bootId: string | undefined;
+  #socket: Socket | undefined;
+  #agent: Agent = NativeGatewayCoreClient.newAgent();
+
+  private static newAgent(): Agent {
+    // One client has exactly one authenticated connection. Concurrent callers
+    // queue on it rather than silently opening an unauthenticated sibling.
+    return new Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+  }
 
   constructor(options: NativeGatewayCoreClientOptions) {
     let url: URL;
@@ -168,14 +187,28 @@ export class NativeGatewayCoreClient {
     this.#timeoutMs = options.timeoutMs ?? 15_000;
   }
 
-  async #json(
-    path: string,
-    body?: unknown,
-    prove = false,
-    verifyCoreProof = prove,
-  ): Promise<Record<string, unknown>> {
+  #invalidate(): void {
+    this.#bootId = undefined;
+    this.#socket = undefined;
+    this.#agent.destroy();
+    this.#agent = NativeGatewayCoreClient.newAgent();
+  }
+
+  #trackProof(socket: Socket, bootId: string): void {
+    if (socket.destroyed) throw new NativeGatewayCoreUnavailableError();
+    this.#socket = socket;
+    this.#bootId = bootId;
+    socket.once('close', () => {
+      if (this.#socket !== socket) return;
+      this.#socket = undefined;
+      this.#bootId = undefined;
+    });
+  }
+
+  async #json(path: string, body?: unknown, prove = false): Promise<VerifiedCoreJson> {
     const method = body === undefined ? 'GET' : 'POST';
-    if (!prove && !this.#bootId) {
+    if (!prove && (!this.#bootId || !this.#socket)) {
+      this.#invalidate();
       throw new NativeGatewayCoreIdentityError('native_gateway_core_proof_required');
     }
     const authentication = authHeaders(this.#credential, method, path, this.#port);
@@ -191,81 +224,115 @@ export class NativeGatewayCoreClient {
         path,
         method,
         headers,
+        agent: this.#agent,
+        ...(!prove ? { expectedSocket: this.#socket! } : {}),
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         ...(this.#signal ? { signal: this.#signal } : {}),
         timeoutMs: this.#timeoutMs,
         maxResponseBytes: MAX_RESPONSE_BYTES,
       });
-    } catch {
+    } catch (error) {
+      this.#invalidate();
+      if (error instanceof DirectLoopbackSocketIdentityError) {
+        throw new NativeGatewayCoreIdentityError('native_gateway_core_proof_required');
+      }
       throw new NativeGatewayCoreUnavailableError();
     }
+
+    // Every response, not just the initial identity, must prove possession of the
+    // dedicated credential and bind the exact bytes to this request challenge.
+    const provided = response.headers[NATIVE_GATEWAY_CORE_PROOF_HEADER];
+    const expected = signNativeGatewayCoreProof(this.#credential, {
+      ts: authentication['X-Botmux-Cli-Ts'],
+      nonce: authentication['X-Botmux-Cli-Nonce'],
+      method,
+      path: new URL(path, `http://127.0.0.1:${this.#port}`).pathname,
+      port: this.#port,
+      body: response.body,
+    });
+    if (typeof provided !== 'string' || !proofMatches(provided, expected)) {
+      this.#invalidate();
+      throw new NativeGatewayCoreIdentityError('native_gateway_core_proof_invalid');
+    }
+    if (response.status === 409) this.#invalidate();
     if (response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status)) {
       throw new NativeGatewayCoreRejectedError(response.status);
     }
     if (response.status < 200 || response.status >= 300) {
       throw new NativeGatewayCoreUnavailableError();
     }
-    if (verifyCoreProof) {
-      const provided = response.headers[NATIVE_GATEWAY_CORE_PROOF_HEADER];
-      const expected = signNativeGatewayCoreProof(this.#credential, {
-        ts: authentication['X-Botmux-Cli-Ts'],
-        nonce: authentication['X-Botmux-Cli-Nonce'],
-        method,
-        path: new URL(path, `http://127.0.0.1:${this.#port}`).pathname,
-        port: this.#port,
-        body: response.body,
-      });
-      if (typeof provided !== 'string' || !proofMatches(provided, expected)) {
-        throw new NativeGatewayCoreIdentityError('native_gateway_core_proof_invalid');
-      }
-    }
     try {
       const parsed: unknown = JSON.parse(response.body.toString('utf8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not_an_object');
-      return parsed as Record<string, unknown>;
+      return { body: parsed as Record<string, unknown>, socket: response.socket };
     } catch {
+      this.#invalidate();
       throw new NativeGatewayCoreUnavailableError();
     }
   }
 
-  /** Prove PID/bot/boot/protocol and cache only the resulting boot id. */
+  /** Prove PID/bot/boot/protocol and bind that boot to the authenticated socket. */
   async prove(): Promise<NativeGatewaySourceIdentity> {
-    // A failed re-proof must not silently restore the previous boot authority.
-    this.#bootId = undefined;
-    const body = await this.#json(nativeGatewaySourceIdentityPath(), undefined, true);
-    const identity = parseNativeGatewaySourceIdentity(body, {
-      expectedPid: this.#expectedPid,
-      expectedBotId: this.#expectedBotId,
-    });
-    this.#bootId = identity.bootInstanceId;
-    return identity;
-  }
-
-  /** Re-read identity, pinned to the boot previously returned by prove(). */
-  async sourceIdentity(sessionId?: string): Promise<NativeGatewaySourceIdentity> {
+    // Re-proof always starts with a fresh connection; an old peer cannot lend its
+    // previous socket authority to the replacement being authenticated.
+    this.#invalidate();
     try {
-      const body = await this.#json(nativeGatewaySourceIdentityPath(sessionId), undefined, false, true);
-      return parseNativeGatewaySourceIdentity(body, {
+      const response = await this.#json(nativeGatewaySourceIdentityPath(), undefined, true);
+      const identity = parseNativeGatewaySourceIdentity(response.body, {
         expectedPid: this.#expectedPid,
         expectedBotId: this.#expectedBotId,
-        expectedBootId: this.#bootId!,
       });
+      this.#trackProof(response.socket, identity.bootInstanceId);
+      return identity;
     } catch (error) {
-      if (error instanceof NativeGatewayCoreIdentityError) this.#bootId = undefined;
+      this.#invalidate();
       throw error;
     }
   }
 
+  /** Re-read identity on the same authenticated socket, pinned to its boot. */
+  async sourceIdentity(sessionId?: string): Promise<NativeGatewaySourceIdentity> {
+    const expectedBootId = this.#bootId;
+    if (!expectedBootId) throw new NativeGatewayCoreIdentityError('native_gateway_core_proof_required');
+    try {
+      const response = await this.#json(nativeGatewaySourceIdentityPath(sessionId));
+      return parseNativeGatewaySourceIdentity(response.body, {
+        expectedPid: this.#expectedPid,
+        expectedBotId: this.#expectedBotId,
+        expectedBootId,
+      });
+    } catch (error) {
+      if (error instanceof NativeGatewayCoreIdentityError) this.#invalidate();
+      throw error;
+    }
+  }
+
+  #triggerResponse(body: Record<string, unknown>, result: boolean): TriggerResponse {
+    if (typeof body.ok !== 'boolean'
+      || (body.state !== undefined && !ASYNC_TRIGGER_STATES.has(String(body.state)))
+      || (result && body.state === undefined)) {
+      this.#invalidate();
+      throw new NativeGatewayCoreUnavailableError();
+    }
+    return body as unknown as TriggerResponse;
+  }
+
   async trigger(request: TriggerRequest): Promise<TriggerResponse> {
-    return await this.#json(NATIVE_GATEWAY_TRIGGER_PATH, request) as unknown as TriggerResponse;
+    return this.#triggerResponse((await this.#json(NATIVE_GATEWAY_TRIGGER_PATH, request)).body, false);
   }
 
   async result(sessionId: string, triggerId: string): Promise<TriggerResponse> {
-    return await this.#json(nativeGatewayTriggerResultPath(sessionId, triggerId)) as unknown as TriggerResponse;
+    return this.#triggerResponse(
+      (await this.#json(nativeGatewayTriggerResultPath(sessionId, triggerId))).body,
+      true,
+    );
   }
 
   async interrupt(sessionId: string, triggerId: string): Promise<void> {
     const response = await this.#json(nativeGatewayInterruptPath(sessionId, triggerId), {});
-    if (response.ok !== true) throw new NativeGatewayCoreUnavailableError();
+    if (response.body.ok !== true) {
+      this.#invalidate();
+      throw new NativeGatewayCoreUnavailableError();
+    }
   }
 }

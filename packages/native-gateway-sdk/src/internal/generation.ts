@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { NativeGatewayAuthorityCommitError, readAuthorityFile, writeAuthorityFileAtomic } from './authority-file.js';
 import {
   inspectNativeGatewayProcess,
+  isLegacyNativeGatewayLocalTimeIdentity,
   nativeGatewayProcessRuntime,
   signalAttestedNativeGatewayProcess,
   type NativeGatewayProcessAttestation,
@@ -200,9 +201,9 @@ function readCoreDescriptor(stateDir: string, coreBotId: string): CoreDescriptor
 function isGone(target: NativeGatewayProcessAttestation, runtime: NativeGatewayProcessRuntime): boolean {
   if (!runtime.pidExists(target.pid)) return true;
   const current = runtime.readIdentity(target.pid, target.processStart);
-  // A stable, different birth proves PID reuse. An unreadable birth while the
-  // PID still exists is NOT death evidence; keep waiting and eventually fail.
-  if (current && current !== target.processStart) return true;
+  // A stable, different birth proves PID reuse. Legacy local-time lstart can
+  // change with the host timezone, so it is NOT death evidence either.
+  if (current && current !== target.processStart) return !isLegacyNativeGatewayLocalTimeIdentity(target.processStart);
   return runtime.isZombie(target.pid);
 }
 

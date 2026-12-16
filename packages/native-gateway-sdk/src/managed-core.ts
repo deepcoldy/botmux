@@ -111,7 +111,7 @@ const EXACT_REDACTED_ENV = new Set([
   'LARK_APP_ID', 'LARK_APP_SECRET', 'GITHUB_TOKEN', 'GH_TOKEN',
   'ONCALL_SERVICE_SECRET', 'ONCALL_IDENTITY_APP_ID', 'ONCALL_IDENTITY_APP_SECRET', 'ONCALL_IDENTITY_BRAND',
   'NODE_CHANNEL_FD', 'NODE_CHANNEL_SERIALIZATION_MODE', 'NODE_OPTIONS', 'NODE_PATH',
-  'BUN_OPTIONS', 'TSX_TSCONFIG_PATH', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
+  'BUN_OPTIONS', 'TSX_TSCONFIG_PATH', 'LD_PRELOAD', 'LD_AUDIT', 'DYLD_INSERT_LIBRARIES',
   'TMUX', 'TMUX_PANE', 'HC_SESSION', 'HC_SOCKET', 'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET',
   'CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT',
   'CLAUDE_CODE_EXECPATH', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME',
@@ -270,7 +270,7 @@ export async function startNativeGatewayManagedCore(
   });
   if (options.signal?.aborted) throw timeoutError('native_gateway_core_start_aborted');
   const probe = options.portProbe ?? checkPort;
-  if (previous === 'reclaimed') await waitForPort(probe, settings.port, killWaitMs, options.signal);
+  if (previous === 'reclaimed' || previous === 'stale') await waitForPort(probe, settings.port, killWaitMs, options.signal);
   else await probe(settings.port);
   if (options.signal?.aborted) throw timeoutError('native_gateway_core_start_aborted');
 
@@ -308,12 +308,16 @@ export async function startNativeGatewayManagedCore(
     }
   }
   recordedForCatch = recorded;
+  // A child without a durable birth record is already unmanageable. Do not let
+  // it run through the ready window without a recovery identity.
+  if (!recorded) throw timeoutError('native_gateway_core_generation_not_recorded');
 
   let exited = false;
   let stopping = false;
   let ready = false;
   let forgetError: Error | undefined;
   let stopPromise: Promise<void> | undefined;
+  let abort = () => {};
   let exitResolve!: () => void;
   const exit = new Promise<void>(resolve => { exitResolve = resolve; });
   let readyResolve!: () => void;
@@ -325,9 +329,24 @@ export async function startNativeGatewayManagedCore(
     child.stdout.on('data', (chunk: Buffer) => { try { writeSync(fd, chunk); } catch { /* disk I/O cannot stall stdout */ } });
   }
   const expected = `[core-only] listening on 127.0.0.1:${settings.port} (bot ${settings.botId}, cli ${settings.cli})`;
+  let pendingLineBytes = 0;
+  let stdoutOverflow = false;
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (ready || exited || stopping || stdoutOverflow) return;
+    const newline = chunk.lastIndexOf(0x0a);
+    pendingLineBytes = newline >= 0 ? chunk.length - newline - 1 : pendingLineBytes + chunk.length;
+    if (pendingLineBytes <= 64 * 1024) return;
+    // readline otherwise retains an unterminated line without a byte bound.
+    stdoutOverflow = true;
+    lines?.close();
+    readyReject(new Error('native_gateway_core_stdout_line_too_long'));
+  });
   lines?.on('line', line => {
-    if (!stopping && !exited && !ready && line === expected) {
+    if (!stopping && !exited && !ready && !stdoutOverflow && line === expected) {
       ready = true;
+      // Readiness is the only line this startup reader needs. Closing it here
+      // also prevents post-ready partial lines from accumulating in memory.
+      lines.close();
       readyResolve();
     }
   });
@@ -336,6 +355,7 @@ export async function startNativeGatewayManagedCore(
   const finalizeExit = (code: number | null) => {
     if (exited) return;
     exited = true;
+    options.signal?.removeEventListener('abort', abort);
     lines?.close();
     if (recorded) {
       try { forgetNativeGatewayCoreGeneration(options.generation.file, recorded); }
@@ -375,7 +395,7 @@ export async function startNativeGatewayManagedCore(
     return stopPromise;
   };
   stopForCatch = stop;
-  const abort = () => { void stop().catch(() => {}); };
+  abort = () => { void stop().catch(() => {}); };
   options.signal?.addEventListener('abort', abort, { once: true });
   if (options.signal?.aborted) abort();
   // Some spawn adapters can report a synchronous early exit before listeners.
@@ -428,9 +448,12 @@ export async function startNativeGatewayManagedCore(
   }
   } catch (error) {
     const failures = [error];
+    let cleanupFailed = false;
     try { await (stopForCatch ? stopForCatch() : terminateSpawnedChild(child, graceMs, killWaitMs)); }
-    catch (cleanupError) { failures.push(cleanupError); }
-    if (recordedForCatch) {
+    catch (cleanupError) { cleanupFailed = true; failures.push(cleanupError); }
+    // A stop timeout (or a failed final cleanup) is not evidence of exit. Keep
+    // the exact birth record so the next start can reclaim or reject the child.
+    if (recordedForCatch && !cleanupFailed) {
       try { forgetNativeGatewayCoreGeneration(options.generation.file, recordedForCatch); }
       catch (cleanupError) { failures.push(cleanupError); }
     }

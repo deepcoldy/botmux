@@ -2,7 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 
 const POSIX_IDENTITY_PREFIX = 'lstart-utc-v1:';
+const LEGACY_POSIX_LOCAL_TIME_RE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]\d \d{2}:\d{2}:\d{2} \d{4}$/;
 const PROBE_TIMEOUT_MS = 2_000;
+
+/** Legacy ps-lstart local time can change when the host timezone changes. It is
+ * never evidence of PID reuse; only the newer UTC-prefixed format is stable. */
+export function isLegacyNativeGatewayLocalTimeIdentity(value: string): boolean {
+  return !value.startsWith(POSIX_IDENTITY_PREFIX) && LEGACY_POSIX_LOCAL_TIME_RE.test(value);
+}
 
 export interface NativeGatewayProcessBirth {
   pid: number;
@@ -158,6 +165,15 @@ export const nativeGatewayProcessRuntime: NativeGatewayProcessRuntime = {
   },
 };
 
+function identityMismatchStatus(
+  birth: NativeGatewayProcessBirth,
+  runtime: NativeGatewayProcessRuntime,
+): 'stale' | 'unverifiable' {
+  return isLegacyNativeGatewayLocalTimeIdentity(birth.processStart) && runtime.pidExists(birth.pid)
+    ? 'unverifiable'
+    : 'stale';
+}
+
 /** Double-sample birth and verify namespace/cmdline before granting signal authority. */
 export function inspectNativeGatewayProcess(
   birth: NativeGatewayProcessBirth,
@@ -168,7 +184,7 @@ export function inspectNativeGatewayProcess(
   const { pid } = birth;
   if (!validPid(pid)) return { status: 'stale' };
   const first = runtime.readIdentity(pid, birth.processStart);
-  if (first && first !== birth.processStart) return { status: 'stale' };
+  if (first && first !== birth.processStart) return { status: identityMismatchStatus(birth, runtime) };
   const pidNamespace = runtime.readPidNamespace(pid);
   if (birth.pidNamespace && pidNamespace && pidNamespace !== birth.pidNamespace) return { status: 'stale' };
   if (!first || (birth.pidNamespace && !pidNamespace)) {
@@ -181,7 +197,7 @@ export function inspectNativeGatewayProcess(
   if (commandLine !== undefined && !commandMatches(commandLine)) return { status: 'stale' };
   const second = runtime.readIdentity(pid, first);
   if (!second) return runtime.pidExists(pid) ? { status: 'unverifiable' } : { status: 'stale' };
-  if (second !== first) return { status: 'stale' };
+  if (second !== first) return { status: identityMismatchStatus(birth, runtime) };
   return {
     status: 'exact',
     attestation: {
@@ -204,7 +220,7 @@ export function signalAttestedNativeGatewayProcess(
   const birth = (): 'exact' | 'stale' | 'unverifiable' => {
     const current = runtime.readIdentity(target.pid, target.processStart);
     if (!current) return runtime.pidExists(target.pid) ? 'unverifiable' : 'stale';
-    return current === target.processStart ? 'exact' : 'stale';
+    return current === target.processStart ? 'exact' : identityMismatchStatus(target, runtime);
   };
   const namespace = (): 'exact' | 'stale' | 'unverifiable' => {
     if (!target.pidNamespace) return 'exact';

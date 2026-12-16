@@ -186,6 +186,8 @@ export interface BotmuxPluginManifest {
     plugins?: string[];
   };
   service?: PluginServiceConfig;
+  /** Explicitly opt in to the host-owned dashboard summary convention. */
+  dashboard?: { summary: 1 };
   /** Opt in to install-time preparation and a live check before enabling. */
   prerequisites?: true;
 }

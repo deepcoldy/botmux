@@ -1051,6 +1051,8 @@ const routes: Route[] = [];
  * the same one-shot nonce twice. */
 const trustedHostRequests = new WeakSet<IncomingMessage>();
 const trustedHostRequestSecrets = new WeakMap<IncomingMessage, string>();
+type NativeGatewayResponseProof = { ts: string; nonce: string; method: string; path: string; port: number };
+const nativeGatewayResponseProofs = new WeakMap<ServerResponse, NativeGatewayResponseProof>();
 export function isTrustedHostIpcRequest(req: IncomingMessage): boolean {
   return trustedHostRequests.has(req);
 }
@@ -1084,9 +1086,25 @@ function coreBootMismatch(
 
 const groupSendStorePath = (larkAppId: string): string => join(config.session.dataDir, `group-sends-${larkAppId}.json`);
 
+function armNativeGatewayResponseProof(req: IncomingMessage, res: ServerResponse, path: string): void {
+  const ts = req.headers['x-botmux-cli-ts'];
+  const nonce = req.headers['x-botmux-cli-nonce'];
+  const port = req.socket.localPort;
+  if (typeof ts !== 'string' || typeof nonce !== 'string' || port === undefined) return;
+  nativeGatewayResponseProofs.set(res, { ts, nonce, method: req.method ?? 'GET', path, port });
+}
+
 export function jsonRes(res: ServerResponse, status: number, body: unknown): void {
+  const raw = JSON.stringify(body);
+  const proof = nativeGatewayResponseProofs.get(res);
+  const credential = nativeGatewayCoreCredential();
+  if (proof && credential) {
+    res.setHeader(NATIVE_GATEWAY_CORE_PROOF_HEADER, signNativeGatewayCoreProof(credential, {
+      ts: proof.ts, nonce: proof.nonce, method: proof.method, path: proof.path, port: proof.port, body: raw,
+    }));
+  }
   res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(body));
+  res.end(raw);
 }
 
 /** daemon 尚未绑定 larkAppId 时的 503 body。各路由历史上形状不一，按路由原样保留。 */
@@ -1954,20 +1972,6 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
     capabilities: [...NATIVE_GATEWAY_CAPABILITIES],
     ...(terminal ? { terminal } : {}),
   };
-  const credential = nativeGatewayCoreCredential();
-  const ts = req.headers['x-botmux-cli-ts'];
-  const nonce = req.headers['x-botmux-cli-nonce'];
-  const port = req.socket.localPort;
-  if (credential && typeof ts === 'string' && typeof nonce === 'string' && port !== undefined) {
-    res.setHeader(NATIVE_GATEWAY_CORE_PROOF_HEADER, signNativeGatewayCoreProof(credential, {
-      ts,
-      nonce,
-      method: req.method ?? 'GET',
-      path: sourceUrl.pathname,
-      port,
-      body: JSON.stringify(identity),
-    }));
-  }
   return jsonRes(res, 200, identity);
 });
 
@@ -20080,6 +20084,7 @@ export function startIpcServer(opts: {
         if (auth.ok) {
           trustedHostRequests.add(req);
           trustedHostRequestSecrets.set(req, secret!);
+          if (gatewayAuth?.ok) armNativeGatewayResponseProof(req, res, url.pathname);
         } else if (!capabilityRoute) {
           return jsonRes(res, trustedHostDismissRoute ? 403 : 401, { ok: false, error: 'unauthorized', reason: auth.reason });
         }

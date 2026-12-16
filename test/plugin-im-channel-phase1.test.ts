@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +20,9 @@ import { resolvePluginServiceSpec } from '../src/core/plugins/service-manager.js
 import {
   fetchPluginDashboardSummaries,
   createPluginSummaryPoller,
+  startPluginDashboardSummarySync,
+  pluginDashboardSummarySnapshot,
+  usePluginDashboardSummaries,
   parsePluginDashboardSummaryResponse,
   PluginDashboardSummaryHttpError,
 } from '../src/dashboard/web/plugin-dashboard-summaries.js';
@@ -37,8 +42,12 @@ import { handlePluginDashboardSummaryApi } from '../src/dashboard/plugin-dashboa
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-function manifest(service?: unknown) {
-  return parseBotmuxManifest({ schemaVersion: 1, id: 'channel-demo', ...(service !== undefined ? { service } : {}) });
+function manifest(service?: unknown, dashboard?: unknown) {
+  return parseBotmuxManifest({
+    schemaVersion: 1, id: 'channel-demo',
+    ...(service !== undefined ? { service } : {}),
+    ...(dashboard !== undefined ? { dashboard } : {}),
+  });
 }
 
 function summaryRecord(): InstalledPluginRecord {
@@ -51,6 +60,7 @@ function summaryRecord(): InstalledPluginRecord {
       schemaVersion: 1,
       id: 'channel-demo',
       displayName: 'Demo Channel',
+      dashboard: { summary: 1 },
       service: { mode: 'auto', hostAdminOnly: true, maxBodyBytes: 64 * 1024, nativeGateway: 1 },
     },
     contributions: {
@@ -117,8 +127,19 @@ describe('IM channel plugin manifest and Dashboard summary boundary', () => {
       { maxBodyBytes: 1.5 },
       { maxBodyBytes: PLUGIN_SERVICE_DECLARED_MAX_BODY_BYTES_LIMIT + 1 },
     ]) expect(() => manifest(service)).toThrow();
-    expect(() => parseBotmuxManifest({ schemaVersion: 1, id: 'channel-demo', displayName: 'bad\nname' })).toThrow('invalid_plugin_display_name');
-    expect(() => parseBotmuxManifest({ schemaVersion: 1, id: 'channel-demo', displayName: 'x'.repeat(257) })).toThrow('invalid_plugin_display_name');
+    // displayName predates summaries: only an explicit summary declaration adds
+    // the new UI bounds; unrelated legacy plugins keep their install contract.
+    for (const displayName of ['bad\nname', 'x'.repeat(257)]) {
+      expect(parseBotmuxManifest({ schemaVersion: 1, id: 'channel-demo', displayName }).displayName).toBe(displayName);
+      expect(() => parseBotmuxManifest({
+        schemaVersion: 1, id: 'channel-demo', displayName, dashboard: { summary: 1 },
+      })).toThrow('invalid_plugin_display_name');
+    }
+    expect(manifest(undefined, { summary: 1 }).dashboard).toEqual({ summary: 1 });
+    expect(manifest(undefined, [{ entry: './dashboard/index.js' }]).dashboard).toBeUndefined();
+    for (const dashboard of [{}, { summary: false }, { summary: 2 }]) {
+      expect(() => manifest(undefined, dashboard)).toThrow('invalid_plugin_dashboard_summary_declaration');
+    }
   });
 
   it('scans a fixed host-only summary declaration and requires Dashboard plus Service', () => {
@@ -129,15 +150,23 @@ describe('IM channel plugin manifest and Dashboard summary boundary', () => {
       writeFileSync(join(root, 'dashboard', 'index.js'), 'export default function Page() {}\n');
       writeFileSync(join(root, 'service', 'index.js'), 'export default { pm2: { script: "./service/run.js" } };\n');
       writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ schemaVersion: 1 }));
-      const parsed = manifest({ mode: 'auto', hostAdminOnly: true, maxBodyBytes: 65_536, nativeGateway: 1 });
+      const parsed = manifest({ mode: 'auto', hostAdminOnly: true, maxBodyBytes: 65_536, nativeGateway: 1 }, { summary: 1 });
+      // The same filename remains an ordinary static asset without manifest opt-in.
+      expect(scanPluginContributions(root, manifest({ mode: 'auto' }))?.dashboard?.[0]?.summary).toBeUndefined();
+      writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ title: 'Existing static asset', connections: ['a'] }));
+      expect(() => scanPluginContributions(root, manifest({ mode: 'auto' }))).not.toThrow();
+      writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ schemaVersion: 1 }));
       expect(scanPluginContributions(root, parsed)?.dashboard?.[0]?.summary).toEqual({
         schemaVersion: 1, endpoint: PLUGIN_DASHBOARD_SUMMARY_ENDPOINT,
       });
+      rmSync(join(root, 'dashboard', 'summary.json'));
+      expect(() => scanPluginContributions(root, parsed)).toThrow('plugin_dashboard_summary_file_required');
+      writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ schemaVersion: 1 }));
       writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ schemaVersion: 1, endpoint: 'https://example.invalid' }));
       expect(() => scanPluginContributions(root, parsed)).toThrow('invalid_plugin_dashboard_summary_endpoint');
       writeFileSync(join(root, 'dashboard', 'summary.json'), JSON.stringify({ schemaVersion: 1 }));
       rmSync(join(root, 'service', 'index.js'));
-      expect(() => scanPluginContributions(root, manifest())).toThrow('plugin_dashboard_summary_service_required');
+      expect(() => scanPluginContributions(root, manifest(undefined, { summary: 1 }))).toThrow('plugin_dashboard_summary_service_required');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -291,6 +320,50 @@ describe('IM channel plugin manifest and Dashboard summary boundary', () => {
       expect(stoppedClear).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps the SPA plugin roster across page unmount and clears it on authority loss', async () => {
+    let canRead = true;
+    const load = vi.fn(async () => [validSummary]);
+    const sync = startPluginDashboardSummarySync({ canRead: () => canRead, load, hidden: () => true });
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      // A deep link has no Overview mounted: the SPA synchronizer still loads.
+      await sync.refresh();
+      publishProviderRosters({ lark: 0, wecom: 0, dingtalk: 0 });
+      expect(pluginDashboardSummarySnapshot()).toEqual([validSummary]);
+      expect(deploymentProvider()).toBe('channel-demo');
+      expect(deploymentSupports('createSession')).toBe(false);
+
+      function Harness() {
+        usePluginDashboardSummaries();
+        return null;
+      }
+      await act(async () => { renderer = TestRenderer.create(createElement(Harness)); });
+      await act(async () => { renderer?.unmount(); });
+      renderer = undefined;
+      expect(pluginDashboardSummarySnapshot()).toEqual([validSummary]);
+      expect(deploymentProvider()).toBe('channel-demo');
+      expect(deploymentSupports('createSession')).toBe(false);
+
+      load.mockRejectedValueOnce(new PluginDashboardSummaryHttpError(401));
+      await sync.refresh();
+      expect(pluginDashboardSummarySnapshot()).toEqual([]);
+      expect(providerRosterSnapshot().pluginsKnown).toBe(false);
+
+      canRead = true;
+      await sync.refresh();
+      expect(pluginDashboardSummarySnapshot()).toEqual([validSummary]);
+      canRead = false;
+      sync.onAuthStateLoaded();
+      expect(pluginDashboardSummarySnapshot()).toEqual([]);
+      expect(providerRosterSnapshot().pluginsKnown).toBe(false);
+      expect(load).toHaveBeenCalledTimes(3);
+    } finally {
+      renderer?.unmount();
+      sync.dispose();
+      clearPluginProviderRoster();
     }
   });
 

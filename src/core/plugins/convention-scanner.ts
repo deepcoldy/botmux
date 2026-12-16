@@ -191,24 +191,24 @@ function scanMcp(runtimeDir: string, pluginId: string): ScannedPluginContributio
   return readMcpServer(JSON.parse(readFileSync(file, 'utf-8')), rel, runtimeDir, pluginId);
 }
 
-function scanDashboard(runtimeDir: string, pluginId: string): ScannedPluginContributions['dashboard'] {
+function scanDashboard(runtimeDir: string, pluginId: string, summaryOptIn: boolean): ScannedPluginContributions['dashboard'] {
   const entry = 'dashboard/index.js';
   const summaryPath = 'dashboard/summary.json';
-  const hasSummary = isFile(join(runtimeDir, summaryPath));
-  if (!isFile(join(runtimeDir, entry))) {
-    if (hasSummary) throw new Error('plugin_dashboard_summary_entry_required');
-    return undefined;
+  const hasEntry = isFile(join(runtimeDir, entry));
+  if (!summaryOptIn) {
+    // summary.json may be an existing page-local static asset. File existence
+    // alone must never change the install/update contract of an old plugin.
+    return hasEntry ? [{ id: pluginId, route: `#/plugins/${pluginId}`, entry }] : undefined;
   }
-  let summary: NonNullable<ScannedPluginContributions['dashboard']>[number]['summary'];
-  if (hasSummary) {
-    const record = optionalRecord(JSON.parse(readFileSync(join(runtimeDir, summaryPath), 'utf-8')), 'dashboard_summary');
-    if (record.schemaVersion !== 1) throw new Error('invalid_plugin_dashboard_summary_schema');
-    if (record.endpoint !== undefined && record.endpoint !== PLUGIN_DASHBOARD_SUMMARY_ENDPOINT) {
-      throw new Error('invalid_plugin_dashboard_summary_endpoint');
-    }
-    summary = { schemaVersion: 1, endpoint: PLUGIN_DASHBOARD_SUMMARY_ENDPOINT };
+  if (!hasEntry) throw new Error('plugin_dashboard_summary_entry_required');
+  if (!isFile(join(runtimeDir, summaryPath))) throw new Error('plugin_dashboard_summary_file_required');
+  const record = optionalRecord(JSON.parse(readFileSync(join(runtimeDir, summaryPath), 'utf-8')), 'dashboard_summary');
+  if (record.schemaVersion !== 1) throw new Error('invalid_plugin_dashboard_summary_schema');
+  if (record.endpoint !== undefined && record.endpoint !== PLUGIN_DASHBOARD_SUMMARY_ENDPOINT) {
+    throw new Error('invalid_plugin_dashboard_summary_endpoint');
   }
-  return [{ id: pluginId, route: `#/plugins/${pluginId}`, entry, ...(summary ? { summary } : {}) }];
+  const summary = { schemaVersion: 1 as const, endpoint: PLUGIN_DASHBOARD_SUMMARY_ENDPOINT };
+  return [{ id: pluginId, route: `#/plugins/${pluginId}`, entry, summary }];
 }
 
 function scanCli(runtimeDir: string): ScannedPluginContributions['cli'] {
@@ -401,7 +401,7 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const skills = scanSkills(runtimeDir, manifest.id);
   const mcp = scanMcp(runtimeDir, manifest.id);
   const service = scanService(runtimeDir, manifest.service?.mode);
-  const dashboard = scanDashboard(runtimeDir, manifest.id);
+  const dashboard = scanDashboard(runtimeDir, manifest.id, manifest.dashboard?.summary === 1);
   if (dashboard?.some(entry => entry.summary) && !service) {
     throw new Error('plugin_dashboard_summary_service_required');
   }

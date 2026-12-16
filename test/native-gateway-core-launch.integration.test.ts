@@ -150,6 +150,9 @@ describe('standalone core-only launch isolation', () => {
     const identity = await client.prove();
     expect(identity.protocolVersion).toBe(1);
     expect((await client.sourceIdentity()).bootInstanceId).toBe(identity.bootInstanceId);
+    // Business responses use the same credential proof and authenticated socket,
+    // not merely the initial source-identity handshake.
+    expect(await client.result('missing-session', 'missing-turn')).toMatchObject({ ok: true, state: 'not_found' });
     if (existsSync(marker)) {
       const evidence = JSON.parse(readFileSync(marker, 'utf8')) as { argv?: string[]; execPath?: string };
       throw new Error(`preload executed by ${evidence.execPath}: ${JSON.stringify(evidence.argv)}`);

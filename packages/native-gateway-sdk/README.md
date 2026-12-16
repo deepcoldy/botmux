@@ -42,8 +42,8 @@ const client = new NativeGatewayCoreClient({
   expectedBotId: 'local_example',
 });
 
-const identity = await client.prove(); // the only request without a boot header
-await client.sourceIdentity();         // pinned to identity.bootInstanceId
+const identity = await client.prove(); // authenticate identity + this keep-alive socket
+await client.sourceIdentity();         // same socket, pinned to identity.bootInstanceId
 await client.trigger(triggerRequest);
 const result = await client.result(sessionId, triggerId);
 await client.interrupt(sessionId, triggerId);
@@ -51,7 +51,7 @@ await client.interrupt(sessionId, triggerId);
 
 The URL must be exactly an `http://127.0.0.1:<port>` root. A dedicated 43–256 character base64url credential is mandatory. The HMAC timestamp/nonce/signature and method+pathname+port binding are identical to Botmux `signCliAuth` + `cliAuthBind`. Requests use direct `node:http` loopback I/O: no DNS, global `fetch`, proxy environment, redirect, or Dashboard-secret fallback.
 
-Request authentication alone is not core identity. A native core's `sourceIdentity` response also carries `x-botmux-native-gateway-core-proof`: a domain-separated HMAC over the request timestamp/nonce, method, pathname, actual listening port and exact response bytes. The SDK verifies it with the dedicated credential before parsing or caching identity. A listener that does not hold the credential therefore cannot prove itself as the core or receive a subsequent trigger. Existing body fields remain unchanged and older consumers may ignore the additive header; bare cores without a native credential do not emit it and are not accepted by this managed client.
+Request authentication alone is not core identity. Every native-core JSON response, including `sourceIdentity` and business operations, carries `x-botmux-native-gateway-core-proof`: a domain-separated HMAC over the request timestamp/nonce, method, pathname, actual listening port and exact response bytes. `prove()` verifies it before parsing identity and binds the accepted boot to that actual keep-alive socket. Every business operation must reuse that socket and verify its own response proof. A socket close, replacement, proof failure or malformed business response invalidates the cached boot; after a reconnect, the caller must explicitly `prove()` before any business body can be sent. The SDK never automatically replays a request. Existing body fields remain unchanged and older consumers may ignore the additive header; bare cores without a native credential are not accepted by this managed client.
 
 `prove()` validates `coreOnly`, exact expected PID/bot ID, non-empty process birth and boot, protocol v1, a valid unique capability list, and the client-required capabilities. Every other call requires proof and sends `x-botmux-expected-core-boot`. Responses are bounded to 1 MiB. Definitive 4xx responses except 408/429 throw `NativeGatewayCoreRejectedError`; network errors, malformed responses, 408/429 and 5xx throw `NativeGatewayCoreUnavailableError`. The SDK never retries a request automatically.
 
@@ -82,12 +82,12 @@ The launcher:
 - requires durable gateway/core birth records and the authenticated `prove` callback before returning a handle;
 - owns only its newly spawned child, reports unexpected post-ready exit, and performs idempotent bounded stop/startup cleanup.
 
-Generation recovery requires matching `configId`, a proven-gone previous gateway, double-sampled core birth and PID namespace, a core-only command line, and a consistent same-PID core descriptor when present. New records add a random `generationId` so an old exit handler cannot delete a newer same-PID record. Corrupt/unverifiable state fails closed. Reads are bounded regular files with no leaf-symlink following; writes are 0600, fsynced and atomic. Legacy records without `generationId` remain readable.
+Generation recovery requires matching `configId`, a proven-gone previous gateway, double-sampled core birth and PID namespace, a core-only command line, and a consistent same-PID core descriptor when present. New records add a random `generationId` so an old exit handler cannot delete a newer same-PID record. Corrupt/unverifiable state fails closed. Startup cleanup deletes a record only after confirmed cleanup; a stop/cleanup failure preserves it for the next reclaim. Legacy local-time `lstart` mismatches are unverifiable rather than proof of PID reuse. Reads are bounded regular files with no leaf-symlink following; writes are 0600, fsynced and atomic. Legacy records without `generationId` remain readable.
 
 ### Host obligations and limits
 
 - The host must supply its stable `configId`, canonical absolute paths, and generation file, and must hold the connection instance lock for the entire reclaim→spawn→run→stop lifetime. The SDK does not implement that lock or prove directory ownership.
-- Environment projection is a security-oriented denylist, not a general-purpose sandbox or a complete allowlist. The core entry must still remove its credential from `process.env`, skip dotenv reintroduction, and apply its own second-stage session scrub. Source-Bun launches add `--no-env-file --config=<empty config>`; compiled Botmux binaries are built with `autoloadBunfig: false` and `autoloadDotenv: false` so a project preload cannot run before that scrub.
+- Environment projection is a security-oriented denylist, not a general-purpose sandbox or a complete allowlist. The core entry must still remove its credential from `process.env`, skip dotenv reintroduction, and apply its own second-stage session scrub. Source-Bun launches add `--no-env-file --config=<empty config>`; compiled Botmux binaries are built with `autoloadBunfig: false` so project preload code cannot run before that scrub. Dotenv autoload remains enabled for the plugin supervisor; each managed-core launch supplies its own `--no-env-file --config=<empty config>` fence.
 - `logFds` are optional caller-owned descriptors. Opening, rotation, permissions and closing remain with the host; the SDK does not close them.
 - PID birth/namespace/cmdline checks narrow PID-reuse races but are not an atomic pidfd. Signals still have the same small TOCTOU window as the existing launcher. Only the leader child is stopped; no process group is killed.
 - Linux uses boot-id plus `/proc` starttime. Windows uses `Win32_Process.CreationDate`. POSIX uses versioned UTC `ps lstart` for new records and legacy local-time rendering for old ones. Platforms where these probes are unavailable fail closed; the optional Darwin libproc bridge is not bundled.

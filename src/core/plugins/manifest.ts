@@ -61,11 +61,23 @@ function readService(raw: unknown): PluginServiceConfig | undefined {
   };
 }
 
+function readDashboard(raw: unknown): BotmuxPluginManifest['dashboard'] {
+  if (raw === undefined) return undefined;
+  // `dashboard` was historically an unconsumed forward-compatibility field and
+  // old manifests may carry arrays/other shapes. Only the new object declaration
+  // is interpreted; every other legacy value remains ignored.
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (record.summary !== 1) throw new Error('invalid_plugin_dashboard_summary_declaration');
+  return { summary: 1 };
+}
+
 export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
   const record = asRecord(raw, 'botmux_manifest');
   const id = assertValidPluginId(record.id, 'botmux_plugin_id');
   const displayName = optionalString(record.displayName);
-  if (displayName !== undefined && !isPluginDashboardDisplayName(displayName)) {
+  const dashboard = readDashboard(record.dashboard);
+  if (dashboard?.summary === 1 && displayName !== undefined && !isPluginDashboardDisplayName(displayName)) {
     throw new Error('invalid_plugin_display_name');
   }
   const audience = optionalString(record.audience);
@@ -79,6 +91,7 @@ export function parseBotmuxManifest(raw: unknown): BotmuxPluginManifest {
     ...(audience ? { audience } : {}),
     ...(dependencies ? { dependencies } : {}),
     ...(service ? { service } : {}),
+    ...(dashboard ? { dashboard } : {}),
     ...(record.prerequisites === true ? { prerequisites: true as const } : {}),
   };
 }

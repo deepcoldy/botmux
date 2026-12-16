@@ -84,7 +84,7 @@ const server = createServer((req, res) => {
   const raw = JSON.stringify(req.url === '/api/core/source-identity'
     ? identity : { ok: true, state: 'completed' });
   res.setHeader('content-type', 'application/json');
-  if (req.url === '/api/core/source-identity') {
+  if (req.headers['x-botmux-cli-ts'] && req.headers['x-botmux-cli-nonce']) {
     res.setHeader(protocol.NATIVE_GATEWAY_CORE_PROOF_HEADER, protocol.signNativeGatewayCoreProof(clientCredential, {
       ts: req.headers['x-botmux-cli-ts'], nonce: req.headers['x-botmux-cli-nonce'],
       method: req.method, path: new URL(req.url, 'http://127.0.0.1').pathname,
