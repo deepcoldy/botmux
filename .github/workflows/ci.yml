@@ -543,6 +543,9 @@ jobs:
   # full-suite slice inside the 10-minute wall target with default file concurrency.
   # Batchable files have both a 50-file cap and a 10-second recorded-duration cap,
   # preventing an otherwise balanced shard from ending with a multi-minute batch.
+  # Serial-after files weigh their measured seconds times the actual file
+  # parallelism ONLY during planning, reserving their final serial wall instead
+  # of treating it as free; execution still runs them strictly after parallel groups.
   # The cap is job-wide and also covers checkout/install/build/self-check (~1–2.5
   # min per shard). Healthy slots finish the test phase in 6.7–8.5 min, but run
   # 49775511596 showed loaded pool slots needing 12.7–14.3 min with the shard at

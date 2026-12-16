@@ -175,12 +175,21 @@ export function createDurationWeigher(files, table) {
  * @param {readonly string[]} files repo-relative posix paths vitest collected
  * @param {{ perFileOverhead?: number; files?: Record<string, number> }} table see loadShardTimings
  * @param {number} count number of shards (>= 1)
+ * @param {{ serialAfterFiles?: ReadonlySet<string>; parallelism?: number }} [options]
+ *   Optional serial-tail model: a serial-after file weighs its measured seconds
+ *   times parallelism ONLY during planning. Since the other files in that shard
+ *   run in parallel before the serial tail, `load / parallelism` then estimates
+ *   the shard's actual critical path. The timing table and execution stay real.
  * @returns {{ files: string[]; load: number }[]} one entry per shard, in shard order
  */
-export function planShards(files, table, count) {
+export function planShards(files, table, count, options = {}) {
   if (!Number.isInteger(count) || count < 1) throw new Error(`invalid shard count: ${count}`);
+  const serialAfterFiles = options.serialAfterFiles ?? new Set();
+  const parallelism = options.parallelism ?? 1;
+  if (!Number.isSafeInteger(parallelism) || parallelism < 1) throw new Error(`invalid shard parallelism: ${parallelism}`);
   const unique = [...new Set(files)];
-  const weightOf = createDurationWeigher(unique, table);
+  const measuredWeight = createDurationWeigher(unique, table);
+  const weightOf = file => measuredWeight(file) * (serialAfterFiles.has(file) ? parallelism : 1);
   const weighed = unique
     .map(file => ({ file, weight: weightOf(file) }))
     // Heaviest first; equal weights in path order, so the plan never depends

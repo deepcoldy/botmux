@@ -344,6 +344,17 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
   );
   exitCleanly(1);
 }
+// Serial-after files affect shard planning as well as execution. Weigh their
+// measured duration by the actual file parallelism so the planner balances
+// critical-path wall time instead of treating the final serial tail as free.
+const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
+  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
+  .split(',').map(file => file.trim()).filter(Boolean));
+const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
+const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
+  ? envConcurrency
+  : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
+
 let targetSelectionSkipped = [];
 let runnable;
 if (selfCheck) {
@@ -376,7 +387,7 @@ if (selfCheck) {
     exitCleanly(1);
   }
 } else {
-  runnable = selectBunShard(allRunnable, options.shard);
+  runnable = selectBunShard(allRunnable, options.shard, loadBunShardTimings(), { serialAfterFiles, parallelism: concurrency });
   if (runnable.length === 0) {
     console.error('Refusing to report success: the selected Bun shard contains no runnable files');
     exitCleanly(1);
@@ -389,9 +400,6 @@ checkpointTimings();
 // Selection and suite accounting stay on the full runnable list. Only the
 // parallel execution groups exclude serial-after files. The env override lets
 // real runner integration tests use synthetic files for success/failure paths.
-const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
-  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
-  .split(',').map(file => file.trim()).filter(Boolean));
 const serialAfterGroups = runnable.filter(file => serialAfterFiles.has(file)).map(file => [file]);
 const parallelFiles = runnable.filter(file => !serialAfterFiles.has(file));
 let classification;
@@ -417,10 +425,6 @@ const executionDescription = (batchingEnabled
 // either — one process per file means startup cost dominates, and a 4-core CI
 // box running 2 at a time cannot finish 1000+ files inside a sane job timeout.
 // Hence: at least 4, at most 8, scaled off the core count in between.
-const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
-const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
-  ? envConcurrency
-  : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
 
 // 本机整机并发闸（scripts/test-concurrency.mjs）：全量 bun test 与 vitest 大批量运行
 // 共用同一组名额；CI 与 self-check 不排队。名额随本进程退出释放。
