@@ -122,6 +122,42 @@ describe('evaluateOverload — min re-alert window', () => {
     const { action } = evaluateOverload(overloaded, healthy({ load15: 5 }), thresholds(), 1_000);
     expect(action?.kind).toBe('recovered');
   });
+
+  it('silences recovery for a re-entry whose entered alert was suppressed', () => {
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    // Episode 1 announced at t=1000, recovered.
+    const entered1 = evaluateOverload(INITIAL_OVERLOAD_STATE, healthy({ load15: 20 }), t, 1_000);
+    expect(entered1.action?.kind).toBe('entered');
+    const recovered1 = evaluateOverload(entered1.nextState, healthy({ load15: 5 }), t, 2_000);
+    expect(recovered1.action?.kind).toBe('recovered');
+    // Re-enter inside the window → entered suppressed (no action, flag false).
+    const reEnter = evaluateOverload(recovered1.nextState, healthy({ load15: 20 }), t, 5 * 60_000);
+    expect(reEnter.action).toBeUndefined();
+    expect(reEnter.nextState.overloaded).toBe(true);
+    expect(reEnter.nextState.enterAnnounced).toBe(false);
+    // Its recovery must be silent too: the owner was never told about this episode.
+    const recovered2 = evaluateOverload(reEnter.nextState, healthy({ load15: 5 }), t, 6 * 60_000);
+    expect(recovered2.action).toBeUndefined();
+    expect(recovered2.nextState.overloaded).toBe(false);
+  });
+
+  it('announces recovery again after the re-alert window lets an enter through', () => {
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    let state = INITIAL_OVERLOAD_STATE;
+    const step = (reading: HostReading, now: number) => {
+      const r = evaluateOverload(state, reading, t, now);
+      state = r.nextState;
+      return r.action?.kind;
+    };
+    expect(step(healthy({ load15: 20 }), 1_000)).toBe('entered');
+    expect(step(healthy({ load15: 5 }), 2_000)).toBe('recovered');
+    // Suppressed cycle inside the window.
+    expect(step(healthy({ load15: 20 }), 5 * 60_000)).toBeUndefined();
+    expect(step(healthy({ load15: 5 }), 6 * 60_000)).toBeUndefined();
+    // Window elapsed: a fresh enter is announced and its recovery is announced.
+    expect(step(healthy({ load15: 20 }), 16 * 60_000)).toBe('entered');
+    expect(step(healthy({ load15: 5 }), 17 * 60_000)).toBe('recovered');
+  });
 });
 
 describe('evaluateOverload — edge cases', () => {

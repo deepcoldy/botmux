@@ -246,6 +246,15 @@ export interface OverloadState {
   memoryPressurePending?: boolean;
   /** A single missed read after valid PSI should not flip to usage-only alerting. */
   hadMemoryPsi?: boolean;
+  /**
+   * Whether the current overloaded episode's entered edge actually produced an
+   * alert action. A rate-suppressed re-entry is silent, so its recovery must
+   * stay silent too: otherwise a bursty host emits one "recovered" DM per burst
+   * while the matching "entered" DM was suppressed (recovery is never
+   * rate-limited). Absent on states built before this field existed ⇒ treat as
+   * announced to preserve the always-announce-recovery contract.
+   */
+  enterAnnounced?: boolean;
 }
 
 export const INITIAL_OVERLOAD_STATE: OverloadState = { overloaded: false, lastEnteredAlertAt: 0 };
@@ -372,6 +381,8 @@ export function evaluateOverload(
     const nextState: OverloadState = {
       overloaded: true,
       lastEnteredAlertAt: suppressed ? prev.lastEnteredAlertAt : now,
+      // A suppressed enter sends no DM; its recovery must not announce one.
+      enterAnnounced: !suppressed,
     };
     if (suppressed) return { nextState };
     return {
@@ -382,7 +393,19 @@ export function evaluateOverload(
 
   // Currently overloaded: stay until fully recovered.
   if (!fullyRecovered(reading, thresholds)) return { nextState: prev };
-  // overloaded → healthy edge; always announce recovery.
+  // An enter that was rate-suppressed never notified the owner; pairing the
+  // recovery edge with the enter edge keeps a bursty host from sending a
+  // "recovered" DM for every suppressed re-entry within the re-alert window.
+  if (prev.enterAnnounced === false) {
+    return {
+      nextState: {
+        overloaded: false,
+        lastEnteredAlertAt: prev.lastEnteredAlertAt,
+        ...(reading.memoryPsi ? { hadMemoryPsi: true } : {}),
+      },
+    };
+  }
+  // overloaded → healthy edge; always announce recovery for an announced enter.
   return {
     nextState: { overloaded: false, lastEnteredAlertAt: prev.lastEnteredAlertAt, ...(reading.memoryPsi ? { hadMemoryPsi: true } : {}) },
     action: {

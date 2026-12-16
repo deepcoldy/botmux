@@ -153,6 +153,24 @@ describe('Linux memory PSI alert', () => {
     expect([gap, gap].map(tick)).toEqual([undefined, 'entered']);
   });
 
+  it('does not re-send recovery for burst cycles whose enter was suppressed', () => {
+    // Recurring bursts with usage pinned high: PSI clears between bursts, so each
+    // burst re-enters; inside the re-alert window that enter is suppressed and
+    // the matching recovery must stay silent (paired-edge semantics).
+    const high = sample(7, 1.5);
+    const low = sample(1, 0.25);
+    let state = INITIAL_OVERLOAD_STATE;
+    let now = 1_000;
+    const tick = (reading: typeof high) => {
+      const result = evaluateOverload(state, reading, thresholds, now);
+      state = result.nextState;
+      now += 30_000;
+      return result.action?.kind;
+    };
+    expect([high, high, low, high, high, low].map(tick))
+      .toEqual([undefined, 'entered', 'recovered', undefined, undefined, undefined]);
+  });
+
   it.each([[3.5, 0.25], [2, 0.75]])('holds the episode until both PSI metrics clear (%s, %s)', (some, full) => {
     const first = evaluateOverload(INITIAL_OVERLOAD_STATE, sample(7, 1.5), thresholds, 1_000);
     const entered = evaluateOverload(first.nextState, sample(7, 1.5), thresholds, 31_000);
