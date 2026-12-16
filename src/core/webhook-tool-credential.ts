@@ -37,7 +37,10 @@ const compactJwt = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
  */
 export function effectiveWebhookCredentialExpiryMs(platformExpiresAtMs: number, jwt: string): number {
   const exp = jwtClaims(jwt)?.exp;
-  if (typeof exp === 'number' && Number.isFinite(exp) && exp > 0) {
+  // Any finite numeric exp is a hard expiry claim, including 0 or negative
+  // (already expired). Only a missing / non-numeric / non-finite exp keeps the
+  // platform lease.
+  if (typeof exp === 'number' && Number.isFinite(exp)) {
     return Math.min(platformExpiresAtMs, exp * 1000);
   }
   return platformExpiresAtMs;

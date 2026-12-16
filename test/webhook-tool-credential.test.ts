@@ -333,6 +333,11 @@ function signedLikeJwt(expSecondsFromNow: number): string {
   return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: 'caller', exp, region: 'cn' })}.sig`;
 }
 
+function jwtWithExpSeconds(exp: number): string {
+  const b64 = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  return `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: 'caller', exp, region: 'cn' })}.sig`;
+}
+
 test('effective lease clamps platform expiresAt to the JWT exp', () => {
   const now = Date.now();
   const platformFar = now + 10 * 60_000;
@@ -342,6 +347,23 @@ test('effective lease clamps platform expiresAt to the JWT exp', () => {
   expect(effectiveWebhookCredentialExpiryMs(platformFar, 'test.noexp.token')).toBe(platformFar);
   // A JWT whose exp is sooner than the platform lease wins.
   expect(effectiveWebhookCredentialExpiryMs(platformFar, signedLikeJwt(60))).toBeLessThan(platformFar);
+  // Non-positive but finite exp is a hard-expired claim, not a missing claim.
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, jwtWithExpSeconds(0))).toBe(0);
+  expect(effectiveWebhookCredentialExpiryMs(platformFar, jwtWithExpSeconds(-1))).toBe(-1000);
+});
+
+test.each([0, -1])('bind rejects a non-positive JWT exp (%s) even with a future platform lease', async (exp) => {
+  const turnId = webhookCredentialTurnId(`non-positive-exp-${exp}`);
+  const badJwt = jwtWithExpSeconds(exp);
+  const post: typeof import('../src/platform/platform-http.js').postJson = async () => ({
+    status: 200,
+    json: { jwt: badJwt, username: 'person', expiresAt: Date.now() + 10 * 60_000 },
+  });
+  try {
+    expect(await bindWebhookToolCredential('proof', 'bot', 'ou_a', 'union_a', turnId, post, binding)).toBe(false);
+  } finally {
+    clearWebhookToolCredential(turnId);
+  }
 });
 
 test('bind rejects an already-expired JWT even when the platform lease is future', async () => {
