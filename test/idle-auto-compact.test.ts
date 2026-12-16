@@ -1533,7 +1533,7 @@ describe('idle auto-compact support and command parsing', () => {
     expect(supportsIdleAutoCompact({ ...base, cliId: 'codex', backendType: 'pty' })).toBe(false);
     expect(supportsIdleAutoCompact({ ...base, cliId: 'codex', codexRpcInput: true })).toBe(false);
     expect(supportsIdleAutoCompact({ ...base, cliId: 'gemini' })).toBe(false);
-    expect(supportsIdleAutoCompact({ ...base, cliId: 'codex-app' })).toBe(false);
+    expect(supportsIdleAutoCompact({ ...base, cliId: 'codex-app' })).toBe(true);
     expect(supportsIdleAutoCompact({ ...base, adopted: true })).toBe(false);
     expect(supportsIdleAutoCompact({ ...base, headless: true })).toBe(false);
     expect(supportsIdleAutoCompact({ ...base, vcMeetingReceiver: true })).toBe(false);

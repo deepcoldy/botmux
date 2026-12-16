@@ -1634,19 +1634,17 @@ describe('/list-slash-command discovery', () => {
     }
   });
 
-  it('mirrors the frozen CLI in the listing: Codex App shows NO passthrough, interactive Codex keeps /goal', async () => {
+  it('mirrors the frozen CLI in the listing: Codex App shows only compact, interactive Codex keeps /goal', async () => {
     mockCodexAppBot(); // bot CURRENT config.cliId = 'codex-app'
 
-    // A session frozen as Codex App: the runner has no passthrough surface, so
-    // builtin + adapter + custom must all render empty (matching the router's
-    // early empty return) — never a fake `/model`/`/compact` passthrough list.
+    // Only the framed compact action is allowed.
     const appDs = makeDaemonSession({
       larkAppId: CODEX_APP_ID,
       session: makeSession({ cliId: 'codex-app' }),
     });
     await handleCommand('/slash', ROOT_ID, makeLarkMessage('/slash'), makeDeps(appDs), CODEX_APP_ID);
     expect(buildSlashListCard).toHaveBeenLastCalledWith(
-      expect.objectContaining({ builtin: [], adapterDefaults: [], custom: [] }),
+      expect.objectContaining({ builtin: ['/compact'], adapterDefaults: [], custom: [] }),
       expect.anything(),
     );
 
@@ -1663,7 +1661,7 @@ describe('/list-slash-command discovery', () => {
     expect(call.adapterDefaults).toContain('/goal');
   });
 
-  it.each(['codex-app', 'mira', 'mir', 'dsh'] as const)('shows NO passthrough for runner CLI %s', async (cliId) => {
+  it.each(['mira', 'mir', 'dsh'] as const)('shows NO passthrough for runner CLI %s', async (cliId) => {
     const ds = makeDaemonSession({
       larkAppId: LARK_APP_ID,
       session: makeSession({ cliId }),
@@ -2681,13 +2679,13 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     // App Server turns must use the structured message lane; raw_input has no
     // matching dispatch reservation and would leave the session stuck after
     // the model final arrives.
-    expect(resolvePassthroughCommands(CODEX_APP_ID).size).toBe(0);
+    expect([...resolvePassthroughCommands(CODEX_APP_ID)]).toEqual(['/compact']);
 
     // Existing sessions freeze their CLI. A pre-switch interactive Codex
     // session must retain native slash passthrough even if the bot config now
     // points at Codex App, while the inverse must stay structured.
     expect(resolvePassthroughCommands(CODEX_APP_ID, 'codex').has('/model')).toBe(true);
-    expect(resolvePassthroughCommands(LARK_APP_ID, 'codex-app').size).toBe(0);
+    expect([...resolvePassthroughCommands(LARK_APP_ID, 'codex-app')]).toEqual(['/compact']);
     // Runner adapters (mira/mir/dsh) only accept framed input; raw slash
     // passthrough would be rejected by the runner and wedge the session.
     expect(resolvePassthroughCommands(LARK_APP_ID, 'mira').size).toBe(0);
@@ -2724,8 +2722,8 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     expect(resolveAdapterDefaultPassthroughCommands(CODEX_APP_ID, 'codex')).toContain('/goal');
     // No override → reads current codex-app config → adapter layer is empty.
     expect(resolveAdapterDefaultPassthroughCommands(CODEX_APP_ID)).not.toContain('/goal');
-    // Inverse: a bot whose current CLI is codex, frozen as codex-app → nothing.
-    expect(resolvePassthroughCommands('app-2', 'codex-app').size).toBe(0);
+    // Inverse: a bot whose current CLI is codex, frozen as codex-app → framed compaction only.
+    expect([...resolvePassthroughCommands('app-2', 'codex-app')]).toEqual(['/compact']);
     expect(resolveAdapterDefaultPassthroughCommands('app-2', 'codex-app')).not.toContain('/goal');
   });
 
@@ -2738,7 +2736,7 @@ describe('PASSTHROUGH_COMMANDS set', () => {
   it('keeps TRAE native /goal available for a frozen session after switching the bot CLI', () => {
     expect(resolvePassthroughCommands('app-2', 'traex').has('/goal')).toBe(true);
     expect(resolveAdapterDefaultPassthroughCommands('app-2', 'traex')).toContain('/goal');
-    expect(resolvePassthroughCommands('app-2', 'codex-app').size).toBe(0);
+    expect([...resolvePassthroughCommands('app-2', 'codex-app')]).toEqual(['/compact']);
   });
 
   it.each(['seed', 'relay'])('enables native goal passthrough and cold-start for %s', cliId => {
