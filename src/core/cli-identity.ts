@@ -2311,6 +2311,21 @@ export function renderIdentityWrapper(
     `    printf '%s\\n' 'botmux: ${tool} 的按人目录无法创建，命令未执行。' >&2`,
     `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '  fi',
+    // bytedcli installs helper CLIs (slardar app-cli: ~110MB, minutes) under
+    // `$HOME/.local/share/bytedcli/dependency` and upgrades them in the
+    // background when `data/*_version_check.json` is stale. Both are about npm
+    // packages, not a person's state, so the person HOME links the machine
+    // HOME's copies: one install, one upgrade schedule.
+    ...(tool === 'bytedcli' ? [
+      '  __botmux_bc_src="$HOME/.local/share/bytedcli"',
+      '  __botmux_bc_dst="$__botmux_home/.local/share/bytedcli"',
+      '  if [ -d "$__botmux_bc_src/dependency" ] && [ ! -e "$__botmux_bc_dst/dependency" ]; then',
+      '    (umask 077; mkdir -p "$__botmux_bc_dst/data") 2>/dev/null && ln -s "$__botmux_bc_src/dependency" "$__botmux_bc_dst/dependency" 2>/dev/null',
+      '    for __botmux_bc_f in "$__botmux_bc_src"/data/*_version_check.json; do',
+      '      [ -f "$__botmux_bc_f" ] && ln -s "$__botmux_bc_f" "$__botmux_bc_dst/data/" 2>/dev/null',
+      '    done',
+      '  fi',
+    ] : []),
     ...(governsMeego ? bytedcliMeegoBlock(realBinaryPath) : []),
     ...(tool === 'bytedcli' || tool === CODEBASE_COMPANION_TOOL ? [
       `  case "$${TURN_VAR}" in ${WEBHOOK_CREDENTIAL_TURN_PREFIX}*)`,

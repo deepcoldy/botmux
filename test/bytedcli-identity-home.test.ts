@@ -6,7 +6,7 @@
  * machine HOME would be a directory every person's turns share.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -129,6 +129,30 @@ describe('bytedcli per-person HOME', () => {
     const bobHome = bytedcliTurnHome(dataDir(), SESSION, { openId: 'ou_bob' });
     expect(runWrapper(wrapperPath, ['x'])).toBe(`${bobHome}|jwt-b|x`);
     expect(existsSync(join(bobHome, '.local/share/bytedcli/data/userinfo.json'))).toBe(true);
+  });
+
+  it('the person HOME uses the machine HOME\'s installed bytedcli helper CLIs and their upgrade record', () => {
+    ensureSessionTempDir(dataDir(), SESSION);
+    const machineShare = join(process.env.HOME!, '.local/share/bytedcli');
+    mkdirSync(join(machineShare, 'dependency/slardar-app-cli'), { recursive: true });
+    mkdirSync(join(machineShare, 'data'), { recursive: true });
+    writeFileSync(join(machineShare, 'dependency/slardar-app-cli/installed'), 'machine');
+    writeFileSync(join(machineShare, 'data/slardar_app_cli_version_check.json'), 'old');
+    const stub = join(dir, 'real-bytedcli-dep.sh');
+    writeFileSync(stub, [
+      '#!/bin/sh',
+      'cat "$HOME/.local/share/bytedcli/dependency/slardar-app-cli/installed"',
+      'echo checked > "$HOME/.local/share/bytedcli/data/slardar_app_cli_version_check.json"',
+      '',
+    ].join('\n'));
+    chmodSync(stub, 0o755);
+    const wrapperPath = join(dir, 'bytedcli-dep');
+    writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', stub, 'single'));
+    writeSessionIdentity(dataDir(), SESSION, { tool: 'bytedcli', cloudJwt: 'jwt-a', openId: 'ou_alice' }, 'single');
+
+    expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
+    expect(runWrapper(wrapperPath, ['slardar', 'app-cli'])).toBe('machine');
+    expect(readFileSync(join(machineShare, 'data/slardar_app_cli_version_check.json'), 'utf8')).toBe('checked\n');
   });
 
   it('an identity published without a HOME (before this change) keeps the machine HOME', () => {
