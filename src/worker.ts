@@ -10557,7 +10557,7 @@ const onlyloopsRunnerState: {
     steeredTurns?: Array<{
       turnId: string;
       dispatchAttempt?: number;
-      acceptedAtMs: number;
+      acceptedAtMs?: number;
       linkRefMode?: 'observe' | 'enabled';
     }>;
   };
@@ -13366,17 +13366,20 @@ type FinalDeliverySettlementAuthorization =
 /** Distinguish an immutable final decision from a legacy marker and from an
  * actually unreadable/incomplete ledger. Unknown state authorizes neither a
  * settlement nor a promotion: the incoming write must retain its queue head. */
-function finalDeliverySettlementAuthorization(hostTurnId: string): FinalDeliverySettlementAuthorization {
+function finalDeliverySettlementAuthorization(
+  hostTurnId: string,
+  hostDispatchAttempt: number | undefined = currentBotmuxDispatchAttempt,
+): FinalDeliverySettlementAuthorization {
   const dataDir = process.env.SESSION_DATA_DIR;
   const larkAppId = lastInitConfig?.larkAppId;
   if (!dataDir || !sessionId || !larkAppId) return { kind: 'unknown' };
   try {
     const record = new TurnSendLedger(dataDir).read({
       larkAppId, sessionId, turnId: hostTurnId,
-      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      ...(hostDispatchAttempt !== undefined ? { dispatchAttempt: hostDispatchAttempt } : {}),
     });
     if (!record) return { kind: 'legacy' };
-    if (record.dispatchAttempt !== currentBotmuxDispatchAttempt || !record.final) return { kind: 'unknown' };
+    if (record.dispatchAttempt !== hostDispatchAttempt || !record.final) return { kind: 'unknown' };
     return { kind: 'ledger', turnIds: new Set(record.final.settledAbsorbedTurnIds ?? []) };
   } catch (error: any) {
     log(`Could not read absorbed-turn settlement authorization: ${error?.message ?? error}`);
@@ -35940,6 +35943,9 @@ async function handleTrustedCodexAppMarker(
       ? payload.hostDispatchAttempt : undefined;
     const steeredNativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId
       ? payload.nativeSessionId : undefined;
+    const runnerAcceptedAtMs = typeof payload.acceptedAtMs === 'number'
+      && Number.isFinite(payload.acceptedAtMs) && payload.acceptedAtMs >= 0
+      ? payload.acceptedAtMs : undefined;
     if (!steeredTurnId || !hostTurnId || steeredTurnId === hostTurnId) return false;
     const matchesCurrentHost = hostTurnId === currentBotmuxTurnId
       && (hostAttempt === undefined || hostAttempt === currentBotmuxDispatchAttempt);
@@ -35974,7 +35980,9 @@ async function handleTrustedCodexAppMarker(
           activeHost.steeredTurns.push({
             turnId: steeredTurnId,
             ...(resolvedSteeredAttempt !== undefined ? { dispatchAttempt: resolvedSteeredAttempt } : {}),
-            acceptedAtMs: Date.now(),
+            // Older runners omit this edge. Never substitute worker receipt
+            // time: OSC delay can otherwise invert acceptance vs host final.
+            ...(runnerAcceptedAtMs !== undefined ? { acceptedAtMs: runnerAcceptedAtMs } : {}),
             ...(matchedQueued?.linkRefMode ? { linkRefMode: matchedQueued.linkRefMode } : {}),
           });
         }
@@ -36561,7 +36569,9 @@ async function handleTrustedCodexAppMarker(
         const matchedTracked = priorSteered?.find(q =>
           q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
         const matched = matchedQueued ?? matchedTracked;
-        if (!matched) continue;
+        // Select the newest still-live member. Checking only after the loop lets
+        // one cancelled tail suppress an earlier member that still needs output.
+        if (!matched || turnTerminalEmitted(matched.turnId, matched.dispatchAttempt)) continue;
         lastSteered = {
           turnId: matched.turnId,
           ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
@@ -36572,18 +36582,27 @@ async function handleTrustedCodexAppMarker(
       if (lastSteered
         && (lastSteered.turnId !== turnId || lastSteered.dispatchAttempt !== dispatchAttempt)
         && !turnTerminalEmitted(lastSteered.turnId, lastSteered.dispatchAttempt)) {
+        // Case 2 may have reconciled native host A to promoted current B.
+        // Closure evidence belongs to A's explicit final, not B's independent
+        // ledger/markers. The reconciled host identity was already authenticated
+        // above, including its native dispatch attempt.
+        const evidenceTurnId = onlyloopsReconciledHostTurn?.turnId ?? turnId;
+        const evidenceDispatchAttempt = onlyloopsReconciledHostTurn
+          ? onlyloopsReconciledHostTurn.dispatchAttempt
+          : dispatchAttempt;
+        const evidenceIsCurrent = turnId === currentBotmuxTurnId
+          && dispatchAttempt === currentBotmuxDispatchAttempt;
         const auth = typeof finalDeliverySettlementAuthorization === 'function'
-          && turnId === currentBotmuxTurnId
-          && dispatchAttempt === currentBotmuxDispatchAttempt
-          ? finalDeliverySettlementAuthorization(turnId)
+          && (onlyloopsReconciledHostTurn !== undefined || evidenceIsCurrent)
+          ? finalDeliverySettlementAuthorization(evidenceTurnId, evidenceDispatchAttempt)
           : undefined;
         let closedWithoutLastSteered = false;
         if (auth?.kind === 'ledger') {
           closedWithoutLastSteered = !auth.turnIds.has(lastSteered.turnId);
         } else if (lastSteered.acceptedAtMs !== undefined) {
           const hostFinalMarkers = readSendMarkers().filter(marker =>
-            marker.turnId === turnId
-            && marker.dispatchAttempt === dispatchAttempt
+            marker.turnId === evidenceTurnId
+            && marker.dispatchAttempt === evidenceDispatchAttempt
             && marker.responseKind === 'final');
           closedWithoutLastSteered = hostFinalMarkers.length > 0
             && hostFinalMarkers.every(marker => marker.sentAtMs < lastSteered!.acceptedAtMs!);

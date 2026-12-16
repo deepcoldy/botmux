@@ -348,6 +348,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
 
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_c',
+      acceptedAtMs: 3_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -686,6 +687,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_b',
+      acceptedAtMs: 2_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -724,6 +726,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_b',
+      acceptedAtMs: 2_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -767,6 +770,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_b',
+      acceptedAtMs: 2_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -796,6 +800,186 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     ]);
   });
 
+  it.each(['markers', 'ledger'] as const)('uses native host %s after A to B promotion when attributing C', async evidenceKind => {
+    const { scope, sent } = createControlHarness();
+    scope.shouldSuppressBridgeEmit = shouldSuppressBridgeEmit;
+    scope.readSendMarkers = () => [{
+      sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+      sentAtMs: 3_000, content: 'Stage final for A/B',
+    }];
+    if (evidenceKind === 'ledger') {
+      scope.finalDeliverySettlementAuthorization = (turnId: string) => turnId === 'om_host_a'
+        ? { kind: 'ledger', turnIds: new Set<string>() }
+        : { kind: 'unknown' };
+    }
+    scope.setCaptureIdentity('om_host_a');
+    scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+    expect(await scope.handleTrustedCodexAppMarker('turn_started', {
+      turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+    expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_b', acceptedAtMs: 2_000,
+      hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    // A's explicit final promotes B while native host A remains active.
+    scope.queuedTypeAheadTurns.length = 0;
+    scope.setCaptureIdentity('om_steered_b');
+    scope.markActiveTurnStarted({ turnId: 'om_steered_b' });
+
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_c' });
+    expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_c', acceptedAtMs: 4_000,
+      hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    scope.oscFinal({
+      turnId: 'om_host_a', content: 'Native answer for C',
+      steeredTurns: [{ turnId: 'om_steered_b' }, { turnId: 'om_steered_c' }],
+      startedAtMs: 500, completedAtMs: 5_000,
+    });
+    await Promise.resolve();
+
+    expect(sent.filter(m => m.type === 'final_output')).toEqual([
+      expect.objectContaining({ turnId: 'om_steered_c', content: 'Native answer for C' }),
+    ]);
+  });
+
+  it('attributes native output to the newest live steer when a newer steer is already terminal', async () => {
+    const { scope, sent } = createControlHarness();
+    scope.shouldSuppressBridgeEmit = shouldSuppressBridgeEmit;
+    scope.readSendMarkers = () => [{
+      sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+      sentAtMs: 1_000, content: 'Earlier host final',
+    }];
+    scope.setCaptureIdentity('om_host_a');
+    scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+    expect(await scope.handleTrustedCodexAppMarker('turn_started', {
+      turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+    expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_b', acceptedAtMs: 2_000,
+      hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_c' });
+    expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+      turnId: 'om_steered_c', acceptedAtMs: 3_000,
+      hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+
+    scope.emittedTurnTerminals.claim('sid-onlyloops', 'om_steered_c', undefined, 'cancelled');
+    scope.queuedTypeAheadTurns = scope.queuedTypeAheadTurns.filter((q: any) => q.turnId !== 'om_steered_c');
+    scope.oscFinal({
+      turnId: 'om_host_a', content: 'Native answer for B',
+      steeredTurns: [{ turnId: 'om_steered_b' }, { turnId: 'om_steered_c' }],
+      startedAtMs: 500, completedAtMs: 4_000,
+    });
+    await Promise.resolve();
+
+    expect(sent.filter(m => m.type === 'final_output')).toEqual([
+      expect.objectContaining({ turnId: 'om_steered_b', content: 'Native answer for B' }),
+    ]);
+  });
+
+  it('keeps host suppression when every steered member is already terminal', async () => {
+    const { scope, sent } = createControlHarness();
+    scope.shouldSuppressBridgeEmit = shouldSuppressBridgeEmit;
+    scope.readSendMarkers = () => [{
+      sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+      sentAtMs: 1_000, content: 'Combined final',
+    }];
+    scope.setCaptureIdentity('om_host_a');
+    scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+    expect(await scope.handleTrustedCodexAppMarker('turn_started', {
+      turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+    })).toBe(true);
+    for (const [turnId, acceptedAtMs] of [['om_steered_b', 2_000], ['om_steered_c', 3_000]] as const) {
+      scope.queuedTypeAheadTurns.push({ turnId });
+      expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+        turnId, acceptedAtMs, hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+      })).toBe(true);
+      scope.emittedTurnTerminals.claim('sid-onlyloops', turnId, undefined, 'cancelled');
+    }
+    scope.queuedTypeAheadTurns.length = 0;
+    scope.oscFinal({
+      turnId: 'om_host_a', content: 'Combined final',
+      steeredTurns: [{ turnId: 'om_steered_b' }, { turnId: 'om_steered_c' }],
+      startedAtMs: 500, completedAtMs: 4_000,
+    });
+    await Promise.resolve();
+    expect(sent.filter(m => m.type === 'final_output')).toEqual([]);
+  });
+
+  it('uses runner acceptance time instead of delayed worker receipt when ordering host final', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scope, sent } = createControlHarness();
+      scope.shouldSuppressBridgeEmit = shouldSuppressBridgeEmit;
+      vi.setSystemTime(1_000);
+      scope.setCaptureIdentity('om_host_a');
+      scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+      expect(await scope.handleTrustedCodexAppMarker('turn_started', {
+        turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+      })).toBe(true);
+      scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+      // Runner accepted B at 1.5s and host final followed at 2s, but OSC delivery
+      // reaches the worker only at 3s.
+      scope.readSendMarkers = () => [{
+        sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+        sentAtMs: 2_000, content: 'Combined final for A/B',
+      }];
+      vi.setSystemTime(3_000);
+      expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+        turnId: 'om_steered_b', acceptedAtMs: 1_500,
+        hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+      })).toBe(true);
+      vi.setSystemTime(4_000);
+      scope.oscFinal({
+        turnId: 'om_host_a', content: 'Combined final for A/B',
+        steeredTurns: [{ turnId: 'om_steered_b' }],
+        startedAtMs: 500, completedAtMs: 4_000,
+      });
+      await Promise.resolve();
+      expect(sent.filter(m => m.type === 'final_output')).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fails closed on legacy steer_accepted without an authoritative acceptance time', async () => {
+    vi.useFakeTimers();
+    try {
+      const { scope, sent } = createControlHarness();
+      scope.shouldSuppressBridgeEmit = shouldSuppressBridgeEmit;
+      vi.setSystemTime(1_000);
+      scope.setCaptureIdentity('om_host_a');
+      scope.markActiveTurnStarted({ turnId: 'om_host_a' });
+      expect(await scope.handleTrustedCodexAppMarker('turn_started', {
+        turnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+      })).toBe(true);
+      scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
+      scope.readSendMarkers = () => [{
+        sessionId: 'sid-onlyloops', turnId: 'om_host_a', responseKind: 'final',
+        sentAtMs: 1_000, content: 'Legacy combined final',
+      }];
+      vi.setSystemTime(3_000);
+      expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
+        turnId: 'om_steered_b', hostTurnId: 'om_host_a', nativeSessionId: 'fl_sess_1',
+      })).toBe(true);
+      vi.setSystemTime(4_000);
+      scope.oscFinal({
+        turnId: 'om_host_a', content: 'Legacy combined final',
+        steeredTurns: [{ turnId: 'om_steered_b' }],
+        startedAtMs: 500, completedAtMs: 4_000,
+      });
+      await Promise.resolve();
+      expect(sent.filter(m => m.type === 'final_output')).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('settles all steered turns across multiple mid-turn PID-marker promotions without orphaning earlier steers', async () => {
     const { scope, sent } = createControlHarness();
     scope.setCaptureIdentity('om_host_a');
@@ -810,6 +994,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_b' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_b',
+      acceptedAtMs: 2_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -820,6 +1005,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_c' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_c',
+      acceptedAtMs: 3_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
@@ -830,6 +1016,7 @@ describe('OnlyLoops turn identity reconciliation and idle-prompt recovery', () =
     scope.queuedTypeAheadTurns.push({ turnId: 'om_steered_d' });
     expect(await scope.handleTrustedCodexAppMarker('steer_accepted', {
       turnId: 'om_steered_d',
+      acceptedAtMs: 4_000,
       hostTurnId: 'om_host_a',
       nativeSessionId: 'fl_sess_1',
     })).toBe(true);
