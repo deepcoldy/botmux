@@ -866,8 +866,14 @@ function ownsRateLimitedCapCandidate(
   const { ds, worker } = target;
   const claim = rateLimitedSuspends.get(ds);
   const retryingOwnTeardown = claim?.worker === worker && claim.operationId === suspendOperationId;
+  // A positive cap lets an already-claimed teardown converge even if the live
+  // count has since returned to the cap (the operation was authorized while
+  // over cap). cap <= 0 is the documented "never count-suspend" escape hatch:
+  // it revokes even a pending retry's permission, leaving an undetermined
+  // operation as 'uncertain' rather than fabricating a failed result.
+  const capAllows = cap > 0 && (retryingOwnTeardown || exceedsLiveWorkerCap(activeSessions, cap));
   const owns = stillOwnsLiveWorker(activeSessions, target)
-    && (retryingOwnTeardown || (cap > 0 && exceedsLiveWorkerCap(activeSessions, cap)))
+    && capAllows
     && !terminalViewerHoldsWorker(worker, now)
     && canReclaimRateLimitedWorker(ds, now, suspendOperationId)
     && hasSettledRateLimitedTrigger(ds);

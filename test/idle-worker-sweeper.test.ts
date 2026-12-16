@@ -1152,6 +1152,77 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
       { sessionId: 'idle', reason: 'idle_ttl' },
     ]);
   });
+
+  it('joins an in-flight primary suspend instead of re-entering teardown on a later sweep', async () => {
+    // Regression: the first sweep reaches `uncertain` and its final primary
+    // checkpoint stalls. The 1s sweep timeout returns while the chain is still
+    // in flight; a second sweep must join that chain, not call suspendWorker
+    // again and tear the worker down inline (which let the stuck chain's
+    // captured snapshot overwrite the newer confirmed contract).
+    const appId = 'cli_limited_reentry';
+    const target = limited();
+    target.larkAppId = target.session.larkAppId = appId;
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+    registerSessionContractPrimary(appId, {} as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    const releaseFinal = Promise.withResolvers<void>();
+    const flush = vi.spyOn(controller, 'flushPrimary').mockImplementation(async () => {});
+    flush.mockImplementationOnce(async () => {}).mockImplementationOnce(() => releaseFinal.promise);
+    try {
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      expect(target.worker).not.toBeNull();
+      expect(controller.operation()?.phase).toBe('uncertain');
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      // The second sweep joined the stuck chain; it must not have torn down.
+      expect(target.worker).not.toBeNull();
+      expect(controller.operation()?.phase).toBe('uncertain');
+
+      releaseFinal.resolve();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    } finally {
+      releaseFinal.resolve();
+      __testOnly_setSuspendBackingVerifier();
+      controller.store.close();
+    }
+  }, 20_000);
+
+  it('revokes an uncertain claim retry when maxLiveWorkers becomes 0 without faking failure', async () => {
+    const appId = 'cli_limited_cap_zero';
+    const target = limited();
+    target.larkAppId = target.session.larkAppId = appId;
+    const recent = { ...ds('recent', 'tmux', now - 1_000), lastScreenStatus: 'working' };
+    const sessions = new Map([['limited', target], ['recent', recent]]);
+    finishFailure(target);
+    registerSessionContractPrimary(appId, {} as never, vi.fn());
+    const controller = bindWorkerContract(target);
+    vi.spyOn(controller, 'flushPrimary').mockResolvedValue(undefined);
+    try {
+      __testOnly_setSuspendBackingVerifier(() => false);
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 1, now })).resolves.toEqual([]);
+      // Wait for the primary chain to settle at `uncertain` (the sweep returns on
+      // the settled result well before its timeout).
+      await vi.waitFor(() => expect(controller.operation()?.phase).toBe('uncertain'));
+      expect(target.worker).not.toBeNull();
+
+      __testOnly_setSuspendBackingVerifier(() => true);
+      // cap=0 is the documented never-count-suspend escape hatch: the async
+      // sweep and the sync selector must both decline the pending retry.
+      await expect(sweepIdleWorkersAfterTurnDrain(appId, sessions, { maxLiveWorkers: 0, now })).resolves.toEqual([]);
+      expect(sweepIdleWorkers(sessions, { maxLiveWorkers: 0, now })).toEqual([]);
+      expect(target.worker).not.toBeNull();
+      // The effect is undetermined (backing was not proven); keep `uncertain`,
+      // never fabricate failed_before_effect.
+      expect(controller.operation()?.phase).toBe('uncertain');
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+      controller.store.close();
+    }
+  });
 });
 
 describe('sweepIdleWorkers (per-bot idle TTL)', () => {
