@@ -6,6 +6,8 @@ import {
   type AgentWorkbenchViewProps,
 } from '../src/dashboard/web/agent-workbench-view.js';
 import { AgentWorkbenchDockView } from '../src/dashboard/web/agent-workbench-dock-view.js';
+import { DutySessionsPage } from '../src/dashboard/web/duty-sessions-page.js';
+import { reloadNameMaps } from '../src/dashboard/web/ui.js';
 import {
   TerminalPane,
   WebPane,
@@ -381,6 +383,21 @@ describe('Agent Workbench components', () => {
       renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, railViewProps(storage)));
     });
     expect(railWidthVar(renderer)).toBe('380px');
+    act(() => renderer.unmount());
+  });
+
+  it('keeps the task, attention reason, group and executor settings visible together', async () => {
+    const row = kindSession({
+      chatType: 'group', scope: 'chat', chatDisplayName: '研发群', previewTaskTitle: '定位通知链接',
+      agentAttention: { reason: '需要确认', at: 1_900_000_000_000 },
+      previewRuntime: { model: 'example-model', reasoningEffort: 'xhigh', source: 'observed' },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(AgentWorkbenchView, kindViewProps(row)));
+    });
+    const option = textOf(renderer.root.findByProps({ role: 'option' }));
+    for (const field of ['定位通知链接', '需要确认', '研发群', 'example-model', 'xhigh']) expect(option).toContain(field);
     act(() => renderer.unmount());
   });
 
@@ -873,6 +890,25 @@ describe('Agent Workbench 搜索覆盖更早的已关闭会话', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     store.replaceSnapshot([], []);
+  });
+
+  it('值班会话的展示和搜索都能用名称表补齐群名', async () => {
+    vi.stubGlobal('location', { pathname: '/dashboard' });
+    const chatId = 'oc_duty_names_only';
+    const row = kindSession({ chatId, privateGuidanceAllowed: true, chatDisplayName: undefined });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+      url === '/api/groups?view=names' ? { bots: [], chats: [{ chatId, name: '北区排障群' }] } : {},
+    )));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(DutySessionsPage, { sessions: [row] })); });
+    try {
+      await act(async () => { renderer.root.findByType('input').props.onChange({ target: { value: '北区排障' } }); });
+      expect(renderer.root.findAllByType('li')).toHaveLength(0);
+      await act(async () => { await reloadNameMaps(); });
+      expect(renderer.root.findAllByType('li')).toHaveLength(1);
+      expect(textOf(renderer.root.findByType('small'))).toBe('北区排障群');
+      expect(row.chatDisplayName).toBeUndefined();
+    } finally { act(() => renderer.unmount()); }
   });
 
   /** 与真实路由页一致：会话列表来自共享 store。 */

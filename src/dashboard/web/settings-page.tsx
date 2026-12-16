@@ -2,7 +2,8 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
-import { useT } from './react-hooks.js';
+import { useStoreSelector, useT } from './react-hooks.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, SESSION_TITLE_MODES, type SessionTitleMode } from '../../core/session-title-mode.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
@@ -70,6 +71,7 @@ interface DashboardSettings {
   taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
   herdrTraexPlugin: {
     enabled: boolean;
@@ -294,6 +296,7 @@ export function parseSettings(s: any): DashboardSettings {
       : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
+    sessionTitleMode: isSessionTitleMode(s?.sessionTitleMode) ? s.sessionTitleMode : DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: s?.chatBotDiscovery !== false,
     herdrTraexPlugin: {
       enabled: s?.herdrTraexPlugin?.enabled === true,
@@ -440,6 +443,7 @@ export function SettingsPage() {
   const timersRef = useRef<Set<number>>(new Set());
   const updatePollStopRef = useRef<(() => void) | null>(null);
   const [settings, setSettings] = useState<DashboardSettings | null>(null);
+  const sharedTitleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [canWrite, setCanWrite] = useState(true);
@@ -518,6 +522,7 @@ export function SettingsPage() {
   }, []);
 
   const loadSettings = useCallback(async () => {
+    const revision = store.sessionTitleModeRevision;
     try {
       const r = await fetch('/api/settings');
       const body = await r.json().catch(() => ({}));
@@ -529,6 +534,7 @@ export function SettingsPage() {
         return;
       }
       setSettings(parseSettings(body.settings));
+      store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setCanWrite(body.authed === true);
       setBound(body.bound === true);
       setLoadError(null);
@@ -599,6 +605,7 @@ export function SettingsPage() {
   ): Promise<void> {
     if (!settings) return;
     const before = settings;
+    const revision = store.sessionTitleModeRevision;
     setSettings(optimistic(settings));
     setSavingKey(key);
     setSettingsMsg({ text: tr('settings.saving') });
@@ -616,6 +623,7 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
       store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
@@ -637,10 +645,12 @@ export function SettingsPage() {
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
       try {
+        const currentRevision = store.sessionTitleModeRevision;
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
           const confirmed = parseSettings(confirmedBody.settings);
+          store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
           setSettings(confirmed);
           ui.publicReadOnly = confirmed.publicReadOnly;
           store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
@@ -943,7 +953,7 @@ export function SettingsPage() {
 
   const settingsBody = settings ? (
     <SettingsBody
-      settings={settings}
+      settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
       canWrite={canWrite}
       bound={bound}
       savingKey={savingKey}
@@ -1048,6 +1058,7 @@ export function SettingsBody(props: {
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
   ], [tr]);
+  const titleOptions = SESSION_TITLE_MODES.map(value => ({ value, label: tr(`settings.sessionTitleMode.${value}`) }));
   const localCliModeOptions = useMemo(() => [
     { value: 'attach' as const, label: tr('settings.localCliOpenModeAttach') },
     { value: 'resume' as const, label: tr('settings.localCliOpenModeResume') },
@@ -1130,6 +1141,24 @@ export function SettingsBody(props: {
               s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
             )}
           />
+        </SettingsBlock>
+        <SettingsBlock id="settings-sessions" title={tr('settings.sectionSessions')}>
+          <div className="settings-field-row">
+            <FieldTitle>{tr('settings.sessionTitleMode')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.sessionTitleMode')}
+              disabled={dis || savingKey === 'sessionTitleMode'}
+              value={settings.sessionTitleMode}
+              label={dropdownLabel(titleOptions, settings.sessionTitleMode)}
+              options={titleOptions}
+              onChange={value => {
+                void props.onSave('sessionTitleMode', { sessionTitleMode: value }, s => ({ ...s, sessionTitleMode: value }));
+              }}
+            />
+          </div>
+          <p className="hint">{tr('settings.sessionTitleModeHelp')}</p>
+          {settings.sessionTitleMode === 'summary' && <p className="hint">{tr('settings.sessionTitleSummaryHelp')}</p>}
         </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow

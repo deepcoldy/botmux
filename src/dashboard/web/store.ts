@@ -1,5 +1,6 @@
 // Reactive client cache + SSE consumer for the botmux dashboard SPA.
 import { isWecomSource } from './providers/registry.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, type SessionTitleMode } from '../../core/session-title-mode.js';
 
 type Session = Record<string, any> & { sessionId: string; status: string };
 type Schedule = Record<string, any> & { id: string };
@@ -21,6 +22,7 @@ interface SessionPageResponse {
 }
 
 export interface StoreSnapshot {
+  sessionTitleMode: SessionTitleMode;
   sessions: ReadonlyMap<string, Session>;
   schedules: ReadonlyMap<string, Schedule>;
   online: boolean;
@@ -111,6 +113,8 @@ export class Store {
   sessions = new Map<string, Session>();
   schedules = new Map<string, Schedule>();
   online = true;
+  private sessionTitleMode: SessionTitleMode = DEFAULT_SESSION_TITLE_MODE;
+  private titleModeRevision = 0;
   scheduleTimeZone = '';
   schedulesAvailable = true;
   private schedulesReady = false;
@@ -134,6 +138,7 @@ export class Store {
   private contentSearch = new Map<string, ContentSearchSnapshot>();
   private version = 0;
   private snapshot: StoreSnapshot = {
+    sessionTitleMode: this.sessionTitleMode,
     sessions: this.sessions,
     schedules: this.schedules,
     online: this.online,
@@ -201,7 +206,11 @@ export class Store {
     }
   }
   /** Commit the critical session list without waiting for optional schedules. */
-  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[]; sessionTitleMode?: unknown }) {
+    if (isSessionTitleMode(history?.sessionTitleMode)) {
+      this.sessionTitleMode = history.sessionTitleMode;
+      this.titleModeRevision++;
+    }
     this.replaceSessionRows(rows, history);
     this.bootstrapped = true;
     this.emit();
@@ -466,6 +475,9 @@ export class Store {
         for (const fn of this.scheduleRunLogListeners) fn(body.id);
       }
       return; // history lives behind the task-scoped log endpoint
+    } else if (type === 'dashboard.sessionTitleMode') {
+      this.acceptTitleMode(body?.mode);
+      return;
     } else if (type === 'schedule.timezone') {
       // Effective schedule timezone changed (settings save → daemon realign) —
       // re-render all schedule times in the new zone without a page reload.
@@ -540,11 +552,21 @@ export class Store {
   setOnline(v: boolean) {
     if (this.online !== v) { this.online = v; this.emit(); }
   }
+  /** A delayed settings response must not undo a newer change from another device. */
+  get sessionTitleModeRevision() { return this.titleModeRevision; }
+  acceptTitleMode(mode: unknown, expectedRevision = this.titleModeRevision) {
+    if (expectedRevision !== this.titleModeRevision || !isSessionTitleMode(mode)) return;
+    this.titleModeRevision++;
+    if (this.sessionTitleMode === mode) return;
+    this.sessionTitleMode = mode;
+    this.emit();
+  }
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   getSnapshot(): StoreSnapshot { return this.snapshot; }
   private emit() {
     this.version += 1;
     this.snapshot = {
+      sessionTitleMode: this.sessionTitleMode,
       sessions: this.sessions,
       schedules: this.schedules,
       online: this.online,
@@ -655,7 +677,7 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
   let snapshotReady = false;
   let sessionsReady = false;
   const types = [
-    'session.spawned', 'session.update', 'session.exited',
+    'session.spawned', 'session.update', 'session.exited', 'dashboard.sessionTitleMode',
     'schedule.created', 'schedule.updated', 'schedule.deleted',
     'schedule.fired', 'schedule.timezone', 'bots.changed', 'bots.roster', 'heartbeat',
     WECOM_SESSIONS_HINT,
