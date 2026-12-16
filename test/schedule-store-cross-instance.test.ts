@@ -34,8 +34,30 @@ const TASK_PARAMS = {
 type ChildInstance = ReturnType<typeof spawnTsEvalWithRepoImports>;
 type PendingCall = { resolve: (value: any) => void; reject: (error: Error) => void };
 
+/**
+ * JSON IPC serialises array `undefined` elements as `null`, which would change
+ * optional-argument semantics: `markRun(id, true, undefined, undefined, runId)`
+ * would reach the child as `markRun(id, true, null, null, runId)` and persist
+ * an explicit `lastDeliveryError: null` instead of omitting the field. Tag
+ * undefined so the child revives the exact argument list the parent intended.
+ */
+const UNDEFINED_TAG = '__botmux_ipc_undefined__';
+function encodeIpcValue(value: unknown): unknown {
+  if (value === undefined) return { [UNDEFINED_TAG]: true };
+  if (Array.isArray(value)) return value.map(encodeIpcValue);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = encodeIpcValue(item);
+    }
+    return out;
+  }
+  return value;
+}
+
 let tempDir: string;
 let activeChild: ChildInstance | undefined;
+let childTerminal: Promise<void> | undefined;
 let childStderr = '';
 let nextCallId = 0;
 const pendingCalls = new Map<number, PendingCall>();
@@ -49,6 +71,15 @@ function startInstance(): ChildInstance {
   childStderr = '';
   const child = spawnTsEvalWithRepoImports(`
     import * as store from './src/services/schedule-store.js';
+    const UNDEFINED_TAG = ${JSON.stringify(UNDEFINED_TAG)};
+    function revive(value) {
+      if (Array.isArray(value)) return value.map(revive);
+      if (value !== null && typeof value === 'object') {
+        if (value[UNDEFINED_TAG] === true) return undefined;
+        for (const key of Object.keys(value)) value[key] = revive(value[key]);
+      }
+      return value;
+    }
     store.setScheduleScope(process.env.SCHEDULE_TEST_APP);
     process.on('message', async msg => {
       if (msg.action === 'close') {
@@ -56,7 +87,7 @@ function startInstance(): ChildInstance {
         return;
       }
       try {
-        const result = await store[msg.action](...msg.args);
+        const result = await store[msg.action](...revive(msg.args));
         process.send({ id: msg.id, ok: true, result });
       } catch (error) {
         process.send({ id: msg.id, ok: false, error: String(error?.stack ?? error) });
@@ -68,6 +99,8 @@ function startInstance(): ChildInstance {
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   activeChild = child;
+  let resolveTerminal!: () => void;
+  childTerminal = new Promise<void>(resolve => { resolveTerminal = resolve; });
   child.stderr!.on('data', data => { childStderr += String(data); });
   child.on('message', (msg: any) => {
     const pending = pendingCalls.get(msg.id);
@@ -76,15 +109,23 @@ function startInstance(): ChildInstance {
     if (msg.ok) pending.resolve(msg.result);
     else pending.reject(new Error(msg.error));
   });
-  child.once('error', error => {
+  const rejectPending = (error: Error) => {
     for (const pending of pendingCalls.values()) pending.reject(error);
     pendingCalls.clear();
+  };
+  // Persistent (not once): a failed spawn emits ENOENT, and the cleanup send on
+  // the half-open IPC channel can then emit a second EPIPE error; a consumed
+  // once-listener would leave that unhandled and crash the worker.
+  child.on('error', error => {
+    rejectPending(error);
   });
-  child.once('exit', code => {
-    if (pendingCalls.size === 0) return;
-    const error = new Error(`schedule-store child exited ${code}: ${childStderr}`);
-    for (const pending of pendingCalls.values()) pending.reject(error);
-    pendingCalls.clear();
+  // 'close' is the reliable terminal signal: a spawn failure (e.g. ENOENT)
+  // emits 'error' then 'close' but never 'exit' on either Node or Bun.
+  child.once('close', code => {
+    if (pendingCalls.size > 0) {
+      rejectPending(new Error(`schedule-store child closed (code=${code}): ${childStderr}`));
+    }
+    resolveTerminal();
   });
   return child;
 }
@@ -93,7 +134,7 @@ function callInstance<T>(child: ChildInstance, action: string, ...args: unknown[
   return new Promise<T>((resolve, reject) => {
     const id = ++nextCallId;
     pendingCalls.set(id, { resolve, reject });
-    child.send({ id, action, args });
+    child.send({ id, action, args: encodeIpcValue(args) });
   });
 }
 
@@ -107,12 +148,23 @@ beforeEach(() => {
 afterEach(async () => {
   const child = activeChild;
   activeChild = undefined;
-  if (child && child.exitCode === null && child.signalCode === null) {
-    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
-    if (child.connected) child.send({ action: 'close' });
-    else child.kill();
-    await exited;
+  if (child) {
+    const terminal = childTerminal;
+    try {
+      if (child.connected) child.send({ action: 'close' });
+      else if (child.exitCode === null && child.signalCode === null) child.kill();
+    } catch {
+      // The channel may already be gone; the close handler settles terminal.
+    }
+    // Bounded wait so a failed spawn that never emits 'exit' cannot hang the
+    // hook and mask the real startup error.
+    if (terminal) await Promise.race([terminal, new Promise(resolve => setTimeout(resolve, 5_000))]);
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch { /* already reaped */ }
+      if (terminal) await Promise.race([terminal, new Promise(resolve => setTimeout(resolve, 2_000))]);
+    }
   }
+  childTerminal = undefined;
   scheduleStore.__resetScheduleStoreForTest();
   pendingCalls.clear();
   vi.unstubAllEnvs();
@@ -139,6 +191,10 @@ describe('schedule-store cross-instance writers (real processes)', () => {
     });
     await callInstance(runner, 'markRun', original.id, true, undefined, undefined, 'in-flight');
     expect(editor.getTask(original.id)).toMatchObject({ prompt: 'replacement', lastStatus: 'ok' });
+    // The undefined optional args must survive IPC as absent fields, not become
+    // explicit nulls on disk (JSON IPC turns array undefined into null).
+    const persistedAfterMarkRun = JSON.parse(readFileSync(storeFp(), 'utf-8'));
+    expect(persistedAfterMarkRun['editing_running']).not.toHaveProperty('lastDeliveryError');
   });
 
   it('reports a concurrent deletion instead of recreating or falsely updating a task', async () => {
