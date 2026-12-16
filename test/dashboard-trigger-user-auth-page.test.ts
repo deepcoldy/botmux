@@ -4,8 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TriggerUserAuthPage } from '../src/dashboard/web/trigger-user-auth-page.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-const confirmation = vi.hoisted(() => ({ run: vi.fn(async (_options: unknown) => true) }));
-vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: confirmation.run }));
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async (_options: unknown) => true) }));
+import { confirm } from '../src/dashboard/web/confirm-modal.js';
+const confirmation = { run: vi.mocked(confirm) };
 const APP = 'cli_auth_one', OTHER_APP = 'cli_auth_two', OPEN = 'ou_auth_alice';
 let renderer: TestRenderer.ReactTestRenderer;
 

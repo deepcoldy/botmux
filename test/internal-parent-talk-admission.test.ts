@@ -9,8 +9,7 @@ import { resolveWebhookUserIdentity } from '../src/core/run-as.js';
 import { workflowMainWakeSessionState } from '../src/core/workflow-main-wake.js';
 import { canOperate, evaluateTalk } from '../src/im/lark/event-dispatcher.js';
 
-const sdk = vi.hoisted(() => ({ Client: class FakeClient {} }));
-vi.mock('@larksuiteoapi/node-sdk', () => sdk);
+vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class FakeClient {} }));
 
 // 非文本断言：执行 daemon 的真实闭包，避免导入完整 daemon 时安装进程监听器，飞书和实际派发只使用测试替身。
 const source = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');

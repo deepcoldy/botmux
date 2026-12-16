@@ -574,6 +574,8 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { listPluginDashboardSummaries } from './core/plugins/dashboard-summary.js';
+import { handlePluginDashboardSummaryApi } from './dashboard/plugin-dashboard-summary-api.js';
 import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
@@ -5821,6 +5823,14 @@ const server = createServer(async (req, res) => {
       if (!enforceControlCsrf(req, res, requestIdentity)) return;
       if (hostTerminalManager.handleHttp(req, res, url)) return;
     }
+
+    if (await handlePluginDashboardSummaryApi(req, res, url, requestIdentity, {
+      load: () => listPluginDashboardSummaries({
+        resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+          forbiddenPorts: pluginProxyForbiddenPorts,
+        }),
+      }),
+    })) return;
 
     if (req.method === 'GET' && url.pathname === '/api/plugins/dashboard') {
       return jsonRes(res, 200, { plugins: listDashboardPluginEntries() });

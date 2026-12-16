@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 
-/** The remote provider and configured outbound hook are the only side-effect spies. */
-const remote = vi.hoisted(() => ({ create: vi.fn(), hook: vi.fn() }));
 vi.mock('../src/bot-registry.js', () => ({
   getBotClient: () => ({ im: { v1: { message: { create: remote.create } } } }),
   getBot: () => ({ config: { cliId: 'codex', larkAppId: 'cli_probe' } }),
   getAllBots: () => [], loadBotConfigs: () => [], formatLarkError: String,
 }));
-vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: remote.hook }));
+vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: vi.fn() }));
 vi.mock('../src/services/group-context-settings-store.js', () => ({ getGroupContextSettings: () => ({ enabled: false }) }));
 
 import { LongTaskReminderController } from '../src/core/long-task-reminder.js';
@@ -16,6 +14,10 @@ import { sendLongTaskReminder } from '../src/services/long-task-reminder-notific
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { canSendLongTaskReminder } from '../src/core/long-task-reminder-eligibility.js';
+import { emitHookEvent } from '../src/services/hook-runner.js';
+
+/** The remote provider and configured outbound hook are the only side-effect spies. */
+const remote = { create: vi.fn(), hook: vi.mocked(emitHookEvent) };
 
 /** Drive the production controller and transport under a Date-only fake clock. */
 function runtime() {
