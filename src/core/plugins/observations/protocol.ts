@@ -39,9 +39,10 @@ const FORBIDDEN_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 // or adjacent URLs in one fragment are all enumerated without O(N^2).
 const SCHEME_START_RE = /https?:\/\//gi;
 const TRAILING_WRAPPER_RE = /[)\]}"'’”』）】、，,。；;：:]+$/;
-const BARE_VIEW_TOKEN_RE = /[?&#](?:card)?viewToken=/i;
-const RELATIVE_CALLBACK_MARKERS = ['/oauth/callback', '/auth/callback', '/login/callback'];
-const CALLBACK_SECRET_PARAM_RE = /[?&#](?:code|state|access_token|id_token|token)=/i;
+const OAUTH_CALLBACK_MARKERS = ['/oauth/callback', '/auth/callback', '/login/callback'];
+// Decoded, lower-cased parameter names that are Botmux capability credentials.
+const CAPABILITY_PARAMS = new Set(['token', 'viewtoken', 'cardviewtoken']);
+const OAUTH_PARAMS = new Set(['code', 'state', 'access_token', 'id_token']);
 
 function isUrlDelimiterChar(ch: string): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
@@ -58,44 +59,85 @@ function trimTrailingWrappers(candidate: string): string {
   return result;
 }
 
-/** Linear fallback for path-only callback forms (`/oauth/callback?code=…`). */
-function hasRelativeCallbackSecret(raw: string): boolean {
-  if ((!raw.includes('?') && !raw.includes('#')) || !raw.includes('=')) return false;
-  const lower = raw.toLowerCase();
-  for (const marker of RELATIVE_CALLBACK_MARKERS) {
+function safeDecodeParamName(raw: string): string {
+  try {
+    return decodeURIComponent(raw).toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
+}
+
+/**
+ * OAuth parameters are only sensitive when the run points at a canonical
+ * callback path or a loopback/private authority. Capability parameters do not
+ * need this context because the worker/Dashboard accept them on any host/path.
+ */
+function runHasOAuthContext(run: string): boolean {
+  const lower = run.toLowerCase();
+  for (const marker of OAUTH_CALLBACK_MARKERS) {
     let from = 0;
     let idx = lower.indexOf(marker, from);
     while (idx !== -1) {
-      let start = idx;
-      while (start > 0 && !isUrlDelimiterChar(raw[start - 1]!)) start -= 1;
-      let end = idx + marker.length;
-      while (end < raw.length && !isUrlDelimiterChar(raw[end]!)) end += 1;
-      const span = raw.slice(start, end);
-      if (CALLBACK_SECRET_PARAM_RE.test(span)) return true;
-      // Also check percent-decoded query/fragment parameter names on the span.
-      const qIdx = span.indexOf('?');
-      const hIdx = span.indexOf('#');
-      if (qIdx !== -1 || hIdx !== -1) {
-        try {
-          const fakeUrl = new URL(`http://callback.invalid${qIdx !== -1 ? span.slice(qIdx) : span.slice(hIdx)}`);
-          const params = urlParams(fakeUrl);
-          if (
-            params.has('code')
-            || params.has('state')
-            || params.has('access_token')
-            || params.has('id_token')
-            || params.has('token')
-          ) {
-            return true;
-          }
-        } catch {
-          // Malformed relative span; continue to next delimiter-bounded span.
-        }
+      const after = idx + marker.length;
+      const next = run[after];
+      if (next === undefined || next === '/' || next === '?' || next === '#' || next === '&') {
+        return true;
       }
-      // Advance past the entire checked delimiter-bounded span so repeated
-      // markers inside one span are never rescanned (strict O(N)).
-      from = end;
+      from = after;
       idx = lower.indexOf(marker, from);
+    }
+  }
+  const authorityRe = /https?:\/\/(\[[^\]]+\]|[^/\s?#"')]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = authorityRe.exec(run)) !== null) {
+    const authority = match[1]!;
+    const host = authority.startsWith('[')
+      ? authority.slice(1, authority.indexOf(']'))
+      : authority.split(':')[0]!;
+    if (isLocalHostname(host)) return true;
+  }
+  return false;
+}
+
+/**
+ * Unified linear scan for credential-bearing query/fragment parameters across
+ * absolute and root-relative URLs, percent-encoded names, and multiple URLs
+ * joined inside one whitespace run (e.g. comma-separated callbacks). It walks
+ * each run once and never re-expands spans, so repeated markers stay O(n).
+ */
+function hasUnifiedCredentialLeak(raw: string): boolean {
+  if (!raw.includes('=') || (!raw.includes('?') && !raw.includes('#'))) return false;
+
+  let runStart = 0;
+  for (let i = 0; i <= raw.length; i += 1) {
+    if (i < raw.length && !/\s/.test(raw[i]!)) continue;
+    const run = raw.slice(runStart, i);
+    runStart = i + 1;
+    if (run.length < 2) continue;
+    const oauthContext = runHasOAuthContext(run);
+
+    for (let j = 0; j < run.length; j += 1) {
+      const delimiter = run[j]!;
+      if (delimiter !== '?' && delimiter !== '&' && delimiter !== '#') continue;
+      let k = j + 1;
+      let nameRaw = '';
+      while (k < run.length) {
+        const c = run[k]!;
+        if (c === '=' || c === '&' || c === '?' || c === '#') break;
+        nameRaw += c;
+        k += 1;
+      }
+      if (run[k] !== '=') {
+        j = k - 1;
+        continue;
+      }
+      const name = safeDecodeParamName(nameRaw);
+      if (CAPABILITY_PARAMS.has(name)) return true;
+      // Dashboard admin token `t` travels in the query only; a fragment
+      // `#t=...` is never sent to the server and stays benign.
+      if (name === 't' && delimiter !== '#') return true;
+      if (OAUTH_PARAMS.has(name) && oauthContext) return true;
+      j = k;
     }
   }
   return false;
@@ -220,8 +262,7 @@ export function containsSensitiveCallbackSecret(raw: string | undefined): boolea
     }
   }
 
-  if (BARE_VIEW_TOKEN_RE.test(raw)) return true;
-  return hasRelativeCallbackSecret(raw);
+  return hasUnifiedCredentialLeak(raw);
 }
 
 export function isPluginObservationSource(value: unknown): value is PluginObservationSource {

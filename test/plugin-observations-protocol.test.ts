@@ -527,6 +527,18 @@ describe('plugin observations protocol & host security boundaries', () => {
       '/oauth/callback?code=SECRET',
       '/oauth/callback?%63ode=SECRET',
       '/auth/callback#access_token=SECRET',
+      // Relative terminal/Dashboard capability links must be redacted too
+      // (the absolute-only rewrite briefly regressed plain `/s/<id>?token=`).
+      '/s/sess1?token=WRITE_SECRET',
+      '/s/sess1?%74oken=WRITE_SECRET',
+      '/s/sess1?viewToken=READ_SECRET',
+      '/s/sess1?%76iewToken=READ_SECRET',
+      '/s/sess1?%63ardViewToken=CARD_SECRET',
+      '/workbench?t=DASHBOARD_SECRET',
+      '/workbench?%74=DASHBOARD_SECRET',
+      // Two relative callbacks joined by a comma in one fragment: the later
+      // percent-encoded param must not be skipped by span advancement.
+      '/oauth/callback?foo=1,/oauth/callback?%63ode=SECRET',
     ]) {
       expect(containsSensitiveCallbackSecret(sensitive)).toBe(true);
       const evt = buildImMessageObservation({
@@ -551,6 +563,8 @@ describe('plugin observations protocol & host security boundaries', () => {
       'https://docs.example.com/guide#t=section-1',
       '/oauth/callback',
       '/oauth/callback?foo=1',
+      '/s/sess1?mode=view',
+      '/workbench?page=1',
     ]) {
       expect(containsSensitiveCallbackSecret(benign)).toBe(false);
     }
