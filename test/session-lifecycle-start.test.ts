@@ -12,6 +12,7 @@ import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js
 import { WorkerOwnerDiagnostics } from '../src/core/worker-owner-diagnostic.js';
 import { acceptSessionGroupTitle } from '../src/services/session-group-title.js';
 import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
+import { agentPushRequests } from '../src/dashboard/agent-profiles-model.js';
 const sharedOpenMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/core/shared-thread-opening.js', () => ({
   SharedThreadClient: class {
@@ -133,7 +134,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
     config: {
@@ -458,6 +459,64 @@ describe('new topics on the existing shared server', () => {
     });
     return ds;
   }
+
+  it.each(['app_test', 'app_other'])('resolves a reused Agent execution profile before thread creation for %s', async appId => {
+    const ds = setup();
+    ds.larkAppId = appId;
+    ds.session.larkAppId = appId;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const push = agentPushRequests({ exec: {
+      cliId: 'codex', model: 'gpt-5.4', reasoningEffort: 'medium', configDir: '',
+    } }, appId).find(request => request.section === 'exec')!;
+    // Agent templates use the existing Bot /agent API; its materialized values
+    // must reach the same launch resolver as manually configured Bot defaults.
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      larkAppId: appId, wrapperCli: undefined, ...push.body,
+    }));
+    expect(ds.session.model).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (_method: string, _params: unknown) => ({
+      thread: { id: 'agent-default-thread', name: 'Existing name' },
+    }));
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.4',
+      config: { model_reasoning_effort: 'medium' },
+    });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+    });
+  });
+
+  it('passes effective group effort and a one-turn model override before worker launch', async () => {
+    const ds = setup();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      wrapperCli: undefined, model: 'gpt-5.4', reasoningEffort: undefined,
+    }));
+    ds.session.groupDefaultModels = { codex: { model: 'gpt-5.4', reasoningEffort: 'high' } };
+    ds.spawnModelOverride = 'gpt-5.3-codex';
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      if (method === 'thread/start') expect(forkMock).not.toHaveBeenCalled();
+      return { thread: { id: 'resolved-default-thread', name: 'Existing name' } };
+    });
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.3-codex',
+      config: { model_reasoning_effort: 'high' },
+    });
+  });
 
   function replacementAfterClose(oldDs: DaemonSession): DaemonSession {
     const replacement = {

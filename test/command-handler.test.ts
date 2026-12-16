@@ -179,7 +179,7 @@ vi.mock('../src/services/lark-cli-auth.js', () => ({
   hasLarkCliHome: vi.fn(() => false),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   loadBotConfigs: vi.fn(() => [{ larkAppId: 'app-1' }, { larkAppId: 'app-2' }]),
   loadBotConfigsCached: vi.fn(() => []),
   normalizeUsageDisplay: (cfg: { usageDisplay?: string }) => cfg.usageDisplay ?? 'streaming',
@@ -245,6 +245,7 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
+  createSessionWithOwnedMutation: vi.fn(),
   createSession: vi.fn((_chatId: string, _rootId: string, title: string, chatType: string, scope?: 'thread' | 'chat') => ({
     sessionId: 'new-session-123',
     chatId: _chatId,
@@ -495,6 +496,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
     return { attemptId, joined: false };
   }),
   isSessionTransferring: vi.fn(() => false),
+  isSessionRestartInFlight: vi.fn(() => false),
+  isSessionEffortChangeInFlight: vi.fn(() => false),
+  updateOnlyLoopsRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
   updateCodexAppEffort: vi.fn(async () => ({ status: 'applied' })),
   updateAtomcodeEffort: vi.fn(async () => ({ status: 'future_only', reason: 'cli_next_turn' })),
   updateAtomcodeRuntimeConfig: vi.fn(async () => ({ status: 'applied' })),
@@ -874,7 +878,7 @@ import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { LarkMessage, Session } from '../src/types.js';
-import { type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
+import { updateOnlyLoopsRuntimeConfig, type WorkerForkAdmission, type CloseSessionResult, closeSession, closeSession as closeWorkerPoolSession, killWorker, teardownAuthoritativePersistentBackingBeforeClose, suspendWorker, forkWorker, forkAdoptWorker, forkSession, isForkCapableSession, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo, requestSessionRestart, writeSessionModelPin, updateAtomcodeEffort, updateAtomcodeRuntimeConfig, updateQoderEffort, updateCodexAppEffort, updateCodexCliEffort, sendWorkerSessionInput, withActiveSessionKeyLock, postFreshStreamingCard, reconcileBotStreamingCardPins, dshRuntimeForSession } from '../src/core/worker-pool.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
@@ -889,7 +893,7 @@ import { resetSessionCodexModelSelection } from '../src/core/worker-pool.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, getChatModeStrict, getMessageThreadId, getMessageDetail, UserTokenMissingError, forwardMessage, getChatName } from '../src/im/lark/client.js';
-import { recordP2pForceTopicRoot, removeP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
+import { recordP2pForceTopicRoot, removeP2pForceTopicRoot, isP2pForceTopicRoot } from '../src/services/p2p-force-topic-store.js';
 import { buildAdoptSelectCard, buildRepoSelectCard, buildSlashListCard, buildSessionClosedCard } from '../src/im/lark/card-builder.js';
 import { createGroupWithBots } from '../src/services/group-creator.js';
 import { registerGroupAutoTitle, scheduleGroupAutoTitle } from '../src/services/group-auto-title.js';
@@ -8241,6 +8245,301 @@ describe('handleCommand', () => {
         scope: 'chat',
         rootMessageId: originalRoot,
       }));
+    });
+
+    describe('OnlyLoops session commands', () => {
+      beforeEach(() => {
+        vi.mocked(sessionStore.createSessionWithOwnedMutation).mockImplementation((args, mutate) => {
+          const session = sessionStore.createSession(args.chatId, args.rootMessageId, args.title, args.chatType, args.scope, args.intent);
+          const rows = new Map<string, Session>();
+          const result = mutate(rows, session);
+          // Capture exactly what would be committed, before worker startup.
+          return { session: structuredClone(session), rows, result };
+        });
+        vi.mocked(getBot).mockImplementation(((id?: string) => ({
+          ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'onlyloops' },
+        })) as typeof getBot);
+        vi.mocked(forkWorker).mockImplementation((current, _prompt, _resume, options) => {
+          current.worker = { killed: false, connected: true, send: vi.fn() } as unknown as DaemonSession['worker'];
+          options?.onAdmission?.('accepted');
+          return true;
+        });
+        vi.mocked(isP2pForceTopicRoot).mockReturnValue(false);
+        onTestFinished(() => {
+          vi.mocked(getBot).mockImplementation(defaultGetBot as typeof getBot);
+          vi.mocked(isP2pForceTopicRoot).mockReturnValue(false);
+        });
+      });
+
+      function live() {
+        return makeDaemonSession({
+          worker: { killed: false } as DaemonSession['worker'], workerReady: true, cliReady: true,
+          lastScreenStatus: 'idle', workingDir: '/work/a', lastUserPrompt: 'old marker',
+          session: makeSession({ cliId: 'onlyloops', cliSessionId: 'fl_previous', reasoningEffort: 'medium',
+            modelPin: { model: 'group/model-a', source: 'command', setBy: 'ou_sender', setAt: new Date().toISOString() } }),
+        });
+      }
+
+      it.each(['/new', '/clear'])('%s replaces the session on the same anchor without resuming history', async cmd => {
+        const ds = live();
+        const old = ds.session;
+        const deps = makeDeps(ds);
+        await handleCommand(cmd, ROOT_ID, makeLarkMessage(cmd), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledWith(old.sessionId);
+        expect(ds.session.sessionId).not.toBe(old.sessionId);
+        expect(ds.session).toMatchObject({ cliId: 'onlyloops', rootMessageId: ROOT_ID, workingDir: '/work/a',
+          modelPin: old.modelPin, reasoningEffort: 'medium', initialUserTurnPending: true });
+        expect(ds.session.title).toBe(old.title);
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(old.cliSessionId).toBe('fl_previous');
+        expect(ds.lastUserPrompt).toBeUndefined();
+        expect(ds.hasHistory).toBe(false);
+        const persisted = vi.mocked(sessionStore.createSessionWithOwnedMutation).mock.results[0]?.value.session;
+        expect(persisted).toMatchObject({ workingDir: '/work/a', modelPin: old.modelPin, initialUserTurnPending: true });
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', false, { onAdmission: expect.any(Function) });
+        expect(requestSessionRestart).not.toHaveBeenCalled();
+      });
+
+      it('refuses a busy, malformed or unauthorized reset without tearing down the worker', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        ds.lastScreenStatus = 'working';
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        ds.lastScreenStatus = 'idle';
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear example'), deps, LARK_APP_ID);
+        vi.mocked(canOperate).mockReturnValueOnce(false);
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), deps, LARK_APP_ID);
+        expect(teardownAuthoritativePersistentBackingBeforeClose).not.toHaveBeenCalled();
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+      });
+
+      it('rechecks busy state after waiting for the anchor lock', async () => {
+        const ds = live();
+        vi.mocked(withActiveSessionKeyLock).mockImplementationOnce(async (_sessions, _key, fn) => {
+          ds.lastScreenStatus = 'working';
+          return fn();
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), makeDeps(ds), LARK_APP_ID);
+        expect(withActiveSessionKeyLock).toHaveBeenCalled();
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(teardownAuthoritativePersistentBackingBeforeClose).not.toHaveBeenCalled();
+      });
+
+      it('does not publish or start a partial replacement when its transaction fails', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(sessionStore.createSessionWithOwnedMutation).mockImplementationOnce(() => { throw new Error('write failed'); });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(deps.activeSessions.size).toBe(0);
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('reports a refused worker start without reattaching the old conversation', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockReturnValueOnce(false);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(ds.session.cliSessionId).toBeUndefined();
+        expect(ds.session.initialUserTurnPending).toBe(true);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+      });
+
+      it('reports a true return with rejected admission as a failed start and delivers recovery', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          options?.onAdmission?.('rejected');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('reports a synchronous worker-start exception and delivers recovery', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        vi.mocked(forkWorker).mockImplementationOnce((current) => {
+          current.worker = null;
+          throw new Error('synthetic launch failure');
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('does not claim a deferred start succeeded and reports a later rejection', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        let notify!: (value: WorkerForkAdmission) => void;
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          notify = options!.onAdmission!;
+          notify('deferred');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_deferred'));
+        expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[1] === t('cmd.onlyloops.reset_done'))).toBe(false);
+        notify('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_start_failed'));
+        });
+        expect(deliverEphemeralOrReply).toHaveBeenCalledOnce();
+      });
+
+      it('rejects another reset while deferred and isolates the old rejection by turn', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        let notify!: (value: WorkerForkAdmission) => void;
+        vi.mocked(forkWorker).mockImplementationOnce((current, _prompt, _resume, options) => {
+          current.worker = null;
+          notify = options!.onAdmission!;
+          notify('deferred');
+          return true;
+        });
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear', { messageId: 'msg_reset_2' }), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_inflight'));
+        notify('rejected');
+        await vi.waitFor(() => {
+          expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[4] === 'msg_001'
+            && call[1] === t('cmd.onlyloops.reset_start_failed'))).toBe(true);
+        });
+        expect(vi.mocked(deps.sessionReply).mock.calls.some(call => call[4] === 'msg_reset_2'
+          && call[1] === t('cmd.onlyloops.reset_start_failed'))).toBe(false);
+      });
+
+      it('does not replace the session when close is refused', async () => {
+        const ds = live();
+        vi.mocked(closeWorkerPoolSession).mockResolvedValueOnce({ ok: false, error: 'remote_shutdown_fence_in_progress', alreadyClosed: false, retryable: true });
+        await handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), makeDeps(ds), LARK_APP_ID);
+        expect(closeWorkerPoolSession).toHaveBeenCalledOnce();
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(ds.session.cliSessionId).toBe('fl_previous');
+      });
+
+      it.each([
+        { name: '/fork child', forkedFrom: 'parent-session' },
+        { name: 'plain /t topic', forkedFrom: undefined },
+      ])('refuses reset without deleting the $name marker', async ({ forkedFrom }) => {
+        const ds = live();
+        ds.chatType = 'p2p';
+        ds.session.chatType = 'p2p';
+        ds.session.scope = 'thread';
+        ds.session.forkedFrom = forkedFrom;
+        vi.mocked(isP2pForceTopicRoot).mockReturnValue(true);
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(removeP2pForceTopicRoot).not.toHaveBeenCalled();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_unsupported'));
+      });
+
+      it('refuses a p2p fork child even when its marker is already missing', async () => {
+        const ds = live();
+        ds.chatType = 'p2p';
+        ds.session.chatType = 'p2p';
+        ds.session.scope = 'thread';
+        ds.session.forkedFrom = 'parent-session';
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toBe(t('cmd.onlyloops.reset_unsupported'));
+      });
+
+      it('preserves frozen launch identity and title provenance, then queues native rename', async () => {
+        const ds = live();
+        const cliRuntime = {
+          id: 'onlyloops', displayName: 'OnlyLoops', executable: '/old/onlyloops', source: 'legacy-path', update: {},
+        } as const;
+        Object.assign(ds.session, {
+          agentFrozen: true, cliRuntime, cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config',
+          wrapperCli: 'old-wrapper', cliLaunchMode: 'forge-traex', modelBackendVariant: 'max',
+          ownerUnionId: 'on_owner', title: 'Release', titleSource: 'user', titleUpdatedAt: '2026-12-16T00:00:00.000Z',
+          nativeSessionTitle: 'Release', nativeSessionTitleUserDefined: true,
+        });
+        const deps = makeDeps(ds);
+        await handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID);
+        expect(ds.session).toMatchObject({
+          agentFrozen: true, cliRuntime, cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config',
+          wrapperCli: 'old-wrapper', cliLaunchMode: 'forge-traex', modelBackendVariant: 'max',
+          ownerUnionId: 'on_owner', title: 'Release', titleSource: 'user', titleUpdatedAt: '2026-12-16T00:00:00.000Z',
+          nativeSessionTitle: 'Release', nativeSessionTitleUserDefined: true,
+        });
+        expect(ds.session.cliRuntime).not.toBe(cliRuntime);
+        expect(ds.worker!.send).toHaveBeenCalledWith({ type: 'rename_session', title: 'Release' });
+        const actual = await vi.importActual<typeof import('../src/core/worker-pool.js')>('../src/core/worker-pool.js');
+        const resolved = actual.__testOnly_sessionAgentConfig(ds, {
+          cliId: 'onlyloops', cliPathOverride: '/new/onlyloops', cliConfigDir: '/new/config', model: 'auto',
+        });
+        expect(resolved).toMatchObject({ cliPathOverride: '/old/onlyloops', cliConfigDir: '/old/config' });
+      });
+
+      it.each(['/new', '/clear', '/model'])('respects disabled command %s', async cmd => {
+        const ds = live();
+        const bot = getBot(LARK_APP_ID);
+        vi.mocked(getBot).mockReturnValue({ ...bot, config: { ...bot.config, disabledPassthroughCommands: [cmd] } });
+        await handleCommand(cmd, ROOT_ID, makeLarkMessage(cmd === '/model' ? '/model x' : cmd), makeDeps(ds), LARK_APP_ID);
+        expect(closeWorkerPoolSession).not.toHaveBeenCalled();
+        expect(writeSessionModelPin).not.toHaveBeenCalled();
+      });
+
+      it('scopes bare /model to this session even when invoked at chat top level', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        deps.invocationContext = 'new-topic';
+        const picker = await import('../src/im/lark/session-model-picker.js');
+        const show = vi.spyOn(picker, 'showSessionModelPicker').mockResolvedValue(undefined);
+        onTestFinished(() => { show.mockRestore(); });
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model'), deps, LARK_APP_ID);
+        expect(show.mock.calls[0]?.[0]).toBe(ds);
+        expect(writeSessionModelPin).not.toHaveBeenCalled();
+      });
+
+      it('switches OnlyLoops via /model and rolls back an unsupported selection', async () => {
+        const ds = live();
+        const deps = makeDeps(ds);
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model group/model-b'), deps, LARK_APP_ID);
+        expect(updateOnlyLoopsRuntimeConfig).toHaveBeenCalledWith(ds);
+        expect(ds.session.modelPin?.model).toBe('group/model-b');
+        vi.mocked(updateOnlyLoopsRuntimeConfig).mockResolvedValueOnce({ status: 'invalid' });
+        await handleCommand('/model', ROOT_ID, makeLarkMessage('/model unknown'), deps, LARK_APP_ID);
+        expect(ds.session.modelPin?.model).toBe('group/model-b');
+        expect(requestSessionRestart).not.toHaveBeenCalled();
+      });
+
+      it('serializes concurrent /new and /clear so the anchor is replaced exactly once', async () => {
+        const realLock = await import('../src/core/active-session-key-lock.js');
+        vi.mocked(withActiveSessionKeyLock).mockImplementation(realLock.withActiveSessionKeyLock as any);
+        vi.mocked(closeWorkerPoolSession).mockImplementation(async () => {
+          await new Promise(resolve => setTimeout(resolve, 20));
+          return { ok: true, outcome: 'closed' } as CloseSessionResult;
+        });
+        for (let round = 0; round < 5; round++) {
+          vi.clearAllMocks();
+          const ds = live();
+          const deps = makeDeps(ds);
+          const oldId = ds.session.sessionId;
+          const outcomes = await Promise.allSettled([
+            handleCommand('/new', ROOT_ID, makeLarkMessage('/new'), deps, LARK_APP_ID),
+            handleCommand('/clear', ROOT_ID, makeLarkMessage('/clear'), deps, LARK_APP_ID),
+          ]);
+          expect(outcomes.every(o => o.status === 'fulfilled')).toBe(true);
+          expect(closeWorkerPoolSession).toHaveBeenCalledTimes(1);
+          expect(forkWorker).toHaveBeenCalledTimes(1);
+          expect(ds.session.sessionId).not.toBe(oldId);
+          expect(deps.activeSessions.size).toBe(1);
+          expect([...deps.activeSessions.values()][0]).toBe(ds);
+        }
+      });
     });
 
     it('mid-session switch should persist workingDir + larkAppId on the new session', async () => {

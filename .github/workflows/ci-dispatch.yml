@@ -40,6 +40,8 @@ jobs:
       contents: write
       pull-requests: write
       statuses: write
+      # Cancel older superseded /ci dispatch runs of the same PR (best-effort).
+      actions: write
     outputs:
       approved: ${{ steps.evaluate.outputs.approved }}
       pr_number: ${{ steps.evaluate.outputs.pr_number }}

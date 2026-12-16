@@ -113,6 +113,7 @@ function cloneSnapshot(snapshot: SessionUsageSnapshot | null): SessionUsageSnaps
     context,
     tokens,
     turnTokens,
+    ...(snapshot.costUsd !== undefined ? { costUsd: snapshot.costUsd } : {}),
     ...(snapshot.costCny !== undefined ? { costCny: snapshot.costCny } : {}),
   };
 }
