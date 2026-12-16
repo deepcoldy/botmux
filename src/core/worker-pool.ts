@@ -211,15 +211,7 @@ import { whiteboardEnabled } from '../services/whiteboard-store.js';
 import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
-import {
-  classifyStatuslineClaudeSession,
-  cliReportsStatuslineQuota,
-  isStatuslineModelCompatible,
-  readStatuslineSnapshot,
-  shouldSuppressStaleTranscriptContext,
-  toCardQuota,
-  type StatuslineClaudeSessionIdentity,
-} from '../services/statusline-snapshot.js';
+import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
 import { notePromptCacheKeepalivePersistentReattach, notePromptCacheKeepaliveResult, notePromptCacheKeepaliveScreenStatus, promptCacheKeepaliveInFlight, resetPromptCacheKeepalive, resolvedPromptCacheTtl } from './prompt-cache-keepalive.js';
 import { settleAutoCompactSafeComposerRefusal } from './auto-compact.js';
 import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdleAutoCompactStretch, idleAutoCompactMinutes, invalidateIdleAutoCompactRetryForTurn, noteIdleAutoCompactDirectInput, noteIdleAutoCompactTranscriptClock, noteIdleAutoCompactRefused, noteIdleAutoCompactScreenStatus, noteIdleAutoCompactTurnEnded, supportsIdleAutoCompact } from './idle-auto-compact.js';
@@ -486,7 +478,7 @@ import { isRemoteCliId, isRemoteBackendSession, isRemoteBackendType, isSuspendab
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -497,7 +489,7 @@ import { isLarkContentAuditError, larkErrorCode } from '../im/lark/content-audit
 import { contentAuditRedactionOutcome, sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
 import { LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG } from '../im/lark/lark-errors.js';
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
-import { resolvePricingConfig, type ResolvedModelPricing } from '../services/model-pricing.js';
+import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
 import { RestartCoordinator, type RestartObserver, type RestartSource } from './restart-coordinator.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
@@ -761,10 +753,10 @@ function afterWorkerIpcBootstrap(
   return true;
 }
 
-/** 从 bot 配置解析定价（bots.json pricing 块 → 内置表）。未配置时返回 undefined。 */
-function resolvePricingForBot(larkAppId?: string): ResolvedModelPricing | undefined {
+/** 从 bot 配置读取原始 pricing 覆盖块。 */
+function resolvePricingOverridesForBot(larkAppId?: string): PricingOverrides | undefined {
   if (!larkAppId) return undefined;
-  return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+  try { return getBot(larkAppId)?.config?.pricing; } catch { return undefined; }
 }
 
 /** 在完整 Worker 模块加载前接住首条 IPC，避免冷启动耗时被误判为投递失败。 */
@@ -1003,11 +995,27 @@ function readDaemonSessionUsageSnapshot(
     ) as CliId;
     const larkAppId = ds.larkAppId ?? ds.session.larkAppId;
     const showUsageQuota = larkAppId ? resolveShowUsageQuota(larkAppId) : true;
+    const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+    const botPricing = resolvePricingOverridesForBot(larkAppId);
     const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
     if (backendType === 'remote-runner') {
       const usage = normalizeRemoteRunnerUsageReport(ds.session.remoteRunnerUsage);
       const state = normalizeRemoteRunnerBackendState(ds.session.remoteBackendState);
       if (usage && state && usage.generation === state.generation) {
+        if (costDisplay !== 'off' && usage.snapshot.tokens) {
+          const model = usage.snapshot.model ?? ds.activeModel ?? ds.session.model;
+          const estimatedUsd = estimateRemoteTokensCostUsd(
+            usage.snapshot.tokens,
+            model,
+            resolveCardPricingConfig(botPricing),
+          );
+          const cost = resolveCardCost({
+            costDisplay,
+            pricing: botPricing,
+            snapshot: estimatedUsd !== null ? { costUsd: estimatedUsd } : undefined,
+          });
+          if (cost) return { ...usage.snapshot, cost };
+        }
         return usage.snapshot;
       }
       // A Remote Runner transcript lives behind the provider boundary. Falling
@@ -1040,8 +1048,11 @@ function readDaemonSessionUsageSnapshot(
       // card refreshes on every status tick and rides the reader's reparse
       // throttle instead (fresh:false) to stay off the disk.
       fresh: opts?.fresh ?? true,
-      // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
-      pricing: resolvePricingForBot(larkAppId),
+      // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
+      // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      pricing: costDisplay !== 'off'
+        ? resolveCardPricingConfig(botPricing)
+        : resolvePricingConfig(botPricing),
     };
     const snapshot = resolvedCliId === 'qodercli' && ds.qoderLiveUsage
       ? (() => {
@@ -1064,72 +1075,24 @@ function readDaemonSessionUsageSnapshot(
             );
           })()
         : getSessionUsageSnapshot(usageQuery);
-    // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比）：
-    // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，只在这里合并一次。
-    // 校验启动代际时间下界（statuslineNotBeforeMs）与当前期望模型兼容性，避免切换模型后
-    // 新 CLI 尚未产出帧时继续展示旧模型周额度。独立 try/catch：快照读取失败不能拖垮
-    // transcript 用量。无文件 / 陈旧 / 模型不匹配 ⇒ 不带 key，卡片与无 statusline 时逐字节相同。
-    if (cliReportsStatuslineQuota(resolvedCliId)) {
-      try {
-        const snap = readStatuslineSnapshot(config.session.dataDir, ds.session.sessionId, {
-          notBefore: ds.statuslineNotBeforeMs,
-          launchGen: ds.statuslineLaunchGen,
-        });
-        const expectedModel = resolveExpectedStatuslineModel(ds);
-        if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
-          let staleTranscriptContext = false;
-          let compactConfirmedEmpty = false;
-          if (resolvedCliId === 'claude-code') {
-            let transcriptPath: string | undefined;
-            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
-              try {
-                transcriptPath = resolveSessionTranscriptPath({
-                  cliId: 'claude-code',
-                  sessionId: ds.session.sessionId,
-                  cliSessionId,
-                  cwd,
-                  larkAppId,
-                })?.path;
-              } catch { /* best-effort */ }
-            }
-            claudeIdentity = {
-              claudeSessionId: cliSessionId ?? ds.session.sessionId,
-              ...(transcriptPath ? { transcriptPath } : {}),
-            };
-            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            // 旧 transcript 的 context 在三种零帧形态下都已过期，既不得作为占位 0% 的
-            // fallback，也不得落回卡片或 idle auto-compact：
-            //  1) 原生 `/clear` 轮换到新 session / 显式空上下文（contextEmpty 或 mismatch）；
-            //  2) 占位帧完全缺 native 身份（relation=unknown）——fail-closed；
-            //  3) `/compact` 后、下一次 API 响应前的全 0 帧：sid/path 不变（relation=match），
-            //     但 transcript 里 compact_boundary 晚于最后一次 context 测量，旧值是压缩前的。
-            const compactResetPending = snapshot.contextCompactResetPending === true;
-            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
-            compactConfirmedEmpty = snap.contextPlaceholderZero === true
-              && snap.contextEmpty !== true
-              && compactResetPending
-              && relation === 'match';
-          }
-          const quota = toCardQuota(snap, {
-            includeRateLimits: showUsageQuota,
-            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
-              ? {
-                fallbackContext: {
-                  usedTokens: snapshot.context.usedTokens,
-                  ...claudeIdentity,
-                },
-              }
-              : {}),
-          });
-          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
-          if (quota) return { ...effectiveSnapshot, quota };
-          if (staleTranscriptContext) return effectiveSnapshot;
-        }
-      } catch { /* best-effort */ }
-    }
-    return snapshot;
+    // Claude Code / Antigravity statusline 快照（`botmux statusline` 落盘的 ctx / 5h / 7d 百分比与费用）：
+    // 回复卡页脚、流式卡用量行、IPC /usage 三个读取点都经本函数，统一由 mergeStatuslineAndCostIntoCardUsage 合并。
+    return mergeStatuslineAndCostIntoCardUsage({
+      snapshot,
+      cliId: resolvedCliId,
+      dataDir: config.session.dataDir,
+      sessionId: ds.session.sessionId,
+      cliSessionId,
+      cwd,
+      larkAppId,
+      expectedModel: resolveExpectedStatuslineModel(ds),
+      notBefore: ds.statuslineNotBeforeMs,
+      launchGen: ds.statuslineLaunchGen,
+      includeQuota: true,
+      includeRateLimits: showUsageQuota,
+      costDisplay,
+      pricing: botPricing,
+    });
   } catch (error) {
     logger.warn(
       `[${ds.session.sessionId.slice(0, 8)}] Failed to read card usage snapshot: `
@@ -1144,17 +1107,39 @@ function withDaemonModelDisplayName(ds: DaemonSession, snapshot: CardUsageSnapsh
   catch { return withModelDisplayName(snapshot); }
 }
 
-/** Reply-card usage is shown only in footer mode. Runtime identity is always
- * retained, including in the frozen snapshot used by final-output retries. */
+/** Shared gate for reply-card and streaming-card usage snapshots: return the
+ *  full snapshot when `showUsage` is true, cost-only when `costDisplay` is on
+ *  without leaking hidden context/quota/token metrics, or empty without I/O. */
+function selectCardUsageSnapshot(
+  ds: DaemonSession,
+  effectiveCliId: CliId | undefined,
+  showUsage: boolean,
+  opts?: { fresh?: boolean },
+): CardUsageSnapshot {
+  if (showUsage) {
+    return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
+  }
+  let costDisplay: CostDisplayMode = DEFAULT_COST_DISPLAY;
+  try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
+  if (costDisplay !== 'off') {
+    const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
+    return { context: null, tokens: null, ...(full.cost ? { cost: full.cost } : {}) };
+  }
+  return { context: null, tokens: null };
+}
+
+/** Reply-card usage is shown in footer mode; when `costDisplay` is enabled,
+ *  session cost is surfaced on reply footers even under default `streaming` or
+ *  `off` usageDisplay without leaking context/quota metrics. Runtime identity
+ *  is always retained, including in frozen snapshots used by retries. */
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
-  return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, showUsage
-    ? getDaemonSessionUsageSnapshot(ds, effectiveCliId)
-    : { context: null, tokens: null }, effectiveCliId));
+  const base = selectCardUsageSnapshot(ds, effectiveCliId, showUsage);
+  return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(ds, base, effectiveCliId));
 }
 
 /** Presentation and timing have their own IPC/snapshot contract, separate from /usage. */
@@ -1234,9 +1219,7 @@ export function getDaemonStreamingCardUsageSnapshot(
 ): CardUsageSnapshot {
   let showUsage = true;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'streaming'; } catch { /* default: streaming */ }
-  const snapshot = showUsage
-    ? getDaemonSessionUsageSnapshot(ds, effectiveCliId, { fresh: opts?.fresh ?? false })
-    : { context: null, tokens: null };
+  const snapshot = selectCardUsageSnapshot(ds, effectiveCliId, showUsage, { fresh: opts?.fresh ?? false });
   // The fallback warning and effort controls belong to the live status card.
   const modelFallback = ds.modelFallback;
   const reasoningControl = sessionReasoningControl(ds);
@@ -4136,7 +4119,7 @@ export function usageRefreshShouldRun(ds: DaemonSession): boolean {
   if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL) return false;
   if (!isBotTaskProgressEnabled(ds.larkAppId)) {
     try {
-      if (resolveUsageDisplay(ds.larkAppId) !== 'streaming') {
+      if (resolveUsageDisplay(ds.larkAppId) !== 'streaming' && resolveCostDisplay(ds.larkAppId) === 'off') {
         const label = streamCardLabel(ds);
         return !!label && typeof label === 'object' && (('activity' in label && !label.workerAlive) || 'waiting' in label);
       }

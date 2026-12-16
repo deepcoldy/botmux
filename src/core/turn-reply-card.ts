@@ -10,12 +10,15 @@ import { sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { getBot } from '../bot-registry.js';
 import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
-import { normalizeUsageDisplay } from '../bot-registry.js';
+import { normalizeCostDisplay, normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
 import { sessionTraexHome } from '../services/transcript-resolver.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
-import { resolvePricingConfig } from '../services/model-pricing.js';
+import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig } from '../services/model-pricing.js';
+import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
+import { normalizeRemoteRunnerBackendState, normalizeRemoteRunnerUsageReport } from '../adapters/backend/remote-runner-protocol.js';
+import type { CliId } from '../adapters/cli/types.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
 import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
@@ -285,18 +288,79 @@ export async function updateTurnReplyCard(
     nativeSessionId: session.cliSessionId, cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId ?? cfg.cliId,
     workerGeneration: session.workerGeneration,
   }) : undefined;
-  let usage;
-  if (normalizeUsageDisplay(cfg) === 'streaming') {
+  const showLiveUsage = normalizeUsageDisplay(cfg) === 'streaming';
+  const costDisplay = normalizeCostDisplay(cfg);
+  let usage: import('../im/lark/md-card.js').CardUsageSnapshot | undefined;
+  if (showLiveUsage || costDisplay !== 'off') {
     try {
-      usage = getSessionUsageSnapshot({
-        cliId: ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId, sessionId: ds.session.sessionId,
-        cliSessionId: ds.session.cliSessionId, cwd: ds.workingDir ?? ds.session.workingDir,
-        larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
-        ...((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? cfg.cliId) === 'traex'
-          ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, ds.workingDir ?? ds.session.workingDir) }
-          : {}),
-        pricing: resolvePricingConfig(cfg.pricing),
-      });
+      const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
+      if (backendType === 'remote-runner') {
+        const remoteUsage = normalizeRemoteRunnerUsageReport(ds.session.remoteRunnerUsage);
+        const remoteState = normalizeRemoteRunnerBackendState(ds.session.remoteBackendState);
+        if (remoteUsage && remoteState && remoteUsage.generation === remoteState.generation) {
+          const estimatedUsd = costDisplay !== 'off'
+            ? estimateRemoteTokensCostUsd(
+                remoteUsage.snapshot.tokens,
+                remoteUsage.snapshot.model ?? ds.activeModel ?? ds.session.model,
+                resolveCardPricingConfig(cfg.pricing),
+              )
+            : null;
+          const cost = resolveCardCost({
+            costDisplay,
+            pricing: cfg.pricing,
+            snapshot: estimatedUsd !== null ? { costUsd: estimatedUsd } : undefined,
+          });
+          usage = showLiveUsage
+            ? { ...remoteUsage.snapshot, ...(cost ? { cost } : {}) }
+            : { context: null, tokens: null, ...(cost ? { cost } : {}) };
+        }
+      } else {
+        const resolvedCliId = (ds.session.cliLaunchSnapshot?.cliId
+          ?? ds.session.cliId
+          ?? ds.session.adoptedFrom?.cliId
+          ?? ds.adoptedFrom?.cliId
+          ?? cfg.cliId) as CliId;
+        const cliSessionId = ds.session.cliSessionId
+          ?? ds.session.adoptedFrom?.sessionId
+          ?? ds.adoptedFrom?.sessionId;
+        const cwd = ds.workingDir
+          ?? ds.session.workingDir
+          ?? ds.session.adoptedFrom?.cwd
+          ?? ds.adoptedFrom?.cwd;
+        const rawSnapshot = getSessionUsageSnapshot({
+          cliId: resolvedCliId, sessionId: ds.session.sessionId,
+          cliSessionId, cwd,
+          larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
+          ...(resolvedCliId === 'traex'
+            ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, cwd) }
+            : {}),
+          pricing: costDisplay !== 'off'
+            ? resolveCardPricingConfig(cfg.pricing)
+            : resolvePricingConfig(cfg.pricing),
+        });
+        const expectedModel = (!ds.statuslineActiveModelStale && !ds.activeModelFromSeed
+          ? ds.activeModel?.trim()
+          : undefined) || rawSnapshot.tokens?.model?.trim() || ds.session.model;
+        const merged = mergeStatuslineAndCostIntoCardUsage({
+          snapshot: rawSnapshot,
+          cliId: resolvedCliId,
+          dataDir: config.session.dataDir,
+          sessionId: ds.session.sessionId,
+          cliSessionId,
+          cwd,
+          larkAppId: ds.larkAppId,
+          expectedModel,
+          notBefore: ds.statuslineNotBeforeMs,
+          launchGen: ds.statuslineLaunchGen,
+          includeQuota: false,
+          includeRateLimits: false,
+          costDisplay,
+          pricing: cfg.pricing,
+        });
+        usage = showLiveUsage
+          ? merged
+          : { context: null, tokens: null, ...(merged.cost ? { cost: merged.cost } : {}) };
+      }
     } catch { /* missing native usage is omitted */ }
   }
   const transport = {
