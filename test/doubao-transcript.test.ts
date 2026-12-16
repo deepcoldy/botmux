@@ -10,7 +10,7 @@
  * the real logged-in account's session store.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,7 @@ import {
   stripDoubaoExportToolStatus,
 } from '../src/services/doubao-transcript.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals, DoubaoExportRecovery, DoubaoExportUnsupportedError, exportDoubaoSession } from '../src/services/doubao-export-recovery.js';
+import { legacyDoubaoReply, legacyReplySnapshot } from '../src/services/doubao-legacy-reply.js';
 import { DoubaoQueryHistory, parseDoubaoExportFile } from '../src/services/doubao-export-json.js';
 import { writeFakeDoubaoTui } from './helpers/fake-doubao-tui.js';
 import { doubaoBridgeSpec, doubaoContentWithCaptureId } from '../src/adapters/cli/doubao.js';
@@ -282,6 +283,32 @@ describe('Doubao export recovery authority', () => {
     await r.eligible(); await r.recovery.tick();
     expect(r.readExport).toHaveBeenCalledOnce();
     expect(r.emitted).toEqual([]);
+  });
+
+  it('refuses to recover a request that is not the last assignment section', async () => {
+    const r = legacy([final('OLD'), user('now'), final('NEW'), user('next'), final('NEXT')]);
+    appendFileSync(r.assignment, '## [1970-01-01T00:09:00Z] 需求\nnext\n\n');
+    r.drain();
+    await r.eligible(); await r.recovery.tick();
+    expect(r.readExport).toHaveBeenCalledOnce();
+    expect(r.emitted).toEqual([]);
+  });
+
+  it.each([
+    ['local', (turn: { isLocal?: boolean }) => { turn.isLocal = true; }],
+    ['passed successor', (turn: { passedBySuccessor?: boolean }) => { turn.passedBySuccessor = true; }],
+    ['another transcript path', (turn: { recoveryJsonlPathAtMark?: string }, path: string) => {
+      turn.recoveryJsonlPathAtMark = `${path}.other`;
+    }],
+  ])('never verifies a legacy reply for a %s turn', (_, mutate) => {
+    const r = legacy([final('OLD'), user('now'), final('NEW')]);
+    const turn = r.q.peek()[0] as any;
+    mutate(turn, r.trajectory);
+    const frontier = doubaoExportFrontier(r.trajectory, turn);
+    expect(frontier).toBeDefined();
+    const before = legacyReplySnapshot(r.trajectory, statSync(r.trajectory).size);
+    expect(before).toBeDefined();
+    expect(legacyDoubaoReply(r.trajectory, turn, frontier!, before!)).toBeUndefined();
   });
 
   it.each([
