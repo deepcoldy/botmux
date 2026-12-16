@@ -1888,6 +1888,29 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     }
   });
 
+  it('removes the card note once the same background conclusion is delivered as a standalone carrier', async () => {
+    const { ds, worker, sessionReply } = liveCommentary('antigravity');
+    try {
+      sessionReply.mockResolvedValue('om_sent');
+      const preview = { type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text', progress: true,
+        answer: 'Same substantive conclusion', replyUuid: 'dup-conclusion', backgroundProgress: true };
+      worker.emit('message', preview);
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary)
+        .toEqual(['Same substantive conclusion']));
+      // The transcript's loss-prevention carrier reopens the skipped uuid and
+      // is POSTed as its own card. The card note must then be retired to avoid
+      // showing the identical conclusion twice.
+      worker.emit('message', { ...preview, antigravityPreservedFinal: true });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => {
+        const commentary = buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary ?? [];
+        expect(commentary).not.toContain('Same substantive conclusion');
+      });
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
+
   it('is true for a working, initialized, streaming, native-usage session even with no worker port (ZMX port=0)', () => {
     const ds = workingDs();
     expect(ds.workerPort).toBeNull();
