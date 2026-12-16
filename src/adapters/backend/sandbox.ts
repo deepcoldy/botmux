@@ -1270,6 +1270,7 @@ export function bwrapLarkCliDataDirArgs(dataDir: string | null | undefined): str
 }
 
 const warnedUsernsFallbackPaths = new Set<string>();
+const warnedRoBindFdFallbackPaths = new Set<string>();
 
 export function prepareDirectSandbox(opts: {
   /** Broker credentials live on the host: PID namespace degradation is forbidden. */
@@ -1365,7 +1366,13 @@ export function prepareDirectSandbox(opts: {
   // sandbox launch fail with "Unknown option". Degrade to the ordinary path
   // bind for that one rule; the worker-side lstat/realpath/stat identity check
   // still rejects symlink/non-directory replacements.
-  const useFdPinned = !!opts.pinnedReadOnlyDirectory && bwrapSupportsRoBindFd(bwrap);
+  const pinRequested = !!opts.pinnedReadOnlyDirectory;
+  const roBindFdSupported = bwrapSupportsRoBindFd(bwrap);
+  const useFdPinned = pinRequested && roBindFdSupported;
+  if (pinRequested && !roBindFdSupported && !warnedRoBindFdFallbackPaths.has(bwrap)) {
+    warnedRoBindFdFallbackPaths.add(bwrap);
+    console.error(`[sandbox] ${JSON.stringify(bwrap)} lacks --ro-bind-fd (bwrap < 0.10 or un-backported); TRAE plugin cache falls back to an ordinary read-only bind without the fd-pinned TOCTOU closure`);
+  }
   const pinnedLauncher = useFdPinned
     ? resolveEntrySpawn('sandbox-mount-launcher', dirname(distCliJs()))
     : undefined;
