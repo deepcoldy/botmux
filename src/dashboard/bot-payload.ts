@@ -8,7 +8,7 @@ import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from 
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter } from '../services/reply-footer.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
-import { normalizeUsageDisplay, normalizeCotEnabled, type BotConfig } from '../bot-registry.js';
+import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { normalizeHerdrBackendConfig, type HerdrBackendConfig } from '../adapters/backend/types.js';
@@ -323,6 +323,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     showReplyTiming: j?.showReplyTiming === true,
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
+    costDisplay: normalizeCostDisplay(j ?? {}),
+    costDisplaySupported: j?.costDisplaySupported === true,
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
@@ -527,6 +529,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
   disableStreamingCard: boolean;
+  costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
   replyCardRecap: boolean;
   replyCardRecapDefault: boolean;
@@ -570,6 +573,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): {
     // The privacy controls depend on this master switch, including offline
     // rows. Match the loader's migration of the retired final-only mode.
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
+    costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
+      ? undefined
+      : normalizeCostDisplay(rawEntry ?? {}),
     replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     // Offline rows need the same context-dependent effective/default pair as
     // the live daemon, including a preserved isolated explicit true.
