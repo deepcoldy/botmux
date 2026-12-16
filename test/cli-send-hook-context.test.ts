@@ -162,6 +162,37 @@ describe('cmdSend hook context wiring', () => {
   }, 40_000);
 
   it.each([
+    { turnId: 'om_turn_a', expected: ['ou_requester_a'], footerEnabled: true },
+    { turnId: 'om_turn_b', expected: ['ou_requester_b'], footerEnabled: false },
+    { turnId: 'om_silent', expected: [], footerEnabled: true },
+    { turnId: 'om_unknown', expected: [], footerEnabled: true },
+    { turnId: 'om_bot', expected: [], footerEnabled: true },
+    { turnId: 'om_missing', expected: [], footerEnabled: true },
+  ])('defaults the final group reply to the requester of $turnId', ({ turnId, expected, footerEnabled }) => {
+    const flags = turnId === 'om_silent' ? ['--no-mention'] : [];
+    const result = runCapturedSend(['--response-kind', 'final', ...flags, 'answer'], {
+      scope: footerEnabled ? 'chat' : 'thread', ownerOpenId: 'ou_owner', lastCallerOpenId: 'ou_newer',
+      quoteTargetId: 'om_newer', quoteTargetSenderOpenId: 'ou_newer',
+      turnReplyContexts: {
+        om_turn_a: {
+          requesterOpenId: 'ou_requester_a', requesterIsBot: false,
+          quoteTargetId: 'om_quoted', replyTargetSenderOpenId: 'ou_quoted',
+        },
+        om_turn_b: { requesterOpenId: 'ou_requester_b', requesterIsBot: false },
+        om_silent: { requesterOpenId: 'ou_silent', requesterIsBot: false },
+        om_unknown: { requesterOpenId: 'ou_unknown' },
+        om_bot: { requesterOpenId: 'ou_bot', requesterIsBot: true },
+      },
+    }, turnId, { replyFooterEnabled: footerEnabled });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    const card = result.requests[0].body.content as string;
+    expect([...card.matchAll(/<at id=(ou_\w+)><\/at>/g)].map(match => match[1])).toEqual(expected);
+    if (!footerEnabled) expect(card).not.toContain('botmux_reply_footer');
+  }, 40_000);
+
+  it.each([
     { name: 'default recipient', flags: [], expected: ['ou_requester'] },
     { name: 'mention-back with multiple participants', flags: ['--mention-back'], expected: ['ou_requester'] },
     { name: 'an explicit final', flags: ['--mention-back'], expected: ['ou_requester'], final: true },

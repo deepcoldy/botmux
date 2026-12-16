@@ -119,7 +119,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -16794,11 +16794,20 @@ async function cmdSend(
   }
 
   let mentions: Array<{ open_id: string; name: string }> = [];
-  // @ hard-gate (config.send.requireMentionDecision, default on): force the
-  // model to make an explicit @ decision before sending. --top-level publish
-  // is exempt. The error text adapts to who is being replied to (人 / bot).
+  // A final in its own group conversation can resolve the inbound requester
+  // directly, even when a later message has replaced the session quote slot.
+  const defaultGroupFinalMention = effectiveResponseKind === 'final' && s.chatType === 'group'
+    && originSessionId === sid && originTurnId === currentTurnId && isHumanInboundTurnId(currentTurnId)
+    && sendingToOriginSessionChat && !sendTopLevel && !currentTurnCrossChatOrigin
+    && explicitQuote === undefined && explicitReplyTo === undefined
+    && !privateReplyEnabled(s, currentTurnId) && !isOriginDocCommentTurn && !scheduledResultTargets
+    && !vcMeetingManagedSendOrigin && !isSlashSend && !asChoice && !fileOnlyPrimaryRequested
+    && (customCardRequested || !shouldSendAsPureVideo(primaryShape))
+    && !mentionBack && !noMention && mentionArgs.length === 0;
+  const groupFinalRequester = defaultGroupFinalMention && currentTurnId
+    ? pickTurnReplyRequester(s, currentTurnId) : undefined;
   const mentionGate = validateMentionDecision({
-    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention,
+    enabled: config.send.requireMentionDecision && !defaultFollowedThreadMention && !defaultGroupFinalMention,
     sendTopLevel,
     hasMentionArgs: mentionArgs.length > 0,
     mentionBack,
@@ -17949,7 +17958,12 @@ async function cmdSend(
               lastCallerIsBot: frozenTurnDispatch.replyTargetSenderIsBot,
             }
           : s;
-    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread || topicMentions.muteAddressing)
+    const defaultFinalRecipient = groupFinalRequester?.isBot === false && mentions.length === 0
+      && !topicMentions.muteAddressing && !containsLarkAtTag(text) && !containsLarkAtTag(customCardPayload)
+      ? groupFinalRequester.openId : undefined;
+    if (defaultFinalRecipient) mentions.push({ open_id: defaultFinalRecipient, name: '' });
+    const footerAddressing = (sendTopLevel || noMention || replyingToFollowedThread
+      || defaultGroupFinalMention || topicMentions.muteAddressing)
       ? { sendTo: undefined as string | undefined, cc: [] as string[] }
       : buildFooterAddressing(frozenFooterAddressingSource, {
           isOncall: !!oncallEntry,
@@ -17960,13 +17974,12 @@ async function cmdSend(
         });
     let replyRenderSnapshot: ReplyCardRenderSnapshot | undefined;
     const readReplyRenderSnapshot = async () => replyRenderSnapshot ??= await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-    // Hiding the footer must not discard the recipient of an exact cross-chat reply.
-    // The implicit/default recipient additionally needs confirmed-human evidence;
-    // explicit --mention/--mention-back directives keep their existing semantics.
-    const followedThreadMentionsInBody = replyingToFollowedThread && mentions.length > 0
-      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false)
+    // Keep an exact requester's notification visible when recipient footers are hidden.
+    const hasFollowedThreadMentions = replyingToFollowedThread && mentions.length > 0
+      && (!defaultFollowedThreadMention || followedThreadRequester?.isBot === false);
+    const requesterMentionInBody = (hasFollowedThreadMentions || !!defaultFinalRecipient)
       && !resolveReplyFooterPolicy((await readReplyRenderSnapshot()).footerPreferences).recipients;
-    const renderMentionInBody = (openId: string) => followedThreadMentionsInBody || bodyBotOpenIds.has(openId);
+    const renderMentionInBody = (openId: string) => requesterMentionInBody || bodyBotOpenIds.has(openId);
     let customCardUsedIds = new Set<string>();
     if (customCard) {
       if (!noAutoMention) {
@@ -18319,7 +18332,8 @@ async function cmdSend(
       // Peer bots, other recipients and unknown identities need a new message
       // so their notification/automation cannot be swallowed by a PATCH.
       const onlyRequesterMentions = !explicitKnownBotMention && mentions.every(mention =>
-        mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false);
+        mention.open_id === defaultFinalRecipient
+        || (mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
       // A restored record can remain readable (for example via the Linux host
       // relay). Match the daemon's sandbox exclusion instead of reviving it.
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
