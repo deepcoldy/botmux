@@ -333,12 +333,21 @@ function enterReasons(reading: HostReading, t: OverloadThresholds, memoryOverloa
   return reasons;
 }
 
+/** Per-dimension EXIT status; `allOk` is the hysteresis recovery conjunction. */
+interface RecoveryFlags {
+  loadOk: boolean;
+  memOk: boolean;
+  swapOk: boolean;
+  cpuOk: boolean;
+  allOk: boolean;
+}
+
 /**
- * True when EVERY dimension has fallen back under its EXIT threshold — i.e. the
- * host is comfortably healthy again. Requiring all dimensions to clear (with a
- * lower exit bar than the enter bar) is the hysteresis that prevents flapping.
+ * Which dimensions have fallen back under their EXIT threshold. Requiring all
+ * dimensions to clear (with a lower exit bar than the enter bar) is the
+ * hysteresis that prevents flapping.
  */
-function fullyRecovered(reading: HostReading, t: OverloadThresholds): boolean {
+function recoveryFlags(reading: HostReading, t: OverloadThresholds): RecoveryFlags {
   const loadOk = t.cpuCount <= 0 || reading.load15 <= t.cpuCount * t.exitLoadRatio;
   const psi = reading.memoryPsi;
   const stallsCleared = psi !== undefined
@@ -351,7 +360,7 @@ function fullyRecovered(reading: HostReading, t: OverloadThresholds): boolean {
     || reading.cpuPct === undefined
     || t.exitCpuPct === undefined
     || reading.cpuPct <= t.exitCpuPct;
-  return loadOk && memOk && swapOk && cpuOk;
+  return { loadOk, memOk, swapOk, cpuOk, allOk: loadOk && memOk && swapOk && cpuOk };
 }
 
 function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertAction['metrics'] {
@@ -376,7 +385,8 @@ function metricsFor(reading: HostReading, t: OverloadThresholds): OverloadAlertA
  *    entered-alert fired within `minReAlertMs` (then flip state silently and
  *    mark the episode unannounced). A silent episode that stays overloaded past
  *    the window gets one cross-window `entered` renotify.
- *  - overloaded → healthy: only once `fullyRecovered` (all dims under exit bar).
+ *  - overloaded → healthy: only once every dimension clears its exit bar
+ *    (`recoveryFlags().allOk`).
  *    Emit `recovered` only when the episode was announced; a short suppressed
  *    cycle that never crossed the window clears silently (paired edges).
  *  - no change: no action.
@@ -436,26 +446,64 @@ export function evaluateOverload(
     };
   }
 
-  // Currently overloaded: stay until fully recovered.
-  if (!fullyRecovered(reading, thresholds)) {
-    // A suppressed (silent) re-entry whose episode persists past the re-alert
-    // window gets exactly one fresh "entered" alert, so a long episode is never
-    // invisible just because its first enter was rate-limited. The anchor is the
-    // last ANNOUNCED enter (preserved across suppression), matching the window
-    // used on the enter edge. After renotify enterAnnounced flips true, so this
-    // fires at most once per continuous episode.
-    if (prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
-      && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs) {
-      // Reuse the entry-confirmed dimensions. Recomputing from the current
-      // reading would either lose them in the enter/exit hysteresis band (a
-      // label of "资源") or admit an unconfirmed transient memory sample.
-      const reasons = prev.episodeReasons ?? [];
+  // Currently overloaded: stay until every dimension clears its exit bar.
+  const flags = recoveryFlags(reading, thresholds);
+  if (!flags.allOk) {
+    const windowDue = prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
+      && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs;
+    const savedReasons = prev.episodeReasons ?? [];
+
+    // Which blockers are already confirmed for THIS episode? load/swap/cpu need
+    // no PSI two-sample gate; PSI memory counts only once it was confirmed at
+    // entry (present in episodeReasons). An unconfirmed new memory sample must
+    // not by itself sustain the episode or trigger a renotify.
+    const immediateBlocking = !flags.loadOk || !flags.swapOk || !flags.cpuOk
+      || (reading.memoryPsi === undefined && !flags.memOk);
+    const savedBlocking = savedReasons.some((reason) => {
+      if (reason === 'load') return !flags.loadOk;
+      if (reason === 'memory') return !flags.memOk;
+      if (reason === 'swap') return !flags.swapOk;
+      return !flags.cpuOk;
+    });
+    const confirmedActive = immediateBlocking || savedBlocking;
+
+    // A suppressed (silent) re-entry whose CONFIRMED episode persists past the
+    // re-alert window gets exactly one fresh "entered" alert. The anchor is the
+    // last ANNOUNCED enter (preserved across suppression). After renotify
+    // enterAnnounced flips true, so this fires at most once per episode.
+    if (windowDue && confirmedActive) {
+      const reasons = savedReasons;
       const nextState: OverloadState = { ...prev, enterAnnounced: true, lastEnteredAlertAt: now };
       return {
         nextState,
         action: { kind: 'entered', reasons, reading, metrics: metricsFor(reading, thresholds) },
       };
     }
+
+    // The silent episode's confirmed dimensions have all cleared, while a NEW
+    // PSI-gated memory dimension blocks on its first high-pressure sample. Close
+    // the old episode WITHOUT an action (so this tick matches the low-PSI
+    // control) and arm memory confirmation: the next consecutive high sample
+    // enters through the normal two-sample path. The first tick must not set
+    // enterAnnounced, otherwise it would invalidate that confirmation.
+    const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
+    if (prev.enterAnnounced === false
+      && reading.memoryPsi !== undefined
+      && !flags.memOk
+      && !savedReasons.includes('memory')
+      && flags.loadOk && flags.swapOk && flags.cpuOk
+      && memoryHigh && psiPressureHigh(reading)) {
+      return {
+        nextState: {
+          overloaded: false,
+          lastEnteredAlertAt: prev.lastEnteredAlertAt,
+          memoryPressurePending: true,
+          pendingEnterMemFrac: thresholds.enterMemUsedFrac,
+          hadMemoryPsi: true,
+        },
+      };
+    }
+
     return { nextState: prev };
   }
   // An enter that was rate-suppressed never notified the owner; pairing the

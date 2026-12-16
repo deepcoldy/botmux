@@ -216,31 +216,62 @@ describe('evaluateOverload — min re-alert window', () => {
     expect(renotify?.reasons).toEqual(['load']);
   });
 
-  it('renotify does not admit an unconfirmed transient memory dimension', () => {
-    // The episode was load-confirmed and suppressed. At the window tick a single
-    // high-PSI memory sample appears (no two-sample memory confirmation). The
-    // renotify labels the saved load reason, not a freshly-injected memory one.
+  // Build the shared silent load episode used by the action-level contrast:
+  // announced load episode at min0/1, suppressed load re-entry at min5, then
+  // load sits in the hysteresis band (12, exit 10 / enter 15) with low PSI
+  // through min14. Returns a stepper bound to a fresh state.
+  function silentLoadEpisode() {
     const t = thresholds({ minReAlertMs: 15 * 60_000 });
-    const memPressure = healthy({
-      load15: 5,
-      memFreeBytes: 1 * GB,
-      memAvailableBytes: 1 * GB,
-      memoryPsi: { someAvg60: 7, fullAvg60: 1.5 },
-    });
     let state = INITIAL_OVERLOAD_STATE;
-    const step = (reading: HostReading, min: number) => {
+    const step = (min: number, reading: HostReading) => {
       const r = evaluateOverload(state, reading, t, 1_000 + min * 60_000);
       state = r.nextState;
-      return r.action;
+      return { action: r.action, state: r.nextState };
     };
-    step(healthy({ load15: 20 }), 0);
-    step(healthy({ load15: 5 }), 1); // recovered
-    step(healthy({ load15: 20 }), 4);
-    step(healthy({ load15: 20 }), 5); // suppressed load re-enter
-    for (let min = 6; min < 15; min += 1) step(memPressure, min);
-    const renotify = step(memPressure, 15);
-    expect(renotify?.kind).toBe('entered');
-    expect(renotify?.reasons).toEqual(['load']);
+    const mem = (load15: number, some: number, full: number): HostReading => healthy({
+      load15,
+      memFreeBytes: 1 * GB,
+      memAvailableBytes: 1 * GB,
+      memoryPsi: { someAvg60: some, fullAvg60: full },
+    });
+    step(0, healthy({ load15: 20 }));
+    step(1, healthy({ load15: 5 }));
+    step(5, healthy({ load15: 20 })); // suppressed re-entry
+    for (let min = 6; min <= 14; min += 1) step(min, mem(12, 1, 0.25));
+    return { step, mem };
+  }
+
+  it('single unconfirmed high-PSI memory tick at the boundary matches the low-PSI control', () => {
+    // Acceptance: the confirmed load reason has cleared (load at exit=10) and
+    // only a FIRST high-PSI memory sample blocks recovery. That tick must not
+    // emit an entered/recovered pair any more than the low-PSI control does; it
+    // closes the old silent episode and arms memory confirmation instead.
+    const high = silentLoadEpisode();
+    const highEdge = high.step(15, high.mem(10, 7, 1.5));
+    expect(highEdge.action).toBeUndefined();
+    expect(highEdge.state.overloaded).toBe(false);
+    expect(highEdge.state.memoryPressurePending).toBe(true);
+    expect(highEdge.state.enterAnnounced).toBeUndefined();
+    // The next low-PSI tick must not produce a recovered action either.
+    const afterLow = high.step(16, high.mem(10, 1, 0.25));
+    expect(afterLow.action).toBeUndefined();
+
+    const low = silentLoadEpisode();
+    const lowEdge = low.step(15, low.mem(10, 1, 0.25));
+    expect(lowEdge.action).toBeUndefined(); // silent recovery
+    expect(lowEdge.state.overloaded).toBe(false);
+  });
+
+  it('confirms a new memory dimension only on the second consecutive high-PSI sample', () => {
+    // The first high tick arms pending (no announcement); the second consecutive
+    // high tick enters memory through the normal two-sample path and notifies.
+    const ep = silentLoadEpisode();
+    const first = ep.step(15, ep.mem(10, 7, 1.5));
+    expect(first.action).toBeUndefined();
+    expect(first.state.memoryPressurePending).toBe(true);
+    const second = ep.step(16, ep.mem(10, 7, 1.5));
+    expect(second.action?.kind).toBe('entered');
+    expect(second.action?.reasons).toEqual(['memory']);
   });
 
   it('does not renotify a short suppressed episode that recovers inside the window', () => {
