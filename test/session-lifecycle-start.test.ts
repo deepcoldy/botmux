@@ -8,6 +8,7 @@ import { uploadFile } from '../src/im/lark/client.js';
 import * as replyFile from '../src/im/lark/reply-file.js';
 import type { ChildProcess } from 'node:child_process';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bindMessageListenerExecution } from '../src/services/message-listener-identity.js';
 import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js';
 import { WorkerOwnerDiagnostics } from '../src/core/worker-owner-diagnostic.js';
 import { acceptSessionGroupTitle } from '../src/services/session-group-title.js';
@@ -360,7 +361,7 @@ import { spawnTsEval } from './helpers/ts-runner.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
-import { getBot } from '../src/bot-registry.js';
+import { getBot, getOwnerOpenId } from '../src/bot-registry.js';
 import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
@@ -14041,14 +14042,22 @@ describe('Codex capacity recovery', () => {
 describe('Codex transient (gateway 5xx / connection) recovery', () => {
   /** One live bot object, so a `/botconfig` flip mid-test is visible to the
    *  already-attached coordinator exactly as in production. */
-  async function boot(botOverrides: Record<string, unknown> = {}) {
+  async function boot(botOverrides: Record<string, unknown> = {}, listener: boolean | 'no-sender' = false, prepareRawInputTurn?: () => Promise<void>) {
     const bot = defaultBot({ codexTransientRecovery: true, ...botOverrides });
     vi.mocked(getBot).mockImplementation(() => bot);
     vi.useFakeTimers();
     const sessionReply = vi.fn(async () => 'om_card');
-    initWorkerPool({ sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
+    initWorkerPool({ prepareRawInputTurn, sessionReply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
-    forkWorker(ds, 'original task', 'om_gateway');
+    if (listener) {
+      ds.session.larkAppId = ds.larkAppId;
+      bot.config.globalMessageListener = { enabled: true, prompt: 'observe' };
+      ds.session.messageListenerExecution = bindMessageListenerExecution('om_gateway', bot.config.globalMessageListener);
+    }
+    forkWorker(ds, listener === true ? { content: 'original task', trustedCaller: {
+      observedByListener: true, senderType: 'bot', requestUserOpenId: 'ou_source',
+      requestLarkAppId: ds.larkAppId,
+    } } : 'original task', 'om_gateway');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_gateway' });
@@ -14103,6 +14112,70 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
       expect(ds.agentAttention?.reason).not.toMatch(/切换模型|change models/);
     },
   );
+
+  const listenerOnly = { codexTransientRecovery: undefined, codexListenerTransientRecovery: true };
+  it('preserves the observed bot and exact message on a listener continuation, with no success alert', async () => {
+    const { ds, worker, sessionReply } = await boot(listenerOnly, true);
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(15_000);
+    const [next] = continuations(worker);
+    expect(next?.trustedCaller).toEqual({ observedByListener: true, requestUserOpenId: 'ou_source',
+      senderType: 'bot', requestLarkAppId: ds.larkAppId, listenerSourceMessageId: 'om_gateway' });
+    expect(ds.session.messageListenerExecutions?.[next.turnId]?.turnId).toBe(next.turnId);
+    accept(worker, next.turnId);
+    worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: next.turnId, status: 'completed' });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(continuations(worker)).toHaveLength(1);
+  });
+  it.each([
+    ['listener-replaced', 'codex_upstream_error'],
+    ['codexListenerTransientRecovery', 'codex_upstream_error'],
+    ['codexCapacityRecovery', 'codex_capacity_exceeded'],
+  ])('checks %s again after asynchronous preparation', async (key, code) => {
+    let release!: () => void;
+    const { bot, ds, worker, sessionReply } = await boot({ ...listenerOnly, codexCapacityRecovery: true },
+      true, () => new Promise<void>(resolve => { release = resolve; }));
+    fail(ds, worker, 'om_gateway', code);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('dispatching');
+    if (key === 'listener-replaced') bot.config.globalMessageListener.prompt = 'replaced';
+    else bot.config[key] = false;
+    release();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+
+  it('only alerts once after all five listener attempts', async () => {
+    const { ds, worker, sessionReply } = await boot(listenerOnly, true);
+    vi.mocked(getOwnerOpenId).mockReturnValueOnce('ou_admin');
+    await failUntilExhausted(ds, worker, 'codex_upstream_error');
+    expect(continuations(worker)).toHaveLength(5);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(vi.mocked(buildRecoveryFailedCard)).toHaveBeenLastCalledWith(expect.objectContaining({ mentionOpenId: 'ou_admin' }));
+  });
+  it.each(['disabled', 'revision', 'group', 'app', 'missing'])('rejects stale listener binding %s', async variant => {
+    // Even a broad opt-in must not replay a listener whose sender was lost.
+    const { bot, ds, worker, sessionReply } = await boot(variant === 'missing' ? {} : listenerOnly,
+      variant === 'missing' ? 'no-sender' : true);
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(1);
+    if (variant === 'disabled') bot.config.globalMessageListener.enabled = false;
+    if (variant === 'revision') bot.config.globalMessageListener.prompt = 'edited';
+    if (variant === 'group') bot.config.messageListenerGroupRevisions = { [ds.chatId]: 'edited' };
+    if (variant === 'app') ds.session.larkAppId = 'other';
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
+  it('does not take over ordinary messages in listener-only mode', async () => {
+    const { ds, worker, sessionReply } = await boot(listenerOnly);
+    fail(ds, worker);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+  });
 
   it('waits longer between later attempts', async () => {
     const { ds, worker } = await boot();

@@ -1008,6 +1008,19 @@ describe('Codex cancellation fences', () => {
     return { session, timers, enqueue };
   }
 
+  it('fences an old preparation after disposal without erasing the durable dispatch', async () => {
+    let release!: () => void;
+    const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });
+    timers.at(-1)!.run();
+    const snapshot = structuredClone(session.ordinaryTurnRecovery);
+    expect(snapshot.status).toBe('dispatching');
+    disposeOrdinaryTurnRecovery(session);
+    release();
+    await Promise.resolve();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(session.ordinaryTurnRecovery).toEqual(snapshot);
+  });
+
   it('stops dispatching before asynchronous preparation can enqueue', async () => {
     let release!: () => void;
     const { session, timers, enqueue } = fixture({ prepare: () => new Promise<void>(r => { release = r; }) });

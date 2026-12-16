@@ -76,6 +76,8 @@ export interface SessionTokenUsageSnapshot {
 export interface TrustedCaller {
   /** Host-observed listener input; its sender cannot replace a missing task binding. */
   observedByListener?: true;
+  /** Original bot message for a host-verified automatic continuation only. */
+  listenerSourceMessageId?: string;
   requestUserOpenId?: string;
   requestUserUnionId?: string;
   /** Host-verified enterprise email for the exact human sender that opened this

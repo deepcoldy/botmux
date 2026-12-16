@@ -1146,6 +1146,9 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
   }
 
   dispose(): void {
+    // Invalidate pending prepare callbacks without touching the durable
+    // snapshot that a replacement coordinator must reconcile.
+    this.state = undefined;
     this.cancelTimer();
     this.cancelIdleTimer();
   }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexBridgeQueue, CodexMidTurnReplyCollector, STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { shouldSuppressStructuredFallback, structuredFallbackKind, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
-import { CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
+import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 
 import { codexEventsWithStableIds } from '../src/services/codex-rollout-replay.js';
 
@@ -689,6 +689,16 @@ describe('extractLastCodexTurn', () => {
     ]);
     expect(out).toEqual({ userText: 'u1', assistantText: 'a1' });
   });
+});
+
+it('classifies structured native server failures without retrying free text or rejected requests', () => {
+  const error = { codex_error_info: 'internal_server_error', message: 'High demand, please try later.' };
+  expect(codexRolloutFailureCode(error)).toBe(CODEX_UPSTREAM_ERROR_CODE);
+  expect(codexRolloutFailureCode({ codexErrorInfo: 'internalServerError' })).toBe(CODEX_UPSTREAM_ERROR_CODE);
+  expect(codexRolloutFailureCode(error.message)).toBe(CODEX_TASK_FAILED_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: 'Unauthorized' })).toBe(CODEX_AUTH_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: '429 Too Many Requests' })).toBe(CODEX_RATE_LIMIT_ERROR_CODE);
+  expect(codexRolloutFailureCode({ ...error, message: 'invalid_request' })).toBe(CODEX_INVALID_REQUEST_ERROR_CODE);
 });
 
 describe('codexTaskFailureCode (shared Codex-family failure classifier)', () => {

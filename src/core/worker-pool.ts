@@ -283,6 +283,11 @@ import {
 import { buildTurnTerminalFooterPatch, buildStreamingCard, buildPrivateSnapshotCard, buildSessionCard, buildTuiPromptResolvedCard, buildTuiPromptFailedCard, buildStuckPageCard, buildStuckKeyResultCard, buildInputNotSubmittedCard, buildRelayedFrozenCard, buildTurnFailedCard, buildRecoveryFailedCard, buildTurnTerminalReceiptCard, getCliDisplayName, type IdleCardLabel, type StreamCardLabel, type TurnTerminalReceiptKind } from '../im/lark/card-builder.js';
 import { buildClosedSessionCard, buildClosedSessionCardAsync, cachedClosedCardTtadkDefaultModelFlag } from './closed-session-card.js';
 import { cardMessageTitle, staleWorkingCardIds, streamingCardTitleClaimsWork } from './restored-card-status.js';
+import { resolveEffectiveMessageListener } from '../services/message-listener.js';
+import {
+  messageListenerExecutionForTurn, messageListenerExecutionRevision,
+  rememberMessageListenerExecution, retargetMessageListenerExecution,
+} from '../services/message-listener-identity.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
 import { ATOMCODE_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
@@ -4524,6 +4529,43 @@ function supportsBotmuxLarkNativeSessionTitle(cliId: CliId): boolean {
  *  (StopFailure settles within ~5s of the idle prompt). */
 const ORDINARY_RECOVERY_LOST_CONTINUATION_GRACE_MS = 60_000;
 
+// Attach the coordinator before admission, but grant retry codes only to
+// the exact admitted input. A later human in the same chat never inherits it.
+function listenerRecoveryEnabled(ds: DaemonSession, cfg = getBot(ds.larkAppId).config): boolean {
+  return cfg.codexListenerTransientRecovery === true && sessionCliId(ds, cfg) === 'codex';
+}
+
+function codexTurnSwitches(ds: DaemonSession) {
+  const cfg = getBot(ds.larkAppId).config;
+  if (!listenerRecoveryEnabled(ds, cfg)) return cfg;
+  const state = ds.session.ordinaryTurnRecovery;
+  const caller = state?.retryInputs?.[state.logicalTurnId]?.trustedCaller;
+  return { codexCapacityRecovery: cfg.codexCapacityRecovery,
+    codexTransientRecovery: cfg.codexTransientRecovery === true
+      || (caller?.observedByListener === true && caller.senderType === 'bot') };
+}
+
+function listenerContinuation(ds: DaemonSession, id: string) {
+  const original = ds.session.ordinaryTurnRecovery?.retryInputs?.[id]?.trustedCaller;
+  const execution = messageListenerExecutionForTurn(ds.session, id);
+  if (!execution && !original?.observedByListener) return undefined;
+  const bot = getBot(ds.larkAppId);
+  const listener = resolveEffectiveMessageListener(bot, ds.chatId);
+  if (!execution || execution.turnId !== id || !/^om_[A-Za-z0-9_-]+$/.test(id)
+    || !listener?.enabled || execution.revision !== messageListenerExecutionRevision(listener)
+    || execution.groupRevision !== bot.config.messageListenerGroupRevisions?.[ds.chatId]
+    || ds.session.larkAppId !== ds.larkAppId || ds.session.chatId !== ds.chatId
+    || original?.observedByListener !== true || original.senderType !== 'bot'
+    || original.requestLarkAppId !== ds.larkAppId || !original.requestUserOpenId
+    || original.source || original.taskContinuation || original.taskId) return false;
+  // Reconstruct the sender only. Never copy delegated grants or an owner.
+  return { execution, caller: {
+    observedByListener: true as const, senderType: 'bot' as const,
+    requestUserOpenId: original.requestUserOpenId, requestLarkAppId: ds.larkAppId,
+    listenerSourceMessageId: id,
+  } };
+}
+
 function ordinaryTurnRecoveryEligible(
   ds: DaemonSession,
   botCfg = getBot(ds.larkAppId).config,
@@ -4531,7 +4573,7 @@ function ordinaryTurnRecoveryEligible(
   const cliId = sessionCliId(ds, botCfg);
   // Claude's turns are always tracked; whether a failure is continued is the
   // separate, opt-in `providerRecovery` switch (read live by the coordinator).
-  return (cliId === 'claude-code' || (codexCapacityRecoveryCli(cliId) && codexRecoveryEnabled(botCfg) && !ds.adoptedFrom && !ds.session.adoptedFrom))
+  return (cliId === 'claude-code' || (codexCapacityRecoveryCli(cliId) && (codexRecoveryEnabled(botCfg) || listenerRecoveryEnabled(ds, botCfg)) && !ds.adoptedFrom && !ds.session.adoptedFrom))
     && ds.session.status === 'active'
     && !isSharedAdoptSession(ds)
     && !ds.session.vcMeetingReceiver
@@ -5264,7 +5306,7 @@ function disposeIneligibleOrdinaryTurnRecovery(
 ): void {
   try {
     const current = ds.session.ordinaryTurnRecovery;
-    if (codexCapacityRecoveryCli(sessionCliId(ds, botCfg)) && !codexRecoveryEnabled(botCfg)
+    if (codexCapacityRecoveryCli(sessionCliId(ds, botCfg)) && !codexRecoveryEnabled(botCfg) && !listenerRecoveryEnabled(ds, botCfg)
       && ordinaryTurnRecoveryEligible(ds, { ...botCfg, codexCapacityRecovery: true })
       && ordinaryTurnRecoveryStillOwnsSession(ds)
       && current && (['backoff', 'dispatching'].includes(current.status)
@@ -5298,8 +5340,8 @@ function disposeIneligibleOrdinaryTurnRecovery(
  * as before the transient switch existed. */
 function codexSessionOwnedErrorCodes(ds: DaemonSession): readonly string[] {
   const owned = ds.codexRecoveryOwnedCodes
-    ??= new Set(codexRecoverableErrorCodes(getBot(ds.larkAppId).config));
-  return owned.size > 0 ? [...owned] : [CODEX_CAPACITY_ERROR_CODE];
+    ??= new Set(codexRecoverableErrorCodes(codexTurnSwitches(ds)));
+  return owned.size > 0 || listenerRecoveryEnabled(ds) ? [...owned] : [CODEX_CAPACITY_ERROR_CODE];
 }
 
 /** Attach the crash-safe timer owner for one eligible ordinary Claude/Lark
@@ -5353,13 +5395,13 @@ export function ensureOrdinaryTurnRecoveryAttached(
       // Both Codex switches apply immediately (`/botconfig`), and attach is
       // idempotent: read the live bot config at every decision.
       recoverableErrorCodes: () => codexSessionOwnedErrorCodes(ds),
-      backoffMs: () => codexRecoveryBackoffMs(getBot(ds.larkAppId).config),
+      backoffMs: () => codexRecoveryBackoffMs(codexTurnSwitches(ds)),
       // An owned failure whose own switch is now off (the other still on) is
       // not continued and settles with one notice, at once or when its wait
       // comes due. All-off keeps the existing opt-out (dispose) path.
       continuationsEnabled: errorCode => {
-        const live = getBot(ds.larkAppId).config;
-        return errorCode === undefined || !codexRecoveryEnabled(live)
+        const live = codexTurnSwitches(ds);
+        return errorCode === undefined || (!codexRecoveryEnabled(getBot(ds.larkAppId).config) && !listenerRecoveryEnabled(ds))
           || codexRecoverableErrorCodes(live).includes(errorCode);
       },
       supersedeOnUserInput: true,
@@ -5417,8 +5459,14 @@ export function ensureOrdinaryTurnRecoveryAttached(
     },
     mintContinuationTurnId: logicalTurnId => mintScheduledContinuationTurnId(logicalTurnId),
     prepare: dispatch => {
-      if (isCodexAppCliId(sessionCliId(ds, botCfg)) && !parseScheduledTurnId(dispatch.logicalTurnId)) {
-        if (!codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId)) {
+      const cli = sessionCliId(ds, botCfg);
+      const scheduled = parseScheduledTurnId(dispatch.logicalTurnId);
+      const binding = !scheduled && cli === 'codex' ? listenerContinuation(ds, dispatch.logicalTurnId) : undefined;
+      if (binding === false) throw new Error('listener_recovery_unverified');
+      if (binding || (!scheduled && isCodexAppCliId(cli))) {
+        if (binding) {
+          rememberMessageListenerExecution(ds.session, retargetMessageListenerExecution(dispatch.turnId, binding.execution));
+        } else if (!codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId)) {
           throw new Error('recovery_original_human_unverified');
         }
         // Identity preparation reads exact per-turn reply provenance. Copy it
@@ -5432,7 +5480,7 @@ export function ensureOrdinaryTurnRecoveryAttached(
         sessionStore.updateSession(ds.session);
         return callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId);
       }
-      return parseScheduledTurnId(dispatch.logicalTurnId)
+      return scheduled
         ? callbacks?.prepareRawInputTurn?.(ds, dispatch.turnId) : undefined;
     },
     enqueue: (dispatch: OrdinaryTurnRecoveryDispatch) => {
@@ -5444,9 +5492,20 @@ export function ensureOrdinaryTurnRecoveryAttached(
       // inherited reply context alone.
       const scheduledTaskId = parseScheduledTurnId(dispatch.logicalTurnId);
       const appRecovery = isCodexAppCliId(sessionCliId(ds, botCfg));
+      const binding = !scheduledTaskId && sessionCliId(ds, botCfg) === 'codex'
+        ? listenerContinuation(ds, dispatch.logicalTurnId) : undefined;
+      if (binding === false) return false;
+      // Preparation can await credential publication. Recheck this exact
+      // error after it returns: another enabled switch cannot authorize it.
+      if (binding || (!appRecovery && !scheduledTaskId && sessionCliId(ds, botCfg) === 'codex'
+        && messageListenerExecutionForTurn(ds.session, dispatch.turnId))) {
+        const current = ds.session.ordinaryTurnRecovery;
+        if (!binding || current?.status !== 'dispatching' || current.currentTurnId !== dispatch.turnId
+          || !codexRecoverableErrorCodes(codexTurnSwitches(ds)).includes(current.lastErrorCode ?? '')) return false;
+      }
       const trustedCaller = scheduledTaskId
         ? scheduledContinuationTrustedCaller(ds, scheduledTaskId)
-        : appRecovery ? codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId) : undefined;
+        : appRecovery ? codexAppRecoveryCaller(ds.session, ds.larkAppId, dispatch.logicalTurnId) : binding?.caller;
       if (appRecovery && !trustedCaller) return false;
       // Silence comes from the frozen per-turn attribute in the persisted
       // state, not from the runtime registry (which a daemon restart empties).
@@ -24677,7 +24736,7 @@ function recordAdmittedOrdinaryUserTurn(
           && state.currentTurnId === turnId;
         // A new logical turn owns exactly the Codex codes enabled now.
         if (recoveryBookkeepingSucceeded && codexCapacityRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))) {
-          ds.codexRecoveryOwnedCodes = new Set(codexRecoverableErrorCodes(getBot(ds.larkAppId).config));
+          ds.codexRecoveryOwnedCodes = new Set(codexRecoverableErrorCodes(codexTurnSwitches(ds)));
         }
         if (supersededWait && recoveryBookkeepingSucceeded) {
           try {

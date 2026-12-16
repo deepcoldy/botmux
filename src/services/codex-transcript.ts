@@ -916,7 +916,15 @@ export function codexRolloutFailureCode(error: unknown): string {
   }
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
-  return codexTaskFailureCode(error);
+  const classified = codexTaskFailureCode(error);
+  // A native terminal may omit the HTTP status. Do not infer overload from
+  // free text or let the generic internal code override a specific rejection.
+  if (classified === CODEX_TASK_FAILED_ERROR_CODE && leaf && typeof leaf === 'object') {
+    const record = leaf as Record<string, unknown>;
+    const info = record.codex_error_info ?? record.codexErrorInfo;
+    if (info === 'internal_server_error' || info === 'internalServerError') return CODEX_UPSTREAM_ERROR_CODE;
+  }
+  return classified;
 }
 
 function isCodexUsageLimitError(error: unknown): boolean {

@@ -62,7 +62,7 @@ describe('capacity recovery adversarial interleavings', () => {
     h.botCfg.codexCapacityRecovery = false;
     h.persist.mockImplementation(() => { throw new Error('disk unavailable'); });
     const dispose = loadWorkerPoolFunction<any>('disposeIneligibleOrdinaryTurnRecovery', {
-      codexCapacityRecoveryCli, codexRecoveryEnabled, sessionCliId: () => 'codex-app',
+      codexCapacityRecoveryCli, codexRecoveryEnabled, listenerRecoveryEnabled: h.scope.listenerRecoveryEnabled, sessionCliId: () => 'codex-app',
       ordinaryTurnRecoveryEligible: () => true, ordinaryTurnRecoveryStillOwnsSession: () => true,
       cancelOrdinaryRecoveryForUserInput: recovery.cancelOrdinaryTurnRecoveryForUserInput,
       disposeOrdinaryTurnRecovery: recovery.disposeOrdinaryTurnRecovery,
