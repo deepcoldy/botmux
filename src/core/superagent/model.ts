@@ -45,6 +45,8 @@ export const SUPERAGENT_LIMITS = {
   maxStickyWindowMs: 86_400_000,
   maxTitleChars: 120,
   maxSummaryChars: 500,
+  /** 回传卡片正文上限：保留 Markdown 结构，仅在超长时于安全边界截断。 */
+  maxRelayContentChars: 20_000,
   maxReasonChars: 600,
   /** 入站认领只覆盖“交接给 Worker/Router”这一小段；启动时上一轮租约立即到期。 */
   routingEventLeaseMs: 120_000,
@@ -643,4 +645,191 @@ export function truncateField(text: string | undefined, max: number): string {
   const clean = (text ?? '').replace(/\s+/g, ' ').trim();
   if (clean.length <= max) return clean;
   return `${clean.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** 去掉首尾空行与行尾空白，保留段落、缩进和代码块结构。 */
+function trimOuterBlankLines(text: string): string {
+  return text
+    .replace(/^(?:[ \t]*\n)+/, '')
+    .replace(/[ \t]*\n+$/, '')
+    .replace(/[ \t]+$/, '');
+}
+
+/** 归一化卡片 Markdown：统一 LF，去掉首尾空行/行尾空白，但保留段落、缩进和代码块。 */
+export function normalizeCardMarkdown(text: string | undefined): string {
+  return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
+}
+
+const MARKDOWN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+interface MarkdownFenceState {
+  char: string;
+  length: number;
+}
+
+function updateMarkdownFence(line: string, open: MarkdownFenceState | undefined): MarkdownFenceState | undefined {
+  const match = MARKDOWN_FENCE_RE.exec(line);
+  if (!match) return open;
+  const marker = match[1]!;
+  const rest = match[2] ?? '';
+  if (!open) return { char: marker[0]!, length: marker.length };
+  if (marker[0] === open.char && marker.length >= open.length && rest.trim() === '') return undefined;
+  return open;
+}
+
+function openFenceAtEnd(text: string): MarkdownFenceState | undefined {
+  let fence: MarkdownFenceState | undefined;
+  for (const line of text.split('\n')) fence = updateMarkdownFence(line, fence);
+  return fence;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** 修复截断点留下的未闭合 Markdown 标记（代码块 / 行内代码 / 加粗 / 链接），避免标记裸露。 */
+function repairOpenMarkdown(head: string): string {
+  let current = head;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const openFence = openFenceAtEnd(current);
+    if (openFence) {
+      return `${current.replace(/[ \t]+$/, '')}\n${openFence.char.repeat(openFence.length)}`;
+    }
+
+    let inlineCodeMarker: string | undefined;
+    let boldOpen = false;
+    const linkStarts: number[] = [];
+    let fence: MarkdownFenceState | undefined;
+    let i = 0;
+    let atLineStart = true;
+    while (i < current.length) {
+      if (atLineStart) {
+        const nl = current.indexOf('\n', i);
+        const line = current.slice(i, nl === -1 ? current.length : nl);
+        const match = MARKDOWN_FENCE_RE.exec(line);
+        if (!fence && match) {
+          fence = { char: match[1]![0]!, length: match[1]!.length };
+          i = nl === -1 ? current.length : nl + 1;
+          atLineStart = true;
+          continue;
+        }
+        if (fence && match && match[1]![0] === fence.char && match[1]!.length >= fence.length && (match[2] ?? '').trim() === '') {
+          fence = undefined;
+          i = nl === -1 ? current.length : nl + 1;
+          atLineStart = true;
+          continue;
+        }
+        atLineStart = false;
+      }
+      if (fence) {
+        const nl = current.indexOf('\n', i);
+        i = nl === -1 ? current.length : nl + 1;
+        atLineStart = true;
+        continue;
+      }
+      const ch = current[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        i += 1;
+        atLineStart = true;
+        continue;
+      }
+      if (ch === '`') {
+        let run = 1;
+        while (current[i + run] === '`') run += 1;
+        const marker = '`'.repeat(run);
+        if (!inlineCodeMarker) inlineCodeMarker = marker;
+        else if (inlineCodeMarker === marker) inlineCodeMarker = undefined;
+        i += run;
+        continue;
+      }
+      if (!inlineCodeMarker) {
+        if (ch === '*') {
+          let run = 1;
+          while (current[i + run] === '*') run += 1;
+          if (run >= 2) boldOpen = !boldOpen;
+          i += run;
+          continue;
+        }
+        if (ch === '[') {
+          linkStarts.push(i);
+          i += 1;
+          continue;
+        }
+        if (ch === ']') {
+          const start = linkStarts.pop();
+          if (current[i + 1] === '(') {
+            const closeParen = current.indexOf(')', i + 2);
+            if (closeParen !== -1) {
+              i = closeParen + 1;
+              continue;
+            }
+            // 链接目标被截断：保留未闭合的 '[' 作为回退位置
+            if (start !== undefined) linkStarts.push(start);
+            i += 1;
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+      }
+      i += 1;
+    }
+
+    if (linkStarts.length > 0) {
+      current = current.slice(0, linkStarts[0]).replace(/[ \t]+$/, '');
+      continue;
+    }
+    let closing = '';
+    if (inlineCodeMarker) closing += inlineCodeMarker;
+    if (boldOpen) closing += '**';
+    return `${current.replace(/[ \t]+$/, '')}${closing}`;
+  }
+  return current.replace(/[ \t]+$/, '');
+}
+
+/**
+ * 卡片 Markdown 截断：保留换行、段落、列表层级、缩进和代码块；超长时优先在段落/换行边界截断，
+ * 并补齐未闭合的代码块或行内标记，避免出现半截语法或标记裸露。
+ */
+export function truncateMarkdown(text: string | undefined, max: number): string {
+  const normalized = normalizeCardMarkdown(text);
+  if (max <= 0) return '';
+  if (normalized.length <= max) return normalized;
+
+  const suffix = '\n\n…';
+  const reserve = suffix.length + 16;
+  const budget = Math.max(0, max - reserve);
+  if (budget === 0) return normalized.slice(0, max);
+
+  let cut = budget;
+  if (cut > 0 && isLowSurrogate(normalized.charCodeAt(cut))) cut -= 1;
+  const minCut = Math.floor(budget * 0.5);
+  const paragraphBreak = normalized.lastIndexOf('\n\n', cut);
+  if (paragraphBreak >= minCut) {
+    cut = paragraphBreak;
+  } else {
+    const lineBreak = normalized.lastIndexOf('\n', cut);
+    if (lineBreak >= minCut) {
+      cut = lineBreak;
+    } else {
+      const space = normalized.lastIndexOf(' ', cut);
+      if (space >= minCut) cut = space;
+    }
+  }
+  if (cut > 0 && isLowSurrogate(normalized.charCodeAt(cut))) cut -= 1;
+
+  let head = repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t]+$/, ''));
+  let result = `${head}${suffix}`;
+  while (result.length > max && head.length > 0) {
+    const overflow = result.length - max;
+    head = head.slice(0, Math.max(0, head.length - overflow));
+    if (head.length > 0 && isLowSurrogate(head.charCodeAt(head.length - 1))) head = head.slice(0, -1);
+    head = repairOpenMarkdown(head.replace(/[ \t\n]+$/, ''));
+    result = `${head}${suffix}`;
+  }
+  return result;
 }

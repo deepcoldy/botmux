@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   isGlobalRouterSurface,
+  normalizeCardMarkdown,
   normalizeSuperAgentConfig,
   normalizeTicketId,
   parseExplicitTicketTag,
+  truncateMarkdown,
 } from '../src/core/superagent/model.js';
 import { formatSuperAgentResult, parseSuperAgentArgs } from '../src/cli/superagent-command.js';
 
@@ -160,5 +162,93 @@ describe('superagent model & config normalization', () => {
       groupName: '支付超时专项群',
       ticket: { ticketId: 'T-9', title: '排查支付超时', workerChatId: 'oc_new_9', workerThreadRoot: 'om_9' },
     })).toContain('新建跟进群：支付超时专项群 (oc_new_9)');
+  });
+});
+
+
+describe('superagent card markdown rendering', () => {
+  it('normalizeCardMarkdown 统一换行但保留段落、缩进和代码块', () => {
+    const source = '\n两份变更：\r\n\r\n**alpha_repo** !12\r\n[https://example.test/a](https://example.test/a)\r\n\r\n- 第一层\r\n  - 第二层\r\n\r\n```ts\r\nconst a = 1;\r\n```\r\n\n';
+    const normalized = normalizeCardMarkdown(source);
+    expect(normalized).toBe('两份变更：\n\n**alpha_repo** !12\n[https://example.test/a](https://example.test/a)\n\n- 第一层\n  - 第二层\n\n```ts\nconst a = 1;\n```');
+    expect(normalized).not.toContain('\r');
+  });
+
+  it('truncateMarkdown 原样保留段落、单换行、空行、列表层级、加粗、链接、行内代码和多行代码块', () => {
+    const rich = [
+      '两份变更：',
+      '',
+      '**alpha_repo** !12',
+      '[https://example.test/alpha](https://example.test/alpha)',
+      '',
+      '**beta_repo** !34',
+      '[https://example.test/beta](https://example.test/beta)',
+      '',
+      '- 第一层',
+      '  - 第二层',
+      '单换行后的行内 `code` 与 **加粗**',
+      '',
+      '```ts',
+      'const a = 1;',
+      'const b = 2;',
+      '```',
+    ].join('\n');
+    expect(truncateMarkdown(rich, 20_000)).toBe(rich);
+  });
+
+  it('truncateMarkdown 对长文本在安全边界截断，闭合代码块且不裸露标记', () => {
+    const longCode = [
+      '## 结果',
+      '',
+      '```ts',
+      ...Array.from({ length: 40 }, (_, i) => `const item_${i} = "${'x'.repeat(12)}";`),
+      '```',
+      '',
+      '结尾段落',
+    ].join('\n');
+    const truncated = truncateMarkdown(longCode, 260);
+    expect(truncated.length).toBeLessThanOrEqual(260);
+    expect(truncated.endsWith('…')).toBe(true);
+    const fences = truncated.match(/^```/gm) ?? [];
+    expect(fences.length % 2).toBe(0);
+    expect(truncated.endsWith('```\n\n…')).toBe(true);
+  });
+
+  it('truncateMarkdown 截断时闭合加粗/行内代码并避免切开链接与代理对', () => {
+    const longBold = `**${'长文本 '.repeat(80)}**`;
+    const boldOut = truncateMarkdown(longBold, 160);
+    expect(boldOut.length).toBeLessThanOrEqual(160);
+    expect((boldOut.match(/\*\*/g) ?? []).length % 2).toBe(0);
+
+    const longInline = `前缀 ${'`' + 'code '.repeat(80) + '`'}`;
+    const inlineOut = truncateMarkdown(longInline, 160);
+    expect(inlineOut.length).toBeLessThanOrEqual(160);
+    expect((inlineOut.match(/`/g) ?? []).length % 2).toBe(0);
+
+    const longLink = `前文 [很长的链接文字 ${'说明 '.repeat(80)}](https://example.test/path) 后文`;
+    const linkOut = truncateMarkdown(longLink, 160);
+    expect(linkOut.length).toBeLessThanOrEqual(160);
+    expect(linkOut).not.toContain('[很长的链接文字');
+    expect((linkOut.match(/\[/g) ?? []).length).toBe((linkOut.match(/\]/g) ?? []).length);
+
+    const emoji = truncateMarkdown('😀'.repeat(200), 120);
+    expect(emoji.length).toBeLessThanOrEqual(120);
+    for (let i = 0; i < emoji.length; i += 1) {
+      const code = emoji.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = emoji.charCodeAt(i + 1);
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+        i += 1;
+      } else {
+        expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+      }
+    }
+  });
+
+  it('truncateMarkdown 不重复转义特殊字符', () => {
+    const special = 'A & B < C > D * E _ F [x] `y` \\ 路径';
+    expect(truncateMarkdown(special, 1000)).toBe(special);
+    expect(truncateMarkdown(special, 1000)).not.toContain('&amp;');
+    expect(truncateMarkdown(special, 1000)).not.toContain('&lt;');
   });
 });

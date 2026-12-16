@@ -16,6 +16,7 @@ import {
   isGlobalRouterSurface,
   isTicketBoundToWorker,
   isTicketReusableStatus,
+  normalizeCardMarkdown,
   parseExplicitTicketTag,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
@@ -512,7 +513,8 @@ export function buildSuperAgentRelayCard(input: {
   /** 旧代际结果只留痕，不得渲染成当前工单的绿色完成卡。 */
   stale?: boolean;
 }): string {
-  const { ticket, status, content, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const { ticket, status, content: rawContent, brand = 'feishu', autoRelay = false, stale = false } = input;
+  const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';
@@ -555,7 +557,8 @@ export function buildSuperAgentRelayMirrorCard(input: {
   globalMessageId: string;
   stale?: boolean;
 }): string {
-  const { ticket, status, content, globalMessageId, stale = false } = input;
+  const { ticket, status, content: rawContent, globalMessageId, stale = false } = input;
+  const content = normalizeCardMarkdown(rawContent);
   const isDone = !stale && (status === 'completed' || ticket.status === 'done');
   const isWarn = !stale && (status === 'blocked' || status === 'failed' || ticket.status === 'waiting');
   const template = isDone ? 'green' : isWarn ? 'orange' : 'blue';

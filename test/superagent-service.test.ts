@@ -3121,4 +3121,115 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       h.service.close();
     }
   });
+
+  it('回传卡片保留 Markdown 段落、换行与富文本：自动同步和显式 relay 都不压成一行', async () => {
+    const h = setupHarness();
+    try {
+      const sample = [
+        '两份变更：',
+        '',
+        '**alpha_repo** !12',
+        '[https://example.test/alpha](https://example.test/alpha)',
+        '',
+        '**beta_repo** !34',
+        '[https://example.test/beta](https://example.test/beta)',
+        '',
+        '- 第一层',
+        '  - 第二层',
+        '行内 `code` 与 **加粗**',
+        '',
+        '```ts',
+        'const a = 1;',
+        'const b = 2;',
+        '```',
+      ].join('\n');
+
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '卡片排版', brief: '保留多行 Markdown' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const turnId = h.localWorkerTurns[0]!.turnId;
+
+      // 自动同步：宿主兜底回传必须保留原始换行与 Markdown 标记
+      const auto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId,
+        outcome: 'delivered',
+        startedAt: 10_000,
+        settledAt: 20_000,
+        finalText: sample,
+      });
+      expect(auto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      const autoCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(autoCard.header.title.content).toContain('自动同步');
+      expect(autoCard.body.elements[0].content).toBe(sample);
+
+      // 显式 relay：主入口卡片与子话题镜像卡同样保留换行与富文本
+      await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_explicit_turn',
+        text: '#T-1 补充汇报', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      const explicitTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      const explicit = await h.service.handleCli(
+        { action: 'relay', ticketId: 'T-1', status: 'completed', message: sample },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId: explicitTurnId },
+      );
+      expect(explicit).toMatchObject({ staleTurn: false });
+      const explicitCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(explicitCard.body.elements[0].content).toBe(sample);
+      const mirrorCard = JSON.parse(h.repliedCards.at(-1)!.cardJson);
+      expect(mirrorCard.body.elements[0].content).toBe(sample);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('较早回合自动同步卡保留换行与 Markdown，不因旧代际降级成一行', async () => {
+    const h = setupHarness();
+    try {
+      const sample = [
+        '**较早回合结论**',
+        '',
+        '- 第一项',
+        '  - 子项',
+        '',
+        '```txt',
+        'line 1',
+        'line 2',
+        '```',
+      ].join('\n');
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '旧回合排版', brief: '验证旧代际卡片' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const oldTurnId = h.localWorkerTurns[0]!.turnId;
+      await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: 'om_newer_turn',
+        text: '#T-1 新回合仍在执行', senderOpenId: 'ou_owner', isSlashCommand: false,
+      });
+      expect(h.localWorkerTurns.at(-1)!.turnId).not.toBe(oldTurnId);
+
+      const staleAuto = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_w_1',
+        chatId: 'oc_worker_pool',
+        rootMessageId: threadRoot,
+        turnId: oldTurnId,
+        outcome: 'delivered',
+        startedAt: 10_000,
+        settledAt: 20_000,
+        finalText: sample,
+      });
+      expect(staleAuto).toEqual({ relayed: true, reason: 'auto_relayed', ticketId: 'T-1' });
+      const staleCard = JSON.parse(h.sentCards.at(-1)!.cardJson);
+      expect(staleCard.header.title.content).toContain('较早回合回传');
+      expect(staleCard.header.template).toBe('blue');
+      expect(staleCard.body.elements[0].content).toBe(sample);
+    } finally {
+      h.service.close();
+    }
+  });
 });

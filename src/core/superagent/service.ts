@@ -26,6 +26,7 @@ import {
   normalizeTicketId,
   parseExplicitTicketTag,
   truncateField,
+  truncateMarkdown,
   type SuperAgentCliRequest,
   type SuperAgentConfig,
   type SuperAgentDiscoverableSession,
@@ -1545,7 +1546,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${req.ticketId ?? '(当前子线程)'}`);
     }
 
-    const content = (req.message ?? req.summary ?? '').trim();
+    const content = truncateMarkdown(req.message ?? req.summary ?? '', SUPERAGENT_LIMITS.maxRelayContentChars);
     if (!content) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
 
     const mappedStatus = mapRelayStatusToTicketStatus(req.status);
@@ -2131,7 +2132,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (input.outcome !== 'delivered' && !input.blocked) {
       return { relayed: false, reason: 'outcome_not_relayable' };
     }
-    const cleanFinalText = (input.finalText ?? '').trim();
+    const rawFinalText = input.finalText ?? '';
+    const cleanFinalText = rawFinalText.trim();
     if (!cleanFinalText || cleanFinalText === 'BOTMUX_NOTHING_TO_SEND') {
       return { relayed: false, reason: 'empty_final_text' };
     }
@@ -2161,7 +2163,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     }
 
     autoRelayInFlight.add(turnKey);
-    const content = truncateField(cleanFinalText, 2400);
+    const content = truncateMarkdown(rawFinalText, SUPERAGENT_LIMITS.maxRelayContentChars);
     const relayReq: SuperAgentCliRequest = {
       action: 'relay',
       ticketId: ticket.ticketId,
