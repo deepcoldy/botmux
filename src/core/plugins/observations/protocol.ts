@@ -87,7 +87,10 @@ function runHasOAuthContext(run: string): boolean {
       idx = lower.indexOf(marker, from);
     }
   }
-  const authorityRe = /https?:\/\/(\[[^\]]+\]|[^/\s?#"')]+)/gi;
+  // Local authorities, with or without an explicit scheme. The leading
+  // boundary (mirroring the legacy scanner) prevents matching the host inside a
+  // larger token such as `notlocalhost` or `evil127.0.0.1`.
+  const authorityRe = /(?:^|[^A-Za-z0-9._-])(?:https?:\/\/)?(\[[^\]]+\]|[A-Za-z0-9][A-Za-z0-9.-]*)(?::\d+)?(?=[/?#]|$)/gi;
   let match: RegExpExecArray | null;
   while ((match = authorityRe.exec(run)) !== null) {
     const authority = match[1]!;

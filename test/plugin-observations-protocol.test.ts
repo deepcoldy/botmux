@@ -539,6 +539,13 @@ describe('plugin observations protocol & host security boundaries', () => {
       // Two relative callbacks joined by a comma in one fragment: the later
       // percent-encoded param must not be skipped by span advancement.
       '/oauth/callback?foo=1,/oauth/callback?%63ode=SECRET',
+      // Scheme-less bare loopback/local authorities (legacy boundary guard).
+      'localhost:9768?code=SECRET',
+      'localhost:9768?state=SECRET',
+      '127.0.0.1:9768?code=SECRET',
+      '127.0.0.1:9768/cb?code=SECRET',
+      '[::1]:9768?access_token=SECRET',
+      'localhost?code=SECRET',
     ]) {
       expect(containsSensitiveCallbackSecret(sensitive)).toBe(true);
       const evt = buildImMessageObservation({
@@ -565,6 +572,9 @@ describe('plugin observations protocol & host security boundaries', () => {
       '/oauth/callback?foo=1',
       '/s/sess1?mode=view',
       '/workbench?page=1',
+      // Scheme-less lookalikes must not be treated as loopback authorities.
+      'notlocalhost:9768?code=X',
+      'evil127.0.0.1:9?code=X',
     ]) {
       expect(containsSensitiveCallbackSecret(benign)).toBe(false);
     }
