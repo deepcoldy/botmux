@@ -799,6 +799,59 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 25_000);
 
+  it('warns once for the first uncertain compact but stays quiet on repeated unattended retries', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-notify-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-notify');
+    // Runner compact timeout (80ms) precedes the fake server's 350ms completion,
+    // so the compact outcome is uncertain and the runner advertises
+    // supportsCompact:false for the rest of this process.
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages, undefined, {
+      BOTMUX_TEST_COMPACT_MS: '80',
+      FAKE_COMPACT_MODE: 'timeout',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+
+      // First unattended compact: the one genuine uncertainty is reported once.
+      child.send({ type: 'raw_input', turnId: 'auto-compact:reg1', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'user_notify' && m.turnId === 'auto-compact:reg1',
+      ));
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:reg1')).toHaveLength(1);
+      expect(messages.filter(m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:reg1')).toHaveLength(1);
+
+      // Let the sticky supportsCompact:false state propagate to the worker.
+      await new Promise(resolve => setTimeout(resolve, 700));
+      messages.length = 0;
+
+      // A later unattended retry is rejected at the capability gate and must not
+      // post a second topic warning (the daemon coordinator re-dispatches on cooldown).
+      child.send({ type: 'raw_input', turnId: 'auto-compact:reg2', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:reg2',
+      ));
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:reg2')).toHaveLength(0);
+
+      // A real user-initiated compact still gets the explicit warning.
+      child.send({ type: 'raw_input', turnId: 'om_manual_compact', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'user_notify' && m.turnId === 'om_manual_compact',
+      ), 20_000);
+      expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'om_manual_compact')).toHaveLength(1);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
   it('steers the public messages and keeps the private attachment in its own reply', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
     tempDirs.add(dir);

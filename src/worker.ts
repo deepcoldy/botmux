@@ -60,6 +60,7 @@ import {
 } from './core/agent-runtime.js';
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
+import { isMaintenanceTurnId } from './core/turn-outcome.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
 import { probeCodexProfileCapability, validateCodexProfile, type CodexProfileCapability } from './services/codex-profiles.js';
@@ -14051,6 +14052,10 @@ function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): 
   if (ok) emitTurnTerminal(pending.turnId, 'completed', undefined, undefined, 'nothing_to_send');
   else {
     emitTurnTerminal(pending.turnId, 'ambiguous', 'compact_unconfirmed');
+    // This is the one genuine uncertainty outcome for this compact attempt.
+    // After it the runner sticks supportsCompact:false, so later unattended
+    // retries are rejected in requestCodexAppCompact and suppressed there to
+    // keep the same warning from repeating every auto-compact cooldown.
     send({ type: 'user_notify', turnId: pending.turnId, message: t('worker.codex_app.compact_unconfirmed') });
   }
 }
@@ -14068,7 +14073,11 @@ function requestCodexAppCompact(input: AppCompactInput): void {
     if (input.queuedActivationToken) acknowledgeQueuedActivationToken(input.queuedActivationToken);
     if (input.followUpTurnId) emitTurnTerminal(input.followUpTurnId, 'failed', 'compact_unavailable');
     emitTurnTerminal(turnId, 'failed', 'compact_unavailable');
-    send({ type: 'user_notify', turnId, message: t('worker.codex_app.compact_unavailable') });
+    // Same maintenance-turn boundary as finishCodexAppCompact: unattended
+    // auto-compact retries must not post a repeated topic warning.
+    if (!isMaintenanceTurnId(turnId)) {
+      send({ type: 'user_notify', turnId, message: t('worker.codex_app.compact_unavailable') });
+    }
     if (isPromptReady && !nativeCompact) send({ type: 'prompt_ready', cliGeneration: cliSpawnGeneration, episode: activeRestartEpisode });
     return;
   }
