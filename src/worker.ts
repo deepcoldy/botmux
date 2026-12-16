@@ -35640,6 +35640,15 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
+  if (kind === 'commentary' && control && isCodexAppCliId(lastInitConfig?.cliId)) {
+    const marker = normalizeCodexAppCotMarker(payload);
+    const entry = marker?.entries[0];
+    if (!marker || marker.entries.length !== 1 || entry?.kind !== 'text') return false;
+    const turn = codexAppTurnDispatchQueue.findByTurnId(marker.turnId);
+    if (turn) send({ type: 'codex_commentary', turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, text: entry.text });
+    return true;
+  }
+
   if (kind === 'thinking' && isCodexAppCliId(lastInitConfig?.cliId)) {
     const marker = normalizeCodexAppCotMarker(payload);
     if (!marker) {

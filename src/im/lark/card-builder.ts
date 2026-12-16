@@ -1413,6 +1413,24 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
+  const notes = usage?.commentary;
+  if (notes?.length && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+    // Render model prose as literal text. Never resolve mentions, images or actions.
+    const note = (content: string) => ({
+      tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
+    });
+    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+      note(notes[notes.length - 1]));
+    if (notes.length > 1) elements.push({
+      tag: 'collapsible_panel', expanded: false,
+      header: {
+        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
+        icon_position: 'right', icon_expanded_angle: -180,
+      },
+      elements: notes.slice(0, -1).reverse().map(note),
+    });
+  }
   if (usage?.taskProgress) {
     const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
     const planElements = buildTaskProgressElements(usage.taskProgress, {

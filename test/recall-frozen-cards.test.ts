@@ -87,6 +87,7 @@ vi.mock('../src/bot-registry.js', () => ({
     config: { larkAppId: 'app_test', cliId: 'claude-code' },
   })),
   getAllBots: vi.fn(() => []),
+  getBotBrand: vi.fn(() => 'feishu'),
   // Streaming-card usage gate reads this; 'streaming' lets the snapshot flow
   // (the reader then finds no transcript → empty snapshot, asserted below).
   resolveUsageDisplay: vi.fn(() => 'streaming'),
@@ -110,6 +111,8 @@ vi.mock('../src/platform/binding.js', () => ({
 
 vi.mock('../src/services/session-store.js', () => ({
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
+  getSession: vi.fn(),
+  readSessionsByRoots: vi.fn(() => []),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   closeSession: vi.fn(),
@@ -1772,6 +1775,33 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     ds.session.cliId = 'claude-code';
     return ds;
   }
+
+  it('patches the current card for completed Codex commentary without sending a reply', async () => {
+    getBotMock.mockReturnValue({ config: { larkAppId: APP_ID, cliId: 'codex-app', taskProgressInCard: true } } as any);
+    const ds = workingDs();
+    const worker = Object.assign(new EventEmitter(), {
+      connected: true, killed: false, pid: 123, send: vi.fn(), kill: vi.fn(),
+      stdout: new EventEmitter(), stderr: new EventEmitter(),
+    }) as any;
+    ds.session.cliId = 'codex-app';
+    ds.worker = worker;
+    ds.workerGeneration = ds.session.workerGeneration = 3;
+    ds.currentTurnId = 'om_current';
+    activate(ds);
+    const sessionReply = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => replyCardTestDir, getActiveCount: () => 1, closeSession: vi.fn() } as any);
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 3);
+    try {
+      ds.replyExecutionStarts = new Map([[JSON.stringify([ds.currentTurnId, null]), { workerGeneration: 3, startedAtMs: Date.now() }]]);
+      const update = { type: 'codex_commentary', turnId: ds.currentTurnId, text: 'Found the missing batch' };
+      worker.emit('message', update);
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary).toEqual([update.text]));
+      await vi.waitFor(() => expect(updateMessageMock.mock.calls.map(call => call[1])).toContain('om_live'));
+      expect(sessionReply).not.toHaveBeenCalled();
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
 
   it('is true for a working, initialized, streaming, native-usage session even with no worker port (ZMX port=0)', () => {
     const ds = workingDs();
