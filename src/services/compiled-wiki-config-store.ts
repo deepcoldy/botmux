@@ -1,7 +1,8 @@
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { getBot, getLoadedConfigPath } from '../bot-registry.js';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { getBot, getLoadedConfigPath, loadBotConfigs } from '../bot-registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -13,6 +14,7 @@ import {
   validateCompiledWikiHostRoot,
   type CompiledWikiConfig,
 } from '../core/wiki/index.js';
+import { collectCompiledWikiCliCredentialRoots } from '../core/wiki/cli-credential-roots.js';
 import { readGlobalConfig } from '../global-config.js';
 import { rmwBotEntry } from './config-store.js';
 
@@ -104,6 +106,69 @@ export function resolveCompiledWikiHostDenyRoots(opts?: {
   return [...roots];
 }
 
+type CompiledWikiHostDenyOptions = NonNullable<Parameters<typeof resolveCompiledWikiHostDenyRoots>[0]>;
+
+function isUnanchoredRelativeDeny(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== '~' && !trimmed.startsWith('~/') && !isAbsolute(trimmed);
+}
+
+/**
+ * Dashboard has no single session cwd. Reject relative deny entries rather than
+ * silently resolving them against the Dashboard process cwd. Absolute adapter
+ * and per-bot credential roots are collected from the SAME structural source as
+ * the worker, across all configured CLIs so a global/per-bot wiki cannot expose
+ * another CLI's custom profile.
+ */
+export function resolveDashboardCompiledWikiHostDenyRoots(
+  opts?: CompiledWikiHostDenyOptions,
+): string[] | undefined {
+  const configPath = opts?.loadedBotsConfigPath ?? getLoadedConfigPath() ?? resolveBotsConfigFile();
+  let bots: ReturnType<typeof loadBotConfigs>;
+  try {
+    bots = loadBotConfigs();
+  } catch {
+    // A not-yet-created config is a valid empty fleet; an unreadable/corrupt
+    // existing config is inconclusive and must not drop credential boundaries.
+    if (existsSync(configPath)) return undefined;
+    bots = [];
+  }
+
+  const roots = resolveCompiledWikiHostDenyRoots(opts);
+  const relativeLists: Array<readonly string[] | undefined> = [
+    opts?.sandboxDenyPaths,
+    opts?.readDenyExtraPaths,
+    opts?.extraDenyRoots,
+  ];
+  for (const bot of bots) {
+    relativeLists.push(bot.sandboxPaths?.deny, bot.readDenyExtraPaths);
+  }
+  if (relativeLists.some(list => list?.some(isUnanchoredRelativeDeny))) return undefined;
+
+  try {
+    for (const bot of bots) {
+      const cfg = bot;
+      const adapter = createCliAdapterSync(
+        resolveEffectiveCliId(cfg.cliId, cfg.dshRuntime),
+        cfg.cliPathOverride,
+        { configDir: cfg.cliConfigDir },
+      );
+      const credentialRoots = collectCompiledWikiCliCredentialRoots({
+        cliConfigDir: cfg.cliConfigDir,
+        env: cfg.env,
+        claudeDataDir: adapter.claudeDataDir,
+        authPaths: adapter.authPaths,
+        spawnEnv: adapter.spawnEnv,
+      });
+      if (credentialRoots.some(isUnanchoredRelativeDeny)) return undefined;
+      roots.push(...credentialRoots);
+    }
+  } catch {
+    return undefined;
+  }
+  return [...new Set(roots)];
+}
+
 /**
  * Dashboard-only per-bot `compiledWiki` writer. Deliberately excluded from
  * `bot-config-store.ts`'s `CONFIG_FIELDS`: remote chat `/config set` cannot
@@ -160,7 +225,7 @@ export async function updateBotCompiledWikiConfig(
         globalProtectedMcp = undefined;
       }
     }
-    const extraDenyRoots = resolveCompiledWikiHostDenyRoots({
+    const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
       homeDir,
       dataDir: opts?.dataDir ?? config.session.dataDir,
       loadedBotsConfigPath: opts?.loadedBotsConfigPath ?? (getLoadedConfigPath() ?? resolveBotsConfigFile()),
@@ -169,6 +234,7 @@ export async function updateBotCompiledWikiConfig(
       protectedMcpCapabilities: globalProtectedMcp,
       extraDenyRoots: opts?.extraDenyRoots,
     });
+    if (!extraDenyRoots) return { ok: false, reason: 'invalid_compiled_wiki' };
     const hostCheck = validateCompiledWikiHostRoot(normalized.root, {
       homeDir,
       extraDenyRoots,

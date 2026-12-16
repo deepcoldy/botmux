@@ -40,6 +40,7 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const EXTERNAL_URL_RE = /^(?:https?|mailto|tel|data):/i;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_MARKDOWN_LINK_NESTING = 64;
 const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{12,}\b/g;
 
 interface SecretRule {
@@ -233,6 +234,105 @@ function isUnescapedBangBefore(text: string, bracketIdx: number): boolean {
   return backslashes % 2 === 0;
 }
 
+/** A blank line may contain horizontal whitespace before its second newline. */
+function isMarkdownBlankLineBreak(text: string, newlineIdx: number): boolean {
+  let next = newlineIdx + 1;
+  while (next < text.length && (text[next] === ' ' || text[next] === '\t')) next += 1;
+  return next < text.length && text[next] === '\n';
+}
+
+interface CodeSpanRead {
+  readonly next: number;
+  readonly newlines: number;
+  readonly closed: boolean;
+}
+
+interface CodeSpanIndex {
+  readonly read: (start: number) => CodeSpanRead;
+}
+
+/**
+ * Pre-index backtick runs once. Finding an equal-length closing run is a binary
+ * search, not another suffix scan; paragraph and newline behavior stays shared.
+ */
+function buildCodeSpanIndex(text: string): CodeSpanIndex {
+  const runLengthAt = new Map<number, number>();
+  const positionsByLength = new Map<number, number[]>();
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < text.length && text[end] === '`') end += 1;
+    const run = end - i;
+    // An escaped first backtick consumes only that character. Every remaining
+    // suffix must retain its own remaining-run length for a subsequent opener;
+    // closing candidates below still use the original full runs.
+    for (let offset = 0; offset < run; offset += 1) {
+      runLengthAt.set(i + offset, run - offset);
+    }
+    const positions = positionsByLength.get(run) ?? [];
+    positions.push(i);
+    positionsByLength.set(run, positions);
+    i = end;
+  }
+
+  const blankBefore = new Uint32Array(text.length + 1);
+  const newlineBefore = new Uint32Array(text.length + 1);
+  for (let pos = 0; pos < text.length; pos += 1) {
+    blankBefore[pos + 1] = blankBefore[pos] + (
+      text[pos] === '\n' && isMarkdownBlankLineBreak(text, pos) ? 1 : 0
+    );
+    newlineBefore[pos + 1] = newlineBefore[pos] + (text[pos] === '\n' ? 1 : 0);
+  }
+
+  const read = (start: number): CodeSpanRead => {
+    const run = runLengthAt.get(start) ?? 0;
+    if (run === 0) return { next: start + 1, newlines: 0, closed: false };
+    const positions = positionsByLength.get(run)!;
+    let lo = 0;
+    let hi = positions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (positions[mid]! <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo >= positions.length) return { next: start + run, newlines: 0, closed: false };
+    const closeStart = positions[lo]!;
+    if (blankBefore[closeStart] !== blankBefore[start]) {
+      return { next: start + run, newlines: 0, closed: false };
+    }
+    const next = closeStart + run;
+    return { next, newlines: newlineBefore[next] - newlineBefore[start], closed: true };
+  };
+  return { read };
+}
+
+/** Start+1 of each closed inline code span at its occupied positions (0 = not code). */
+function inlineCodeStartByPosition(text: string): Int32Array {
+  const starts = new Int32Array(text.length);
+  const codeSpans = buildCodeSpanIndex(text);
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length && text[i + 1] !== '\n') {
+      i += 2;
+      continue;
+    }
+    if (text[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    const span = codeSpans.read(i);
+    if (span.closed) {
+      for (let pos = i; pos < span.next; pos += 1) starts[pos] = i + 1;
+    }
+    i = span.next;
+  }
+  return starts;
+}
+
 /**
  * Matches a CommonMark link title (`"..."`, `'...'`, or `(...)`) starting with
  * `firstLineTrimmed` on `startLineIdx`, allowing non-blank continuation lines
@@ -276,7 +376,7 @@ function matchMultiLineTitle(
 
 function parseReferenceDefinitionHeader(
   line: string,
-): { normalizedLabel: string; rest: string } | null {
+): { normalizedLabel: string; rest: string; restStart: number } | null {
   let pos = 0;
   while (pos < line.length && pos < 3 && line[pos] === ' ') {
     pos += 1;
@@ -303,6 +403,7 @@ function parseReferenceDefinitionHeader(
   return {
     normalizedLabel,
     rest: line.slice(cursor + 2),
+    restStart: cursor + 2,
   };
 }
 
@@ -386,21 +487,46 @@ interface ParsedReferenceDefinitions {
 
 function parseReferenceDefinitionsInternal(strippedMarkdown: string): ParsedReferenceDefinitions {
   const lines = strippedMarkdown.split('\n');
+  const codeStarts = inlineCodeStartByPosition(strippedMarkdown);
+  const lineOffsets: number[] = [];
+  let nextLineOffset = 0;
+  for (const line of lines) {
+    lineOffsets.push(nextLineOffset);
+    nextLineOffset += line.length + 1;
+  }
+  const isContinuingCode = (lineIdx: number, charIdx: number): boolean => {
+    const lineOffset = lineOffsets[lineIdx] ?? 0;
+    const start = codeStarts[lineOffset + charIdx] ?? 0;
+    // A backtick INSIDE a definition is literal definition syntax, not an
+    // inline-code boundary. Only a span opened on an earlier line can swallow
+    // what would otherwise look like a new definition/destination line.
+    return start > 0 && start - 1 < lineOffset;
+  };
   const definitions: ReferenceLinkDefinition[] = [];
   const byLabel = new Map<string, ReferenceLinkDefinition>();
   const definitionLineIndices = new Set<number>();
 
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const header = parseReferenceDefinitionHeader(lines[idx] ?? '');
+    const line = lines[idx] ?? '';
+    let leadingSpaces = 0;
+    while (leadingSpaces < line.length && leadingSpaces < 3 && line[leadingSpaces] === ' ') {
+      leadingSpaces += 1;
+    }
+    if (line[leadingSpaces] === '[' && isContinuingCode(idx, leadingSpaces)) continue;
+    const header = parseReferenceDefinitionHeader(line);
     if (!header) continue;
 
     let destIdx = idx;
+    const destLeading = header.rest.search(/\S/);
+    if (destLeading >= 0 && isContinuingCode(idx, header.restStart + destLeading)) continue;
     let dest = parseReferenceDestination(header.rest);
 
     if (dest.kind === 'empty') {
       const nextIdx = idx + 1;
       if (nextIdx >= lines.length) continue;
       const nextLine = lines[nextIdx] ?? '';
+      const nextDestination = nextLine.search(/\S/);
+      if (nextDestination >= 0 && isContinuingCode(nextIdx, nextDestination)) continue;
       // CommonMark multi-line definition: destination must be on the
       // immediately following non-blank line and must not itself be another
       // `[other]: ...` definition.
@@ -477,6 +603,7 @@ function scanMarkdownLinks(
 ): ExtractedMarkdownLink[] {
   const links: ExtractedMarkdownLink[] = [];
   const len = text.length;
+  const codeSpans = buildCodeSpanIndex(text);
   let i = 0;
   let line = 1;
 
@@ -487,41 +614,7 @@ function scanMarkdownLinks(
     }
   };
 
-  const skipCodeSpan = (start: number): { next: number; newlines: number } => {
-    let run = 0;
-    while (start + run < len && text[start + run] === '`') run += 1;
-    let cursor = start + run;
-    let newlines = 0;
-    while (cursor < len) {
-      if (text[cursor] === '\n') {
-        // CommonMark inline code spans cannot cross a blank line (paragraph boundary).
-        let afterNewline = cursor + 1;
-        while (
-          afterNewline < len &&
-          (text[afterNewline] === ' ' || text[afterNewline] === '\t')
-        ) {
-          afterNewline += 1;
-        }
-        if (afterNewline < len && text[afterNewline] === '\n') {
-          return { next: start + run, newlines: 0 };
-        }
-        newlines += 1;
-        cursor += 1;
-        continue;
-      }
-      if (text[cursor] === '`') {
-        let closeRun = 0;
-        while (cursor + closeRun < len && text[cursor + closeRun] === '`') closeRun += 1;
-        if (closeRun === run) {
-          return { next: cursor + closeRun, newlines };
-        }
-        cursor += closeRun;
-        continue;
-      }
-      cursor += 1;
-    }
-    return { next: start + run, newlines: 0 };
-  };
+  const skipCodeSpan = (start: number): { next: number; newlines: number } => codeSpans.read(start);
 
   while (i < len) {
     const ch = text[i];
@@ -560,7 +653,7 @@ function scanMarkdownLinks(
           continue;
         }
         if (c === '\n') {
-          if (cursor + 1 < len && text[cursor + 1] === '\n') {
+          if (isMarkdownBlankLineBreak(text, cursor)) {
             aborted = true;
             break;
           }
@@ -578,6 +671,11 @@ function scanMarkdownLinks(
       }
 
       if (!aborted && depth === 0) {
+        if (maxDepth > MAX_MARKDOWN_LINK_NESTING) {
+          // Fail closed instead of exhausting the JS call stack. Both Gate 2 and
+          // Gate 3 treat this marker as an invalid target and return a report.
+          return [{ rawTarget: '', line: startLine, isImage: false }];
+        }
         const inspectNestedLabel = (): {
           hasNonImageLink: boolean;
           nestedEntries: ExtractedMarkdownLink[];
@@ -695,6 +793,17 @@ function scanMarkdownLinks(
               i = destCursor;
               continue;
             }
+            // The outer inline link is invalid when its label contains a real
+            // non-image link. Consume the nested results already computed and
+            // resume at the outer closing bracket instead of rescanning every
+            // nested prefix from the main loop (which was exponential).
+            links.push(...nested.nestedEntries);
+            if (stopOnFirstNonImageLink && nested.nestedEntries.some(entry => !entry.isImage)) {
+              return links;
+            }
+            line += labelNewlines;
+            i = cursor;
+            continue;
           }
         } else if (refDefs && refDefs.size > 0) {
           if (cursor < len && text[cursor] === '[') {
@@ -710,7 +819,7 @@ function scanMarkdownLinks(
               }
               if (rc === '[') break;
               if (rc === '\n') {
-                if (refCursor + 1 < len && text[refCursor + 1] === '\n') break;
+                if (isMarkdownBlankLineBreak(text, refCursor)) break;
                 refNewlines += 1;
                 refCursor += 1;
                 continue;
@@ -744,9 +853,9 @@ function scanMarkdownLinks(
               } else {
                 const norm = normalizeMarkdownLinkLabel(rawRef);
                 const def = norm ? refDefs.get(norm) : undefined;
-                // Per CommonMark, links cannot contain links (inner link wins):
-                // skip the outer full reference link so the scanner enters the
-                // bracket body and emits the inner link instead.
+                // Per CommonMark, links cannot contain links (inner link wins).
+                // The nested branch below consumes those already-computed inner
+                // results without recursively rescanning the same suffix.
                 if (def) {
                   const nested = inspectNestedLabel();
                   if (!nested.hasNonImageLink) {
@@ -765,6 +874,16 @@ function scanMarkdownLinks(
                     i = refCursor + 1;
                     continue;
                   }
+                  // Keep the inner-link-wins result, but leave the second label
+                  // for normal scanning: after the invalid outer construct it
+                  // may itself be a shortcut reference.
+                  links.push(...nested.nestedEntries);
+                  if (stopOnFirstNonImageLink && nested.nestedEntries.some(entry => !entry.isImage)) {
+                    return links;
+                  }
+                  line += labelNewlines;
+                  i = cursor;
+                  continue;
                 }
               }
             }
@@ -812,18 +931,6 @@ export function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] 
   const parsedDefs = parseReferenceDefinitionsInternal(stripped);
   const maskedText = maskDefinitionLinesPreserveLines(stripped, parsedDefs.definitionLineIndices);
   return scanMarkdownLinks(maskedText);
-}
-
-/**
- * Fence-aware reference-style link definition map (`normalizedLabel -> def`),
- * following CommonMark label normalization (trim, collapse whitespace, lowercase)
- * with first-definition-wins semantics.
- */
-export function extractReferenceDefinitions(
-  markdown: string,
-): Map<string, ReferenceLinkDefinition> {
-  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
-  return new Map(parseReferenceDefinitionsInternal(stripped).byLabel);
 }
 
 /**
@@ -1147,19 +1254,9 @@ export function lintCompiledWiki(
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
-    const stripped = stripFencedCodeBlocksPreserveLines(content);
-    const parsedDefs = parseReferenceDefinitionsInternal(stripped);
-    const maskedInlineText = maskDefinitionLinesPreserveLines(
-      stripped,
-      parsedDefs.definitionLineIndices,
-    );
     const links: ExtractedMarkdownLink[] = [
-      ...scanMarkdownLinks(maskedInlineText),
-      ...parsedDefs.definitions.map((def) => ({
-        rawTarget: def.rawTarget,
-        line: def.line,
-        isImage: false,
-      })),
+      ...extractMarkdownLinks(content),
+      ...extractReferenceDefinitionLinks(content),
     ];
 
     for (const link of links) {

@@ -17,6 +17,7 @@ import {
   baselineDeniedHostPaths,
   resolveLarkCliLinuxStoreDir,
 } from '../../adapters/cli/fs-policy.js';
+import { COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS } from './cli-credential-roots.js';
 import {
   countWikiLines,
   truncateUtf8Bytes,
@@ -130,10 +131,7 @@ function buildDeniedRoots(
     if (customLarkStore) {
       addDeniedPath(customLarkStore);
     }
-    for (const envKey of [
-      'ATOMCODE_HOME', 'QODER_CONFIG_DIR', 'CLAUDE_CONFIG_DIR',
-      'CODEX_HOME', 'GEMINI_CONFIG_DIR', 'ANTIGRAVITY_HOME',
-    ]) {
+    for (const envKey of COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS) {
       const envRoot = process.env[envKey]?.trim();
       if (envRoot) addDeniedPath(envRoot);
     }

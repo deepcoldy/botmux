@@ -25,7 +25,7 @@ import {
   validateCompiledWikiHostRoot,
   type CompiledWikiConfig,
 } from '../core/wiki/index.js';
-import { resolveCompiledWikiHostDenyRoots } from '../services/compiled-wiki-config-store.js';
+import { resolveDashboardCompiledWikiHostDenyRoots } from '../services/compiled-wiki-config-store.js';
 import {
   normalizeGroupNamePrefix,
   normalizeWorktreeRoot,
@@ -638,13 +638,14 @@ export async function applySettingsWrite(
       }
       const hostCtx = deps.compiledWikiHostContext;
       const homeDir = hostCtx?.homeDir ?? homedir();
-      const extraDenyRoots = resolveCompiledWikiHostDenyRoots({
+      const extraDenyRoots = resolveDashboardCompiledWikiHostDenyRoots({
         homeDir,
         dataDir: hostCtx?.dataDir ?? config.session.dataDir,
         loadedBotsConfigPath: hostCtx?.loadedBotsConfigPath ?? (getLoadedConfigPath() ?? resolveBotsConfigFile()),
         protectedMcpCapabilities: deps.readGlobalConfig().protectedMcpCapabilities,
         extraDenyRoots: hostCtx?.extraDenyRoots,
       });
+      if (!extraDenyRoots) return { ok: false, error: 'invalid_compiledWiki' };
       const hostCheck = validateCompiledWikiHostRoot(next.root, {
         homeDir,
         extraDenyRoots,

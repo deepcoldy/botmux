@@ -17,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   initCompiledWiki,
@@ -34,9 +35,9 @@ import {
 import {
   extractMarkdownLinks,
   extractReferenceDefinitionLinks,
-  extractReferenceDefinitions,
   extractResolvedMarkdownLinks,
 } from '../src/core/wiki/linter.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   WIKI_INBOX_MAX_LINES,
   WIKI_PAGE_DIRS,
@@ -48,6 +49,14 @@ function createTempDir(prefix = 'botmux-wiki-core-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function countCommonMarkLinks(markdown: string): number {
+  const parser = new MarkdownIt({ html: false, linkify: false });
+  const count = (tokens: ReturnType<MarkdownIt['parse']>): number => tokens.reduce((total, token) => (
+    total + (token.type === 'link_open' ? 1 : 0) + (token.children ? count(token.children) : 0)
+  ), 0);
+  return count(parser.parse(markdown, {}));
 }
 
 afterEach(() => {
@@ -876,17 +885,14 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
       { rawTarget: '../preferences/working-style.md', line: 20, isImage: false },
     ]);
 
-    // First definition wins under CommonMark normalized label lookup.
-    const defMap = extractReferenceDefinitions(sample);
-    expect(defMap.get('multi label')).toEqual({
-      label: 'multi label',
-      rawTarget: '../preferences/working-style.md',
-      line: 16,
-    });
-    expect(defMap.has('fenced-bt')).toBe(false);
-    expect(defMap.has('fenced-tilde')).toBe(false);
-    expect(defMap.has('not-a-def')).toBe(false);
-    expect(defMap.has('empty-header')).toBe(false);
+    // First definition wins under CommonMark normalized label lookup; fenced and
+    // malformed definitions never become references through the production resolver.
+    expect(extractResolvedMarkdownLinks(`${sample}\n[multi label]`)).toEqual([
+      { rawTarget: '../preferences/working-style.md', line: 21, isImage: false },
+    ]);
+    for (const unresolved of ['fenced-bt', 'fenced-tilde', 'not-a-def', 'empty-header']) {
+      expect(extractResolvedMarkdownLinks(`${sample}\n[${unresolved}]`)).toEqual([]);
+    }
 
     // End-to-end lint: fenced broken definitions pass, while real multi-line valid passes and multi-line broken fails.
     const root = join(createTempDir(), 'wiki-ref-fence-multiline');
@@ -1129,6 +1135,77 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(extractResolvedMarkdownLinks(titleProbe)).toEqual([
       { rawTarget: 'topics/current-focus.md', line: 1, isImage: false },
     ]);
+  });
+
+  it('Gate 2 rejects reference definitions whose lines belong to a multiline inline code span', () => {
+    const root = join(createTempDir(), 'wiki-gate2-inline-code-defs');
+    initCompiledWiki(root, { template: 'personal' });
+    const index = [
+      '`start',
+      '[one]: topics/current-focus.md',
+      '[two]: preferences/working-style.md',
+      'end`',
+      '',
+      '[one] [two]',
+      '',
+    ].join('\n');
+    expect(countCommonMarkLinks(index)).toBe(0);
+    writeFileSync(join(root, 'index.md'), index);
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('topics/current-focus.md'))).toBe(true);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('preferences/working-style.md'))).toBe(true);
+  });
+
+  it.each([
+    {
+      name: 'shortcut',
+      uses: '[one\n \n]\n\n[two\n\t\n]',
+    },
+    {
+      name: 'collapsed',
+      uses: '[one\n \n][]\n\n[two\n\t\n][]',
+    },
+    {
+      name: 'full-reference second label',
+      uses: '[focus][one\n \n]\n\n[style][two\n\t\n]',
+    },
+  ])('Gate 2 rejects $name labels across whitespace-only blank lines', ({ uses }) => {
+    const root = join(createTempDir(), 'wiki-gate2-blank-label');
+    initCompiledWiki(root, { template: 'personal' });
+    const index = `[one]: topics/current-focus.md\n[two]: preferences/working-style.md\n\n${uses}\n`;
+    expect(countCommonMarkLinks(index)).toBe(0);
+    writeFileSync(join(root, 'index.md'), index);
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('topics/current-focus.md'))).toBe(true);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('preferences/working-style.md'))).toBe(true);
+  });
+
+  it('nested link scanning completes under a child-process hard timeout without deep recursion', () => {
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { extractResolvedMarkdownLinks } from './src/core/wiki/linter.js';
+      const nested = '['.repeat(25) + 'x' + '](t)'.repeat(25);
+      const links = extractResolvedMarkdownLinks(nested);
+      if (links.length !== 1 || links[0]?.rawTarget !== 't' || links[0]?.isImage !== false) {
+        throw new Error('innermost non-image link was not preserved: ' + JSON.stringify(links));
+      }
+      const deepImages = '!['.repeat(20000) + 'x' + '](t)'.repeat(20000);
+      const deepResult = extractResolvedMarkdownLinks(deepImages);
+      if (!Array.isArray(deepResult)) throw new Error('deep image input did not return a report array');
+      const malformedRuns = Array.from({ length: 2500 }, (_, n) => String.fromCharCode(96).repeat(n + 1) + 'x').join('');
+      const malformedResult = extractResolvedMarkdownLinks(malformedRuns);
+      if (!Array.isArray(malformedResult)) throw new Error('malformed backtick runs did not return a report array');
+      console.log('nested-link-scan-ok');
+    `, { encoding: 'utf8', timeout: 5_000 });
+    expect(child.status, child.stderr || child.stdout).toBe(0);
+    expect(child.stdout).toContain('nested-link-scan-ok');
+  });
+
+  it('recognizes a code span opened at the unconsumed suffix of an escaped backtick run', () => {
+    const markdown = '\\' + '``' + '[not a link](missing.md)' + '`';
+    expect(countCommonMarkLinks(markdown)).toBe(0);
+    expect(extractMarkdownLinks(markdown)).toEqual([]);
   });
 
   it('CommonMark edge cases (P2-2, P3-2): stray backticks across paragraphs, shortcut ref before colon, multi-line ref titles, masked Gate 3 title inline text, and nested inline links', () => {
@@ -1383,6 +1460,9 @@ describe('validateCompiledWikiHostRoot', () => {
       '~/.ssh/not-yet-created',
       '~/.botmux',
       '~/.botmux/custom-wiki',
+      '~/.relay',
+      '~/.seed',
+      '~/.claude-runtime',
       '/etc/wiki',
       symlinkToSsh,
       join(symlinkToSsh, 'child-wiki'),
@@ -1399,6 +1479,20 @@ describe('validateCompiledWikiHostRoot', () => {
         ok: false,
         reason: 'wiki_root_denied',
       });
+    }
+
+    // RELAY_CONFIG_DIR moves the credential root even when no Relay bot is registered.
+    const relayEnvRoot = join(outer, 'relay-from-env');
+    const previousRelayConfig = process.env.RELAY_CONFIG_DIR;
+    process.env.RELAY_CONFIG_DIR = relayEnvRoot;
+    try {
+      expect(validateCompiledWikiHostRoot(relayEnvRoot, { homeDir: fakeHome })).toEqual({
+        ok: false,
+        reason: 'wiki_root_denied',
+      });
+    } finally {
+      if (previousRelayConfig === undefined) delete process.env.RELAY_CONFIG_DIR;
+      else process.env.RELAY_CONFIG_DIR = previousRelayConfig;
     }
 
     // Valid non-existent root under home succeeds and resolves canonical parent

@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createElement } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -152,13 +152,16 @@ describe('updateBotCompiledWikiConfig and chat /config negative guard', () => {
   let deniedBySandboxDir: string;
   let prevBotsConfig: string | undefined;
 
-  async function setupRegisteredBot(extraBotFields: Record<string, unknown> = {}) {
+  async function setupRegisteredBot(
+    extraBotFields: Record<string, unknown> = {},
+    additionalBots: Array<Record<string, unknown>> = [],
+  ) {
     writeFileSync(botsPath, JSON.stringify([{
       larkAppId: 'cli_wiki_test',
       larkAppSecret: 'secret',
       cliId: 'claude-code',
       ...extraBotFields,
-    }], null, 2));
+    }, ...additionalBots], null, 2));
     process.env.BOTS_CONFIG = botsPath;
     botRegistry.__testOnly_resetBotRegistry();
     const loaded = botRegistry.loadBotConfigs();
@@ -300,6 +303,55 @@ describe('updateBotCompiledWikiConfig and chat /config negative guard', () => {
     }
 
     expect(registry.getBot('cli_wiki_test').config.compiledWiki).toBeUndefined();
+    expect(JSON.parse(readFileSync(botsPath, 'utf8'))[0]).not.toHaveProperty('compiledWiki');
+  });
+
+  it('rejects built-in and adapter-effective Relay/Seed credential roots for another CLI', async () => {
+    const relayCustomRoot = join(sandboxDir, 'relay-custom-root');
+    const seedPackage = join(sandboxDir, 'seed-package');
+    const seedBin = join(seedPackage, 'dist', 'cli.js');
+    const seedDataRoot = join(seedPackage, '.claude-runtime');
+    mkdirSync(seedPackage, { recursive: true });
+    mkdirSync(dirname(seedBin), { recursive: true });
+    writeFileSync(seedBin, '// probe adapter executable\n');
+    const previousRelayConfig = process.env.RELAY_CONFIG_DIR;
+    process.env.RELAY_CONFIG_DIR = relayCustomRoot;
+    try {
+      const { wikiStore } = await setupRegisteredBot({}, [
+        { larkAppId: 'cli_relay_test', larkAppSecret: 'secret', cliId: 'relay' },
+        { larkAppId: 'cli_seed_test', larkAppSecret: 'secret', cliId: 'seed', cliPathOverride: seedBin },
+      ]);
+      for (const root of [
+        join(fakeHome, '.relay'),
+        join(fakeHome, '.seed'),
+        join(fakeHome, '.claude-runtime'),
+        relayCustomRoot,
+        seedDataRoot,
+      ]) {
+        const result = await wikiStore.updateBotCompiledWikiConfig(
+          'cli_wiki_test',
+          { compiledWiki: { root } },
+          { homeDir: fakeHome },
+        );
+        expect(result, root).toEqual({ ok: false, reason: 'compiled_wiki_denied_root' });
+      }
+      expect(JSON.parse(readFileSync(botsPath, 'utf8'))[0]).not.toHaveProperty('compiledWiki');
+    } finally {
+      if (previousRelayConfig === undefined) delete process.env.RELAY_CONFIG_DIR;
+      else process.env.RELAY_CONFIG_DIR = previousRelayConfig;
+    }
+  });
+
+  it('rejects relative deny entries instead of anchoring them to the Dashboard cwd', async () => {
+    const { wikiStore } = await setupRegisteredBot({ sandboxPaths: { deny: ['private'] } });
+    const root = join(sandboxDir, 'session', 'private', 'wiki');
+    mkdirSync(root, { recursive: true });
+    const result = await wikiStore.updateBotCompiledWikiConfig(
+      'cli_wiki_test',
+      { compiledWiki: { root } },
+      { homeDir: fakeHome },
+    );
+    expect(result).toEqual({ ok: false, reason: 'invalid_compiled_wiki' });
     expect(JSON.parse(readFileSync(botsPath, 'utf8'))[0]).not.toHaveProperty('compiledWiki');
   });
 
@@ -477,6 +529,8 @@ describe('applySettingsWrite for global compiledWiki', () => {
       fakeHome,
       '~/.ssh',
       '~/.botmux',
+      '~/.relay',
+      '~/.seed',
       '~/.local/share/bytedcli',
       symlinkToSsh,
       customDenied,

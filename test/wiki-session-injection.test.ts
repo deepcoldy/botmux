@@ -45,6 +45,10 @@ import { withCodexAppContext } from '../src/utils/codex-app-context.js';
 import { resolveInitEffectivePrompt } from '../src/utils/pending-input-queue.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { protectedMcpHomePaths } from '../src/core/protected-mcp-capabilities.js';
+import {
+  collectCompiledWikiCliCredentialRoots,
+  COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+} from '../src/core/wiki/cli-credential-roots.js';
 
 describe('Compiled Wiki SessionStart injection and runtime integration', () => {
   let home: string;
@@ -294,6 +298,8 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       dirname,
       join,
       resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
     };
     extraDenyScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
       'resolveWorkerEffectiveWikiDenySnapshot',
@@ -551,6 +557,8 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       join,
       protectedMcpHomePaths,
       resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
     };
     denyScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
       'resolveWorkerEffectiveWikiDenySnapshot',
@@ -830,6 +838,8 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       dirname,
       join,
       resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
     };
     digestScope.resolveWorkerEffectiveWikiDenySnapshot = loadWorkerFunction(
       'resolveWorkerEffectiveWikiDenySnapshot',
@@ -954,6 +964,8 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       join,
       protectedMcpHomePaths,
       resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
       resolvePluginGenerationBot: () => ({
         larkAppId: 'cli_worker_wiki',
         compiledWiki: { root: wikiDir },
@@ -1057,6 +1069,18 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     const canonicalMcpWiki = realpathSync(wikiWithMcpSecret);
     writeFileSync(join(wikiWithMcpSecret, 'secret-token.json'), '{"token":"secret"}', 'utf8');
 
+    const wikiWithAdapterSecret = join(realHome, 'adapter-overlap-wiki');
+    initCompiledWiki(wikiWithAdapterSecret, { template: 'personal' });
+    const canonicalAdapterWiki = realpathSync(wikiWithAdapterSecret);
+    const adapterDataDir = join(wikiWithAdapterSecret, 'adapter-data');
+    const adapterSpawnHome = join(wikiWithAdapterSecret, 'adapter-spawn-home');
+    const adapterProfileDir = join(wikiWithAdapterSecret, 'adapter-profile');
+    const adapterCredential = join(wikiWithAdapterSecret, 'adapter-auth.json');
+    mkdirSync(adapterDataDir, { recursive: true });
+    mkdirSync(adapterSpawnHome, { recursive: true });
+    mkdirSync(adapterProfileDir, { recursive: true });
+    writeFileSync(adapterCredential, '{"fake":"probe"}\n');
+
     const snapshotCalls: unknown[] = [];
     const baseScope: Record<string, any> = {
       homedir: () => realHome,
@@ -1066,6 +1090,8 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       join,
       protectedMcpHomePaths,
       resolveLarkCliLinuxStoreDir,
+      COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+      collectCompiledWikiCliCredentialRoots,
     };
     const realSnapshot = loadWorkerFunction<
       (
@@ -1189,6 +1215,42 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
     );
     expect(accessForPath(policy.rules, join(canonicalOverlapWiki, 'index.md')).access).toBe('none');
     expect(accessForPath(policy.rules, join(canonicalMcpWiki, 'index.md')).access).toBe('none');
+
+    // Adapter/profile credential sources all enter the same snapshot, not only inherited env.
+    cfg.cliConfigDir = adapterProfileDir;
+    cfg.compiledWiki = { root: wikiWithAdapterSecret };
+    cfg.sandboxPaths = { deny: ['../adapter-overlap-wiki'] };
+    refresh(cfg, {
+      id: 'codex',
+      claudeDataDir: adapterDataDir,
+      spawnEnv: { CODEX_HOME: adapterSpawnHome },
+      authPaths: [adapterCredential],
+    }, false);
+    for (const expectedRoot of [adapterDataDir, adapterSpawnHome, adapterProfileDir, adapterCredential, canonicalAdapterWiki]) {
+      expect(cfg.wikiEffectiveDenyRoots).toContain(realpathSync(expectedRoot));
+    }
+    expect(cfg.wikiReadonlyRoots).toBeUndefined();
+    const adapterPolicy = buildWorkerPolicy(
+      {
+        platform: 'linux',
+        homeDir: realHome,
+        botmuxHome: join(realHome, '.botmux'),
+        defaultBotmuxHome: join(realHome, '.botmux'),
+        sessionDataDir: realDataDir,
+        sessionId: 'wiki-shared-snapshot',
+        workingDir: join(realHome, 'proj'),
+        currentAppId: 'cli_shared_snap',
+        botHome: join(realHome, '.botmux', 'bots', 'cli_shared_snap'),
+        redirectedCliData: true,
+        larkTransportEnabled: true,
+      },
+      {
+        wikiReadonlyRoots: [canonicalAdapterWiki],
+        wikiEffectiveDenyRoots: cfg.wikiEffectiveDenyRoots,
+      },
+      (paths) => paths.filter((p): p is string => typeof p === 'string' && p.length > 0),
+    );
+    expect(accessForPath(adapterPolicy.rules, adapterCredential).access).toBe('none');
   });
 
   it('resolves nearest existing ancestor and workingDir-relative paths for wikiExtraDenyRoots in buildFsPolicy (P2-4)', () => {

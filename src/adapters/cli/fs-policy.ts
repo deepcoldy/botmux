@@ -538,6 +538,10 @@ function commonHomeBaseline(h: string): FsRule[] {
     deny(`${h}/.config/gcloud`), deny(`${h}/.config/op`), deny(`${h}/.config/1Password`),
     deny(`${h}/.1password`), deny(`${h}/.password-store`), deny(`${h}/.git-credentials`),
     deny(`${h}/.npmrc`), deny(`${h}/.pypirc`), deny(`${h}/.docker/config.json`), deny(`${h}/.kube`),
+    // Claude-fork credential roots are cross-CLI secrets: the owning adapter may
+    // re-open its exact auth/data paths at a deeper rule, but a Compiled Wiki or
+    // another CLI must never inherit the whole host root.
+    deny(`${h}/.relay`), deny(`${h}/.seed`), deny(`${h}/.claude-runtime`),
     deny(`${h}/.lark-cli`),
   ];
 }
