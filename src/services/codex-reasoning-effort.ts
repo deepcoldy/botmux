@@ -99,6 +99,8 @@ const GROK_XHIGH_MODELS = new Set(['grok-4.6', 'grok-4.7', 'grok-4.7-build-fast'
 const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoningEffort[]>([
   ['gpt-6-astra', CODEX_COMMON_REASONING_EFFORTS],
   ['gpt-6.1-sol', CODEX_COMMON_REASONING_EFFORTS],
+  ['gpt-6.2-sol', CODEX_COMMON_REASONING_EFFORTS],
+  ['gpt-6.2-astra', CODEX_COMMON_REASONING_EFFORTS],
   ['seed-evolving', []],
   ['seed-2.1-pro', []],
   ['seed-2.1-turbo', []],
