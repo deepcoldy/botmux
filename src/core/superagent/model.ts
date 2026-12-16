@@ -725,16 +725,31 @@ function lineEndOffset(text: string, index: LineIndex, line: number): number {
 const TRUNCATE_MARK = '…';
 
 /**
- * 本次追加的后缀是否已是独立段落。
- * 只看解析结果里「最后一个 inline token」是否恰为 `…`，不扫描代码内容——
- * 源文代码块里本来就有的 `…` 不应被误当成新增后缀（否则会错误回退删掉正文）。
+ * 本次追加的后缀是否已是「最终块」的独立段落。
+ *
+ * 必须命中 token 流末尾的 `paragraph_open / inline('…') / paragraph_close`
+ * 序列：只向前找最近的 inline `…` 会误用源文更早的同名段落（例如开头就有一个
+ * `…` 段落、而本次后缀其实被吞进了未闭合代码块）。
  */
 function appendedSuffixIsSeparateParagraph(src: string): boolean {
   const tokens = cardMarkdownParser.parse(src, {});
-  for (let i = tokens.length - 1; i >= 0; i -= 1) {
-    if (tokens[i]!.type === 'inline') return tokens[i]!.content === TRUNCATE_MARK;
+  const n = tokens.length;
+  if (n < 3) return false;
+  return tokens[n - 1]!.type === 'paragraph_close'
+    && tokens[n - 2]!.type === 'inline'
+    && tokens[n - 2]!.content === TRUNCATE_MARK
+    && tokens[n - 3]!.type === 'paragraph_open';
+}
+
+/** 若 src 的最后一个 token 是 fence（说明新增后缀被吞进未闭合代码块），返回该 fence 开围栏行起始偏移。 */
+function trailingFenceOpenOffset(src: string): number | undefined {
+  const lineIndex = buildLineIndex(src);
+  const tokens = cardMarkdownParser.parse(src, {});
+  const last = tokens[tokens.length - 1];
+  if (last?.type === 'fence' && last.map) {
+    return lineIndex.starts[last.map[0]!] ?? 0;
   }
-  return false;
+  return undefined;
 }
 
 interface OpenFenceInfo {
@@ -804,7 +819,6 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
 
   const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
   let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
-  let dropFence = false;
 
   for (let iter = 0; iter < 100_000; iter += 1) {
     const head = normalized.slice(0, cut).replace(/[ \t\n]+$/, '');
@@ -816,33 +830,26 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
       continue;
     }
 
-    let base = head;
-    if (openFence && !dropFence) {
-      base = head + openFence.closeSuffix;
-    } else if (openFence && dropFence) {
-      // 补闭合仍不安全：整段围栏（含开围栏行）丢弃，回到开围栏之前的内容。
-      cut = surrogateAwareCut(normalized, openFence.openOffset);
-      dropFence = false;
-      continue;
-    }
-
+    // 最佳努力：若末尾是未闭合围栏，复制其缩进/标记补一个闭合符以保留代码正文。
+    const base = openFence ? head + openFence.closeSuffix : head;
     const result = `${base}${CARD_TRUNCATE_SUFFIX}`;
+
     if (result.length > max) {
       const overflow = result.length - max;
       // cut 每轮严格减小；长围栏闭合符也会随 cut 回退而消失，不存在不动点。
       cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
       continue;
     }
-    if (!appendedSuffixIsSeparateParagraph(result)) {
-      if (openFence) {
-        cut = surrogateAwareCut(normalized, openFence.openOffset);
-        dropFence = true;
-        continue;
-      }
-      cut = surrogateAwareCut(normalized, Math.max(0, cut - 1));
+    if (appendedSuffixIsSeparateParagraph(result)) return result;
+
+    // 后缀仍被吞在代码块里（常见于列表容器缩进导致补的闭合符不被承认）：
+    // 直接把切点跳到末尾 fence 的开围栏行首，整段丢弃，保证一次大跳而非逐字符收缩。
+    const fenceOffset = trailingFenceOpenOffset(result);
+    if (fenceOffset !== undefined && fenceOffset < cut) {
+      cut = surrogateAwareCut(normalized, fenceOffset);
       continue;
     }
-    return result;
+    cut = surrogateAwareCut(normalized, Math.max(0, cut - 1));
   }
   return safePrefix(normalized, max);
 }

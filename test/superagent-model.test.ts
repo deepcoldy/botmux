@@ -10,6 +10,19 @@ import {
 } from '../src/core/superagent/model.js';
 import { formatSuperAgentResult, parseSuperAgentArgs } from '../src/cli/superagent-command.js';
 
+const md = new MarkdownIt();
+
+/** 严格判定：结果末尾必须是 paragraph_open / inline('…') / paragraph_close。 */
+function strictSuffixParagraph(s: string): boolean {
+  const tokens = md.parse(s, {});
+  const n = tokens.length;
+  return n >= 3
+    && tokens[n - 1]!.type === 'paragraph_close'
+    && tokens[n - 2]!.type === 'inline'
+    && tokens[n - 2]!.content === '…'
+    && tokens[n - 3]!.type === 'paragraph_open';
+}
+
 describe('superagent model & config normalization', () => {
   it('默认关闭：null/undefined/enabled=false 返回 null（零副作用）', () => {
     expect(normalizeSuperAgentConfig(undefined)).toEqual({ ok: true, value: null });
@@ -395,35 +408,41 @@ describe('superagent card markdown rendering', () => {
     expect(md.parse(codeOut, {}).some(t => (t.type === 'fence' || t.type === 'code_block') && t.content.includes('…'))).toBe(false);
   });
 
-  it('truncateMarkdown 2/3 空格列表围栏与过深伪关闭都不注入错误闭合符（R2）', () => {
+  it('truncateMarkdown 2/3 空格列表围栏与过深伪关闭都保证后缀独立、不注入错误闭合（R2/R5）', () => {
+    const strictSuffix = (s: string): boolean => {
+      const tokens = md.parse(s, {});
+      const n = tokens.length;
+      return n >= 3
+        && tokens[n - 1]!.type === 'paragraph_close'
+        && tokens[n - 2]!.type === 'inline'
+        && tokens[n - 2]!.content === '…'
+        && tokens[n - 3]!.type === 'paragraph_open';
+    };
+
     const twoSpace = '- outer\n  - inner\n\n  ```ts\n' + 'x'.repeat(200) + '\n  ```\n';
     const out2 = truncateMarkdown(twoSpace, 100);
     expect(out2.length).toBeLessThanOrEqual(100);
-    expect(out2).not.toContain('```');
     expect(out2).toContain('- outer');
     expect(out2.endsWith('…')).toBe(true);
+    // 要么正确补了同缩进闭合，要么保守丢弃围栏；两种结果后缀都必须是独立段落。
+    expect(strictSuffix(out2)).toBe(true);
 
     const threeSpace = '- a\n\n   ```ts\n' + 'z'.repeat(200) + '\n   ```\n';
     const out3 = truncateMarkdown(threeSpace, 100);
-    expect(out3).not.toContain('```');
+    expect(out3.length).toBeLessThanOrEqual(100);
+    expect(strictSuffix(out3)).toBe(true);
 
-    // 4 空格围栏内 8 空格的「伪关闭」仍是代码正文，不得据此闭合后再注入标记。
+    // 4 空格围栏内 8 空格的「伪关闭」仍是代码正文，不得据此错误闭合后把后缀吞进代码块。
     const pseudoClose = '- a\n  - b\n\n    ```ts\n' + 'x'.repeat(60) + '\n        ```\n' + 'y'.repeat(60) + '\n';
     const out4 = truncateMarkdown(pseudoClose, 120);
     expect(out4.length).toBeLessThanOrEqual(120);
     expect(out4).not.toContain('…```');
     expect(out4).not.toMatch(/\*\*literal-code\*\*/);
+    expect(strictSuffix(out4)).toBe(true);
   });
 
   it('truncateMarkdown 已闭合围栏及其后长正文都保留，不被误判成未闭合而回退（R4 P2-1）', () => {
-    const md = new MarkdownIt();
-    const suffixIsParagraph = (s: string): boolean => {
-      const tokens = md.parse(s, {});
-      for (let i = tokens.length - 1; i >= 0; i -= 1) {
-        if (tokens[i]!.type === 'inline') return tokens[i]!.content === '…';
-      }
-      return false;
-    };
+    const suffixIsParagraph = strictSuffixParagraph;
     const input = 'intro\n\n```ts\ncode1\ncode2\n```\n\n' + 'x'.repeat(200);
     const out = truncateMarkdown(input, 120);
     expect(out.length).toBeLessThanOrEqual(120);
@@ -435,14 +454,7 @@ describe('superagent card markdown rendering', () => {
   });
 
   it('truncateMarkdown 源文代码块里本来就有的省略号不会触发误回退（R4 P2-2）', () => {
-    const md = new MarkdownIt();
-    const suffixIsParagraph = (s: string): boolean => {
-      const tokens = md.parse(s, {});
-      for (let i = tokens.length - 1; i >= 0; i -= 1) {
-        if (tokens[i]!.type === 'inline') return tokens[i]!.content === '…';
-      }
-      return false;
-    };
+    const suffixIsParagraph = strictSuffixParagraph;
     // 合法 4 空格缩进代码块，正文含源文省略号，后接长正文。
     const indented = '    …\n\n' + 'x'.repeat(2000);
     const out1 = truncateMarkdown(indented, 120);
@@ -455,6 +467,17 @@ describe('superagent card markdown rendering', () => {
     const out2 = truncateMarkdown(fenced, 100);
     expect(out2.length).toBeLessThanOrEqual(100);
     expect(suffixIsParagraph(out2)).toBe(true);
+  });
+
+  it('truncateMarkdown 后缀判定不被更早的源文省略号段落欺骗（R5 P2 组合反例）', () => {
+    // 开头先有一个独立 … 段落，后接 3 空格顶层围栏与 6 空格伪关闭（不构成合法关闭）。
+    const combo = '…\n\n   ```ts\n' + 'x'.repeat(60) + '\n      ```\n' + 'y'.repeat(120);
+    for (const max of [70, 80, 100, 120]) {
+      const out = truncateMarkdown(combo, max);
+      expect(out.length).toBeLessThanOrEqual(max);
+      // 新增后缀必须是 token 流末尾的独立 … 段落，而不是复用开头那个源文 …。
+      expect(strictSuffixParagraph(out)).toBe(true);
+    }
   });
 
   it('truncateMarkdown 极端长围栏标记在同步路径上有时间防护（R4 P3）', () => {
