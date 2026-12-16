@@ -490,6 +490,26 @@ describe('plugin observations protocol & host security boundaries', () => {
       'paste this: http://192.168.1.5:3456?token=WRITE_SECRET please',
       '"http://10.0.0.7:3456/?token=WRITE_SECRET"',
       '[term](http://192.168.1.5:3456/?token=WRITE_SECRET)',
+      // Non-loopback IPv6 literals (bracketed, as buildTerminalUrl emits).
+      'http://[fe80::1234]:3456?token=WRITE_SECRET',
+      'http://[fc00::1]:3456/health?token=WRITE_SECRET',
+      'http://[::ffff:192.168.1.5]:3456?token=WRITE_SECRET',
+      // The worker accepts token/viewToken under ANY path prefix.
+      'http://192.168.1.5:3456/health?token=WRITE_SECRET',
+      'http://10.0.0.7:3456/api/x?token=WRITE_SECRET',
+      'http://192.168.1.5:3456/health?viewToken=READ_SECRET',
+      // Percent-encoded parameter names are decoded by URLSearchParams.
+      'http://192.168.1.5:3456/?%74oken=WRITE_SECRET',
+      'http://192.168.1.5:3456/?%76iewToken=READ_SECRET',
+      'http://h/?%63ardViewToken=CARD_SECRET',
+      // Multiple URLs in one fragment: a later capability link must be found.
+      'see https://example.com/docs,http://192.168.1.5:3456/?token=WRITE_SECRET',
+      'first http://example.com/a then http://[fe80::1]:9/?%74oken=Z',
+      // Dashboard admin token `?t=` (buildDashboardUrl emits root; auth is path-independent).
+      'http://192.168.1.5:9768/?t=DASHBOARD_SECRET',
+      'http://127.0.0.1:9768/?t=DASHBOARD_SECRET',
+      'http://192.168.1.5:9768/workbench?t=DASHBOARD_SECRET',
+      '"http://10.0.0.7:9768/?t=DASH_SECRET"',
       '"http://127.0.0.1:9768?code=SECRET"',
       '[click](http://127.0.0.1:9768/cb?code=SECRET)',
       '`http://localhost:9768/?code=SECRET`',
@@ -515,9 +535,10 @@ describe('plugin observations protocol & host security boundaries', () => {
       'https://t-box.example.com/s/sess1?state=open',
       'https://notlocalhost.example.com/?code=1',
       'check https://github.com/org/repo/pull/42',
-      // Non-root query paths carrying a generic token are not terminal capability links.
+      // Non-root query paths carrying a generic token on a PUBLIC host are not
+      // botmux capability links; local/private hosts are covered below because
+      // the worker accepts token/viewToken under any path prefix.
       'https://example.com/api?token=abc123',
-      'https://10.0.0.7:3456/health?token=abc123',
     ]) {
       expect(containsSensitiveCallbackSecret(benign)).toBe(false);
     }
@@ -560,7 +581,7 @@ describe('plugin observations protocol & host security boundaries', () => {
 
     // Prototype keys are ignored without consuming metadata key budget, and secret-bearing values are dropped.
     const rawMeta = JSON.parse(
-      '{"__proto__":"bad","constructor":"bad","oauth":"http://127.0.0.1:9768/callback?code=SECRET","term":"http://192.168.1.50:3456?token=SECRET","safe":"ok"}',
+      '{"__proto__":"bad","constructor":"bad","oauth":"http://127.0.0.1:9768/callback?code=SECRET","term":"http://192.168.1.50:3456/health?token=SECRET","dash":"http://192.168.1.5:9768/?t=DASH_SECRET","encoded":"http://192.168.1.5:3456/?%74oken=ENC","safe":"ok"}',
     ) as Record<string, unknown>;
     const sanitizedMeta = sanitizeObservationMeta(rawMeta);
     expect(sanitizedMeta).toEqual({ safe: 'ok' });

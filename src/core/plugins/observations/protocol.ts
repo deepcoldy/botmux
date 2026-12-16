@@ -34,69 +34,177 @@ export const PLUGIN_OBSERVATIONS_CIRCUIT_RESTART_PROBE_INTERVAL_MS = 1_000;
 
 const VALID_OBSERVATION_SOURCE_SET = new Set<string>(PLUGIN_OBSERVATION_SOURCES);
 const FORBIDDEN_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const VIEW_TOKEN_QUERY_RE = /[?&#](?:card)?viewToken=/i;
-const SECRET_PARAM_RE = /[?&#](?:code|state|access_token|id_token|token)=/gi;
-const LOOPBACK_HOST_PREFIX_RE = /(?:^|[^a-z0-9._-])(?:https?:\/\/)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
-const CALLBACK_PATH_RE = /\/(?:oauth|auth|login)\/callback(?:[/?#]|$)/i;
-const TERMINAL_SESSION_PATH_RE = /\/s\/[^/?#\s]+(?:[/?#]|$)/i;
-// Direct worker terminal write links when the terminal proxy is unavailable
-// are root-URL capability links (`http://<host>:<workerPort>?token=...`),
-// including LAN/private hosts. Extracted only from an explicit scheme so a
-// non-root path such as `https://example.com/api?token=` cannot be mistaken.
-const ROOT_CAPABILITY_URL_RE = /https?:\/\/[^\s'"`<>）)】\]]+/i;
+// Scheme starts for absolute http(s) URLs. Candidates are extracted with a
+// linear index scan below (no backtracking regex), so comma/punctuation-joined
+// or adjacent URLs in one fragment are all enumerated without O(N^2).
+const SCHEME_START_RE = /https?:\/\//gi;
+const TRAILING_WRAPPER_RE = /[)\]}"'’”』）】、，,。；;：:]+$/;
+const BARE_VIEW_TOKEN_RE = /[?&#](?:card)?viewToken=/i;
+const RELATIVE_CALLBACK_MARKERS = ['/oauth/callback', '/auth/callback', '/login/callback'];
+const CALLBACK_SECRET_PARAM_RE = /[?&#](?:code|state|access_token|id_token|token)=/i;
 
-function segmentHasRootCapabilityToken(segment: string): boolean {
-  const match = ROOT_CAPABILITY_URL_RE.exec(segment);
-  if (!match) return false;
-  let url: URL;
-  try {
-    url = new URL(match[0]);
-  } catch {
-    return false;
-  }
-  return (url.pathname === '/' || url.pathname === '') && url.searchParams.has('token');
+function isUrlDelimiterChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+    || ch === '"' || ch === '\'' || ch === '`' || ch === '<' || ch === '>' || ch === '\\';
 }
 
-/**
- * Strictly O(N) linear scan detecting OAuth callback secrets (`code`/`state`/
- * `access_token`/`id_token`/`token` on loopback or callback paths) and Botmux
- * live terminal capability tokens (`?viewToken=`, `?cardViewToken=`,
- * `/s/<sessionId>?token=` on any host, and root-path `?token=` direct worker
- * links on loopback/LAN/public hosts). Zero catastrophic backtracking.
- */
-export function containsSensitiveCallbackSecret(raw: string | undefined): boolean {
-  if (typeof raw !== 'string' || !raw) return false;
-  if (VIEW_TOKEN_QUERY_RE.test(raw)) return true;
-  SECRET_PARAM_RE.lastIndex = 0;
-  let checkedTokenEnd = -1;
-  let checkedTokenHasTerminalPath = false;
-  let checkedTokenHasRootCapability = false;
-  let match: RegExpExecArray | null;
-  while ((match = SECRET_PARAM_RE.exec(raw)) !== null) {
-    const idx = match.index;
-    const isTokenParam = match[0].toLowerCase().endsWith('token=');
-    if (idx < checkedTokenEnd) {
-      // Every whitespace-delimited token is scanned at most once (strict O(N)).
-      if (isTokenParam && (checkedTokenHasTerminalPath || checkedTokenHasRootCapability)) return true;
-      continue;
-    }
-    let tokenStart = idx;
-    while (tokenStart > 0 && !/\s/.test(raw[tokenStart - 1]!)) tokenStart -= 1;
-    let tokenEnd = idx + match[0].length;
-    while (tokenEnd < raw.length && !/\s/.test(raw[tokenEnd]!)) tokenEnd += 1;
-    checkedTokenEnd = tokenEnd;
-    const token = raw.slice(tokenStart, tokenEnd);
-    checkedTokenHasTerminalPath = TERMINAL_SESSION_PATH_RE.test(token);
-    checkedTokenHasRootCapability = segmentHasRootCapabilityToken(token);
-    if (
-      LOOPBACK_HOST_PREFIX_RE.test(token)
-      || CALLBACK_PATH_RE.test(token)
-      || (isTokenParam && (checkedTokenHasTerminalPath || checkedTokenHasRootCapability))
-    ) {
-      return true;
+function trimTrailingWrappers(candidate: string): string {
+  let result = candidate;
+  for (let i = 0; i < 4; i += 1) {
+    const trimmed = result.replace(TRAILING_WRAPPER_RE, '');
+    if (trimmed === result) break;
+    result = trimmed;
+  }
+  return result;
+}
+
+/** Linear fallback for path-only callback forms (`/oauth/callback?code=…`). */
+function hasRelativeCallbackSecret(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  for (const marker of RELATIVE_CALLBACK_MARKERS) {
+    let from = 0;
+    let idx = lower.indexOf(marker, from);
+    while (idx !== -1) {
+      let start = idx;
+      while (start > 0 && !isUrlDelimiterChar(raw[start - 1]!)) start -= 1;
+      let end = idx + marker.length;
+      while (end < raw.length && !isUrlDelimiterChar(raw[end]!)) end += 1;
+      if (CALLBACK_SECRET_PARAM_RE.test(raw.slice(start, end))) return true;
+      from = idx + marker.length;
+      idx = lower.indexOf(marker, from);
     }
   }
   return false;
+}
+
+/** Classify an IP-literal host (URL.hostname keeps IPv6 brackets in Bun). */
+function isLocalHostname(rawHostname: string): boolean {
+  let host = rawHostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host === 'localhost' || host === '::1') return true;
+
+  // IPv4-mapped IPv6 (WHATWG normalizes `[::ffff:192.168.1.5]` to hex groups).
+  const mappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (mappedDotted?.[1]) return isPrivateIpv4(mappedDotted[1]);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (mappedHex?.[1] && mappedHex?.[2]) {
+    const hi = Number.parseInt(mappedHex[1], 16);
+    const lo = Number.parseInt(mappedHex[2], 16);
+    return isPrivateIpv4([(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.'));
+  }
+
+  if (host.includes(':')) {
+    // Remaining IPv6 literals: link-local fe80::/10 or unique-local fc00::/7.
+    const firstGroup = Number.parseInt(host.split(':')[0]!.replace(/^0+/, '') || '0', 16);
+    if ((firstGroup & 0xffc0) === 0xfe80) return true;
+    if ((firstGroup & 0xfe00) === 0xfc00) return true;
+    return false;
+  }
+  return isPrivateIpv4(host);
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!parts) return false;
+  const octets = [parts[1], parts[2], parts[3], parts[4]].map(Number);
+  if (octets.some(n => Number.isNaN(n) || n > 255)) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  return false;
+}
+
+function isCallbackPath(pathname: string): boolean {
+  return /^\/(?:oauth|auth|login)\/callback(?:\/|$)/i.test(pathname);
+}
+
+function isTerminalSessionPath(pathname: string): boolean {
+  return /^\/s\/[^/]+(?:\/|$)/.test(pathname);
+}
+
+/**
+ * Decode both the query and the fragment (implicit OAuth flow puts tokens in
+ * the fragment) into one parameter map. URLSearchParams percent-decodes names
+ * and values, so `%74oken` is recognized as `token`.
+ */
+function urlParams(url: URL): URLSearchParams {
+  const params = new URLSearchParams();
+  url.searchParams.forEach((value, key) => params.append(key, value));
+  if (url.hash.length > 1) {
+    try {
+      new URLSearchParams(url.hash.slice(1)).forEach((value, key) => params.append(key, value));
+    } catch { /* malformed fragment: query params already considered */ }
+  }
+  return params;
+}
+
+function urlHasSensitiveSecret(url: URL): boolean {
+  const local = isLocalHostname(url.hostname);
+  const callback = isCallbackPath(url.pathname);
+  const terminalSession = isTerminalSessionPath(url.pathname);
+  const rootPath = url.pathname === '/' || url.pathname === '';
+  const params = urlParams(url);
+
+  // Botmux-specific terminal capability parameter names are sensitive on any
+  // host/path (the worker accepts them under any prefix).
+  if (params.has('viewToken') || params.has('cardViewToken')) return true;
+  // Dashboard admin token (`?t=`): the generated entry is root on any host;
+  // the auth check itself is path-independent, so local hosts match any path.
+  if (params.has('t') && (local || rootPath)) return true;
+  // Terminal write token: path-independent on local worker hosts, `/s/<id>`
+  // reverse-proxy links on any host, and root direct-worker links on any host.
+  if (params.has('token') && (local || terminalSession || rootPath)) return true;
+  // OAuth credentials are only meaningful on local callback flows or the
+  // canonical `/oauth|auth|login/callback` paths (never a generic public `?code=`).
+  if (
+    (params.has('code') || params.has('state') || params.has('access_token') || params.has('id_token'))
+    && (local || callback)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detect Botmux credential-bearing URLs in arbitrary text. Enumerates every
+ * absolute http(s) candidate and parses it with the same URL/URLSearchParams
+ * semantics the servers use, so percent-encoded parameter names, bracketed
+ * IPv6 literals, non-root capability paths, and multiple URLs per fragment are
+ * all covered. A small linear fallback covers path-only callback forms. The
+ * scan is O(input) with no catastrophic backtracking.
+ */
+export function containsSensitiveCallbackSecret(raw: string | undefined): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+
+  // Collect every scheme start in one linear pass, then carve disjoint spans
+  // between consecutive starts so each URL is parsed once and joined URLs are
+  // not swallowed by a greedy match.
+  const starts: number[] = [];
+  SCHEME_START_RE.lastIndex = 0;
+  let scheme: RegExpExecArray | null;
+  while ((scheme = SCHEME_START_RE.exec(raw)) !== null) starts.push(scheme.index);
+
+  for (let i = 0; i < starts.length; i += 1) {
+    const start = starts[i]!;
+    const hardEnd = i + 1 < starts.length ? starts[i + 1]! : raw.length;
+    let end = start;
+    while (end < hardEnd && !isUrlDelimiterChar(raw[end]!)) end += 1;
+    const candidate = trimTrailingWrappers(raw.slice(start, end));
+    // Credentials ride in the query/fragment; skip path-only candidates so the
+    // 10k-repetition adversarial inputs stay linear and cheap.
+    if (!/[?#]/.test(candidate)) continue;
+    try {
+      if (urlHasSensitiveSecret(new URL(candidate))) return true;
+    } catch {
+      // Malformed candidate: keep scanning later URLs.
+    }
+  }
+
+  if (BARE_VIEW_TOKEN_RE.test(raw)) return true;
+  return hasRelativeCallbackSecret(raw);
 }
 
 export function isPluginObservationSource(value: unknown): value is PluginObservationSource {
