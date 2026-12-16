@@ -165,7 +165,7 @@ import {
   policyOffTombstoneValid,
   provenancePendingContent,
   provenancePendingNonce,
-  writeWorkerSendCred,
+  syncWorkerSendCredForSpawn,
   botHomePath,
   shouldRedirectCliData,
   buildCliExecutableReadCarveOuts,
@@ -49634,19 +49634,22 @@ async function spawnCliBody(
   // deny-by-default never exposes) — the secret never travels via env/argv (no
   // cross-bot `ps aux` leak) and the CLI never needs to escape the sandbox.
   // The worker itself runs on the host (NOT sandboxed) and keeps full access.
-  if (sandboxRequested && process.env.SESSION_DATA_DIR) {
-    try {
-      // In place on purpose (see writeSendCredFile): a rename would defeat the
-      // running Linux mask and leave a readable temp sibling in BOT_HOME.
-      writeWorkerSendCred(process.env.SESSION_DATA_DIR, {
+  // apiOnly is the security-sensitive transition: revoke any pre-flip direct
+  // secret even when this spawn is non-sandboxed. syncWorkerSendCredForSpawn
+  // makes a failed apiOnly revocation fatal to this spawn; ordinary sandboxed
+  // writes retain their historical best-effort warning behavior.
+  if (process.env.SESSION_DATA_DIR) {
+    syncWorkerSendCredForSpawn({
+      sessionDataDir: process.env.SESSION_DATA_DIR,
+      sandboxRequested,
+      cred: {
         larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, larkHosted: cfg.larkHosted,
         ...(cfg.larkClientAssertion ? { clientAssertion: cfg.larkClientAssertion } : {}),
         ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
         brand: cfg.brand, apiOnly: cfg.apiOnly, feedback: cfg.feedback,
-      });
-    } catch (e) {
-      log(`[sandbox] WARN could not write send-cred file: ${(e as Error).message}`);
-    }
+      },
+      onWarning: e => log(`[sandbox] WARN could not write send-cred file: ${e.message}`),
+    });
   }
   // In the file sandbox, canonicalize the workingDir handed to buildArgs. CLIs
   // that pass it as a chdir arg (codex/traex `-C`) fail otherwise on a symlinked
