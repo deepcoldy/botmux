@@ -7440,26 +7440,47 @@ async function cmdProtectedTopic(argv: string[]): Promise<void> {
     console.error(`❌ ${ISOLATED_CLI_OFFLINE_ERROR}`);
     process.exit(1);
   }
-  const { enableProtectedTopic, rollbackProtectedTopic, protectedBotRefusals, protectedRowRefusals } =
-    await import('./services/protected-topic-migration.js');
+  const migration = await import('./services/protected-topic-migration.js');
+  const { readFleetStatus, fleetCommandPath, resolveFleetBotByAppId } = await import('./core/fleet-runtime.js');
+  const { readFleetCommands } = await import('./core/fleet-command-queue.js');
+  const { readSessionRowSnapshot } = await import('./services/session-store.js');
+  const { getLoadedConfigPath } = await import('./bot-registry.js');
   const dataDir = resolveDataDir();
-  const loadBot = () => loadBotConfigs().find(b => b.larkAppId === appId) as
-    import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined;
+  const loadConfig = (): import('./services/protected-topic-migration.js').ProtectedTopicConfig => ({
+    bot: loadBotConfigs().find(b => b.larkAppId === appId) as import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined,
+    globalPlugins: readGlobalConfig({ fresh: true }).plugins as string[] | undefined,
+  });
+  // Resolve once to learn which bots config file is authoritative; the real
+  // read happens again inside the stop window.
+  loadConfig();
+  const window = migration.fleetStopWindow({
+    fleetLockTarget: PM2_FLEET_MUTATION_LOCK_TARGET,
+    configLockTargets: [getLoadedConfigPath() ?? BOTS_JSON_FILE, globalConfigPath()],
+    member: { appId: appId!, name: resolveFleetBotByAppId(appId!)?.name },
+    readStatus: () => readFleetStatus(),
+    readCommands: () => readFleetCommands(fleetCommandPath()),
+  });
   const report = (r: { outcome: string } & Record<string, unknown>): never => {
     const ok = r.outcome === 'applied' || r.outcome === 'rolled_back' || r.outcome === 'eligible';
     console.log(JSON.stringify(r));
     process.exit(ok ? 0 : 2);
   };
   if (sub === 'check') {
-    const read = readSessionRowAsHost({ sessionId: sessionId!, larkAppId: appId! }, { dataDir });
-    if (read.outcome !== 'ok') report(read as { outcome: string });
-    const reasons = [...protectedBotRefusals(loadBot()), ...protectedRowRefusals((read as { row: import("./types.js").Session }).row)];
+    // Read-only: no locks, no schema bootstrap, no lease claim.
+    const read = readSessionRowSnapshot({ sessionId: sessionId!, larkAppId: appId! }, dataDir);
+    if (read.outcome !== 'ok') report(read);
+    const cfg = loadConfig();
+    const reasons = [
+      ...window.refusals(),
+      ...migration.protectedBotRefusals(cfg),
+      ...migration.protectedRowRefusals((read as { row: import('./types.js').Session }).row, cfg.bot),
+    ];
     report(reasons.length ? { outcome: 'refused', reasons } : { outcome: 'eligible' });
   }
   if (sub === 'enable') {
-    report(enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, loadBot }) as { outcome: string });
+    report(migration.enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, window, loadConfig }) as { outcome: string });
   }
-  report(rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir }) as { outcome: string });
+  report(migration.rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir, window }) as { outcome: string });
 }
 
 async function cmdSuspend(): Promise<void> {

@@ -8,8 +8,8 @@
  * Run:  bunx vitest run test/protected-topic-migration.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -22,11 +22,18 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
-import { init, listSessions, getSession, __testOnly_setBeforeUnownedRowBegin } from '../src/services/session-store.js';
+import { init, listSessions, getSession, updateSession, readSessionRowSnapshot, __testOnly_setBeforeUnownedRowBegin } from '../src/services/session-store.js';
+import { withFileLockSync } from '../src/utils/file-lock.js';
 import {
   enableProtectedTopic,
   rollbackProtectedTopic,
+  fleetStopWindow,
+  stopWindowRefusals,
+  workerProtectedProfileAvailable,
+  type FleetCommandLike,
+  type FleetStatusLike,
   type ProtectedTopicBotFacts,
+  type StopWindow,
 } from '../src/services/protected-topic-migration.js';
 import {
   seedPersistedSessionRows,
@@ -56,12 +63,57 @@ function protectedBot(extra: Partial<ProtectedTopicBotFacts> = {}): ProtectedTop
 }
 
 const gone = () => 'missing' as const;
+const AT_REST: FleetStatusLike = { supervisorAlive: true, rows: [{ name: 'bot-a', appId: APP, status: 'stopped', alive: false }] };
 
-function enable(opts: { bot?: () => ProtectedTopicBotFacts | undefined; probe?: () => 'missing' | 'exists' | 'unknown' } = {}) {
+function fleetLock(): string { return join(tempDir, 'pm2-fleet-mutation'); }
+
+function window(status: FleetStatusLike = AT_REST, commands: FleetCommandLike[] = []): StopWindow {
+  return fleetStopWindow({
+    fleetLockTarget: fleetLock(),
+    configLockTargets: [join(tempDir, 'bots.json'), join(tempDir, 'config.json')],
+    member: { appId: APP, name: 'bot-a' },
+    readStatus: () => status,
+    readCommands: () => commands,
+  });
+}
+
+/** What a queued `start-bot` does: take the fleet mutation lock, then the new
+ *  daemon loads the store. `lease: false` models a daemon whose occupancy
+ *  lease write failed — it runs without a lease, from its in-memory rows. */
+function queuedStart(opts: { lease: boolean }): 'started' | 'blocked' {
+  try {
+    withFileLockSync(fleetLock(), () => {
+      init(APP, opts.lease ? { occupancy: { bootId: 'boot-new', pid: process.pid } } : {});
+      listSessions();
+    }, { maxWaitMs: 200 });
+    return 'started';
+  } catch { return 'blocked'; }
+}
+
+/** The started daemon later persists an unrelated change from its memory. */
+function daemonRenamesTopic(): void {
+  const s = getSession(SID)!;
+  updateSession({ ...s, title: 'renamed-by-daemon' });
+}
+
+function enable(opts: {
+  bot?: () => ProtectedTopicBotFacts | undefined;
+  probe?: () => 'missing' | 'exists' | 'unknown';
+  window?: StopWindow;
+} = {}) {
   return enableProtectedTopic({
     appId: APP, sessionId: SID, dataDir: tempDir,
-    loadBot: opts.bot ?? (() => protectedBot()),
+    window: opts.window ?? window(),
+    loadConfig: () => ({ bot: (opts.bot ?? (() => protectedBot()))() }),
     probe: opts.probe ?? gone,
+    platform: 'darwin',
+  });
+}
+
+function rollback(migrationId: string, opts: { probe?: () => 'missing' | 'exists' | 'unknown'; window?: StopWindow; sessionId?: string } = {}) {
+  return rollbackProtectedTopic({
+    appId: APP, sessionId: opts.sessionId ?? SID, migrationId, dataDir: tempDir,
+    window: opts.window ?? window(), probe: opts.probe ?? gone,
   });
 }
 
@@ -86,48 +138,92 @@ afterEach(() => {
   try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
-describe('mutual exclusion with daemon start', () => {
-  it('refuses when a queued start completes (daemon load claims the lease) between the pre-check and BEGIN IMMEDIATE', () => {
+describe('stop window: mutual exclusion with daemon start', () => {
+  it('enable: a queued start during the window is blocked; even a lease-less daemon then loads the committed row', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
-    __testOnly_setBeforeUnownedRowBegin(() => {
-      // The real daemon load path: init as store owner with an occupancy holder,
-      // then load() — which claims the lease inside its own BEGIN IMMEDIATE.
-      init(APP, { occupancy: { bootId: 'boot-new', pid: process.pid } });
-      listSessions();
-    });
-    const result = enable();
-    expect(result).toEqual({ outcome: 'owned', heldBy: 'lease' });
-    expect(rows()[SID].protectedResults).toBeUndefined();
-    expect(ledger()).toEqual([]);
+    let attempt: string | undefined;
+    __testOnly_setBeforeUnownedRowBegin(() => { attempt = queuedStart({ lease: false }); });
+    const r = enable();
+    expect(r.outcome).toBe('applied');
+    // The blocked start goes ahead once the window is released.
+    if (attempt === 'blocked') expect(queuedStart({ lease: false })).toBe('started');
+    daemonRenamesTopic();
+    expect(rows()[SID]).toMatchObject({ title: 'renamed-by-daemon', protectedResults: true });
+    expect(ledger()).toMatchObject([{ state: 'applied' }]);
+    expect(attempt).toBe('blocked');
   });
 
-  it('refuses when a live lease exists before the command runs', () => {
+  it('rollback: same timing, the restored value survives a lease-less daemon', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const r = enable();
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    init('test-app');
+    let attempt: string | undefined;
+    __testOnly_setBeforeUnownedRowBegin(() => { attempt = queuedStart({ lease: false }); });
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+    if (attempt === 'blocked') expect(queuedStart({ lease: false })).toBe('started');
+    daemonRenamesTopic();
+    expect('protectedResults' in rows()[SID]).toBe(false);
+    expect(ledger()).toMatchObject([{ state: 'rolled_back' }]);
+    expect(attempt).toBe('blocked');
+  });
+
+  it('a daemon whose lease is recorded is still refused by the in-transaction lease check', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     seedOccupancyLease(tempDir, APP, { ownerPid: process.pid, bootId: 'b', leaseUntil: Date.now() + 60_000 });
     expect(enable()).toEqual({ outcome: 'owned', heldBy: 'lease' });
     expect(ledger()).toEqual([]);
   });
 
-  it('a daemon that loads after commit sees the migrated row', () => {
+  it('refuses unless the bot is at rest with nothing queued for it', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
-    const r = enable();
-    expect(r.outcome).toBe('applied');
-    init(APP, { occupancy: { bootId: 'boot-after', pid: process.pid } });
-    expect(getSession(SID)?.protectedResults).toBe(true);
+    for (const status of ['online', 'launching']) {
+      const w = window({ supervisorAlive: true, rows: [{ name: 'bot-a', appId: APP, status, alive: false }] });
+      expect(enable({ window: w })).toEqual({ outcome: 'refused', reasons: [`bot_not_stopped:${status}`] });
+    }
+    expect(enable({ window: window(AT_REST, [{ op: 'start-bot', name: 'bot-a', appId: APP }]) }))
+      .toEqual({ outcome: 'refused', reasons: ['bot_command_pending'] });
+    expect(enable({ window: window({ supervisorAlive: false, rows: [{ name: 'bot-a', appId: APP, status: 'online', alive: true }] }) }))
+      .toEqual({ outcome: 'refused', reasons: ['bot_process_alive'] });
+    expect(ledger()).toEqual([]);
+    expect(rows()[SID].protectedResults).toBeUndefined();
   });
 
-  it('rollback is refused the same way when a start completes in the window', () => {
+  it('at-rest rules', () => {
+    const m = { appId: APP, name: 'bot-a' };
+    expect(stopWindowRefusals(m, AT_REST, [])).toEqual([]);
+    expect(stopWindowRefusals(m, { supervisorAlive: true, rows: [{ name: 'bot-a', status: 'errored' }] }, [])).toEqual([]);
+    expect(stopWindowRefusals(m, { supervisorAlive: false, rows: [{ name: 'bot-a', status: 'online', alive: false }] }, [])).toEqual([]);
+    expect(stopWindowRefusals(m, { supervisorAlive: false, supervisorVerification: 'unverifiable', rows: [] }, []))
+      .toEqual(['fleet_supervisor_unverifiable']);
+    expect(stopWindowRefusals(m, AT_REST, [{ op: 'stop-bot', name: 'other', appId: 'appB' }])).toEqual([]);
+  });
+
+  it('holds the bot config locks while it reads config and commits', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
-    const r = enable();
-    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    let configWrite: string | undefined;
     __testOnly_setBeforeUnownedRowBegin(() => {
-      init(APP, { occupancy: { bootId: 'boot-new', pid: process.pid } });
-      listSessions();
+      try { withFileLockSync(join(tempDir, 'bots.json'), () => undefined, { maxWaitMs: 200 }); configWrite = 'written'; }
+      catch { configWrite = 'blocked'; }
     });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: gone }))
-      .toEqual({ outcome: 'owned', heldBy: 'lease' });
-    expect(rows()[SID].protectedResults).toBe(true);
-    expect(ledger()[0].state).toBe('applied');
+    expect(enable().outcome).toBe('applied');
+    expect(configWrite).toBe('blocked');
+  });
+});
+
+describe('check stays read-only', () => {
+  it('does not create tables in an old store', () => {
+    const path = sessionStorePath(tempDir, APP);
+    mkdirSync(dirname(path), { recursive: true });
+    const db = new DatabaseSync(path);
+    db.exec('CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT, row TEXT)');
+    db.prepare('INSERT INTO sessions VALUES (?, ?, ?)').run(SID, 'active', JSON.stringify(oldTopic()));
+    db.close();
+    expect(readSessionRowSnapshot({ sessionId: SID, larkAppId: APP }, tempDir)).toMatchObject({ outcome: 'ok' });
+    const after = new DatabaseSync(path);
+    const tables = (after.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name: string }[]).map(t => t.name);
+    after.close();
+    expect(tables).toEqual(['sessions']);
   });
 });
 
@@ -198,7 +294,7 @@ describe('eligibility', () => {
 
   it('reports missing for an unknown topic', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
-    expect(enableProtectedTopic({ appId: APP, sessionId: 'nope', dataDir: tempDir, loadBot: () => protectedBot(), probe: gone }))
+    expect(enableProtectedTopic({ appId: APP, sessionId: 'nope', dataDir: tempDir, window: window(), loadConfig: () => ({ bot: protectedBot() }), probe: gone, platform: 'darwin' }))
       .toEqual({ outcome: 'missing' });
   });
 });
@@ -220,12 +316,12 @@ describe('ledger and rollback', () => {
     const r = enable();
     if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
     expect(ledger()).toMatchObject([{ id: r.migrationId, session_id: SID, original_present: 0, state: 'applied' }]);
-    const back = rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: gone });
+    const back = rollback(r.migrationId);
     expect(back).toMatchObject({ outcome: 'rolled_back', restored: 'absent' });
     expect('protectedResults' in rows()[SID]).toBe(false);
     expect(ledger()[0].state).toBe('rolled_back');
     // Second rollback of the same id is refused.
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: gone }))
+    expect(rollback(r.migrationId))
       .toMatchObject({ outcome: 'refused', reasons: ['migration_rolled_back'] });
   });
 
@@ -233,21 +329,21 @@ describe('ledger and rollback', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ protectedResults: false }) });
     const r = enable();
     if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
-    rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: gone });
+    rollback(r.migrationId);
     expect(rows()[SID].protectedResults).toBe(false);
   });
 
   it('refuses unknown ids, ids of another topic, and rollback while the executor exists', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: 'pm-x', dataDir: tempDir, probe: gone }))
+    expect(rollback('pm-x'))
       .toMatchObject({ reasons: ['migration_unknown'] });
     const r = enable();
     if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
     const other = '99999999-2222-4333-8444-555555555555';
     seedPersistedSessionRows(tempDir, APP, { [other]: oldTopic({ sessionId: other }) });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: other, migrationId: r.migrationId, dataDir: tempDir, probe: gone }))
+    expect(rollback(r.migrationId, { sessionId: other }))
       .toMatchObject({ reasons: ['migration_session_mismatch'] });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: () => 'exists' }))
+    expect(rollback(r.migrationId, { probe: () => 'exists' }))
       .toMatchObject({ reasons: ['row_executor_alive'] });
     expect(rows()[SID].protectedResults).toBe(true);
   });
@@ -258,7 +354,7 @@ describe('ledger and rollback', () => {
     if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
     const cur = rows()[SID];
     seedPersistedSessionRows(tempDir, APP, { [SID]: { ...cur, protectedResults: false } });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: r.migrationId, dataDir: tempDir, probe: gone }))
+    expect(rollback(r.migrationId))
       .toMatchObject({ reasons: ['row_changed_since_migration'] });
   });
 
@@ -266,12 +362,47 @@ describe('ledger and rollback', () => {
     seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
     const a = enable();
     if (a.outcome !== 'applied') throw new Error(JSON.stringify(a));
-    rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: a.migrationId, dataDir: tempDir, probe: gone });
+    rollback(a.migrationId);
     const b = enable();
     if (b.outcome !== 'applied') throw new Error(JSON.stringify(b));
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: a.migrationId, dataDir: tempDir, probe: gone }))
+    expect(rollback(a.migrationId))
       .toMatchObject({ reasons: ['migration_rolled_back'] });
-    expect(rollbackProtectedTopic({ appId: APP, sessionId: SID, migrationId: b.migrationId, dataDir: tempDir, probe: gone }).outcome)
+    expect(rollback(b.migrationId).outcome)
       .toBe('rolled_back');
   });
 });
+
+describe('worker profile gate and clock', () => {
+  it('refuses topics whose worker would not run the managed binding', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ existingAppServerEndpoint: 'ws://127.0.0.1:9' }) });
+    expect(enable()).toMatchObject({ outcome: 'refused', reasons: ['row_worker_profile_unavailable'] });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    expect(enable({ bot: () => protectedBot({ apiOnly: true }) }))
+      .toMatchObject({ outcome: 'refused', reasons: ['row_worker_profile_unavailable'] });
+    expect(enable({ bot: () => protectedBot({ larkToolBinding: false }) }))
+      .toMatchObject({ outcome: 'refused', reasons: ['row_worker_profile_unavailable'] });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ workflowNode: { id: 'n' } }) });
+    expect(enable()).toMatchObject({ outcome: 'refused', reasons: ['row_worker_profile_unavailable'] });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic({ adoptedFrom: { kind: 'tmux' } }) });
+    expect(enable()).toMatchObject({ outcome: 'refused', reasons: expect.arrayContaining(['row_worker_profile_unavailable']) });
+    expect(ledger()).toEqual([]);
+  });
+
+  it('mirrors the worker gate for an ordinary oncall topic', () => {
+    expect(workerProtectedProfileAvailable(oldTopic() as never, protectedBot(), 'darwin')).toBe(true);
+    expect(workerProtectedProfileAvailable(oldTopic() as never, protectedBot(), 'win32')).toBe(false);
+  });
+
+  it('decides the latest migration by commit order even if the clock went back', () => {
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const at = (iso: string) => () => new Date(iso);
+    const base = { appId: APP, sessionId: SID, dataDir: tempDir, loadConfig: () => ({ bot: protectedBot() }), probe: gone, platform: 'darwin' as const };
+    const a = enableProtectedTopic({ ...base, window: window(), now: at('2026-12-16T12:00:00Z') });
+    if (a.outcome !== 'applied') throw new Error(JSON.stringify(a));
+    expect(rollback(a.migrationId).outcome).toBe('rolled_back');
+    const b = enableProtectedTopic({ ...base, window: window(), now: at('2026-12-16T11:00:00Z') });
+    if (b.outcome !== 'applied') throw new Error(JSON.stringify(b));
+    expect(rollback(b.migrationId).outcome).toBe('rolled_back');
+  });
+});
+

@@ -7221,6 +7221,30 @@ export function runSessionRowStepUnowned<T>(
   return runUnownedRowTxn<T>(target, options, step);
 }
 
+/**
+ * Read one row without bootstrapping or writing anything: no schema creation,
+ * no lease claim, no transaction. For read-only host inspections (`check`),
+ * which must leave an old store exactly as found.
+ */
+export function readSessionRowSnapshot(
+  target: { sessionId: string; larkAppId: string },
+  dataDir: string,
+): { outcome: 'ok'; row: Session } | { outcome: 'missing' | 'unmigrated' } {
+  const presence = classifyStorePresence(target.larkAppId, dataDir);
+  if (presence === 'unmigrated') return { outcome: 'unmigrated' };
+  if (presence === 'absent') return { outcome: 'missing' };
+  const db = openDbForRead(storeDbPath(target.larkAppId, dataDir));
+  try {
+    const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(target.sessionId) as { row: string } | undefined;
+    return hit ? { outcome: 'ok', row: JSON.parse(hit.row) as Session } : { outcome: 'missing' };
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return { outcome: 'missing' };
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
 let testOnlyBeforeUnownedRowBegin: ((target: { sessionId: string; larkAppId: string }) => void) | undefined;
 /** Runs after the pre-transaction holder probe and before BEGIN IMMEDIATE. */
 export function __testOnly_setBeforeUnownedRowBegin(
