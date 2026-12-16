@@ -12,6 +12,7 @@ import {
   type SuperAgentRouterCallbackPayload,
   type SuperAgentWorkerDeliverPayload,
 } from '../src/core/superagent/service.js';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 
 const tempDirs: string[] = [];
 
@@ -3228,6 +3229,63 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
       expect(staleCard.header.title.content).toContain('较早回合回传');
       expect(staleCard.header.template).toBe('blue');
       expect(staleCard.body.elements[0].content).toBe(sample);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('显式 relay 拒绝纯 Unicode 空白内容（NBSP/U+3000/VT/FF），不据此完成工单', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '空白回传', brief: '校验 Unicode 空白' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const ticketId = String(routed.ticketId ?? 'T-1');
+      const cardsAfterRoute = h.sentCards.length;
+      for (const ws of ['\u00a0', '\u3000', '\v', '\f', '\u2003']) {
+        await expect(h.service.handleCli(
+          { action: 'relay', ticketId, status: 'completed', message: ws.repeat(12) },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool' },
+        )).rejects.toMatchObject({ status: 400, code: 'missing_message' } satisfies Partial<SuperAgentError>);
+      }
+      // 除路由回执卡外没有发出任何回传卡。
+      expect(h.sentCards).toHaveLength(cardsAfterRoute);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('超长中文/emoji 回传卡的真实请求体不超过飞书 30KB 预算', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '超长卡片', brief: '校验字节预算' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', callerOpenId: 'ou_owner' },
+      );
+      const threadRoot = String(routed.threadRoot);
+      const messages = ['中'.repeat(20_001), '😀'.repeat(10_001)];
+      for (let i = 0; i < messages.length; i += 1) {
+        // 每条消息用一个新 Worker turn，避免 relay 回执按 turnId 去重而不再发卡。
+        await h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', messageId: `om_byte_turn_${i}`,
+          text: `#T-1 补充汇报 ${i}`, senderOpenId: 'ou_owner', isSlashCommand: false,
+        });
+        const turnId = h.localWorkerTurns.at(-1)!.turnId;
+        const cardsBefore = h.sentCards.length;
+        await h.service.handleCli(
+          { action: 'relay', ticketId: 'T-1', status: 'completed', message: messages[i], workerTurnId: turnId },
+          { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: threadRoot, turnId },
+        );
+        expect(h.sentCards.length).toBeGreaterThan(cardsBefore);
+        const captured = h.sentCards.at(-1)!;
+        const requestBytes = turnReplyCardRequestBytes(captured.cardJson, captured.chatId);
+        expect(requestBytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+        // 仍保留了大段正文，而不是只剩省略号。
+        const card = JSON.parse(captured.cardJson);
+        const body: string = card.body.elements[0].content;
+        expect(body.length).toBeGreaterThan(3000);
+      }
     } finally {
       h.service.close();
     }

@@ -45,7 +45,7 @@ export const SUPERAGENT_LIMITS = {
   maxStickyWindowMs: 86_400_000,
   maxTitleChars: 120,
   maxSummaryChars: 500,
-  /** 回传卡片正文上限：保留 Markdown 结构，仅在超长时于安全边界截断。 */
+  /** 回传卡片正文的字符预上限；最终还要按飞书 30KB 请求体字节预算再收紧（见 fitMarkdownToCardWire）。 */
   maxRelayContentChars: 20_000,
   maxReasonChars: 600,
   /** 入站认领只覆盖“交接给 Worker/Router”这一小段；启动时上一轮租约立即到期。 */
@@ -660,7 +660,10 @@ export function normalizeCardMarkdown(text: string | undefined): string {
   return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
 }
 
+// 顶层围栏只允许 0-3 空格缩进（CommonMark）；列表内容里的围栏可随列表缩进更深。
 const MARKDOWN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+// 扫描正文状态时用宽松版：任何缩进的围栏行都按围栏处理，以便跳过代码体内的 ` 和 *。
+const MARKDOWN_FENCE_RE_ANY_INDENT = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 
 interface MarkdownFenceState {
   char: string;
@@ -681,6 +684,37 @@ function openFenceAtEnd(text: string): MarkdownFenceState | undefined {
   let fence: MarkdownFenceState | undefined;
   for (const line of text.split('\n')) fence = updateMarkdownFence(line, fence);
   return fence;
+}
+
+interface DeepFenceOpen {
+  /** 开围栏行在文本中的起始偏移。 */
+  lineStart: number;
+  indent: number;
+}
+
+/**
+ * 若前缀结尾停在一个「深缩进（≥4 空格）且未闭合」的围栏里，返回该开围栏行的起始偏移。
+ * 这种围栏可能是嵌套列表项内容（合法），也可能是顶层缩进代码块（按字面量），
+ * 都无法用列 0 的闭合符安全收尾（闭合符可能落进代码正文），因此交给调用方整段截到开围栏之前。
+ */
+function unclosedDeepFenceLineStart(text: string): DeepFenceOpen | undefined {
+  let fence: { char: string; length: number; lineStart: number; indent: number } | undefined;
+  let offset = 0;
+  for (const line of text.split('\n')) {
+    const match = MARKDOWN_FENCE_RE_ANY_INDENT.exec(line);
+    if (match) {
+      const marker = match[1]!;
+      const rest = match[2] ?? '';
+      const indent = line.length - line.trimStart().length;
+      if (!fence) {
+        fence = { char: marker[0]!, length: marker.length, lineStart: offset, indent };
+      } else if (marker[0] === fence.char && marker.length >= fence.length && rest.trim() === '') {
+        fence = undefined;
+      }
+    }
+    offset += line.length + 1;
+  }
+  return fence && fence.indent >= 4 ? { lineStart: fence.lineStart, indent: fence.indent } : undefined;
 }
 
 function isLowSurrogate(code: number): boolean {
@@ -727,7 +761,7 @@ function repairOpenMarkdown(head: string): string {
     if (atLineStart) {
       const nl = head.indexOf('\n', i);
       const line = head.slice(i, nl === -1 ? head.length : nl);
-      const match = MARKDOWN_FENCE_RE.exec(line);
+      const match = MARKDOWN_FENCE_RE_ANY_INDENT.exec(line);
       if (!fence && match) {
         fence = { char: match[1]![0]!, length: match[1]!.length };
         i = nl === -1 ? head.length : nl + 1;
@@ -736,6 +770,14 @@ function repairOpenMarkdown(head: string): string {
       }
       if (fence && match && match[1]![0] === fence.char && match[1]!.length >= fence.length && (match[2] ?? '').trim() === '') {
         fence = undefined;
+        i = nl === -1 ? head.length : nl + 1;
+        atLineStart = true;
+        continue;
+      }
+      // 空行结束当前段落：行内标记不能跨段落闭合，否则会在无关末段追加可见的 ** 或反引号。
+      if (!fence && line.trim() === '') {
+        inlineCodeMarker = undefined;
+        boldOpen = false;
         i = nl === -1 ? head.length : nl + 1;
         atLineStart = true;
         continue;
@@ -822,14 +864,22 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
   if (max <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, max);
 
   const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
-  let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
+  const chooseCut = (budget: number): number => surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, budget));
+  // 深缩进/列表围栏无法可靠补闭合符时，把切点回退到该围栏开行行首，避免闭合标记落进代码正文。
+  const avoidDeepFence = (cut: number): number => {
+    const deep = unclosedDeepFenceLineStart(normalized.slice(0, cut));
+    return deep ? surrogateAwareCut(normalized, deep.lineStart) : cut;
+  };
+  const headOf = (cut: number): string =>
+    repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t\n]+$/, ''));
 
-  let head = repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t]+$/, ''));
+  let cut = avoidDeepFence(chooseCut(headBudget));
+  let head = headOf(cut);
   while (head.length + CARD_TRUNCATE_SUFFIX.length > max) {
     const overflow = head.length + CARD_TRUNCATE_SUFFIX.length - max;
     // cut 每轮严格减小（overflow >= 1），cut=0 时修复结果为空、循环必然结束。
-    cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
-    head = repairOpenMarkdown(normalized.slice(0, cut).replace(/[ \t]+$/, ''));
+    cut = avoidDeepFence(surrogateAwareCut(normalized, Math.max(0, cut - overflow)));
+    head = headOf(cut);
   }
   return `${head}${CARD_TRUNCATE_SUFFIX}`;
 }

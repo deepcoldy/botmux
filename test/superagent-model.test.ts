@@ -322,4 +322,48 @@ describe('superagent card markdown rendering', () => {
     expect(truncateMarkdown(special, 1000)).not.toContain('&amp;');
     expect(truncateMarkdown(special, 1000)).not.toContain('&lt;');
   });
+
+  it('truncateMarkdown 行内标记不跨段落闭合，不在无关末段追加可见标记', () => {
+    const bold = `**unclosed\n\n${'plain text '.repeat(40)}`;
+    const boldOut = truncateMarkdown(bold, 100);
+    // 末段是普通文本，旧实现会在末尾补一个原文不存在的 **；源段自身的单个 ** 作为字面量保留。
+    expect(boldOut.endsWith('**\n\n…')).toBe(false);
+    expect(boldOut).toContain('plain text');
+    expect(boldOut).not.toContain('plain text**');
+    expect(boldOut).toContain('**unclosed');
+
+    const code = '`unclosed\n\n' + 'plain text '.repeat(40);
+    const codeOut = truncateMarkdown(code, 100);
+    expect(codeOut.endsWith('`\n\n…')).toBe(false);
+    expect(codeOut).toContain('plain text');
+    // 第一段的未闭合反引号是源文自身的字面标记，不应被搬到末段。
+    expect(codeOut).not.toMatch(/plain text`/);
+    expect(codeOut).toContain('`unclosed');
+  });
+
+  it('truncateMarkdown 对嵌套列表中的深缩进围栏保守截到开围栏之前，不注入闭合符', () => {
+    const nested = '- outer\n  - inner\n\n    ```ts\n' + 'x'.repeat(200) + '\n    ```\n';
+    const out = truncateMarkdown(nested, 100);
+    expect(out.length).toBeLessThanOrEqual(100);
+    // 旧实现把追加的 ``` 落在代码正文同一行，渲染进 <pre><code>。
+    expect(out).not.toContain('xxxx```');
+    expect(out).not.toContain('```ts\n');
+    expect(out).toContain('- outer');
+    expect(out.endsWith('…')).toBe(true);
+
+    // 常规列 0 围栏仍正常闭合。
+    const normal = '```ts\n' + 'y'.repeat(200) + '\n```\n';
+    const normalOut = truncateMarkdown(normal, 100);
+    expect(normalOut.length).toBeLessThanOrEqual(100);
+    expect(normalOut.endsWith('```\n\n…')).toBe(true);
+  });
+
+  it('normalizeCardMarkdown 不吞 Unicode 空白，但 trim 能判空', () => {
+    // NBSP / U+3000 / VT / FF / EM SPACE / U+2028：归一化保留（不破坏排版），trim 后为空。
+    const unicodeWhitespace = ['\u00a0', '\u3000', '\v', '\f', '\u2003', '\u2028'];
+    for (const ws of unicodeWhitespace) {
+      const normalized = normalizeCardMarkdown(ws.repeat(10));
+      expect(normalized.trim()).toBe('');
+    }
+  });
 });

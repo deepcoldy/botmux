@@ -41,6 +41,7 @@ import {
   buildSuperAgentRelayCard,
   buildSuperAgentRelayMirrorCard,
   decideSuperAgentInboundRoute,
+  fitMarkdownToCardWire,
   formatConvergedRouterPrompt,
   formatExternalInboundRouterPrompt,
   formatHandbackRouterPrompt,
@@ -52,6 +53,7 @@ import {
   type SuperAgentRouteDecision,
 } from './router.js';
 import type { Brand } from '../../im/lark/lark-hosts.js';
+import { TURN_REPLY_CARD_MAX_BYTES } from '../../im/lark/turn-reply-card-size.js';
 import { SuperAgentStore, superAgentDbPath, type SuperAgentRouterState } from './store.js';
 
 export const SUPERAGENT_WORKER_DELIVER_ROUTE = '/api/superagent/worker-deliver';
@@ -1546,8 +1548,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       throw new SuperAgentError(404, 'ticket_not_found', `未找到工单 ${req.ticketId ?? '(当前子线程)'}`);
     }
 
-    const content = truncateMarkdown(req.message ?? req.summary ?? '', SUPERAGENT_LIMITS.maxRelayContentChars);
-    if (!content) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
+    let content = truncateMarkdown(req.message ?? req.summary ?? '', SUPERAGENT_LIMITS.maxRelayContentChars);
+    // trim 覆盖 NBSP/U+3000/VT/FF 等 Unicode 空白：normalize 只清理 ASCII 空白与换行，
+    // 纯这些字符的消息仍会穿过长度判断；旧 .trim() 本就拒绝它们。
+    if (!content.trim()) throw new SuperAgentError(400, 'missing_message', 'relay 必须提供回传内容');
 
     const mappedStatus = mapRelayStatusToTicketStatus(req.status);
     if (req.status && !mappedStatus) {
@@ -1596,6 +1600,27 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? '⏸ 需关注'
         : '🔄 进展';
 
+    const relayUuid = relayTurnId && relaySessionId
+      ? stableSuperAgentUuid(['relay', deps.larkAppId, relaySessionId, relayTurnId])
+      : undefined;
+    // 字符上限不等于飞书 30KB 请求体预算：中文/emoji/转义会让实际请求体翻倍，
+    // 超预算会被拒并降级纯文本、重新丢失 Markdown。用真实序列化尺子把正文压到预算内。
+    content = fitMarkdownToCardWire({
+      content,
+      chatId: updated.originChatId,
+      uuid: relayUuid,
+      // 留 1KB 给子话题镜像卡与主卡的页脚/标题差异及信封波动，避免镜像卡贴顶超预算。
+      maxBytes: TURN_REPLY_CARD_MAX_BYTES - 1024,
+      renderCard: (fitted) => buildSuperAgentRelayCard({
+        ticket: updated,
+        status: req.status,
+        content: fitted,
+        brand: brand(),
+        autoRelay: req.autoRelay === true,
+        stale: staleTurn,
+      }),
+    });
+
     const fallbackText = [
       `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
       content,
@@ -1611,9 +1636,6 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       autoRelay: req.autoRelay === true,
       stale: staleTurn,
     });
-    const relayUuid = relayTurnId && relaySessionId
-      ? stableSuperAgentUuid(['relay', deps.larkAppId, relaySessionId, relayTurnId])
-      : undefined;
     const globalMessageId = await sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
     const recordedReceipt = relayTurnId && relaySessionId
       ? db.recordRelayReceipt({
