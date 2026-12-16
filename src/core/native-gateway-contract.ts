@@ -16,6 +16,7 @@
  * test/native-gateway-contract-routes.test.ts proves every path built here
  * reaches a route the IPC server registered.
  */
+import { createHmac } from 'node:crypto';
 import type { PendingAsk } from './ask-types.js';
 import type { CoreOnlyProgress } from './core-only-progress.js';
 import type { CoreOnlyReminderState } from './core-only-reminder-state.js';
@@ -27,6 +28,84 @@ import type { CoreOnlyReminderState } from './core-only-reminder-state.js';
  * without it pass unchanged.
  */
 export const EXPECTED_CORE_BOOT_HEADER = 'x-botmux-expected-core-boot';
+
+/**
+ * sourceIdentity response authentication. Unlike the request HMAC (which proves
+ * the gateway to the core), this proves that the responding core holds the same
+ * dedicated credential. It covers the exact response bytes and the request's
+ * one-shot challenge, method, pathname and actual listening port.
+ */
+export const NATIVE_GATEWAY_CORE_PROOF_HEADER = 'x-botmux-native-gateway-core-proof';
+
+export function signNativeGatewayCoreProof(
+  credential: string,
+  input: {
+    ts: string;
+    nonce: string;
+    method: string;
+    path: string;
+    port: number;
+    body: string | Uint8Array;
+  },
+): string {
+  const prefix = [
+    'native-gateway-core-proof-v1',
+    input.ts,
+    input.nonce,
+    input.method.toUpperCase(),
+    input.path,
+    String(input.port),
+    '',
+  ].join('\n');
+  return createHmac('sha256', credential)
+    .update(prefix, 'utf8')
+    .update(typeof input.body === 'string' ? input.body : Buffer.from(input.body))
+    .digest('base64url');
+}
+
+/** Wire version advertised by sourceIdentity. Version 1 is the contract below. */
+export const NATIVE_GATEWAY_PROTOCOL_VERSION = 1 as const;
+
+/** Core surfaces a native gateway may use, advertised by sourceIdentity. */
+export type NativeGatewayCapability =
+  | 'trigger'
+  | 'trigger-result'
+  | 'interrupt'
+  | 'source-identity'
+  | 'asks'
+  | 'progress'
+  | 'reminder-state'
+  | 'sends'
+  | 'core-profile'
+  | 'slash'
+  | 'session-actions'
+  | 'terminal-identity';
+
+/** All capabilities implemented by this version of the core contract. */
+export const NATIVE_GATEWAY_CAPABILITIES = [
+  'trigger',
+  'trigger-result',
+  'interrupt',
+  'source-identity',
+  'asks',
+  'progress',
+  'reminder-state',
+  'sends',
+  'core-profile',
+  'slash',
+  'session-actions',
+  'terminal-identity',
+] as const satisfies readonly NativeGatewayCapability[];
+
+/** Environment variable carrying the JSON launch descriptor to a managed core. */
+export const NATIVE_GATEWAY_CORE_LAUNCH_ENV = 'BOTMUX_NATIVE_GATEWAY_CORE_LAUNCH';
+
+/** Direct-execution descriptor: never a shell command line. */
+export interface NativeGatewayCoreLaunch {
+  schemaVersion: 1;
+  command: string;
+  args: string[];
+}
 
 /**
  * Environment-name prefixes owned by native gateway processes (their
@@ -292,6 +371,8 @@ export interface NativeGatewaySourceIdentity {
   bootInstanceId: string;
   pid: number;
   processStart: string | undefined;
+  protocolVersion: typeof NATIVE_GATEWAY_PROTOCOL_VERSION;
+  capabilities: NativeGatewayCapability[];
   /** Present for `?sessionId=` when that session of this bot has a live worker. */
   terminal?: {
     sessionId: string;
