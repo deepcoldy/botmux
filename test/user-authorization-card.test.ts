@@ -298,4 +298,254 @@ describe('user authorization Card 2.0', () => {
     expect(deleteEphemeralCard).toHaveBeenCalledWith(APP, 'om_ephemeral_1');
     expect(sendEphemeralCard).toHaveBeenLastCalledWith(APP, 'oc_group', USER, expect.stringContaining('✅ 授权已完成'));
   });
+
+  it('stops stateless device-flow card watchers on reset instead of leaking polls into later tests', async () => {
+    vi.useFakeTimers();
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'target-app-grant' }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    });
+
+    __testOnly_resetUserAuthorizationCards();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('ignores an in-flight poll that resolves after reset without patching or rescheduling', async () => {
+    vi.useFakeTimers();
+    let finishPoll!: (result: { status: 'pending' } | { status: 'ready'; token: string }) => void;
+    const poll = vi.fn(() => new Promise<{ status: 'pending' } | { status: 'ready'; token: string }>(resolve => {
+      finishPoll = resolve;
+    }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=inflight',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(poll).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishPoll({ status: 'pending' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).toHaveBeenCalledOnce();
+    expect(updateMessage).not.toHaveBeenCalled();
+
+    let finishReady!: (result: { status: 'ready'; token: string }) => void;
+    const readyPoll = vi.fn(() => new Promise<{ status: 'ready'; token: string }>(resolve => {
+      finishReady = resolve;
+    }));
+    await deliver({
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=inflight-ready',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll: readyPoll,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(readyPoll).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishReady({ status: 'ready', token: 'late-token' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not arm a watcher when delivery finishes after reset', async () => {
+    vi.useFakeTimers();
+    let finishReply!: (messageId: string) => void;
+    const replyCard = vi.fn(() => new Promise<string>(resolve => { finishReply = resolve; }));
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'late-delivery-token' }));
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
+      authorization: {
+        authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=late-delivery',
+        expiresIn: 600,
+        scopes: ['offline_access', 'im:chat:read'],
+        flow: 'device_code',
+        poll,
+      },
+      replyText: vi.fn(async () => 'om_text'),
+      replyCard,
+    });
+
+    __testOnly_resetUserAuthorizationCards();
+    finishReply('om_card');
+    await pending;
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not resend an ephemeral card when reset lands inside the terminal delete', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sendUserMessage).mockRejectedValue(new Error('DM unavailable'));
+    vi.mocked(sendEphemeralCard).mockResolvedValue('om_ephemeral_1');
+    let finishDelete!: (value: boolean) => void;
+    vi.mocked(deleteEphemeralCard).mockImplementation(
+      () => new Promise<boolean>(resolve => { finishDelete = resolve; }),
+    );
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: false, chatId: 'oc_group',
+      authorization: auth, replyText: vi.fn(async () => 'om_public'), replyCard: vi.fn(),
+    });
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishDelete(true);
+    await vi.advanceTimersByTimeAsync(0);
+    // The deleted ephemeral message must not be replaced by a card after teardown.
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a stateless ephemeral card discoverable by reset through the terminal patch', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sendUserMessage).mockRejectedValue(new Error('DM unavailable'));
+    vi.mocked(sendEphemeralCard).mockResolvedValue('om_ephemeral_1');
+    let finishDelete!: (value: boolean) => void;
+    vi.mocked(deleteEphemeralCard).mockImplementation(
+      () => new Promise<boolean>(resolve => { finishDelete = resolve; }),
+    );
+    const poll = vi.fn(async () => ({ status: 'ready' as const, token: 'user-token' }));
+    const deviceAuth: UserAuthorizationRequest = {
+      authUrl: 'https://accounts.feishu.cn/oauth/device?user_code=delegated',
+      expiresIn: 600,
+      scopes: ['offline_access', 'im:chat:read'],
+      flow: 'device_code',
+      poll,
+    };
+    await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: false, chatId: 'oc_group',
+      authorization: deviceAuth, replyText: vi.fn(async () => 'om_public'), replyCard: vi.fn(),
+    });
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(deleteEphemeralCard).toHaveBeenCalledOnce();
+    // Stateless cards are absent from `cards`; reset must still reach the record
+    // while its terminal patch is in flight (it stays in activeRecords).
+    __testOnly_resetUserAuthorizationCards();
+    finishDelete(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendEphemeralCard).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not arm a duplicate watcher when a stale poll rejects after rebind', async () => {
+    vi.useFakeTimers();
+    let rejectOld!: (error: Error) => void;
+    const original = authorization();
+    original.poll = vi.fn(() => new Promise<{ status: 'pending' }>((_resolve, reject) => { rejectOld = reject; }));
+    const replacement = authorization(NEXT_STATE, true);
+    replacement.poll = vi.fn(() => new Promise<{ status: 'pending' }>(() => {}));
+    vi.mocked(reissueAuthorizationCodeWithLoopback).mockReturnValue(replacement);
+    await deliver(original);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(original.poll).toHaveBeenCalledOnce();
+    await handleUserAuthorizationCardAction(action(USER_OAUTH_LOOPBACK_ACTION), APP);
+    // The old poll fails after the rebind; its catch path must not reschedule a
+    // second chain that would double-poll the replacement authorization.
+    rejectOld(new Error('transient local read failure'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replacement.poll).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start the DM fallback when reset lands during the inline reply failure', async () => {
+    vi.useFakeTimers();
+    let rejectReply!: (error: Error) => void;
+    const replyCard = vi.fn(() => new Promise<string>((_resolve, reject) => { rejectReply = reject; }));
+    const replyText = vi.fn(async () => 'om_text');
+    const auth = authorization();
+    const poll = vi.fn(async () => ({ status: 'pending' as const }));
+    auth.poll = poll;
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
+      authorization: auth, replyText, replyCard,
+    });
+    __testOnly_resetUserAuthorizationCards();
+    rejectReply(new Error('inline reply unavailable'));
+    const result = await pending;
+    expect(result.delivery).toBe('cancelled_before_write');
+    // The reset happened before the fallback stage started: no DM and no public
+    // hint may be written after teardown, and no watcher may be armed.
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(replyText).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(poll).not.toHaveBeenCalled();
+  });
+
+  it('does not poll when reset lands during the callback exchange', async () => {
+    vi.useFakeTimers();
+    let finishCallback!: (value: { message: string }) => void;
+    vi.mocked(handleCallbackUrlDetailed).mockImplementationOnce(
+      () => new Promise(resolve => { finishCallback = resolve; }),
+    );
+    const auth = authorization();
+    const poll = vi.fn(async () => ({ status: 'pending' as const }));
+    auth.poll = poll;
+    await deliver(auth);
+    const actionPromise = handleUserAuthorizationCardAction(
+      action(USER_OAUTH_SUBMIT_ACTION, STATE, USER, {
+        oauth_callback_url: `https://accounts.feishu.cn/cb?code=code-value&state=${STATE}`,
+      }),
+      APP,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    __testOnly_resetUserAuthorizationCards();
+    finishCallback({ message: '✅ callback accepted' });
+    await actionPromise;
+    // The callback exchange itself is unavoidable once started, but the extra
+    // poll (whose mock may reconfigure shared token mocks) must not run.
+    expect(poll).not.toHaveBeenCalled();
+  });
+
+  it('suppresses the sent-privately hint when reset lands while the fallback DM is in flight', async () => {
+    vi.useFakeTimers();
+    const replyCard = vi.fn(async () => { throw new Error('inline unavailable'); });
+    const replyText = vi.fn(async () => 'om_text');
+    let finishDm!: (value: string) => void;
+    vi.mocked(sendUserMessage).mockImplementation(
+      () => new Promise<string>(resolve => { finishDm = resolve; }),
+    );
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true, chatId: 'oc_group',
+      authorization: authorization(), replyText, replyCard,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendUserMessage).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    finishDm('om_dm');
+    await pending;
+    // The DM write already dispatched cannot be recalled, but its follow-up
+    // "sent privately" hint must not be written after teardown.
+    expect(replyText).not.toHaveBeenCalled();
+  });
+
+  it('does not start the ephemeral fallback when reset lands while the DM fails', async () => {
+    vi.useFakeTimers();
+    const replyCard = vi.fn(async () => { throw new Error('inline unavailable'); });
+    const replyText = vi.fn(async () => 'om_text');
+    let failDm!: (error: Error) => void;
+    vi.mocked(sendUserMessage).mockImplementation(
+      () => new Promise<string>((_resolve, reject) => { failDm = reject; }),
+    );
+    const pending = deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true, chatId: 'oc_group',
+      authorization: authorization(), replyText, replyCard,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sendUserMessage).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    failDm(new Error('dm refused'));
+    await pending;
+    expect(sendEphemeralCard).not.toHaveBeenCalled();
+  });
 });

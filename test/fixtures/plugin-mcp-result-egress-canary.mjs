@@ -18,6 +18,7 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: ['sensitive', '
   'data_mcp_identity_probe', 'data_mcp_query_plan', 'refresh_metadata_snapshot',
   'search_metadata_snapshot', 'search_dlc_tables_for_user', 'audit_ck_default_role_baseline',
   'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
+  'run_ck_permission_metadata_for_user',
 ].map(name => ({
   name, inputSchema: { type: 'object' },
 })) }));

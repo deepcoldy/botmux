@@ -8806,12 +8806,14 @@ async function readCardUsageSnapshotForSend(
     }
   }
 
-  // Old/offline daemon fallback. Sandboxed panes receive this per-bot value
+  // Old/offline daemon fallback. Sandboxed panes receive these per-bot values
   // explicitly from the worker because bots.json is intentionally unreadable.
-  // This send path renders into the reply-card FOOTER, so only the 'footer'
-  // display mode surfaces usage here; 'streaming' shows it on the daemon's live
-  // card (absent on this offline fallback). Runtime identity remains visible.
-  if (resolveUsageDisplay(larkAppId) !== 'footer') {
+  // This send path renders into the reply-card FOOTER, so usage metrics only
+  // surface under `usageDisplay: 'footer'`; when `costDisplay` is enabled,
+  // session cost still surfaces on the footer without leaking context/quota.
+  const showFooterUsage = resolveUsageDisplay(larkAppId) === 'footer';
+  const costDisplay = larkAppId ? resolveCostDisplay(larkAppId) : DEFAULT_COST_DISPLAY;
+  if (!showFooterUsage && costDisplay === 'off') {
     return configuredRuntime;
   }
 
@@ -8829,6 +8831,7 @@ async function readCardUsageSnapshotForSend(
     const projectedTraeHome = session.traeHome || undefined;
     const baseCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? 'unknown') as CliId | 'unknown';
     const effectiveCliId = projectedTraeHome && baseCliId === 'unknown' ? 'traex' : baseCliId;
+    const botPricing = larkAppId ? resolvePricingOverridesForCli(larkAppId) : undefined;
     const snapshot = getSessionUsageSnapshot({
       cliId: effectiveCliId,
       sessionId: session.sessionId,
@@ -8845,73 +8848,41 @@ async function readCardUsageSnapshotForSend(
           }
         : {}),
       fresh: true,
-      // 定价覆盖：从 bot 配置解析，未配置时 undefined（costCny 缺省）。
-      pricing: larkAppId ? resolvePricingForCli(larkAppId) : undefined,
+      // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
+      // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      pricing: costDisplay !== 'off'
+        ? resolveCardPricingConfig(botPricing)
+        : resolvePricingConfig(botPricing),
     });
-    // Claude / Antigravity statusline 配额段（与 daemon 侧 getDaemonSessionUsageSnapshot 同口径）：
-    // 本地直接读 <DATA_DIR>/statusline/<sid>/latest.json；沙盒内该目录对本会话可读写。
-    // 严格按 CLI 门控（仅 claude-code / antigravity；unknown 失败闭合），并校验启动代际与模型兼容。
-    try {
-      let botCliId: CliId | undefined;
-      try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
-      const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
-      if (cliReportsStatuslineQuota(resolvedCliId)) {
-        const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
-        const snap = readStatuslineSnapshot(resolveDataDir(), session.sessionId, { launchGen });
-        const observedModel = snapshot.tokens?.model?.trim();
-        const expectedModel = observedModel || configuredRuntime.model || session.model;
-        if (snap && isStatuslineModelCompatible(resolvedCliId, snap.model, expectedModel)) {
-          let claudeIdentity: StatuslineClaudeSessionIdentity | undefined;
-          let staleTranscriptContext = false;
-          let compactConfirmedEmpty = false;
-          if (resolvedCliId === 'claude-code') {
-            let transcriptPath: string | undefined;
-            if (snap.transcriptPath && (snap.contextPlaceholderZero || snap.contextEmpty || snap.claudeSessionId)) {
-              try {
-                transcriptPath = resolveSessionTranscriptPath({
-                  cliId: 'claude-code',
-                  sessionId: session.sessionId,
-                  cliSessionId,
-                  cwd,
-                  larkAppId: resolvedLarkAppId,
-                })?.path;
-              } catch { /* best-effort */ }
-            }
-            claudeIdentity = {
-              claudeSessionId: cliSessionId ?? session.sessionId,
-              ...(transcriptPath ? { transcriptPath } : {}),
-            };
-            const relation = classifyStatuslineClaudeSession(snap, claudeIdentity);
-            // Same three stale-zero shapes as the daemon aggregation
-            // (worker-pool.ts): /clear rotation, unknown identity fail-closed,
-            // and the post-/compact all-zero window where the compact_boundary
-            // postdates the last context usage despite matching sid/path.
-            const compactResetPending = snapshot.contextCompactResetPending === true;
-            staleTranscriptContext = shouldSuppressStaleTranscriptContext({ snap, relation, compactResetPending });
-            compactConfirmedEmpty = snap.contextPlaceholderZero === true
-              && snap.contextEmpty !== true
-              && compactResetPending
-              && relation === 'match';
-          }
-          const quota = toCardQuota(snap, {
-            includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
-            ...(compactConfirmedEmpty ? { confirmedEmptyReset: true } : {}),
-            ...(claudeIdentity && snapshot.context?.usedTokens !== undefined && !compactConfirmedEmpty
-              ? {
-                fallbackContext: {
-                  usedTokens: snapshot.context.usedTokens,
-                  ...claudeIdentity,
-                },
-              }
-              : {}),
-          });
-          const effectiveSnapshot = staleTranscriptContext ? { ...snapshot, context: null } : snapshot;
-          if (quota) return { ...configuredRuntime, ...effectiveSnapshot, quota };
-          if (staleTranscriptContext) return { ...configuredRuntime, ...effectiveSnapshot };
-        }
-      }
-    } catch { /* best-effort */ }
-    return { ...configuredRuntime, ...snapshot };
+    let botCliId: CliId | undefined;
+    try { botCliId = larkAppId ? getBot(larkAppId).config.cliId : undefined; } catch { /* sandbox / unknown bot */ }
+    const resolvedCliId = (session.cliId ?? session.adoptedFrom?.cliId ?? botCliId ?? 'unknown') as CliId | 'unknown';
+    const launchGen = process.env.BOTMUX_STATUSLINE_GEN?.trim() || undefined;
+    const observedModel = snapshot.tokens?.model?.trim();
+    const expectedModel = observedModel || configuredRuntime.model || session.model;
+    const merged = mergeStatuslineAndCostIntoCardUsage({
+      snapshot,
+      cliId: resolvedCliId,
+      dataDir: resolveDataDir(),
+      sessionId: session.sessionId,
+      cliSessionId,
+      cwd,
+      larkAppId: resolvedLarkAppId,
+      expectedModel,
+      launchGen,
+      includeQuota: showFooterUsage,
+      includeRateLimits: larkAppId ? resolveShowUsageQuota(larkAppId) : true,
+      costDisplay,
+      pricing: botPricing,
+      preferTranscriptCost: true,
+    });
+    if (!showFooterUsage) {
+      return {
+        ...configuredRuntime,
+        ...(merged.cost ? { cost: merged.cost } : {}),
+      };
+    }
+    return { ...configuredRuntime, ...merged };
   } catch {
     return configuredRuntime;
   }
@@ -12563,13 +12534,16 @@ import {
   resolveReplyStyleConfig,
   resolveUsageDisplay,
   resolveShowUsageQuota,
+  resolveCostDisplay,
+  DEFAULT_COST_DISPLAY,
+  parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
 import { replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { normalizeReplyCardRenderSnapshot } from './cli/reply-card-render-normalize.js';
 import { currentBotIsApiOnly } from './cli/api-only-gate.js';
 import { parseReplyFooterEnv, resolveReplyFooterPolicy } from './services/reply-footer.js';
-import { resolvePricingConfig, type ResolvedModelPricing } from './services/model-pricing.js';
+import { isCardCostCurrency, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from './services/model-pricing.js';
 import { withModelDisplayName } from './services/model-display-name.js';
 import { config } from './config.js';
 import { loadCompanionSecret } from './dashboard/companion-api.js';
@@ -12577,16 +12551,8 @@ import { applyCompanionStartupOptions } from './cli/companion-startup-options.js
 import { unknownFleetArgs } from './cli/fleet-args.js';
 import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
-import {
-  classifyStatuslineClaudeSession,
-  cliReportsStatuslineQuota,
-  isStatuslineModelCompatible,
-  readStatuslineSnapshot,
-  shouldSuppressStaleTranscriptContext,
-  toCardQuota,
-  type StatuslineClaudeSessionIdentity,
-} from './services/statusline-snapshot.js';
-import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
+import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
+import { sessionTraexHome } from './services/transcript-resolver.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -13247,9 +13213,16 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置解析定价（bots.json pricing 块 → 内置表）。未配置时返回 undefined。 */
-function resolvePricingForCli(larkAppId: string): ResolvedModelPricing | undefined {
-  return resolvePricingConfig(getBot(larkAppId)?.config?.pricing);
+/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
+  try {
+    const fromRegistry = getBot(larkAppId)?.config?.pricing;
+    if (fromRegistry) return fromRegistry;
+  } catch { /* sandbox / unknown bot */ }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -13315,6 +13288,12 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
         ? (process.env.BOTMUX_USAGE_DISPLAY as import('./bot-registry.js').UsageDisplayMode)
         : undefined,
     showUsageQuota: process.env.BOTMUX_SHOW_USAGE_QUOTA === 'false' ? false : undefined,
+    costDisplay: isCardCostCurrency(process.env.BOTMUX_COST_DISPLAY)
+      ? process.env.BOTMUX_COST_DISPLAY
+      : undefined,
+    // Preserve host custom pricing (rate / model prices) in the env-only riff bot
+    // so offline card rendering does not silently fall back to the default rate.
+    pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 

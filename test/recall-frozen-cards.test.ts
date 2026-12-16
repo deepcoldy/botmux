@@ -82,7 +82,7 @@ vi.mock('../src/core/turn-reply-card.js', async importOriginal => {
   };
 });
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: { larkAppId: 'app_test', cliId: 'claude-code' },
   })),

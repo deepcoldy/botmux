@@ -307,7 +307,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
@@ -365,6 +365,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
   { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript'] },
+  {
+    id: 'compiled-wiki',
+    tab: 'advanced',
+    titleKey: 'botDefaults.compiledWiki',
+    fieldKeys: ['botDefaults.compiledWikiRoot', 'botDefaults.compiledWikiMaxLines', 'botDefaults.compiledWikiMaxBytes'],
+  },
   { id: 'sender-tag', tab: 'advanced', titleKey: 'botDefaults.senderTag', fieldKeys: ['botDefaults.senderTagInject', 'botDefaults.senderTagHideEmail'] },
   {
     id: 'quota-fallback',
@@ -760,6 +766,9 @@ export type BotDefaultsRow = {
   defaultBackendType?: string | null;
   usageDisplay?: 'streaming' | 'footer' | 'off';
   showUsageQuota?: boolean;
+  costDisplay?: 'off' | 'usd' | 'cny';
+  /** Daemon advertises card cost display for this bot's CLI (absent on old daemons / unsupported CLIs). */
+  costDisplaySupported?: boolean;
   usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
   replyFooterBrand?: boolean;
@@ -863,6 +872,8 @@ export type BotDefaultsRow = {
   topicUnavailablePolicy?: 'legacy' | 'stop';
   replyDelivery?: 'send' | 'transcript' | null;
   promptInjection?: 'default' | 'none';
+  /** Per-bot Compiled Wiki L1 index override; null/absent = inherit machine default. */
+  compiledWiki?: import('../../core/wiki/types.js').CompiledWikiConfig | null;
   /** 当前 cliId 的缺省投递方式（doubao 缺省 transcript，其余 CLI 缺省 send）。 */
   replyDeliveryDefault?: 'send' | 'transcript';
   /** 当前 cliId 是否有转写采集通道（claude-code / 结构化转写白名单）；false 时开关禁用。 */
@@ -1057,7 +1068,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates || bot.privateCard || bot.writableTerminalLinkInCard
-      || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming')
+      || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])],
@@ -1078,6 +1089,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['herdr', fields(bot.herdr)],
     ['codex-app-display', bot.codexAppCleanInput || bot.codexBrowser || bot.codexBrowserAutoApproveOrigins || fields(bot.noProgressNotify)],
     ['prompt-injection', bot.promptInjection === 'none'],
+    ['compiled-wiki', !!bot.compiledWiki],
     ['reply-delivery', bot.topicUnavailablePolicy === 'stop'
       || (bot.replyDelivery != null && bot.replyDelivery !== (bot.replyDeliveryDefault ?? 'send'))],
     ['sender-tag', bot.senderTag === false || bot.senderTagHideEmail],
@@ -1479,6 +1491,19 @@ export async function fetchGlobalExecutionConcurrency(): Promise<import('../../c
     const body = await response.json().catch(() => ({}));
     const { normalizeExecutionConcurrencyConfig } = await import('../../core/execution-capacity-policy.js');
     return normalizeExecutionConcurrencyConfig(body?.settings?.executionConcurrency) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Machine-wide Compiled Wiki default from GET /api/settings; null when unset or redacted. */
+export async function fetchGlobalCompiledWiki(): Promise<import('../../core/wiki/types.js').CompiledWikiConfig | null> {
+  try {
+    const response = await fetch('/api/settings');
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    const { normalizeCompiledWikiConfig } = await import('../../core/wiki/types.js');
+    return normalizeCompiledWikiConfig(body?.settings?.compiledWiki) ?? null;
   } catch {
     return null;
   }

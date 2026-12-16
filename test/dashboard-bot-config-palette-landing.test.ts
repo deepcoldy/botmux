@@ -154,14 +154,14 @@ type Deployment = { name: string; provider: Platform; publish(): void; cards(): 
 const larkCards = async (): Promise<ReactTestInstance[]> => [
   await renderCard(larkCard({
     cliId: 'codex', agentSelectionKey: 'codex', backendType: 'herdr', sandbox: true, sandboxMode: 'oncall',
-    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true,
+    defaultOncall: { enabled: true }, replyCardMode: 'legacy', usageSupported: true, costDisplaySupported: true,
     feedback: { enabled: true, audience: 'reviewers', reviewers: ['ou_fixture'] },
     ownerGroupFollow: { enabled: true, includeRules: [{ field: 'name', op: 'contains', pattern: 'Incident' }] },
     oncallSelfImprovement: { enabled: true, time: '18:00', timezone: 'Asia/Shanghai', teamRole: true,
       playbookSkillName: 'oncall-playbook', skillPaths: [],
       analyzer: { kind: 'openai-compatible', endpoint: 'https://example.test/v1', model: 'fixture' } },
   })),
-  await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true })),
+  await renderCard(larkCard({ cliId: 'claude-code', agentSelectionKey: 'claude-code', replyCardMode: 'unified', usageSupported: true, costDisplaySupported: true })),
   await renderCard(larkCard({ cliId: 'codex-app', agentSelectionKey: 'codex-app' })),
 ];
 const wecomCards = async (): Promise<ReactTestInstance[]> => [

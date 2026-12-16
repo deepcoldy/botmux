@@ -78,6 +78,7 @@ let nameWriteAttempt = 0;
 let currentThreadName = process.env.FAKE_CODEX_INITIAL_TITLE;
 let goalTurn = null;
 let reconciledTurn = null;
+let compactTurn = null;
 let activeTurn;
 let pendingUserInput;
 let steerCount = 0;
@@ -165,6 +166,10 @@ function notify(method, params) {
 
 function completeTurn(request) {
   const threadId = request.params.threadId;
+  if (compactTurn?.status === 'inProgress') {
+    reject(request.id, -32602, 'compact turn is still active');
+    return;
+  }
   const turnId = `turn-fake-${turnAttempt}`;
   const responseLast = behavior === 'start-response-last'
     || behavior === 'start-response-last-goal' || behavior === 'async-user-input-early';
@@ -357,7 +362,21 @@ function completeTurn(request) {
     const answer = finalText ?? (request.params.outputSchema
       ? JSON.stringify({ title: '排查图片安全错误码' })
       : `fake answer ${turnAttempt}`);
-    if (behavior !== 'empty-final' && !(behavior === 'empty-first' && turnAttempt === 1)) {
+    if (behavior === 'lost-terminal-after-answer' || behavior === 'lost-terminal'
+        || behavior.startsWith('lost-final') || behavior === 'foreign-final') {
+      const items = [
+        { type: 'userMessage', clientId: request.params.clientUserMessageId },
+        { type: 'agentMessage', phase: 'final_answer', text: 'verified reply',
+          ...(behavior === 'foreign-final' ? { delivery: 'async' } : {}) },
+      ];
+      if (behavior === 'lost-final-multiple-users') {
+        items.splice(1, 0, { type: 'userMessage', clientId: 'om_another_user_turn' });
+      }
+      if (behavior === 'lost-final-commentary-last') {
+        items.push({ type: 'agentMessage', phase: 'commentary', text: 'not a final answer' });
+      }
+      reconciledTurn = { id: turnId, status: 'completed', itemsView: 'full', items };
+    } else if (behavior !== 'empty-final' && !(behavior === 'empty-first' && turnAttempt === 1)) {
       notify('item/completed', {
         threadId,
         turnId,
@@ -369,6 +388,11 @@ function completeTurn(request) {
         },
       });
     }
+    if (behavior === 'lost-terminal-after-answer') {
+      notify('item/completed', { threadId, turnId, item: { id: 'verified', ...reconciledTurn.items[1] } });
+      return;
+    }
+    if (behavior === 'lost-terminal') return;
     if (behavior.startsWith('history-')) {
       reconciledTurn = {
         id: turnId,
@@ -624,6 +648,83 @@ function handle(request) {
     respond(request.id, { userAgent: 'fake-codex-app-server' });
     return;
   }
+  if (request.method === 'thread/fork' && behavior === 'persistent-fork') {
+    const parentId = request.params.threadId;
+    const invalidMode = process.env.FAKE_FORK_MODE;
+    const thread = invalidMode === 'same-id'
+      ? { id: parentId, forkedFromId: parentId, ephemeral: false }
+      : invalidMode === 'bad-parent'
+        ? { id: 'thread-child', forkedFromId: 'thread-other-parent', ephemeral: false }
+        : invalidMode === 'ephemeral'
+          ? { id: 'thread-child', forkedFromId: parentId, ephemeral: true }
+          : invalidMode === 'missing-id'
+            ? { forkedFromId: parentId, ephemeral: false }
+            : { id: 'thread-child', forkedFromId: parentId, ephemeral: false };
+    respond(request.id, { thread });
+    return;
+  }
+  if (request.method === 'thread/compact/start') {
+    const threadId = request.params.threadId;
+    const turnId = 'compact-test';
+    const modePath = process.env.FAKE_COMPACT_MODE_PATH;
+    const mode = modePath && existsSync(modePath)
+      ? readFileSync(modePath, 'utf8').trim()
+      : process.env.FAKE_COMPACT_MODE ?? 'success';
+    if (mode === 'rpc-error') {
+      // A definite JSON-RPC rejection: the runner reports failure but does not
+      // stick compactUncertain, so the daemon may retry on its cooldown.
+      reject(request.id, -32603, 'compact is not available in this thread state');
+      return;
+    }
+    const lateStart = mode === 'late-start' || mode.startsWith('late-start-')
+      || mode === 'foreign-before-timeout' || mode === 'foreign-after-timeout'
+      || mode === 'stale-evidence-before-start';
+    const historyOnlyTerminal = ['history-terminal', 'late-start-history-terminal', 'history-terminal-late-notify'].includes(mode);
+    const neverTerminal = ['lost-terminal', 'late-start-lost-terminal', 'history-missing-status',
+      'stale-evidence-before-start', 'stale-evidence-after-start'].includes(mode);
+    compactTurn = { id: turnId, status: 'inProgress', itemsView: 'full', items: [] };
+    respond(request.id, {});
+    if (mode === 'stale-evidence-before-start' || mode === 'stale-evidence-after-start') {
+      reconciledTurn = { id: 'compact-old', status: 'completed', itemsView: 'full', items: [
+        { id: 'old-compaction', type: 'contextCompaction' },
+      ] };
+      const evidenceDelay = mode === 'stale-evidence-before-start' ? 100 : 20;
+      setTimeout(() => notify('item/completed', {
+        threadId, turnId: 'compact-old', item: { id: 'old-compaction', type: 'contextCompaction' },
+      }), evidenceDelay);
+    }
+    if (mode === 'foreign-before-timeout' || mode === 'foreign-after-timeout') {
+      const startDelay = mode === 'foreign-before-timeout' ? 20 : 130;
+      setTimeout(() => notify('turn/started', {
+        threadId, turn: { id: 'foreign-goal', status: 'inProgress' },
+      }), startDelay);
+      setTimeout(() => notify('turn/completed', {
+        threadId, turn: { id: 'foreign-goal', status: 'completed' },
+      }), startDelay + 60);
+    }
+    const start = () => notify('turn/started', { threadId, turn: { id: turnId } });
+    if (lateStart) setTimeout(start, 240);
+    else start();
+    setTimeout(() => {
+      const item = { id: 'cp', type: 'contextCompaction' };
+      const omitObservation = mode === 'completed-without-item';
+      compactTurn = { ...compactTurn, status: neverTerminal ? 'inProgress' : 'completed', items: omitObservation ? [] : [item] };
+      if (!omitObservation) notify('item/completed', { threadId, turnId, item });
+      // History-only modes drop the terminal notification but expose a terminal
+      // row; lost modes neither notify nor ever leave inProgress.
+      if (!historyOnlyTerminal && !neverTerminal) {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+      }
+      if (mode === 'history-terminal-late-notify') {
+        // History proves the terminal first; the old notification arrives while
+        // the following business turn is deliberately still open.
+        setTimeout(() => notify('turn/completed', {
+          threadId, turn: { id: turnId, status: 'completed' },
+        }), 300);
+      }
+    }, 350);
+    return;
+  }
   if (request.method === 'thread/start') {
     respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
     return;
@@ -822,13 +923,16 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/turns/list') {
-    const data = behavior === 'history-no-match'
+    const reconciledData = behavior === 'history-no-match'
       ? []
       : (behavior === 'history-multi-match' || behavior === 'steer-group-history-multi') && reconciledTurn
         ? [reconciledTurn, { ...reconciledTurn, id: `${reconciledTurn.id}-duplicate` }]
         : reconciledTurn ? [reconciledTurn] : [];
     respond(request.id, {
-      data,
+      data: [...(compactTurn ? [{
+        ...compactTurn,
+        ...(process.env.FAKE_COMPACT_MODE === 'history-missing-status' ? { status: undefined } : {}),
+      }] : []), ...reconciledData],
       nextCursor: null,
       backwardsCursor: null,
     });

@@ -4162,6 +4162,9 @@ export interface RoutingContext {
   commandTrigger?: CommandTriggerMatch;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
+  /** True once a read-only plugin observation has been emitted for this admitted
+   *  inbound message, preventing duplicate emissions on canonical-owner reroutes. */
+  observationEmitted?: boolean;
   /** This turn arrived in another group's thread on a message sent by this
    *  bot's session in `sourceChatId` (follow-thread-at). */
   crossChatThreadFollowUp?: import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch;

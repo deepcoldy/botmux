@@ -59,13 +59,24 @@ export class HostedDeviceFlowUnsupportedError extends Error {
 
 // ─── Token paths ──────────────────────────────────────────────────────────────
 
-const TOKEN_DIR = join(homedir(), '.botmux', 'data');
-const PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
-const CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
-const CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
-const FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
+const DEFAULT_TOKEN_HOME = homedir();
+let TOKEN_DIR = join(DEFAULT_TOKEN_HOME, '.botmux', 'data');
+let PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+let CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+let CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+let FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
 /** 旧版单文件（升级前都是单 feishu bot）。仅作向后兼容读取，不再写入。 */
-const LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+let LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+
+/** Bind every token/pending/claim/cancel/failure path to one test HOME; null restores import-time defaults. */
+export function __testOnly_setUserTokenHome(home: string | null): void {
+  TOKEN_DIR = join(home ?? DEFAULT_TOKEN_HOME, '.botmux', 'data');
+  PENDING_DIR = join(TOKEN_DIR, 'oauth-pending');
+  CLAIM_DIR = join(TOKEN_DIR, 'oauth-claims');
+  CANCEL_DIR = join(TOKEN_DIR, 'oauth-cancelled');
+  FAILURE_DIR = join(TOKEN_DIR, 'oauth-failed');
+  LEGACY_TOKEN_PATH = join(TOKEN_DIR, 'user-token.json');
+}
 const BUFFER_MS = 60_000; // 60s safety margin before expiry
 
 // open_id 形状校验的实现移至零依赖叶子 ./open-id.js，以切断
@@ -220,6 +231,11 @@ interface PendingLogin {
 }
 
 const pendingLogins = new Map<string, PendingLogin>(); // keyed by state
+
+/** Emulate a daemon with no in-memory pending state; disk state is untouched. */
+export function __testOnly_forgetPendingUserTokenLogins(): void {
+  pendingLogins.clear();
+}
 
 function pendingPath(state: string): string | null {
   return /^[a-f0-9]{64}$/.test(state) ? join(PENDING_DIR, `${state}.json`) : null;

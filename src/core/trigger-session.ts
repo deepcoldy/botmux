@@ -35,6 +35,8 @@ import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { randomUUID } from 'node:crypto';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildTriggerSessionObservation } from './plugins/observations/emitters.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, getStrictOwnerOpenId, ownerUnionIdVerdict, effectiveDefaultWorkingDir, LarkTransportDisabledError } from '../bot-registry.js';
 import { isNativeGatewayCoreProcess } from './runtime-mode.js';
@@ -3490,5 +3492,28 @@ export async function triggerSessionTurn(
     result.steer = true;
   }
   if (req.actor === 'owner' && result.ok) result.actor = req.actor;
+  const isPrivateGuidanceTurn = internal?.persistInputHistory === false
+    || req.source.connectorId === 'duty-sessions'
+    || (typeof result.triggerId === 'string' && isDutyTurn(result.triggerId));
+  const alreadySettledAsyncDurable = (() => {
+    if (req.options?.asyncReturnSessionId !== true || !result.triggerId) return false;
+    const sessionId = result.target?.sessionId ?? req.target.sessionId;
+    if (!sessionId) return false;
+    try {
+      const persisted = asyncTriggerStore.lookup(sessionId, result.triggerId);
+      return !!persisted && persisted.result.status !== 'pending';
+    } catch {
+      return false;
+    }
+  })();
+  if (
+    !isPrivateGuidanceTurn
+    && !alreadySettledAsyncDurable
+    && req.options?.dryRun !== true
+    && result.idempotent !== true
+    && !(req.options?.asyncReturnSessionId === true && result.ok && result.action === 'queued')
+  ) {
+    emitPluginObservationLazy(deps.larkAppId, 'trigger.result', () => buildTriggerSessionObservation(req, result));
+  }
   return result;
 }
