@@ -15,12 +15,14 @@ import {
   GITHUB_COMPARE_FILE_CAP,
   HOSTED_RUNNER,
   SELF_HOSTED_LABELS,
+  cancelSupersededDispatchRuns,
   classifySensitiveFiles,
   computeFinalStatusPayloadsFromJobs,
   computePendingStatusPayloads,
   createDispatchGeneration,
   evaluateDispatchGates,
   evaluatePreApiGate,
+  extractDispatchRunIdsFromReceipts,
   formatDispatchReceiptComment,
   formatGateRejectionComment,
   isDispatchSuperseded,
@@ -1627,6 +1629,341 @@ describe('scripts/ci-checkout-pr-merge.mjs — verified synthetic 2-parent merge
 });
 
 // 源码结构护栏(K4)：核对 ci-dispatch.yml 与 ci.yml 的权限边界、触发条件、无硬编码敏感标识及零写权自建池不变量。
+describe('Superseded /ci dispatch cancellation', () => {
+  const receipt = (runId: number) => formatDispatchReceiptComment({
+    headSha: HEAD_SHA,
+    baseSha: BASE_SHA,
+    useSelfHosted: false,
+    routingReason: 'same-repo-pr',
+    runUrl: `https://github.com/${REPO}/actions/runs/${runId}`,
+  });
+  const botReceipt = (runId: number) => ({ user: { login: 'github-actions[bot]' }, body: receipt(runId) });
+  const dispatchRunJson = (runId: number, status = 'in_progress', path = '.github/workflows/ci-dispatch.yml') => ({
+    id: runId, status, path,
+  });
+
+  it('extracts run ids only from bot-authored approved-dispatch receipts, deduped and sorted', () => {
+    const ids = extractDispatchRunIdsFromReceipts([
+      botReceipt(5002),
+      botReceipt(5001),
+      botReceipt(5002),
+      // A raw /ci command or a maintainer-pasted arbitrary run link is not a
+      // receipt and must never be treated as a cancellation target.
+      { user: { login: 'deepcoldy' }, body: `/ci ${HEAD_SHA}` },
+      { user: { login: 'deepcoldy' }, body: `look at https://github.com/${REPO}/actions/runs/9999` },
+      // Injection attempt: anyone can post the receipt marker with a run URL,
+      // but a non-bot author must be ignored.
+      { user: { login: 'attacker' }, body: `CI dispatched for \`x\` https://github.com/${REPO}/actions/runs/8888` },
+      // Rejection comments belong to gates that never start CI.
+      { user: { login: 'github-actions[bot]' }, body: formatGateRejectionComment({ reason: 'superseded-dispatch', runUrl: `https://github.com/${REPO}/actions/runs/5003` }) },
+      { user: { login: 'github-actions[bot]' }, body: 'no run link here' },
+      { body: null },
+    ]);
+    expect(ids).toEqual([5001, 5002]);
+    expect(extractDispatchRunIdsFromReceipts(null)).toEqual([]);
+    expect(extractDispatchRunIdsFromReceipts({})).toEqual([]);
+  });
+
+  it('ignores run ids smuggled through PR-controlled receipt fields such as sensitive file paths', () => {
+    // External-fork PRs echo attacker-controlled Compare filenames on the
+    // "Sensitive paths matched" line. A path containing an /actions/runs/<id>
+    // fragment must not become a cancellation target; only the canonical
+    // Workflow run line is trusted.
+    const poisoned = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/actions/runs/88888888888/step.sh' },
+        { file: 'scripts/ci-foo/actions/runs/77777777777/bar.mjs' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(poisoned).toContain('/actions/runs/88888888888');
+    const ids = extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ]);
+    // Positive control: the genuine run line is still extracted.
+    expect(ids).toEqual([5002]);
+
+    // A forged bot-shaped line inside a file path on another line is ignored.
+    const crlf = poisoned.replace(/\n/g, '\r\n');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: crlf },
+    ])).toEqual([5002]);
+
+    // A non-bot user can forge the whole receipt shape, including a canonical
+    // "Workflow run" line; the bot-author gate is what rejects that.
+    const forgedByUser = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'same-repo-pr',
+      runUrl: `https://github.com/${REPO}/actions/runs/99999999999`,
+    });
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'attacker' }, body: forgedByUser },
+      { user: { login: 'github-actions[bot]' }, body: poisoned },
+    ])).toEqual([5002]);
+
+    // The label must be anchored to the START of the structural run line, and
+    // the anchor is what rejects a filename that embeds the *full structural
+    // label* (`**Workflow run**:`) mid-line. A plain substring fixture cannot
+    // kill a mutation that only drops the leading/trailing anchors while keeping
+    // the bold-label shape, so the filename below carries the exact label.
+    const labelInFilename = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/**Workflow run**:/actions/runs/66666666666/step.sh' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(labelInFilename).toContain('**Workflow run**:');
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: labelInFilename },
+    ])).toEqual([5002]);
+
+    // The non-structural wording alone is also ignored (no bold/colon shape).
+    const plainLabelInFilename = formatDispatchReceiptComment({
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      useSelfHosted: false,
+      routingReason: 'external-fork-sensitive-paths',
+      sensitiveFiles: [
+        { file: '.github/Workflow run/actions/runs/66666666666/step.sh' },
+      ],
+      runUrl: `https://github.com/${REPO}/actions/runs/5002`,
+    });
+    expect(extractDispatchRunIdsFromReceipts([
+      { user: { login: 'github-actions[bot]' }, body: plainLabelInFilename },
+    ])).toEqual([5002]);
+  });
+
+  it('cancels only receipt run ids strictly older than the current run after workflow-path verification', async () => {
+    const cancelCalls: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([botReceipt(100), botReceipt(101), botReceipt(200), botReceipt(150)]),
+        };
+      }
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        const runId = url.match(/\/runs\/(\d+)\/cancel/)?.[1];
+        cancelCalls.push(runId!);
+        return { ok: true, status: 202, text: async () => '' };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      apiBase: 'https://api.github.com',
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 150,
+    });
+
+    expect(result.candidates).toEqual([100, 101]);
+    expect(result.canceled).toEqual([100, 101]);
+    expect(cancelCalls.sort()).toEqual(['100', '101']);
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it('refuses to cancel a run whose workflow path is not ci-dispatch.yml', async () => {
+    const cancelCalls: string[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(100)]) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/100')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(100, 'in_progress', '.github/workflows/release.yml')) };
+      }
+      if (method === 'POST') cancelCalls.push(url);
+      return { ok: true, status: 202, text: async () => '' };
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+
+    expect(result.canceled).toEqual([]);
+    expect(cancelCalls).toEqual([]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]).toMatchObject({ runId: 100 });
+  });
+
+  it('skips runs already completed and classifies cancel races/forbidden errors', async () => {
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(100), botReceipt(101), botReceipt(102)]) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/100')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(100, 'completed')) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/101')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(101, 'in_progress')) };
+      }
+      if (method === 'GET' && url.includes('/actions/runs/102')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(102, 'in_progress')) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/101/cancel')) {
+        return { ok: false, status: 409, text: async () => JSON.stringify({ message: 'Cannot cancel a completed run' }) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/102/cancel')) {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ message: 'forbidden' }) };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+
+    expect(result.alreadyFinished).toEqual([100, 101]);
+    expect(result.canceled).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatchObject({ stage: 'cancel-run', runId: 102 });
+  });
+
+  it('does not cancel anything when the comments API is unavailable or non-array', async () => {
+    const fetchImpl = async () => ({ ok: false, status: 500, text: async () => '{}' });
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 200,
+    });
+    expect(result.receiptScanFailed).toBe(true);
+    expect(result.candidates).toEqual([]);
+    expect(result.canceled).toEqual([]);
+  });
+
+  it('paginates receipt comments and aborts safely at the page cap', async () => {
+    let page = 0;
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        return { ok: true, status: 202, text: async () => '' };
+      }
+      if (!url.includes('/issues/4242/comments')) throw new Error(`unexpected ${method} ${url}`);
+      page += 1;
+      if (page === 1) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(Array.from({ length: 100 }, (_, i) => botReceipt(1000 + i))) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify([botReceipt(9999)]) };
+    };
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      prNumber: 4242,
+      currentRunId: 10000,
+    });
+    expect(page).toBe(2);
+    expect(result.candidates).toContain(9999);
+    expect(result.candidates).toHaveLength(101);
+    expect(result.canceled).toHaveLength(101);
+  });
+
+  it('runs the sweep end-to-end inside the approved gate without blocking on cancel errors', async () => {
+    const cancelCalls: number[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes(`/commits/${HEAD_SHA}/statuses`)) {
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      if (method === 'GET' && url.endsWith('/pulls/4242')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makePr()) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...master`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead' }) };
+      }
+      if (method === 'GET' && url.includes(`/compare/${BASE_SHA}...${HEAD_SHA}`)) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ahead', files: [{ filename: 'src/cli.ts' }] }) };
+      }
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify([
+            botReceipt(987600),
+            botReceipt(987654),
+            botReceipt(987700),
+          ]),
+        };
+      }
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        return { ok: true, status: 200, text: async () => JSON.stringify(dispatchRunJson(Number(runMatch[1]))) };
+      }
+      if (method === 'POST' && url.includes('/actions/runs/')) {
+        const runId = Number(url.match(/\/runs\/(\d+)\/cancel/)?.[1]);
+        cancelCalls.push(runId);
+        return { ok: false, status: 403, text: async () => JSON.stringify({ message: 'missing actions:write' }) };
+      }
+      return { ok: true, status: 201, text: async () => JSON.stringify({ id: 1 }) };
+    };
+
+    const res = await runDispatchGate({
+      env: {
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_TOKEN: 'test-token',
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_API_URL: 'https://api.github.com',
+        GITHUB_RUN_ID: '987654',
+        DEFAULT_BRANCH: 'master',
+        SELF_HOSTED_TEST_RUNNERS: 'true',
+      },
+      eventPayload: {
+        issue: { number: 4242, pull_request: {} },
+        comment: { body: `/ci ${HEAD_SHA}`, user: { login: 'deepcoldy' } },
+      },
+      withLockImpl: immediateLock,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      writeOutput: () => {},
+      log: () => {},
+    });
+
+    expect(res.approved).toBe(true);
+    // Only the strictly older run is targeted; current and newer runs are safe.
+    expect(cancelCalls).toEqual([987600]);
+    expect(res.supersededCancellation?.errors).toHaveLength(1);
+  });
+});
+
 describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', () => {
   const dispatchRaw = readFileSync(DISPATCH_YML_PATH, 'utf8');
   const dispatch = parseYaml(dispatchRaw) as {
@@ -1670,7 +2007,12 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     // Lock refs are writable only in trusted hosted gate/report jobs. The
     // reusable CI that executes PR code remains read-only.
     expect(dispatch.jobs.gate?.permissions?.contents).toBe('write');
+    expect(dispatch.jobs.gate?.permissions?.actions).toBe('write');
     expect(dispatch.jobs['report-status']?.permissions?.contents).toBe('write');
+    // The extra Actions write scope must stay confined to the trusted gate; the
+    // workflow-level token and the untrusted CI job stay minimal/read-only.
+    expect(dispatch.permissions).not.toHaveProperty('actions');
+    expect(dispatch.jobs.ci?.permissions).toEqual({ contents: 'read' });
     expect(ci.permissions).toEqual({ contents: 'read' });
 
     // Gate and report-status only check out trusted master policy.
