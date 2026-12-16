@@ -14041,6 +14041,15 @@ function failPendingQoderControlRequests(status: 'error' | 'unavailable' = 'erro
 
 type AppCompactInput = Extract<DaemonToWorker, { type: 'raw_input' }>;
 let nativeCompact: { input: AppCompactInput; requestId: string; socket: Socket; turnId: string; generation: number; timer: NodeJS.Timeout } | undefined;
+/**
+ * Daemon-maintained auto-compact turns must not repeat the same failure warning
+ * every cooldown: a definite RPC error keeps the runner capability true, so the
+ * coordinator re-dispatches and each attempt lands here. One warning per CLI
+ * generation per failure episode; a successful compact clears it. Manual
+ * `/compact` turns (`om_`/`compact-` ids) always warn per click and never touch
+ * this latch.
+ */
+let maintenanceCompactWarnedGeneration: number | undefined;
 
 function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): void {
   const pending = nativeCompact;
@@ -14049,15 +14058,20 @@ function finishCodexAppCompact(socket: Socket, requestId: string, ok: boolean): 
   nativeCompact = undefined;
   if (pending.generation !== cliSpawnGeneration) return;
   if (pending.input.queuedActivationToken) acknowledgeQueuedActivationToken(pending.input.queuedActivationToken);
-  if (ok) emitTurnTerminal(pending.turnId, 'completed', undefined, undefined, 'nothing_to_send');
-  else {
-    emitTurnTerminal(pending.turnId, 'ambiguous', 'compact_unconfirmed');
-    // This is the one genuine uncertainty outcome for this compact attempt.
-    // After it the runner sticks supportsCompact:false, so later unattended
-    // retries are rejected in requestCodexAppCompact and suppressed there to
-    // keep the same warning from repeating every auto-compact cooldown.
-    send({ type: 'user_notify', turnId: pending.turnId, message: t('worker.codex_app.compact_unconfirmed') });
+  if (ok) {
+    maintenanceCompactWarnedGeneration = undefined;
+    emitTurnTerminal(pending.turnId, 'completed', undefined, undefined, 'nothing_to_send');
+    return;
   }
+  emitTurnTerminal(pending.turnId, 'ambiguous', 'compact_unconfirmed');
+  if (isMaintenanceTurnId(pending.turnId)
+    && maintenanceCompactWarnedGeneration === cliSpawnGeneration) {
+    return;
+  }
+  if (isMaintenanceTurnId(pending.turnId)) {
+    maintenanceCompactWarnedGeneration = cliSpawnGeneration;
+  }
+  send({ type: 'user_notify', turnId: pending.turnId, message: t('worker.codex_app.compact_unconfirmed') });
 }
 
 function requestCodexAppCompact(input: AppCompactInput): void {

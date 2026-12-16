@@ -642,6 +642,12 @@ function handle(request) {
   if (request.method === 'thread/compact/start') {
     const threadId = request.params.threadId;
     const turnId = 'compact-test';
+    if (process.env.FAKE_COMPACT_MODE === 'rpc-error') {
+      // A definite JSON-RPC rejection: the runner reports failure but does not
+      // stick compactUncertain, so the daemon may retry on its cooldown.
+      reject(request.id, -32603, 'compact is not available in this thread state');
+      return;
+    }
     respond(request.id, {});
     const start = () => notify('turn/started', { threadId, turn: { id: turnId } });
     if (process.env.FAKE_COMPACT_MODE === 'late-start') setTimeout(start, 240);

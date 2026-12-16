@@ -852,6 +852,44 @@ describe('Codex App worker queued-turn attribution', () => {
     }
   }, 40_000);
 
+  it('warns once across repeated unattended compacts when the RPC keeps failing definitely', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-rpcerr-'));
+    tempDirs.add(root);
+    const fakeCodex = join(root, 'fake-codex');
+    copyFileSync(resolve('test/fixtures/fake-codex-app-server.mjs'), fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const logPath = join(root, 'requests.jsonl');
+    const logs: string[] = [], messages: WorkerToDaemon[] = [];
+    const sessionId = replacementSessionId('compact-rpcerr');
+    // A definite JSON-RPC rejection does NOT stick compactUncertain in the
+    // runner, so the daemon gate keeps re-dispatching on its cooldown.
+    const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages, undefined, {
+      FAKE_COMPACT_MODE: 'rpc-error',
+    });
+    try {
+      child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'auto-compact:e1', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'user_notify' && m.turnId === 'auto-compact:e1',
+      ));
+
+      // Wait for the runner to settle back to ready before the coordinator's
+      // next cooldown-dispatched attempt.
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      messages.length = 0;
+      child.send({ type: 'raw_input', turnId: 'auto-compact:e2', content: '/compact' });
+      await waitFor(child, logs, () => messages.some(
+        m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:e2',
+      ));
+      await new Promise(resolve => setTimeout(resolve, 400));
+      expect(messages.filter(m => m.type === 'user_notify')).toHaveLength(0);
+    } finally {
+      await stopChild(child);
+    }
+  }, 40_000);
+
   it('steers the public messages and keeps the private attachment in its own reply', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
     tempDirs.add(dir);
