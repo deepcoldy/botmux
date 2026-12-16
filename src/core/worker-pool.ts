@@ -448,7 +448,7 @@ import {
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../services/reply-footer.js';
-import { measureReplyTiming, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
+import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
 import {
@@ -1179,7 +1179,7 @@ export function getDaemonReplyCardRenderSnapshot(
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
   }
-  return { usage: withDaemonModelDisplayName(ds, usage), footerPreferences: normalizeReplyFooter(cfg),
+  return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
 
@@ -1502,6 +1502,7 @@ import { formatClockTime } from '../utils/clock-time.js';
 import { botProviderRecoveryPolicy, providerRecoveryPacing } from './provider-recovery-config.js';
 import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hint.js';
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
+import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
 import { foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
@@ -3344,6 +3345,7 @@ export function scheduleStreamingCardTitlePatch(
   ds: DaemonSession,
   options?: { force?: boolean },
 ): boolean {
+  publishSessionCliTitlePreview(ds);
   if (options?.force !== true) {
     try {
       if (getBot(ds.larkAppId).config.streamingCardAutoTitle !== true) return false;
@@ -3414,6 +3416,7 @@ function flushPendingLocalCliOpenReadinessPatch(ds: DaemonSession): void {
 /** PATCH the live card when the executor reports a different active runtime.
  * Runtime identity stays attached to the streaming usage line. */
 export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
+  publishSessionRuntimePreview(ds);
   if (streamingCardDisabled(ds) || ds.suppressRecoveryCard) {
     ds.pendingActiveRuntimeCardRefresh = undefined;
     return false;
@@ -6674,6 +6677,13 @@ function runnerDeliveryBotRecipientOpenId(
   }
   if (ds.session.quoteTargetSenderIsBot && ds.session.creatorOpenId === owner) return owner;
   return owner;
+}
+
+// 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
+function auxiliaryReplyPresentation(ds: DaemonSession) {
+  let cfg: BotConfig;
+  try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
+  return replyFooterPresentation(normalizeReplyFooter(cfg), ds.session.sessionId);
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -35847,6 +35857,8 @@ function setupWorkerHandlers(
           ds.atomcodeLiveUsage = undefined;
         }
         if (nativeEpisodeChanged && !ds.session.pendingForkSession) {
+          // A passthrough /clear or /resume may never appear in the inbound queue.
+          ds.session.dashboardTaskSinceMs = Date.now();
           ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
           // Native /clear or /resume is a new execution episode, not another
           // import into this project. It invalidates stale attachment proofs.
@@ -36834,6 +36846,7 @@ function setupWorkerHandlers(
                 status: ds.lastScreenStatus,
                 lastMessageAt: ds.lastMessageAt,
                 ...usagePatch,
+                previewTaskTitle: dashboardRow.previewTaskTitle ?? null,
                 previewUserText: dashboardRow.previewUserText,
                 previewBotText: dashboardRow.previewBotText,
                 previewUserFullText: dashboardRow.previewUserFullText,
@@ -39363,6 +39376,7 @@ function setupWorkerHandlers(
               }),
               render: (markdown, imageKeys) => buildCanonicalFinalReplyCard({
                 markdown: repairReplyMarkdown(markdown), imageKeys,
+                presentation: auxiliaryReplyPresentation(ds),
                 recipientOpenId: msg.callerOpenId && !finalReplyFooterRecipientIsBot(ds, msg, msg.callerOpenId)
                   ? msg.callerOpenId : undefined,
                 brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -42149,6 +42163,7 @@ function setupWorkerHandlers(
         const cardJson = buildBtwReplyCard({
           question: msg.question,
           answer: repairReplyMarkdown(btwAnswer),
+          presentation: auxiliaryReplyPresentation(ds),
           recipientOpenId,
           brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
@@ -42236,9 +42251,11 @@ function setupWorkerHandlers(
         const loc = localeForBot(ds.larkAppId);
         // Cut at the cap the worker uses to decide what it may leave out of the
         // host turn's final: only a reply posted whole is.
-        const answer = msg.answer.length > ABSORBED_REPLY_MAX_CHARS
-          ? `${truncateUtf16WellFormed(msg.answer, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
-          : msg.answer;
+        const text = backgroundProgress ? backgroundIdentity.text : msg.answer;
+        const answer = text.length > ABSORBED_REPLY_MAX_CHARS
+          ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
+          : text;
+        const presentation = auxiliaryReplyPresentation(ds);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -42246,6 +42263,7 @@ function setupWorkerHandlers(
         const cardJson = msg.progress
           ? buildCanonicalFinalReplyCard({
               markdown: repairReplyMarkdown(answer),
+              presentation,
               brand: '',
               locale: loc,
               workingDir: ds.workingDir,
@@ -42254,6 +42272,7 @@ function setupWorkerHandlers(
           : buildContextualReplyCard({
               title: tr(msg.source === 'thinking' ? 'card.absorbed_reply_thinking' : 'card.absorbed_reply', undefined, loc),
               assistantText: repairReplyMarkdown(answer),
+              presentation,
               assistantLabel: sessionCliDisplayName(ds, botCfg),
               recipientOpenId: daemonCardFooterRecipientOpenId(ds),
               brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -42305,14 +42324,15 @@ function setupWorkerHandlers(
         // provider key keep an attempt whose response was lost from posting a
         // second copy.
         const finishDelivery = beginFinalOutputDelivery(ds, msg.turnId);
-        const backgroundReplyFileState: { file?: PreparedReplyFile } = {};
+        // 首渲无 ID 也要冻结，重试不能再读会话或页脚配置。
+        const backgroundState = { snapshot: { sessionId: ds.session.sessionId, card: cardJson } };
         try {
           const result = await deliverWithRetry(
             async () => {
               if (backgroundProgress) return deliverAntigravityBackgroundCarriers(ds, backgroundIdentity,
                 backgroundReceipt?.replyUuid ?? msg.replyUuid,
                 (body, kind, turnId, options) => scopedReply(body, kind, turnId, { ...options, ...(replyTarget ? { replyTarget } : {}) }),
-                ownsLifecycleMutation, false, backgroundReplyFileState);
+                ownsLifecycleMutation, false, backgroundState);
               const messageId = await scopedReply(cardJson, 'interactive', msg.turnId, { uuid, ...(replyTarget ? { replyTarget } : {}) });
               return messageId;
             },
@@ -43581,6 +43601,11 @@ export function absorbedReplyUuid(sessionId: string, turnId: string, replyUuid: 
   return `ar_${createHash('sha256').update(`${sessionId}:${turnId}:${replyUuid}`, 'utf8').digest('hex').slice(0, 46)}`;
 }
 
+interface AntigravityBackgroundCarrierState {
+  file?: PreparedReplyFile;
+  snapshot?: { sessionId: string; card: string };
+}
+
 /** Preview and authoritative recovery share the exact card/file carrier keys.
  * Called behind each caller's existing output-authority and ownership gates. */
 async function deliverAntigravityBackgroundCarriers(
@@ -43590,9 +43615,10 @@ async function deliverAntigravityBackgroundCarriers(
   post: (body: string, kind: string, turnId: string, options: { uuid: string }) => Promise<string>,
   owns: () => boolean,
   final = false,
-  state: { file?: PreparedReplyFile } = {},
+  state: AntigravityBackgroundCarrierState = {},
 ): Promise<string> {
-  const path = antigravityBackgroundDeliveryPath(config.session.dataDir, ds.session.sessionId);
+  const sessionId = state.snapshot ? state.snapshot.sessionId : ds.session.sessionId;
+  const path = antigravityBackgroundDeliveryPath(config.session.dataDir, sessionId);
   const record = final
     ? handoffAntigravityBackgroundDelivery(path, identity, replyUuid)
     : beginAntigravityBackgroundDelivery(path, identity, replyUuid);
@@ -43615,13 +43641,18 @@ async function deliverAntigravityBackgroundCarriers(
   // falsely acknowledging delivery. Its durable output result remains retryable.
   const canonicalUuid = record?.replyUuid ?? replyUuid;
   const text = identity.text;
-  const loc = localeForBot(ds.larkAppId);
-  const answer = text.length > ABSORBED_REPLY_MAX_CHARS
-    ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
-  const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-    workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
-  const messageId = await post(card, 'interactive', identity.turnId,
-    { uuid: absorbedReplyUuid(ds.session.sessionId, identity.turnId, canonicalUuid) });
+  // final 接管时没有预览卡，首次投递生成一次，后续沿用同一份 JSON。
+  if (!state.snapshot) {
+    const loc = localeForBot(ds.larkAppId);
+    const answer = text.length > ABSORBED_REPLY_MAX_CHARS
+      ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
+    const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
+      presentation: auxiliaryReplyPresentation(ds),
+      workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
+    state.snapshot = { sessionId, card };
+  }
+  const messageId = await post(state.snapshot.card, 'interactive', identity.turnId,
+    { uuid: absorbedReplyUuid(sessionId, identity.turnId, canonicalUuid) });
   const afterCard = check(false);
   if (afterCard?.status === 'delivered') return afterCard.messageId!;
   if (text.length > ABSORBED_REPLY_MAX_CHARS) {
@@ -43633,7 +43664,7 @@ async function deliverAntigravityBackgroundCarriers(
     const afterUpload = check();
     if (afterUpload?.status === 'delivered') return afterUpload.messageId!;
     await post(JSON.stringify({ file_key: state.file.key }), 'file', identity.turnId,
-      { uuid: absorbedReplyUuid(ds.session.sessionId, identity.turnId, `${canonicalUuid}:file`) });
+      { uuid: absorbedReplyUuid(sessionId, identity.turnId, `${canonicalUuid}:file`) });
     check(false);
   }
   completeAntigravityBackgroundDelivery(path, identity, messageId);
@@ -44662,7 +44693,7 @@ function deliverFinalOutput(
   frozenReplyTarget?: FrozenSessionReplyTarget,
   frozenRenderSnapshot?: ReplyCardRenderSnapshot,
   frozenInitiator?: ZeroPromptFinalInitiator | null,
-  imageFallback: ReplyImageState & { replyFile?: PreparedReplyFile } = { omitImages: false },
+  imageFallback: ReplyImageState & { replyFile?: PreparedReplyFile; background?: AntigravityBackgroundCarrierState } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
   frozenScheduledTurnId?: string,
@@ -45827,7 +45858,7 @@ function deliverFinalOutput(
         ? await deliverAntigravityBackgroundCarriers(ds, backgroundRecovery, msg.antigravityBackgroundReplyUuid!,
             (body, kind, turnId, options) => scopedReply(body, kind, turnId,
               { ...options, ...(frozenReplyTarget ? { replyTarget: frozenReplyTarget } : {}) }),
-            ownsOpenSession, true, { file: imageFallback.replyFile }) : undefined;
+            ownsOpenSession, true, imageFallback.background ??= { file: imageFallback.replyFile }) : undefined;
       const unifiedReply = recoveredBackgroundMessageId || sendReplyFile || durableDelivery || handoff
         ? undefined
         : !managedReceiver && (!msg.kind || msg.kind === 'bridge')

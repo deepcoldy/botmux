@@ -16,7 +16,7 @@ import {
   larkConsoleUrl,
   loadNameMaps,
   relTime,
-  stripMentionPrefix,
+  sessionDisplayTitle,
   ui,
 } from './ui.js';
 import { buildBotCards, hasLoadedGroupsSnapshot, loadGroupsSnapshot, loadWecomConnectionsSnapshot, type BotCard } from './overview.js';
@@ -239,10 +239,10 @@ export function MateCard({ card }: { card: BotCard }) {
     task = tr(dingtalkStatusKey(card.dingtalk));
   } else if (needsYou) {
     const a = [...card.attention].sort((x, y) => attentionWaitSince(x) - attentionWaitSince(y))[0];
-    task = <><b>{(stripMentionPrefix(a.title) || a.sessionId).slice(0, 60)}</b>{' · '}{attentionReason(a) ?? ''}</>;
+    task = <><b>{sessionDisplayTitle(a).slice(0, 60)}</b>{' · '}{attentionReason(a) ?? ''}</>;
   } else if (busy) {
     const w = [...card.busy].sort((x, y) => Number(y.lastMessageAt ?? 0) - Number(x.lastMessageAt ?? 0))[0];
-    task = <b>{(stripMentionPrefix(w.title) || w.sessionId).slice(0, 60)}</b>;
+    task = <b>{sessionDisplayTitle(w).slice(0, 60)}</b>;
   } else if (offline) {
     task = tr('overview.botOffline');
   } else {
@@ -302,7 +302,7 @@ function AttentionRow({ session }: { session: SessionRow }): React.JSX.Element {
     <a className="attn-item" href="#/sessions" role="listitem">
       <Html html={botAvatarHtml({ name: botName, larkAppId: session.larkAppId, size: 'sm' })} />
       <span className="attn-main">
-        <b>{(stripMentionPrefix(session.title) || session.sessionId).slice(0, 64)}</b>
+        <b>{sessionDisplayTitle(session).slice(0, 64)}</b>
         <span>{reason} · {tr('overview.waitingFor', { time: relTime(attentionWaitSince(session)) })}</span>
       </span>
       <span className="attn-action">{tr('strip.handle')}</span>
@@ -319,7 +319,7 @@ function WorkingRow({ session }: { session: SessionRow }): React.JSX.Element {
     <a className="work-item" href="#/sessions" role="listitem">
       <Html html={botAvatarHtml({ name: botName, larkAppId: session.larkAppId, size: 'sm' })} />
       <span className="work-main">
-        <b>{(stripMentionPrefix(session.title) || session.sessionId).slice(0, 64)}</b>
+        <b>{sessionDisplayTitle(session).slice(0, 64)}</b>
         <span>{botName} · {chatDisplayTitle(session) ?? session.cliId ?? 'unknown'} · {relTime(session.lastMessageAt)}</span>
       </span>
       <span className={`status work-status status-${statusToken(status)}`}>

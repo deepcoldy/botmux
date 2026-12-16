@@ -3,6 +3,17 @@
 type Check = (value: string) => boolean;
 type Fields = Readonly<Record<string, Check | true>>;
 interface Tokens { readonly words: readonly string[]; readonly values: ReadonlyMap<string, string> }
+export interface BytedcliBusinessCommandDiagnostic {
+  readonly operationId: string;
+  readonly missingFlags: readonly string[];
+  readonly invalidFlags: readonly string[];
+}
+export class BytedcliBusinessCommandValidationError extends Error {
+  constructor(readonly diagnostic: BytedcliBusinessCommandDiagnostic) {
+    super('unsupported_operation');
+    this.name = 'BytedcliBusinessCommandValidationError';
+  }
+}
 export interface BytedcliBusinessCommand {
   readonly id: string; readonly path: readonly string[]; readonly aliases: readonly (readonly string[])[];
   readonly effect: 'read' | 'write'; readonly execution: 'isolated-native' | 'host-api';
@@ -333,7 +344,14 @@ export function matchBytedcliBusinessCommand(argv: readonly string[]): { readonl
   const selected = candidates.find(({ entry }) => !entry.matches || entry.matches(tokens));
   if (!selected) return undefined;
   const { entry, path } = selected;
-  const fail = () => { throw new Error('unsupported_operation'); };
+  const fail = (): never => {
+    // Only catalog-owned names cross this boundary; values can contain private
+    // selectors, credentials or arbitrary text and never belong in feedback.
+    const missingFlags = entry.required.filter(flag => !tokens.values.has(flag)).sort();
+    const invalidFlags = Object.entries(entry.flags).filter(([flag, check]) =>
+      tokens.values.has(flag) && check !== true && !check(get(tokens, flag))).map(([flag]) => flag).sort();
+    throw new BytedcliBusinessCommandValidationError({ operationId: entry.id, missingFlags, invalidFlags });
+  };
   const rpcKind = entry.id === 'api-test.rpc-call.picko-membership' || entry.id === 'api-test.rpc-call.picko-membership-ticket' ? 'membership'
     : entry.id === 'api-test.rpc-call.picko-package-info' || entry.id === 'api-test.rpc-call.picko-package-info-ticket' ? 'package-info' : undefined;
   let rpcBody: Record<string, unknown> | undefined;

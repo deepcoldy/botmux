@@ -877,6 +877,8 @@ describe('Real loopback IPC SSE /api/events E2E for Qoder hosted ratio-only cont
     })}\n`, 'utf8');
 
     workerPool.__testOnly_setupWorkerHandlers(ds, worker as any, { ready: true, failureNotified: false }, 1);
+    ds.session.creationSource = 'other';
+    ds.session.currentTurnTitle = '检查网关延迟';
     worker.emit('message', { type: 'screen_update', status: 'idle', content: 'done' });
 
     const edgeEvent = await sse.nextEvent(
@@ -884,6 +886,7 @@ describe('Real loopback IPC SSE /api/events E2E for Qoder hosted ratio-only cont
     );
     expect(edgeEvent.body.patch).toMatchObject({
       status: 'idle',
+      previewTaskTitle: '检查网关延迟',
       tokenUsage: null,
       credits: 2.81,
       contextUsage: {
@@ -894,6 +897,12 @@ describe('Real loopback IPC SSE /api/events E2E for Qoder hosted ratio-only cont
         source: 'qoder-jsonl',
       },
     });
+    ds.session.currentTurnTitle = undefined;
+    worker.emit('message', { type: 'screen_update', status: 'working', content: 'working' });
+    const cleared = await sse.nextEvent(
+      ev => ev.type === 'session.update' && ev.body?.sessionId === sessionId && ev.body?.patch?.status === 'working',
+    );
+    expect(cleared.body.patch.previewTaskTitle).toBeNull();
   });
 
   it('arms and publishes on a real working→working screen_update when the Feishu streaming card is disabled', async () => {

@@ -1211,6 +1211,14 @@ export function isolationPanePolicyDigest(input: IsolationPanePolicyInput): stri
     currentAppId: input.currentAppId ?? '',
     cliId: input.cliId ?? '',
     resolvedBin: input.resolvedBin ?? '',
+    // This spawn-time TRAE plugin-cache mount must invalidate only old
+    // traex/coco oncall panes. Keeping it in the policy digest avoids a global
+    // marker/tombstone version bump that would cold-spawn unrelated CLIs and
+    // policy-off panes whose contracts did not change. Omit the key entirely
+    // for every other input so their historical digests stay byte-identical.
+    ...(input.writeSandbox && (input.cliId === 'traex' || input.cliId === 'coco')
+      ? { adapterMountContract: 'trae-plugin-cache-readonly-v1' }
+      : {}),
   })).digest('hex');
 }
 

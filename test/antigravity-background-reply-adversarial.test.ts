@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery } from '../src/services/antigravity-background-delivery.js';
-import { loadWorkerPoolClosure } from './helpers/worker-pool-function-harness.js';
+import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
+import { buildBtwReplyCard, buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 import { larkTransportEnabled } from '../src/core/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -243,6 +244,58 @@ function daemonRig(h: ReturnType<typeof rig>, provider = new Map<string, string>
 }
 
 describe('Background preview overlap probes', () => {
+  it.each([
+    { enabled: true, next: false, missing: false },
+    { enabled: false, next: true, missing: false },
+    { enabled: true, next: true, missing: true },
+  ])('freezes the background card and UUID across retries ($enabled → $next, missing=$missing)', async ({ enabled, next, missing }) => {
+    // Real timers only: driving the retry setTimeout through vitest fake timers
+    // + advanceTimersByTimeAsync deadlocks under the `bun test` runner (the
+    // retry promise never resolves and the case hits the 180s timeout). A short
+    // real backoff keeps the test fast on both engines. The preference flip is
+    // applied inside the first POST so ordering is deterministic without any
+    // timer advancement.
+    const h = rig();
+    try {
+      const { scope, handle } = daemonRig(h);
+      const config = { followUpReply: true, replyFooterSession: enabled };
+      scope.getBot = () => ({ config });
+      scope.buildCanonicalFinalReplyCard = buildCanonicalFinalReplyCard;
+      scope.FINAL_OUTPUT_RETRY_BACKOFF_MS = [0, 40];
+      scope.deliverWithRetry = loadWorkerPoolFunction('deliverWithRetry', scope);
+      if (missing) scope.ds.session.sessionId = undefined;
+      scope.scopedReply.mockImplementationOnce(async () => {
+        // The card is already frozen into backgroundState.snapshot by now; flip
+        // the live preference (and restore the session id for the missing case)
+        // before the retry so a non-frozen rebuild would change the card.
+        config.replyFooterSession = next;
+        scope.ds.session.sessionId = h.scope.sessionId;
+        throw new Error('transient');
+      });
+      const delivery = handle({ type: 'absorbed_reply', progress: true, backgroundProgress: true, source: 'text',
+        turnId: 'om_footer', replyUuid: 'reply-1', answer: 'Progress' });
+      await delivery;
+      expect(scope.scopedReply).toHaveBeenCalledTimes(2);
+      const [first, retry] = scope.scopedReply.mock.calls;
+      expect(first[0].includes('sid: ')).toBe(enabled && !missing);
+      if (enabled && !missing) expect(first[0]).toContain('sid: sid-back');
+      expect(retry[3].uuid).toBe(first[3].uuid);
+      expect(retry[0]).toBe(first[0]);
+    } finally { h.close(); }
+  });
+
+  it.each(['replyFooterEnabled', 'replyFooterBrand', 'replyFooterRecipients'])('respects %s on side replies independently of session display', key => {
+    for (const replyFooterSession of [false, true]) {
+      const presentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', {
+        getBot: () => ({ config: { [key]: false, replyFooterSession } }),
+      })({ session: { sessionId: 'a1b2c3d4-rest' } });
+      const card = buildBtwReplyCard({ question: 'Q', answer: 'A', brand: 'SIGNATURE', recipientOpenId: 'ou_test', presentation });
+      expect(card.includes('SIGNATURE')).toBe(key === 'replyFooterRecipients');
+      expect(card.includes('ou_test')).toBe(key === 'replyFooterBrand');
+      expect(card.includes('sid: a1b2c3d4')).toBe(replyFooterSession && key !== 'replyFooterEnabled');
+    }
+  });
+
   it.each([false, true])('releases an expired preview barrier with the original carrier identity (adopt=%s)', async adoptMode => {
     vi.useFakeTimers();
     const h = rig();

@@ -5462,6 +5462,7 @@ function formatPrecheckReplyPayload(
   replyUuid?: string,
 ): { content: string; msgType: 'interactive' | 'text' } {
   try {
+    // 监听预检发生在会话建立之前，没有可归属的会话，保持无页脚。
     const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
     const parsed = JSON.parse(rawCardJson);
     if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {
