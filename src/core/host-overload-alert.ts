@@ -452,44 +452,58 @@ export function evaluateOverload(
     const windowDue = prev.enterAnnounced === false && prev.lastEnteredAlertAt > 0
       && now - prev.lastEnteredAlertAt >= thresholds.minReAlertMs;
     const savedReasons = prev.episodeReasons ?? [];
+    const psi = reading.memoryPsi;
+    const memBlocking = !flags.memOk;
 
-    // Which blockers are already confirmed for THIS episode? load/swap/cpu need
-    // no PSI two-sample gate; PSI memory counts only once it was confirmed at
-    // entry (present in episodeReasons). An unconfirmed new memory sample must
-    // not by itself sustain the episode or trigger a renotify.
-    const immediateBlocking = !flags.loadOk || !flags.swapOk || !flags.cpuOk
-      || (reading.memoryPsi === undefined && !flags.memOk);
-    const savedBlocking = savedReasons.some((reason) => {
-      if (reason === 'load') return !flags.loadOk;
-      if (reason === 'memory') return !flags.memOk;
-      if (reason === 'swap') return !flags.swapOk;
-      return !flags.cpuOk;
-    });
-    const confirmedActive = immediateBlocking || savedBlocking;
+    // The single set that decides BOTH renotify eligibility and the card label:
+    // dimensions still blocking their exit bar AND confirmation-eligible.
+    // load/swap/cpu are immediate (no two-sample gate). PSI memory is gated:
+    //  - valid PSI sample counts only once confirmed at entry (in episodeReasons);
+    //  - a missing sample defers on the first gap after a valid one (the
+    //    hadMemoryPsi latch) and falls back to usage-only after a sustained gap.
+    const activeReasons: OverloadReason[] = [];
+    if (!flags.loadOk) activeReasons.push('load');
+    let memoryEligible = false;
+    if (memBlocking) {
+      if (psi !== undefined) {
+        memoryEligible = savedReasons.includes('memory');
+      } else {
+        memoryEligible = !prev.hadMemoryPsi;
+      }
+    }
+    if (memoryEligible) activeReasons.push('memory');
+    if (!flags.swapOk) activeReasons.push('swap');
+    if (!flags.cpuOk) activeReasons.push('cpu');
+    const hadPsi = psi !== undefined;
 
-    // A suppressed (silent) re-entry whose CONFIRMED episode persists past the
-    // re-alert window gets exactly one fresh "entered" alert. The anchor is the
-    // last ANNOUNCED enter (preserved across suppression). After renotify
+    // A suppressed (silent) re-entry whose confirmed episode persists past the
+    // re-alert window gets exactly one fresh "entered" alert, labeled with the
+    // same currently-active confirmed set that made it eligible. The anchor is
+    // the last ANNOUNCED enter (preserved across suppression); after renotify
     // enterAnnounced flips true, so this fires at most once per episode.
-    if (windowDue && confirmedActive) {
-      const reasons = savedReasons;
-      const nextState: OverloadState = { ...prev, enterAnnounced: true, lastEnteredAlertAt: now };
+    if (windowDue && activeReasons.length > 0) {
+      const nextState: OverloadState = {
+        ...prev,
+        enterAnnounced: true,
+        lastEnteredAlertAt: now,
+        hadMemoryPsi: hadPsi,
+      };
       return {
         nextState,
-        action: { kind: 'entered', reasons, reading, metrics: metricsFor(reading, thresholds) },
+        action: { kind: 'entered', reasons: activeReasons, reading, metrics: metricsFor(reading, thresholds) },
       };
     }
 
-    // The silent episode's confirmed dimensions have all cleared, while a NEW
+    // The silent episode's immediate dimensions have all cleared, while a NEW
     // PSI-gated memory dimension blocks on its first high-pressure sample. Close
-    // the old episode WITHOUT an action (so this tick matches the low-PSI
-    // control) and arm memory confirmation: the next consecutive high sample
-    // enters through the normal two-sample path. The first tick must not set
-    // enterAnnounced, otherwise it would invalidate that confirmation.
+    // the old episode WITHOUT an action (so this tick matches the low-PSI and
+    // single-gap controls) and arm memory confirmation: the next consecutive
+    // high sample enters through the normal two-sample path. The first tick must
+    // not set enterAnnounced, otherwise it would invalidate that confirmation.
     const memoryHigh = memUsedFrac(reading) >= thresholds.enterMemUsedFrac;
     if (prev.enterAnnounced === false
-      && reading.memoryPsi !== undefined
-      && !flags.memOk
+      && psi !== undefined
+      && memBlocking
       && !savedReasons.includes('memory')
       && flags.loadOk && flags.swapOk && flags.cpuOk
       && memoryHigh && psiPressureHigh(reading)) {
@@ -504,7 +518,10 @@ export function evaluateOverload(
       };
     }
 
-    return { nextState: prev };
+    // Advance the PSI-gap latch so a sustained missing sample falls back on the
+    // next tick while a single gap stays deferred.
+    if (hadPsi === !!prev.hadMemoryPsi) return { nextState: prev };
+    return { nextState: { ...prev, hadMemoryPsi: hadPsi } };
   }
   // An enter that was rate-suppressed never notified the owner; pairing the
   // recovery edge with the enter edge keeps a bursty host from sending a

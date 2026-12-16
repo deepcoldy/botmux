@@ -17,6 +17,7 @@ import {
   DEFAULT_OVERLOAD_THRESHOLDS,
   INITIAL_OVERLOAD_STATE,
   type HostReading,
+  type OverloadState,
   type OverloadThresholds,
 } from '../src/core/host-overload-alert.js';
 import {
@@ -234,11 +235,16 @@ describe('evaluateOverload — min re-alert window', () => {
       memAvailableBytes: 1 * GB,
       memoryPsi: { someAvg60: some, fullAvg60: full },
     });
+    const memGap = (load15: number): HostReading => healthy({
+      load15,
+      memFreeBytes: 1 * GB,
+      memAvailableBytes: 1 * GB,
+    });
     step(0, healthy({ load15: 20 }));
     step(1, healthy({ load15: 5 }));
     step(5, healthy({ load15: 20 })); // suppressed re-entry
     for (let min = 6; min <= 14; min += 1) step(min, mem(12, 1, 0.25));
-    return { step, mem };
+    return { step, mem, memGap };
   }
 
   it('single unconfirmed high-PSI memory tick at the boundary matches the low-PSI control', () => {
@@ -272,6 +278,50 @@ describe('evaluateOverload — min re-alert window', () => {
     const second = ep.step(16, ep.mem(10, 7, 1.5));
     expect(second.action?.kind).toBe('entered');
     expect(second.action?.reasons).toEqual(['memory']);
+  });
+
+  it('treats a single PSI gap after valid samples like the low-PSI control', () => {
+    // High / low / gap three-way parity at the boundary: after sustained valid
+    // low PSI, one missing sample must not switch back to usage-only alerting.
+    // The gap tick emits nothing and clears the PSI latch; the next valid low
+    // tick recovers silently (no entered/recovered pair).
+    const gap = silentLoadEpisode();
+    const gapEdge = gap.step(15, gap.memGap(10));
+    expect(gapEdge.action).toBeUndefined();
+    expect(gapEdge.state.overloaded).toBe(true);
+    expect(gapEdge.state.hadMemoryPsi).toBe(false);
+    expect(gap.step(16, gap.mem(10, 1, 0.25)).action).toBeUndefined();
+
+    // A second consecutive gap is a sustained loss → usage-only fallback may
+    // renotify memory once the window is due.
+    const sustained = silentLoadEpisode();
+    sustained.step(15, sustained.memGap(10)); // first gap deferred, latch clears
+    const secondGap = sustained.step(16, sustained.memGap(10));
+    expect(secondGap.action?.kind).toBe('entered');
+    expect(secondGap.action?.reasons).toEqual(['memory']);
+  });
+
+  it('labels the renotify with the currently active confirmed dimension, not stale reasons', () => {
+    // The saved entry reason is memory, but memory has recovered (low PSI) and
+    // load is the sole blocker in the hysteresis band. Eligibility and the card
+    // reasons must be the same live set → renotify [load], not stale [memory].
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    const prev: OverloadState = {
+      overloaded: true,
+      lastEnteredAlertAt: 1_000,
+      enterAnnounced: false,
+      episodeReasons: ['memory'],
+      hadMemoryPsi: true,
+    };
+    const reading: HostReading = healthy({
+      load15: 12, // exit 10 < 12 < enter 15
+      memFreeBytes: 1 * GB,
+      memAvailableBytes: 1 * GB,
+      memoryPsi: { someAvg60: 1, fullAvg60: 0.25 }, // memory cleared
+    });
+    const result = evaluateOverload(prev, reading, t, 1_000 + 15 * 60_000);
+    expect(result.action?.kind).toBe('entered');
+    expect(result.action?.reasons).toEqual(['load']);
   });
 
   it('does not renotify a short suppressed episode that recovers inside the window', () => {
