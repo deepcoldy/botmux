@@ -2475,19 +2475,17 @@ export async function automateOpenPlatformSetup(
     }
     // 回调接收模式不是长连接才需要切——发了 switch 写请求即算改动过。
     mutated = true;
-    let callbackSwitchSucceeded = false;
     try {
       await postJson(`/developers/v1/callback/switch/${options.appId}`, {
         clientId: options.appId,
         callbackMode: LONG_CONNECTION_EVENT_MODE,
       });
-      callbackSwitchSucceeded = true;
       callbackState = await readCallbackState();
     } catch (err: any) {
       eventWarnings.push(`切换回调长连接模式失败: ${safeErrorMessage(err)}`);
-      // A successful switch followed by a failed readback leaves callbackState
-      // at its pre-switch value. Never feed that stale mode to callback/update.
-      if (options.preserveExternalEventMode === true && callbackSwitchSucceeded) {
+      // A transport failure may arrive after the switch has committed. In
+      // preserve mode never feed the pre-switch mode to callback/update.
+      if (options.preserveExternalEventMode === true) {
         return preservedReadFailureResult('卡片回调', err);
       }
     }

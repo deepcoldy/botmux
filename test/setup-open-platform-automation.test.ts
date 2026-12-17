@@ -4045,6 +4045,51 @@ describe('automateOpenPlatformSetup', () => {
     });
   });
 
+  it('preserve mode does not echo a stale callback mode when the switch result is unknown', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 2, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    const unknownSwitchFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/switch/cli_x')) {
+        // The server commits the switch, but the client loses the response.
+        // The pre-switch mode is therefore stale even though no read was made.
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+        const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw new TypeError('fetch failed', { cause });
+      }
+      if (href.endsWith('/developers/v1/callback/update/cli_x')) {
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-unknown-switch-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: unknownSwitchFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      finalCallbackMode: sub.state.callbackMode,
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({
+      ok: false,
+      reason: 'api_error',
+      callbackUpdateModes: [],
+      finalCallbackMode: 4,
+      versionCreated: false,
+    });
+  });
+
   it('is idempotent: already-subscribed apps get no event/callback update calls', async () => {
     const sub = openPlatformSubscriptionMock('cli_x', {
       initial: {
