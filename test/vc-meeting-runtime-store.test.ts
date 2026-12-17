@@ -406,6 +406,49 @@ describe('vc meeting runtime store', () => {
     }, 1_000)).toThrow('invalid vc meeting runtime selectedAgents');
   });
 
+  it('persists disabledFrozen so a restart keeps the row in the close lifecycle', () => {
+    recordVcMeetingRuntimeSession(dir, {
+      larkAppId: 'cli_listener',
+      meeting: { id: 'm_disabled_frozen' },
+      listenerChatId: 'oc_listener',
+      consumerMode: 'agent',
+      selectedAgents: [{
+        profileId: 'frozen_app',
+        memberId: 'frozen_app_member',
+        agentAppId: 'cli_off',
+        role: 'frozen_app',
+        status: 'failed',
+        activationError: '该 agent App 已停用，重启恢复时不恢复投递',
+        disabledFrozen: true,
+        responseMode: 'silent',
+        capabilities: ['meeting.read'],
+        ownedSinks: [],
+      }],
+    }, 1_000);
+
+    const [record] = listVcMeetingRuntimeSessions(dir, 'cli_listener', 2_000);
+    expect(record?.selectedAgents).toEqual([
+      expect.objectContaining({ profileId: 'frozen_app', status: 'failed', disabledFrozen: true }),
+    ]);
+
+    expect(() => recordVcMeetingRuntimeSession(dir, {
+      larkAppId: 'cli_listener',
+      meeting: { id: 'm_bad_frozen' },
+      listenerChatId: 'oc_listener',
+      consumerMode: 'agent',
+      selectedAgents: [{
+        profileId: 'bad_frozen',
+        memberId: 'bad_frozen_member',
+        agentAppId: 'cli_x',
+        status: 'failed',
+        disabledFrozen: 'yes',
+        responseMode: 'silent',
+        capabilities: [],
+        ownedSinks: [],
+      }],
+    }, 1_000)).toThrow('invalid vc meeting runtime selectedAgents');
+  });
+
   it('migrates v2 selectedAgents without instructions and derives the compatibility alias', () => {
     writeFileSync(join(dir, STORE_FILE), JSON.stringify({
       'cli_listener:m1': {
