@@ -264,6 +264,100 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
     }
   });
 
+  it.each([
+    'failed', 'cancelled', 'cold cancellation', 'ambiguous', 'disabled', 'failure notice', 'legacy notice first',
+    'write failure', 'notice write failure', 'cold read failure', 'retry cancellation',
+  ] as const)(
+    'settles only definite gateway failures when all member IPCs are lost (%s)', async scenario => {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+      vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, scenario === 'disabled' ? undefined : '1');
+      const store = await vi.importActual<typeof import('../src/services/async-trigger-store.js')>('../src/services/async-trigger-store.js');
+      const previous = config.session.dataDir;
+      const dir = mkdtempSync(join(tmpdir(), 'gateway-terminal-'));
+      config.session.dataDir = dir;
+      const closeSession = vi.fn(async () => scenario !== 'retry cancellation');
+      initWorkerPool({ sessionReply: sessionReplyMock, getSessionWorkingDir: () => dir, getActiveCount: () => 1, closeSession } as any);
+      try {
+        const ds = makeDs();
+        ds.session.cliId = 'codex';
+        ds.chatId = ds.session.chatId = 'http_async_fixture';
+        const sid = ds.session.sessionId;
+        const members = ['trg_a', 'trg_b'];
+        const ids = ['trg_host', ...members, 'trg_other'];
+        for (const id of ids) store.recordPending(sid, id, 1, ds.larkAppId);
+        ds.asyncTriggerResults = new Map(ids.map(id => [id, { status: 'pending', createdAt: 1 }]));
+        ds.idempotentAsyncTurns = new Map(ids.map(key => [key, {
+          key, kind: 'turn', ownerLarkAppId: ds.larkAppId, workerGeneration: 1,
+        }]));
+        lookupMock.mockImplementation(store.lookup);
+        const cold = scenario === 'cold cancellation' || scenario === 'cold read failure';
+        if (cold) ds.asyncTriggerResults.delete('trg_host');
+        if (scenario === 'cold read failure') lookupStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        lookupStrictMock.mockImplementation(store.lookupStrict);
+        if (scenario === 'legacy notice first') {
+          store.recordTerminalFailureStrict(sid, 'trg_host', 2, ds.larkAppId, 'worker_turn_failed');
+          ds.asyncTriggerResults.get('trg_host')!.status = 'failed';
+        }
+        const cancelled = scenario === 'cancelled' || cold || scenario === 'retry cancellation';
+        const notice = scenario === 'failure notice' || scenario === 'notice write failure';
+        const writeError = scenario === 'write failure' || scenario === 'notice write failure';
+        if (scenario === 'retry cancellation') recordInterruptedStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        if (writeError) recordTerminalFailureStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        else if (cancelled) recordInterruptedStrictMock.mockImplementationOnce(store.recordInterruptedStrict);
+        else recordTerminalFailureStrictMock.mockImplementationOnce(store.recordTerminalFailureStrict);
+        __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+        const status = cancelled ? 'cancelled' : scenario === 'ambiguous' ? 'ambiguous' : 'failed';
+        if (scenario === 'failed') {
+          store.recordTerminalFailureStrict(sid, 'trg_prior', 2, ds.larkAppId, 'own_failure');
+          ds.asyncTriggerResults.set('trg_prior', { status: 'failed', createdAt: 1, terminalErrorCode: 'own_failure' });
+        }
+        const emitHost = () => (ds.worker as any).emit('message', notice ? {
+          type: 'final_output', sessionId: sid, turnId: 'trg_host', lastUuid: 'trg_host', content: 'failure',
+          turnFailed: true, turnFailureCode: 'provider_error', gatewayMergedTurnIds: members,
+        } : terminalMsg('trg_host', { status, errorCode: 'provider_error',
+          absorbedTurnIds: scenario === 'failed' ? [...members, 'trg_prior'] : members }));
+        emitHost();
+        if (writeError || scenario === 'cold read failure' || scenario === 'retry cancellation') {
+          await vi.waitFor(() => expect(closeSession).toHaveBeenCalledWith(ds));
+          expect([...ds.idempotentAsyncTurns.keys()]).toEqual(ids);
+          expect(store.lookupStrict(sid, 'trg_host')?.result.status).toBe('pending');
+          if (scenario !== 'retry cancellation') return;
+          emitHost();
+        }
+        await vi.waitFor(() => expect(ds.idempotentAsyncTurns!.has('trg_host')).toBe(false));
+        const expected = scenario === 'disabled' || scenario === 'ambiguous' ? 'pending'
+          : cancelled ? 'interrupted' : 'failed';
+        for (const id of members) {
+          const receipt = store.lookupStrict(sid, id)?.result;
+          expect(receipt?.status).toBe(expected);
+          if (expected === 'failed') expect(receipt?.terminalErrorCode).toBe(
+            scenario === 'legacy notice first' ? 'worker_turn_failed' : 'provider_error');
+          expect(ds.asyncTriggerResults.get(id)?.status).toBe(expected);
+          expect(ds.asyncTriggerResults.get(id)?.terminalErrorCode).toBe(receipt?.terminalErrorCode);
+          expect(ds.idempotentAsyncTurns.has(id)).toBe(expected === 'pending');
+        }
+        expect(store.lookupStrict(sid, 'trg_other')?.result.status).toBe('pending');
+        expect(ds.idempotentAsyncTurns.has('trg_other')).toBe(true);
+        if (scenario === 'failed') {
+          // A delayed member event is the same shared failure, not a new
+          // provider error for the independently settled member.
+          (ds.worker as any).emit('message', terminalMsg('trg_prior', {
+            status, errorCode: 'provider_error', absorbedIntoTurnId: 'trg_host', absorbedCoverage: 'host_execution',
+          }));
+          await vi.waitFor(() => expect(ds.settledHttpTerminalTurns?.has('trg_prior')).toBe(true));
+          expect(ds.asyncTriggerResults.get('trg_prior')?.terminalErrorCode).toBe('own_failure');
+          expect(store.lookupStrict(sid, 'trg_prior')?.result.terminalErrorCode).toBe('own_failure');
+        }
+      } finally {
+        lookupStrictMock.mockReset();
+        recordInterruptedStrictMock.mockReset().mockReturnValue('written_failed');
+        config.session.dataDir = previous;
+        rmSync(dir, { recursive: true, force: true });
+        vi.unstubAllEnvs();
+      }
+    });
+
   it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered', 'interrupted', 'failed', 'no opt-in'] as const)(
     'only settles merged Codex members when the gateway opted in (%s)', async kind => {
     vi.stubEnv('BOTMUX_CORE_ONLY', '1');

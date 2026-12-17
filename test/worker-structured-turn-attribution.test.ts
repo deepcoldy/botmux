@@ -322,6 +322,7 @@ describe('structured bridge terminal delivery', () => {
   });
 
   it('propagates an unsuccessful native execution to all folded gateway triggers', () => {
+    const send = vi.fn();
     const terminals = emitOne({
       turnId: 'trg_failed', steeredMidTurn: true, sourceTurnId: 'execution', started: true,
       supersededTurns: [{ turnId: 'trg_old' }, { turnId: 'trg_retry', dispatchAttempt: 2 }, { turnId: 'local-other' }],
@@ -330,7 +331,14 @@ describe('structured bridge terminal delivery', () => {
     }, {
       lastInitConfig: { cliId: 'codex', apiOnly: true, chatId: 'http_async_fixture' },
       gatewayMergedTurnsEnabled: optedIn, codexRpcEngine: undefined, hasDeliveredFinalBridgeMarker,
+      send, structuredFallbackKind: () => 'failed', shouldSuppressStructuredFallback: () => false,
+      failedBridgeFailureText: () => 'failure', composeFailedBridgeFallbackContent: () => 'failure',
+      deliveredFinalFailureNoticeSuppressed: () => false, bridgePostText,
     });
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      turnId: 'trg_failed', turnFailed: true, gatewayMergedTurnIds: ['trg_old'],
+    }));
+    expect(terminals[0][11]).toMatchObject({ absorbedTurnIds: ['trg_old'] });
     expect(terminals.map(args => [args[0], args[1], args[2], args[7]])).toEqual([
       ['trg_failed', 'failed', 'provider_error', 'provider failed'],
       ['trg_old', 'failed', 'provider_error', 'provider failed'],

@@ -29679,7 +29679,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
       content: postContent,
-      ...(merged && (turn.terminalStatus ?? 'completed') === 'completed' && fallbackKind !== 'failed'
+      ...(merged && (fallbackKind === 'failed'
+        ? turn.terminalStatus === 'failed'
+        : (turn.terminalStatus ?? 'completed') === 'completed')
         ? { gatewayMergedTurnIds: merged.members } : {}),
       ...(lastInitConfig?.cliId === 'antigravity' && !turn.isLocal
         && typeof antigravityBackgroundReplyPreview !== 'undefined'

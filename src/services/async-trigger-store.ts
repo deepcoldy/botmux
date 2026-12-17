@@ -704,7 +704,15 @@ export function recordTerminalFailureStrict(
       terminalErrorCode,
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
-    members = settleAbsorbedMembers(file, sessionId, triggerId, prev?.absorbedTurnIds);
+    // A failure notice may already have settled the members. The ordered
+    // terminal can refine its code without losing the committed group that
+    // the live session still needs to retire.
+    if (alreadyFailed && prev.reason === 'turn_terminal' && prev.absorbedTurnIds?.length
+      && gatewayMergedTurnsEnabled()) {
+      file.results[triggerId].absorbedTurnIds = prev.absorbedTurnIds;
+    } else {
+      members = settleAbsorbedMembers(file, sessionId, triggerId, prev?.absorbedTurnIds);
+    }
     saveStrict(sessionId, file);
     if (!alreadyFailed) {
       transition = {
@@ -819,6 +827,24 @@ export function lookup(sessionId: string, triggerId?: string): {
   const result = file.results[resolved];
   if (!result) return undefined;
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
+}
+
+/** Read the settled group from one owned snapshot. A later provider terminal
+ * may refine the host's failure code after members have already settled. */
+export function settledGatewayGroup(sessionId: string, owner: string, hostId: string): Array<[string, PersistedAsyncTriggerResult]> {
+  if (!owner || !gatewayMergedTurnsEnabled()) return [];
+  const file = load(sessionId);
+  const host = file.results[hostId];
+  if (file.ownerLarkAppId !== owner || !isValidPersistedResult(host) || !host.absorbedTurnIds?.length
+    || host.status === 'pending' || host.reason === 'dispatch_unknown') return [];
+  const group: Array<[string, PersistedAsyncTriggerResult]> = [[hostId, host]];
+  for (const id of host.absorbedTurnIds) {
+    const member = file.results[id];
+    if (!isValidPersistedResult(member) || member.status !== host.status || member.reason === 'dispatch_unknown') continue;
+    if (member.status === 'completed' && (member.absorbedIntoTurnId !== hostId || member.completedAt !== host.completedAt)) continue;
+    group.push([id, member]);
+  }
+  return group;
 }
 
 /** The gateway may need the answer if the host loses delivery permission.
