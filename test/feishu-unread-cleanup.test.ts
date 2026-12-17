@@ -587,8 +587,8 @@ describe('cleanup container scoping and target column', () => {
   });
 
   it('prefers an exact generic Unread over a smaller substring Unread topics', () => {
-    // Kimi's cross-scope probe: the Topics chip is smaller, but the Messages
-    // pass must choose the exact "Unread" control, not "Unread topics".
+    // Regression: the Topics chip is smaller, but the Messages pass must choose
+    // the exact "Unread" control, not "Unread topics".
     const exactUnread = { text: 'Unread', left: 120, top: 120, width: 80, height: 30, exact: true, matchOrder: 1 };
     const topicsChip = { text: 'Unread topics', left: 320, top: 160, width: 40, height: 20, exact: false, matchOrder: 1 };
     const picked = pickRightClickTarget([exactUnread, topicsChip], 1920);
