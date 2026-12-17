@@ -930,6 +930,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // scrubbed for every other CLI and at each session boundary. A stale copy
   // would let another pane's startup proof release this spawn's first prompt.
   'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -1093,6 +1097,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // scrubbed for every other CLI and at each session boundary. A stale copy
   // would let another pane's startup proof release this spawn's first prompt.
   'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',

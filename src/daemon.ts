@@ -40340,7 +40340,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const enforceLiveSessionCap = coalesceSweepTriggers(async (source: 'session_change' | 'periodic'): Promise<void> => {
     try {
       const liveBotConfig = getBot(cfg.larkAppId).config;
-      const maxLiveWorkers = liveBotConfig.maxLiveWorkers;
       const idleTtlMs = typeof liveBotConfig.idleSuspendMinutes === 'number'
         && liveBotConfig.idleSuspendMinutes > 0
         ? liveBotConfig.idleSuspendMinutes * 60_000
@@ -40348,14 +40347,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const suspended = await sweepIdleWorkersAfterTurnDrain(
         cfg.larkAppId,
         activeSessions,
-        { maxLiveWorkers, idleTtlMs },
+        {
+          // A dashboard change can land while the sweep flushes a suspend claim.
+          get maxLiveWorkers() { return getBot(cfg.larkAppId).config.maxLiveWorkers; },
+          idleTtlMs,
+        },
       );
       if (suspended.length > 0) {
         const ttlCount = suspended.filter(entry => entry.reason === 'idle_ttl').length;
         logger.info(
           `[idle-worker-sweeper] suspended ${suspended.length} session(s) `
           + `[idle_ttl=${ttlCount}, live_worker_cap=${suspended.length - ttlCount}; `
-          + `cap-limit=${maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
+          + `cap-limit=${getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
         );
         // Suspension is a cold boundary: cancel pending auto-compact arms at
         // once instead of letting a retry timer fire against a retired worker.

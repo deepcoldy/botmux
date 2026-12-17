@@ -417,6 +417,7 @@ import {
   isPiSubmitReadyEvent,
   shouldArmPiSubmitReadyGate,
 } from './adapters/cli/pi-submit-ready.js';
+import { PI_SESSION_STATE_FILE_ENV } from './adapters/cli/pi-turn-boundary-extension.js';
 import { PI_INITIAL_PROMPT_FILE_ENV } from './adapters/cli/pi-initial-prompt-extension.js';
 import { deferredPiPromptChannelWithheld } from './adapters/cli/pi-initial-prompt.js';
 import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup, shouldDeferInitialPromptForReattach, judgeStartupCommandAck, STARTUP_COMMAND_ACK_TIMEOUT_MS as DEFAULT_STARTUP_COMMAND_ACK_TIMEOUT_MS } from './core/startup-commands.js';
@@ -654,7 +655,22 @@ import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
-import { PI_CREDENTIAL_ERROR_CODE, adoptPiTranscriptIntoBotmuxDir, piAnswerCanPublishWhileBusy, piPersistentTranscriptDir, piPreviousTranscriptDir, piProfileTranscriptDir, piSessionUsesBotmuxDir } from './services/pi-transcript.js';
+import {
+  PI_CREDENTIAL_ERROR_CODE,
+  adoptPiTranscriptIntoBotmuxDir,
+  clearPiSessionStateFile,
+  decidePiSessionRotation,
+  piAnswerCanPublishWhileBusy,
+  piPersistentTranscriptDir,
+  piPreviousTranscriptDir,
+  piProfileTranscriptDir,
+  piSessionIdFromPath,
+  piSessionStateFilePath,
+  piSessionUsesBotmuxDir,
+  readPiSessionStateFile,
+  resetPiPendingTurnState,
+  type PiActiveSessionState,
+} from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
 import { readCodexModelSettingsCursor, spawnWithCodexModelLaunch, type CodexModelLaunchObservation, type CodexModelPinApplied } from './services/codex-model-selection.js';
@@ -826,7 +842,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, readPiInstallVersion } from './adapters/cli/pi.js';
+import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -10166,12 +10182,15 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     let sent = false;
     let recoveryFailureReason: string | undefined;
     let claudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
+    const isPiRawSessionSwitch = structuredBridgeIs('pi') && isPiSessionSwitchRawCommand(msg.content);
+    let previousPiSessionId: string | undefined;
     const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
     try {
       const isCodebuddy = structuredBridgeIs('codebuddy');
       const previousNativeId = isCodebuddy
         ? cliAdapter?.resolveActiveSessionId?.(adapterInputHandle(targetBackend))
         : undefined;
+      if (isPiRawSessionSwitch) previousPiSessionId = currentPiObservedSessionId();
       const rawCommandContent = isCodebuddy
         ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
         : msg.content;
@@ -10346,6 +10365,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         );
       },
     });
+    if (accepted && isPiRawSessionSwitch) {
+      await reconcilePiSessionRotationAfterRawCommand(msg.content, previousPiSessionId, targetBackend);
+    }
     if (!accepted && !msg.queuedActivationToken) {
       log(`Passthrough slash command was not accepted by the backend: ${msg.content}`);
     }
@@ -18301,6 +18323,26 @@ let codexBridgeBaselineDone = false;
 let lastResolvedSandboxMode: string | undefined;
 /** Native transcript directory for the current Pi launch, including late attach. */
 let piBridgeSessionDir: string | undefined;
+/** Host-readable path to Pi's `pi-active-session.json` (written by
+ *  `pi-turn-boundary-extension` on every `session_start`). */
+let piSessionStateHostFile: string | undefined;
+let piSessionStateScratchMappings: import('./services/scratch-host-view.js').ScratchPathMapping[] | undefined;
+/** Timestamp recorded right before spawning the current Pi generation; ignores
+ *  stale `pi-active-session.json` left by a dead persistent pane on downgrade. */
+let piSpawnStartedAtMs: number | undefined;
+/** Exact JSONL path Pi reported for a lazy-flushed new session (e.g. `/new`). */
+let piPendingSessionFile: string | undefined;
+let piPendingSessionAttachMode: 'fresh-empty' | 'baseline-existing' | undefined;
+let piPendingSessionOffset: number | undefined;
+let piSessionPersistencePending: string | undefined;
+/** Prevents re-entrant rotation checks while the outgoing path is being drained. */
+let piRotationReconciling = false;
+/** High-resolution wall receive times. State files use the same wall-clock
+ *  domain across Node and Bun workers; never compare process.hrtime across runtimes. */
+const piTurnMarkWallTimeMs = new WeakMap<CodexPendingTurn, number>();
+/** Original local mark times, preserved when detaching a protected incoming
+ *  turn from an outgoing transcript before re-marking it for the new session. */
+const piTurnMarkTimeMs = new WeakMap<CodexPendingTurn, number>();
 let codexAdoptRecoveryAttempted = false;
 let structuredBridgeRecoveryAttempted = false;
 let publishedActiveRuntime: TraexRuntimeSnapshot & { mode?: string } = {};
@@ -25204,6 +25246,7 @@ function codexBridgeStartTimer(): void {
       maybeFollowTraexSessionRotationViaPid();
       maybeFollowOmpTranscriptRotation();
       maybeFollowEbsdTranscriptRotation();
+      maybeFollowPiSessionRotation();
       maybeFollowCodexRolloutRotation();
       if (!codexBridgeRolloutPath) {
         // Late-attach: cliSessionId (writeInput / daemon probe) then adopt
@@ -25212,11 +25255,14 @@ function codexBridgeStartTimer(): void {
         // Terminal `/adopt` and an existing-App-Server share both need
         // split-live: absorb history before the attach boundary while keeping
         // new local/App-side turns after it available for forwarding.
-        const path = resolveFileBridgePath(lastInitConfig?.cliId, {
+        const path = (structuredBridgeIs('pi') && piPendingSessionFile && existsSync(piPendingSessionFile)
+          ? piPendingSessionFile : undefined)
+          ?? resolveFileBridgePath(lastInitConfig?.cliId, {
           sessionId: codexBridgePendingSessionId,
           nativeSessionDir: typeof bridgeNativeSessionDir === 'function' ? bridgeNativeSessionDir(lastInitConfig?.cliId) : piBridgeSessionDir,
           cwd: lastInitConfig?.workingDir,
           pid: lastInitConfig?.adoptMode ? codexAdoptPendingPid : undefined,
+          adapterSessionId: lastSpawnEffectiveAdapterSessionId,
         });
         // Codex/TRAE defense-in-depth: resolveFileBridgePath resolves
         // sessionId-first, so a pending sid that is actually a shared-home
@@ -25242,8 +25288,11 @@ function codexBridgeStartTimer(): void {
           }
           codexBridgePendingSessionId = undefined;
           codexAdoptPendingPid = undefined;
-          const mode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : 'fresh-empty';
-          codexBridgeAttach(path, mode);
+          const mode = codexBridgeUsesSplitLiveAttach() ? 'split-live' : piPendingSessionAttachMode ?? 'fresh-empty';
+          codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
+          piPendingSessionFile = undefined;
+          piPendingSessionAttachMode = undefined;
+          piPendingSessionOffset = undefined;
         } else if (!path) {
           maybeBindUnprovenCodexSession();
         }
@@ -26384,6 +26433,9 @@ function codexBridgeDetachFile(): void {
   antigravityQuietCandidateFirstSeenAtMs = undefined;
   antigravityFullUpgradeAttemptKey = undefined;
   antigravityPendingRebind = false;
+  piPendingSessionFile = undefined;
+  piPendingSessionAttachMode = undefined;
+  piPendingSessionOffset = undefined;
   structuredMissingFinalWatchdog?.observe(undefined);
 }
 
@@ -27213,6 +27265,304 @@ async function reconcileCodebuddyNativeResetAfterRawCommand(
   }
 }
 
+function isPiSessionSwitchRawCommand(command: string): boolean {
+  const trimmed = command.trim();
+  const firstToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? '';
+  if (firstToken === '/new' || firstToken === '/clone') return true;
+  // `/import <path>` can complete a native session replacement after its
+  // confirmation. Bare `/import` only prints usage; `/resume` and `/fork` open
+  // selectors and are fenced at restart teardown instead of waiting here.
+  return firstToken === '/import' && trimmed.length > firstToken.length;
+}
+
+function readFreshPiSessionState(): ReturnType<typeof readPiSessionStateFile> {
+  if (!piSessionStateHostFile) return undefined;
+  const state = readPiSessionStateFile(piSessionStateHostFile);
+  if (!state) return undefined;
+  if (!lastSpawnPersistentReattach && piSpawnStartedAtMs !== undefined
+    && state.updatedAtMs !== undefined && state.updatedAtMs < piSpawnStartedAtMs) {
+    return undefined;
+  }
+  return state;
+}
+
+function currentPiObservedSessionId(): string | undefined {
+  const state = readFreshPiSessionState();
+  return state?.sessionId
+    ?? (codexBridgeRolloutPath ? piSessionIdFromPath(codexBridgeRolloutPath) : undefined)
+    ?? codexBridgePendingSessionId
+    ?? lastInitConfig?.cliSessionId
+    ?? lastSpawnEffectiveAdapterSessionId;
+}
+
+function flushPiSessionPersistencePending(): void {
+  if (!piSessionPersistencePending) return;
+  try {
+    persistCliSessionId(piSessionPersistencePending);
+    piSessionPersistencePending = undefined;
+  } catch (err: any) {
+    log(`Pi native session id publication failed; retrying next tick: ${err?.message ?? err}`);
+  }
+}
+
+/** Drain trailing entries and close every still-open owner from the outgoing Pi
+ *  JSONL (e.g. mid-turn `/new` aborts Pi's in-flight loop without emitting an
+ *  `assistant_final`). Started turns use the queue's native-abort attribution;
+ *  queued/unstarted turns are dropped by exact attempt and receive the same
+ *  ambiguous rotation terminal without pretending they executed. Incoming marks
+ *  are detached BEFORE the old-path drain and re-marked after it, so old records
+ *  can neither start nor finish them. Also clears held error state for
+ *  `previousPath` so a later `/resume` back cannot flush stale errors.
+ *  Returns true when at least one old-generation owner was forcibly retired. */
+function retirePiBridgeTurnBeforeRotation(
+  previousPath: string,
+  rotation: Pick<PiActiveSessionState, 'updatedAtMs'> & { stateFileMtimeMs?: number } = {},
+): boolean {
+  piRotationReconciling = true;
+  try {
+  let retiredOpenTurn = false;
+  const belongsToOutgoingSession = (turn: CodexPendingTurn): boolean => {
+    if (rotation.stateFileMtimeMs !== undefined) {
+      const markWallTimeMs = piTurnMarkWallTimeMs?.get(turn);
+      return markWallTimeMs === undefined || markWallTimeMs <= rotation.stateFileMtimeMs;
+    }
+    return rotation.updatedAtMs === undefined || turn.markTimeMs === undefined || turn.markTimeMs <= rotation.updatedAtMs;
+  };
+  const detachIncomingOwners = (): CodexPendingTurn[] => {
+    const protectedTurns = codexBridgeQueue.peek().filter(turn => !belongsToOutgoingSession(turn));
+    if (protectedTurns.length === 0) return [];
+    // Prevent dropPendingTurn from replaying outgoing events while the incoming
+    // marks are temporarily removed. No incoming file is attached yet, so every
+    // buffered event belongs to the old path regardless of its timestamp.
+    codexBridgeQueue.discardUnmatched();
+    const detached: CodexPendingTurn[] = [];
+    for (const turn of protectedTurns) {
+      const dropped = dropStructuredPendingTurn(turn.turnId, turn.dispatchAttempt, true);
+      if (dropped) detached.push(dropped);
+    }
+    return detached;
+  };
+  const protectedTurns = detachIncomingOwners();
+
+  const settleRetiredOwners = () => {
+    const openOwners = codexBridgeQueue.peek().filter(turn => turn.started && turn.finalText === undefined);
+    const now = Date.now();
+    const syntheticEvents: CodexBridgeEvent[] = [{
+      uuid: `${previousPath}:pi-rotation-settled:${now}`,
+      timestampMs: now,
+      kind: 'cli_settled',
+      text: '',
+    }];
+    for (const retired of openOwners) {
+      syntheticEvents.push({
+        uuid: `${previousPath}:pi-rotated:${retired.turnId}:${retired.dispatchAttempt ?? 0}`,
+        timestampMs: now,
+        kind: 'turn_aborted',
+        text: '',
+        sourceSessionId: retired.sourceSessionId,
+        sourceTurnId: retired.sourceTurnId,
+        terminalErrorCode: 'pi_session_rotated',
+      });
+    }
+    codexBridgeQueue.ingest(syntheticEvents);
+    emitReadyCodexTurns();
+    if (openOwners.length > 0) retiredOpenTurn = true;
+  };
+  const settleRetiredQueuedOwners = () => {
+    const queuedOwners = codexBridgeQueue.peek().filter(turn => !turn.started && turn.finalText === undefined
+      && belongsToOutgoingSession(turn));
+    if (queuedOwners.length === 0) return;
+    codexBridgeQueue.discardUnmatched();
+    for (const queued of queuedOwners) {
+      const dropped = dropStructuredPendingTurn(queued.turnId, queued.dispatchAttempt);
+      if (!dropped) continue;
+      retiredOpenTurn = true;
+      emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+    }
+  };
+  const remarkIncomingOwners = () => {
+    // Discard anything the old drain just buffered before re-marking, then
+    // restore only the incoming turns' original delivery identity and text.
+    codexBridgeQueue.discardUnmatched();
+    for (const turn of protectedTurns) {
+      const wallTimeMs = piTurnMarkWallTimeMs?.get(turn);
+      const markTimeMs = piTurnMarkTimeMs?.get(turn) ?? turn.markTimeMs ?? Date.now();
+      const messageText = turn.userText ?? turn.submittedInputText ?? turn.nativeInputText ?? '';
+      codexBridgeQueue.mark(
+        turn.turnId,
+        messageText,
+        markTimeMs,
+        turn.dispatchAttempt,
+        undefined,
+        turn.linkRefMode,
+        false,
+        turn.submittedInputText ?? turn.userText,
+      );
+      const remarked = codexBridgeQueue.peek().find(candidate => candidate.turnId === turn.turnId
+        && candidate.dispatchAttempt === turn.dispatchAttempt);
+      if (!remarked) continue;
+      // Preserve the exact input identity from the original mark. Recomputing a
+      // fingerprint from a normalized/full launch prompt can change attribution
+      // when the native transcript stores the user text in separate records.
+      remarked.contentFingerprint = turn.contentFingerprint;
+      remarked.nativeInputText = turn.nativeInputText;
+      remarked.wholeInputHash = turn.wholeInputHash;
+      remarked.inputTextHash = turn.inputTextHash;
+      remarked.submittedInputText = turn.submittedInputText;
+      remarked.submittedInputTextHash = turn.submittedInputTextHash;
+      if (wallTimeMs !== undefined) piTurnMarkWallTimeMs?.set(remarked, wallTimeMs);
+      piTurnMarkTimeMs?.set(remarked, markTimeMs);
+    }
+  };
+  try {
+    codexBridgeIngest();
+  } catch (err: any) {
+    log(`Pi pre-rotation bridge drain failed: ${err?.message ?? err}`);
+  }
+  try {
+    settleRetiredOwners();
+  } catch (err: any) {
+    log(`Pi pre-rotation retirement settlement failed: ${err?.message ?? err}`);
+  }
+  try {
+    settleRetiredQueuedOwners();
+  } catch (err: any) {
+    log(`Pi pre-rotation queued-owner settlement failed: ${err?.message ?? err}`);
+  }
+  try {
+    remarkIncomingOwners();
+  } catch (err: any) {
+    log(`Pi incoming-owner re-mark failed: ${err?.message ?? err}`);
+  }
+  resetPiPendingTurnState(previousPath);
+  return retiredOpenTurn;
+  } finally {
+    piRotationReconciling = false;
+  }
+}
+
+function redrivePiIdleAfterRotationRetirement(): void {
+  if (!backend) return;
+  if (!isPromptReady && !hasStructuredLifecycleBlock() && !idleDetector?.programStatusHeldBusy()) {
+    if (idleDetector) {
+      if (idleDetector.isIdleNow()) idleDetector.reset();
+      idleDetector.fireIdle();
+    } else {
+      markPromptReady();
+    }
+    return;
+  }
+  if (isPromptReady && typeof settlePendingLocalPassthroughTurns === 'function') {
+    settlePendingLocalPassthroughTurns();
+  }
+}
+
+/** Follow Pi in-process session switches (`/new`, `/resume`, `/fork`, `/clone`,
+ *  `/import`) reported by `pi-turn-boundary-extension` in `pi-active-session.json`.
+ *  Works across all backends and sandboxes without directory-mtime guessing or
+ *  open-fd probing (Pi opens its JSONL per append, holding no steady fd). */
+function maybeFollowPiSessionRotation(): void {
+  if (!structuredBridgeIs('pi') || !piSessionStateHostFile) return;
+  const observed = readPiSessionStateFile(piSessionStateHostFile);
+  // Atomic state-file mtime is a high-resolution native-event boundary in the
+  // same wall-clock domain as the worker's performance.timeOrigin+now(). Unlike
+  // process.hrtime, it has the same epoch in Bun workers and Node-hosted Pi.
+  let stateFileMtimeMs: number | undefined;
+  if (observed) {
+    try { stateFileMtimeMs = statSync(piSessionStateHostFile!).mtimeMs; } catch { /* state disappeared */ }
+  }
+  const resumeTargetSessionId = lastInitConfig?.cliSessionId ?? lastSpawnEffectiveAdapterSessionId;
+  const action = decidePiSessionRotation({
+    observed,
+    boundPath: codexBridgeRolloutPath,
+    pendingSessionId: codexBridgePendingSessionId,
+    pendingSessionFile: piPendingSessionFile,
+    pendingAttachMode: piPendingSessionAttachMode,
+    pendingSessionOffset: piPendingSessionOffset,
+    resumeTargetSessionId,
+    adopted: lastInitConfig?.adoptMode === true,
+    minUpdatedAtMs: lastSpawnPersistentReattach ? undefined : piSpawnStartedAtMs,
+    isResumedSpawn: lastSpawnEffectiveResume,
+    hasPendingTurn: codexBridgeQueue.peek().some(t => !t.started && t.finalText === undefined),
+    mapSessionFile: piSessionStateScratchMappings
+      ? (p) => scratchViewPath(piSessionStateScratchMappings!, p)
+      : undefined,
+    resolveBySessionId: (sid) => resolveFileBridgePath('pi', {
+      sessionId: sid,
+      cwd: lastInitConfig?.workingDir,
+      nativeSessionDir: piBridgeSessionDir,
+      adapterSessionId: lastSpawnEffectiveAdapterSessionId,
+    }),
+  });
+
+  let retiredOpenTurn = false;
+  if (action.kind === 'attach-or-rotate') {
+    const previousPath = codexBridgeRolloutPath;
+    if (action.detachCurrent && codexBridgeRolloutPath) {
+      retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      codexBridgeDetachFile();
+    }
+    codexBridgePendingSessionId = undefined;
+    piPendingSessionFile = undefined;
+    piPendingSessionAttachMode = undefined;
+    piPendingSessionOffset = undefined;
+    log(`Pi session rotated${observed?.reason ? ` (${observed.reason})` : ''}: ${previousPath ?? 'unbound'} → ${action.path} (${action.attachMode}${action.fromOffset !== undefined ? `@${action.fromOffset}` : ''})`);
+    codexBridgeAttach(action.path, action.attachMode, action.fromOffset ?? 0);
+  } else if (action.kind === 'wait-pending') {
+    const previousPath = codexBridgeRolloutPath;
+    if (action.detachCurrent && codexBridgeRolloutPath) {
+      retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      codexBridgeDetachFile();
+    }
+    codexBridgePendingSessionId = action.sessionId;
+    piPendingSessionFile = action.pendingSessionFile;
+    piPendingSessionAttachMode = action.attachMode;
+    piPendingSessionOffset = action.fromOffset;
+    log(`Pi session rotated${observed?.reason ? ` (${observed.reason})` : ''}: ${previousPath ?? 'unbound'} → pending ${action.sessionId}`);
+    codexBridgeStartTimer();
+  }
+
+  if (action.persistSessionId) {
+    piSessionPersistencePending = action.persistSessionId;
+  }
+  flushPiSessionPersistencePending();
+  if (retiredOpenTurn) {
+    redrivePiIdleAfterRotationRetirement();
+  }
+}
+
+/** Raw `/new` returns before Pi finishes reloading extensions and emitting
+ *  `session_start`. Reconcile briefly so an immediate follow-up message or
+ *  restart already binds and persists the post-`/new` session id. */
+async function reconcilePiSessionRotationAfterRawCommand(
+  command: string,
+  previousId: string | undefined,
+  targetBackend: SessionBackend,
+): Promise<void> {
+  if (!structuredBridgeIs('pi') || !piSessionStateHostFile) return;
+  if (!isPiSessionSwitchRawCommand(command)) return;
+  const deadline = Date.now() + scaleMs(2_000);
+  while (true) {
+    if (backend !== targetBackend) return;
+    maybeFollowPiSessionRotation();
+    const observed = readFreshPiSessionState();
+    if (observed?.sessionId
+      && observed.sessionId.toLowerCase() !== previousId?.toLowerCase()
+      && !piSessionPersistencePending) {
+      // Pi's `session_start` confirms `/new` or `/clone` finished resetting the
+      // session; redrive idle so passthrough settlement and `prompt_ready` do
+      // not wait on extra PTY bytes after a fast reset.
+      redrivePiIdleAfterRotationRetirement();
+      return;
+    }
+    if (Date.now() >= deadline) {
+      log(`Pi session switch after ${command.trim()} not yet observed; continuing in background (${previousId ?? '?'} → ${observed?.sessionId ?? '?'})`);
+      return;
+    }
+    await delay(25);
+  }
+}
+
 /** Discover the rollout actually held by the live TRAE process, including its
  * first lazily opened rollout when submit verification returned no session id.
  * `codexBridgeNotifyCliSessionId` also owns rotation's drain-before-detach. */
@@ -27389,6 +27739,10 @@ function codexBridgeIngest(opts: {
   cursorRecoverySnapshot?: CursorDrainResult;
 } = {}): boolean {
   lastStructuredDrainReadKind = undefined;
+  // Observe a native session rotation BEFORE matching any event from the old
+  // path. Otherwise a same-text old user record can start an incoming mark and
+  // make the later retirement mistake it for an old-generation started turn.
+  if (structuredBridgeIs('pi') && !piRotationReconciling) maybeFollowPiSessionRotation();
   // An authoritative rebind is pending: freeze the possibly-misbound file.
   // This includes quiet flushes, whose waiting narration or sibling answer
   // could otherwise settle the live owner before REAL becomes readable.
@@ -28195,6 +28549,7 @@ function codexBridgeMarkPendingTurn(
   // line cursor rather than the last poll's stale offset. Keep other CLIs'
   // submission and recovery ordering unchanged.
   if (structuredBridgeIs('doubao')) codexBridgeIngest();
+  if (structuredBridgeIs('pi')) maybeFollowPiSessionRotation();
   const turnId = preferredTurnId ?? `codex-${randomBytes(8).toString('hex')}`;
   const launch = structuredBridgeIs('cursor') ? cursorHcLaunch : undefined;
   const opening = launch && launch.phase !== 'bound' && launch.backend === backend
@@ -28203,6 +28558,7 @@ function codexBridgeMarkPendingTurn(
   structuredTurnsWithSubmitNotice.delete(turnId);
   const recoveryCursorAtMark = opening ? undefined : structuredBridgeRecoveryCursorAtMark();
   const requireExactInput = lastInitConfig?.adoptMode === true && structuredBridgeIs('antigravity');
+  const markWallTimeMs = structuredBridgeIs('pi') ? performance.timeOrigin + performance.now() : undefined;
   codexBridgeQueue.mark(
     turnId,
     messageText,
@@ -28214,6 +28570,13 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
+  if (markWallTimeMs !== undefined) {
+    const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+    if (marked) {
+      piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
+      piTurnMarkTimeMs?.set(marked, markTimeMs);
+    }
+  }
   if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {
     const markedTurns = codexBridgeQueue.peek();
     const markedTurn = markedTurns[markedTurns.length - 1];
@@ -29844,6 +30207,13 @@ function stopCodexBridge(): void {
   codexAdoptStartMs = undefined;
   lastResolvedSandboxMode = undefined;
   piBridgeSessionDir = undefined;
+  piSessionStateHostFile = undefined;
+  piSessionStateScratchMappings = undefined;
+  piSpawnStartedAtMs = undefined;
+  piPendingSessionFile = undefined;
+  piPendingSessionAttachMode = undefined;
+  piPendingSessionOffset = undefined;
+  piSessionPersistencePending = undefined;
   grokBridgePidProbeLastMs = 0;
   traexBridgePidProbeLastMs = 0;
   traexFileSourceLogKey = undefined;
@@ -45324,7 +45694,7 @@ function stopScreenUpdates(): void {
 function attachStructuredBridgeAtSpawn(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   spawn: NonNullable<StructuredBridgeSpec['spawn']>,
-  ids: { resume: boolean; cliSessionId: string | undefined; adapterSessionId: string },
+  ids: { resume: boolean; cliSessionId: string | undefined; adapterSessionId: string; fromOffset?: number },
 ): void {
   const sharesAppServer = spawn.appServerShare === true && !!cfg.existingAppServerEndpoint;
   if (sharesAppServer) {
@@ -45341,15 +45711,22 @@ function attachStructuredBridgeAtSpawn(
     ? ids.cliSessionId
     : (ids.cliSessionId ?? ids.adapterSessionId);
   const path = sid
-    ? resolveFileBridgePath(cfg.cliId, { sessionId: sid, cwd: cfg.workingDir, nativeSessionDir: piBridgeSessionDir })
+    ? resolveFileBridgePath(cfg.cliId, {
+      sessionId: sid,
+      cwd: cfg.workingDir,
+      nativeSessionDir: piBridgeSessionDir,
+      adapterSessionId: ids.adapterSessionId,
+    })
     : undefined;
   if (path) {
     const mode = sharesAppServer
       ? 'split-live'
-      : spawn.baseline === 'birth-aware'
-        ? antigravityLateAttachMode(path)
-        : ids.resume ? 'baseline-existing' : 'fresh-empty';
-    codexBridgeAttach(path, mode);
+      : ids.fromOffset !== undefined
+        ? 'fresh-empty'
+        : spawn.baseline === 'birth-aware'
+          ? antigravityLateAttachMode(path)
+          : ids.resume ? 'baseline-existing' : 'fresh-empty';
+    codexBridgeAttach(path, mode, ids.fromOffset ?? 0);
   } else {
     if (sid) codexBridgePendingSessionId = sid;
     codexBridgeStartTimer();
@@ -49688,11 +50065,15 @@ async function spawnCliBody(
   // exists in Pi's native cwd bucket (the session started unsandboxed, or ran
   // here before a `/cd`) is copied in first, or `--session-dir` silently
   // starts a new conversation.
+  const piResumeTargetSessionId = effectiveCliSessionId?.trim() || effectiveAdapterSessionId;
   if (cfg.cliId === 'pi' && effectiveResume && !willReattachPersistent && !cfg.adoptMode
-      && ((sandboxRequested && !scratchRequested) || piSessionUsesBotmuxDir(effectiveAdapterSessionId))) {
+      && ((sandboxRequested && !scratchRequested)
+        || piSessionUsesBotmuxDir(effectiveAdapterSessionId))) {
     try {
       const previousDir = piPreviousTranscriptDir(config.session.dataDir, cfg.sessionId);
-      const adopted = adoptPiTranscriptIntoBotmuxDir(effectiveAdapterSessionId, cfg.workingDir, undefined, piProfileDir, previousDir);
+      const adopted = adoptPiTranscriptIntoBotmuxDir(
+        effectiveAdapterSessionId, cfg.workingDir, undefined, piProfileDir, previousDir, piResumeTargetSessionId,
+      );
       if (adopted.status === 'copied') log(`Pi sandbox resume transcript copied: ${adopted.from} → ${adopted.to}`);
     } catch (err) {
       log(`WARN Pi sandbox resume transcript copy failed: ${(err as Error).message}`);
@@ -50471,6 +50852,7 @@ async function spawnCliBody(
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     reattach: willReattachPersistent,
+    scratchMode: scratchRequested,
     ...(antigravityStateName ? { antigravityStateName } : {}),
     ...(antigravityStateDir ? { antigravityStateDir } : {}),
     ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
@@ -50736,8 +51118,9 @@ async function spawnCliBody(
   // argv). Report it to the daemon right after wrapper rendering setup so the
   // daemon publishes identity material per this single source — the daemon
   // never derives sandbox/network facts itself.
+  const childWorkflowBinding = workflowLarkBindingMode(cfg);
   const childIdentityBinding = !!process.env.SESSION_DATA_DIR
-    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
+    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, childWorkflowBinding);
   const attestedLoopback = !!cfg.bytedcliContainment && !!sessionProtectedHttpEgressHost
     && cfg.protectedLoopbackProxyAttestation?.workerGeneration === cfg.bytedcliContainment.workerGeneration
     && childIdentityBinding && boundLark
@@ -50748,6 +51131,10 @@ async function spawnCliBody(
   const childIdentityModel = resolveIdentityStorageModel({
     attestedLoopback,
     platform: process.platform,
+    // An engaged RPC engine and its terminal viewer share these wrappers.
+    // Keep both on the engine's model when the viewer starts on Darwin.
+    backendType: !childWorkflowBinding && boundLark && !cfg.headless && !codexRpcEngine
+      ? effectiveBackendType : undefined,
     binding: childIdentityBinding,
     sandboxEngaged: spawnNetworkShape.sandboxEngaged,
     loopbackShared: spawnNetworkShape.loopbackShared,
@@ -50996,6 +51383,15 @@ async function spawnCliBody(
   piSubmitReadyGate = new PiSubmitReadyGate();
   piSubmitReadyMarkerStream = null;
   delete childEnv[PI_SUBMIT_READY_NONCE_ENV];
+  delete childEnv[PI_SESSION_STATE_FILE_ENV];
+  let piChildSessionStateFile = cliAdapter.id === 'pi' && !cfg.adoptMode
+    ? piSessionStateFilePath(sessionScratchDir)
+    : undefined;
+  let piSessionStateDirectHostFile = false;
+  if (piChildSessionStateFile) {
+    if (!willReattachPersistent) clearPiSessionStateFile(piChildSessionStateFile);
+    childEnv[PI_SESSION_STATE_FILE_ENV] = piChildSessionStateFile;
+  }
   if (shouldArmPiSubmitReadyGate({
     cliId: cliAdapter.id,
     adoptMode: cfg.adoptMode === true,
@@ -52748,6 +53144,18 @@ async function spawnCliBody(
     const scratchNativeCowCarves = (scratchSecrets.nativeReadWriteCarvePaths ?? [])
       .map(scratchCanonical)
       .filter(p => scratchNativeCarveSet.has(p));
+    // Pi's exact own-dir must also survive the fresh /tmp mount used by Linux
+    // scratch (tests and custom HOMEs may live there). Bind only this session's
+    // merged COW subtree back, never the shared sessions tree or host-writable
+    // source. Absent dirs are filtered by the scratch prepare layer, so a fresh
+    // launch without prior own-dir history keeps the native layout unchanged.
+    const piScratchOwnDir = cfg.cliId === 'pi' && piSessionUsesBotmuxDir(effectiveAdapterSessionId)
+      ? piSandboxSessionDir(effectiveAdapterSessionId)
+      : undefined;
+    const scratchReadWriteCarves = [
+      ...scratchNativeCowCarves,
+      ...(piScratchOwnDir ? [piScratchOwnDir] : []),
+    ];
 
     scratchNativeCodexHome = nativeCodexHome;
     scratchNativeTraeHome = nativeTraeHome;
@@ -52869,7 +53277,7 @@ async function spawnCliBody(
         mcpGatewaySocketPath: sessionMcpGatewayHost?.socketPath,
         childEnvForce: { CODEX_HOME: nativeCodexHome, TRAE_HOME: nativeTraeHome },
         readOnlyCarvePaths: scratchReadOnlyCarves,
-        readWriteCarvePaths: scratchNativeCowCarves,
+        readWriteCarvePaths: scratchReadWriteCarves,
         useBwrapArgsFile: effectiveBackendType === 'tmux' || effectiveBackendType === 'hc',
       });
       if (!prepared.ok) {
@@ -52899,6 +53307,17 @@ async function spawnCliBody(
     // Host-side reads of CLI-written files (transcript bridge, rollouts, cwd
     // products) resolve through the scratch mappings for this spawn.
     registerScratchView(cfg.sessionId, scratchMappings);
+    if (piChildSessionStateFile && process.platform === 'darwin' && sandboxRelayOutbox) {
+      // macOS Seatbelt seals ~/.cache (sessionScratchDir) read-only; place the
+      // state file inside the scratch session's writable tmp/ dir (matching
+      // sbx.env.TMPDIR) and read that host path directly without overlay mapping.
+      piChildSessionStateFile = piSessionStateFilePath(join(dirname(sandboxRelayOutbox), 'tmp'));
+      piSessionStateDirectHostFile = true;
+      childEnv[PI_SESSION_STATE_FILE_ENV] = piChildSessionStateFile;
+      if (!willReattachPersistent) clearPiSessionStateFile(piChildSessionStateFile);
+    } else if (piChildSessionStateFile && !willReattachPersistent && scratchMappings) {
+      clearPiSessionStateFile(scratchViewPath(scratchMappings, piChildSessionStateFile));
+    }
     if (scratchMappings && scratchHostHome) {
       // The worker is a PER-SESSION process, so repointing these env vars here
       // only affects THIS session's transcript finders (codex/traex honor them
@@ -53961,6 +54380,7 @@ async function spawnCliBody(
           ? resolveInheritedSpawnGrid(webResizedBackendGrid)
           : null;
         verifyExecutionCapacityObservationAttachment(cfg, selectedBackend, claudeDataDir);
+        if (cfg.cliId === 'pi') piSpawnStartedAtMs = Date.now();
         backend.spawn(spawnBin, spawnArgs, {
           cwd: spawnCwd,
           cols: inheritedPtyGrid?.cols ?? PTY_COLS,
@@ -54130,7 +54550,19 @@ async function spawnCliBody(
     : undefined;
   // --session-dir takes precedence over Pi's profile, even before the first
   // JSONL exists. A fresh sandboxed worker must wait for its own file.
-  piBridgeSessionDir = cfg.cliId === 'pi' ? sandboxSessionDir ?? piProfileDir : undefined;
+  const piOwnSessionDir = cfg.cliId === 'pi' && !sandboxSessionDir && !scratchRequested
+    && piSessionUsesBotmuxDir(effectiveAdapterSessionId)
+    ? piSandboxSessionDir(effectiveAdapterSessionId)
+    : undefined;
+  piBridgeSessionDir = cfg.cliId === 'pi' ? sandboxSessionDir ?? piOwnSessionDir ?? piProfileDir : undefined;
+  piSessionStateScratchMappings = cfg.cliId === 'pi' && !piSessionStateDirectHostFile ? scratchMappings : undefined;
+  piSessionStateHostFile = piChildSessionStateFile
+    ? (piSessionStateScratchMappings ? scratchViewPath(piSessionStateScratchMappings, piChildSessionStateFile) : piChildSessionStateFile)
+    : undefined;
+  piPendingSessionFile = undefined;
+  piPendingSessionAttachMode = undefined;
+  piPendingSessionOffset = undefined;
+  piSessionPersistencePending = undefined;
   if (cfg.cliId === 'pi' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
     // A later sandbox migration may need the previous directory even when
     // the preceding generation used a plain PTY.
@@ -55215,14 +55647,47 @@ async function spawnCliBody(
     // when the fallback is actually active for this spawn — antigravity only
     // under promptInjection:'none', and cursor never under the scratch COW
     // sandbox (the host-side transcript reader can't resolve its mirror).
-    attachStructuredBridgeAtSpawn(cfg, spawnBridge, {
-      resume: effectiveResume,
-      // A fresh RPC turn executes on an app-server thread before the remote
-      // viewer starts. Its first turn bypasses writeInput, so this is the only
-      // attach boundary that can bind the rollout from byte zero.
-      cliSessionId: effectiveCliSessionId ?? remoteThreadId,
-      adapterSessionId: effectiveAdapterSessionId,
-    });
+    const observedPiState = cfg.cliId === 'pi' && !cfg.adoptMode && piSessionStateHostFile
+      ? readFreshPiSessionState()
+      : undefined;
+    if (observedPiState) {
+      const expectedTarget = effectiveCliSessionId ?? effectiveAdapterSessionId;
+      if (observedPiState.sessionId.toLowerCase() !== expectedTarget.toLowerCase()) {
+        piSessionPersistencePending = observedPiState.sessionId;
+        flushPiSessionPersistencePending();
+      }
+    }
+    const observedPiMappedFile = observedPiState?.sessionFile
+      ? (piSessionStateScratchMappings
+        ? scratchViewPath(piSessionStateScratchMappings, observedPiState.sessionFile)
+        : observedPiState.sessionFile)
+      : undefined;
+    if (actuallyReattachedPersistent && observedPiState && observedPiMappedFile && existsSync(observedPiMappedFile)) {
+      // A live pane keeps the reattach baseline: work already in flight must
+      // still be recovered through the normal live-turn journal path.
+      codexBridgeAttach(observedPiMappedFile, 'baseline-existing');
+      codexBridgeStartTimer();
+    } else {
+      attachStructuredBridgeAtSpawn(cfg, spawnBridge, {
+        resume: effectiveResume || (actuallyReattachedPersistent && !!observedPiState),
+        // A fresh RPC turn executes on an app-server thread before the remote
+        // viewer starts. Its first turn bypasses writeInput, so this is the only
+        // attach boundary that can bind the rollout from byte zero.
+        cliSessionId: observedPiState?.sessionId ?? effectiveCliSessionId ?? remoteThreadId,
+        adapterSessionId: effectiveAdapterSessionId,
+        // A cold Pi process may already have finished its argv-baked turn before
+        // this attach. Start from the native session_start offset rather than
+        // moving the baseline past that turn and losing it.
+        fromOffset: actuallyReattachedPersistent ? undefined : observedPiState?.sessionFileOffset,
+      });
+      if (observedPiState && !codexBridgeRolloutPath && observedPiMappedFile) {
+        piPendingSessionFile = observedPiMappedFile;
+        piPendingSessionAttachMode = !actuallyReattachedPersistent && observedPiState.sessionFileOffset !== undefined
+          ? 'fresh-empty'
+          : effectiveResume || actuallyReattachedPersistent ? 'baseline-existing' : 'fresh-empty';
+        piPendingSessionOffset = actuallyReattachedPersistent ? undefined : observedPiState.sessionFileOffset;
+      }
+    }
   } else if (cfg.cliId === 'coco') {
     const source = resolveCocoSpawnTranscript({
       adapterSessionId: effectiveAdapterSessionId,
@@ -57189,6 +57654,16 @@ async function restartCliProcess(
     log(`Restart ignored in shared-adopt mode (${reason})`);
     settleRespawn('failed');
     return;
+  }
+  // A native /resume or /fork selector, and a confirmed /import, may have
+  // written session_start since the last poller tick. Reconcile it BEFORE any
+  // managed early return or teardown clears state/persistence slots, including
+  // the unsettled-activation worker-recovery path. The typeof guard keeps
+  // extracted legacy restart harnesses independent of the Pi-only helper.
+  if (structuredBridgeIs('pi') && typeof maybeFollowPiSessionRotation === 'function') {
+    try { maybeFollowPiSessionRotation(); } catch (err: any) {
+      log(`Pi pre-restart session reconciliation failed: ${err?.message ?? err}`);
+    }
   }
   if (typeof queuedActivationReceipts?.size === 'function'
     && queuedActivationReceipts.size() > 0
