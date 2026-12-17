@@ -296,6 +296,7 @@ describe('structured bridge terminal delivery', () => {
     if (final === 'one answer') {
       expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         type: 'final_output', turnId: 'trg_4', content: final,
+        gatewayMergedTurnIds: ['trg_1', 'trg_2', 'trg_3'],
       }));
     } else {
       expect(send).not.toHaveBeenCalled();
@@ -316,6 +317,7 @@ describe('structured bridge terminal delivery', () => {
       });
       expect(terminals.map(args => args[0])).toEqual(['trg_4']);
       expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'trg_4', content: 'one answer' }));
+      expect(send.mock.calls[0][0].gatewayMergedTurnIds).toBeUndefined();
     }
   });
 

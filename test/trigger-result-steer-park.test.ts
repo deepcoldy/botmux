@@ -69,12 +69,21 @@ describe('GET trigger-result — steer park-chain mirror after a daemon restart'
     const live = {
       session: { sessionId: sid, status: 'active', cliId: 'codex', larkAppId: OWNER },
       chatId: 'http_async_x', larkAppId: OWNER,
-      asyncTriggerResults: new Map([['trg_merged', { status: 'pending', createdAt: 1 }]]),
+      asyncTriggerResults: new Map(['trg_merged', 'trg_host'].map(id => [id, { status: 'pending', createdAt: 1 }])),
+      idempotentAsyncTurns: new Map(['trg_merged', 'trg_host', 'trg_other'].map(key => [key, {
+        key, workerGeneration: 1, kind: 'turn', ownerLarkAppId: OWNER,
+      }])),
     } as DaemonSession;
     recordTurnAbsorption(live, 'trg_own', 'trg_host');
     const find = vi.spyOn(workerPool, 'findActiveBySessionId');
     for (const ds of [live, undefined]) {
       find.mockReturnValue(ds);
+      expect(await (await poll(sid, 'trg_host')).json()).toMatchObject({ state: 'completed', output: { content: 'shared' } });
+      if (ds) {
+        expect(ds.asyncTriggerResults?.get('trg_host')).toMatchObject({ status: 'completed', content: 'shared' });
+        expect(ds.asyncTriggerResults?.get('trg_merged')).toMatchObject({ status: 'completed', content: '' });
+        expect([...ds.idempotentAsyncTurns!.keys()]).toEqual(['trg_other']);
+      }
       const merged = await (await poll(sid, 'trg_merged')).json();
       expect(merged).toMatchObject({
         state: 'completed', output: { content: 'shared' }, absorbedIntoTurnId: 'trg_host',

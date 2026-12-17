@@ -29674,10 +29674,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       continue;
     }
     usageLimitTracker.noteTurnCompleted(turnOutcome);
+    const merged = mergedGatewayTurns.get(turn);
     send({
       type: 'final_output',
       ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
       content: postContent,
+      ...(merged && (turn.terminalStatus ?? 'completed') === 'completed' && fallbackKind !== 'failed'
+        ? { gatewayMergedTurnIds: merged.members } : {}),
       ...(lastInitConfig?.cliId === 'antigravity' && !turn.isLocal
         && typeof antigravityBackgroundReplyPreview !== 'undefined'
         ? { antigravityBackgroundReplyUuid: antigravityBackgroundReplyPreview?.recoveryUuid?.(
@@ -29706,7 +29709,6 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     for (const deferredCandidate of sameTextDeferredPreservedFinals) {
       antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
     }
-    const merged = mergedGatewayTurns.get(turn);
     if (merged) merged.emitted = true;
   }
   } catch (error) {

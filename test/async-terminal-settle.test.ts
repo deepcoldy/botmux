@@ -264,7 +264,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
     }
   });
 
-  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered', 'no opt-in'] as const)(
+  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered', 'interrupted', 'failed', 'no opt-in'] as const)(
     'only settles merged Codex members when the gateway opted in (%s)', async kind => {
     vi.stubEnv('BOTMUX_CORE_ONLY', '1');
     vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
@@ -281,14 +281,40 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       ds.chatId = ds.session.chatId = 'http_async_fixture';
       const ids = ['trg_member', 'trg_second', 'trg_host', 'trg_other'];
       ids.forEach((id, i) => store.recordPending(ds.session.sessionId, id, i, ds.larkAppId));
+      ds.idempotentAsyncTurns = new Map(ids.map(key => [key, {
+        key, kind: 'turn', ownerLarkAppId: ds.larkAppId, workerGeneration: 1,
+      }]));
       ds.asyncTriggerResults = new Map(ids.map(id => [id, { status: 'pending' as const, createdAt: Date.now() }]));
       __testOnly_setupWorkerHandlers(ds, ds.worker as any);
       const final = () => (ds.worker as any).emit('message', {
         type: 'final_output', sessionId: ds.session.sessionId, turnId: 'trg_host', lastUuid: 'trg_host', content: 'only answer',
+        ...(kind === 'late transcript' ? {} : { gatewayMergedTurnIds: ids.slice(0, 2) }),
       });
+      if (kind === 'interrupted' || kind === 'failed') {
+        if (kind === 'interrupted') store.recordInterruptedStrict(ds.session.sessionId, 'trg_host', Date.now(), ds.larkAppId);
+        else store.recordTerminalFailureStrict(ds.session.sessionId, 'trg_host', Date.now(), ds.larkAppId, 'worker_failed');
+        ds.asyncTriggerResults.get('trg_host')!.status = kind;
+        ds.idempotentAsyncTurns.delete('trg_host');
+        final();
+        await vi.waitFor(() => expect([...ds.idempotentAsyncTurns!.keys()]).toEqual(['trg_other']));
+        for (const id of ids.slice(0, 3)) {
+          expect(store.lookupStrict(ds.session.sessionId, id)?.result.status).toBe(kind);
+          expect(ds.asyncTriggerResults.get(id)?.status).toBe(kind);
+        }
+        return;
+      }
       if (kind === 'transcript' || kind === 'no opt-in') {
         final();
         await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_host')?.status).toBe('completed'));
+        // A crash here loses the terminal. The answer alone must carry its
+        // group to disk and retire those exact worker-exit entries.
+        if (kind === 'transcript') {
+          for (const id of ids.slice(0, 2)) {
+            expect(store.lookupGatewayAbsorption(ds.session.sessionId, ds.larkAppId, id)?.output.content).toBe('only answer');
+            expect(ds.asyncTriggerResults.get(id)?.status).toBe('completed');
+          }
+          expect([...ds.idempotentAsyncTurns.keys()]).toEqual(['trg_other']);
+        }
       }
       (ds.worker as any).emit('message', terminalMsg('trg_host', {
         absorbedTurnIds: ids.slice(0, 2),

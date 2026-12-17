@@ -39885,9 +39885,7 @@ function setupWorkerHandlers(
         // Commit the exact group before yielding. A late final_output (or
         // execution recovery) finishes the group in the host's strict write.
         const gatewayGroup = confirmedHostMembers.size > 0 && msg.status === 'completed'
-          && msg.outputDisposition !== 'boundary_unobserved' && msg.dispatchAttempt === undefined
-          && effectiveCliId === 'codex' && gatewayMergedTurnsEnabled() && ds.chatId.startsWith('http_async_')
-          && !ds.session.vcMeetingReceiver && msg.sessionId === ds.session.sessionId && msg.turnId.startsWith('trg_');
+          && msg.outputDisposition !== 'boundary_unobserved' && effectiveCliId === 'codex' && isGatewayGroupHost(ds, msg);
         if (gatewayGroup) {
           try {
             asyncTriggerStore.bindGatewayAbsorptionsStrict(msg.sessionId, ds.larkAppId, msg.turnId,
@@ -42960,6 +42958,16 @@ function setupWorkerHandlers(
       }
     };
     if (admission.kind === 'defer') { logDeferred('ingest'); return; }
+    // ingest has committed the execution output. The next IPC can commit
+    // its terminal while flushPrimary is blocked, before either is delivered.
+    if (msg.type === 'final_output' && msg.gatewayMergedTurnIds?.length && !suppressOutputProjection) {
+      if (msg.sessionOutputOrigin?.scope.execution && msg.sessionOutputOrigin.scope.execution.executionId !== admission.context.scope.execution?.executionId) return;
+      try { bindGatewayOutputGroup(ds, msg); }
+      catch (err) {
+        failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway absorption: ${String(err)}`);
+        return;
+      }
+    }
     if (msg.type === 'managed_turn_origin' && metadata?.version === 2
       && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1) {
       // Preserve the latest authenticated-ingest publication per execution
@@ -44811,18 +44819,35 @@ function rememberHttpTerminal(ds: DaemonSession, turnId: string): void {
   while (turns.size > 256) turns.delete(turns.values().next().value!);
 }
 
-/** Both final_output and the host terminal can be the second half of the
- * receipt. Retire live state only after their joint durable commit. */
+function isGatewayGroupHost(ds: DaemonSession, msg: { sessionId?: string; turnId: string; dispatchAttempt?: number }): boolean {
+  return gatewayMergedTurnsEnabled() && msg.dispatchAttempt === undefined && msg.sessionId === ds.session.sessionId
+    && ds.chatId.startsWith('http_async_') && !ds.session.vcMeetingReceiver && msg.turnId.startsWith('trg_');
+}
+
+function bindGatewayOutputGroup(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): void {
+  if (!msg.gatewayMergedTurnIds?.length || msg.turnFailed || !isGatewayGroupHost(ds, msg)
+    || sessionCliId(ds, getBot(ds.larkAppId).config) !== 'codex') return;
+  const ids = msg.gatewayMergedTurnIds.filter(id => !ds.session.turnReplyContexts?.[id]?.crossChatOrigin
+    && !ds.session.replyTargets?.[id]?.crossChatOrigin && sameChatReplyDestination(ds, msg.turnId, id)
+    && (!privateReplyEnabled(ds.session) || samePrivateReplySender(ds, msg.turnId, id)));
+  if (ids.length) asyncTriggerStore.bindGatewayAbsorptionsStrict(ds.session.sessionId, ds.larkAppId, msg.turnId,
+    ids, ds.asyncTriggerResults);
+}
+
+/** The final or an interrupt may arrive before the terminal populates the
+ * in-memory links. Retire only the members in the host's committed receipt. */
 export function syncGatewayAbsorptions(ds: DaemonSession, hostId: string): void {
-  if (!gatewayMergedTurnsEnabled() || !ds.chatId.startsWith('http_async_') || !absorbedMembersOfHost(ds, hostId).length) return;
+  if (!gatewayMergedTurnsEnabled() || !ds.chatId.startsWith('http_async_') || !hostId.startsWith('trg_')) return;
   const host = asyncTriggerStore.lookup(ds.session.sessionId, hostId);
-  if (!host || host.ownerLarkAppId !== ds.larkAppId || host.result.status === 'pending') return;
-  for (const id of host.result.absorbedTurnIds ?? []) {
+  if (!host || host.ownerLarkAppId !== ds.larkAppId || !host.result.absorbedTurnIds?.length
+    || host.result.status === 'pending' || host.result.reason === 'dispatch_unknown') return;
+  for (const id of [hostId, ...host.result.absorbedTurnIds]) {
     const live = ds.asyncTriggerResults?.get(id);
     if (live?.status === 'pending') {
       live.status = host.result.status;
       if (live.status === 'completed') {
-        live.content = '';
+        live.content = id === hostId ? host.result.content : '';
+        if (id === hostId && host.result.usage) live.usage = host.result.usage;
         live.completedAt = host.result.completedAt;
       } else if (live.status === 'interrupted') live.interruptedAt = host.result.interruptedAt;
       else {
@@ -45135,6 +45160,12 @@ function deliverFinalOutput(
 
   const asyncResult = managedReceiver ? undefined : ds.asyncTriggerResults?.get(msg.turnId);
   if (asyncResult) {
+    // Legacy delivery and journal replay can reach the HTTP sink directly.
+    // A late answer also ties members to an already acknowledged interruption.
+    if (msg.gatewayMergedTurnIds?.length) {
+      try { bindGatewayOutputGroup(ds, msg); }
+      catch (error) { logger.warn(`[${t}] Could not persist gateway group: ${String(error)}`); onComplete?.(false); return; }
+    }
     // An acknowledged exact interrupt is a caller-selected terminal boundary.
     // Ctrl+C can race a final already buffered by the CLI; never resurrect that
     // turn as completed in memory (which would otherwise beat the durable
@@ -45153,7 +45184,12 @@ function deliverFinalOutput(
     // Stamp the owning bot for cross-bot isolation.
     try { completedOutcome = asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, msg.turnId, msg.content, completedAt, ds.larkAppId, msg.usage); }
     catch (error) { logger.warn(`[${t}] HTTP result remains pending: ${String(error)}`); onComplete?.(false); return; }
-    if (completedOutcome === 'terminal') { onComplete?.(true); return; }
+    if (completedOutcome === 'terminal') {
+      // A concurrent poll may already have recovered the committed answer.
+      syncGatewayAbsorptions(ds, msg.turnId);
+      onComplete?.(true);
+      return;
+    }
     asyncResult.status = 'completed';
     asyncResult.content = msg.content;
     asyncResult.completedAt = completedAt;

@@ -10346,6 +10346,12 @@ function buildAsyncTriggerLookupResponse(
   const memResult = ds && memTriggerId ? ds.asyncTriggerResults?.get(memTriggerId) : undefined;
 
   if (!memTriggerId || memTriggerId === persisted?.triggerId) persisted = recoverReceipt(persisted);
+  // A poll can complete a group after the worker's first receipt write failed.
+  // Leaving the live entries pending would keep the entire session busy.
+  if (ds && memResult?.status === 'pending' && persisted?.result.absorbedTurnIds?.length
+    && persisted.result.status === 'completed' && gatewayMergedTurnsEnabled()) {
+    syncGatewayAbsorptions(ds, persisted.triggerId);
+  }
 
   // Best-effort poll-side convergence for the double-fault turn (codex #818 P1-8):
   // the CONTRACT is that a double-fault returns 5xx and the caller retries with the
