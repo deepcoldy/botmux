@@ -87,6 +87,99 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.pendingMessages).toEqual([]);
   });
 
+  it('does not type-ahead an unwritten independent head into a busy CLI after an external write invalidates readiness', async () => {
+    // Positive control: the busy fixture is real progress evidence.
+    expect(traexModelProgressVisible('◆ Working… (12s • esc to interrupt)')).toBe(true);
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous'); // stale predecessor latch
+
+    // First flush hangs in capture; an external/manual write invalidates
+    // readiness and the web generation while capture is in flight.
+    let release!: (screen: string) => void;
+    let started!: () => void;
+    const captureStarted = new Promise<void>(resolve => { started = resolve; });
+    scope.backend.captureViewportAsync.mockImplementationOnce(() => {
+      started();
+      return new Promise<string>(resolve => { release = resolve; });
+    });
+    const first = h.flush();
+    await captureStarted;
+    scope.promptReadinessRevision++;
+    scope.webTerminalInputGeneration++;
+    scope.isPromptReady = false;
+    release('◆ Working… (12s • esc to interrupt)');
+    await first;
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+
+    // Retry flush (the backoff timer would re-drive) on a fresh busy capture.
+    scope.backend.captureViewportAsync.mockImplementation(async () => '◆ Working… (12s • esc to interrupt)');
+    await h.flush();
+    // The independent head was never written; the busy no-authority gate must
+    // still hold it instead of splicing it as type-ahead into the external turn.
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toHaveLength(1);
+  });
+
+  it('holds an unwritten noReplay head through the same external-write busy race', async () => {
+    expect(traexModelProgressVisible('◆ Working… (12s • esc to interrupt)')).toBe(true);
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const controller = scope.traexAutoModelController;
+    scope.pendingMessages[0].noReplay = true;
+    controller.markInputSubmitted('previous');
+
+    let release!: (screen: string) => void;
+    let started!: () => void;
+    const captureStarted = new Promise<void>(resolve => { started = resolve; });
+    scope.backend.captureViewportAsync.mockImplementationOnce(() => {
+      started();
+      return new Promise<string>(resolve => { release = resolve; });
+    });
+    const first = h.flush();
+    await captureStarted;
+    scope.promptReadinessRevision++;
+    scope.webTerminalInputGeneration++;
+    scope.isPromptReady = false;
+    release('◆ Working… (12s • esc to interrupt)');
+    await first;
+
+    scope.backend.captureViewportAsync.mockImplementation(async () => '◆ Working… (12s • esc to interrupt)');
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toHaveLength(1);
+  });
+
+  it('keeps a dispatched durable head out of the busy type-ahead path after an invalidation', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.pendingMessages[0].dispatchAttempt = 2;
+    // Real pendingInputAllowsTypeAhead rejects dispatched attempts.
+    scope.pendingInputAllowsTypeAhead = () => false;
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous');
+
+    let release!: (screen: string) => void;
+    let started!: () => void;
+    const captureStarted = new Promise<void>(resolve => { started = resolve; });
+    scope.backend.captureViewportAsync.mockImplementationOnce(() => {
+      started();
+      return new Promise<string>(resolve => { release = resolve; });
+    });
+    const first = h.flush();
+    await captureStarted;
+    scope.promptReadinessRevision++;
+    scope.isPromptReady = false;
+    release('◆ Working… (12s • esc to interrupt)');
+    await first;
+
+    scope.backend.captureViewportAsync.mockImplementation(async () => '◆ Working… (12s • esc to interrupt)');
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toHaveLength(1);
+  });
+
   it('registers a noReplay turn and clears the latch via retain-only even when catalog removed the current model', async () => {
     const h = idleAdmissionHarness();
     const { scope } = h;

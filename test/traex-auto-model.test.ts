@@ -773,6 +773,17 @@ describe('controller switch source consistency', () => {
     expect(controller.awaitingModelActivity()).toBe(true);
   });
 
+  it('clearStaleActivityLatch releases the predecessor latch without adopting the new turn', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('previous');
+    controller.markInputSubmitted('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+    controller.clearStaleActivityLatch();
+    expect(controller.awaitingModelActivity()).toBe(false);
+    // Identity stays on the predecessor so a re-flush still runs busy gates.
+    expect(controller.currentTurnId()).toBe('previous');
+  });
+
   it('rejects a proposal after the observed model changes without advancing the controller', () => {
     const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup', 'last'], queueTimeoutMs: 5_000 });
     controller.beginTurn('turn');

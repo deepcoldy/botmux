@@ -678,6 +678,14 @@ export class TraexAutoModelController {
     return this.awaitingActivity;
   }
 
+  /** Clear only the predecessor activity latch without adopting the new turn.
+   *  Used by ordinary (non-durable) inputs whose turn is registered at the
+   *  write edge: keeping the predecessor id means a later flush still runs the
+   *  independent-turn busy gate instead of the same-turn early return. */
+  clearStaleActivityLatch(): void {
+    this.awaitingActivity = false;
+  }
+
   modelProgressConfirmed(): boolean {
     return this.progressSinceMs !== undefined && Date.now() - this.progressSinceMs >= 2_000;
   }
