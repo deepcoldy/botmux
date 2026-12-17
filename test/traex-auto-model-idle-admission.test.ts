@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { TraexRetiredOwnerIdleGate } from '../src/core/traex-retired-owner-idle.js';
+import { TraexNativeContinuationTracker } from '../src/core/traex-native-continuation.js';
+import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
+import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
+import { IdleDetector } from '../src/utils/idle-detector.js';
 import { TraexAutoModelController, traexAutoModelPreflightEnabled } from '../src/services/traex-auto-model.js';
 import { traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -25,6 +30,7 @@ function idleAdmissionHarness() {
     backend: { captureViewportAsync: vi.fn(async () => '❯ Use /skills to list available skills') },
     traexAutoModelRuntimeEligible: () => true,
     traexAutoModelController: controller, traexAutoModelSwitching: false,
+    traexRetiredOwnerIdleGate: new TraexRetiredOwnerIdleGate(),
     traexAutoModelTurnReplayForbidden: false, traexAutoModelPreflightPending: false,
     traexAutoModelPreflightEnabled, activeTurnAuthority: new ActiveTurnAuthority(),
     currentBotmuxTurnId: 'previous', backendScreenRevision: 0, observedPaneGridRevision: 0,
@@ -51,6 +57,215 @@ function idleAdmissionHarness() {
 }
 
 describe('idle auto-model input after a transient admission refusal', () => {
+  it.each(['root first', 'child first'] as const)('releases after aggregate OSC completion with %s', async order => {
+    vi.useFakeTimers();
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.currentBotmuxTurnId = undefined;
+    scope.pendingMessages[0].noReplay = true;
+    scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', scope);
+    const flushes: Promise<void>[] = [];
+    scope.flushPending = () => {
+      const pending = h.flush();
+      flushes.push(pending);
+      return pending;
+    };
+    const idle = new IdleDetector({ id: 'traex', programStatusFollowsInputCycle: true } as any);
+    try {
+      Object.assign(scope, {
+        idleDetector: idle, programStatusStream: new ProgramStatusFramingStream(),
+        isPiSubmitReadyEvent: () => false, noteAntigravityWorkingOwner: () => {},
+        holdStructuredStartLeasesWhileProgramStatusBusy: () => {},
+        traexQuestionBlockReported: () => false,
+        traexNativeContinuation: new TraexNativeContinuationTracker(),
+        scheduleStaleProgramStatusCheck: () => {},
+      });
+      const ingest = loadWorkerFunction('onPtyData', scope);
+      const status = (state: string, child = false) => ingest('\x1b]7501;state=' + state
+        + ':app=traecli' + (child ? ':id=child' : '') + '\x07');
+      idle.reset({ inputCycle: true });
+      status('working');
+      status('working', true);
+      idle.onIdle(() => queueMicrotask(() => { scope.isPromptReady = true; void scope.flushPending(); }));
+      scope.isPromptReady = false;
+      status('done', order === 'child first');
+      expect(idle.programStatusHeldBusy()).toBe(true);
+      expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      if (order === 'root first') status('working', true);
+      status('done', order === 'root first');
+      await vi.advanceTimersByTimeAsync(500);
+      await Promise.all(flushes);
+      await vi.advanceTimersByTimeAsync(200);
+      await Promise.all(flushes);
+      expect(scope.cliAdapter.writeInput, JSON.stringify({
+        ready: scope.isPromptReady, idle: idle.isIdleNow(), busy: idle.programStatusHeldBusy(),
+        proof: scope.traexRetiredOwnerIdleGate.canRelease('previous', scope.cliSpawnGeneration),
+        nativeContinuation: scope.traexNativeContinuation.isActive(idle.programStatusHeldWorking()),
+        pending: scope.pendingMessages.length, owner: scope.traexAutoModelController.currentTurnId(),
+        captureCalls: scope.backend.captureViewportAsync.mock.calls.length,
+        flushing: scope.isFlushing, retry: !!scope.traexAutoModelAdmissionRetry,
+        logs: scope.log?.mock?.calls?.slice(-8),
+      })).toHaveBeenCalledOnce();
+      expect(scope.pendingMessages).toEqual([]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    } finally {
+      idle.dispose();
+    }
+  });
+
+  it('releases the retired model owner for an independent at-most-once input at idle', () => {
+    const { scope } = idleAdmissionHarness();
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.currentBotmuxTurnId = undefined;
+    scope.pendingMessages[0].noReplay = true;
+    scope.idleDetector.programStatusHeldBusy = () => true;
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(true);
+    expect(controller.awaitingModelActivity()).toBe(true);
+
+    scope.idleDetector.programStatusHeldBusy = () => false;
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(false);
+    expect(controller.awaitingModelActivity()).toBe(false);
+    expect(scope.pendingMessages[0]).toMatchObject({ turnId: 'next', noReplay: true });
+  });
+
+  it.each([
+    ['the controller owner was not retired', { retired: false }],
+    ['capture identity still owns the turn', { currentTurn: 'previous' }],
+    ['an active turn authority remains', { authority: true }],
+    ['a type-ahead successor is queued', { queuedTypeAhead: true }],
+    ['a native continuation is active', { continuation: true }],
+  ])('keeps the controller owner when %s', (_label: string, guard: {
+    retired?: boolean; currentTurn?: string; authority?: boolean;
+    queuedTypeAhead?: boolean; continuation?: boolean;
+  }) => {
+    const { scope } = idleAdmissionHarness();
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    scope.currentBotmuxTurnId = undefined;
+    scope.pendingMessages[0].noReplay = true;
+    scope.idleDetector.programStatusHeldBusy = () => false;
+    if (guard.retired === false) scope.retiredTurnIds.delete('previous');
+    if (guard.currentTurn) scope.currentBotmuxTurnId = guard.currentTurn;
+    if (guard.authority) scope.activeTurnAuthority.reserve({ turnId: 'previous' });
+    if (guard.queuedTypeAhead) scope.queuedTypeAheadTurns = [{ turnId: 'ta-successor' }];
+    if (guard.continuation) scope.traexNativeContinuationActive = () => true;
+
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(guard.retired !== false);
+    // Releasing the latch would let the next write bypass the activity gate and
+    // be admitted as an independent turn into a still-owned native session.
+    expect(controller.currentTurnId()).toBe('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+  });
+
+  it('does not use a replayed ready edge without native completion after retirement', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.currentBotmuxTurnId = undefined;
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.pendingMessages[0].noReplay = true;
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toHaveLength(1);
+    expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(true);
+  });
+
+  it('uses native completion observed before retirement without requiring another event', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.currentBotmuxTurnId = undefined;
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.pendingMessages[0].noReplay = true;
+
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
+  it('retains proof for a flush-entry probe but invalidates it for a concrete write cycle', () => {
+    const { scope } = idleAdmissionHarness();
+    const gate = scope.traexRetiredOwnerIdleGate;
+    gate.noteCompleted(scope.cliSpawnGeneration);
+    scope.beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
+    gate.retire('previous', scope.cliSpawnGeneration);
+    expect(gate.canRelease('previous', scope.cliSpawnGeneration)).toBe(true);
+
+    scope.beginCliWriteCycle();
+    expect(gate.canRelease('previous', scope.cliSpawnGeneration)).toBe(false);
+  });
+
+  it.each([undefined, 1])('releases the retired Auto owner after a manual command terminal (attempt %s)', async attempt => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.currentBotmuxTurnId = 'manual-command';
+    scope.currentBotmuxDispatchAttempt = attempt;
+    scope.pendingMessages[0].noReplay = true;
+    const terminals = new TurnTerminalDeduper();
+    scope.emittedTurnTerminals = terminals;
+    scope.turnTerminalEmitted = loadWorkerFunction('turnTerminalEmitted', scope);
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    terminals.claim(scope.sessionId, 'manual-command', attempt, 'completed');
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
+  it('retries a late manual terminal without requiring a new CLI idle edge', async () => {
+    vi.useFakeTimers();
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    scope.currentBotmuxTurnId = 'manual-command';
+    scope.currentBotmuxDispatchAttempt = 2;
+    scope.pendingMessages[0].noReplay = true;
+    scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', scope);
+    const terminals = new TurnTerminalDeduper();
+    scope.emittedTurnTerminals = terminals;
+    scope.turnTerminalEmitted = loadWorkerFunction('turnTerminalEmitted', scope);
+    terminals.claim(scope.sessionId, 'manual-command', 1, 'completed');
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    terminals.claim(scope.sessionId, 'manual-command', 2, 'completed');
+    terminals.release(scope.sessionId, 'manual-command', 2, 'completed');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    terminals.claim(scope.sessionId, 'manual-command', 2, 'completed');
+    await vi.advanceTimersByTimeAsync(400);
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
   it('uses the real timeout and retry timer to recover without another idle event', async () => {
     vi.useFakeTimers();
     const h = idleAdmissionHarness();
