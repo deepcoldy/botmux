@@ -37,10 +37,17 @@ function capacityNotice(
     && Boolean(output.codexAppRateLimitRetryLabel);
 }
 
+function isCapacityNoticeOutput(output: OutputDeliveryRecord): boolean {
+  // Silent scheduled turns persist their terminal capacity notice with a
+  // suppressed sink. It is still only a technical notice, not an IM answer or
+  // another durable result that could make replay delivery ambiguous.
+  return (output.sink.kind === 'im' || output.sink.kind === 'suppressed') && capacityNotice(output.output);
+}
+
 export function isCapacityNoticeReceipt(record: TurnSendLedgerRecord, outputs: OutputDeliveryRecord[]): boolean {
   const fingerprints = [record.final?.fingerprint, record.publication?.fingerprint].filter(Boolean);
   return !record.nonIdempotentSequence && fingerprints.length > 0 && fingerprints.every(fingerprint =>
-    outputs.some(output => output.sink.kind === 'im' && capacityNotice(output.output)
+    outputs.some(output => isCapacityNoticeOutput(output)
       && output.output.dispatchAttempt === record.dispatchAttempt
       && createHash('sha256').update(nativeFinalPublicationContent(output)).digest('hex') === fingerprint));
 }
@@ -58,7 +65,7 @@ export function existingImDeliveryOutput(
     ? undefined : received;
   if (record?.final && record.dispatchAttempt === key.dispatchAttempt) return {kind: 'delivered'};
   const outputs = options.ignoreCapacityNotices
-    ? journaled.filter(output => output.sink.kind !== 'im' || !capacityNotice(output.output)) : journaled;
+    ? journaled.filter(output => !isCapacityNoticeOutput(output)) : journaled;
   if (record?.final || record?.nonIdempotentSequence) return uncertain;
   if (record?.publication) {
     const fingerprint = record.publication.fingerprint;

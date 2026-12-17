@@ -221,12 +221,28 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
     || record.crossChatOrigin || failedTurnCrossChatOrigin(ds.session, record.turnId)
     || (!record.silent && !turnAnswersInChat(ds, record.turnId))
     || ds.session.headless || !ds.session.rootMessageId) return;
-  const activeCaller = ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller
-    : ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined
-      : undefined;
-  // A known but unverified principal must not silently become a service turn.
-  if (!record.trustedCaller && (activeCaller?.senderType === 'user' || activeCaller?.source === 'schedule_creator'
-    || activeCaller?.botOwner || (activeCaller?.requestLarkAppId && activeCaller.requestLarkAppId !== ds.larkAppId))) return;
+  const observedCallers = [
+    ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller : undefined,
+    ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined : undefined,
+    ds.scheduledTurnCallers?.get(record.turnId),
+    ds.session.failedTurnRecovery?.turnId === record.turnId
+      ? ds.session.failedTurnRecovery.caller : undefined,
+  ].filter((caller): caller is TrustedCaller => !!caller);
+  // A caller-less replay is safe only with positive non-person provenance. In
+  // particular, legacy/unknown sender types and rejected scheduled-caller cache
+  // entries must not turn a possible human into an unrestricted service turn.
+  // A bot's own open/union ids are not a human principal; a service recovery
+  // continuation instead proves its class by having no personal fields at all.
+  const hasUnverifiedCaller = observedCallers.some(caller => {
+    if (caller.requestLarkAppId !== ds.larkAppId
+      || caller.botOwner || caller.taskContinuation || caller.verifiedEmail
+      || caller.source === 'schedule_creator') return true;
+    const explicitBot = caller.senderType === 'bot';
+    const serviceRecovery = caller.source === 'failed_turn_recovery'
+      && caller.senderType === undefined && !caller.requestUserOpenId && !caller.requestUserUnionId;
+    return !explicitBot && !serviceRecovery;
+  });
+  if (!record.trustedCaller && hasUnverifiedCaller) return;
   // In a shared session, preserve a positively recorded plain-chat destination
   // as well as frozen thread/quote targets.
   if (!record.silent && ds.scope === 'chat' && !ds.session.turnReplyContexts?.[record.turnId]
@@ -241,13 +257,14 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
 
 function originalCapacityOutput(
   ds: DaemonSession, record: Pick<FailedTurnRecord, 'originalTurnId' | 'turnId'>,
+  continuationTurnIds: readonly string[] = [],
 ): 'already_answered' | 'delivery_unknown' | undefined {
   try {
     const dataDir = config.session.dataDir;
     const ledger = new TurnSendLedger(dataDir);
     const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
     const protectedResults = new ProtectedResultStore(dataDir);
-    for (const turnId of new Set([record.originalTurnId ?? record.turnId, record.turnId])) {
+    for (const turnId of new Set([record.originalTurnId ?? record.turnId, record.turnId, ...continuationTurnIds])) {
       const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId };
       const scheduled = settleScheduledSend(dataDir, ds.session, turnId, {
         treatPartialAsUnknown: true,
@@ -290,7 +307,10 @@ export function canAdmitScheduledCapacityReplay(ds: DaemonSession, turnId: strin
       && result.turnId === turnId && !result.execution && result.dispatch !== 'cancelled'
       && !originalCapacityOutput(ds, failure);
   }
-  return !originalCapacityOutput(ds, { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn });
+  const continuationTurnIds = Object.values(ds.session.scheduledRuns ?? {})
+    .filter(run => run.recoveryOfTurnId === replay.originalTurnId)
+    .map(run => run.turnId);
+  return !originalCapacityOutput(ds, { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn }, continuationTurnIds);
 }
 
 /** Some structured quota failures have no turn_terminal. Record their input
@@ -601,6 +621,10 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const previousReplyContexts = ds.session.turnReplyContexts;
       const previousReplyPruned = ds.session.replyTargetsPrunedThrough;
       const previousScheduledRun = ds.session.scheduledRun;
+      const previousDeferredScheduleRun = ds.session.deferredScheduleRun
+        ? { ...ds.session.deferredScheduleRun } : undefined;
+      const previousDeferredUnconfirmedTurnId = ds.deferredScheduleUnconfirmedTurnId;
+      let deferredScheduleRunTransferred = false;
       const abandonUndispatched = () => {
         disarmSilentScheduledTurn(target, turnId);
         if (target !== ds) {
@@ -615,6 +639,10 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.session.replyTargets = previousReplyTargets;
           target.session.turnReplyContexts = previousReplyContexts;
           target.session.replyTargetsPrunedThrough = previousReplyPruned;
+          if (deferredScheduleRunTransferred) {
+            target.session.deferredScheduleRun = previousDeferredScheduleRun;
+            target.deferredScheduleUnconfirmedTurnId = previousDeferredUnconfirmedTurnId;
+          }
           if (scheduledReplay && taskId) {
             if (target.session.scheduledRun?.turnId === turnId) target.session.scheduledRun = previousScheduledRun;
             delete target.session.scheduledRuns?.[turnId];
@@ -715,6 +743,11 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         await prepareFailedTurnRecoveryIdentity(target, turnId);
         if (scheduledReplay && taskId) {
           assertScheduledReplayAuthority(target.session, turnId, getScheduleAuthorityRecord(taskId, target.larkAppId));
+        }
+        if (scheduledReplay && previousDeferredScheduleRun
+            && previousDeferredScheduleRun.turnId !== turnId
+            && target.session.deferredScheduleRun?.turnId === turnId) {
+          deferredScheduleRunTransferred = true;
         }
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.

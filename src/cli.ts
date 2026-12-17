@@ -7893,7 +7893,8 @@ function resolveDeferredTopicStore(dataDir: string, session: DeferredTopicSendSe
     const post = deferredTopicClaimPost(session.sessionId);
     if (post) return remoteDeferredTopicBindingStore(session, post);
   }
-  return localDeferredTopicBindingStore(dataDir, session.sessionId);
+  return localDeferredTopicBindingStore(dataDir, session,
+    () => loadSessions().get(session.sessionId) as DeferredTopicSendSession | undefined);
 }
 
 /** Read-only binding lookup for advisory routing checks. Falls back to the

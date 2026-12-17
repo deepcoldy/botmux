@@ -1056,6 +1056,7 @@ import {
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
 } from './core/scheduled-send.js';
+import { advanceDeferredScheduleReplay } from './core/deferred-schedule-replay.js';
 import { markScheduleRunLogDelivered } from './services/schedule-run-log-store.js';
 import { backfillOwnerUnionId, claimCardLocation, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
 import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
@@ -5442,6 +5443,8 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       persist: () => sessionStore.updateSession(ds.session),
     });
   }
+  const deferredReplayHandoff = ds.session.failedTurnRecovery?.scheduleReplay
+    ? advanceDeferredScheduleReplay(ds, turnId, () => sessionStore.updateSession(ds.session)) : undefined;
   if (turnId.startsWith('schedule:')) {
     const verifyReplayAuthority = () => {
       if (ds.session.failedTurnRecovery?.turnId !== turnId || !ds.session.failedTurnRecovery.scheduleReplay) return;
@@ -5509,12 +5512,14 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       }
     };
     if (modeAtStart === 'native' || !authAtStart) {
-      return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId, true)
-        .then(() => prepareNativeScheduledControlIdentity(ds, turnId)));
+      const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId, true)
+        .then(() => prepareNativeScheduledControlIdentity(ds, turnId));
+      return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
     }
     // managed delegated turn 不再保留 native 控制人证明；即时查询另有模式门控。
     clearControlActor();
-    return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId));
+    const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId);
+    return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
   }
   if (!triggerUserAuthEnabledFor(ds)) return;
   bindHostedTurnSource(ds, turnId);

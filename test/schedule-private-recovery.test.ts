@@ -2,7 +2,7 @@ import { afterEach, expect, it } from 'vitest';
 import type { Session, ScheduledTask } from '../src/types.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 import { authorizeScheduledTurn, mintScheduledContinuationTurnId, scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
-import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
+import { prepareScheduledRecoveryRun, recordScheduledSessionRun, assertScheduledReplayPrincipal } from '../src/core/scheduled-send.js';
 import { attachOrdinaryTurnRecovery, beginOrdinaryTurnRecovery, handleOrdinaryTurnRecoveryTerminal,
   disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
@@ -98,4 +98,21 @@ it('overlays the frozen resultDelivery snapshot on a legacy deferred claim, not 
   // Deep copy: mutating the live context must not rewrite the restored route.
   (parked.deferredRun!.context as any).resultDelivery.users.push('ou_tamper');
   expect(restored.resultDelivery?.users).toEqual(['ou_original']);
+});
+
+it('rejects a scheduled replay that acquires a different principal', () => {
+  const s = session();
+  s.failedTurnRecovery = {
+    originalTurnId: originalTurn, turnId: nextTurn, scheduleReplay: true,
+    caller: {
+      requestLarkAppId: s.larkAppId!, requestUserOpenId: 'ou_original', requestUserUnionId: 'on_original',
+    },
+  };
+  expect(() => assertScheduledReplayPrincipal(s, nextTurn, { openId: 'ou_original', unionId: 'on_original' })).not.toThrow();
+  expect(() => assertScheduledReplayPrincipal(s, nextTurn, { openId: 'ou_original', unionId: 'on_other' }))
+    .toThrow('scheduled replay cannot acquire a different principal');
+
+  delete s.failedTurnRecovery.caller.requestUserUnionId;
+  expect(() => assertScheduledReplayPrincipal(s, nextTurn, { openId: 'ou_other' }))
+    .toThrow('scheduled replay cannot acquire a different principal');
 });

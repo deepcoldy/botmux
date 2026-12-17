@@ -4,10 +4,18 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { nativeFinalPublicationContent, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { existingImDeliveryOutput } from '../src/services/im-delivery-recovery.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { dispatchDeferredTopicSend } from '../src/cli/deferred-topic-send.js';
+import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
+import { advanceDeferredScheduleReplay } from '../src/core/deferred-schedule-replay.js';
+import { scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
+import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
+import type { ScheduledTask } from '../src/types.js';
+import * as scheduler from '../src/core/scheduler.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { __testOnly_setRecoveryOutcomeStore, observeUnwrittenScheduledReplayRejection, prepareRecoveryOutcome,
-  recoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+  recoveryOutcomeStore, linkRecoveryOutcomeContinuation, replayRecoveryObservations } from '../src/core/recovery-outcome.js';
 import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { recoveryCardOutput } from './helpers/recovery-reply-card.js';
@@ -102,6 +110,53 @@ describe('controlled failed-turn recovery', () => {
       return { ...request, turnId, failedAt: ds.session.lastFailedTurn.failedAt };
     }
 
+    function recordDeferredCapacityFailure() {
+      const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+      const routingAnchor = 'schedule-task:direct01';
+      const task: ScheduledTask = {
+        id: 'direct01', name: 'silent check', schedule: 'every 30m', prompt: 'check',
+        workingDir: '/repo', larkAppId: 'cli_app', chatId: 'oc_chat', executionPosition: 'task',
+        enabled: true, createdAt: '2026-10-15T00:00:00.000Z', lastRunId: 'run-original',
+      };
+      const authority: ScheduleAuthorityRecord = { kind: 'direct', state: 'active', task, runScopes: [], selfManage: false };
+      ds.session.rootMessageId = routingAnchor;
+      ds.runtimeRoutingAnchor = routingAnchor;
+      ds.session.deferredScheduleRun = {
+        taskId: task.id, turnId: originalTurnId, routingAnchor,
+        topicTitle: 'silent check', createdAt: task.createdAt, runId: task.lastRunId,
+      };
+      ds.deferredScheduleUnconfirmedTurnId = originalTurnId;
+      recordScheduledSessionRun(ds.session, {
+        taskId: task.id, runId: task.lastRunId!, turnId: originalTurnId, silent: true,
+        replayAuthorityKey: scheduledAuthorityAdmissionKey(authority),
+      });
+      ds.session.lastFailedTurn = undefined;
+      ds.lastCliInputTurnId = originalTurnId;
+      ds.lastUserPrompt = 'silent scheduled task';
+      ds.lastCliInput = 'exact silent scheduled input';
+      ds.session.workerGeneration = 1;
+      recordFailedTurnTerminal(ds, { turnId: originalTurnId, status: 'failed', errorCode: 'codex_rate_limited' },
+        { workerGeneration: 1, caller: undefined, silent: true });
+      return {
+        authority, originalTurnId,
+        retry: { ...request, turnId: originalTurnId, failedAt: ds.session.lastFailedTurn.failedAt },
+      };
+    }
+
+    function prepareDeferredReplay(authority: ScheduleAuthorityRecord, afterPrepare?: () => void) {
+      vi.spyOn(scheduler, 'getScheduleAuthorityRecord').mockReturnValue(authority);
+      vi.spyOn(scheduler, 'revokeManualRunTurn').mockImplementation(() => {});
+      vi.mocked(pool.prepareFailedTurnRecoveryIdentity).mockImplementation(async (target, turnId) => {
+        prepareScheduledRecoveryRun(target.session, turnId, {
+          getAuthority: () => authority,
+          admitManualTurn: () => false,
+          persist: () => store.updateSession(target.session),
+        });
+        await advanceDeferredScheduleReplay(target, turnId, () => store.updateSession(target.session));
+        afterPrepare?.();
+      });
+    }
+
     it.each(['om_bot_input', 'trg_connector_input', 'task-local-input'])(
       'replays the exact input without deriving a person from %s', async turnId => {
         const retry = recordUnbound(turnId);
@@ -136,6 +191,56 @@ describe('controlled failed-turn recovery', () => {
       const retry = recordUnbound('om_bot_limited', true);
       expect(ds.session.lastFailedTurn.limitedSnapshot).toBe(true);
       expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted' });
+    });
+
+    it.each([
+      ['user without a verified open id', { senderType: 'user', requestLarkAppId: 'cli_app' }],
+      ['schedule creator without a verified open id', { source: 'schedule_creator', requestLarkAppId: 'cli_app', taskId: 'direct01' }],
+      ['bot with an owner attribution', {
+        senderType: 'bot', requestLarkAppId: 'cli_app',
+        botOwner: { source: 'bot_config', openId: 'ou_owner', unionId: 'on_owner', email: 'owner@example.com' },
+      }],
+      ['caller from another app', { requestLarkAppId: 'cli_other' }],
+      ['caller whose sender type is unknown', { requestUserOpenId: 'ou_unknown', requestLarkAppId: 'cli_app' }],
+      ['unknown sender without a principal snapshot', { requestLarkAppId: 'cli_app' }],
+    ])('does not downgrade a known %s to a service replay', async (_kind, activeCaller) => {
+      const turnId = 'om_known_caller';
+      ds.activeInteractiveTurn = { turnId, caller: activeCaller };
+      recordUnbound(turnId);
+      expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+    });
+
+    it('does not let an unknown sender bypass revoked original-user access', async () => {
+      const turnId = 'om_unknown_revoked';
+      ds.activeInteractiveTurn = {
+        turnId, caller: { requestUserOpenId: 'ou_revoked', requestLarkAppId: 'cli_app' },
+      };
+      const retry = recordUnbound(turnId);
+      vi.mocked(permissions.canTalk).mockReturnValue(false);
+      expect(await recoverFailedTurn('old', retry)).toEqual({ ok: false, error: 'original_actor_unavailable' });
+      expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+    });
+
+    it('does not downgrade a rejected scheduled-caller cache entry to a service replay', () => {
+      const turnId = 'schedule:direct01:33333333-1234-1234-1234-123456789abc';
+      ds.scheduledTurnCallers = new Map([[turnId, { requestUserOpenId: 'ou_unknown', requestLarkAppId: 'cli_app' }]]);
+      recordUnbound(turnId);
+      expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toBeUndefined();
+    });
+
+    it.each([
+      ['bot service', {
+        senderType: 'bot', requestLarkAppId: 'cli_app', requestUserOpenId: 'ou_bot_service', requestUserUnionId: 'on_bot_service',
+      }],
+      ['service recovery', { source: 'failed_turn_recovery', requestLarkAppId: 'cli_app' }],
+    ])('still captures an explicitly same-app %s turn without a human principal', (_kind, activeCaller) => {
+      const turnId = 'om_service_bot';
+      ds.activeInteractiveTurn = { turnId, caller: activeCaller };
+      recordUnbound(turnId);
+      expect(ds.session.lastFailedTurn.trustedCaller).toBeUndefined();
+      expect(ds.session.lastFailedTurn.capacityReplay).toMatchObject({ larkAppId: 'cli_app', chatId: 'oc_chat' });
     });
 
     it.each([
@@ -196,6 +301,98 @@ describe('controlled failed-turn recovery', () => {
         }
       });
 
+    it('records a pre-admission rejection for an exact provider continuation', () => {
+      const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+      const firstReplayTurn = 'schedule:direct01:22222222-1234-1234-1234-123456789abc';
+      const continuation = 'schedule:direct01:33333333-1234-1234-1234-123456789abc';
+      recordUnbound(originalTurnId);
+      const failure = ds.session.lastFailedTurn;
+      const result = prepareRecoveryOutcome(ds, failure, 'scheduler-replay', firstReplayTurn);
+      const archive = recoveryOutcomeStore();
+      archive.target(result.id, ds.session.sessionId);
+      archive.dispatch(result.id, 'accepted');
+      ds.session.failedTurnRecovery = {
+        originalTurnId, turnId: firstReplayTurn, scheduleReplay: true, resultId: result.id,
+        caller: { requestLarkAppId: ds.larkAppId, source: 'failed_turn_recovery' },
+      };
+      failure.recovery = {
+        turnId: firstReplayTurn, resultId: result.id, state: 'accepted', mode: 'retry',
+        sessionId: ds.session.sessionId, requestId: 'scheduler-replay',
+      };
+      expect(linkRecoveryOutcomeContinuation(ds, firstReplayTurn, continuation, 1)).toBeDefined();
+      expect(observeUnwrittenScheduledReplayRejection(ds, continuation, 1)).toBe(true);
+      expect(archive.read(result.id)).toMatchObject({
+        turnId: firstReplayTurn, recoveryAttempt: 1,
+        execution: { status: 'cancelled' },
+      });
+    });
+
+    it('settles a rejected replay after either the archive or its durable event journal accepts it', () => {
+      const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+      const replayTurn = 'schedule:direct01:22222222-1234-1234-1234-123456789abc';
+      recordUnbound(originalTurnId);
+      const failure = ds.session.lastFailedTurn;
+      const result = prepareRecoveryOutcome(ds, failure, 'scheduler-replay', replayTurn);
+      const archive = recoveryOutcomeStore();
+      archive.target(result.id, ds.session.sessionId);
+      archive.dispatch(result.id, 'accepted');
+      ds.session.failedTurnRecovery = {
+        originalTurnId, turnId: replayTurn, scheduleReplay: true, resultId: result.id,
+        caller: { requestLarkAppId: ds.larkAppId, source: 'failed_turn_recovery' },
+      };
+      failure.recovery = {
+        turnId: replayTurn, resultId: result.id, state: 'accepted', mode: 'retry',
+        sessionId: ds.session.sessionId, requestId: 'scheduler-replay',
+      };
+      const terminal = vi.spyOn(archive, 'terminal').mockImplementationOnce(() => { throw new Error('archive unavailable'); });
+      try {
+        expect(observeUnwrittenScheduledReplayRejection(ds, replayTurn, 1)).toBe(true);
+        expect(archive.read(result.id)?.execution).toBeUndefined();
+      } finally { terminal.mockRestore(); }
+      replayRecoveryObservations();
+      expect(archive.read(result.id)?.execution).toMatchObject({ status: 'cancelled' });
+    });
+
+    it('checks prior continuation delivery before admitting another scheduled replay continuation', async () => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+      const firstReplayTurn = 'schedule:direct01:22222222-1234-1234-1234-123456789abc';
+      const secondContinuation = 'schedule:direct01:33333333-1234-1234-1234-123456789abc';
+      const thirdContinuation = 'schedule:direct01:44444444-1234-1234-1234-123456789abc';
+      recordUnbound(originalTurnId);
+      const failure = ds.session.lastFailedTurn;
+      for (const [turnId, recoveryOfTurnId] of [
+        [originalTurnId, undefined], [firstReplayTurn, originalTurnId],
+        [secondContinuation, originalTurnId], [thirdContinuation, originalTurnId],
+      ] as const) {
+        recordScheduledSessionRun(ds.session, {
+          taskId: 'direct01', runId: 'run-original', turnId, recoveryOfTurnId,
+        });
+      }
+      const result = prepareRecoveryOutcome(ds, failure, 'scheduler-replay', firstReplayTurn);
+      const archive = recoveryOutcomeStore();
+      archive.target(result.id, ds.session.sessionId);
+      archive.dispatch(result.id, 'accepted');
+      ds.session.failedTurnRecovery = {
+        originalTurnId, turnId: thirdContinuation, recoveryLogicalTurnId: firstReplayTurn,
+        recoveryAttempt: 2, scheduleReplay: true, resultId: result.id,
+        caller: { requestLarkAppId: ds.larkAppId, source: 'failed_turn_recovery' },
+      };
+      failure.recovery = {
+        turnId: firstReplayTurn, resultId: result.id, state: 'accepted', mode: 'retry',
+        sessionId: ds.session.sessionId, requestId: 'scheduler-replay',
+      };
+      const ledger = new TurnSendLedger(outcomeRoot);
+      const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: secondContinuation };
+      try {
+        await ledger.execute(key, 'final', 'answered by the previous continuation', async () => 'om_second_answer');
+        expect(canAdmitScheduledCapacityReplay(ds, thirdContinuation)).toBe(false);
+      } finally {
+        rmSync(ledger.recordPath(key), { force: true });
+        vi.unstubAllEnvs();
+      }
+    });
+
     it.each([false, true])('ignores only the journal-bound capacity notice (business receipt=%s)', async business => {
       vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
       try {
@@ -223,6 +420,117 @@ describe('controlled failed-turn recovery', () => {
       } finally { vi.unstubAllEnvs(); }
     });
 
+    it('does not treat a suppressed silent capacity notice as a delivered answer', async () => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      const retry = recordUnbound('om_suppressed_notice');
+      ds.session.lastFailedTurn.silent = true;
+      const key = { larkAppId: 'cli_app', sessionId: 'old', turnId: retry.turnId };
+      const journal = outputDeliveryJournal(outcomeRoot, key.larkAppId);
+      try {
+        journal.accept(outputSnapshot(key.larkAppId, {
+          type: 'final_output', sessionId: key.sessionId, turnId: key.turnId, lastUuid: 'notice',
+          content: 'Too many requests', turnFailed: true, turnFailureCode: 'codex_rate_limited',
+          codexAppRateLimitRetryLabel: '5 min',
+        }), { kind: 'suppressed', reason: 'admission_suppressed' });
+        const ledger = new TurnSendLedger(outcomeRoot);
+        const observed = existingImDeliveryOutput({
+          dataDir: outcomeRoot, key, journal, ignoreCapacityNotices: true,
+        }, ledger);
+        const result = await recoverFailedTurn('old', retry);
+        expect(observed).toBeUndefined();
+        expect(result).toMatchObject({ ok: true, state: 'accepted' });
+        expect(pool.sendWorkerInput).toHaveBeenCalledTimes(1);
+      } finally {
+        journal.close();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([false, true])('hands an unmaterialized deferred topic to the replay only without a binding (materialized=%s)', async materialized => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure();
+        prepareDeferredReplay(authority);
+        const sendRoot = vi.fn(async () => 'om_recovered_root');
+        const sendTitleSeed = vi.fn(async () => 'om_recovered_title');
+        const replyRoot = vi.fn(async () => 'om_recovered_reply');
+        const dispatch = (currentTurnId: string, content: string) => dispatchDeferredTopicSend({
+          dataDir: outcomeRoot, session: ds.session, currentTurnId, explicitTopLevel: false,
+          content, msgType: 'text', sendRoot, sendTitleSeed, replyRoot,
+        });
+        if (materialized) await dispatch(originalTurnId, 'partial progress');
+
+        const result = await recoverFailedTurn('old', retry);
+        expect(result).toMatchObject({ ok: true, state: 'accepted' });
+        if (!result.ok) throw new Error(result.error);
+        const published = await dispatch(result.turnId, 'recovered answer');
+        expect(published).toMatchObject({ handled: true, materializedNow: !materialized });
+        expect(ds.session.deferredScheduleRun.turnId).toBe(materialized ? originalTurnId : result.turnId);
+        expect(ds.deferredScheduleUnconfirmedTurnId).toBe(materialized ? originalTurnId : result.turnId);
+        expect(ds.session.deferredScheduleRun.runId).toBe('run-original');
+
+        if (materialized) {
+          expect(replyRoot).toHaveBeenLastCalledWith('om_recovered_title', 'recovered answer', 'text', undefined);
+        } else {
+          expect(sendTitleSeed).toHaveBeenLastCalledWith('silent check', 'old');
+          expect(replyRoot).toHaveBeenLastCalledWith('om_recovered_title', 'recovered answer', 'text', undefined);
+        }
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('serializes deferred ownership handoff with an in-flight original materialization', async () => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure();
+        prepareDeferredReplay(authority);
+        let releaseTitle!: () => void;
+        let titleStarted!: () => void;
+        const titleStartedPromise = new Promise<void>(resolve => { titleStarted = resolve; });
+        const sendTitleSeed = vi.fn(async () => {
+          titleStarted();
+          await new Promise<void>(resolve => { releaseTitle = resolve; });
+          return 'om_original_title';
+        });
+        const replyRoot = vi.fn(async () => 'om_reply');
+        const dispatch = (currentTurnId: string, content: string) => dispatchDeferredTopicSend({
+          dataDir: outcomeRoot, session: ds.session, currentTurnId, explicitTopLevel: false,
+          content, msgType: 'text', sendRoot: vi.fn(async () => 'om_root'),
+          sendTitleSeed, replyRoot,
+        });
+        const originalPublication = dispatch(originalTurnId, 'original answer');
+        await titleStartedPromise;
+        const recovery = recoverFailedTurn('old', retry);
+        await vi.waitFor(() => expect(pool.prepareFailedTurnRecoveryIdentity).toHaveBeenCalled());
+        await new Promise<void>(resolve => setImmediate(resolve));
+        releaseTitle();
+        const [originalResult, result] = await Promise.all([originalPublication, recovery]);
+        expect(originalResult).toMatchObject({ materializedNow: true, rootMessageId: 'om_original_title' });
+        expect(result).toMatchObject({ ok: true, state: 'accepted' });
+        if (!result.ok) throw new Error(result.error);
+        await expect(dispatch(result.turnId, 'replay answer')).resolves.toMatchObject({
+          materializedNow: false, rootMessageId: 'om_original_title',
+        });
+        expect(ds.session.deferredScheduleRun.turnId).toBe(originalTurnId);
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('restores the original deferred owner when a replay is cancelled after identity preparation', async () => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure();
+        prepareDeferredReplay(authority, () => {
+          noteFailedTurnRecoveryInput(ds.larkAppId, ds.runtimeRoutingAnchor, 'om_new_input');
+        });
+        const result = await recoverFailedTurn('old', retry);
+        expect(result).toMatchObject({ ok: true, state: 'cancelled' });
+        if (!result.ok) throw new Error(result.error);
+        expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+        expect(ds.session.deferredScheduleRun).toMatchObject({ turnId: originalTurnId, runId: 'run-original' });
+        expect(ds.deferredScheduleUnconfirmedTurnId).toBe(originalTurnId);
+        expect(ds.session.scheduledRuns?.[result.turnId]).toBeUndefined();
+      } finally { vi.unstubAllEnvs(); }
+    });
+
     it.each(['delivered', 'unknown'] as const)('does not replay a protected %s result', async state => {
       vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
       try {
@@ -239,6 +547,28 @@ describe('controlled failed-turn recovery', () => {
           ok: false, error: state === 'delivered' ? 'already_answered' : 'delivery_unknown',
         });
         expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it('restores deferred ownership when the handoff itself cannot be persisted', async () => {
+      vi.stubEnv('SESSION_DATA_DIR', outcomeRoot);
+      try {
+        const { authority, originalTurnId, retry } = recordDeferredCapacityFailure();
+        prepareDeferredReplay(authority);
+        const update = vi.mocked(store.updateSession).getMockImplementation()!;
+        let injected = false;
+        vi.mocked(store.updateSession).mockImplementation(row => {
+          if (!injected && row.deferredScheduleRun && row.deferredScheduleRun.turnId !== originalTurnId) {
+            injected = true;
+            throw new Error('handoff store unavailable');
+          }
+          update(row);
+        });
+        expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'dispatch_unknown' });
+        expect(injected).toBe(true);
+        expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+        expect(ds.session.deferredScheduleRun).toMatchObject({ turnId: originalTurnId, runId: 'run-original' });
+        expect(ds.deferredScheduleUnconfirmedTurnId).toBe(originalTurnId);
       } finally { vi.unstubAllEnvs(); }
     });
 
@@ -677,6 +1007,16 @@ describe('controlled failed-turn recovery', () => {
     expect(pool.prepareFailedTurnRecoveryIdentity).toHaveBeenCalledWith(ds, expect.stringMatching(/^schedule:abcdef12:/));
     expect(isSilentScheduledTurn(ds, result.turnId)).toBe(true);
     expect(pool.sendWorkerInput).toHaveBeenCalledWith(ds, expect.anything(), expect.anything(), expect.objectContaining({ trustedCaller: { ...caller, source: 'schedule_creator', taskId: 'abcdef12' } }));
+  });
+  it('refuses scheduled capacity fresh before replacing the original session', async () => {
+    ds.session.lastFailedTurn.trustedCaller = { ...caller, source: 'schedule_creator', taskId: 'abcdef12' };
+    ds.session.lastFailedTurn.errorCode = 'codex_rate_limited';
+    ds.session.lastFailedTurn.silent = true;
+    expect(await recoverFailedTurn('old', { ...request, mode: 'fresh' }))
+      .toEqual({ ok: false, error: 'schedule_original_authority_unavailable' });
+    expect(pool.closeSessionForBackgroundCleanup).not.toHaveBeenCalled();
+    expect(store.createSession).not.toHaveBeenCalled();
+    expect(pool.forkWorker).not.toHaveBeenCalled();
   });
   it('uses the exact persisted caller after scheduled live state is released', () => {
     const scheduled = { ...caller, source: 'schedule_creator' as const, taskId: 'abcdef12' };
