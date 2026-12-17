@@ -572,6 +572,32 @@ function checkpointCotTerminal(ds: DaemonSession, state: CotState): boolean {
 }
 
 /**
+ * Mandatory pre-PUT checkpoint for a terminal batch whose clock has already
+ * advanced. Unlike {@link checkpointCotTerminal}, a failed write blocks the
+ * send for EVERY session (not just recovery): emitting terminal events with a
+ * non-durable clock would let a crash reuse the terminal timestamps. On failure
+ * arm the same bounded 1s retry and return false; the caller must not PUT.
+ */
+function persistTerminalClockOrRetry(ds: DaemonSession, state: CotState): boolean {
+  if (recordCotOrphanMarker(ds, state)) {
+    if (state.terminalCheckpointRetry) clearTimeout(state.terminalCheckpointRetry);
+    state.terminalCheckpointRetry = undefined;
+    return true;
+  }
+  if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
+  if (!state.terminalCheckpointRetry) {
+    state.terminalCheckpointRetry = setTimeout(() => {
+      state.terminalCheckpointRetry = undefined;
+      if (state.settled) return;
+      if (state.disabled) closeDisabledCot(ds, state);
+      else void pump(ds, state);
+    }, 1000);
+    state.terminalCheckpointRetry.unref?.();
+  }
+  return false;
+}
+
+/**
  * Close CoT bubbles orphaned by a previous daemon generation. Call once at
  * startup after this daemon's bot is registered (needs its client).
  *
@@ -1782,11 +1808,10 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
           terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }, state));
         }
         if (terminalEvents.length > 0) {
-          // Checkpoint the advanced terminal clock BEFORE the PUT so a crash
-          // after Feishu accepts REASONING_END/RUN_FINISHED but before the
-          // span clears cannot make recovery reuse the terminal timestamps.
-          // reasoningOpenId is retained until the append returns.
-          recordCotOrphanMarker(ds, state);
+          // Checkpoint the advanced terminal clock BEFORE the PUT. If the write
+          // fails, do not send unchecked terminal events; the helper arms a
+          // bounded retry and this break lets the timer re-run the pump.
+          if (!persistTerminalClockOrRetry(ds, state)) break;
           await apiAppend(ds, state, terminalEvents);
         }
         if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
@@ -1907,10 +1932,11 @@ export function handleCotThinkingUpdate(
     rememberRecentState(ds, state);
   }
   // A recovered marker may carry noticeSent=true for the PREVIOUS closure. That
-  // dedup must only cover a resume with no new work: once a real update arrives
-  // (new reasoning/tool/text generation), invalidate it so a later abandonment
-  // sends a fresh notice instead of being suppressed by the stale flag.
-  if (state.noticeSent === true) {
+  // dedup must only cover a resume with no new work. Invalidate it only when the
+  // update actually carries entries beyond what the pump has processed — an
+  // empty unified barrier update (entries: []) or a duplicate cumulative
+  // snapshot must preserve the old dedup state.
+  if (state.noticeSent === true && msg.entries.length > state.sentCount) {
     state.noticeSent = false;
     recordCotOrphanMarker(ds, state);
   }

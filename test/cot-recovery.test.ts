@@ -1001,4 +1001,57 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
     // terminal clock (>= the last terminal event), not the pre-terminal value.
     expect(checkpointDuringTerminalPut).toBeGreaterThanOrEqual(terminalTs!);
   });
+
+  it('keeps recovered noticeSent when an empty unified resume update arrives', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    // The recovered bubble already exists remotely; seed the harness entity so
+    // the resumed pump's prologue/batch PUTs are accepted instead of disabling.
+    entities.set('cot1', { status: 'open', events: [] });
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 2,
+      prologueStarted: true, reasoningOpenId: 'reasoning-om_turn-2', noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    // Unified prepareCotMessageBeforeReply() resumes via an empty barrier update.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [] });
+    await flush();
+    expect(marker().noticeSent).toBe(true);
+
+    // A real update with new entries does invalidate the generation.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'text', text: 'new work' }] });
+    await flush();
+    expect(marker().noticeSent).toBeUndefined();
+  });
+
+  it('blocks the terminal PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_080_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'terminal checkpoint failure');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Block recordCotOrphanMarker's tmp file with a directory.
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const reasoningEndPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      finalizeCotMessage(ds, 'om_turn', 'completed');
+      await flush();
+      await flush();
+      const reasoningEndPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(reasoningEndPutsAfter - reasoningEndPutsBefore).toBe(0);
+      // The terminal batch was not completed/cleared: the marker survives with
+      // its open span for the bounded retry.
+      const m = marker();
+      expect(m.reasoningOpenId).toBeTruthy();
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
 });
