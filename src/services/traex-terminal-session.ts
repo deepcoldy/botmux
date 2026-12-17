@@ -10,14 +10,18 @@ import {
 } from '../adapters/cli/traex-footer.js';
 
 /** Unanchored Context-cell probe for the cursor-geometry composer checks.
- * The trailing ASCII-word guard keeps the old `\b` prefix protection for the
- * percentage words ("leftish" must not match "left") while still admitting the
- * dash marker at end-of-line or before a separator: a plain `\b` after a
- * non-word dash glyph never sits at a dash→space/end boundary, which left the
- * pre-usage "Context —" arm effectively dead here. The surrounding cursor,
- * hint-vocabulary and divider geometry remains the real anti-forgery boundary. */
+ * The trailing guard keeps the old `\b` prefix protection for the percentage
+ * words ("leftish" must not match "left") while still admitting the dash
+ * marker at end-of-line or before a separator: a plain `\b` after a non-word
+ * dash glyph never sits at a dash→space/end boundary, which left the
+ * pre-usage "Context —" arm effectively dead here. The guard also rejects a
+ * second dash glyph: `Context --` / `Context ——foo` are malformed doubled
+ * markers, and because this probe is unanchored (unlike the `$`-anchored
+ * footer row) it would otherwise match the first dash and accept them. The
+ * surrounding cursor, hint-vocabulary and divider geometry remains the real
+ * anti-forgery boundary. */
 const TRAEX_CONTEXT_CELL_PROBE = new RegExp(
-  `\\b${TRAEX_CONTEXT_CELL_SOURCE}(?![A-Za-z0-9_])`,
+  `\\b${TRAEX_CONTEXT_CELL_SOURCE}(?![A-Za-z0-9_—–-])`,
 );
 
 type Snapshot = ReturnType<NonNullable<PtyHandle['captureInputState']>>;

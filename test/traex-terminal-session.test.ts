@@ -272,13 +272,44 @@ describe('TRAE shared-daemon terminal identity', () => {
 
   it('does not accept glued suffixes on the Context cell probe', () => {
     // The trailing word guard must reject prefix matches such as "leftish"
-    // or "unusedx", and a dash glued to another letter.
-    for (const cell of ['Context 100% unusedx', 'Context 79% leftish', 'Context 0% usedx', 'Context —foo', 'Context -bar']) {
+    // or "unusedx", a dash glued to another letter, and a second dash glued
+    // to the marker (a doubled dash is a malformed cell, not the marker).
+    for (const cell of [
+      'Context 100% unusedx', 'Context 79% leftish', 'Context 0% usedx',
+      'Context —foo', 'Context -bar', 'Context –x',
+      'Context --', 'Context ——', 'Context ——foo', 'Context —–', 'Context –-', 'Context -—',
+    ]) {
       const state = {
         viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
         cursor: { x: 2, y: 1 },
       };
       expect(traexEmptyComposer(state), cell).toBe(false);
+    }
+  });
+
+  it('keeps a single dash marker valid while rejecting doubled dashes at the /status gate', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const stateFor = (cell: string) => ({
+      viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
+      cursor: { x: 2, y: 1 },
+    });
+
+    // Positive control at the real refresh entry: a single em-dash marker is
+    // the pre-usage empty-session shape and must still drive /status + Enter.
+    const ok = terminal();
+    ok.changeState(stateFor('Context —'));
+    const okRequest = refreshTraexTerminalSession(ok.pty);
+    expect(await resolve(okRequest)).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
+    expect(ok.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+
+    // Negative: a doubled dash fails the probe before any /status write/Enter.
+    for (const cell of ['Context --', 'Context ——foo', 'Context —–']) {
+      const t = terminal();
+      t.changeState(stateFor(cell));
+      expect(await resolve(refreshTraexTerminalSession(t.pty)), cell).toEqual({ kind: 'unavailable' });
+      expect(t.sendText, cell).not.toHaveBeenCalled();
+      expect(t.sendSpecialKeys, cell).not.toHaveBeenCalled();
     }
   });
 
