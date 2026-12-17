@@ -867,6 +867,12 @@ let activeTurnEpoch = 0;
  * belonging to an "unexpected" native turn. */
 let nativeActiveTurnId: string | undefined;
 let currentModel: string | undefined;
+function reportThreadRuntime(id: string, settings: JsonObject): void {
+  if (!currentModel || currentModel.length > 256) return;
+  const effort = settings.reasoningEffort ?? settings.effort;
+  emitMarker('runtime', { threadId: id, model: currentModel,
+    ...(typeof effort === 'string' && effort.length <= 32 ? { reasoningEffort: effort } : {}) });
+}
 let effortUpdateTail: Promise<void> = Promise.resolve();
 const queue: QueuedInput[] = [];
 let inputBuffer = '';
@@ -1806,7 +1812,10 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     return;
   }
   if (msg.method === 'thread/settings/updated') {
-    if (typeof params.threadSettings?.model === 'string') currentModel = params.threadSettings.model;
+    if (threadId && params.threadId === threadId && params.threadSettings) {
+      if (typeof params.threadSettings.model === 'string') currentModel = params.threadSettings.model;
+      reportThreadRuntime(threadId, params.threadSettings);
+    }
     return;
   }
   const notificationTurnId = params.turnId ?? params.turn?.id;
@@ -2301,6 +2310,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       // ordinary/legacy resume has no groupJoinPrompt and remains untouched.
       if (args.groupJoinPrompt) pendingThreadTitle = { threadId: resumedThreadId, attempts: 0 };
       emitMarker('thread', { threadId: resumedThreadId });
+      reportThreadRuntime(resumedThreadId, resumed);
       return resumedThreadId;
     } catch (err: any) {
       // A transport error or timeout is an ambiguous acceptance boundary. It
@@ -2350,6 +2360,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   threadReady = true;
   pendingThreadTitle = { threadId: startedThreadId, attempts: 0 };
   emitMarker('thread', { threadId: startedThreadId });
+  reportThreadRuntime(startedThreadId, started);
   return startedThreadId;
 }
 

@@ -127,7 +127,8 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
       continue;
     }
     if (!bridge.peerAccepted(intent.peerId, 'mention')) {
-      settle(intent, 'rejected', 'unavailable');
+      if (intent.uncertain) settle(intent, 'failed', 'uncertain');
+      else settle(intent, 'rejected', 'unavailable');
       bridge.save();
       continue;
     }
@@ -141,33 +142,45 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
     }
     // A hand-over the source could not make in time (it was down) is given up.
     if (intent.deadline !== undefined && Date.now() > intent.deadline) {
-      settle(intent, 'failed', 'expired');
+      settle(intent, 'failed', intent.uncertain ? 'uncertain' : 'expired');
       bridge.save();
       continue;
     }
     intent.deadline ??= Date.now() + WECOM_MENTION_DEADLINE_MS;
     intent.attempts += 1;
+    // If the process dies after acceptance, a later local group check cannot
+    // disprove delivery. Clear this only on a definite answer or no send.
+    const previouslyUncertain = intent.uncertain;
+    intent.uncertain = true;
     bridge.save();
     let response: Record<string, unknown> | undefined;
     try {
       response = await bridge.sendPeer(intent.peerId, {
         ...bridge.peerBody(intent.peerId, task.message, 'mention', intent.requestId),
         mention: {
-          text: (task.result ?? '').slice(0, WECOM_MENTION_TEXT_MAX),
+          // A saved result may predate a stricter address policy.
+          text: bridge.sanitize(task.result ?? '').slice(0, WECOM_MENTION_TEXT_MAX),
           chainId: intent.chainId,
           budget: intent.budget,
           ...(intent.kind === 'reply' ? { kind: 'reply' as const } : {}),
         },
       });
     } catch (error) {
-      // Only a peer found not running (or not configured) was certainly not
-      // asked; a request that failed after it was sent may have been taken.
-      if (!(error instanceof Error && (error.message === 'wecom_peer_offline' || error.message === 'wecom_peer_not_found'))) {
-        intent.uncertain = true;
+      if (error instanceof Error && error.message === 'wecom_peer_not_in_group') {
+        if (previouslyUncertain) settle(intent, 'failed', 'uncertain');
+        else {
+          delete intent.uncertain;
+          settle(intent, 'rejected', 'not_in_group');
+        }
+        bridge.save();
+        continue;
       }
-      response = undefined;
+      if (!previouslyUncertain && error instanceof Error && (error.message === 'wecom_peer_offline' || error.message === 'wecom_peer_not_found')) {
+        delete intent.uncertain;
+      }
     }
     if (response?.ok === true && response.accepted === true) {
+      delete intent.uncertain;
       intent.status = 'accepted';
       delete intent.nextAttemptAt;
     } else if (response?.ok === false
@@ -182,6 +195,7 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
       intent.attempts = 0;
       delete intent.uncertain;
     } else if (response?.ok === false && WECOM_MENTION_PEER_REASONS.includes(response.reason as WecomMentionRejection)) {
+      delete intent.uncertain;
       settle(intent, 'rejected', response.reason as WecomMentionRejection);
     } else if (intent.attempts > WECOM_MENTION_RETRY_DELAYS_MS.length) {
       settle(intent, 'failed', intent.uncertain ? 'uncertain' : 'unavailable');

@@ -3134,6 +3134,8 @@ export interface WorkerFinalOutput {
   lastUuid: string;
   turnId: string;
   replyTurnId?: string;
+  /** Opted-in gateway only. The final can survive a crash without its host terminal. */
+  gatewayMergedTurnIds?: string[];
   /** Shared answer for a folded HTTP caller. Discard if that caller has no sink. */
   httpOnly?: true;
   /** Zero-injection terminal input uses normal final rendering, with the
@@ -3141,7 +3143,7 @@ export interface WorkerFinalOutput {
   terminalLocal?: boolean;
   /** Measured native execution time for this exact turn/attempt, excluding queueing. */
   durationMs?: number;
-  /** Literal CLI input time, from the same execution window as durationMs. */
+  /** CLI input time, or the signed native start for a recovered reply without a worker clock. */
   executionStartedAtMs?: number;
   /** Model observed for this exact reply. Presentation only. */
   replyModel?: string;

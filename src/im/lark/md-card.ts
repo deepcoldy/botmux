@@ -440,6 +440,7 @@ export interface CardUsageSnapshot {
   reasoningEffortSource?: 'selected' | 'last-execution';
   /** Session-only configuration; separate from the last executor-reported effort. */
   reasoningControl?: {
+    inline?: { cli: 'codex-app' | 'antigravity'; model: string };
     /** Native CLI menu accepted this setting for the next turn. */
     nextTurn?: boolean;
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
@@ -490,6 +491,13 @@ export interface CardUsageSnapshot {
   credits?: number;
   /** Session-cumulative cost when bot `costDisplay` is `'usd'` or `'cny'`. */
   cost?: CardCostSnapshot;
+}
+
+export interface ReplyEffortMenu {
+  rootId: string;
+  sessionId: string;
+  nonce: string;
+  control: NonNullable<CardUsageSnapshot['reasoningControl']>;
 }
 
 export interface ReplyCardFooter {
@@ -1132,6 +1140,16 @@ export function cardModelFallbackNotice(
   }, locale);
 }
 
+function compactReplyDuration(ms: number): string {
+  if (ms > 0 && ms < 1000) return '<1s';
+  const total = Math.round(ms / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
+    + (seconds || !total ? seconds + 's' : '');
+}
+
 function formatReplyDuration(durationMs: number, locale?: Locale): string {
   // Round before splitting units so seconds never overflow into 60.0.
   const tenths = Math.round(durationMs / 100);
@@ -1179,7 +1197,7 @@ export function buildReplyCardFooter(opts: {
   if (!policy.enabled) return null;
   const parts: string[] = [];
   const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
-  if (brandSeg) parts.push(brandSeg);
+  if (brandSeg) parts.push(policy.compact ? brandSeg.replace(/^(✨\s*)?Powered by\s+(?=\[)/i, '$1') : brandSeg);
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
   if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
     parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
@@ -1195,11 +1213,14 @@ export function buildReplyCardFooter(opts: {
   const hasDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
   const waitingMs = opts.presentation?.timing?.waitingDurationMs ?? opts.waitingDurationMs;
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
-  if (hasWaiting) {
-    parts.push(t('card.waiting_duration', { duration: formatReplyDuration(waitingMs, opts.locale) }, opts.locale));
+  const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
+  if (hasWaiting && (!policy.compact || waitingMs > 5000)) {
+    parts.push(t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
   }
   if (hasDuration) {
-    parts.push(t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration', { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale));
+    parts.push(policy.compact ? `⏱ ${duration(durationMs)}`
+      : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
+        { duration: duration(durationMs) }, opts.locale));
   }
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
   if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
@@ -1208,7 +1229,7 @@ export function buildReplyCardFooter(opts: {
   const hasRecipient = recipientOpenIds.length > 0;
   if (hasRecipient) {
     parts.push(
-      `${t('card.sent_to', undefined, opts.locale)}`
+      (policy.compact ? '' : t('card.sent_to', undefined, opts.locale))
       + recipientOpenIds.map(id => `<at id=${id}></at>`).join(' '),
     );
   }
@@ -1256,12 +1277,40 @@ export function buildReplyCardFooterElements(
   opts: Parameters<typeof buildReplyCardFooter>[0] & {
     voiceButton?: Record<string, unknown>;
     actionMenu?: Record<string, unknown>;
+    effortMenu?: ReplyEffortMenu;
   },
 ): any[] {
   const policy = resolveReplyFooterPolicy(opts.presentation?.footerPreferences);
   if (!policy.enabled) return [];
-  const footer = buildReplyCardFooter(opts);
   const controls: Array<Record<string, unknown>> = [];
+  const menu = opts.effortMenu;
+  const inline = menu?.control.inline;
+  const runtime = policy.model && opts.usage && inline && opts.usage.model === inline.model
+    ? cardUsageRuntimeSegment({ ...opts.usage, reasoningEffort: undefined }, opts.locale) : null;
+  let footer = buildReplyCardFooter(opts);
+  if (footer && menu && inline && runtime && opts.usage && menu.control.choices.length) {
+    // Keep the executed model in the receipt. The text selector supplies the effort and native chevron.
+    const rest = buildReplyCardFooter({ ...opts, usage: { ...opts.usage, model: undefined } });
+    footer = rest ?? buildReplyCardFooter({ ...opts, usage: { ...opts.usage, reasoningEffort: undefined } });
+    if (rest) {
+      controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
+    }
+    const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
+      opts.locale, false, policy.effortSource);
+    controls.push({
+      tag: 'select_static', type: 'text',
+      placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },
+      behaviors: [{ type: 'callback', value: {
+        action: 'set_reasoning_effort', session_id: menu.sessionId, root_id: menu.rootId,
+        cli_id: inline.cli, reply_effort_nonce: menu.nonce, expected_model: inline.model,
+        expected_effort: menu.control.selected ?? '',
+      } }],
+      options: menu.control.choices.map(value => ({
+        value, text: { tag: 'plain_text', content: value + (value === menu.control.selected && menu.control.pending
+          ? ' · ' + t('card.effort.restart_pending', undefined, opts.locale) : '') },
+      })),
+    });
+  }
   if (policy.voice && opts.voiceButton) controls.push(opts.voiceButton);
   if (opts.actionMenu) controls.push(opts.actionMenu);
   if (!footer && controls.length === 0) return [];
@@ -2177,6 +2226,7 @@ export function buildCanonicalFinalReplyCard(opts: {
   executionDurationMs?: number;
   waitingDurationMs?: number;
   presentation?: ReplyCardPresentation;
+  effortMenu?: ReplyEffortMenu;
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
@@ -2193,6 +2243,7 @@ export function buildCanonicalFinalReplyCard(opts: {
     executionDurationMs: opts.executionDurationMs,
     waitingDurationMs: opts.waitingDurationMs,
     locale: opts.locale,
+    effortMenu: opts.effortMenu,
     ...(opts.cardActions
       ? { actionMenu: buildReplyCardActionOverflow(opts.cardActions, opts.locale) }
       : {}),
