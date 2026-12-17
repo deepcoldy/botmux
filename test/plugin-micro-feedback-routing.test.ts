@@ -121,6 +121,7 @@ const makeMicroFeedbackEvent = (
     value?: Record<string, unknown>;
     formValue?: Record<string, unknown>;
     option?: unknown;
+    options?: unknown;
     inputValue?: unknown;
     name?: string;
   } = {},
@@ -141,6 +142,7 @@ const makeMicroFeedbackEvent = (
       value: value as Record<string, string>,
       ...(overrides.formValue !== undefined ? { form_value: overrides.formValue } : {}),
       ...(overrides.option !== undefined ? { option: overrides.option } : {}),
+      ...(overrides.options !== undefined ? { options: overrides.options } : {}),
       ...(overrides.inputValue !== undefined ? { input_value: overrides.inputValue } : {}),
     },
   };
@@ -325,6 +327,100 @@ describe('micro-feedback payload parsing and idempotency', () => {
         label,
       ).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
     }
+  });
+
+  it('parses multi_select_static action.options for snooze and fails closed on ambiguous/malformed selections', () => {
+    const snoozeAction = 'botmux.micro_feedback.snoozed';
+
+    const single = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: ['60'] }),
+      'cli_app', snoozeAction,
+    );
+    expect(single.ok).toBe(true);
+    if (single.ok) expect(single.payload.snoozeMinutes).toBe(60);
+
+    // A single object entry carrying a scalar value is tolerated defensively.
+    const objectEntry = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: [{ value: '90' }] }),
+      'cli_app', snoozeAction,
+    );
+    expect(objectEntry.ok).toBe(true);
+    if (objectEntry.ok) expect(objectEntry.payload.snoozeMinutes).toBe(90);
+
+    // Empty multi-select is an interactive blank -> omitted (plugin default).
+    const empty = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: [] }),
+      'cli_app', snoozeAction,
+    );
+    expect(empty.ok).toBe(true);
+    if (empty.ok) expect(empty.payload).not.toHaveProperty('snoozeMinutes');
+
+    // Multiple selected durations are ambiguous for one integer -> fail closed.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: ['60', '120'] }),
+      'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+
+    // Malformed entry / non-array options fail closed.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: ['evil'] }),
+      'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: '60' }),
+      'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+
+    // A malformed options channel still fails even when form_value is valid
+    // (no short-circuit).
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: ['bad'], formValue: { snooze_minutes: '1440' } }),
+      'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+  });
+
+  it('prefers a standalone input input_value over a static action.value correction default', () => {
+    const correctedAction = 'botmux.micro_feedback.corrected';
+    const r = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', {
+        value: { correctionText: 'static placeholder' },
+        inputValue: 'actual user correction',
+      }),
+      'cli_app', correctedAction,
+    );
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.payload.correctionText).toBe('actual user correction');
+
+    // An explicitly cleared standalone input (empty string) wins over the
+    // static placeholder and yields no correction text.
+    const cleared = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', {
+        value: { correctionText: 'static placeholder' },
+        inputValue: '',
+      }),
+      'cli_app', correctedAction,
+    );
+    expect(cleared.ok).toBe(true);
+    if (cleared.ok) expect(cleared.payload).not.toHaveProperty('correctionText');
+
+    // form_value still outranks the standalone input.
+    const formWins = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', {
+        value: { correctionText: 'static placeholder' },
+        inputValue: 'standalone typed',
+        formValue: { correction_text: 'form typed' },
+      }),
+      'cli_app', correctedAction,
+    );
+    expect(formWins.ok).toBe(true);
+    if (formWins.ok) expect(formWins.payload.correctionText).toBe('form typed');
+  });
+
+  it('does not drop correction body after a long whitespace/control prefix', () => {
+    const text = ' '.repeat(65_536) + 'Reassign this item';
+    expect(sanitizeMicroFeedbackCorrectionText(text)).toBe('Reassign this item');
+    // Control-char prefix beyond the old cutoff is also retained.
+    expect(sanitizeMicroFeedbackCorrectionText('\x00'.repeat(70_000) + 'keep me')).toBe('keep me');
   });
 
   it('extracts, strips C0/C1 control chars from, and truncates correctionText by Unicode code points', () => {
@@ -1012,7 +1108,7 @@ describe('provenance-bound micro-feedback gateway routing', () => {
     expect(fallback).toHaveBeenCalledTimes(3);
   });
 
-  it('refreshes same-owner provenance on replacement card ack without cross-owner rebind and validates response callbacks', async () => {
+  it('stages same-owner provenance refresh on replacement card ack via rebind token and validates response callbacks', async () => {
     const mfA = makeRecord('plugin-a', { microFeedback: true });
     const otherB = makeRecord('plugin-b', { actions: ['b.only'] });
     const provenance = new MemoryCardActionProvenanceStore();
@@ -1024,7 +1120,7 @@ describe('provenance-bound micro-feedback gateway routing', () => {
       createdAt: Date.now() - 5_000,
     });
     const recordProvenance = vi.fn(input => provenance.record(input));
-    const stageResponseRebind = vi.fn(() => 'should-never-stage');
+    const stageResponseRebind = vi.fn(() => 'staged-same-owner-token');
 
     const validReplacement = {
       schema: '2.0',
@@ -1070,28 +1166,35 @@ describe('provenance-bound micro-feedback gateway routing', () => {
     const okAck = await gateway.dispatch(
       makeMicroFeedbackEvent('dismissed_noisy', { eventId: 'evt_r1', messageId: 'om_mf_replace' }),
       'cli_a',
-    );
+    ) as { card?: { provenanceRebindToken?: string } };
     expect(okAck).toMatchObject({ card: { type: 'raw', data: validReplacement } });
-    expect(stageResponseRebind).not.toHaveBeenCalled();
-    expect(recordProvenance).toHaveBeenCalledOnce();
-    expect(recordProvenance).toHaveBeenCalledWith({
+    // Same-owner refresh goes through the two-phase staging token, exactly like
+    // explicit-action replacements, so a late micro card cannot leave visible
+    // ownership detached from routing after a concurrent takeover.
+    expect(stageResponseRebind).toHaveBeenCalledOnce();
+    expect(stageResponseRebind).toHaveBeenCalledWith({
       messageId: 'om_mf_replace',
       larkAppId: 'cli_a',
       pluginId: 'plugin-a',
-      source: 'plugin-card-response',
     });
+    expect(okAck?.card?.provenanceRebindToken).toBe('staged-same-owner-token');
+    // The gateway only stages; the durable write happens on commit after the
+    // real Lark update. The committed row stays owned by plugin-a meanwhile.
+    expect(recordProvenance).not.toHaveBeenCalled();
     expect(provenance.get('om_mf_replace')).toMatchObject({
       pluginId: 'plugin-a',
-      source: 'plugin-card-response',
+      source: 'cli-send',
     });
 
-    // Invalid replacement card (smuggling plugin-b action) is isolated and does not rewrite provenance.
+    // Invalid replacement card (smuggling plugin-b action) is isolated and does not stage or rewrite provenance.
     recordProvenance.mockClear();
+    stageResponseRebind.mockClear();
     await expect(gateway.dispatch(
       makeMicroFeedbackEvent('accepted', { eventId: 'evt_r2', messageId: 'om_mf_replace' }),
       'cli_a',
     )).resolves.toBeUndefined();
     expect(recordProvenance).not.toHaveBeenCalled();
+    expect(stageResponseRebind).not.toHaveBeenCalled();
   });
 
   it('does not forward stray legacy action.name events to microFeedback-only plugins while preserving selector-bearing plugins', async () => {
@@ -1216,6 +1319,91 @@ describe('provenance-bound micro-feedback gateway routing', () => {
       );
       expect(request).toHaveBeenCalledOnce();
       expect(request.mock.calls[0]![0]).toBe('http://127.0.0.1:43211/mf-b');
+    } finally {
+      clearStagedCardRebindsForTest();
+      setCardActionProvenanceStoreForTest(undefined);
+    }
+  });
+
+  it('keeps a slow micro-feedback replacement bound to its responder via staged rebind after a concurrent takeover commit', async () => {
+    // P2-1 overlap: A's micro-feedback request is slow; B's validated takeover
+    // commits ownership to B first. When A's late replacement card becomes the
+    // newest visible update, the dispatcher must be able to commit A as owner
+    // only after A's Lark update succeeds; before that commit routing stays B.
+    const pluginA = makeRecord('plugin-a', { microFeedback: true, endpoint: '/mf-a' });
+    const pluginB = makeRecord('plugin-b', { microFeedback: true, actions: ['b.takeover'], endpoint: '/mf-b' });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_race', larkAppId: 'cli_a', pluginId: 'plugin-a', source: 'cli-send' });
+    setCardActionProvenanceStoreForTest(provenance);
+    clearStagedCardRebindsForTest();
+
+    let resolveA: (r: Response) => void = () => {};
+    const aPending = new Promise<Response>(resolve => { resolveA = resolve; });
+    const request = vi.fn((url: string) => {
+      if (url.endsWith('/mf-a')) return aPending;
+      return Promise.resolve(successResponse({ card: { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'B card' }] } } }));
+    });
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+      readRegistry: () => registryOf(pluginA, pluginB),
+      readServiceState: id => onlineState(id, id === 'plugin-a' ? 43101 : 43102),
+      readToken: id => `token-${id}`,
+      readProvenance: id => provenance.get(id),
+      recordProvenance: input => provenance.record(input),
+      stageResponseRebind: input => stageCardResponseRebind(input),
+      request,
+      log: testLog(),
+    });
+
+    try {
+      // A's feedback call is in flight.
+      const aDispatch = gateway.dispatch(
+        makeMicroFeedbackEvent('accepted', { eventId: 'evt_a_slow', messageId: 'om_race' }),
+        'cli_a',
+      );
+
+      // B takes over and its card update commits ownership to B.
+      const bAck = await gateway.dispatch(
+        { event_id: 'evt_b', operator: { open_id: 'ou_1' }, context: { open_message_id: 'om_race' }, action: { value: { action: 'b.takeover' } } },
+        'cli_a',
+      ) as { card?: { provenanceRebindToken?: string } };
+      commitStagedCardRebind(bAck.card?.provenanceRebindToken);
+      expect(provenance.get('om_race')?.pluginId).toBe('plugin-b');
+
+      // A's stale-but-later replacement card returns. It must carry its own
+      // rebind token rather than blindly writing rebind=false.
+      resolveA(successResponse({ card: { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'A late card' }] } } }));
+      const aAck = await aDispatch as { card?: { provenanceRebindToken?: string } };
+      const aToken = aAck.card?.provenanceRebindToken;
+      expect(typeof aToken).toBe('string');
+      // Staged but not committed: routing still follows the committed owner B.
+      expect(provenance.get('om_race')?.pluginId).toBe('plugin-b');
+
+      // Simulate the dispatcher confirming A's late Lark update succeeded.
+      commitStagedCardRebind(aToken);
+      expect(provenance.get('om_race')?.pluginId).toBe('plugin-a');
+
+      // The next click on the visible A card must route to A, not B.
+      const seen: string[] = [];
+      const routingGateway = createPluginCardActionGateway({
+        resolvePluginIds: () => ['plugin-a', 'plugin-b'],
+        readRegistry: () => registryOf(pluginA, pluginB),
+        readServiceState: id => onlineState(id, id === 'plugin-a' ? 43101 : 43102),
+        readToken: id => `token-${id}`,
+        readProvenance: id => provenance.get(id),
+        recordProvenance: input => provenance.record(input),
+        stageResponseRebind: input => stageCardResponseRebind(input),
+        request: ((url: string) => {
+          seen.push(url);
+          return Promise.resolve(successResponse());
+        }) as typeof request,
+        log: testLog(),
+      });
+      await routingGateway.dispatch(
+        makeMicroFeedbackEvent('accepted', { eventId: 'evt_next', messageId: 'om_race' }),
+        'cli_a',
+      );
+      expect(seen[0]).toBe('http://127.0.0.1:43101/mf-a');
     } finally {
       clearStagedCardRebindsForTest();
       setCardActionProvenanceStoreForTest(undefined);

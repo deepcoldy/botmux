@@ -586,14 +586,24 @@ const dispatchMicroFeedbackCardAction = async (
     explicitAction,
     parsed.payload,
   );
-  recordResponseCardProvenance(
+  // A micro-feedback replacement card is the latest visible update just like an
+  // explicit-action replacement. Stage its ownership refresh and attach the
+  // token so the dispatcher commits it only after the Lark update succeeds (or
+  // rolls it back on failure). Without this, a slow micro-feedback response that
+  // lands after another plugin's committed takeover would leave the visible
+  // card owned by the responder while provenance still points at the takeover
+  // owner, routing the next feedback to the wrong plugin.
+  const rebindToken = recordResponseCardProvenance(
     options,
     data,
     larkAppId,
     senderRecord.id,
     feedbackAck,
-    false,
+    true,
   );
+  if (rebindToken && feedbackAck?.card && typeof feedbackAck.card === 'object') {
+    (feedbackAck.card as Record<string, unknown>).provenanceRebindToken = rebindToken;
+  }
   return feedbackAck;
 };
 

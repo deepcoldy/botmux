@@ -215,7 +215,17 @@ function walkCardCallback(
   }
   if (typeof value.tag === 'string') {
     if (CARD_CALLBACK_CONTROL_TAGS.has(value.tag)) {
-      if ('value' in value && value.value !== undefined && !allowedPluginAction) return `${path}.value`;
+      // The top-level value fence only guards STANDALONE controls admitted via
+      // an allowed behavior. Inside an admitted form the submit is the trust
+      // anchor and a control's non-action `value` is legitimate metadata (the
+      // pre-existing behavior); a smuggled value.action is still caught by the
+      // generic `value.action` check below regardless of form context.
+      if (
+        !allowedPluginForm
+        && 'value' in value && value.value !== undefined && !allowedPluginAction
+      ) {
+        return `${path}.value`;
+      }
       if (!callbackAdmitted && !allowedPluginForm) {
         return `${path}.tag(${value.tag})`;
       }

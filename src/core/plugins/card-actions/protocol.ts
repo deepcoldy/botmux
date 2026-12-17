@@ -194,19 +194,21 @@ export function derivePluginMicroFeedbackIdempotencyKey(input: {
 /**
  * Sanitize optional human correction text: strip C0/C1 control characters and
  * unpaired UTF-16 surrogates, collapse ASCII whitespace runs into single spaces,
- * and hard-truncate to `<= maxChars` Unicode code points in bounded O(maxChars)
- * time without splitting surrogate pairs.
+ * and hard-truncate to `<= maxChars` Unicode code points in O(input length)
+ * time without splitting surrogate pairs. The gateway bounds the whole request
+ * body (256 KiB), so scanning the full field is safe; an earlier fixed 65,536
+ * UTF-16-unit cutoff could drop real text that followed a long whitespace or
+ * control-character prefix.
  */
 export function sanitizeMicroFeedbackCorrectionText(
   raw: string | undefined,
   maxChars = PLUGIN_MICRO_FEEDBACK_CORRECTION_MAX_CHARS,
 ): string | undefined {
   if (typeof raw !== 'string' || maxChars <= 0) return undefined;
-  const scanLimit = Math.min(raw.length, Math.max(maxChars * 32, 65_536));
   let result = '';
   let count = 0;
   let pendingSpace = false;
-  for (let i = 0; i < scanLimit && count < maxChars; ) {
+  for (let i = 0; i < raw.length && count < maxChars; ) {
     const codePoint = raw.codePointAt(i)!;
     const step = codePoint > 0xffff ? 2 : 1;
     i += step;
@@ -332,6 +334,29 @@ const parseSnoozeMinutesOption = (
     : { present: true, ok: true, value: parsed };
 };
 
+/**
+ * Parse the multi-select channel (`action.options`, a Feishu string array for
+ * `multi_select_static`). A snooze duration is a single integer: zero selected
+ * is treated as an interactive blank (absent), exactly one is accepted, and
+ * more than one or any malformed entry is fail-closed rather than silently
+ * falling back to a plugin default. Object entries carrying a scalar `value`
+ * are tolerated defensively.
+ */
+const parseSnoozeMinutesOptions = (
+  raw: unknown,
+): { present: false } | { present: true; ok: true; value: number } | { present: true; ok: false } => {
+  if (raw === undefined || raw === null) return { present: false };
+  if (!Array.isArray(raw)) return { present: true, ok: false };
+  if (raw.length === 0) return { present: false };
+  const values = raw.map(entry => {
+    const scalar = isRecord(entry) && Object.hasOwn(entry, 'value') ? entry.value : entry;
+    return parseSnoozeMinutesScalar(scalar);
+  });
+  if (values.some(value => value === undefined)) return { present: true, ok: false };
+  if (values.length !== 1) return { present: true, ok: false };
+  return { present: true, ok: true, value: values[0]! };
+};
+
 const extractCorrectionFromRecord = (
   record: Record<string, unknown> | undefined,
 ): { present: false } | { present: true; ok: true; value: string } | { present: true; ok: false } => {
@@ -388,13 +413,16 @@ export function parsePluginMicroFeedbackPayload(
   if (verdict === 'snoozed') {
     // Validate every present channel (never short-circuit past a malformed
     // value), then prefer interactive user selection over static card defaults:
-    // form_value -> action.option -> action.value.
+    // form_value -> action.option (single select) -> action.options (multi
+    // select) -> action.value.
     const fromForm = parseSnoozeMinutesFromRecord(formValue, { allowBlank: true });
     const fromOption = parseSnoozeMinutesOption(data.action?.option);
+    const fromOptions = parseSnoozeMinutesOptions(data.action?.options);
     const fromValue = parseSnoozeMinutesFromRecord(actionValue, { allowBlank: false });
     if (
       (fromForm.present && !fromForm.ok)
       || (fromOption.present && !fromOption.ok)
+      || (fromOptions.present && !fromOptions.ok)
       || (fromValue.present && !fromValue.ok)
     ) {
       return { ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' };
@@ -403,6 +431,8 @@ export function parsePluginMicroFeedbackPayload(
       snoozeMinutes = fromForm.value;
     } else if (fromOption.present && fromOption.ok) {
       snoozeMinutes = fromOption.value;
+    } else if (fromOptions.present && fromOptions.ok) {
+      snoozeMinutes = fromOptions.value;
     } else if (fromValue.present && fromValue.ok) {
       snoozeMinutes = fromValue.value;
     }
@@ -421,12 +451,16 @@ export function parsePluginMicroFeedbackPayload(
       return { ok: false, error: 'invalid_plugin_micro_feedback_correction_text' };
     }
     let rawCorrection: string | undefined;
+    // Interactive user text wins over static card defaults: a form field is
+    // most specific, then a standalone Card 2.0 input's live input_value, then
+    // the static action.value payload. Validating every present channel above
+    // still fails closed on a malformed static value even when it loses.
     if (fromForm.present && fromForm.ok) {
       rawCorrection = fromForm.value;
-    } else if (fromValue.present && fromValue.ok) {
-      rawCorrection = fromValue.value;
     } else if (hasInput) {
       rawCorrection = data.action?.input_value as string;
+    } else if (fromValue.present && fromValue.ok) {
+      rawCorrection = fromValue.value;
     }
     if (rawCorrection !== undefined) {
       correctionText = sanitizeMicroFeedbackCorrectionText(
