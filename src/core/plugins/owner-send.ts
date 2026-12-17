@@ -61,11 +61,14 @@ export function resolveStrictLarkOwnerSendTarget(
   // Enabled but absent from the registry is simply not an installed bridge.
   if (!hasRecord) return false;
   // A present-but-wrong-typed record/contributions block is corruption and
-  // must fail closed rather than collapse to "no bridge".
-  if (!record || typeof record !== 'object') throw new Error('invalid_plugin_im_user_bridge');
+  // must fail closed rather than collapse to "no bridge". Note arrays also have
+  // typeof 'object', so they must be excluded explicitly.
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new Error('invalid_plugin_im_user_bridge');
+  }
   const contributions = (record as { contributions?: unknown }).contributions;
   if (contributions === undefined) return false;
-  if (contributions === null || typeof contributions !== 'object') {
+  if (contributions === null || typeof contributions !== 'object' || Array.isArray(contributions)) {
     throw new Error('invalid_plugin_im_user_bridge');
   }
   const contribution = (contributions as { imUserBridge?: unknown }).imUserBridge;

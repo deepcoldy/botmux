@@ -158,6 +158,21 @@ describe('steward owner-send discovery and guide', () => {
     } as any;
     expect(() => resolveStrictLarkOwnerSendTarget(registry, ['open-lark'], 'open-lark')).toThrow();
   });
+
+  // Array is typeof 'object' too, so it needs an explicit Array.isArray guard;
+  // kept out of it.each because Bun treats an array table row as an arg list.
+  it('throws when the contributions block is an array', () => {
+    const registry = {
+      schemaVersion: 1,
+      plugins: { 'open-lark': { id: 'open-lark', contributions: [] } },
+    } as any;
+    expect(() => resolveStrictLarkOwnerSendTarget(registry, ['open-lark'], 'open-lark')).toThrow();
+  });
+
+  it('throws when the plugin record itself is an array', () => {
+    const registry = { schemaVersion: 1, plugins: { 'open-lark': [] } } as any;
+    expect(() => resolveStrictLarkOwnerSendTarget(registry, ['open-lark'], 'open-lark')).toThrow();
+  });
 });
 
 describe('live owner-send configuration failures', () => {
@@ -297,6 +312,24 @@ describe('owner-send signature transport', () => {
         .toBe('before\n\n-- Owner');
       const registry = JSON.parse(readFileSync(pluginRegistryPath(), 'utf8'));
       registry.plugins['open-lark'].contributions.imUserBridge = null;
+      writeFileSync(pluginRegistryPath(), JSON.stringify(registry));
+      await expect(client.callTool({ name: 'open_lark_send_message', arguments: { text: 'after' } }))
+        .rejects.toThrow();
+    } finally {
+      await client.close();
+      await gateway.close();
+    }
+  });
+
+  it('fails closed when contributions is an array instead of an object', async () => {
+    installBridge('open-lark');
+    const bot: TestBot = { plugins: ['open-lark'], steward: { enabled: true, ownerSendSignature: '-- Owner' } };
+    const { gateway, client } = await connectGateway(['open-lark'], () => ({ bot, global: {} }));
+    try {
+      expect(downstreamCall(await client.callTool({ name: 'open_lark_send_message', arguments: { text: 'before' } })).arguments.text)
+        .toBe('before\n\n-- Owner');
+      const registry = JSON.parse(readFileSync(pluginRegistryPath(), 'utf8'));
+      registry.plugins['open-lark'].contributions = [];
       writeFileSync(pluginRegistryPath(), JSON.stringify(registry));
       await expect(client.callTool({ name: 'open_lark_send_message', arguments: { text: 'after' } }))
         .rejects.toThrow();
