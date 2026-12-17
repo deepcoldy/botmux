@@ -260,6 +260,32 @@ describe('Oncall workbench browser history', () => {
     }
   });
 
+  it('does not remount when a replaceState-drifted bot selection is navigated back via hash', async () => {
+    // 回归（第四轮 P2）：初始在 A（routedHash=A），下拉选 B 经对账 replaceState 把当前条目
+    // 改成 B（无 hashchange，routedHash 仍 A）；再真实导航回 A 时必须按真实来源 B 判为
+    // 同路径 query 变化而原地同步，不能因 target===陈旧 routedHash 误判 same-hash 而整页重挂。
+    const secondBot = {
+      larkAppId: 'cli_project_b', botName: '项目助理 B', cliId: 'claude-code', online: true,
+      defaultWorkingDir: '/workspace/project-b',
+    };
+    const page = await newPage([secondBot]);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-bot-selector').click();
+      await page.getByRole('option', { name: /项目助理 B/ }).first().click();
+      await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project_b');
+      const before = await shellRouteCalls(page);
+      // 真实 hash 导航回 A（oldURL 是漂移后的 B）。
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project'; });
+      await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
+      await expect.poll(async () => shellRouteCalls(page)).toBe(before);
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+    } finally {
+      await page.close();
+    }
+  });
+
   it('restores the quota-blocked bot Advanced tab through Oncall Back', async () => {
     const base = botDefaultsLayoutBots.find(b => b.larkAppId === 'cli_project')!;
     const quotaBot = {

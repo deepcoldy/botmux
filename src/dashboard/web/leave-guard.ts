@@ -164,8 +164,14 @@ export function createHashChangeHandler(deps: {
     const hasRealOldUrl = typeof event?.oldURL === 'string' && event.oldURL !== '';
     const hashChanged = hasRealOldUrl ? from !== target : target !== routedHash;
     if (!synthetic && hashChanged && holdHashNavigation(from, target)) return;
-    const samePath = pagePath(target) === pagePath(routedHash);
-    const sameHash = target === routedHash;
+    // Same-path/same-hash must be judged against the REAL previous entry (`from`,
+    // from event.oldURL), not the tracked routedHash: a replaceState that drifted
+    // the current entry (e.g. bot selection reconciled ?bot=) leaves routedHash
+    // stale, so comparing to it would mistake a real query change back to the
+    // routed hash for an identical-hash replay and remount the page. For manual
+    // calls without an event `from` falls back to routedHash, preserving that path.
+    const samePath = pagePath(target) === pagePath(from);
+    const sameHash = target === from;
     routedHash = target;
     // Identical hash (same-hash replay from ⌘K / navigateToHash) deliberately
     // falls through to route(): the page must re-read its deep-link params.

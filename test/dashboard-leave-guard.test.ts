@@ -340,4 +340,21 @@ describe('createHashChangeHandler same-route query sync', () => {
     expect(replaceState.mock.calls[0]?.[2]).toBe('#/bot-defaults?bot=B');
     release?.();
   });
+
+  it('syncs in place (not remount) when navigating back to a hash equal to stale routedHash after drift', () => {
+    // 回归（第四轮 P2）：守卫门修好后，samePath/sameHash 仍比陈旧 routedHash 会把
+    // replaceState A->B 后再真实导航回 A 误判成 same-hash replay 而整页 route()。
+    // 同路径 query 变化应按真实来源 from=B 判定为原地同步。
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route, canSyncSameRoute: canSync, syncSameRoute });
+    // routedHash starts at ?bot=A (beforeEach). Dropdown selection replaceStates A -> B.
+    location.hash = '#/bot-defaults?bot=B';
+    replaceState(null, '', '#/bot-defaults?bot=B');
+    // Real navigation to A: oldURL is the drifted entry B, target A equals stale routedHash.
+    location.hash = '#/bot-defaults?bot=A';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=B' } as HashChangeEvent);
+    expect(route).not.toHaveBeenCalled();
+    expect(syncSameRoute).toHaveBeenCalledTimes(1);
+    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=B', '#/bot-defaults?bot=A');
+  });
 });
