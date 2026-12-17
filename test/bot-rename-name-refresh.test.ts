@@ -188,6 +188,17 @@ describe('reader: resolveSiblingBotNameByUnionId returns the CURRENT name (renam
     expect(resolveSiblingBotNameByUnionId(dataDir, RECEIVER_APP, SIBLING_UNION_ID)).toBeUndefined();
   });
 
+  it('returns undefined for a disabled or apiOnly sibling', () => {
+    seedBotsInfo('CurrentName');
+    for (const flag of ['disabled', 'apiOnly'] as const) {
+      writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
+        { larkAppId: RECEIVER_APP, larkAppSecret: 's', cliId: 'claude-code', allowedUsers: ['ou_owner'] },
+        { larkAppId: SIBLING_APP, larkAppSecret: 's', cliId: 'codex', [flag]: true },
+      ]));
+      expect(resolveSiblingBotNameByUnionId(dataDir, RECEIVER_APP, SIBLING_UNION_ID)).toBeUndefined();
+    }
+  });
+
   it('returns undefined when the sibling has no bots-info row yet (caller falls back)', () => {
     // union_id maps to a configured sibling, but bots-info.json has no name for it.
     writeFileSync(join(dataDir, 'bots-info.json'), JSON.stringify([
