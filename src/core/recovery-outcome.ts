@@ -138,6 +138,20 @@ export function observeRecoveryTerminal(binding: TurnResultBinding | undefined, 
   catch (error) { logger.warn(`Recovery execution receipt unavailable: ${String(error)}`); }
   return true;
 }
+
+export function observeUnwrittenScheduledReplayRejection(ds: DaemonSession, turnId: string, generation: number): boolean {
+  const replay = ds.session.failedTurnRecovery;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId
+    || (replay.recoveryLogicalTurnId ?? turnId) !== turnId) return true;
+  const binding = recoveryResultBinding(ds, turnId, generation);
+  if (!binding?.recoveryResult) return false;
+  observeRecoveryTerminal(binding, {
+    status: 'cancelled', completedAt: new Date().toISOString(),
+  });
+  // Keep the schedule binding until cancellation reaches the archive. The
+  // observation journal can reconcile it if the archive is temporarily down.
+  return !!recoveryOutcomeStore().read(binding.recoveryResult.id)?.execution;
+}
 export function observeRecoveryDelivery(binding: TurnResultBinding | undefined, output: TurnResult['output'], receipt: TurnDeliveryReceipt): boolean {
   if (!binding?.recoveryResult) return false;
   try { recordObservation({ kind: 'delivery', ref: binding.recoveryResult, output: output.status,

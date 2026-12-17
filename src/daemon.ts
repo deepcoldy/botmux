@@ -412,7 +412,7 @@ import {
   durableDirectSessionControlEvent,
   durableLarkSessionControlPartitionPrefix,
 } from './services/durable-lark-session-control.js';
-import { failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
+import { canAdmitScheduledCapacityReplay, failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
 import { clearRecoveredRemoteTurnMarker } from './services/failed-turn-retry.js';
 import { startQuotaFallbackChainSwitch } from './core/quota-fallback-chain-switch.js';
 import {
@@ -40553,6 +40553,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const record = scheduleAuthorityStore.getRecord(appId, taskId);
       return record?.state !== 'revoked' ? record?.task : undefined;
     },
+    loadScheduledReplayAuthority: (appId, taskId) => {
+      if (!scheduleAuthorityStore) throw new Error('schedule authority unavailable');
+      return scheduleAuthorityStore.getRecord(appId, taskId);
+    },
+    canAdmitScheduledCapacityReplay,
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
     onExternalAuthorizationRequested: async (ds, turnId) => {
       await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);

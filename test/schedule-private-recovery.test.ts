@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import type { Session, ScheduledTask } from '../src/types.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
-import { authorizeScheduledTurn, mintScheduledContinuationTurnId } from '../src/core/scheduled-turn-provenance.js';
+import { authorizeScheduledTurn, mintScheduledContinuationTurnId, scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
 import { prepareScheduledRecoveryRun, recordScheduledSessionRun } from '../src/core/scheduled-send.js';
 import { attachOrdinaryTurnRecovery, beginOrdinaryTurnRecovery, handleOrdinaryTurnRecoveryTerminal,
   disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
@@ -64,6 +64,23 @@ it('requires an exact persisted original run before admitting recovery and retai
     { ...s, scheduledRuns: { [originalTurn]: { ...original, taskId: 'other' }, [nextTurn]: recovery } },
     { ...s, chatId: 'schedule-private:other' },
   ]) expect(scheduledTaskExecutionChatMatches(task, s.chatId, nextTurn, changed)).toBe(false);
+});
+
+it('keeps the original private topic when the provider continues a host replay', () => {
+  const s = session();
+  const providerTurn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000003';
+  const authority: ScheduleAuthorityRecord = { kind: 'direct', state: 'active', task, runScopes: [], selfManage: false };
+  recordScheduledSessionRun(s, { taskId: task.id, runId: task.lastRunId!, turnId: originalTurn,
+    replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) });
+  s.failedTurnRecovery = { originalTurnId: originalTurn, turnId: nextTurn, recoveryLogicalTurnId: nextTurn,
+    scheduleReplay: true, caller: { requestLarkAppId: s.larkAppId! } };
+  const deps = { getAuthority: () => authority, admitManualTurn: () => false, persist: () => {} };
+  prepareScheduledRecoveryRun(s, nextTurn, deps);
+  s.ordinaryTurnRecovery = { logicalTurnId: nextTurn, currentTurnId: providerTurn,
+    status: 'dispatching', continuationsStarted: 1 };
+  prepareScheduledRecoveryRun(s, providerTurn, deps);
+  expect(s.scheduledRuns?.[providerTurn]?.recoveryOfTurnId).toBe(originalTurn);
+  expect(scheduledTaskExecutionChatMatches(task, s.chatId, providerTurn, s)).toBe(true);
 });
 
 it('overlays the frozen resultDelivery snapshot on a legacy deferred claim, not the edited route', () => {

@@ -1,5 +1,5 @@
 import { authenticationFailureMetadata, observeAuthenticationFailure } from './credential-recovery.js';
-import { prepareRecoveryOutcome, recoveryOutcomeStore } from './recovery-outcome.js';
+import { prepareRecoveryOutcome, recoveryOutcomeStore, replayRecoveryObservations } from './recovery-outcome.js';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
 import { TurnSendLedger } from '../services/turn-send-ledger.js';
@@ -240,7 +240,7 @@ function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): voi
 }
 
 function originalCapacityOutput(
-  ds: DaemonSession, record: FailedTurnRecord,
+  ds: DaemonSession, record: Pick<FailedTurnRecord, 'originalTurnId' | 'turnId'>,
 ): 'already_answered' | 'delivery_unknown' | undefined {
   try {
     const dataDir = config.session.dataDir;
@@ -273,6 +273,24 @@ function originalCapacityOutput(
   } catch {
     return 'delivery_unknown';
   }
+}
+
+/** The worker can wait after the host records acceptance. Recheck original
+ * delivery at its pre-write admission, including provider continuations. */
+export function canAdmitScheduledCapacityReplay(ds: DaemonSession, turnId: string): boolean {
+  const replay = ds.session.failedTurnRecovery;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId) return false;
+  const firstReplayTurn = replay.recoveryLogicalTurnId ?? turnId;
+  const failure = ds.session.lastFailedTurn;
+  if (firstReplayTurn === turnId) {
+    if (!failure || failure.capacityReplayRetired || !replay.resultId) return false;
+    replayRecoveryObservations();
+    const result = recoveryOutcomeStore().read(replay.resultId);
+    return !!result && result.appId === ds.larkAppId && result.targetSessionId === ds.session.sessionId
+      && result.turnId === turnId && !result.execution && result.dispatch !== 'cancelled'
+      && !originalCapacityOutput(ds, failure);
+  }
+  return !originalCapacityOutput(ds, { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn });
 }
 
 /** Some structured quota failures have no turn_terminal. Record their input
@@ -395,7 +413,7 @@ export function recordFailedTurnTerminal(
     if (original?.turnId === terminal.turnId && capacityFailureCodes.has(original.errorCode ?? '')) {
       const transaction = pending.get(recoveryRoute(ds));
       if (transaction?.failedTurnId === terminal.turnId) transaction.cancelled = true;
-      if (!original.recovery && !original.limitedSnapshot) {
+      if (original.recovery || !original.limitedSnapshot) {
         original.capacityReplayRetired = true;
         store.updateSession(ds.session);
       }
@@ -528,8 +546,9 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || failedTurnCrossChatOrigin(ds.session, record.originalTurnId ?? record.turnId)) {
         return { ok: false, error: 'original_actor_unavailable' };
       }
-      const isCapacityRetry = request.mode === 'retry' && record.status === 'failed'
+      const isCapacityFailure = record.status === 'failed'
         && capacityFailureCodes.has(record.errorCode ?? '');
+      const isCapacityRetry = request.mode === 'retry' && isCapacityFailure;
       const replay = isCapacityRetry ? record.capacityReplay : undefined;
       const caller = record.trustedCaller;
       if (replay && (replay.larkAppId !== ds.larkAppId || replay.chatId !== ds.chatId
@@ -546,12 +565,12 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || ds.session.principalLane || ds.session.workspaceRetirement) {
         return { ok: false, error: 'recovery_unsupported' };
       }
-      const output = isCapacityRetry ? originalCapacityOutput(ds, record) : undefined;
+      const output = isCapacityFailure ? originalCapacityOutput(ds, record) : undefined;
       if (output) return { ok: false, error: output };
       const taskId = parseScheduledTurnId(transaction.originalTurnId)
         ?? (caller?.source === 'schedule_creator' ? caller.taskId : undefined);
       const scheduledReplay = isCapacityRetry && taskId ? scheduledSessionRun(ds.session, transaction.originalTurnId) : undefined;
-      if (isCapacityRetry && taskId && !scheduledReplay?.replayAuthorityKey) {
+      if (isCapacityFailure && taskId && !scheduledReplay?.replayAuthorityKey) {
         return { ok: false, error: 'schedule_original_authority_unavailable' };
       }
       const proposedTurnId = taskId ? `schedule:${taskId}:${randomUUID()}` : `bmx-recovery-${randomUUID()}`;
@@ -700,7 +719,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
         if (!allowed() || !originalActorAllowed()
-          || (isCapacityRetry && (!capacityFailureStillCurrent(ds, record) || originalCapacityOutput(ds, record)))
+          || (isCapacityFailure && (!capacityFailureStillCurrent(ds, record) || originalCapacityOutput(ds, record)))
           || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
           abandonUndispatched();
           return setState('cancelled');

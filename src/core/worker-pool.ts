@@ -31,7 +31,7 @@ import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserver
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
-import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
+import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
@@ -2097,6 +2097,9 @@ export interface WorkerPoolCallbacks {
    *  inside a sandbox). Absent or undefined → the turn carries no identity. */
   loadScheduledTaskForIdentity?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   loadScheduledTaskForInput?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
+  loadScheduledReplayAuthority?: (larkAppId: string, taskId: string) =>
+    import('../services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
+  canAdmitScheduledCapacityReplay?: (ds: DaemonSession, turnId: string) => boolean;
   /** Connector-owned live card for a handoff whose exact input has started. */
   onTriggerTurnStarted?: (ds: DaemonSession, title: string, turnId: string) => void;
   /** Any worker generation of this session reached ready. */
@@ -24345,10 +24348,12 @@ function scheduledRunsForWorker(ds: DaemonSession): Session['scheduledRuns'] {
   }));
 }
 
-function settleScheduledRunBinding(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
+function settleScheduledRunBinding(ds: DaemonSession, turnId: string, dispatchAttempt?: number,
+  beforeSettle?: () => boolean): void {
   const highWater = ds.turnDispatchAttemptHighWater;
   if (dispatchAttempt !== undefined && highWater?.turnId === turnId
     && dispatchAttempt < highWater.dispatchAttempt) return;
+  if (!ds.session.scheduledRunOutstanding?.[turnId] || beforeSettle?.() === false) return;
   if (!settleScheduledSessionRun(ds.session, turnId)) return;
   try { sessionStore.updateSession(ds.session); }
   catch (error) { logger.warn(`[${tag(ds)}] Failed to persist scheduled run binding settlement: ${String(error)}`); }
@@ -33411,7 +33416,9 @@ function setupWorkerHandlers(
         }
         try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
         catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }
-        settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt);
+        settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt,
+          msg.rejectedBeforeAdmission && ds.session.failedTurnRecovery?.scheduleReplay
+            ? () => observeUnwrittenScheduledReplayRejection(ds, msg.turnId, workerGeneration) : undefined);
         // A pre-admission rejection never ran: release the accepted-input guard
         // for the exact admission attempt it names. Without an attempt it can
         // only prove the un-attempted execution; a later re-accepted attempt
@@ -33542,7 +33549,9 @@ function setupWorkerHandlers(
           && ds.session.workerGeneration === workerGeneration) {
           try {
             decision = admitScheduledInput(ds.session, ds.larkAppId, msg.turnId, callbacks?.loadScheduledTaskForInput,
-              (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId));
+              (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId),
+              { loadAuthority: callbacks?.loadScheduledReplayAuthority,
+                canStart: () => callbacks?.canAdmitScheduledCapacityReplay?.(ds, msg.turnId) === true });
           }
           catch (error) { logger.warn(`[${t}] Scheduled input admission unavailable: ${String(error)}`); }
         }

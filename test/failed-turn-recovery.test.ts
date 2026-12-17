@@ -6,8 +6,9 @@ import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { nativeFinalPublicationContent, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
-import { __testOnly_setRecoveryOutcomeStore } from '../src/core/recovery-outcome.js';
-import { RecoveryOutcomeStore } from '../src/services/recovery-outcomes.js';
+import { __testOnly_setRecoveryOutcomeStore, observeUnwrittenScheduledReplayRejection, prepareRecoveryOutcome,
+  recoveryOutcomeStore } from '../src/core/recovery-outcome.js';
+import { RecoveryOutcomeStore, recoveryStage } from '../src/services/recovery-outcomes.js';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import { recoveryCardOutput } from './helpers/recovery-reply-card.js';
 import { noteReplyCardTurnStarted } from '../src/core/reply-card-turn-start.js';
@@ -15,7 +16,7 @@ import * as pool from '../src/core/worker-pool.js';
 import * as store from '../src/services/session-store.js';
 import * as permissions from '../src/im/lark/event-dispatcher.js';
 import * as manager from '../src/core/session-manager.js';
-import { recoverFailedTurn, parseFailedTurnRecoveryRequest, noteFailedTurnRecoveryInput,
+import { recoverFailedTurn, parseFailedTurnRecoveryRequest, noteFailedTurnRecoveryInput, canAdmitScheduledCapacityReplay,
   failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal } from '../src/core/failed-turn-recovery.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
@@ -137,21 +138,62 @@ describe('controlled failed-turn recovery', () => {
       expect(await recoverFailedTurn('old', retry)).toMatchObject({ ok: true, state: 'accepted' });
     });
 
-    it.each(['already_answered', 'delivery_unknown'] as const)(
-      'holds the original turn when delivery is %s after the runtime restarts', async state => {
-        const retry = recordUnbound('om_result');
-        const key = { larkAppId: 'cli_app', sessionId: 'old', turnId: retry.turnId };
-        const ledger = new TurnSendLedger(config.session.dataDir);
-        const path = ledger.recordPath(key);
-        mkdirSync(ledger.sessionDirectory(key.sessionId), { recursive: true });
-        const evidence = state === 'already_answered'
-          ? { final: { fingerprint: 'answer', messageId: 'om_delivered', deliveredAtMs: Date.now() } }
-          : { publication: { fingerprint: 'answer', providerUuid: 'unknown', startedAtMs: Date.now() } };
-        writeFileSync(path, JSON.stringify({ version: 1, ...key, ...evidence }), { mode: 0o600 });
-        try {
-          expect(await recoverFailedTurn('old', retry)).toEqual({ ok: false, error: state });
-          expect(pool.sendWorkerInput).not.toHaveBeenCalled();
-        } finally { rmSync(path, { force: true }); }
+    it.each([
+      ['already_answered', 'retry'], ['delivery_unknown', 'retry'],
+      ['already_answered', 'fresh'], ['delivery_unknown', 'fresh'],
+    ] as const)('holds the original turn when delivery is %s (%s)', async (state, mode) => {
+      const retry = recordUnbound('om_result');
+      if (mode === 'fresh') ds.session.lastFailedTurn.trustedCaller = caller;
+      const key = { larkAppId: 'cli_app', sessionId: 'old', turnId: retry.turnId };
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      const path = ledger.recordPath(key);
+      mkdirSync(ledger.sessionDirectory(key.sessionId), { recursive: true });
+      const evidence = state === 'already_answered'
+        ? { final: { fingerprint: 'answer', messageId: 'om_delivered', deliveredAtMs: Date.now() } }
+        : { publication: { fingerprint: 'answer', providerUuid: 'unknown', startedAtMs: Date.now() } };
+      writeFileSync(path, JSON.stringify({ version: 1, ...key, ...evidence }), { mode: 0o600 });
+      try {
+        expect(await recoverFailedTurn('old', { ...retry, mode })).toEqual({ ok: false, error: state });
+        expect(pool.sendWorkerInput).not.toHaveBeenCalled();
+        expect(pool.closeSessionForBackgroundCleanup).not.toHaveBeenCalled();
+      } finally { rmSync(path, { force: true }); }
+    });
+
+    it.each(['late delivery', 'original completion', 'worker rejection'] as const)(
+      'reconciles an accepted scheduled replay with %s before execution', async scenario => {
+        const originalTurnId = 'schedule:direct01:11111111-1234-1234-1234-123456789abc';
+        const turnId = 'schedule:direct01:22222222-1234-1234-1234-123456789abc';
+        recordUnbound(originalTurnId);
+        const failure = ds.session.lastFailedTurn;
+        const archive = recoveryOutcomeStore();
+        const result = prepareRecoveryOutcome(ds, failure, 'scheduler-replay', turnId);
+        archive.target(result.id, ds.session.sessionId);
+        archive.dispatch(result.id, 'accepted');
+        ds.session.failedTurnRecovery = { originalTurnId, turnId, scheduleReplay: true,
+          resultId: result.id, caller };
+        failure.recovery = { turnId, resultId: result.id, state: 'accepted', mode: 'retry',
+          sessionId: ds.session.sessionId, requestId: 'scheduler-replay' };
+        expect(canAdmitScheduledCapacityReplay(ds, turnId)).toBe(true);
+        if (scenario === 'late delivery') {
+          const ledger = new TurnSendLedger(config.session.dataDir);
+          const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: originalTurnId };
+          try {
+            await ledger.execute(key, 'final', 'original completed', async () => 'om_late_scheduled');
+            expect(canAdmitScheduledCapacityReplay(ds, turnId)).toBe(false);
+          } finally { rmSync(ledger.recordPath(key), { force: true }); }
+        } else if (scenario === 'original completion') {
+          recordFailedTurnTerminal(ds, { turnId: originalTurnId, status: 'completed' },
+            { workerGeneration: 1, caller, silent: false });
+          expect(canAdmitScheduledCapacityReplay(ds, turnId)).toBe(false);
+          expect(ds.session.lastFailedTurn.recovery.resultId).toBe(result.id);
+        } else {
+          observeUnwrittenScheduledReplayRejection(ds, turnId, 1);
+          const afterReload = new RecoveryOutcomeStore(outcomeRoot).read(result.id)!;
+          expect(afterReload).toMatchObject({ dispatch: 'accepted', execution: { status: 'cancelled' } });
+          expect(afterReload.startedAt).toBeUndefined();
+          expect(recoveryStage(afterReload)).toBe('cancelled');
+          expect(canAdmitScheduledCapacityReplay(ds, turnId)).toBe(false);
+        }
       });
 
     it.each([false, true])('ignores only the journal-bound capacity notice (business receipt=%s)', async business => {
