@@ -140,6 +140,22 @@ describe('Oncall workbench browser history', () => {
     }
   });
 
+  it('falls back to the common tab when a deep-linked Oncall tab is unavailable for an apiOnly bot', async () => {
+    const page = await newPage();
+    try {
+      // local_assistant is apiOnly in the fixture: the Oncall tab is not rendered for it.
+      await page.goto(`${origin}/#/bot-defaults?bot=local_assistant&tab=oncall`);
+      await expect.poll(() => new URL(page.url()).hash)
+        .toBe('#/bot-defaults?bot=local_assistant&tab=common');
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      await expect.poll(() => page.locator('#bd-panel-common .bd-tile').first().isVisible()).toBe(true);
+      // The unavailable Oncall panel must not exist at all for this bot.
+      expect(await page.locator('#bd-panel-oncall').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('keeps the selected bot in the current entry via replaceState without growing history', async () => {
     const page = await newPage();
     try {
