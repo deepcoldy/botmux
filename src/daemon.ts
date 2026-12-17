@@ -36191,6 +36191,9 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
+        // This inbound replaces the empty placeholder as the durable opening,
+        // so the display identity must follow the same new turn id as dispatch.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingStructuredOpeningTurnId = parsed.messageId;
         ds.pendingTrustedCaller = turnTrustedCaller;
         ds.pendingCodexAppText = parsed.content;
@@ -36303,6 +36306,9 @@ async function handleThreadReplyAdmittedInner(
       // letting either identity authorize the combined prompt.
       if (sameInitialCaller) {
         ds.pendingTurnId = parsed.messageId;
+        // The folded batch executes under the newest message id; keep the
+        // opening display identity aligned until beginNewTurn takes over.
+        ds.openingDisplayTurnId = parsed.messageId;
       } else {
         ds.pendingTurnId = undefined;
       }
@@ -36512,6 +36518,9 @@ async function handleThreadReplyAdmittedInner(
       pendingPrompt: promptContent,
       pendingPromptEnqueuedAt: now,
       pendingTurnId: parsed.messageId,
+      // A thread reply that auto-creates the session is itself the opening
+      // turn; the thread root differs, so record the reply id for display.
+      ...(scope === 'thread' ? { openingDisplayTurnId: parsed.messageId } : {}),
       pendingCodexAppText: parsed.content,
       pendingAcceptedInput: autoCreateAcceptedInput,
       pendingCodexAppApplicationContext: codexAppApplicationContext,

@@ -108,7 +108,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
     cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg:{},pinnedWorkingDir:'/test/base',autoWt:true,
-    promptContent:options.replaceOpening ? '' : 'new ticket',replyAnchorId:turnId,codexAppVisibleText:undefined,
+    promptContent:options.replaceOpening ? '' : 'new ticket',replyAnchorId:turnId,anchor:'root-message',codexAppVisibleText:undefined,
     codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
     parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     newTopicSender:{openId:'ou_real_sender'},computeCodexAppSteerable:()=>false,isKnownPeerBot:()=>false,
@@ -258,6 +258,9 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   if (options.fallback) assert.equal(ds.session.autoWorktreeFallbackDir, '/test/base');
   assert.equal(ds.worktreeCreating, false);
   assert.notEqual(ds.pendingRepoCommitInFlight, true);
+  // The display identity must track the effective opening turn through the
+  // empty-placeholder replacement and the thread auto-create bypass.
+  assert.equal(ds.openingDisplayTurnId, turnId, name + ': opening display turn follows the effective opening');
 }
 
 describe('new topic caller through auto worktree and Lark user gateway', () => {
@@ -297,6 +300,33 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});
   });
+
+  it('aligns openingDisplayTurnId when a same-caller fold rebinds the pending turn', () => {
+    // Execute the real `else if (ds.pendingTurnId)` fold block from daemon.ts.
+    const marker = daemon.indexOf('One deferred model prompt may fold several same-user messages together');
+    assert(marker > 0, 'fold comment exists');
+    const head = daemon.lastIndexOf('} else if (ds.pendingTurnId) {', marker);
+    const braceOpen = daemon.indexOf('{', head);
+    let depth = 0, blockEnd = -1;
+    for (let i = braceOpen; i < daemon.length; i++) {
+      if (daemon[i] === '{') depth++;
+      else if (daemon[i] === '}') { depth--; if (depth === 0) { blockEnd = i + 1; break; } }
+    }
+    assert(head > 0 && blockEnd > head, 'fold block extracted');
+    const block = daemon.slice(head, blockEnd).replace(/^}\s*else if \(ds\.pendingTurnId\)\s*\{/, 'if (ds.pendingTurnId) {');
+    const runFold = new Function('deps', 'with(deps){' + stripTypeScriptTypes(block, { mode: 'transform' }) + '}');
+
+    const sameCallerDs: any = { pendingTurnId: 'om_open', openingDisplayTurnId: 'om_open' };
+    runFold({ ds: sameCallerDs, parsed: { messageId: 'om_folded' }, sameInitialCaller: true });
+    assert.equal(sameCallerDs.pendingTurnId, 'om_folded');
+    assert.equal(sameCallerDs.openingDisplayTurnId, 'om_folded');
+
+    // A different caller revokes authority but must not erase the display id.
+    const otherCallerDs: any = { pendingTurnId: 'om_open', openingDisplayTurnId: 'om_open' };
+    runFold({ ds: otherCallerDs, parsed: { messageId: 'om_other' }, sameInitialCaller: false });
+    assert.equal(otherCallerDs.pendingTurnId, undefined);
+    assert.equal(otherCallerDs.openingDisplayTurnId, 'om_open');
+  });
 });
 
 // 行为断言（非文本断言）：这里执行的是从 src/daemon.ts 抽出的真实新话题 ds
@@ -312,7 +342,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
         replyTargets: { firstTurn: { senderOpenId:'ou_real_sender' } }},
       larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
       cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg,pinnedWorkingDir:'/test/base',autoWt:true,
-      promptContent:'new ticket',replyAnchorId:'firstTurn',codexAppVisibleText:undefined,
+      promptContent:'new ticket',replyAnchorId:'firstTurn',anchor:'firstTurn',codexAppVisibleText:undefined,
       codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
       parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
       newTopicSender:{openId:'ou_real_sender'},
