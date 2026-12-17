@@ -515,8 +515,12 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
     height: 100%;
     min-height: 0;
     display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
     overflow: hidden;
+  }
+
+  main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(> .bd-page-utilities) {
+    grid-template-rows: auto auto minmax(0, 1fr);
   }
 
   main:has(.page.bot-defaults-page) .bd-layout {
@@ -22555,44 +22559,6 @@ dialog select[multiple]:hover:not(:disabled) {
   box-shadow: var(--sh-sm);
 }
 
-.bd-page-bulk {
-  margin-bottom: 14px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-md);
-  background: var(--workspace-card-bg);
-}
-.bd-page-bulk > summary {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 42px;
-  padding: 8px 14px;
-  color: var(--fg);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  list-style: none;
-}
-.bd-page-bulk > summary::-webkit-details-marker { display: none; }
-.bd-page-bulk > summary > span { margin-left: auto; color: var(--muted); font-weight: 400; }
-.bd-page-bulk > summary::after {
-  width: 6px;
-  height: 6px;
-  border: solid currentColor;
-  border-width: 0 1.5px 1.5px 0;
-  content: "";
-  transform: rotate(45deg);
-}
-.bd-page-bulk[open] > summary::after { transform: rotate(225deg); }
-.bd-page-bulk > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: inherit; }
-.bd-page-bulk > .session-injection-fleet {
-  max-height: min(280px, 36dvh);
-  overflow-y: auto;
-  margin: 0;
-  padding: 0 14px 14px;
-  border: 0;
-}
-
 /* Keep only navigation sticky; the identity and summary must not cover the form. */
 .bot-defaults-page .bd-profile-chrome {
   position: sticky;
@@ -40181,10 +40147,3 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .session-injection-update > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
 .session-injection-result { margin-top: 12px; }
 .session-injection-result p { margin: 6px 0; }
-
-.session-injection-fleet { margin: 8px 0 16px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
-.session-injection-fleet-all { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.session-injection-fleet-bots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 16px; margin: 8px 0; max-height: 220px; overflow-y: auto; }
-.session-injection-fleet-bots label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
-.session-injection-fleet-mode { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-.session-injection-fleet > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }

@@ -54,14 +54,11 @@ describe('Bot configuration viewport', () => {
     const {page, errors} = await openPage(1280, 640);
     try {
       const initial = await page.evaluate(() => {
-        const bulk = document.querySelector<HTMLDetailsElement>('.bd-page-bulk')!;
         const detail = document.querySelector('.bd-detail')!.getBoundingClientRect();
         const firstField = document.querySelector('#bd-panel-common input:not([type=hidden]), #bd-panel-common button')!.getBoundingClientRect();
         const pageWidth = document.querySelector('.page.bot-defaults-page')!.getBoundingClientRect().width;
-        return {open: bulk.open, bulkHeight: bulk.getBoundingClientRect().height, detailHeight: detail.height, firstFieldTop: firstField.top, widthRatio: detail.width / pageWidth};
+        return {detailHeight: detail.height, firstFieldTop: firstField.top, widthRatio: detail.width / pageWidth};
       });
-      expect(initial.open).toBe(false);
-      expect(initial.bulkHeight).toBeLessThan(64);
       expect(initial.detailHeight).toBeGreaterThan(350);
       expect(initial.firstFieldTop).toBeLessThan(580);
       expect(initial.widthRatio).toBeGreaterThan(0.98);
@@ -73,24 +70,6 @@ describe('Bot configuration viewport', () => {
         return {atTop: Math.abs(chrome.top - pane.top) < 2, compact: chrome.height < 130, overviewGone: identity.bottom <= pane.top};
       })).toEqual({atTop: true, compact: true, overviewGone: true});
       expect(errors).toEqual([]);
-    } finally { await page.close(); }
-  });
-
-  it('keeps batch controls keyboard accessible and retains their selection while collapsed', async () => {
-    const {page, writes} = await openPage();
-    try {
-      const summary = page.locator('.bd-page-bulk > summary');
-      await summary.focus();
-      await page.keyboard.press('Enter');
-      const mode = page.locator('.session-injection-fleet-mode select');
-      await mode.selectOption('default');
-      await summary.click();
-      expect(await mode.isVisible()).toBe(false);
-      await summary.focus();
-      await page.keyboard.press('Enter');
-      expect(await mode.inputValue()).toBe('default');
-      expect(await mode.isVisible()).toBe(true);
-      expect(writes).toEqual([]);
     } finally { await page.close(); }
   });
 
