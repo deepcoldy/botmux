@@ -21,8 +21,7 @@ vi.mock('../src/dashboard/web/deferred-task.js', () => ({
 
 import { BotDefaultsCard, BotDefaultsPage, readBotDefaultsDeepLink, resetLastShownWecomBot } from '../src/dashboard/web/bot-defaults-page.js';
 import { WecomBotDefaultsCard } from '../src/dashboard/web/wecom-bot-defaults-card.js';
-import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';
-import { LoadingState } from '../src/dashboard/web/dashboard-components.js';
+import { DropdownMenu, LoadingState } from '../src/dashboard/web/dashboard-components.js';
 import { botDefaultsHref, findBotDefaultsSection } from '../src/dashboard/web/bot-defaults.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
 import { buildBotDefaultsSectionItems } from '../src/dashboard/web/command-palette-sources.js';
@@ -197,8 +196,18 @@ function detail(): string {
   return root.findByProps({ id: 'bd-list' }).findAllByType(LoadingState).length ? 'loading' : 'empty';
 }
 
-const selectedRows = () => renderer!.root.findAllByType(BotRosterRow).filter(row => row.props.selected).map(row => row.props.name);
-const rosterRow = (name: string) => renderer!.root.findAllByType(BotRosterRow).find(row => row.props.name === name)!;
+const botSelector = () => renderer!.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+const selectedNames = () => {
+  const selector = botSelector();
+  return selector.props.options.filter((option: { value: string }) => option.value === selector.props.value)
+    .map((option: { label: string }) => option.label);
+};
+function chooseBot(name: string): void {
+  const selector = botSelector();
+  const option = selector.props.options.find((option: { label: string }) => option.label === name);
+  expect(option).toBeDefined();
+  selector.props.onChange(option.value);
+}
 
 async function runFrames(): Promise<void> {
   const pending = frames.splice(0);
@@ -214,11 +223,11 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     await open(sectionLink(SECURITY_SECTION));
     await answerLark();
     expect(detail()).toBe('loading');
-    expect(selectedRows()).toEqual([]);
+    expect(selectedNames()).toEqual([]);
 
     await answerWecomList();
     expect(detail()).toBe('wecom:w1');
-    expect(selectedRows()).toEqual(['WeCom w1']);
+    expect(selectedNames()).toEqual(['WeCom w1']);
     expect(frames).toHaveLength(0);
 
     await answerConfig('w1');
@@ -228,7 +237,7 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     expect(toastSpy).not.toHaveBeenCalled();
     // 一次性：分类 / 区块参数清掉，provider 留着。
     expect(location.hash).toBe('#/bot-defaults?provider=wecom');
-    expect(selectedRows()).toEqual(['WeCom w1']);
+    expect(selectedNames()).toEqual(['WeCom w1']);
   });
 
   it('lands the same way when the WeCom roster arrives before the Feishu one', async () => {
@@ -262,7 +271,7 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     expect(scrolled.map(node => node.props.id)).toEqual([`bd-section-${SECURITY_SECTION}`]);
 
     // 切到飞书机器人之后再从 ⌘K 选企业微信条目：当前没有选中的企业微信机器人，选第一个。
-    await act(async () => rosterRow(LARK_BOT.botName).props.onSelect());
+    await act(async () => chooseBot(LARK_BOT.botName));
     expect(detail()).toBe('lark');
     await close();
     server = new Server();
@@ -278,7 +287,7 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     expect(detail()).toBe('loading');
     await answerWecomList();
     expect(detail()).toBe('wecom:w1');
-    expect(selectedRows()).toEqual(['WeCom w1']);
+    expect(selectedNames()).toEqual(['WeCom w1']);
   });
 
   it.each([
@@ -303,7 +312,7 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     await open(sectionLink(SECURITY_SECTION));
     await answerLark();
     await answerWecomList();
-    await act(async () => rosterRow(rowName).props.onSelect());
+    await act(async () => chooseBot(rowName));
     await answerConfig('w1');
     await answerConfig('w2');
     expect(frames).toHaveLength(0);
@@ -314,23 +323,22 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
   it('stays on the Feishu bot the user picked while the WeCom roster was still loading', async () => {
     await open(sectionLink(SECURITY_SECTION));
     await answerLark();
-    await act(async () => rosterRow(LARK_BOT.botName).props.onSelect());
+    await act(async () => chooseBot(LARK_BOT.botName));
     expect(detail()).toBe('lark');
     await answerWecomList();
     await answerConfig('w1');
     expect(detail()).toBe('lark');
-    expect(selectedRows()).toEqual([LARK_BOT.botName]);
+    expect(selectedNames()).toEqual([LARK_BOT.botName]);
     expect(frames).toHaveLength(0);
     expect(toastSpy).not.toHaveBeenCalled();
   });
 
-  it('gives up the link when a roster search hides the bot it was waiting for', async () => {
+  it('gives up the link when the selector switches away from the bot it was waiting for', async () => {
     await answerLark();
     await open(sectionLink(SECURITY_SECTION));
     await answerWecomList();
-    // 只留下第二个企业微信机器人：配置页自动选中它，但这条链接等的是第一个。
-    const search = renderer!.root.findByProps({ name: 'q' });
-    await act(async () => search.props.onChange({ currentTarget: { value: 'w2' } }));
+    // 用户明确选择第二个机器人后，不再消费仍等待第一个机器人的链接。
+    await act(async () => botSelector().props.onChange('wecom:w2'));
     await settle();
     expect(detail()).toBe('wecom:w2');
     await answerConfig('w2');
@@ -355,7 +363,7 @@ describe('Bot config page opened by a provider=wecom link in a mixed deployment'
     await answerLark();
     await resolve(server.wecomList, ok({ connections: [] }));
     expect(detail()).toBe('lark');
-    expect(selectedRows()).toEqual([LARK_BOT.botName]);
+    expect(selectedNames()).toEqual([LARK_BOT.botName]);
   });
 });
 

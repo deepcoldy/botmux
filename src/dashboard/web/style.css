@@ -22499,7 +22499,35 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .bot-defaults-page .bd-layout {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bot-defaults-page .bd-heading-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  min-width: 0;
+}
+.bot-defaults-page .bd-bot-selector {
+  --dropdown-align: start;
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+.bd-bot-selector .sect-sort-trigger { width: 100%; min-height: 38px; }
+.bd-bot-selector .sect-sort-value { flex: 1; min-width: 0; max-width: none; }
+.bd-bot-choice { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bd-bot-choice .orb-avatar { width: 24px; height: 24px; flex: none; }
+.bd-bot-choice strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-bot-choice small { flex: none; margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.sect-sort-pop[data-menu~="bd-bot-selector"] {
+  width: min(420px, calc(100vw - 24px));
+  min-width: min(280px, calc(100vw - 24px));
+}
+@media (max-width: 600px) {
+  .bot-defaults-page .bd-heading-title { width: 100%; }
+  .bot-defaults-page .bd-bot-selector { flex: 1 1 200px; width: auto; }
 }
 
 .bot-defaults-page .bd-detail {

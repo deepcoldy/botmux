@@ -57,12 +57,14 @@ describe('Bot configuration viewport', () => {
         const bulk = document.querySelector<HTMLDetailsElement>('.bd-page-bulk')!;
         const detail = document.querySelector('.bd-detail')!.getBoundingClientRect();
         const firstField = document.querySelector('#bd-panel-common input:not([type=hidden]), #bd-panel-common button')!.getBoundingClientRect();
-        return {open: bulk.open, bulkHeight: bulk.getBoundingClientRect().height, detailHeight: detail.height, firstFieldTop: firstField.top};
+        const pageWidth = document.querySelector('.page.bot-defaults-page')!.getBoundingClientRect().width;
+        return {open: bulk.open, bulkHeight: bulk.getBoundingClientRect().height, detailHeight: detail.height, firstFieldTop: firstField.top, widthRatio: detail.width / pageWidth};
       });
       expect(initial.open).toBe(false);
       expect(initial.bulkHeight).toBeLessThan(64);
       expect(initial.detailHeight).toBeGreaterThan(350);
       expect(initial.firstFieldTop).toBeLessThan(580);
+      expect(initial.widthRatio).toBeGreaterThan(0.98);
       await page.locator('.bd-detail').evaluate(element => element.scrollTop = 500);
       await expect.poll(() => page.evaluate(() => {
         const pane = document.querySelector('.bd-detail')!.getBoundingClientRect();
@@ -139,6 +141,43 @@ describe('Bot configuration viewport', () => {
         return Math.abs(chrome.top - pane.top) < 2 && chrome.height < 130 && identity.bottom <= pane.top;
       })).toBe(true);
       expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('searches bots by ID without losing a draft and switches only after a choice', async () => {
+    const {page, writes} = await openPage();
+    try {
+      const nameFits = await page.locator('.bd-bot-choice strong').evaluate(element => element.clientWidth >= element.scrollWidth);
+      expect(nameFits).toBe(true);
+      const role = page.locator('[data-input="teamRole"]');
+      await expect.poll(() => role.isEnabled()).toBe(true);
+      await role.fill('Draft kept while choosing a bot');
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.locator('input[type=search]').fill('cli_project');
+      expect(await page.locator('[data-bot-name]').textContent()).toBe('个人助理');
+      expect(await role.inputValue()).toBe('Draft kept while choosing a bot');
+      await popup.locator('.sect-sort-item').filter({hasText: '项目助理'}).click();
+      await expect.poll(() => page.locator('[data-bot-name]').textContent()).toBe('项目助理');
+      expect(await popup.isVisible()).toBe(false);
+      expect(writes).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('supports a keyboard choice on mobile without a clipped dropdown', async () => {
+    const {page} = await openPage(390, 844);
+    try {
+      const trigger = page.locator('#bd-bot-selector .sect-sort-trigger');
+      await trigger.focus();
+      await trigger.press('Enter');
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      const search = popup.locator('input[type=search]');
+      await search.fill('项目');
+      const box = await popup.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+      await search.press('Enter');
+      await expect.poll(() => page.locator('[data-bot-name]').textContent()).toBe('项目助理');
     } finally { await page.close(); }
   });
 });
