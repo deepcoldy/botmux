@@ -349,18 +349,40 @@ function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeeti
   if (!isPlainRecord(raw.members)) {
     throw new Error('vc meeting delivery state is malformed: members must be an object');
   }
-  for (const [memberId, member] of Object.entries(raw.members)) {
+  for (const [memberKey, member] of Object.entries(raw.members)) {
     if (!isPlainRecord(member)) {
-      throw new Error(`vc meeting delivery state is malformed: member ${memberId}`);
+      throw new Error(`vc meeting delivery state is malformed: member ${memberKey}`);
     }
     if (member.projections !== undefined && !isPlainRecord(member.projections)) {
-      throw new Error(`vc meeting delivery state is malformed: projections for ${memberId}`);
+      throw new Error(`vc meeting delivery state is malformed: projections for ${memberKey}`);
     }
-    if (isPlainRecord(member.projections)) {
-      for (const [epoch, projection] of Object.entries(member.projections)) {
-        if (!isPlainRecord(projection)) {
-          throw new Error(`vc meeting delivery state is malformed: projection ${memberId}/${epoch}`);
-        }
+    if (!isPlainRecord(member.projections)) continue;
+    for (const [epochKey, projection] of Object.entries(member.projections)) {
+      if (!isPlainRecord(projection)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey}`);
+      }
+      // The existence classification filters by memberId and sorts by epoch; a
+      // record missing these identity fields is silently dropped/ignored, which
+      // would turn a live projection into "no projection". Require the fields
+      // and canonical key/identity consistency so such a record fails closed.
+      if (typeof projection.memberId !== 'string' || projection.memberId.length === 0) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing memberId`);
+      }
+      if (projection.memberId !== memberKey) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} memberId mismatch`);
+      }
+      if (typeof projection.memberEpoch !== 'number' || !Number.isFinite(projection.memberEpoch)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing memberEpoch`);
+      }
+      if (String(projection.memberEpoch) !== epochKey) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} epoch key mismatch`);
+      }
+      if (typeof projection.membershipGeneration !== 'number'
+        || !Number.isFinite(projection.membershipGeneration)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing membershipGeneration`);
+      }
+      if (projection.status !== 'active' && projection.status !== 'paused' && projection.status !== 'removed') {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} invalid status`);
       }
     }
   }

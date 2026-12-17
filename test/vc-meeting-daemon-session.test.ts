@@ -4944,6 +4944,15 @@ describe('VC meeting daemon session lifecycle', () => {
       profileId: 'orphan_bad_schema_receiver',
       corrupt: JSON.stringify({ schemaVersion: 1, members: [] }),
     },
+    {
+      label: 'projection lacks identity fields',
+      meetingNo: '242424279',
+      profileId: 'orphan_empty_projection',
+      corrupt: JSON.stringify({
+        schemaVersion: 1,
+        members: { orphan_empty_projection: { projections: { '1': {} } } },
+      }),
+    },
   ])('fails closed when the receiver store is $label during late-disabled settlement', async ({ meetingNo, profileId, corrupt }) => {
     const meetingId = `m_joined_${meetingNo}`;
     registerConsumerAgentBot(AGENT_APP_ID, { name: `Orphan Corrupt Receiver ${meetingNo}` });
