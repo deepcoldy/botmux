@@ -362,6 +362,13 @@ export interface RunCleanupOptions {
   scopes?: readonly UnreadScope[];
   now?: () => number;
   warnings?: string[];
+  /**
+   * Abort signal for the overall deadline. Once aborted the state machine stops
+   * starting new scopes/rounds and skips waits; the driver independently checks
+   * the same signal before every UI click so a detached work loop cannot act on
+   * the shared account after the high-level entry has returned.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -375,6 +382,7 @@ export async function runUnreadCleanup(
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS;
   const scopes = options.scopes ?? UNREAD_SCOPES;
   const warnings = options.warnings ?? [];
+  const aborted = () => options.signal?.aborted === true;
   const before = await driver.snapshot().catch((error: unknown) => {
     warnings.push(`before snapshot failed: ${(error as Error).message.split('\n')[0]}`);
     return EMPTY_SNAPSHOT;
@@ -384,8 +392,10 @@ export async function runUnreadCleanup(
   let previousTotal = before.total;
 
   for (let round = 1; round <= maxRounds; round += 1) {
+    if (aborted()) break;
     rounds = round;
     for (const scope of scopes) {
+      if (aborted()) break;
       try {
         const result = await driver.dismissScope(scope);
         scopeResults.push(result);
@@ -395,8 +405,9 @@ export async function runUnreadCleanup(
         warnings.push(`${scope.id}: dismiss threw: ${reason}`);
         scopeResults.push({ scope: scope.id, dismissed: false, reason });
       }
-      await driver.settle(600).catch(() => {});
+      if (!aborted()) await driver.settle(600).catch(() => {});
     }
+    if (aborted()) break;
     await driver.settle(1_200).catch(() => {});
     const snapshot = await driver.snapshot().catch((error: unknown) => {
       warnings.push(`round ${round} snapshot failed: ${(error as Error).message.split('\n')[0]}`);
@@ -406,7 +417,7 @@ export async function runUnreadCleanup(
     // If the backlog did not shrink at all this round, another identical pass
     // cannot help; pagination/load-more is the only remaining lever.
     if (snapshot.total >= previousTotal) {
-      const loadedMore = await driver.loadMoreIfNeeded().catch(() => false);
+      const loadedMore = aborted() ? false : await driver.loadMoreIfNeeded().catch(() => false);
       if (!loadedMore) break;
     }
     previousTotal = snapshot.total;
@@ -482,18 +493,27 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
   constructor(
     private readonly page: Page,
     private readonly actionTimeoutMs: number = DEFAULT_ACTION_TIMEOUT_MS,
+    private readonly signal?: AbortSignal,
   ) {}
+
+  private aborted(): boolean {
+    return this.signal?.aborted === true;
+  }
 
   async snapshot(): Promise<UnreadBadgeSnapshot> {
     return this.page.evaluate(collectUnreadBadgesInPage).catch(() => EMPTY_SNAPSHOT);
   }
 
   async dismissScope(scope: UnreadScope): Promise<ScopeDismissResult> {
+    if (this.aborted()) {
+      return { scope: scope.id, dismissed: false, reason: 'aborted before scope' };
+    }
     // Try the unread filter first (most specific), then the scope tab itself.
     const targetLabelSets = [scope.unreadLabels, scope.labels];
     let target: LabelCandidate | null = null;
     let targetLabel = '';
     for (const labels of targetLabelSets) {
+      if (this.aborted()) break;
       const candidate = await this.findCandidate(labels, scope.excludeSubstrings);
       if (candidate) {
         target = candidate;
@@ -503,6 +523,9 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     }
     if (!target) {
       return { scope: scope.id, dismissed: false, reason: `no ${scope.id} unread/filter target found` };
+    }
+    if (this.aborted()) {
+      return { scope: scope.id, dismissed: false, reason: 'aborted before right-click' };
     }
 
     // Right-click opens Feishu's context menu.
@@ -519,12 +542,15 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     let menuText: string[] = [];
     let dismissLabel: string | null = null;
     const menuDeadline = Date.now() + Math.max(this.actionTimeoutMs, 6_000);
-    while (Date.now() < menuDeadline) {
+    while (!this.aborted() && Date.now() < menuDeadline) {
       menuCandidates = await this.collectMenuCandidates();
       menuText = menuCandidates.map((c) => c.text);
       dismissLabel = pickDismissLabel(menuText);
       if (dismissLabel) break;
       await this.page.waitForTimeout(400);
+    }
+    if (this.aborted()) {
+      return { scope: scope.id, dismissed: false, reason: 'aborted while waiting for context menu' };
     }
     if (!dismissLabel) {
       await this.page.keyboard.press('Escape').catch(() => {});
@@ -539,6 +565,9 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     if (!menuItem) {
       await this.page.keyboard.press('Escape').catch(() => {});
       return { scope: scope.id, dismissed: false, reason: `dismiss label "${dismissLabel}" vanished from menu` };
+    }
+    if (this.aborted()) {
+      return { scope: scope.id, dismissed: false, reason: 'aborted before menu click' };
     }
     // Click the resolved menu item at its center (viewport coordinates), the
     // same coordinate path used for the right-click target.
@@ -555,6 +584,7 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
   }
 
   async confirmDialog(): Promise<boolean> {
+    if (this.aborted()) return false;
     // The confirmation modal can appear a beat after the menu click. Only
     // buttons INSIDE a visible dialog are considered; with no dialog the
     // candidate list is empty and we click nothing. The wait is capped by both
@@ -563,15 +593,16 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     let dialogCandidates: LabelCandidate[] = [];
     const confirmTimeoutMs = Math.min(5_000, Math.max(1_000, this.actionTimeoutMs));
     const deadline = Date.now() + confirmTimeoutMs;
-    while (Date.now() < deadline) {
+    while (!this.aborted() && Date.now() < deadline) {
       dialogCandidates = await this.collectDialogButtonCandidates();
       label = pickConfirmLabel(dialogCandidates.map((c) => c.text));
       if (label) break;
       await this.page.waitForTimeout(300);
     }
-    if (!label) return false;
+    if (this.aborted() || !label) return false;
     const button = findCandidateForLabel(dialogCandidates, label);
     if (!button) return false;
+    if (this.aborted()) return false;
     let clicked = false;
     try {
       await this.page.mouse.click(
@@ -591,10 +622,12 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
   }
 
   async loadMoreIfNeeded(): Promise<boolean> {
+    if (this.aborted()) return false;
     // The dismiss action is account-wide, so pagination normally needs no
     // paging; still scroll the unread list once if a "more" control exists.
     const more = this.page.getByText(/加载更多|查看更多|Load more|Show more/i).first();
     if (await more.isVisible({ timeout: 1_000 }).catch(() => false)) {
+      if (this.aborted()) return false;
       await more.click({ timeout: this.actionTimeoutMs }).catch(() => {});
       await this.page.waitForTimeout(800);
       return true;
@@ -727,6 +760,10 @@ export async function cleanupFeishuUnreads(
   let browser: Browser | undefined;
   let page: Page | undefined;
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
+  // Abort signal shared by the state machine and driver so the detached `work`
+  // loop stops issuing UI clicks the moment the overall deadline fires, even if
+  // the outer close fails or is slow.
+  const abortController = new AbortController();
   // Set when the overall deadline fires. The background `work` checks this
   // after every setup await so a launch that resolves AFTER the timeout stops
   // before any UI operation and its late browser is reaped by its own finally.
@@ -738,6 +775,7 @@ export async function cleanupFeishuUnreads(
   const deadline = new Promise<never>((_, reject) => {
     overallTimer = setTimeout(() => {
       expired = true;
+      abortController.abort();
       reject(timeoutError());
     }, timeoutMs);
   });
@@ -777,8 +815,8 @@ export async function cleanupFeishuUnreads(
       ).catch(() => warnings.push('messenger shell did not become ready within 30s'));
       if (expired) throw timeoutError();
 
-      const driver = new PlaywrightUnreadDriver(page);
-      const result = await runUnreadCleanup(driver, { warnings });
+      const driver = new PlaywrightUnreadDriver(page, DEFAULT_ACTION_TIMEOUT_MS, abortController.signal);
+      const result = await runUnreadCleanup(driver, { warnings, signal: abortController.signal });
       return {
         ran: true as const,
         ...result,

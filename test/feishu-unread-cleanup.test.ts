@@ -255,6 +255,31 @@ describe('runUnreadCleanup state machine', () => {
     const result = await runUnreadCleanup(driver, { warnings: [] });
     expect(result.before.total).toBe(0);
   });
+
+  it('stops starting later scopes once the abort signal fires mid-run', async () => {
+    const ac = new AbortController();
+    const driver = fakeDriver({
+      before: 9,
+      afterByRound: [9],
+      dismiss: async (scopeId) => {
+        if (scopeId === 'messages') ac.abort();
+        return { scope: scopeId as 'messages', dismissed: true };
+      },
+    });
+    const result = await runUnreadCleanup(driver, { signal: ac.signal });
+    // Only the first scope ran; topics must not be started after abort.
+    expect(driver.dismissScope).toHaveBeenCalledTimes(1);
+    expect(result.rounds).toBe(1);
+    expect(result.scopes).toHaveLength(1);
+  });
+
+  it('does not call load-more after abort', async () => {
+    const ac = new AbortController();
+    const driver = fakeDriver({ before: 9, afterByRound: [9], loadMore: async () => true });
+    ac.abort();
+    await runUnreadCleanup(driver, { signal: ac.signal });
+    expect(driver.loadMoreIfNeeded).not.toHaveBeenCalled();
+  });
 });
 
 describe('runFeishuUnreadCleanup fail-soft entry', () => {
@@ -431,6 +456,62 @@ describe('runFeishuUnreadCleanup fail-soft entry', () => {
     expect(events).not.toContain('new-context');
     expect(events).not.toContain('new-page');
   });
+
+  it('does not click a later scope after a cleanup-loop timeout even when closes fail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'unread-cleanup-abort-'));
+    const statePath = join(dir, 'storageState.json');
+    writeFileSync(statePath, '{}');
+    const clickLog: Array<{ kind: string; at: number }> = [];
+    const t0 = Date.now();
+    const realSleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 15)));
+    const fakePage: any = {
+      setDefaultTimeout: () => {},
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      goto: async () => {},
+      waitForFunction: async () => {},
+      waitForTimeout: realSleep,
+      keyboard: { press: async () => {} },
+      evaluate: async (fn: any) => {
+        const source = String(fn?.toString?.() ?? '');
+        if (source.includes('unreadControlVisible')) {
+          return { badges: [], total: 0, unreadControlVisible: false };
+        }
+        if (source.includes('collectDialogButtonCandidatesInPage') || source.includes('[role="dialog"]')) {
+          return [{ text: '确定', left: 800, top: 500, width: 80, height: 32 }];
+        }
+        if (source.includes('collectMenuCandidatesInPage') || source.includes('[role="menu"]')) {
+          return [{ text: '清除未读', left: 100, top: 100, width: 120, height: 28 }];
+        }
+        return [{ text: 'Unread', left: 120, top: 120, width: 80, height: 30, exact: true, matchOrder: 1 }];
+      },
+      mouse: {
+        click: async (_x: number, _y: number, opts?: { button?: string }) => {
+          clickLog.push({ kind: opts?.button === 'right' ? 'right-click' : 'click', at: Date.now() - t0 });
+        },
+      },
+      // Closes fail, so the deadline cannot rely on resource teardown to stop work.
+      close: async () => { throw new Error('page close failed'); },
+    };
+    const fakeContext: any = { newPage: async () => fakePage };
+    const fakeBrowser: any = {
+      newContext: async () => fakeContext,
+      close: async () => { throw new Error('browser close failed'); },
+    };
+    const report = await runFeishuUnreadCleanup({
+      messengerUrl: 'https://tenant.feishu.cn/next/messenger',
+      storageStatePath: statePath,
+      timeoutMs: 30,
+      closeTimeoutMs: 20,
+      launch: (async () => fakeBrowser) as any,
+    });
+    expect(report.ran).toBe(false);
+    // Give any un-cancelled detached work room to start the next scope.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const rightClicks = clickLog.filter((c) => c.kind === 'right-click');
+    // Only the first (messages) scope may have been right-clicked; the abort
+    // signal must prevent the topics scope from being touched after return.
+    expect(rightClicks).toHaveLength(1);
+  }, 15_000);
 });
 
 describe('cleanup container scoping and target column', () => {
@@ -669,5 +750,45 @@ describe('PlaywrightUnreadDriver scope selection wiring', () => {
     const driver = new PlaywrightUnreadDriver(page, 1_000);
     await expect(driver.confirmDialog()).resolves.toBe(true);
     expect(clicked).toBe(true);
+  });
+
+  it('performs no clicks when the signal is already aborted', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const click = vi.fn(async () => {});
+    const page: any = { mouse: { click }, evaluate: vi.fn() };
+    const driver = new PlaywrightUnreadDriver(page, 1_000, ac.signal);
+    const result = await driver.dismissScope(UNREAD_SCOPES[0]);
+    expect(result.dismissed).toBe(false);
+    expect(result.reason).toMatch(/aborted/);
+    expect(click).not.toHaveBeenCalled();
+    expect(page.evaluate).not.toHaveBeenCalled();
+  });
+
+  it('stops before the menu click when aborted after the right-click', async () => {
+    const ac = new AbortController();
+    const click = vi.fn(async (..._args: any[]) => {
+      // Abort once the right-click has happened, before the menu item click.
+      ac.abort();
+    });
+    const page: any = {
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      waitForTimeout: async () => {},
+      keyboard: { press: vi.fn() },
+      evaluate: vi.fn(async (fn: any) => {
+        const source = String(fn?.toString?.() ?? '');
+        if (source.includes('collectMenuCandidatesInPage') || source.includes('[role="menu"]')) {
+          return [{ text: '清除未读', left: 100, top: 100, width: 120, height: 28 }];
+        }
+        return [{ text: 'Unread', left: 120, top: 120, width: 80, height: 30, exact: true, matchOrder: 1 }];
+      }),
+      mouse: { click },
+    };
+    const driver = new PlaywrightUnreadDriver(page, 1_000, ac.signal);
+    const result = await driver.dismissScope(UNREAD_SCOPES[0]);
+    expect(result.dismissed).toBe(false);
+    // Only the right-click (button 'right') ran; the menu-item click did not.
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(click.mock.calls[0]?.[2]?.button).toBe('right');
   });
 });
