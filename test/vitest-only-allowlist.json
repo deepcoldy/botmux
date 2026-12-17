@@ -84,6 +84,7 @@
   "test/dashboard-route-lifecycle.test.ts",
   "test/dashboard-session-group-tag-repair.test.ts",
   "test/dashboard-sessions-page-wiring.test.ts",
+  "test/dashboard-settings-oauth-repair.test.ts",
   "test/decision-board-delivery.test.ts",
   "test/deferred-suspend.test.ts",
   "test/delegated-grant.test.ts",

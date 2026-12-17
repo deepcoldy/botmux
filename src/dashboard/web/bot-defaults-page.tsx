@@ -305,6 +305,13 @@ import {
   type ReplyTagMode,
 } from './reply-style-form.js';
 import { scratchCapabilityNote } from './scratch-capability-note.js';
+import { FeishuLoginModal } from './feishu-login-modal.js';
+import {
+  callRepairRedirects,
+  repairFullySucceeded,
+  repairStatusText,
+  type RedirectRepairItem,
+} from './open-platform-redirect-repair-ui.js';
 
 /** 会话群标签名的输入上限，与服务端 `MAX_SESSION_TAG_NAME_CODEPOINTS`
  *  （services/feed-group-tagger.ts）保持一致。这里不 import 那个常量：该模块会连带
@@ -4873,122 +4880,6 @@ export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
         />
       ) : null}
     </div>
-  );
-}
-
-function FeishuLoginModal(props: { onClose(): void; onSuccess(): void }) {
-  const tr = useT();
-  const { onClose, onSuccess } = props;
-  const timerRef = useRef<number | null>(null);
-  const successTimerRef = useRef<number | null>(null);
-  const [hint, setHint] = useState(tr('feishuLogin.starting'));
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const [retry, setRetry] = useState(false);
-
-  const stopTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const renderLogin = useCallback((login: any): 'active' | 'done' => {
-    if (!login) return 'active';
-    if (login.status === 'awaiting_scan' && login.qrDataUrl) {
-      setQrDataUrl(login.qrDataUrl);
-      setHint(login.message || tr('feishuLogin.scanHint'));
-      setRetry(false);
-      return 'active';
-    }
-    if (login.status === 'starting') {
-      setHint(login.message || tr('feishuLogin.starting'));
-      setQrDataUrl(null);
-      setRetry(false);
-      return 'active';
-    }
-    if (login.status === 'success') {
-      stopTimer();
-      setQrDataUrl(null);
-      setRetry(false);
-      setHint(tr('feishuLogin.success'));
-      successTimerRef.current = window.setTimeout(() => onSuccess(), 900);
-      return 'done';
-    }
-    stopTimer();
-    setQrDataUrl(null);
-    setHint(tr('feishuLogin.failed', { reason: login.message || login.reason || '' }));
-    setRetry(true);
-    return 'done';
-  }, [onSuccess, stopTimer, tr]);
-
-  const poll = useCallback(async () => {
-    try {
-      const r = await fetch('/api/feishu-login/status');
-      const body = await r.json().catch(() => ({}));
-      renderLogin(body.login);
-    } catch {
-      // transient; keep polling
-    }
-  }, [renderLogin]);
-
-  const begin = useCallback(async () => {
-    stopTimer();
-    setHint(tr('feishuLogin.starting'));
-    setQrDataUrl(null);
-    setRetry(false);
-    let phase: 'active' | 'done' = 'active';
-    try {
-      const r = await fetch('/api/feishu-login/start', { method: 'POST' });
-      const body = await r.json().catch(() => ({}));
-      phase = renderLogin(body.login);
-    } catch (e: any) {
-      setHint(tr('feishuLogin.failed', { reason: caughtErrorText(e) }));
-      setRetry(true);
-      return;
-    }
-    if (phase === 'active' && timerRef.current === null) {
-      timerRef.current = window.setInterval(() => void poll(), 1500);
-    }
-  }, [poll, renderLogin, stopTimer, tr]);
-
-  useEffect(() => {
-    void begin();
-    return () => {
-      stopTimer();
-      if (successTimerRef.current !== null) window.clearTimeout(successTimerRef.current);
-    };
-  }, [begin, stopTimer]);
-
-  if (typeof document === 'undefined') return null;
-
-  // Portal 到 body:此弹层内联渲染在头像组件(位于 .page 页面容器)的 DOM 里。
-  // 祖先 .page 有 `animation: dashboard-page-enter … both`,其关键帧动画 transform
-  // (translateY→none);fill-mode:both 下动画结束后持续「填充」,浏览器把 .page 的
-  // computed transform 算成 identity matrix(而非关键字 none)——「非 none 的 transform」
-  // 会为后代 position:fixed 建立包含块,于是弹层不再相对视口、被约束进 .page 的几何
-  // 范围,顶到视口下方,用户得滚动才看得到二维码(与主题无关,light/dark 均复现;
-  // 注意不是 .app-shell 的 overflow:hidden——overflow 不建立 fixed 包含块)。挂到
-  // body 顶层后逃出任何祖先包含块,与 auth-expired-overlay 一致,稳定居中。
-  return createPortal(
-    <div
-      className="feishu-login-overlay"
-      onClick={event => {
-        if (event.currentTarget === event.target) onClose();
-      }}
-    >
-      <div className="feishu-login-modal" role="dialog" aria-modal="true">
-        <button type="button" className="feishu-login-close" data-close aria-label={tr('feishuLogin.close')} onClick={onClose}>x</button>
-        <h3 className="feishu-login-title">{tr('feishuLogin.title')}</h3>
-        <p className="feishu-login-hint" data-hint>{hint}</p>
-        <div className="feishu-login-qr" data-qr>
-          {qrDataUrl ? <img className="qr-image" src={qrDataUrl} alt={tr('feishuLogin.qrAlt')} /> : null}
-        </div>
-        <div className="feishu-login-actions">
-          <button type="button" className="primary" data-retry hidden={!retry} onClick={() => void begin()}>{tr('feishuLogin.retry')}</button>
-        </div>
-      </div>
-    </div>,
-    document.body,
   );
 }
 
@@ -14652,81 +14543,6 @@ function normalizeP2pMode(value: unknown): 'thread' | 'chat' | 'group' {
   return value === 'thread' ? 'thread' : value === 'group' ? 'group' : 'chat';
 }
 
-/** `POST /api/open-platform/repair-redirects` 的单个 bot 结果（服务端契约见
- *  `src/setup/open-platform-redirect-repair.ts` 的 `RedirectRepairItem`）。 */
-type RedirectRepairItem = {
-  appId: string;
-  /** `partial` = 写成功了但 wanted 没写全（典型：最小集兜底），**不算成功**。 */
-  status: 'fixed' | 'unchanged' | 'partial' | 'not_owned' | 'failed';
-  message?: string;
-  redirectUrls?: string[];
-  missingRedirectUrls?: string[];
-};
-
-type RedirectRepairOutcome =
-  | { kind: 'ok'; items: RedirectRepairItem[] }
-  /** 缺登录态（HTTP 200 + errorCode=feishu_login_required）——扫码后重试即可。 */
-  | { kind: 'login_required' }
-  /** 已有一批在跑（409）/ console 报错（502）/ 网络失败 / 超时。 */
-  | { kind: 'error'; message: string };
-
-/** 静默修复的等待上限。授权按钮点下去后用户在等，不能被一次挂住的 console 请求
- *  拖到没有反馈——超时就当「没修成」，照常打开授权页（见 startAuth 的注释）。 */
-const REDIRECT_REPAIR_TIMEOUT_MS = 15_000;
-
-/** 老浏览器 / 非浏览器宿主（react-test-renderer 跑在 node 里）没有
- *  `AbortSignal.timeout` 时退化成「不设超时」，而不是抛异常挡住调用方。 */
-function redirectRepairSignal(): AbortSignal | undefined {
-  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-    ? AbortSignal.timeout(REDIRECT_REPAIR_TIMEOUT_MS)
-    : undefined;
-}
-
-/** 调一次批量修复。`appIds` 省略 = 全量（补齐其它 bot）。
- *  这里刻意不复用 `sendJson`：它没有超时，而这条链路要打开放平台 console。 */
-async function callRepairRedirects(appIds?: string[]): Promise<RedirectRepairOutcome> {
-  try {
-    const r = await fetch('/api/open-platform/repair-redirects', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(appIds ? { appIds } : {}),
-      signal: redirectRepairSignal(),
-    });
-    const body = await r.json().catch(() => ({} as any));
-    if (r.ok && body?.ok === true) {
-      return { kind: 'ok', items: Array.isArray(body.results) ? body.results as RedirectRepairItem[] : [] };
-    }
-    if (body?.errorCode === 'feishu_login_required') return { kind: 'login_required' };
-    return { kind: 'error', message: String(body?.message || body?.error || `HTTP ${r.status}`) };
-  } catch (e: any) {
-    return { kind: 'error', message: caughtErrorText(e) };
-  }
-}
-
-/** 整批都落到 fixed/unchanged 才算「回调地址已就绪」，否则要给用户一条提示。
- *  `partial` 刻意不在成功集合里：想要的回调地址没写全，authorize 照样可能 20029。 */
-function repairFullySucceeded(outcome: RedirectRepairOutcome): boolean {
-  return outcome.kind === 'ok'
-    && outcome.items.length > 0
-    && outcome.items.every(item => item.status === 'fixed' || item.status === 'unchanged');
-}
-
-/** per-bot 结果文案。成功态（fixed/unchanged）用本地化标签即可——服务端消息是中文的，
- *  en 下别直接抛出去；其余状态**必须**把服务端 message 带出来：partial 的「缺了哪几条」
- *  和 failed 的真实原因都只在那句话里，吞掉它用户就只看到一个没有下一步的状态词。 */
-function repairStatusText(tr: ReturnType<typeof useT>, item: RedirectRepairItem): string {
-  if (item.status === 'fixed') return tr('botDefaults.sgTagRepairStatusFixed');
-  if (item.status === 'unchanged') return tr('botDefaults.sgTagRepairStatusUnchanged');
-  const label = item.status === 'partial'
-    ? tr('botDefaults.sgTagRepairStatusPartial')
-    : item.status === 'not_owned'
-      ? tr('botDefaults.sgTagRepairStatusNotOwned')
-      : tr('botDefaults.sgTagRepairStatusFailed');
-  const detail = item.message
-    || (item.missingRedirectUrls?.length ? item.missingRedirectUrls.join('、') : '');
-  return detail ? tr('botDefaults.sgTagRepairStatusDetail', { status: label, detail }) : label;
-}
-
 /** 会话群标签行（p2pMode=group 时显示）：tag mode 选择器 + 按模式分支的
  *  授权 UI（PR review：授权行必须与实际 tagMode 一致）。
  *  - feed-group（默认）：个人侧边栏分组，需一次 OAuth → 显示状态徽标 + 一键授权
@@ -14764,8 +14580,6 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     { kind: 'login_required' } | { kind: 'error'; message: string } | { kind: 'done'; items: RedirectRepairItem[] } | null
   >(null);
   const [repairBusy, setRepairBusy] = useState(false);
-  /** 勾上 = 修复请求不带 appIds，服务端按「全部可修复的 bot」处理。 */
-  const [repairAll, setRepairAll] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   /** 授权轮询 3s×60 跑完仍未授权 —— 大概率是白名单缺条目导致飞书直接报 20029。 */
   const [authTimedOut, setAuthTimedOut] = useState(false);
@@ -14809,7 +14623,6 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     // 修复结果是 per-bot 的，换 bot 后留在屏幕上会指鹿为马。
     setRepairFeedback(null);
     setRepairBusy(false);
-    setRepairAll(false);
     setLoginOpen(false);
     setAuthTimedOut(false);
     setNameInput('');
@@ -14900,14 +14713,14 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     }
   }
 
-  /** 手动「修复配置」：勾了「顺便补齐其它 bot」就发全量请求。缺登录态时不报错，
-   *  直接弹现成的 FeishuLoginModal 扫码，扫完由 onSuccess 再跑一遍本函数。 */
+  /** 手动「修复配置」严格只修当前 bot，避免单 bot 页串行扫描整批应用。
+   *  缺登录态时弹 FeishuLoginModal，扫码成功后再按同一范围续跑。 */
   async function repairRedirects(): Promise<void> {
     if (repairBusy) return;
     const generation = lifecycle.current.generation;
     setRepairBusy(true);
     setRepairFeedback(null);
-    const outcome = await callRepairRedirects(repairAll ? undefined : [props.bot.larkAppId]);
+    const outcome = await callRepairRedirects([props.bot.larkAppId]);
     if (!lifecycle.current.mounted || generation !== lifecycle.current.generation) return;
     setRepairBusy(false);
     if (outcome.kind === 'login_required') {
@@ -15121,19 +14934,9 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
                   {authBusy ? tr('botDefaults.sgTagAuthWaiting') : tr('botDefaults.sgTagAuthStart')}
                 </button>
               )}
-              {/* 次级入口：只补开放平台的回调白名单，不动授权本身。授权前点它可以
-                  规避 20029，授权后点它（勾上下面的复选框）可以顺手补齐其它 bot。 */}
+              {/* 次级入口：只补当前 bot 的开放平台回调白名单，不动授权本身。
+                  全机批量补齐集中在全局设置页，避免这里误扫几十个应用。 */}
               {repairButton}
-              <label className="bd-sg-repair-all">
-                <input
-                  type="checkbox"
-                  data-input="sessionGroupTagRepairAll"
-                  checked={repairAll}
-                  disabled={repairBusy}
-                  onChange={event => setRepairAll(event.currentTarget.checked)}
-                />
-                {tr('botDefaults.sgTagRepairAllLabel')}
-              </label>
             </>
           )}
           {err && <span className="status-error">✗ {err}</span>}
@@ -15149,11 +14952,11 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
               data-input="sessionGroupTagName"
               aria-label={tr('botDefaults.sgTagName')}
               placeholder={status?.defaultTagName ?? ''}
-              maxLength={MAX_SG_TAG_NAME_LENGTH}
+              maxLength={MAX_SG_TAG_NAME_LENGTH * 2}
               value={nameInput}
               disabled={nameBusy || !status}
               onChange={event => {
-                setNameInput(event.currentTarget.value);
+                setNameInput(clampUnicodeCodePoints(event.currentTarget.value, MAX_SG_TAG_NAME_LENGTH));
                 setNameStatus(null);
               }}
               onBlur={() => void saveName()}
@@ -15177,11 +14980,11 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
               type="text"
               data-input="sessionGroupClosedTagName"
               aria-label={tr('botDefaults.sgClosedTagName')}
-              maxLength={MAX_SG_TAG_NAME_LENGTH}
+              maxLength={MAX_SG_TAG_NAME_LENGTH * 2}
               value={closedNameInput}
               disabled={closedNameBusy || !status}
               onChange={event => {
-                setClosedNameInput(event.currentTarget.value);
+                setClosedNameInput(clampUnicodeCodePoints(event.currentTarget.value, MAX_SG_TAG_NAME_LENGTH));
                 setClosedNameStatus(null);
               }}
               onBlur={() => void saveName('closedName')}

@@ -384,6 +384,46 @@ describe('feed-group tagger default name & auto-rename', () => {
     expect(defaultSessionTagName(APP)).toBe('Botmux群会话');
   });
 
+  it('已有绑定沿用旧版 12 码点自动分组名，不因默认名放宽而 PUT 改名', async () => {
+    state.botState.botName = '机'.repeat(20);
+    const legacyName = `${'机'.repeat(12)}会话`;
+    seedCache({ groupId: 'ofg_legacy', name: legacyName, configuredName: legacyName });
+    const calls = stubTaggerFetch();
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(renames(calls)).toHaveLength(0);
+    expect(addTargets(calls)).toEqual(['ofg_legacy']);
+    expect(readCache()).toMatchObject({ name: legacyName, configuredName: legacyName });
+  });
+
+  it('旧版冲突退避分组保留实际名与 configuredName，不多发 rename', async () => {
+    state.botState.botName = '机'.repeat(20);
+    const legacyName = `${'机'.repeat(12)}会话`;
+    const actualName = `${legacyName}·${APP.slice(-4)}`;
+    seedCache({ groupId: 'ofg_legacy_fallback', name: actualName, configuredName: legacyName });
+    const calls = stubTaggerFetch();
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(renames(calls)).toHaveLength(0);
+    expect(readCache()).toMatchObject({ name: actualName, configuredName: legacyName });
+  });
+
+  it('旧缓存实际名已是放宽后的默认名时只对齐 configuredName，不回改旧名', async () => {
+    state.botState.botName = '机'.repeat(20);
+    const legacyName = `${'机'.repeat(12)}会话`;
+    const currentName = `${'机'.repeat(20)}会话`;
+    expect(defaultSessionTagName(APP)).toBe(currentName);
+    seedCache({ groupId: 'ofg_already_current', name: currentName, configuredName: legacyName });
+    const calls = stubTaggerFetch();
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(renames(calls)).toHaveLength(0);
+    expect(readCache()).toMatchObject({ name: currentName, configuredName: currentName });
+  });
+
   it('老缓存里的「Botmux群会话」在下次打标时被改名成「<bot 名>会话」且只改一次', async () => {
     state.botState.botName = 'CodeXonAst';
     seedCache({ groupId: 'ofg_old', name: 'Botmux群会话', configuredName: 'Botmux群会话' });
@@ -442,6 +482,23 @@ describe('feed-group tagger default name & auto-rename', () => {
     expect(readCache()).toMatchObject({ name: `CodeXonAst会话·${APP.slice(-4)}` });
   });
 
+  it('长 bot 名的第二档冲突退避也为 app 尾号预留 60 码点预算', async () => {
+    state.botState.botName = '🤖'.repeat(70);
+    const defaultName = `${'🤖'.repeat(58)}会话`;
+    const fallbackName = `${'🤖'.repeat(53)}会话·${APP.slice(-4)}`;
+    const calls = stubTaggerFetch({
+      overrides: call => call.method === 'POST' && call.body?.feed_group_creator?.name === defaultName
+        ? json({ code: 230001, msg: 'param is invalid', error: { message: 'name already exists' } })
+        : undefined,
+    });
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(creates(calls)).toEqual([defaultName, fallbackName]);
+    expect(Array.from(fallbackName)).toHaveLength(60);
+    expect(readCache()).toMatchObject({ name: fallbackName, configuredName: defaultName });
+  });
+
   it('chat-tag 模式用「<bot 名>会话」建租户群标签', async () => {
     state.botState.botName = 'CodeXonAst';
     state.botState.config.sessionGroup = { tag: { mode: 'chat-tag' } };
@@ -451,6 +508,21 @@ describe('feed-group tagger default name & auto-rename', () => {
     const create = state.tenantRequest.mock.calls.find(([req]: any[]) => req.url === '/open-apis/im/v2/tags')![0];
     expect(create.data.create_tag).toMatchObject({ tag_type: 'tenant', name: 'CodeXonAst会话' });
     expect(readCache()).toMatchObject({ chatTagId: 'tag_1', chatTagName: 'CodeXonAst会话' });
+  });
+
+  it('已有 chat-tag 沿用旧版 12 码点自动名，不因默认名放宽而 PATCH', async () => {
+    state.botState.botName = '🤖'.repeat(20);
+    const legacyName = `${'🤖'.repeat(12)}会话`;
+    state.botState.config.sessionGroup = { tag: { mode: 'chat-tag' } };
+    seedCache({ chatTagId: 'tag_legacy', chatTagName: legacyName });
+    state.tenantRequest.mockResolvedValue({ code: 0, data: {} });
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(state.tenantRequest.mock.calls.filter(([req]: any[]) => req.method === 'PATCH')).toHaveLength(0);
+    expect(state.tenantRequest.mock.calls.filter(([req]: any[]) => req.url === '/open-apis/im/v2/tags')).toHaveLength(0);
+    expect(state.tenantRequest.mock.calls.some(([req]: any[]) => req.url === '/open-apis/im/v2/biz_entity_tag_relation')).toBe(true);
+    expect(readCache()).toMatchObject({ chatTagId: 'tag_legacy', chatTagName: legacyName });
   });
 
   it('chat-tag 模式老标签名「Botmux群会话」在下次打标时被 PATCH 成新默认名，且只改一次', async () => {

@@ -64,6 +64,7 @@ import {
   writeStoredCookiesToSessionFile,
 } from '../src/setup/open-platform-automation.js';
 import { classifySetupOpenPlatformOutcome } from '../src/setup/open-platform-outcome.js';
+import { clearPlatformBinding, upsertPlatformBinding } from '../src/platform/binding.js';
 
 function cookie(overrides: Partial<StoredCookie> = {}): StoredCookie {
   return {
@@ -1867,6 +1868,26 @@ describe('redirect 白名单读→合并→写', () => {
       else process.env.BOTMUX_PUBLIC_URL = prevPublic;
     }
   });
+
+  it('collects machine callbacks for every bound platform without promoting a secondary', () => {
+    clearPlatformBinding();
+    try {
+      upsertPlatformBinding({ platformUrl: 'https://primary.example.com', machineId: 'machine-a', machineToken: 'secret-a' });
+      upsertPlatformBinding({ platformUrl: 'https://secondary.example.com:8443', machineId: 'machine-b', machineToken: 'secret-b' });
+
+      const urls = collectBotmuxRedirectUrls();
+
+      expect(urls[0]).toBe(BOTMUX_REDIRECT_URL);
+      expect(urls).toEqual(expect.arrayContaining([
+        'https://m-machine-a.primary.example.com/oauth/callback',
+        'https://m-machine-b.secondary.example.com:8443/oauth/callback',
+      ]));
+      expect(new Set(urls).size).toBe(urls.length);
+      expect(urls.join('\n')).not.toContain('secret-');
+    } finally {
+      clearPlatformBinding();
+    }
+  });
 });
 
 describe('prepareFeishuWebSession', () => {
@@ -2090,6 +2111,55 @@ describe('prepareFeishuWebSession', () => {
     expect(result).toMatchObject({ ok: false, reason: 'invalid_session' });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(onQrCode).not.toHaveBeenCalled();
+  });
+
+  it('uses bytedcli cookies without starting QR when disableQrLogin is set', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-open-platform-silent-bytedcli-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    const fallbackSessionFile = join(dir, 'bytedcli-feishu-session.json');
+    writeFileSync(fallbackSessionFile, JSON.stringify({ cookies: [cookie()] }));
+    const onQrCode = vi.fn();
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes('/accounts/qrlogin/init')) throw new Error('QR must stay disabled');
+      if (href === 'https://ask.feishu.cn/') return new Response('ask home', { status: 200 });
+      throw new Error(`unexpected url: ${href}`);
+    }) as unknown as typeof fetch;
+
+    const result = await prepareFeishuWebSession({
+      sessionFilePath: sessionFile,
+      bytedcliFallbackSessionFilePath: fallbackSessionFile,
+      disableQrLogin: true,
+      fetchImpl,
+      onQrCode,
+    });
+
+    expect(result).toMatchObject({ ok: true, source: 'bytedcli_fallback' });
+    expect(readStoredCookiesFromSessionFile(sessionFile)?.map(c => c.name)).toContain('session');
+    expect(onQrCode).not.toHaveBeenCalled();
+    expect(vi.mocked(fetchImpl).mock.calls.some(([url]) => String(url).includes('/accounts/qrlogin/'))).toBe(false);
+  });
+
+  it('uses validated bytedcli cookies for this batch even when caching them fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-open-platform-readonly-cache-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    const fallbackSessionFile = join(dir, 'bytedcli-feishu-session.json');
+    // Atomic cache rename cannot replace this non-empty directory. The cookies
+    // themselves remain valid and must still be returned to the caller.
+    mkdirSync(sessionFile);
+    writeFileSync(join(sessionFile, 'block-rename'), 'x');
+    writeFileSync(fallbackSessionFile, JSON.stringify({ cookies: [cookie()] }));
+    const fetchImpl = vi.fn(async () => new Response('ask home', { status: 200 })) as unknown as typeof fetch;
+
+    const result = await prepareFeishuWebSession({
+      sessionFilePath: sessionFile,
+      bytedcliFallbackSessionFilePath: fallbackSessionFile,
+      disableQrLogin: true,
+      fetchImpl,
+    });
+
+    expect(result).toMatchObject({ ok: true, source: 'bytedcli_fallback', cookieCount: 1 });
+    expect(vi.mocked(fetchImpl)).toHaveBeenCalledTimes(1);
   });
 
   it('uses old bytedcli session file only as fallback after built-in QR login fails', async () => {
