@@ -103,9 +103,14 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
 
 import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
+import { absorbedHostForTurn } from '../src/core/turn-absorption-state.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { config } from '../src/config.js';
 
 function makeDs(): DaemonSession {
   const fakeWorker = new EventEmitter() as any;
@@ -236,6 +241,60 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
     );
     // Worker-exit convergence entry dropped (by triggerId) so a later graceful exit can't retro-fail it.
     expect(ds.idempotentAsyncTurns!.get('turn-silent')).toBeUndefined();
+  });
+
+  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered'] as const)(
+    'settles all merged Codex gateway members on the host receipt alone (%s)', async kind => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    const store = await vi.importActual<typeof import('../src/services/async-trigger-store.js')>('../src/services/async-trigger-store.js');
+    const originalDir = config.session.dataDir;
+    const dir = mkdtempSync(join(tmpdir(), 'gateway-absorption-'));
+    config.session.dataDir = dir;
+    lookupMock.mockImplementation(store.lookup);
+    recordCompletedStrictMock.mockImplementation(store.recordCompletedStrict);
+    try {
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.chatId = ds.session.chatId = 'http_async_fixture';
+      const ids = ['trg_member', 'trg_second', 'trg_host', 'trg_other'];
+      ids.forEach((id, i) => store.recordPending(ds.session.sessionId, id, i, ds.larkAppId));
+      ds.asyncTriggerResults = new Map(ids.map(id => [id, { status: 'pending' as const, createdAt: Date.now() }]));
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const final = () => (ds.worker as any).emit('message', {
+        type: 'final_output', sessionId: ds.session.sessionId, turnId: 'trg_host', lastUuid: 'trg_host', content: 'only answer',
+      });
+      if (kind === 'transcript') {
+        final();
+        await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_host')?.status).toBe('completed'));
+      }
+      (ds.worker as any).emit('message', terminalMsg('trg_host', {
+        absorbedTurnIds: ids.slice(0, 2),
+        ...(kind === 'nothing_to_send' || kind === 'explicit_final_delivered' ? { outputDisposition: kind } : {}),
+      }));
+      if (kind === 'late transcript') {
+        await vi.waitFor(() => expect(store.lookupStrict(ds.session.sessionId, 'trg_host')?.result.absorbedTurnIds).toEqual(ids.slice(0, 2)));
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_member')?.result.status).toBe('pending');
+        final();
+      }
+      await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_second')).toMatchObject({ status: 'completed', content: '' }));
+      expect(absorbedHostForTurn(ds, 'trg_member')?.hostTurnId).toBe('trg_host');
+      for (const id of ids.slice(0, 2)) {
+        expect(store.lookupStrict(ds.session.sessionId, id)?.result).toMatchObject({
+          status: 'completed', content: '', absorbedIntoTurnId: 'trg_host',
+        });
+        expect(store.lookupGatewayAbsorption(ds.session.sessionId, ds.larkAppId, id)).toEqual({
+          absorbedIntoTurnId: 'trg_host', output: { content: kind.includes('transcript') ? 'only answer' : '' },
+        });
+      }
+      expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('completed');
+      expect(ds.asyncTriggerResults.get('trg_other')?.status).toBe('pending');
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+    } finally {
+      config.session.dataDir = originalDir;
+      rmSync(dir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does NOT settle on a bare completed terminal (no disposition) — the RPC-hydration-timeout case', async () => {

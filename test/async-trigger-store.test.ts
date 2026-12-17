@@ -31,6 +31,9 @@ import {
   recordPending,
   recordCompleted,
   recordCompletedStrict,
+  bindGatewayAbsorptionsStrict,
+  lookupGatewayAbsorption,
+  repairPendingCompletion,
   recordFailedStrict,
   recordTerminalFailureStrict,
   supersedePendingTriggerByCompletedSuccessorStrict,
@@ -76,6 +79,61 @@ describe('recordPending + lookup', () => {
   it('returns undefined for an unknown triggerId on a known session', () => {
     recordPending('sess1', 'trg_a', 1000, 'cli_test');
     expect(lookup('sess1', 'trg_missing')).toBeUndefined();
+  });
+});
+
+describe('managed gateway shared native completions', () => {
+  it('recovers a deferred host after restart, preserving cancellation, unrelated triggers and an independent answer', () => {
+    const ids = ['trg_member', 'trg_cancel', 'trg_own', 'trg_unrelated', 'trg_host', 'trg_next'];
+    ids.forEach((id, i) => recordPending('s', id, i, 'app'));
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', [...ids.slice(0, 3), 'trg_missing']);
+    expect(lookupStrict('s', 'trg_member')?.result.status).toBe('pending');
+    recordInterruptedStrict('s', 'trg_cancel', 10, 'app');
+    recordCompletedStrict('s', 'trg_own', 'independent', 11, 'app');
+    repairPendingCompletion('s', 'trg_host', 'app', 4, 'one answer');
+    // An outdated terminal or an independent retry cannot widen a committed group.
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_unrelated']);
+    recordCompletedStrict('s', 'trg_member', 'late', 12, 'app');
+    recordCompletedStrict('s', 'trg_host', 'late', 13, 'app');
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toEqual({
+      absorbedIntoTurnId: 'trg_host', output: { content: 'one answer' },
+    });
+    expect(lookupStrict('s', 'trg_cancel')?.result.status).toBe('interrupted');
+    expect(lookupStrict('s', 'trg_own')?.result.content).toBe('independent');
+    expect(lookupStrict('s', 'trg_missing')).toBeUndefined();
+    expect(lookupStrict('s', 'trg_unrelated')?.result.status).toBe('pending');
+    expect(lookupStrict('s')?.result.status).toBe('pending');
+    for (const id of ids.slice(1)) expect(lookupGatewayAbsorption('s', 'app', id)).toBeUndefined();
+  });
+
+  it.each(['interrupted', 'failed'] as const)('closes pending members when a bound host is %s before final output', status => {
+    recordPending('s', 'trg_member', 5000, 'app');
+    recordPending('s', 'trg_host', 4000, 'app'); // the wall clock moved backwards
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member', 'trg_in_memory'],
+      new Map([['trg_in_memory', { status: 'pending', createdAt: 4500 }]]));
+    if (status === 'interrupted') recordInterruptedStrict('s', 'trg_host', 6000, 'app');
+    else recordTerminalFailureStrict('s', 'trg_host', 6000, 'app', 'execution_failed');
+    recordCompletedStrict('s', 'trg_host', 'late', 7000, 'app');
+    for (const id of ['trg_member', 'trg_in_memory']) {
+      expect(lookupStrict('s', id)?.result.status).toBe(status);
+      expect(lookupGatewayAbsorption('s', 'app', id)).toBeUndefined();
+    }
+  });
+
+  it('refuses cross-owner settlement or reads and a forged one-way link to another answer', () => {
+    recordPending('s', 'trg_member', 1, 'app');
+    recordCompletedStrict('s', 'trg_host', 'authentic', 2, 'app');
+    recordCompletedStrict('s', 'trg_foreign', 'private', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'other', 'trg_host', ['trg_member']);
+    expect(lookupStrict('s', 'trg_member')?.result.status).toBe('pending');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupGatewayAbsorption('s', 'other', 'trg_member')).toBeUndefined();
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')?.output.content).toBe('authentic');
+    const filePath = join(tempDir, 'async-triggers', 's.json');
+    const file = JSON.parse(readFileSync(filePath, 'utf8'));
+    file.results.trg_member.absorbedIntoTurnId = 'trg_foreign';
+    writeFileSync(filePath, JSON.stringify(file));
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toBeUndefined();
   });
 });
 

@@ -1000,7 +1000,7 @@ import type { DaemonToWorker, ScheduledTask, ParsedSchedule, ScheduleExecutionPo
 import { sessionAnchorId, isHttpVirtualSession, isHeadlessSessionChatId, larkTransportEnabled, type DaemonSession } from './types.js';
 import { OBSERVE_TERMINAL_TAIL_ROUTE } from '../services/observe-terminal-tail-ipc.js';
 import { parseObserveTailLines } from '../services/observe-terminal-tail.js';
-import { readWorkerObserveTerminalTail } from './worker-pool.js';
+import { readWorkerObserveTerminalTail, syncGatewayAbsorptions } from './worker-pool.js';
 import { isRemoteBackendSession, persistentBackendTargetForSession, probePersistentBackendTarget } from './persistent-backend.js';
 import { recoverFailedTurn, parseFailedTurnRecoveryRequest } from './failed-turn-recovery.js';
 import { projectCoreOnlyHostFacts } from './core-only-host-facts.js';
@@ -4516,6 +4516,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/turns/:triggerId/interrupt', async (_
     // exists. Otherwise an exit between Ctrl+C and fsync could rewrite this
     // caller-selected terminal into dispatch_unknown.
     ds.idempotentAsyncTurns?.delete(params.triggerId);
+    if (isNativeGatewayCoreProcess()) syncGatewayAbsorptions(ds, params.triggerId);
     return jsonRes(res, 200, { ok: true, action: 'interrupted', sessionId: params.sessionId, triggerId: params.triggerId,
       ...(delivery.operationId ? { cancellation: { operationId: delivery.operationId, state: 'requested', nativeConfirmed: false } } : {}) });
   });
@@ -10422,6 +10423,12 @@ function buildAsyncTriggerLookupResponse(
     requestedTriggerId: triggerId,
     capacityTerminal,
   });
+  if (triggerId && resolved.triggerId === triggerId && resolved.state === 'completed'
+    && persisted?.triggerId === triggerId && persisted.result.absorbedIntoTurnId
+    && cachedLarkAppId && isNativeGatewayCoreProcess()) {
+    const merged = asyncTriggerStore.lookupGatewayAbsorption(sessionId, cachedLarkAppId, triggerId);
+    if (merged) Object.assign(resolved, merged);
+  }
 
   // Form C: attach the read-only web-terminal URL ONLY in core-only mode, and
   // only when a LIVE worker terminal exists (workerPort bound + view capability
@@ -10476,8 +10483,8 @@ async function buildAsyncTriggerLookupResponseWithRecovery(
  * 观察者的网关能做到这件事。原生网关（企微 / 钉钉 / riff）拿不到 transcript，
  * 所以由核心把这个事实随结果一并给出，由网关决定不重复投递。
  *
- * 只在 LIVE 会话上查：吸收关系是内存态，进程重启后事实消失，此时按「没被吸收」
- * 处理更安全 —— 宁可多投一次，也不能吞掉一条真实答复。
+ * 受管网关的 Codex 合并关系已由上游查询双向回执，重启后仍能恢复。
+ * 这里只为其余情况补充活跃会话的内存记录，避免把独立答复误判成合并答复。
  */
 function withAbsorption(
   sessionId: string,
@@ -10487,6 +10494,10 @@ function withAbsorption(
   if (!triggerId || response.absorbedIntoTurnId) return response;
   const ds = findActiveBySessionId(sessionId);
   if (!ds) return response;
+  // An independent answer can win before the host commits. Its receipt
+  // does not carry a reciprocal link, so a transient hint cannot fold it.
+  if (response.state === 'completed' && ds.session.cliId === 'codex' && isNativeGatewayCoreProcess()
+    && ds.chatId.startsWith('http_async_') && triggerId.startsWith('trg_')) return response;
   const host = absorbedHostForTurn(ds, triggerId);
   if (!host || host.hostTurnId === triggerId) return response;
   return { ...response, absorbedIntoTurnId: host.hostTurnId };

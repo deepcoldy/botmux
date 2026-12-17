@@ -197,7 +197,13 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
       task.silent = false;
     }
     rememberSummary(bridge, task, policy);
-    if (!fallback) {
+    // Several inputs can share a revoked host. Once one member has posted
+    // the fallback, its siblings only close their own cards, even after restart.
+    const alreadyPosted = task.sessionId && Object.values(bridge.state.tasks).some(other =>
+      other !== task && other.sessionId === task.sessionId && other.route === task.route
+      && other.absorbedIntoTurnId === task.absorbedIntoTurnId
+      && other.answerDelivered === true && other.result === mergedText && hostPostedMergedAnswer(other));
+    if (!fallback || alreadyPosted) {
       await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
       await closeRelayAck(bridge, task);
       task.delivered = true;
