@@ -36,6 +36,7 @@ import {
   resolvePluginCardActionRoute,
 } from '../src/core/plugins/card-actions/gateway.js';
 import {
+  buildPluginCardActionRequest,
   derivePluginMicroFeedbackIdempotencyKey,
   parsePluginMicroFeedbackPayload,
   PLUGIN_CARD_ACTION_ENDPOINT_ENV,
@@ -377,6 +378,112 @@ describe('micro-feedback payload parsing and idempotency', () => {
       makeMicroFeedbackEvent('snoozed', { options: ['bad'], formValue: { snooze_minutes: '1440' } }),
       'cli_app', snoozeAction,
     )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+  });
+
+  it('covers the full standalone control x verdict matrix without dropping interaction values', () => {
+    const actionFor = (verdict: string) => `${PLUGIN_MICRO_FEEDBACK_PREFIX}${verdict}`;
+
+    // Each standalone control carries its interactive value in a distinct
+    // channel. For the two value-bearing verdicts the host must normalize it;
+    // for accepted/dismissed_noisy no extra field is required. The raw POST
+    // envelope must also retain the channel so the plugin can recover it.
+    const controls = [
+      {
+        tag: 'input',
+        wireKey: 'inputValue' as const,
+        snooze: 60,
+        correction: 'Reassign to payments',
+      },
+      {
+        tag: 'select_static',
+        wireKey: 'option' as const,
+        snooze: 60,
+        correction: 'Reassign to payments',
+      },
+      {
+        tag: 'multi_select_static',
+        wireKey: 'options' as const,
+        snooze: 60,
+        correction: 'Reassign to payments',
+      },
+    ] as const;
+
+    for (const control of controls) {
+      // snoozed: duration normalized from the control's channel.
+      const snoozeEvent = makeMicroFeedbackEvent('snoozed', {
+        eventId: `evt_snooze_${control.tag}`,
+        ...(control.tag === 'input' ? { inputValue: '60' } : {}),
+        ...(control.tag === 'select_static' ? { option: '60' } : {}),
+        ...(control.tag === 'multi_select_static' ? { options: ['60'] } : {}),
+      });
+      const snoozeParsed = parsePluginMicroFeedbackPayload(snoozeEvent, 'cli_app', actionFor('snoozed'));
+      expect(snoozeParsed.ok, `snoozed/${control.tag}`).toBe(true);
+      if (snoozeParsed.ok) expect(snoozeParsed.payload.snoozeMinutes, `snoozed/${control.tag}`).toBe(control.snooze);
+
+      // corrected: free text normalized from the control's channel.
+      const correctionOverrides = control.tag === 'input'
+        ? { inputValue: 'Reassign to payments' }
+        : control.tag === 'select_static'
+          ? { option: 'Reassign to payments' }
+          : { options: ['Reassign to payments'] };
+      const correctionEvent = makeMicroFeedbackEvent('corrected', {
+        eventId: `evt_corr_${control.tag}`,
+        ...correctionOverrides,
+      });
+      const correctionParsed = parsePluginMicroFeedbackPayload(correctionEvent, 'cli_app', actionFor('corrected'));
+      expect(correctionParsed.ok, `corrected/${control.tag}`).toBe(true);
+      if (correctionParsed.ok) {
+        expect(correctionParsed.payload.correctionText, `corrected/${control.tag}`).toBe(control.correction);
+      }
+
+      // accepted / dismissed_noisy need no value: parse ok and no value fields.
+      for (const verdict of ['accepted', 'dismissed_noisy'] as const) {
+        const event = makeMicroFeedbackEvent(verdict, { eventId: `evt_${verdict}_${control.tag}` });
+        const parsed = parsePluginMicroFeedbackPayload(event, 'cli_app', actionFor(verdict));
+        expect(parsed.ok, `${verdict}/${control.tag}`).toBe(true);
+        if (parsed.ok) {
+          expect(parsed.payload).not.toHaveProperty('snoozeMinutes');
+          expect(parsed.payload).not.toHaveProperty('correctionText');
+        }
+      }
+
+      // The actual POST request built for the value-bearing event must keep the
+      // raw control channel AND carry the normalized microFeedback payload
+      // (the gateway passes the parsed payload as the builder's 5th arg).
+      const request = buildPluginCardActionRequest(
+        snoozeEvent, 'cli_app', actionFor('snoozed'), undefined,
+        snoozeParsed.ok ? snoozeParsed.payload : undefined,
+      );
+      expect((request.action as Record<string, unknown>)[control.wireKey], `wire ${control.tag}`).toEqual(
+        control.tag === 'multi_select_static' ? ['60'] : '60',
+      );
+      expect(request.microFeedback?.snoozeMinutes).toBe(60);
+    }
+  });
+
+  it('fails closed on ambiguous or malformed control x verdict values', () => {
+    const snoozeAction = `${PLUGIN_MICRO_FEEDBACK_PREFIX}snoozed`;
+    const correctionAction = `${PLUGIN_MICRO_FEEDBACK_PREFIX}corrected`;
+
+    // A non-numeric standalone input for snooze is rejected.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { inputValue: 'not-minutes' }), 'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+
+    // Multi-select with two durations is ambiguous -> rejected.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('snoozed', { options: ['60', '120'] }), 'cli_app', snoozeAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+
+    // Multi-select correction with more than one choice is ambiguous -> rejected.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', { options: ['reason a', 'reason b'] }), 'cli_app', correctionAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_correction_text' });
+
+    // A non-string single-select correction option is rejected.
+    expect(parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', { option: 42 }), 'cli_app', correctionAction,
+    )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_correction_text' });
   });
 
   it('prefers a standalone input input_value over a static action.value correction default', () => {

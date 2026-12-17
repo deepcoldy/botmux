@@ -54,6 +54,8 @@ export interface PluginCardActionRequest {
     name: string | null;
     value: Record<string, unknown>;
     option: unknown;
+    options: unknown;
+    inputValue: unknown;
     formValue: Record<string, unknown>;
   };
   /** Host-computed authority of `operator` in the callback's chat. Optional for
@@ -150,6 +152,8 @@ export const buildPluginCardActionRequest = (
       name: typeof data.action?.name === 'string' ? data.action.name : null,
       value: data.action?.value ?? {},
       option: data.action?.option ?? null,
+      options: data.action?.options ?? null,
+      inputValue: data.action?.input_value ?? null,
       formValue: data.action?.form_value ?? {},
     },
     ...(privileges ? { privileges: { ...privileges } } : {}),
@@ -378,6 +382,40 @@ const extractCorrectionFromRecord = (
 };
 
 /**
+ * Single interactive text channel (`action.input_value` for a standalone input
+ * or `action.option` for a single select_static). `null`/undefined is an
+ * interactive blank (absent); any other non-string is malformed.
+ */
+const parseCorrectionTextScalar = (
+  raw: unknown,
+): { present: false } | { present: true; ok: true; value: string } | { present: true; ok: false } => {
+  if (raw === undefined || raw === null) return { present: false };
+  if (typeof raw !== 'string') return { present: true, ok: false };
+  return { present: true, ok: true, value: raw };
+};
+
+/**
+ * Multi-select correction channel (`action.options`). A correction is one text
+ * value, so exactly one selected option is accepted; zero is an interactive
+ * blank (absent), and more than one or any malformed entry fails closed rather
+ * than silently dropping the user's choice.
+ */
+const parseCorrectionOptions = (
+  raw: unknown,
+): { present: false } | { present: true; ok: true; value: string } | { present: true; ok: false } => {
+  if (raw === undefined || raw === null) return { present: false };
+  if (!Array.isArray(raw)) return { present: true, ok: false };
+  if (raw.length === 0) return { present: false };
+  const texts = raw.map(entry => {
+    const scalar = isRecord(entry) && Object.hasOwn(entry, 'value') ? entry.value : entry;
+    return typeof scalar === 'string' ? scalar : undefined;
+  });
+  if (texts.some(text => text === undefined)) return { present: true, ok: false };
+  if (texts.length !== 1) return { present: true, ok: false };
+  return { present: true, ok: true, value: texts[0]! };
+};
+
+/**
  * Strictly parse and normalize a `botmux.micro_feedback.*` callback payload.
  * Fails closed on any missing host identity, invalid verdict, malformed
  * `targetId`, out-of-range/non-integer `snoozeMinutes` (when verdict is
@@ -413,14 +451,16 @@ export function parsePluginMicroFeedbackPayload(
   if (verdict === 'snoozed') {
     // Validate every present channel (never short-circuit past a malformed
     // value), then prefer interactive user selection over static card defaults:
-    // form_value -> action.option (single select) -> action.options (multi
-    // select) -> action.value.
+    // form_value -> standalone input input_value -> action.option (single
+    // select) -> action.options (multi select) -> action.value.
     const fromForm = parseSnoozeMinutesFromRecord(formValue, { allowBlank: true });
+    const fromInput = parseSnoozeMinutesOption(data.action?.input_value);
     const fromOption = parseSnoozeMinutesOption(data.action?.option);
     const fromOptions = parseSnoozeMinutesOptions(data.action?.options);
     const fromValue = parseSnoozeMinutesFromRecord(actionValue, { allowBlank: false });
     if (
       (fromForm.present && !fromForm.ok)
+      || (fromInput.present && !fromInput.ok)
       || (fromOption.present && !fromOption.ok)
       || (fromOptions.present && !fromOptions.ok)
       || (fromValue.present && !fromValue.ok)
@@ -429,6 +469,8 @@ export function parsePluginMicroFeedbackPayload(
     }
     if (fromForm.present && fromForm.ok) {
       snoozeMinutes = fromForm.value;
+    } else if (fromInput.present && fromInput.ok) {
+      snoozeMinutes = fromInput.value;
     } else if (fromOption.present && fromOption.ok) {
       snoozeMinutes = fromOption.value;
     } else if (fromOptions.present && fromOptions.ok) {
@@ -442,23 +484,32 @@ export function parsePluginMicroFeedbackPayload(
   if (verdict === 'corrected') {
     const fromForm = extractCorrectionFromRecord(formValue);
     const fromValue = extractCorrectionFromRecord(actionValue);
-    const hasInput = data.action?.input_value !== undefined && data.action?.input_value !== null;
+    const fromInput = parseCorrectionTextScalar(data.action?.input_value);
+    const fromOption = parseCorrectionTextScalar(data.action?.option);
+    const fromOptions = parseCorrectionOptions(data.action?.options);
     if (
       (fromForm.present && !fromForm.ok)
       || (fromValue.present && !fromValue.ok)
-      || (hasInput && typeof data.action?.input_value !== 'string')
+      || (fromInput.present && !fromInput.ok)
+      || (fromOption.present && !fromOption.ok)
+      || (fromOptions.present && !fromOptions.ok)
     ) {
       return { ok: false, error: 'invalid_plugin_micro_feedback_correction_text' };
     }
     let rawCorrection: string | undefined;
-    // Interactive user text wins over static card defaults: a form field is
-    // most specific, then a standalone Card 2.0 input's live input_value, then
-    // the static action.value payload. Validating every present channel above
-    // still fails closed on a malformed static value even when it loses.
+    // Interactive user text wins over static card defaults, in control-channel
+    // order: a form field, a standalone input's live input_value, a single
+    // select option, a single selected multi-select option, then the static
+    // action.value payload. Validating every present channel above still fails
+    // closed on a malformed value even when it loses priority.
     if (fromForm.present && fromForm.ok) {
       rawCorrection = fromForm.value;
-    } else if (hasInput) {
-      rawCorrection = data.action?.input_value as string;
+    } else if (fromInput.present && fromInput.ok) {
+      rawCorrection = fromInput.value;
+    } else if (fromOption.present && fromOption.ok) {
+      rawCorrection = fromOption.value;
+    } else if (fromOptions.present && fromOptions.ok) {
+      rawCorrection = fromOptions.value;
     } else if (fromValue.present && fromValue.ok) {
       rawCorrection = fromValue.value;
     }
