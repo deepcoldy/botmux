@@ -618,14 +618,27 @@ function isTransientStoreContentionError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
 }
 
-/** A shared `sessions.db` may already exist with only the contract tables:
- *  SessionContractStore opens the same file and creates its schema before the
- *  owning daemon has created the `sessions` table (controller-first startup).
- *  For a read-only worker that state is equivalent to an empty store — there
- *  are no session rows — and must not kill the worker. */
 function isMissingSessionsTableError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /no such table: sessions\b/i.test(message);
+}
+
+/** Whether a `sessions.db` missing the `sessions` table is the recognized
+ *  contract-only shape that SessionContractStore creates first (controller-first
+ *  startup). A renamed/backed-up `sessions` table (half-finished migration), an
+ *  extra user object, or any unknown schema is NOT contract-only: the worker
+ *  must keep failing closed instead of reading a possibly non-empty store as
+ *  empty. Classification failure also fails closed. */
+function isRecognizedContractOnlyStore(path: string): boolean {
+  let db: SqliteDatabaseLike | undefined;
+  try {
+    db = openDbForRead(path, true);
+    return isContractOnlyDatabase(db);
+  } catch {
+    return false;
+  } finally {
+    try { db?.close(); } catch { /* connection already gone */ }
+  }
 }
 
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
@@ -1828,15 +1841,15 @@ function load(): void {
   if (!sqliteBootstrapAllowed) {
     // A worker only needs a read snapshot. The daemon's BEGIN IMMEDIATE below
     // also claims occupancy, and would serialize concurrent worker launches.
+    let workerRef: StoreFileRef | undefined;
     try {
-      const ref = resolveWorkerStore(currentAppId);
-      sessions = new Map(ref ? readStoreEntries(ref) : []);
+      workerRef = resolveWorkerStore(currentAppId);
+      sessions = new Map(workerRef ? readStoreEntries(workerRef) : []);
     } catch (error) {
       if (isTransientStoreContentionError(error)) throw error;
-      if (isMissingSessionsTableError(error)) {
-        // Contract-only db (see isMissingSessionsTableError): zero session rows
-        // for now. Leave `loaded` false so a later load retries once the owning
-        // daemon creates the `sessions` table; the hot path reads fresh anyway.
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        // Recognized contract-only db: zero session rows for now. Leave loaded
+        // false so a later load retries once the owner creates the sessions table.
         sessions = new Map();
         return;
       }
@@ -2982,11 +2995,14 @@ export function getOwnedSession(sessionId: string): Session | undefined {
 export function getSessionFresh(sessionId: string): Session | undefined {
   if (currentAppId && !sqliteBootstrapAllowed) {
     if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+    let workerRef: StoreFileRef | undefined;
     try {
-      const ref = resolveWorkerStore(currentAppId);
-      return ref ? readStoreRowByKey(ref, sessionId) : undefined;
+      workerRef = resolveWorkerStore(currentAppId);
+      return workerRef ? readStoreRowByKey(workerRef, sessionId) : undefined;
     } catch (error) {
-      if (isMissingSessionsTableError(error)) return undefined;
+      if (isMissingSessionsTableError(error) && workerRef && isRecognizedContractOnlyStore(workerRef.path)) {
+        return undefined;
+      }
       if (error instanceof SessionStoreSqliteUnavailableError || isTransientStoreContentionError(error)) throw error;
       throw new SessionStoreUnavailableError(error instanceof Error ? error : new Error(String(error)));
     }

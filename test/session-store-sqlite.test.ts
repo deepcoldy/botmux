@@ -319,6 +319,44 @@ describe('non-owning session store access', () => {
     expect(getSession('s1')).toBeUndefined();
     expect(listSessionsStrict()).toEqual([]);
   });
+
+  it('fails closed when the missing sessions table is a half-finished rename migration', () => {
+    // A migration that renamed sessions -> sessions_backup keeps the rows. The
+    // missing table must NOT be read as an empty contract-only store.
+    seedJson('sessions-appA.json', { s1: row('s1', { title: 'kept' }) });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    // Re-init closes the attached owner connection before the raw rename.
+    init('appA');
+    const dbPath = join(tempDir, 'session-stores', 'appA', 'sessions.db');
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec('PRAGMA wal_checkpoint(FULL)');
+      raw.exec('ALTER TABLE sessions RENAME TO sessions_backup');
+      expect((raw.prepare('SELECT count(*) AS c FROM sessions_backup').get() as { c: number }).c).toBe(1);
+    } finally {
+      raw.close();
+    }
+
+    init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => getSession('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => listSessionsStrict()).toThrow(SessionStoreUnavailableError);
+  });
+
+  it('fails closed when a sessions-less db has an unrelated schema', () => {
+    mkdirSync(join(tempDir, 'session-stores', 'appA'), { recursive: true });
+    const raw = new DatabaseSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'));
+    try {
+      raw.exec('CREATE TABLE unrelated_something(id INTEGER PRIMARY KEY)');
+    } finally {
+      raw.close();
+    }
+
+    init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => listSessionsStrict()).toThrow(SessionStoreUnavailableError);
+  });
 });
 
 // ─── 导入之后：冻结 JSON 不再是 store ───────────────────────────────────────
