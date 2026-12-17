@@ -573,7 +573,13 @@ const topicEffortRestartReadiness = new Map<string, { attemptId: string; worker:
  * caller (not only topic-effort). Consumed on any correlated receipt and in
  * the synchronous start-failure catch.
  */
-const untouchedRestartReadiness = new Map<string, { workerReady: boolean; cliReady: boolean; agyEffort?: Session['reasoningEffort'] | null }>();
+const untouchedRestartReadiness = new Map<string, {
+  workerReady: boolean;
+  cliReady: boolean;
+  agyEffort?: Session['reasoningEffort'] | null;
+  agyPreviousActiveEffort?: DaemonSession['activeReasoningEffort'] | null;
+  agyPreviousRuntimeRevision?: number;
+}>();
 const pendingRestartTraeHome = new Map<string, {
   worker: ChildProcess;
   workerGeneration: number | undefined;
@@ -1175,7 +1181,12 @@ export function getDaemonReplyCardRenderSnapshot(
     : observation?.workerGeneration === ds.workerGeneration ? observation?.startedAtMs : undefined;
   const timing = cfg.showReplyTiming === true ? measureReplyTiming({
     startedAtMs,
-    receivedAtMs: options.dispatchAttempt === undefined && options.turnId ? ds.turnReceivedAtMs?.get(options.turnId) ?? options.finalTiming?.enqueuedAt : undefined,
+    // The in-memory admission timestamp is ambiguous for numbered attempts;
+    // the matched prepared ledger entry's durable enqueue time is not.
+    receivedAtMs: options.turnId
+      ? (options.dispatchAttempt === undefined ? ds.turnReceivedAtMs?.get(options.turnId) : undefined)
+        ?? options.finalTiming?.enqueuedAt
+      : undefined,
     durationMs: options.finalTiming?.durationMs, completed: options.finalTiming !== undefined, nowMs: Date.now(),
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
@@ -13344,6 +13355,8 @@ export function requestSessionRestart(
         untouchedRestartReadiness.set(attemptId, {
           workerReady: !!ds.workerReady, cliReady: !!ds.cliReady,
           agyEffort: ds.session.cliId === 'antigravity' ? pinEffort.reasoningEffort : undefined,
+          agyPreviousActiveEffort: ds.session.cliId === 'antigravity' ? ds.activeReasoningEffort ?? null : undefined,
+          agyPreviousRuntimeRevision: ds.session.cliId === 'antigravity' ? (ds.activeRuntimeObservationRevision ?? 0) : undefined,
         });
         ds.workerReady = false;
         // Do not infer the replacement's adapter from either the old init
@@ -31021,6 +31034,8 @@ function setupWorkerHandlers(
   ds.activeModel = undefined;
   ds.activeModelFromSeed = false;
   ds.activeReasoningEffort = undefined;
+  ds.activeRuntimeObservationRevision = 0;
+  ds.activeReasoningEffortFromSeed = undefined;
   ds.qoderLiveUsage = undefined;
   clearQoderLiveMetadata(ds);
   ds.nativeReasoningObservation = undefined;
@@ -35913,8 +35928,21 @@ function setupWorkerHandlers(
         // this general snapshot covers the ordinary /restart path. Consume
         // the entry on every correlated receipt.
         const priorRestartReadiness = untouchedRestartReadiness.get(msg.attemptId);
-        if (restartSettled && msg.status === 'succeeded' && priorRestartReadiness?.agyEffort !== undefined && ds.initConfig) {
-          ds.initConfig.reasoningEffort = priorRestartReadiness.agyEffort ?? undefined;
+        if (restartSettled && msg.status === 'succeeded' && priorRestartReadiness?.agyEffort !== undefined) {
+          const appliedEffort = priorRestartReadiness.agyEffort ?? undefined;
+          if (ds.initConfig) ds.initConfig.reasoningEffort = appliedEffort;
+          // In-place restarts retain the worker generation. Historical seeds may
+          // describe another effort, but must not masquerade as a newer live event.
+          const activeEffortCanAlign = (ds.activeRuntimeObservationRevision ?? 0) === priorRestartReadiness.agyPreviousRuntimeRevision
+            && (ds.activeReasoningEffortFromSeed === true
+              || ds.activeReasoningEffort === (priorRestartReadiness.agyPreviousActiveEffort ?? undefined));
+          if (activeEffortCanAlign) {
+            ds.activeReasoningEffortFromSeed = false;
+            if (ds.activeReasoningEffort !== appliedEffort) {
+              ds.activeReasoningEffort = appliedEffort;
+              scheduleActiveRuntimePatch(ds);
+            }
+          }
         }
         if (restartSettled && msg.untouched) {
           if (priorRestartReadiness) {
@@ -36244,6 +36272,14 @@ function setupWorkerHandlers(
         }
         const model = msg.model?.trim() || undefined;
         const reasoningEffort = msg.reasoningEffort?.trim() || undefined;
+        if (effectiveCliId === 'antigravity') {
+          ds.activeReasoningEffortFromSeed = msg.seeded === true;
+          if (!msg.seeded) {
+            // Same-value live events still prove that a newer observation won.
+            // Count them before the equality fast-path below.
+            ds.activeRuntimeObservationRevision = (ds.activeRuntimeObservationRevision ?? 0) + 1;
+          }
+        }
         // A future-only receipt bridges the gap until the runner reports
         // the change. Never let it shadow a later manual switch on this thread.
         const confirmed = ds.codexAppEffortConfirmed;
@@ -44869,6 +44905,11 @@ interface HandoffDeliveryContext {
   rejectedReason?: string;
 }
 
+// The explicit sequence is passed through every retry, including LinkRef paths
+// that clone the message. A daemon replacement has no old in-memory target to
+// order against and starts a fresh delivery epoch.
+let nextReplyEffortDeliverySequence = 0;
+
 function deliverFinalOutput(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -44884,7 +44925,9 @@ function deliverFinalOutput(
   outputControl?: OutputDeliveryControl,
   frozenScheduledTurnId?: string,
   frozenCrossChatOrigin?: import('../types.js').FrozenSessionReplyContext['crossChatOrigin'] | null,
+  deliverySequence?: number,
 ): void {
+  const effortSequence = deliverySequence ?? ++nextReplyEffortDeliverySequence;
   if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
     try { recordInternalWorkerOutputException(config.session.dataDir, ds.larkAppId, ds.session, msg.turnId, 'internal_unstructured_final', msg.content); }
     catch (error) { logger.warn(`[internal-task] final retained pending recovery: ${String(error)}`); }
@@ -44975,7 +45018,7 @@ function deliverFinalOutput(
       setTimeout(() => deliverFinalOutput(
         ds, unresolvedMsg, t, next, onComplete, isStillOwned,
         frozenReplyTarget, frozenRenderSnapshot, frozenInitiator, imageFallback, handoff, outputControl,
-        scheduledTurnAuthority, remoteReply,
+        scheduledTurnAuthority, remoteReply, effortSequence,
       ), FINAL_OUTPUT_RETRY_BACKOFF_MS[next] ?? 0);
       return;
     }
@@ -45793,7 +45836,13 @@ function deliverFinalOutput(
         // is delivered. Check mutation ownership at click time.
         const control = sessionReasoningControl(ds);
         if (!control?.inline || !control.inline.model || control.inline.model !== renderSnapshot.usage.model) return;
-        return { rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, nonce: randomUUID(), control,
+        // A provider retry can recover the first POST's message id. Keep the
+        // callback nonce stable for that exact turn/attempt, including across
+        // daemon replacement; the target still fences message/model/generation.
+        const nonce = createHash('sha256')
+          .update(`botmux-reply-effort\0${ds.larkAppId}\0${ds.session.sessionId}\0${msg.turnId}\0${msg.dispatchAttempt ?? ''}`)
+          .digest('hex');
+        return { rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, nonce, control, sequence: effortSequence,
           workerGeneration: ds.workerGeneration, nativeId: ds.session.cliSessionId };
       })();
       let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
@@ -46097,8 +46146,14 @@ function deliverFinalOutput(
       const messageId = recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? unifiedReply?.messageId ?? await (managedReceiver
         ? sendFinal(providerOutput.content)
         : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
-      if (messageId && effortMenu && !sendReplyFile) {
-        ds.replyEffortTarget = { messageId, nonce: effortMenu.nonce,
+      // Only the main card can carry effortMenu. Background recovery builds a
+      // separate auxiliary card, and a file reply has no interactive footer;
+      // neither may invalidate the last actually usable reply target.
+      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile) ? undefined : messageId;
+      const priorEffortTarget = ds.replyEffortTarget;
+      if (effortMenuMessageId && effortMenu
+        && (priorEffortTarget?.sequence === undefined || priorEffortTarget.sequence <= effortMenu.sequence)) {
+        ds.replyEffortTarget = { messageId: effortMenuMessageId, nonce: effortMenu.nonce, sequence: effortMenu.sequence,
           workerGeneration: effortMenu.workerGeneration, nativeId: effortMenu.nativeId };
       }
       if (messageId && failureDispatcherOpenId) {
@@ -46397,7 +46452,7 @@ function deliverFinalOutput(
         return;
       }
       logger.warn(`[${t}] Bridge final_output attempt ${next} failed (${err.message}); retrying in ${FINAL_OUTPUT_RETRY_BACKOFF_MS[next]}ms`);
-      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply);
+      deliverFinalOutput(ds, msg, t, next, onComplete, isStillOwned, frozenReplyTarget, renderSnapshot, initiator, imageFallback, handoff, outputControl, scheduledTurnAuthority, remoteReply, effortSequence);
     }
   };
   setTimeout(runDeliveryAttempt, FINAL_OUTPUT_RETRY_BACKOFF_MS[attempt] ?? 0);
