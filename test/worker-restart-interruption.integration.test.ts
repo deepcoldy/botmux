@@ -63,6 +63,7 @@ const OPEN_TURN_ROWS = [
 
 function setup(name: string, opts: { recordTurns: boolean; history?: object[] }) {
   root = mkdtempSync(join(tmpdir(), `botmux-${name}-`));
+  mkdirSync(join(root, '.botmux'), { mode: 0o700 });
   const dataDir = join(root, 'data');
   mkdirSync(dataDir, { recursive: true });
   const cliSessionId = 'deadbeef-1234-4678-9abc-def012345680';

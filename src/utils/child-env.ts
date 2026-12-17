@@ -987,6 +987,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Kimi Code: emit OSC 7501 turn state inside a tmux pane (it skips the
   // support probe there). Set by the kimi adapter's spawnEnv.
   'PI_PROGRAM_STATUS',
+  // Antigravity capability hint for the public-progress-to-card path. Set by
+  // the worker's spawnEnv only when the card feature is live; without this
+  // entry the default tmux/zellij backend drops it and the hint never reaches
+  // the pane. Non-secret and per-spawn, so it needs no turn-marker entry.
+  'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED',
 ] as const;
 
 /**
