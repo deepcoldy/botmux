@@ -492,7 +492,7 @@ import { LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG } f
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
-import { RestartCoordinator, type RestartObserver, type RestartSource } from './restart-coordinator.js';
+import { RestartCoordinator, prepareWorkerStartWithRestartReconciliation, type RestartObserver, type RestartSource } from './restart-coordinator.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
 import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
 import { getLinkRefRuntime } from '../services/link-ref-runtime.js';
@@ -540,6 +540,12 @@ const restartCoordinator = new RestartCoordinator({ persistence: {
     const ds = findActiveBySessionId(sessionId); const controller = ds ? controllerForSession(ds) : undefined;
     const operation = controller?.operation();
     return operation?.kind === 'restart' ? { id: operation.operationId, uncertain: operation.phase !== 'planned', planned: operation.phase === 'planned' } : undefined;
+  },
+  isSuperseded: (sessionId, operationId) => {
+    const ds = findActiveBySessionId(sessionId); const controller = ds ? controllerForSession(ds) : undefined;
+    const previous = controller?.operation(operationId); const current = controller?.operation();
+    return previous?.kind === 'restart' && (previous.error === 'superseded_by_resume'
+      || (current?.kind === 'resume' && current.operationId !== operationId));
   },
   record: (sessionId, operationId, phase) => {
     const ds = findActiveBySessionId(sessionId); const controller = ds ? controllerForSession(ds) : undefined;
@@ -30387,7 +30393,8 @@ function forkWorkerPrepared(
   if (settledTurnTerminals) initMsg.settledTurnTerminals = settledTurnTerminals;
   const runtimeController = controllerForSession(ds, true);
   if (runtimeController) {
-    initMsg.restartAttemptId = runtimeController.prepareWorkerStart(initMsg.restartAttemptId);
+    initMsg.restartAttemptId = prepareWorkerStartWithRestartReconciliation(
+      ds.session.sessionId, restartCoordinator, runtimeController, initMsg.restartAttemptId);
     initMsg.sessionContract = runtimeController.bindWorker(workerGeneration);
     const closeOperationId = remoteRunnerCloseWakeOperations.get(ds);
     if (closeOperationId && initMsg.backendType === 'remote-runner' && !initMsg.prompt
@@ -46737,7 +46744,8 @@ function forkAdoptWorkerUnmetered(
   if (settledTurnTerminals) initMsg.settledTurnTerminals = settledTurnTerminals;
   const runtimeController = controllerForSession(ds, true);
   if (runtimeController) {
-    initMsg.restartAttemptId = runtimeController.prepareWorkerStart(initMsg.restartAttemptId);
+    initMsg.restartAttemptId = prepareWorkerStartWithRestartReconciliation(
+      ds.session.sessionId, restartCoordinator, runtimeController, initMsg.restartAttemptId);
     initMsg.sessionContract = runtimeController.bindWorker(workerGeneration);
   }
   {

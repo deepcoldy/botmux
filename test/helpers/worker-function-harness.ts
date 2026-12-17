@@ -84,7 +84,7 @@ import { locateOnPath } from '../../src/adapters/cli/registry.js';
 import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
-import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn } from '../../src/adapters/cli/read-isolation.js';
+import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
@@ -702,6 +702,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return realSyncWorkerSendCredForSpawn(input);
     };
     if (key === 'ATOMCODE_MCP_SERVERS_ENV') return ATOMCODE_MCP_SERVERS_ENV;
+    // buildWorkerDarwinIsolationPolicyDigest now returns the current digest plus
+    // the #5410 scratch compatibility alias via the Set variant; the AST-extracted
+    // function cannot see worker.ts's import, so wire the real helper (Bun
+    // wiki-session-injection P2-3 exercises this).
+    if (key === 'isolationPanePolicyDigestSet') return isolationPanePolicyDigestSet;
     if (key === 'buildAtomcodeDynamicMcpServersEnv') return buildAtomcodeDynamicMcpServersEnv;
     if (key === 'resolveAtomcodeLaunchAdditionalDirs') return resolveAtomcodeLaunchAdditionalDirs;
     // PR #4811's Codex Home pin calls these inside extracted worker functions

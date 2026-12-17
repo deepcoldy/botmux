@@ -5529,10 +5529,10 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
-      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.()).toBe(home('plugins'));
   });
 
   it('antigravity terminal and ACP adapters share ~/.gemini/config/mcp_config.json', () => {
@@ -5557,10 +5557,10 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
-      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.()).toBe(home('plugins'));
   });
 
   it.each([
@@ -5574,12 +5574,12 @@ describe('traex/coco sandbox authPaths', () => {
     // custom plugin cache is exposed; the default root is not widened with it.
     expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: custom })).toEqual([
       join(custom, 'traecli.toml'),
-      join(custom, 'plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
       join(custom, '.coco-rollouts-migrated'),
       join(custom, '.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: custom })).toBe(join(custom, 'plugins'));
     // The plugin cache never becomes a writable authPath or writable file.
     expect(adapter.sandboxWritableFiles?.({ TRAE_HOME: custom })).toEqual([join(custom, 'installation_id')]);
     // The RW state dir follows the TRAE_HOME the worker pins for the spawn.
@@ -5603,14 +5603,14 @@ describe('traex/coco sandbox authPaths', () => {
       for (const target of ['.', 'hooks', 'skills', external, 'missing-target']) {
         symlinkSync(target, plugins, 'dir');
         expect(
-          () => adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome }),
+          () => adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: traeHome }),
           `target=${target}`,
         ).toThrow(/expected a real directory/);
         rmSync(plugins);
       }
       // A real directory remains the supported cold-start layout.
       mkdirSync(plugins);
-      expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome })).toContain(plugins);
+      expect(adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: traeHome })).toBe(plugins);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
