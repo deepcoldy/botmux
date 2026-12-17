@@ -133,6 +133,33 @@ describe('SettingsPage OAuth callback repair', () => {
     expect(renderer.root.findByProps({ 'data-oauth-redirect-repair-message': true }).props.className).toBe('hint-ok');
   });
 
+  it('does not show green success when the server fails to load bots (load_failed)', async () => {
+    repair = () => ({
+      ok: false, status: 502,
+      body: { ok: false, errorCode: 'load_failed', message: '读取本机 Bot 配置失败：EACCES' },
+    });
+    const renderer = await renderPage();
+    const input = () => renderer.root.findByProps({ 'data-input': 'oauthRedirectBase' });
+    await flush(() => input().props.onChange({ currentTarget: { value: 'https://saved.example.com' } }));
+    await flush(() => renderer.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
+
+    const message = renderer.root.findByProps({ 'data-oauth-redirect-repair-message': true });
+    expect(message.props.className).toBe('hint-warn-inline');
+    expect(String(message.props.children)).toContain('EACCES');
+  });
+
+  it('shows a neutral no-targets message (not green success) when repair returns zero items', async () => {
+    repair = () => ({ ok: true, body: { ok: true, results: [] } });
+    const renderer = await renderPage();
+    const input = () => renderer.root.findByProps({ 'data-input': 'oauthRedirectBase' });
+    await flush(() => input().props.onChange({ currentTarget: { value: 'https://saved.example.com' } }));
+    await flush(() => renderer.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
+
+    const message = renderer.root.findByProps({ 'data-oauth-redirect-repair-message': true });
+    expect(message.props.className).toBe('hint-muted');
+    expect(message.props.className).not.toBe('hint-ok');
+  });
+
   it('keeps a newer saved address queued through client timeout and server 409', async () => {
     let rejectFirst!: (error: Error) => void;
     const first = new Promise<MockResult>((_resolve, reject) => { rejectFirst = reject; });

@@ -573,6 +573,10 @@ export function SettingsPage() {
             text: tr('settings.oauthRedirectRepairFailed', { reason: outcome.message }),
             cls: 'hint-warn-inline',
           });
+        } else if (outcome.items.length === 0) {
+          // 服务端成功但没有任何可修复目标（bots.json 可读但无符合条件的飞书 Bot）。
+          // 这不是「已补齐」：一个 Bot 都没检查，用中性提示而不是绿色成功。
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNoTargets'), cls: 'hint-muted' });
         } else {
           const incomplete = outcome.items.filter(item => item.status !== 'fixed' && item.status !== 'unchanged').length;
           setRedirectRepairMsg(incomplete > 0

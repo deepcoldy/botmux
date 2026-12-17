@@ -339,6 +339,12 @@ async function repairRedirectsAfterBinding(deps: BindCommandDependencies): Promi
       ?? (await import('../setup/open-platform-redirect-repair.js')).repairOpenPlatformRedirects;
     const outcome = await repair();
     if (outcome.ok) {
+      // 合法的空目标集（bots.json 可读但没有可修复的飞书 Bot）不是「已补齐」，
+      // 用中性说明，避免在一个 Bot 都没检查时打印成功勾选。
+      if (outcome.results.length === 0) {
+        console.log('  本机没有符合条件的自建飞书 Bot，跳过开放平台回调白名单补齐。');
+        return;
+      }
       const incomplete = outcome.results.filter(item => item.status !== 'fixed' && item.status !== 'unchanged');
       if (incomplete.length === 0) console.log('  已自动检查并补齐本机飞书 Bot 的开放平台回调白名单 ✓');
       else console.log(`  ⚠️ ${incomplete.length} 个 Bot 的回调白名单未完全补齐；可在 Dashboard 设置页扫码重试（绑定已成功）`);

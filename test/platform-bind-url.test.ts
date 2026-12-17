@@ -158,6 +158,7 @@ describe('botmux bind <platform-url>', () => {
 
   it.each([
     { name: 'login is required', failure: () => h.repair.mockResolvedValue({ ok: false, reason: 'login_required', message: 'login required' }) },
+    { name: 'load failed', failure: () => h.repair.mockResolvedValue({ ok: false, reason: 'load_failed', message: '读取本机 Bot 配置失败：EACCES' }) },
     { name: 'repair throws', failure: () => h.repair.mockRejectedValue(new Error('cookies expired')) },
   ])('keeps a committed bind successful when $name', async ({ failure }) => {
     h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
@@ -168,6 +169,30 @@ describe('botmux bind <platform-url>', () => {
     expect(h.primary).toBe(A);
     expect(process.exitCode).toBe(0);
     expect(vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n')).toContain('绑定已成功');
+  });
+
+  it('does not print the success checkmark when repair loads zero bots', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.repair.mockResolvedValue({ ok: true, results: [], wanted: [] });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain('没有符合条件的自建飞书 Bot');
+    // 修复成功那句（含 ✓）不得出现；bind 主流程自身的 ✓ 与本断言无关。
+    expect(output).not.toContain('已自动检查并补齐本机飞书 Bot 的开放平台回调白名单');
+  });
+
+  it('reports a load_failed repair honestly instead of a green checkmark', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.repair.mockResolvedValue({ ok: false, reason: 'load_failed', message: '读取本机 Bot 配置失败：EACCES' });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    const output = vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n');
+    expect(output).toContain('未自动补齐');
+    expect(output).toContain('EACCES');
+    expect(output).not.toContain('已自动检查并补齐本机飞书 Bot');
   });
 
   it('refreshes an existing platform_auto callback when rebinding', async () => {
