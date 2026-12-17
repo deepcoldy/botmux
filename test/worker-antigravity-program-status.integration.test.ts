@@ -19,6 +19,7 @@ const EVENT_TIMEOUT_MS = 30_000;
 const CASE_TIMEOUT_MS = 120_000;
 
 const READY_SCREEN = '\x1b[2J\x1b[H\r\nAntigravity ready\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+const INTERRUPTED_SCREEN = '\x1b[2J\x1b[H\r\n⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
 const ARTIFACT_REVIEW_SCREEN = '\x1b[2J\x1b[H\r\nDesign proposal ready.\r\n1 artifact · /artifact to review\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
 // Deliberately omit `esc to cancel` so screen-only heuristics would misread
 // this static approval screen as idle after 2s without OSC 7501.
@@ -40,8 +41,9 @@ interface RunHandle {
 interface WorkerFixtureOptions {
   backendType: 'pty' | 'tmux';
   cliVersion: string;
-  mode: 'approval' | 'artifact-review' | 'artifact-review-with-child-block' | 'cold-start-delayed-transcript' | 'simple';
+  mode: 'approval' | 'artifact-review' | 'artifact-review-with-child-block' | 'cold-start-delayed-transcript' | 'post-submit-quiet-working' | 'post-submit-cancel-without-idle' | 'post-submit-clear-without-terminal' | 'simple';
   delayedTranscriptMs?: number;
+  startEmpty?: boolean;
   promptInjection?: 'default' | 'none';
   botEnv?: Record<string, string>;
   hostEnv?: Record<string, string>;
@@ -102,6 +104,7 @@ const OSC = ${JSON.stringify(oscConfig)};
 const READY = ${JSON.stringify(READY_SCREEN)};
 const ARTIFACT_READY = ${JSON.stringify(ARTIFACT_REVIEW_SCREEN)};
 const APPROVAL = ${JSON.stringify(APPROVAL_SCREEN)};
+const INTERRUPTED = ${JSON.stringify(INTERRUPTED_SCREEN)};
 const mode = ${JSON.stringify(opts.mode)};
 const delayedTranscriptMs = ${JSON.stringify(opts.delayedTranscriptMs ?? 0)};
 const appDataIdx = args.indexOf('--app_data_dir');
@@ -157,6 +160,26 @@ process.stdin.on('data', chunk => {
           appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'approved reply ' + turn });
           draw('turn-1-done', (emitOsc ? OSC.done : '') + READY);
         }, 250);
+      };
+    } else if (mode === 'post-submit-clear-without-terminal' && turn === 1) {
+      draw('turn-1-working', emitOsc ? OSC.working : '');
+    } else if (mode === 'post-submit-cancel-without-idle' && turn === 1) {
+      draw('turn-1-working', emitOsc ? OSC.working : '');
+      globalThis.finishFirst = () => {
+        // The explicit empty interrupted composer renders, but the closing OSC
+        // idle and every transcript byte are deliberately absent.
+        draw('turn-1-interrupted', INTERRUPTED);
+      };
+    } else if (mode === 'post-submit-quiet-working' && turn === 1) {
+      // The model has accepted the turn and reported native working, but the
+      // first-token/footer redraw and the transcript's first byte are both
+      // still pending. The previous READY composer remains on screen.
+      draw('turn-1-working', emitOsc ? OSC.working : '');
+      globalThis.finishFirst = () => {
+        writeStreamLog();
+        appendTranscript({ source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\\n' + payload + '\\n</USER_REQUEST>' });
+        appendTranscript({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'quiet working completed' });
+        draw('turn-1-done', (emitOsc ? OSC.done : '') + READY);
       };
     } else if (mode === 'cold-start-delayed-transcript' && turn === 1) {
       // Emit OSC working immediately, but delay creating brain transcript + USER_INPUT
@@ -226,6 +249,12 @@ process.stdin.on('data', chunk => {
       }, 300);
     }
   }
+  if (mode === 'post-submit-clear-without-terminal' && input.endsWith('/clear\\r')) {
+    // Accepted clear redraws a fresh ready composer but deliberately emits no
+    // closing OSC terminal and creates no transcript for the interrupted turn.
+    draw('clear-ready', READY);
+    input = '';
+  }
 });
 setInterval(() => {
   if (globalThis.finishFirst && fs.existsSync(signalFile)) {
@@ -284,8 +313,8 @@ setInterval(() => {
       cliPathOverride: fakeCli,
       backendType: opts.backendType,
       cliVersion: opts.cliVersion,
-      prompt: 'first-prompt',
-      turnId: 'om_first',
+      prompt: opts.startEmpty ? '' : 'first-prompt',
+      turnId: opts.startEmpty ? undefined : 'om_first',
       promptInjection: opts.promptInjection ?? 'default',
       env: opts.botEnv,
       larkAppId: 'app_test',
@@ -366,6 +395,137 @@ describe('Antigravity OSC 7501 worker integration', () => {
       CASE_TIMEOUT_MS,
     );
   }
+
+  it('antigravity pty: post-submit working without a busy footer or transcript growth keeps turn authority until done', async () => {
+    await withAntigravityWorker({
+      backendType: 'pty',
+      cliVersion: '1.5.18',
+      mode: 'post-submit-quiet-working',
+      startEmpty: true,
+      promptInjection: 'none',
+      hostEnv: {
+        // Expire the adapter's independent post-write confirmation grace before
+        // the first probe, matching a cleared session whose old submit evidence
+        // no longer applies; OSC working is then the only busy evidence.
+        BOTMUX_TIME_SCALE: '0.05',
+        // Make the second probe cross the bounded stale-marker fallback too;
+        // neither that fallback nor the ordinary absent-marker probe may win.
+        BOTMUX_TEST_BUSY_READY_FALLBACK_MS: '1000',
+        BOTMUX_TEST_BUSY_STABLE_SCREEN_MS: '500',
+      },
+    }, async h => {
+      await h.waitFor(() => h.messages.some(m => m.type === 'prompt_ready'), 'empty startup became ready', WORKER_BOOT_TIMEOUT_MS);
+      const messageStart = h.messages.length;
+      h.send({
+        type: 'message',
+        content: 'cold-thinking-turn',
+        turnId: 'om_first',
+        trustedCaller: {
+          requestUserOpenId: 'ou_turn_owner',
+          requestLarkAppId: 'app_test',
+          senderType: 'user',
+        },
+      });
+      await h.waitFor(() => h.pastesAt('turn-1-working') !== undefined, 'quiet working turn submitted', EVENT_TIMEOUT_MS);
+      await h.waitFor(
+        () => h.messages.some(m => m.type === 'managed_turn_origin' && m.turnId === 'om_first'),
+        'turn user authority engaged',
+        EVENT_TIMEOUT_MS,
+      );
+      await h.waitFor(() => h.logs().includes('[program-status] status received (state=working)'), 'native working consumed');
+
+      // Two production 3.5s probes elapse. The second is beyond the compressed
+      // bounded-fallback budget, while the CLI still has written no transcript.
+      await new Promise(r => setTimeout(r, 8_000));
+      const duringTurn = h.messages.slice(messageStart);
+      expect(duringTurn.filter(m => m.type === 'prompt_ready'), `premature prompt_ready\n${h.logs()}`).toEqual([]);
+      expect(duringTurn.filter(m => m.type === 'managed_turn_origin_revoked' && m.turnId === 'om_first'),
+        'the running turn must retain its user origin for lark-cli --as user').toEqual([]);
+      expect(h.logs()).not.toContain('Released active turn authority om_first (prompt_ready)');
+
+      h.signal();
+      await h.waitFor(
+        () => h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first' && m.content.includes('quiet working completed')),
+        'done completed the quiet working turn',
+        EVENT_TIMEOUT_MS,
+      );
+      await h.waitFor(
+        () => h.messages.slice(messageStart).some(m => m.type === 'managed_turn_origin_revoked' && m.turnId === 'om_first'),
+        'terminal released turn authority',
+        EVENT_TIMEOUT_MS,
+      );
+    });
+  }, 120_000);
+
+  it('antigravity pty: accepted /clear retires the old root working cycle and requires fresh screen idle without an OSC terminal', async () => {
+    await withAntigravityWorker({
+      backendType: 'pty',
+      cliVersion: '1.5.18',
+      mode: 'post-submit-clear-without-terminal',
+      startEmpty: true,
+      promptInjection: 'none',
+      hostEnv: { BOTMUX_TIME_SCALE: '0.05' },
+    }, async h => {
+      await h.waitFor(() => h.messages.some(m => m.type === 'prompt_ready'), 'empty startup became ready', WORKER_BOOT_TIMEOUT_MS);
+      const messageStart = h.messages.length;
+      h.send({ type: 'message', content: 'work-before-clear', turnId: 'om_first' });
+      await h.waitFor(() => h.pastesAt('turn-1-working') !== undefined, 'working before clear', EVENT_TIMEOUT_MS);
+      await new Promise(r => setTimeout(r, 4_500));
+      expect(h.messages.slice(messageStart).some(m => m.type === 'prompt_ready')).toBe(false);
+
+      const clearStart = h.messages.length;
+      h.send({ type: 'raw_input', content: '/clear', turnId: 'om_clear' });
+      await h.waitFor(() => h.pastesAt('clear-ready') !== undefined, 'clear accepted and fresh composer redrawn', EVENT_TIMEOUT_MS);
+      await h.waitFor(
+        () => h.messages.slice(clearStart).some(m => m.type === 'prompt_ready'),
+        'fresh screen quiescence recovered the cleared root cycle without a native terminal',
+        EVENT_TIMEOUT_MS,
+      );
+    });
+  }, 120_000);
+
+  it('antigravity pty: a fresh pre-transcript interrupted composer releases working and user authority even if OSC idle is lost', async () => {
+    await withAntigravityWorker({
+      backendType: 'pty',
+      cliVersion: '1.5.18',
+      mode: 'post-submit-cancel-without-idle',
+      startEmpty: true,
+      promptInjection: 'none',
+      hostEnv: { BOTMUX_TIME_SCALE: '0.05' },
+    }, async h => {
+      await h.waitFor(() => h.messages.some(m => m.type === 'prompt_ready'), 'empty startup became ready', WORKER_BOOT_TIMEOUT_MS);
+      const messageStart = h.messages.length;
+      h.send({
+        type: 'message', content: 'cancel-before-transcript', turnId: 'om_first',
+        trustedCaller: { requestUserOpenId: 'ou_turn_owner', requestLarkAppId: 'app_test', senderType: 'user' },
+      });
+      await h.waitFor(() => h.pastesAt('turn-1-working') !== undefined, 'turn submitted', EVENT_TIMEOUT_MS);
+      await h.waitFor(() => h.logs().includes('[program-status] status received (state=working)'), 'native working consumed');
+      await new Promise(r => setTimeout(r, 4_500));
+      expect(h.messages.slice(messageStart).some(m => m.type === 'prompt_ready')).toBe(false);
+      expect(h.messages.slice(messageStart).some(m => m.type === 'managed_turn_origin_revoked')).toBe(false);
+
+      h.signal();
+      await h.waitFor(() => h.pastesAt('turn-1-interrupted') !== undefined, 'fresh interrupted composer rendered');
+      await h.waitFor(
+        () => h.messages.some(m => m.type === 'turn_terminal' && m.turnId === 'om_first'
+          && m.status === 'ambiguous' && m.errorCode === 'antigravity_interrupted'),
+        'unstarted owner settled as interrupted without inventing a transcript start',
+        EVENT_TIMEOUT_MS,
+      );
+      await h.waitFor(
+        () => h.messages.slice(messageStart).some(m => m.type === 'managed_turn_origin_revoked' && m.turnId === 'om_first'),
+        'interrupted terminal released user authority',
+        EVENT_TIMEOUT_MS,
+      );
+      await h.waitFor(
+        () => h.messages.slice(messageStart).some(m => m.type === 'prompt_ready'),
+        'lost OSC idle was superseded by the exact interrupted terminal',
+        EVENT_TIMEOUT_MS,
+      );
+      expect(h.messages.some(m => m.type === 'final_output' && m.turnId === 'om_first')).toBe(false);
+    });
+  }, 120_000);
 
   it('antigravity pty: OSC 7501 working refreshes pre-start lease across >20s cold-start transcript delay and delivers first-turn final_output', async () => {
     await withAntigravityWorker({

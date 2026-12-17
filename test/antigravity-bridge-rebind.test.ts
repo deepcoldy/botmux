@@ -1229,6 +1229,72 @@ describe('Antigravity bridge ticker and spawn observer honor the adapter session
     }]);
   });
 
+  it('requires a fresh interrupted frame for an OSC-proven unstarted owner and retries a failed terminal IPC', () => {
+    const rig = makeInterruptedWorkerRig('running tool', { deferStart: true });
+    const owner = rig.queue.peek()[0]!;
+    const fireIdle = vi.fn();
+    rig.scope.backendScreenRevision = 7;
+    rig.scope.idleDetector = { programStatusHeldWorking: () => true, fireIdle };
+    rig.scope.emitTurnTerminal = vi.fn();
+    rig.scope.noteAntigravityWorkingOwner();
+    expect(rig.scope.antigravityObservedWorkingOwner).toBe(owner);
+
+    // The interrupted screen predates this owner's OSC working evidence. A
+    // same-revision replay is not cancellation evidence for the new turn.
+    rig.tick();
+    expect(rig.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(fireIdle).not.toHaveBeenCalled();
+
+    rig.scope.backendScreenRevision++;
+    rig.tick();
+    expect(rig.scope.emitTurnTerminal).not.toHaveBeenCalled();
+
+    // The owner must first observe a non-interrupted authoritative frame. Only
+    // a subsequent interrupted revision is a fresh cancellation.
+    rig.setScreen('Working…\nesc to cancel');
+    rig.scope.backendScreenRevision++;
+    rig.tick();
+    expect(rig.scope.emitTurnTerminal).not.toHaveBeenCalled();
+
+    rig.setScreen(rig.interruptedScreen);
+    rig.scope.backendScreenRevision++;
+    rig.scope.emitTurnTerminal.mockImplementationOnce(() => { throw new Error('ipc unavailable'); });
+    expect(() => rig.tick()).toThrow('ipc unavailable');
+    // A half-completed terminal write must leave the exact owner retryable.
+    expect(rig.scope.antigravityObservedWorkingOwner).toBe(owner);
+    expect(rig.queue.peek()).toContain(owner);
+
+    rig.tick();
+    expect(rig.scope.emitTurnTerminal).toHaveBeenCalledTimes(2);
+    expect(rig.scope.emitTurnTerminal).toHaveBeenLastCalledWith(
+      'om_first', 'ambiguous', 'antigravity_interrupted', undefined,
+    );
+    expect(fireIdle).toHaveBeenCalledTimes(1);
+
+    // Successful retirement clears the working-owner latch, so a static old
+    // interrupted viewport cannot emit the same terminal again.
+    rig.tick();
+    expect(rig.scope.emitTurnTerminal).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])('releases interrupted OSC working only without a started successor (successor=%s)', withSuccessor => {
+    const rig = makeInterruptedWorkerRig('running tool');
+    const fireIdle = vi.fn();
+    rig.scope.idleDetector = { programStatusHeldWorking: () => true, fireIdle };
+    rig.observeWorking('Working…\nesc to cancel\r');
+    if (withSuccessor) {
+      rig.queue.mark('om_next', 'Next request', Date.now());
+      rig.queue.peek().find(turn => turn.turnId === 'om_next')!.started = true;
+    }
+    rig.setScreen(rig.interruptedScreen);
+    rig.tick();
+
+    expect(rig.queue.drainEmittable()).toMatchObject([{
+      turnId: 'om_first', finalText: '', terminalErrorCode: 'antigravity_interrupted',
+    }]);
+    expect(fireIdle).toHaveBeenCalledTimes(withSuccessor ? 0 : 1);
+  });
+
   it('does not arm a successor from a finalized predecessor\'s trailing busy output', () => {
     const rig = makeInterruptedWorkerRig('running tool');
     rig.queue.ingest([{ uuid: 'a-final', timestampMs: Date.now(), kind: 'assistant_final', text: 'done' }]);

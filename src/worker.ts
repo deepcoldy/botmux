@@ -10344,6 +10344,23 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       onAccepted: () => {
         revokePromptReadiness();
         idleDetector?.reset({ inputCycle: true });
+        const rawCommand = msg.content.trim().toLowerCase();
+        const isClearOrNew = rawCommand === '/clear' || rawCommand.startsWith('/clear ')
+          || rawCommand === '/new' || rawCommand.startsWith('/new ');
+        if (isClearOrNew && cliAdapter?.id === 'antigravity'
+          && idleDetector?.programStatusHeldBusy?.()) {
+          // /clear and /new invalidate the old ROOT input cycle, not a blind
+          // timeout. Preserve any live child gates/tasks; with no child left,
+          // the detector hands readiness back to the NEXT fresh screen evidence
+          // instead of releasing at the command-write instant.
+          idleDetector.clearRootProgramStatus?.({ app: 'antigravity' });
+        }
+        // A raw command advances currentBotmuxTurnId, invalidating the previous
+        // probe's ownership check. If a working/child hold survives the reset,
+        // explicitly re-arm it for the new identity instead of going silent.
+        if (typeof programStatusHoldsBusyProbe === 'function' && programStatusHoldsBusyProbe()) {
+          scheduleBusyPatternIdleProbe(`${cliName()} raw-input`);
+        }
         if (typeof armLocalPassthroughTurn === 'function') {
           armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
         }
@@ -18542,6 +18559,14 @@ let antigravityQuietCandidateAgeKey: string | undefined;
 let antigravityQuietCandidateAgeOffset: number | undefined;
 let antigravityQuietCandidateFirstSeenAtMs: number | undefined;
 let antigravityObservedWorkingOwner: CodexPendingTurn | undefined;
+/** OSC/PTY working evidence boundary for an owner whose transcript has not
+ * started yet. An interrupted viewport must be rendered AFTER this boundary. */
+let antigravityWorkingOwnerGeneration = 0;
+let antigravityWorkingOwnerScreenRevision = 0;
+/** Whether this owner has authoritative non-interrupted screen evidence at or
+ * after its working boundary. Required before an unstarted owner may consume a
+ * later Interrupted frame; a same-content revision bump alone proves nothing. */
+let antigravityWorkingOwnerSawNonInterrupted = false;
 let antigravityWorkingScanTail = '';
 let antigravityWorkingScanGeneration = 0;
 /** The interrupted viewport belongs to the owner seen when that episode first
@@ -28132,6 +28157,16 @@ function noteAntigravityWorkingOwner(): void {
     ? turns.find(turn => !turn.started && turn.finalText === undefined && !turn.passedBySuccessor)
     : undefined);
   if (nextOwner && antigravityObservedWorkingOwner !== nextOwner) {
+    antigravityWorkingOwnerGeneration = cliSpawnGeneration;
+    antigravityWorkingOwnerScreenRevision = backendScreenRevision;
+    antigravityWorkingOwnerSawNonInterrupted = false;
+    try {
+      const workingScreen = backend && backendScreenEvidenceIsAuthoritativeForMutation()
+        ? captureBackendScreen(backend)
+        : '';
+      antigravityWorkingOwnerSawNonInterrupted = !!workingScreen
+        && !isAntigravityInterruptedScreen(workingScreen);
+    } catch { /* An unreadable baseline must not lend an old interrupt to this owner. */ }
     antigravityInterruptedViewport = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
   }
@@ -28190,8 +28225,15 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const candidate = state.provisionalFinal;
   const owner = codexBridgeQueue.peek().find(turn => turn.started && turn.finalText === undefined
     && (!state.sourceTurnId || state.sourceTurnId === turn.sourceTurnId));
+  const observedWorkingOwner = antigravityObservedWorkingOwner;
+  const unstartedWorkingOwner = observedWorkingOwner && !observedWorkingOwner.started
+    && observedWorkingOwner.finalText === undefined
+    && codexBridgeQueue.peek().includes(observedWorkingOwner)
+    ? observedWorkingOwner
+    : undefined;
+  const interruptedOwner = owner ?? unstartedWorkingOwner;
   let screen: string | undefined;
-  if ((candidate || owner) && backend && backendScreenEvidenceIsAuthoritativeForMutation()
+  if ((candidate || interruptedOwner) && backend && backendScreenEvidenceIsAuthoritativeForMutation()
     && cliAdapter?.busyPattern && cliAdapter.readyPattern) {
     try {
       screen = typeof captureAntigravityFooterScreen === 'function'
@@ -28204,19 +28246,34 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
   const interrupted = !!screen && !busy && isAntigravityInterruptedScreen(screen);
   if (!interrupted) {
     antigravityInterruptedFallbackWatchdog.observe(undefined);
-    if (screen) antigravityInterruptedViewport = undefined;
+    if (screen) {
+      if (unstartedWorkingOwner && antigravityWorkingOwnerGeneration === cliSpawnGeneration) {
+        antigravityWorkingOwnerSawNonInterrupted = true;
+      }
+      antigravityInterruptedViewport = undefined;
+    }
   }
   if (interrupted && screen) {
     // A surviving viewport can show the previous turn's interrupt after the
     // next input was recorded. Its first owner alone may use it; working
     // evidence shortens the wait, never transfers that viewport to a successor.
     if (!antigravityInterruptedViewport) {
-      antigravityInterruptedViewport = { owner: owner ?? antigravityObservedWorkingOwner };
+      antigravityInterruptedViewport = { owner: interruptedOwner };
       antigravityInterruptedFallbackWatchdog.observe(undefined);
     }
-    const sameViewportOwner = !!owner && antigravityInterruptedViewport.owner === owner;
-    let maySettle = sameViewportOwner && antigravityObservedWorkingOwner === owner;
-    if (sameViewportOwner && !maySettle && !owner.restoredFromJournal
+    const sameViewportOwner = !!interruptedOwner && antigravityInterruptedViewport.owner === interruptedOwner;
+    // OSC can prove a new owner before its first transcript/footer byte. An
+    // interrupted screen already visible at that boundary belongs to the old
+    // turn: require an authoritative non-interrupted observation and a later
+    // screen revision before accepting a subsequent interrupt for this owner.
+    const freshUnstartedViewport = interruptedOwner?.started === true || (
+      antigravityWorkingOwnerGeneration === cliSpawnGeneration
+      && antigravityWorkingOwnerSawNonInterrupted
+      && backendScreenRevision > antigravityWorkingOwnerScreenRevision
+    );
+    let maySettle = sameViewportOwner && antigravityObservedWorkingOwner === interruptedOwner
+      && freshUnstartedViewport;
+    if (sameViewportOwner && !maySettle && owner && !owner.restoredFromJournal
       && replyDeliveryMode() === 'send' && !zeroPromptTerminalSync() && !lastInitConfig?.adoptMode) {
       // Ordinary send mode has no generic missing-final watchdog. Bound this
       // last-resort ambiguous terminal by exact owner, transcript and PTY
@@ -28229,7 +28286,16 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     } else if (!maySettle) {
       antigravityInterruptedFallbackWatchdog.observe(undefined);
     }
-    if (!owner || !sameViewportOwner || !maySettle) return;
+    if (!interruptedOwner || !sameViewportOwner || !maySettle) return;
+    if (!interruptedOwner.started) {
+      // OSC proved this exact write cycle, but no USER_INPUT ever landed. The
+      // queue cannot route a native abort to an unstarted head, so retire that
+      // exact head through the ordinary terminal path instead of inventing a
+      // transcript start. Keep the viewport/owner latched if IPC throws.
+      emitTurnTerminal(
+        interruptedOwner.turnId, 'ambiguous', 'antigravity_interrupted', interruptedOwner.dispatchAttempt,
+      );
+    }
     structuredBridgeDriverState = clearAntigravityTranscriptTurnState(state);
     antigravityObservedWorkingOwner = undefined;
     antigravityInterruptedFallbackWatchdog.observe(undefined);
@@ -28237,16 +28303,26 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     // its latch suppress a successor turn's provisional final on a bare prompt.
     antigravityFooterSubagents = 0;
     antigravityHeldForFooterSubagents = false;
-    codexBridgeQueue.ingest([{
-      uuid: `${owner.turnId}:${owner.dispatchAttempt ?? 0}:antigravity_interrupted`,
-      timestampMs: Date.now(),
-      kind: 'turn_aborted',
-      text: '',
-      sourceSessionId: owner.sourceSessionId,
-      sourceTurnId: owner.sourceTurnId,
-      terminalErrorCode: 'antigravity_interrupted',
-    }]);
+    if (interruptedOwner.started) {
+      codexBridgeQueue.ingest([{
+        uuid: `${interruptedOwner.turnId}:${interruptedOwner.dispatchAttempt ?? 0}:antigravity_interrupted`,
+        timestampMs: Date.now(),
+        kind: 'turn_aborted',
+        text: '',
+        sourceSessionId: interruptedOwner.sourceSessionId,
+        sourceTurnId: interruptedOwner.sourceTurnId,
+        terminalErrorCode: 'antigravity_interrupted',
+      }]);
+    }
     emitReadyCodexTurns();
+    // The interrupted terminal is the exact turn boundary. If its closing OSC
+    // idle was lost, release the lingering working hold only after the queue
+    // proves no started successor is still executing. fireIdle itself retains
+    // every blocked permission/question veto.
+    if (idleDetector?.programStatusHeldWorking()
+      && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
+      idleDetector.fireIdle();
+    }
     return;
   }
   if (antigravityObservedWorkingOwner !== owner) {
@@ -46562,6 +46638,18 @@ function viewportShowsIdlePrompt(be: SessionBackend): boolean {
 function cliProcessAliveProbe(be: SessionBackend): () => boolean | undefined {
   return () => cliProcessAliveFromBackend(be);
 }
+
+/** Antigravity's exact transcript terminal independently releases a lingering
+ * OSC working through fireIdle(), so screen absence must not retire that hold.
+ * Keep this Antigravity-only: Pi / oh-my-pi deliberately retain the post-submit
+ * screen probe as their lost-idle recovery, while Codex / TraeX declare
+ * reliableTurnTerminal and do not arm the ordinary post-submit probe chain. */
+function programStatusHoldsBusyProbe(): boolean {
+  return cliAdapter?.id === 'antigravity'
+    && cliAdapter.programStatusYieldsToTranscriptTerminal === true
+    && idleDetector?.programStatusHeldBusy?.() === true;
+}
+
 /** Record that prompt-ready is being withheld by a busy signal. */
 function deferBusyReady(reason: 'busy-marker' | 'db-busy', source: string): void {
   busyReadyDeferral.defer({
@@ -46581,6 +46669,11 @@ function warnPromptReadySkipped(reason: PromptReadySkipReason, detail?: string):
 
 function deferPromptReadyWhileBusy(source: string, be: SessionBackend): boolean {
   if (traexQuestionHoldsIdle(source, be)) {
+    scheduleBusyPatternIdleProbe(source);
+    return true;
+  }
+  if (programStatusHoldsBusyProbe()) {
+    log(`${source}: program status authoritatively reports busy; deferring prompt ready`);
     scheduleBusyPatternIdleProbe(source);
     return true;
   }
@@ -46665,6 +46758,10 @@ function probeBusyPatternIdle(
   if (traexQuestionHoldsIdle(source, be)) return false;
   if (idleDetector?.programStatusActive?.() && (idleDetector?.programStatusBlock?.() ?? null) !== null) {
     log(`${source} idle probe skipped: program status authoritatively reports blocked`);
+    return false;
+  }
+  if (programStatusHoldsBusyProbe()) {
+    log(`${source} idle probe skipped: program status authoritatively reports busy`);
     return false;
   }
   const probeGeneration = cliSpawnGeneration;
@@ -46881,7 +46978,8 @@ function probeBusyPatternIdle(
           log(`${source} idle probe: screen settle degraded; finalizing from the last successful snapshot`);
         }
         // Agy may append a tool call during an async ZMX capture without
-        // changing the composer or its screen revision.
+        // changing the composer or its screen revision. The defer gate also
+        // revalidates an OSC working report that arrived during the await.
         if (cliAdapter?.id === 'antigravity' && deferPromptReadyWhileBusy(source, be)) return;
         markPromptReadyFromBusyProbe(be);
         if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
@@ -47010,6 +47108,13 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
 function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): boolean {
+  // This fallback may retire only a screen glyph, never the CLI's authoritative
+  // working/blocked record. Native done/idle/error, an exact transcript terminal
+  // or the adapter's bounded stale-OSC recovery owns that release instead.
+  if (programStatusHoldsBusyProbe()) {
+    busyReadyFallbackGate.reset();
+    return false;
+  }
   if (!backendScreenEvidenceIsAuthoritativeForMutation() || !cliAdapter?.busyPattern) return false;
   const currentCliSid = lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
   const sessionStateBusy = !!cliAdapter.isSessionBusy?.({

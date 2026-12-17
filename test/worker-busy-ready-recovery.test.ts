@@ -9,6 +9,9 @@ import { SessionEventGateway } from '../src/core/session-event-gateway.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { CURSOR_FOLLOW_UPS_PANEL, createCursorAdapter } from '../src/adapters/cli/cursor.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
+import { createOhMyPiAdapter } from '../src/adapters/cli/oh-my-pi.js';
+import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
+import { IdleDetector, type ProgramStatusEvent } from '../src/utils/idle-detector.js';
 
 /** Real recovery, probe loop, async settle continuation and bounded fallback.
  * Only screen/backend I/O and the final publication are injected. */
@@ -53,7 +56,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
   scope.busyReadyDeferral.defer({ reason: 'busy-marker', source: 'initial', turnId: 'turn-1', dispatchAttempt: 1 });
   for (const name of ['cancelTurnTerminalReadyRecovery', 'markPromptReadyFromBusyProbe',
     'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
-    'scheduleBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker',
+    'scheduleBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker', 'programStatusHoldsBusyProbe',
     'recoverDeferredPromptReadyAtTurnTerminal', 'stopReattachIdleProbe']) scope[name] = loadWorkerFunction(name, scope);
   scope.scheduleReattachIdleProbe = loadWorkerFunction('scheduleReattachIdleProbe', scope);
   const recover = () => scope.recoverDeferredPromptReadyAtTurnTerminal({ turnId: 'turn-1', dispatchAttempt: 1 });
@@ -670,6 +673,130 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.idleDetector.reset).toHaveBeenCalled();
     expect(h.scope.isPromptReady).toBe(false);
     expect(h.scope.forceReadyAfterTurnTerminal).toBe(false);
+  });
+});
+
+describe('OSC 7501 working holds busy-pattern idle probes', () => {
+  function programStatusHarness() {
+    const h = harness();
+    // Keep the real Antigravity OSC/screen capabilities, but isolate the
+    // adapter's filesystem-backed session busy probe from this screen test.
+    const adapter = Object.assign(createAntigravityAdapter('/bin/agy'), { isSessionBusy: () => false });
+    const detector = new IdleDetector(adapter);
+    detector.reset({ inputCycle: true });
+    Object.assign(h.scope, {
+      cliAdapter: adapter,
+      idleDetector: detector,
+      awaitingFirstPrompt: false,
+      screen: '\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n',
+    });
+    return { ...h, adapter, detector };
+  }
+
+  function report(detector: IdleDetector, state: ProgramStatusEvent['state']): void {
+    detector.observeProgramStatus({ state, app: 'antigravity' });
+  }
+
+  it('antigravity: neither the post-submit probe nor its bounded fallback overrides working', async () => {
+    const { scope, detector } = programStatusHarness();
+    report(detector, 'working');
+    expect(detector.programStatusHeldBusy()).toBe(true);
+
+    scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    // Cross several probe ticks and both compressed bounded-fallback budgets.
+    await vi.advanceTimersByTimeAsync(12_000);
+
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.isPromptReady).toBe(false);
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    // The native terminal remains authoritative and the already-armed retry
+    // chain publishes readiness without any additional screen output.
+    report(detector, 'done');
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.isPromptReady).toBe(true);
+  });
+
+  it.each(['idle', 'error'] as const)('antigravity: %s releases a held working probe', async state => {
+    const { scope, detector } = programStatusHarness();
+    report(detector, 'working');
+    scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    report(detector, state);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+    expect(scope.isPromptReady).toBe(true);
+  });
+
+  it('antigravity: an exact transcript terminal releases a lingering working hold', async () => {
+    const { scope, detector } = programStatusHarness();
+    report(detector, 'working');
+    scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+
+    detector.noteTranscriptTerminal();
+    detector.fireIdle();
+    expect(detector.programStatusHeldBusy()).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('revalidates working after an async screen settle before publishing ready', async () => {
+    const h = harness({ settle: true });
+    const adapter = Object.assign(createAntigravityAdapter('/bin/agy'), { isSessionBusy: () => false });
+    const detector = new IdleDetector(adapter);
+    detector.reset({ inputCycle: true });
+    Object.assign(h.scope, {
+      cliAdapter: adapter,
+      idleDetector: detector,
+      awaitingFirstPrompt: false,
+      screen: '\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n',
+      deferBusyReady: vi.fn(),
+    });
+    h.scope.deferPromptReadyWhileBusy = loadWorkerFunction('deferPromptReadyWhileBusy', h.scope);
+    let finish!: (value: { proceed: boolean }) => void;
+    h.scope.settleBackendScreenBeforeIdle.mockImplementationOnce(
+      () => new Promise(resolve => { finish = resolve; }),
+    );
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+
+    // OSC working arrives after the probe's initial screen check but before
+    // the async authoritative-screen settle completes.
+    report(detector, 'working');
+    finish({ proceed: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+
+    report(detector, 'done');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['pi', () => createPiAdapter('/bin/pi')],
+    ['oh-my-pi', () => createOhMyPiAdapter('/bin/omp')],
+  ] as const)('%s: retains the existing lost-idle screen recovery contract', async (_cliId, makeAdapter) => {
+    const h = harness();
+    const adapter = makeAdapter();
+    const detector = new IdleDetector(adapter);
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'pi' });
+    Object.assign(h.scope, {
+      cliAdapter: adapter,
+      idleDetector: detector,
+      awaitingFirstPrompt: false,
+      screen: 'composer without a busy footer',
+    });
+
+    h.scope.scheduleBusyPatternIdleProbe('post-submit');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
   });
 });
 
