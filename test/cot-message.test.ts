@@ -1900,6 +1900,31 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     expect(JSON.parse(pathResult.content.content).language).toBe('python');
   });
 
+  it('preserves language for a truncated long path via the full subject and for a bare path arg', async () => {
+    // Compat: a >600-char path cuts the args JSON but the transcript supplied
+    // the full subject; the extension must still resolve (regression in a393).
+    const longPath = `/root/iserver/botmux/src/${'very/deep/nested/directory/structure/that/goes/on/'.repeat(14)}module.ts`;
+    expect(longPath.length).toBeGreaterThan(600);
+    const dsLong = makeDs();
+    handleCotThinkingUpdate(dsLong, upd([
+      { kind: 'tool_call', id: 'long', name: 'Read', args: `{"file_path":"${longPath}`, subject: longPath },
+      { kind: 'tool_result', id: 'long', result: 'export const x = 1;' },
+    ]));
+    await flush();
+    const longBlock = JSON.parse(pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'long')!.content.content);
+    expect(longBlock.language).toBe('typescript');
+
+    // Bare non-JSON path argument (legacy) still highlights.
+    const dsBare = makeDs();
+    handleCotThinkingUpdate(dsBare, upd([
+      { kind: 'tool_call', id: 'bare', name: 'Read', args: '/repo/bare.py' },
+      { kind: 'tool_result', id: 'bare', result: 'ok' },
+    ]));
+    await flush();
+    const bareBlock = JSON.parse(pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'bare')!.content.content);
+    expect(bareBlock.language).toBe('python');
+  });
+
   it('recovers codemode script from truncated JSON args including escaped backslashes and ignores malformed fragments', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([

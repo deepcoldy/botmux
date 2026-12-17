@@ -51,7 +51,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFile
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
-import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
+import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
 import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
@@ -643,17 +643,19 @@ export async function sweepOrphanCotMessages(
               ),
               rec.larkAppId,
             );
-            // Durably advance the clock BEFORE the PUT. If the server accepts
-            // the notice but the ACK is lost (or complete later fails), the
-            // retry must not reuse the same timestamps and be reordered. The
-            // span stays open and noticeSent stays unset until code===0.
+            // Durably advance the clock BEFORE the PUT. This checkpoint is a
+            // precondition for sending: if it cannot be written we must not PUT
+            // unchecked events (otherwise an ACK loss would make the retry reuse
+            // timestamps). A write/rename failure propagates to the outer catch,
+            // which skips the PUT and still runs completion below. If the server
+            // accepts the notice but the ACK is lost (or complete later fails),
+            // the persisted clock makes the retry strictly monotonic. The span
+            // stays open and noticeSent stays unset until explicit code===0.
             const advancedTimestamp = validMarkerTimestamp(orphanClock.lastEventTimestamp);
             if (advancedTimestamp !== undefined) {
-              try {
-                const preTmp = `${p}.${process.pid}.pretmp`;
-                writeFileSync(preTmp, JSON.stringify({ ...rec, lastEventTimestamp: advancedTimestamp }), { mode: 0o600 });
-                renameSync(preTmp, p);
-              } catch { /* best-effort; the PUT/success write still proceeds */ }
+              const preTmp = `${p}.${process.pid}.pretmp`;
+              writeFileSync(preTmp, JSON.stringify({ ...rec, lastEventTimestamp: advancedTimestamp }), { mode: 0o600 });
+              renameSync(preTmp, p);
             }
             const noticeResponse = await c.request({
               method: 'PUT',
@@ -1443,11 +1445,23 @@ function buildToolCallResultContent(
  * path whose extension survives only in the full input is still highlighted.
  */
 function languagePathForEntry(entry: { args: string; subject?: string }): string | undefined {
-  const trimmed = (entry.args ?? '').trim();
-  if (trimmed.startsWith('{')) {
-    return pathSubjectFromArgsString(trimmed) || undefined;
+  const raw = (entry.args ?? '').trim();
+  if (raw.startsWith('{')) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      // Complete structured input: source is known, only path fields qualify.
+      return pathSubjectFromInputObject(parsed) || undefined;
+    }
+    // Truncated JSON: recover a closed path field; if that fails (the path is
+    // cut mid-value) fall back to the transcript's full-input subject so a long
+    // path whose extension survives only in the full subject stays highlighted.
+    return pathSubjectFromArgsString(raw) || (entry.subject ? toolTitleSubject(entry).full : undefined);
   }
-  return entry.subject ? toolTitleSubject(entry).full : undefined;
+  // Empty or bare (non-JSON) args: legacy behavior uses the args text itself
+  // (e.g. a bare `/repo/bare.py`) or the transcript-provided full subject.
+  if (entry.subject) return toolTitleSubject(entry).full;
+  return raw ? subjectFromArgsString(raw) : undefined;
 }
 
 function resultLanguage(toolName: string | undefined, pathSubject: string | undefined): string | undefined {
@@ -1767,7 +1781,14 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (state.finishStatus === 'done') {
           terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }, state));
         }
-        if (terminalEvents.length > 0) await apiAppend(ds, state, terminalEvents);
+        if (terminalEvents.length > 0) {
+          // Checkpoint the advanced terminal clock BEFORE the PUT so a crash
+          // after Feishu accepts REASONING_END/RUN_FINISHED but before the
+          // span clears cannot make recovery reuse the terminal timestamps.
+          // reasoningOpenId is retained until the append returns.
+          recordCotOrphanMarker(ds, state);
+          await apiAppend(ds, state, terminalEvents);
+        }
         if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
@@ -1884,6 +1905,14 @@ export function handleCotThinkingUpdate(
     };
     states.set(ds, state);
     rememberRecentState(ds, state);
+  }
+  // A recovered marker may carry noticeSent=true for the PREVIOUS closure. That
+  // dedup must only cover a resume with no new work: once a real update arrives
+  // (new reasoning/tool/text generation), invalidate it so a later abandonment
+  // sends a fresh notice instead of being suppressed by the stale flag.
+  if (state.noticeSent === true) {
+    state.noticeSent = false;
+    recordCotOrphanMarker(ds, state);
   }
   state.pendingEntries = msg.entries;
   state.owns ??= owns;

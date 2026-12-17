@@ -939,4 +939,66 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
     expect(secondTs.length).toBeGreaterThan(0);
     expect(Math.min(...secondTs)).toBeGreaterThan(Math.max(...firstPutEvents));
   });
+
+  it('invalidates a recovered noticeSent flag once new work arrives after resume', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 2,
+      reasoningOpenId: 'reasoning-om_turn-2', noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    // The first real update after resume is a new generation of work.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'text', text: 'new work' }] });
+    await flush();
+    expect(marker().noticeSent).toBeUndefined();
+  });
+
+  it('does not send the orphan notice when the pre-PUT clock checkpoint cannot be written', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const markerPath = join(dir, 'cot1.json');
+    writeFileSync(markerPath, JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      reasoningOpenId: 'r-open', lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+    // Block the mandatory `.pretmp` checkpoint with a directory.
+    const pretmp = `${markerPath}.${process.pid}.pretmp`;
+    mkdirSync(pretmp);
+    try {
+      await sweepOrphanCotMessages('app1');
+      const putCalls = request.mock.calls.filter(([r]: any) => r.method === 'PUT');
+      expect(putCalls).toHaveLength(0);
+    } finally {
+      rmSync(pretmp, { recursive: true, force: true });
+    }
+  });
+
+  it('checkpoints the advanced terminal clock before the terminal PUT so recovery cannot reuse it', async () => {
+    vi.setSystemTime(1_700_000_070_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'terminal clock');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    let checkpointDuringTerminalPut: number | undefined;
+    let terminalTs: number | undefined;
+    intercept = (req: any) => {
+      if (req.method === 'PUT' && req.data.events?.some((e: any) => e.event_type === 'REASONING_END')) {
+        terminalTs = Math.max(...req.data.events.map((e: any) => e.timestamp));
+        try { checkpointDuringTerminalPut = JSON.parse(readFileSync(join(dataDir, 'cot-orphans', 'cot1.json'), 'utf8')).lastEventTimestamp; } catch { /* marker may be gone */ }
+      }
+      return undefined; // deliver
+    };
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+    expect(terminalTs).toBeDefined();
+    // The marker observed inside the terminal PUT already carries the advanced
+    // terminal clock (>= the last terminal event), not the pre-terminal value.
+    expect(checkpointDuringTerminalPut).toBeGreaterThanOrEqual(terminalTs!);
+  });
 });
