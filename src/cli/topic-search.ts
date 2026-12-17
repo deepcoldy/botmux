@@ -44,7 +44,7 @@ export function parseTopicArguments(args: readonly string[]): TopicArguments {
   }
   if (command === 'show') {
     const limit = number('--limit',200);
-    if (words.length !== 1 || limit < 1 || limit > 2000) throw new TopicQueryError('show 需要一个 anchor/messageId，limit 为 1..2000');
+    if (words.length !== 1 || limit < 1 || limit > 2000) throw new TopicQueryError('show 需要一个 anchor/messageId/threadId，limit 为 1..2000');
     return { command,target: words[0],limit,format };
   }
   if (words.length) throw new TopicQueryError('多余的位置参数');
@@ -72,9 +72,14 @@ function prepareRebuild(dataDir: string): void {
     for (const candidate of [path,`${path}-wal`,`${path}-shm`]) rmSync(candidate,{ force: true });
   }
 }
+export interface TopicSearchCommandDeps {
+  beforeThreadRootLookup?(): Promise<void>;
+  resolveThreadRoot?(threadId: string): Promise<string | undefined>;
+}
+
 export async function topicSearchCommand(args: readonly string[], io: {
   out(text: string): void; err(text: string): void;
-} = { out: text => { process.stdout.write(text); },err: text => { process.stderr.write(text); } }): Promise<number> {
+} = { out: text => { process.stdout.write(text); },err: text => { process.stderr.write(text); } }, deps: TopicSearchCommandDeps = {}): Promise<number> {
   let parsed: TopicArguments;
   try { parsed = parseTopicArguments(args); }
   catch (error) { io.err(`${error instanceof Error ? error.message : String(error)}\n`); return 2; }
@@ -101,7 +106,20 @@ export async function topicSearchCommand(args: readonly string[], io: {
       }
       return value.results.length ? 0 : 1;
     }
-    const value = showTopic(dataDir,parsed.target,parsed.limit);
+    let target = parsed.target;
+    if (target.startsWith('omt_')) {
+      await deps.beforeThreadRootLookup?.();
+      const resolveThreadRoot = deps.resolveThreadRoot ?? (async (threadId: string) => {
+        const appId = process.env.BOTMUX_LARK_APP_ID;
+        if (!appId) throw new TopicQueryError('omt_ 反解需要当前 Bot 身份（BOTMUX_LARK_APP_ID）');
+        const { getThreadRootMessageId } = await import('../im/lark/client.js');
+        return getThreadRootMessageId(appId, threadId);
+      });
+      const root = await resolveThreadRoot(target);
+      if (!root) return 1;
+      target = root;
+    }
+    const value = showTopic(dataDir,target,parsed.limit);
     if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...value,index: status.index,coverage: status.coverage })+'\n');
     else if (value) for (const doc of value.documents) io.out(`${localTime(doc.time_ms)} ${doc.kind} ${doc.sender_name ?? doc.sender_type ?? ''}\n${doc.text}\n`);
     return value ? 0 : 1;
