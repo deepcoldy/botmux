@@ -609,6 +609,39 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
   });
 
+  it('republishes the bound owner when the worker origin arrives after the pre-dispatch publication', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    const origin = w.ds.managedTurnOrigin;
+    delete w.ds.managedTurnOrigin;
+    await w.prepare();
+    expect(w.material()).toContain('[reason=no_sender]');
+    w.ds.managedTurnOrigin = origin;
+    await w.restore();
+    expect(w.material()).toContain('/home/ou_boundowner');
+    expect(resolveLarkCliHomeForTurn).toHaveBeenCalledWith('ou_boundowner');
+  });
+
+  it('does not republish an earlier-published bot turn whose sender has no bound owner', async () => {
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const { botOwner: _unbound, ...unboundCaller } = botCaller;
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      previouslyPublished: true,
+      botActor: { trustedCaller: unboundCaller },
+    });
+    await w.restore();
+    expect(w.material()).toBeUndefined();
+    expect(resolveLarkCliHomeForTurn).not.toHaveBeenCalled();
+  });
+
   it('does not promote the bound owner when allowBotActorOwner is absent', async () => {
     resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
     const w = world({
