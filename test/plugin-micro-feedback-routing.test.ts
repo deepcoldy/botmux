@@ -1517,6 +1517,42 @@ describe('provenance-bound micro-feedback gateway routing', () => {
     }
   });
 
+  it('POSTs normalized matrix values and raw control channels through the real gateway', async () => {
+    const plugin = makeRecord('matrix-plugin', { microFeedback: true });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_matrix', larkAppId: 'cli_a', pluginId: 'matrix-plugin', source: 'cli-send' });
+    const request = vi.fn(async () => successResponse());
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['matrix-plugin'],
+      readRegistry: () => registryOf(plugin),
+      readServiceState: id => onlineState(id, 43120),
+      readToken: () => 'tok',
+      readProvenance: id => provenance.get(id),
+      recordProvenance: input => provenance.record(input),
+      request,
+      log: testLog(),
+    });
+
+    // Shape A from review R2: standalone input carrying snooze minutes.
+    await gateway.dispatch(
+      makeMicroFeedbackEvent('snoozed', { eventId: 'evt_matrix_input', messageId: 'om_matrix', inputValue: '60' }),
+      'cli_a',
+    );
+    const bodyA = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(bodyA.microFeedback.snoozeMinutes).toBe(60);
+    expect(bodyA.action.inputValue).toBe('60');
+
+    // Shape B: multi_select carrying corrected text.
+    request.mockClear();
+    await gateway.dispatch(
+      makeMicroFeedbackEvent('corrected', { eventId: 'evt_matrix_multi', messageId: 'om_matrix', options: ['Reassign to payments'] }),
+      'cli_a',
+    );
+    const bodyB = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(bodyB.microFeedback.correctionText).toBe('Reassign to payments');
+    expect(bodyB.action.options).toEqual(['Reassign to payments']);
+  });
+
   it('degrades throwing resolvePrivileges to no authority and tolerates recordProvenance errors on replacement card ACK', async () => {
     const mfPlugin = makeRecord('plugin-resilient', { microFeedback: true });
     const provenance = new MemoryCardActionProvenanceStore();
