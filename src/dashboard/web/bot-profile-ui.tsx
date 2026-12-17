@@ -5,8 +5,8 @@ import {DropdownField,ModelPickerField} from './field-controls.js';
 import {InfoTip,OverflowText} from './dashboard-components.js';
 import {useT} from './react-hooks.js';
 import type {StatusMessage} from './bot-defaults-save.js';
-export function BotProfileLayout(props:{id?:string;avatar:ReactNode;identity:ReactNode;description?:ReactNode;tabs:ReactNode;children:ReactNode}){
- return <article className="bd-card bd-profile" data-appid={props.id}><div className="bd-profile-chrome"><header className="bd-profile-head">{props.avatar}<div className="bd-profile-main">{props.identity}{props.description}</div></header>{props.tabs}</div>{props.children}</article>;
+export function BotProfileLayout(props:{id?:string;avatar:ReactNode;identity:ReactNode;description?:ReactNode;summary?:ReactNode;tabs:ReactNode;children:ReactNode}){
+ return <article className="bd-card bd-profile" data-appid={props.id}><div className="bd-profile-overview"><header className="bd-profile-head">{props.avatar}<div className="bd-profile-main">{props.identity}{props.description}</div></header>{props.summary}</div><div className="bd-profile-chrome">{props.tabs}</div>{props.children}</article>;
 }
 export function BotRosterRow(props:{id?:string;name:string;subtitle:string;avatar:ReactNode;flag?:ReactNode;selected:boolean;onSelect():void}){
  return <div className={`bd-roster-item${props.selected?' on':''}`} data-appid={props.id} role="button" tabIndex={0} onClick={props.onSelect} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();props.onSelect();}}}>{props.avatar}<div className="bd-roster-tx"><b><OverflowText text={props.name} showPopover={false} textClassName="bd-roster-name"/></b><span>{props.subtitle}</span></div>{props.flag}</div>;

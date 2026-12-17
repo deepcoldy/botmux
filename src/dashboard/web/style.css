@@ -22514,13 +22514,59 @@ dialog select[multiple]:hover:not(:disabled) {
   background-image: none;
 }
 
+.bot-defaults-page .bd-profile-overview {
+  border: 1px solid var(--border-soft);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: var(--workspace-card-bg);
+}
+
+.bd-page-bulk {
+  margin-bottom: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--workspace-card-bg);
+}
+.bd-page-bulk > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 42px;
+  padding: 8px 14px;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.bd-page-bulk > summary::-webkit-details-marker { display: none; }
+.bd-page-bulk > summary > span { margin-left: auto; color: var(--muted); font-weight: 400; }
+.bd-page-bulk > summary::after {
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  content: "";
+  transform: rotate(45deg);
+}
+.bd-page-bulk[open] > summary::after { transform: rotate(225deg); }
+.bd-page-bulk > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: inherit; }
+.bd-page-bulk > .session-injection-fleet {
+  max-height: min(280px, 36dvh);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 14px 14px;
+  border: 0;
+}
+
+/* Keep only navigation sticky; the identity and summary must not cover the form. */
 .bot-defaults-page .bd-profile-chrome {
   position: sticky;
   top: 0;
   z-index: 40;
   overflow: hidden;
   border: 1px solid var(--border-soft);
-  border-radius: 14px;
+  border-radius: 0 0 14px 14px;
   background: var(--workspace-card-bg);
   box-shadow: var(--sh-sm);
 }
@@ -22635,7 +22681,7 @@ dialog select[multiple]:hover:not(:disabled) {
   justify-content: stretch;
   justify-items: start;
   min-width: 0;
-  min-height: 52px;
+  min-height: 46px;
   padding: 7px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
@@ -38904,7 +38950,10 @@ dialog.workspace-agents-dialog.is-fullscreen {
 .entry-stats th { color: var(--muted); white-space: nowrap; }
 .entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }
 /* Oncall workspace and the compact entry on the Common tab. */
-.bd-summary-strip { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+.bd-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 700px) {
+  .bd-summary-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .bd-summary-strip > [data-bd-summary="oncall-self-improve"] {
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 27%, var(--border-soft));

@@ -1081,7 +1081,7 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
     }
     const block = align ?? resolvedBlock;
-    // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
+    // 分类与筛选栏在宽屏下吸顶：定位区块时要让开它，资料概览随正文滚走。
     const chrome = document.querySelector<HTMLElement>('.bot-defaults-page .bd-profile-chrome');
     const sticky = block === 'start' && chrome && getComputedStyle(chrome).position === 'sticky';
     target.style.scrollMarginTop = target.closest?.('.oc-board') ? 'calc(var(--oc-inset, 110px) + 16px)'
@@ -1745,7 +1745,10 @@ export function BotDefaultsPage() {
       </div>
       <div className="bd-page-utilities">
         {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
-        {ui.authed ? <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} /> : null}
+        {ui.authed ? <details className="bd-page-bulk">
+          <summary>{tr('sessionInjection.fleetTitle')}<span>{tr('botDefaults.rosterCount', { count: bots.length })}</span></summary>
+          <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} />
+        </details> : null}
       </div>
       <div className="bd-layout">
         <aside id="bd-roster" className="bd-roster">
@@ -2136,8 +2139,9 @@ export function BotDefaultsCard(props: {
                   <OncallChatCounts bot={bot} />
                 </>
               )}
-            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined} tabs={<>
-              <BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />
+            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
+            summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
+            tabs={<>
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
