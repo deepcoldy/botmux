@@ -12,6 +12,7 @@ import {
   isValidOAuthRedirectBase,
   OAuthRedirectBaseRow,
   parseSettings,
+  parseSettingsPlatforms,
   SettingsBody,
   SettingsNav,
   SettingsPage,
@@ -388,6 +389,42 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
     expect(ro.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow fills any bound platform URL without saving until submit', () => {
+    const platforms = parseSettingsPlatforms([
+      { platformUrl: 'https://primary.example.com', machineId: 'machine-a', running: true, primary: true },
+      { platformUrl: 'https://secondary.example.com:8443', machineId: 'machine-b', running: false, primary: false },
+      { platformUrl: 'not-a-url', machineId: 'invalid', running: false, primary: false },
+    ]);
+    expect(platforms.map(platform => platform.machineBaseUrl)).toEqual([
+      'https://m-machine-a.primary.example.com',
+      'https://m-machine-b.secondary.example.com:8443',
+    ]);
+    expect(parseSettingsPlatforms(undefined)).toEqual([]);
+    const onSave = vi.fn();
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback',
+      platforms, disabled: false, onSave,
+    }));
+    const menu = r.root.findByType(DropdownMenu);
+    expect(menu.props.options.map((option: DropdownOption<string>) => option.value)).toEqual([
+      '', ...platforms.map(platform => platform.machineBaseUrl),
+    ]);
+    expect(menu.props.options[2].hint).toContain('https://m-machine-b.secondary.example.com:8443');
+
+    act(() => menu.props.onChange(platforms[1]!.machineBaseUrl));
+
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://m-machine-b.secondary.example.com:8443');
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith('https://m-machine-b.secondary.example.com:8443');
+
+    act(() => r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.onChange({
+      currentTarget: { value: 'https://custom.example.com' },
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value).toBe('https://custom.example.com');
   });
 
   it('OAuthRedirectBaseRow displays the derived platform address without turning it into a manual value', () => {
