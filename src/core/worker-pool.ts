@@ -24258,9 +24258,21 @@ export function codexAppCleanInputAcceptedForSession(ds: DaemonSession): boolean
     // 必须含 cliLaunchSnapshot：follower 在首次 fork 之前（snapshot 仍 pending、session.cliId 为空）
     // 入队时就要冻结 clean-input 决定，此时只有 snapshot 知道会话将跑哪个 CLI。
     const effectiveCliId = sessionCliId(ds, botCfg);
-    return isCodexAppCliId(effectiveCliId)
-      && botCfg.codexAppCleanInput === true
-      && !ds.adoptedFrom;
+    const codexRpcInput = ds.initConfig
+      ? ds.initConfig.codexRpcInput === true
+      : resolveCodexRpcInput(
+        effectiveCliId,
+        botCfg.codexRpcInput,
+        config.codexRpcInputDefault,
+        ds.session.existingAppServerEndpoint,
+      );
+    return !ds.adoptedFrom && (
+      (isCodexAppCliId(effectiveCliId) && botCfg.codexAppCleanInput === true)
+      // Codex RPC uses the same legacy+structured pair as Codex App. This is a
+      // requested transport, not proof of engagement: an ineligible/failed RPC
+      // launch still sends the untouched legacy text through the ordinary TUI.
+      || (effectiveCliId === 'codex' && codexRpcInput)
+    );
   } catch {
     // Admission metadata is optional for every other CLI. If bot config is
     // temporarily unavailable, fail closed instead of leaking a clean sidecar.

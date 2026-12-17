@@ -2374,7 +2374,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // generation so a late terminal from an old server can never retire a
     // same-(turnId,attempt) entry installed by its replacement.
     const engineCliGeneration = cliSpawnGeneration + 1;
-    const resolvedCliBin = createCliAdapterSync(cfg.cliId as CliId, cfg.cliPathOverride).resolvedBin;
+    const rpcAdapter = createCliAdapterSync(cfg.cliId as CliId, cfg.cliPathOverride);
+    const resolvedCliBin = rpcAdapter.resolvedBin;
     // The RPC engine spawns with cwd=cfg.workingDir, so a relative override must
     // be anchored to the worker cwd (the pre-#4544 realpath block did this)
     // while the named symlink entry is retained for name-sensitive dispatchers.
@@ -2499,10 +2500,12 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         : undefined,
       model: cfg.model, modelBackendVariant: cfg.modelBackendVariant, reasoningEffort: engineReasoningEffort, serviceTier: cfg.serviceTier, log: (m: string) => log(m),
       appServerFeatures: cfg.cliId === 'traex' ? ['default_mode_request_user_input'] : undefined,
-      bypassHookTrust: cfg.cliId === 'traex'
+      bypassHookTrust: (cfg.cliId === 'codex' || cfg.cliId === 'traex')
         && cfg.disableCliBypass !== true
         && config.bypassCodexHookTrust
-        && probeTraexHookTrustSupport(cliBin).status !== 'unsupported',
+        && (cfg.cliId === 'codex'
+          ? rpcAdapter.supportsInvisiblePromptHook === true
+          : probeTraexHookTrustSupport(cliBin).status !== 'unsupported'),
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
@@ -2593,7 +2596,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       const initialTraexContext = cfg.cliId === 'traex'
         ? prepareFreshTraexFirstTurn(cfg.prompt, threadId, cfg.traexNativeContextReceipt, firstTurnWikiIndex)
         : undefined;
-      const firstTurnPrompt = initialTraexContext?.content ?? cfg.prompt;
+      let firstTurnPrompt = initialTraexContext?.content ?? cfg.prompt;
       const firstIdentity: CodexRpcTurnIdentity = {
         turnId: cfg.turnId ?? `codex-rpc-${randomBytes(8).toString('hex')}`,
         ...(cfg.dispatchAttempt !== undefined
@@ -2612,7 +2615,9 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
       // rollout evidence), 'not-sent' (frame never dispatched → safe paste), or
       // 'ambiguous' (dispatched, unconfirmed → engaged but NEVER resend).
       const first = await engine.sendFirstTurn(firstTurnPrompt, firstIdentity,
-        (tid) => codexRolloutProbe(cfg.cliId, tid, firstTurnPrompt, 12_000));
+        (tid, submittedContent) => codexRolloutProbe(cfg.cliId, tid, submittedContent, 12_000),
+        { codexAppInput: cfg.cliId === 'codex' ? cfg.promptCodexAppInput : undefined });
+      firstTurnPrompt = first.content ?? firstTurnPrompt;
       freshDeliveryOwned = first.outcome !== 'not-sent';
       // restart/close may have settled this exact attempt as ambiguous while the
       // rollout probe was pending. Fence before ANY durable/bridge/global engine
@@ -4681,6 +4686,12 @@ function provisionIsolatedBotHome(
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
       // refresh them later.
       seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log, stripHostExtensions: stripHostCodexExtensions });
+      if (cliId === 'codex' && hookInstall?.format === 'codex-hooks') {
+        installHook(cliId, {
+          ...hookInstall,
+          configPath: join(botHome, 'codex', 'hooks.json'),
+        }, hookCommandFor(cliId));
+      }
     }
   } catch (e) {
     if (cliId === 'atomcode') throw e;
@@ -42325,6 +42336,31 @@ function redriveHeldBotInputAtTurnBoundary(): void {
   queueMicrotask(() => { void flushPending(); });
 }
 
+/**
+ * Per-item preparation lease, scoped to the CLI generation that first
+ * committed it. A definite-not-sent retry within the SAME generation reuses the
+ * committed capture/authority/evidence side effects. But `killCli({ preservePending:
+ * true })` keeps the same item object while bumping `cliSpawnGeneration` and
+ * clearing capture identity / active-turn authority / delivery evidence / write
+ * counters — so the lease must not carry across generations: the replacement
+ * generation has to rebuild those for the original sender, otherwise a later
+ * sender's steer can inherit the prior sender's native turn. Worker restart
+ * clears this module-level map naturally.
+ */
+const codexRpcPreparedGenerations = new WeakMap<PendingCliInput, number>();
+
+/** Commit one RPC item's preparation once per generation across a definite
+ * not-sent retry. The item + generation is the identity: a later turn, a rebuilt
+ * payload, or a new CLI generation never shares the lease. Preparation runs
+ * BEFORE the map mark, so a thrown prepare never masquerades as a completed
+ * commit. */
+function prepareCodexRpcInputDispatch(item: PendingCliInput, prepare: (reuse: boolean) => void): void {
+  const generation = cliSpawnGeneration;
+  const reuse = codexRpcPreparedGenerations.get(item) === generation;
+  prepare(reuse);
+  codexRpcPreparedGenerations.set(item, generation);
+}
+
 async function flushPending(): Promise<void> {
   // Fatal error delivery may await an IPC ACK before process exit. This
   // generation must not submit another accepted input during that window.
@@ -43416,7 +43452,8 @@ async function flushPending(): Promise<void> {
       // Remote-runner, RPC and structured runner input bypass the composer.
       const typedIntoComposer = !writeBackend.submitTurn && !writeRpcEngine
         && !((item.codexAppInput || item.localImages?.length) && writeAdapter.writeStructuredInput);
-      const prepareNormalWrite = (): void => {
+      const prepareNormalWrite = (reuseRpcPreparation = false): void => {
+        const reuseCodexRpcPreparation = reuseRpcPreparation && !!writeRpcEngine && lastInitConfig?.cliId === 'codex';
         if (normalWritePrepared) return;
         // A backend submission mutex may await after dequeue. Capture again
         // at the literal write edge, before rotating capture or turn authority.
@@ -43591,10 +43628,10 @@ async function flushPending(): Promise<void> {
           }
         }
 
-        const reconcileHint = typeof rememberSubmittedTurnText === 'function'
+        const reconcileHint = !reuseCodexRpcPreparation && typeof rememberSubmittedTurnText === 'function'
           ? rememberSubmittedTurnText(item.turnId, item.content, item.dispatchAttempt, { isTypeAhead })
           : undefined;
-        if (isTypeAhead && item.turnId) {
+        if (isTypeAhead && item.turnId && !reuseCodexRpcPreparation) {
           typeAheadWriteId = randomBytes(8).toString('hex');
           log(`Queuing type-ahead turn attribution: active=${currentBotmuxTurnId?.slice(0, 12)}, queued=${item.turnId.slice(0, 12)}`);
           send({ type: 'type_ahead_queued', turnId: item.turnId, writeId: typeAheadWriteId });
@@ -43626,7 +43663,7 @@ async function flushPending(): Promise<void> {
           } else {
             queuedTypeAheadTurns.push(queuedTurn);
           }
-        } else {
+        } else if (!reuseCodexRpcPreparation) {
           renderer?.markNewTurn();
           const prevActiveTurnId = currentBotmuxTurnId;
           const prevActiveDispatchAttempt = currentBotmuxDispatchAttempt;
@@ -43706,14 +43743,16 @@ async function flushPending(): Promise<void> {
             }
           }
         }
-        noteCliInputWritten(item, antigravityWriteAnchor);
+        if (!reuseCodexRpcPreparation) noteCliInputWritten(item, antigravityWriteAnchor);
         writeCliPidMarker();
         publishSandboxRelayCapability();
-        if (!isTypeAhead) {
+        if (!reuseCodexRpcPreparation && !isTypeAhead) {
           turnSeq = usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
         }
-        itemsWrittenInThisFlush++;
-        ++cliGenerationTurnWrites;
+        if (!reuseCodexRpcPreparation) {
+          itemsWrittenInThisFlush++;
+          ++cliGenerationTurnWrites;
+        }
         const preAssignedEvidenceTurnId = item.turnId
           ?? (claudeBridgeActive
             ? randomBytes(8).toString('hex')
@@ -43723,7 +43762,7 @@ async function flushPending(): Promise<void> {
         // Arm InputDeliveryEvidenceTracker BEFORE marking the bridge queues:
         // CodexBridgeQueue.mark() synchronously replays bufferedUnmatched and
         // may fire observeAuthoritativeReceipt() before writeInput() returns.
-        if (preAssignedEvidenceTurnId && typeof inputDeliveryEvidence?.start === 'function') {
+        if (!reuseCodexRpcPreparation && preAssignedEvidenceTurnId && typeof inputDeliveryEvidence?.start === 'function') {
           inputDeliveryEvidence.start(
             {
               turnId: preAssignedEvidenceTurnId,
@@ -43789,7 +43828,7 @@ async function flushPending(): Promise<void> {
           // window's lower bound at the literal write, not on IPC arrival, so a
           // previous turn's `botmux send` cannot fall inside this turn's window
           // and falsely suppress its final. No-op for non-mojo backends.
-          stampMojoTurnMark(item.turnId, item.dispatchAttempt);
+          if (!reuseCodexRpcPreparation) stampMojoTurnMark(item.turnId, item.dispatchAttempt);
         }
         if (durableWrite
           && cliAdapter!.reliableTurnTerminal === true
@@ -43806,7 +43845,7 @@ async function flushPending(): Promise<void> {
         // never executed must not report a (near-zero) duration — it still gets a
         // real completedAtMs (the failure instant), just no durationMs. Arming
         // here also keeps queueing time out of the span.
-        markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
+        if (!reuseCodexRpcPreparation) markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
         });
         if (claudeBridgeActive && idleDetector) {
@@ -44030,6 +44069,7 @@ async function flushPending(): Promise<void> {
           // machinery is bypassed. A throw here falls into the catch below and
           // surfaces as a normal submit-failure notice.
           let rpcNativeTurnId: string | undefined;
+          let rpcSubmittedContent = rpcContext?.content ?? msg;
           await runAfterAmbiguousSubmissionWrites(writeBackend, () => runScheduledCliInputWrite(
             item, scheduledWriteIsCurrent, () => {}, async () => {
             // The mutex wait can outlive native completion or another ACK.
@@ -44053,20 +44093,30 @@ async function flushPending(): Promise<void> {
               }
               rpcTurnGeneration!.steerNativeTurnId = activeNativeTurnId;
               rpcSteering = true;
-              rpcNativeTurnId = (await writeRpcEngine.steerTurn(
+              const steered = await writeRpcEngine.steerTurn(
                 rpcContext?.content ?? msg, rpcTurnIdentity!, activeNativeTurnId,
-                { onDispatch: prepareNormalWrite },
-              )).nativeTurnId;
+                {
+                  codexAppInput: lastInitConfig?.cliId === 'codex' ? item.codexAppInput : undefined,
+                  onDispatch: () => prepareCodexRpcInputDispatch(item, prepareNormalWrite),
+                },
+              );
+              rpcNativeTurnId = steered.nativeTurnId;
+              rpcSubmittedContent = steered.content ?? rpcSubmittedContent;
               return;
             }
             // Commit attribution/durable ownership only once the frame is on
             // the socket: a not_sent rejection (dead socket, concurrent start)
             // then leaves nothing to undo and the retained head retries cleanly.
-            rpcNativeTurnId = (await writeRpcEngine.sendTurn(
+            const started = await writeRpcEngine.sendTurn(
               rpcContext?.content ?? msg,
               rpcTurnIdentity!,
-              { onDispatch: prepareNormalWrite },
-            )).nativeTurnId;
+              {
+                codexAppInput: lastInitConfig?.cliId === 'codex' ? item.codexAppInput : undefined,
+                onDispatch: () => prepareCodexRpcInputDispatch(item, prepareNormalWrite),
+              },
+            );
+            rpcNativeTurnId = started.nativeTurnId;
+            rpcSubmittedContent = started.content ?? rpcSubmittedContent;
           }, recordScheduledHold));
           // The await may overlap an engine/pane replacement. Fence the captured
           // generation BEFORE touching the global bridge queue; a stale ack must
@@ -44083,7 +44133,7 @@ async function flushPending(): Promise<void> {
             break;
           }
           result = { submitted: true };
-          recordStructuredInput(item.turnId, rpcContext?.content ?? msg,
+          recordStructuredInput(item.turnId, rpcSubmittedContent,
             item.structuredSourceTurnIds, writeRpcEngine.activeThreadId);
           // The app-server acknowledged turn/start for this exact input on
           // the engine's active thread, fenced to the current generation.
@@ -44105,7 +44155,7 @@ async function flushPending(): Promise<void> {
           // role block would otherwise make the transcript user record unmatchable.
           const activated = activateRpcTurnLifecycle(
             rpcTurnIdentity,
-            rpcContext?.content ?? msg,
+            rpcSubmittedContent,
             false,
             rpcTurnGeneration,
           );
@@ -49723,6 +49773,11 @@ async function spawnCliBody(
         effectiveReadyHookInstall = {
           ...effectiveReadyHookInstall,
           configPath: join(claudeDataDir!, 'settings.json'),
+        };
+      } else if (cfg.cliId === 'codex' && effectiveReadyHookInstall?.format === 'codex-hooks') {
+        effectiveReadyHookInstall = {
+          ...effectiveReadyHookInstall,
+          configPath: join(botHome, 'codex', 'hooks.json'),
         };
       }
       if (adapter.mcpGateway && (!cfg.bytedcliContainment || Object.keys(cfg.bytedcliContainment.hostReadOnlyMcpTools ?? {}).length || cfg.protectedMcpPolicy?.capabilities.length)) {

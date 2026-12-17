@@ -855,7 +855,7 @@ export interface CliAdapter {
     /** 待写入的配置文件路径（~ 由 installer 展开）。 */
     readonly configPath: string;
     /** 写入格式：决定 installer 如何合并进既有配置。 */
-    readonly format: 'claude-settings' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
+    readonly format: 'claude-settings' | 'codex-hooks' | 'opencode-plugin' | 'opencode2-plugin' | 'grok-hooks' | 'zcode-hooks' | 'antigravity-hooks';
     /** 可选：SessionStart「真就绪」hook 命令。
      *  - claude-settings：写进全局 settings.json（兼进程级 --settings）
      *  - grok-hooks：写进 `~/.grok/hooks/*.json` 的 SessionStart
@@ -1103,13 +1103,11 @@ export interface CliAdapter {
   readonly preemptsOnNewMessage?: boolean;
 
   /** True when this CLI supports a UserPromptSubmit hook whose additionalContext
-   *  is injected as an INVISIBLE system-reminder (not rendered into the visible
-   *  transcript). Enabled by default on local loopback-capable backends when
-   *  non-zero prompt injection is active and the hook is installed: the daemon
-   *  moves per-turn metadata blocks out of user turn text into a sidecar that
-   *  `botmux user-prompt-hook` claims via IPC. Only set for CLIs verified
-   *  end-to-end; codex renders hook context as a visible developer message and
-   *  must NOT set this. */
+   *  is injected outside the visible user prompt. Enabled by default on local
+   *  loopback-capable backends when the version/config/trust gates pass and the
+   *  hook is installed: the daemon moves per-turn metadata blocks out of user
+   *  turn text into a sidecar that `botmux user-prompt-hook` claims via IPC.
+   *  Only set for CLIs verified end-to-end (currently Claude Code and Codex). */
   readonly supportsInvisiblePromptHook?: boolean;
 
   /** The adapter exposes a transcript-backed end-of-turn boundary that the
