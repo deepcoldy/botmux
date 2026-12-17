@@ -18,7 +18,7 @@
 export const COT_SUBJECT_FIELDS = [
   'command', 'cmd', 'CommandLine', 'file_path', 'path', 'TargetFile', 'AbsolutePath',
   'pattern', 'query', 'url', 'Url', 'skill', 'subject',
-  'toolAction', 'toolSummary', 'description', 'prompt',
+  'toolAction', 'toolSummary', 'description', 'prompt', 'code',
 ] as const;
 
 /** 标题里主题的显示上限：标题是气泡里单行不折行的文本，这是布局约束，不是数据约束。 */
@@ -29,6 +29,11 @@ export const COT_TOOL_TITLE_SUBJECT_MAX_CHARS = 80;
 export const COT_SUBJECT_MAX_CHARS = 1_000;
 
 export interface ToolSubject { display: string; full: string }
+
+/** Identify codemode tool invocations consistently across transcript parsers and CoT rendering. */
+export function isCodemodeToolName(name: string): boolean {
+  return name.toLowerCase().includes('codemode');
+}
 
 /** 多行脚本折叠成单行：标题是一行不折行的文本。 */
 export function collapseSubject(s: string): string {

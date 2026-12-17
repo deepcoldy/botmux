@@ -17,7 +17,7 @@ import {
 
 let dataDir: string;
 let sequence = 0;
-let entities: Map<string, { status: string; events: Array<{ type: string; content: any }> }>;
+let entities: Map<string, { status: string; events: Array<{ type: string; content: any; timestamp: number }> }>;
 let intercept: ((req: any) => Promise<any> | undefined) | undefined;
 let sessionCliId = 'antigravity';
 const makeDs = (over: any = {}): any => ({
@@ -53,7 +53,7 @@ function deliver(req: any): any {
   if (!entity) throw new Error('unknown entity');
   if (entity.status !== 'open') throw new Error('COT already in terminal state');
   if (req.method === 'PUT') {
-    const events = req.data.events.map((e: any) => ({ type: e.event_type, content: JSON.parse(e.content) }));
+    const events = req.data.events.map((e: any) => ({ type: e.event_type, content: JSON.parse(e.content), timestamp: e.timestamp }));
     entity.events.push(...events);
     if (events.some((e: any) => e.type === 'RUN_FINISHED')) entity.status = 'done';
   } else entity.status = req.params.reason;
@@ -612,5 +612,221 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     expect(types[0]).toBe('REASONING_START');
     expect(types.at(-1)).toBe('REASONING_END');
     expect(types).toContain('REASONING_MESSAGE_CONTENT');
+  });
+
+  it('persists lastEventTimestamp and toolParentIds across daemon restart and cleans up consumed tool mappings', async () => {
+    vi.setSystemTime(1_700_000_000_000);
+    const before = makeDs();
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '第一步' },
+        { kind: 'tool_call', id: 'tc_1', name: 'Read', args: '{"file_path":"/repo/app.ts"}' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    await settleCotMessageForShutdown(before);
+
+    const firstTextId = entities.get('cot1')!.events.find(e => e.type === 'TEXT_MESSAGE_START')!.content.messageId;
+    const savedBeforeRestart = marker();
+    expect(savedBeforeRestart.lastEventTimestamp).toBeGreaterThanOrEqual(1_700_000_000_000);
+    expect(savedBeforeRestart.toolParentIds).toEqual([['tc_1', firstTextId]]);
+    expect(savedBeforeRestart.resultLanguages).toEqual([['tc_1', 'typescript']]);
+
+    // Simulate clock skew backward across restart; timestamps must still stay strictly monotonic.
+    vi.setSystemTime(1_699_999_990_000);
+    const after = makeDs();
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '第二步' },
+        { kind: 'tool_result', id: 'tc_1', result: 'export const ok = true;' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+
+    // Consumed tool metadata must be pruned from the persisted marker to avoid unbounded growth.
+    const savedAfterResult = marker();
+    expect(savedAfterResult.toolParentIds).toEqual([]);
+    expect(savedAfterResult.resultLanguages).toEqual([]);
+
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+
+    const events = entities.get('cot1')!.events;
+    const textStarts = events.filter(e => e.type === 'TEXT_MESSAGE_START');
+    expect(textStarts).toHaveLength(2);
+    expect(textStarts[1].content.messageId).not.toBe(firstTextId);
+
+    const toolEvents = events.filter(e => e.type.startsWith('TOOL_CALL_') && e.content.toolCallId === 'tc_1');
+    expect(toolEvents.map(e => e.type)).toEqual([
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+    ]);
+    for (const event of toolEvents) {
+      expect(event.content.parentMessageId).toBe(firstTextId);
+    }
+    const resultEvent = toolEvents.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(resultEvent.content.status).toBe('done');
+    expect(JSON.parse(resultEvent.content.content)).toEqual({
+      type: 'code',
+      language: 'typescript',
+      code: 'export const ok = true;',
+    });
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+    }
+  });
+
+  it('keeps orphan sweep interrupted notice timestamps strictly greater than pre-crash lastEventTimestamp', async () => {
+    vi.setSystemTime(1_700_000_000_000);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'text', text: '正在执行长任务' }],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TEXT_MESSAGE_END') === true);
+    const preCrashCount = entities.get('cot1')!.events.length;
+    const lastBeforeCrash = entities.get('cot1')!.events.at(-1)!.timestamp;
+
+    // Simulate crash + immediate restart with clock skew backward.
+    vi.setSystemTime(1_699_999_995_000);
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+
+    const allEvents = entities.get('cot1')!.events;
+    expect(allEvents.length).toBeGreaterThan(preCrashCount);
+    expect(allEvents[preCrashCount].timestamp).toBeGreaterThan(lastBeforeCrash);
+    for (let i = 1; i < allEvents.length; i++) {
+      expect(allEvents[i].timestamp).toBeGreaterThan(allEvents[i - 1].timestamp);
+    }
+  });
+
+  it('recovers legacy v2 markers missing lastEventTimestamp and toolParentIds gracefully', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const orphanDir = join(dataDir, 'cot-orphans');
+    mkdirSync(orphanDir, { recursive: true });
+    vi.setSystemTime(1_700_000_010_000);
+
+    entities.set('cot_legacy_fields', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_legacy_fields.json'), JSON.stringify({
+      version: 2,
+      larkAppId: 'app1',
+      cotId: 'cot_legacy_fields',
+      messageId: 'om_cot_legacy_fields',
+      sessionId: 'session1',
+      chatId: 'oc_chat',
+      turnId: 'om_turn',
+      turnKey: 'om_turn|',
+      nextNodeIndex: 2,
+      resumable: true,
+      nativeSessionId: 'native1',
+      targetKey: JSON.stringify(['bmx-session1', '']),
+      prologueStarted: true,
+      lastParentId: 'text-om_turn-1',
+      reasoningOpenId: null,
+    }));
+
+    const ds = makeDs();
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'tc_legacy', result: 'ok' }],
+    });
+    await settled(() => entities.get('cot_legacy_fields')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot_legacy_fields')?.status === 'done');
+
+    const events = entities.get('cot_legacy_fields')!.events;
+    const resultEvent = events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(resultEvent.content.status).toBe('done');
+    expect('parentMessageId' in resultEvent.content).toBe(false);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+    }
+  });
+
+  it('persists codemode script across daemon restart and prunes it after tool_result', async () => {
+    vi.setSystemTime(1_700_000_020_000);
+    const script = 'const res = await check();\nreturn res;';
+    const before = makeDs();
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '准备执行 codemode' },
+        { kind: 'tool_call', id: 'cm_r1', name: 'codemode', args: JSON.stringify({ code: script }) },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    await settleCotMessageForShutdown(before);
+
+    expect(marker().toolCallScripts).toEqual([['cm_r1', script]]);
+
+    const after = makeDs();
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'cm_r1', result: '{"ok":true}' }],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    expect(marker().toolCallScripts).toEqual([]);
+
+    const resultEvent = entities.get('cot1')!.events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(JSON.parse(resultEvent.content.content)).toEqual([
+      { type: 'code', language: 'javascript', code: script },
+      { type: 'code', code: '{"ok":true}' },
+    ]);
+  });
+
+  it('keeps reasoningOpenId intact when shutdown notice fails and avoids duplicate notices when complete fails after notice succeeds', async () => {
+    vi.setSystemTime(1_700_000_030_000);
+    // Use non-recoverable claude-code session so settleCotMessageForShutdown sends an interrupted notice.
+    const ds1 = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds1, 'thinking before failed shutdown');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Sub-case A: both notice PUT and complete POST fail → marker keeps reasoningOpenId open so sweep closes cleanly.
+    intercept = () => Promise.reject(new Error('offline'));
+    await settleCotMessageForShutdown(ds1);
+    expect(marker().reasoningOpenId).toBeTruthy();
+    expect(marker().noticeSent).toBeUndefined();
+
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs1 = entities.get('cot1')!.events;
+    expect(evs1.filter(e => e.type === 'REASONING_START')).toHaveLength(1);
+    expect(evs1.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+    for (let i = 1; i < evs1.length; i++) {
+      expect(evs1[i].timestamp).toBeGreaterThan(evs1[i - 1].timestamp);
+    }
+
+    // Sub-case B: orphan sweep notice PUT succeeds, complete POST fails → retry sweep skips duplicate notice.
+    const ds2 = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds2, 'thinking before crash');
+    await settled(() => entities.get('cot2')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    intercept = req => req.url.includes('/complete/') ? Promise.reject(new Error('503')) : undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot2')!.status).toBe('open');
+
+    // Clock jumps backward before retry sweep.
+    vi.setSystemTime(1_699_999_990_000);
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot2')!.status).toBe('error');
+    const evs2 = entities.get('cot2')!.events;
+    expect(evs2.filter(e => e.type === 'REASONING_START')).toHaveLength(1);
+    expect(evs2.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+    expect(evs2.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // 1 real thinking + 1 interrupted notice (never duplicated)
+    for (let i = 1; i < evs2.length; i++) {
+      expect(evs2[i].timestamp).toBeGreaterThan(evs2[i - 1].timestamp);
+    }
   });
 });
