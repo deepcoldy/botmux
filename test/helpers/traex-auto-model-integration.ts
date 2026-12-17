@@ -195,7 +195,8 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     probe?: 'success' | 'timeout' | 'failure'; timeoutMs?: number; catalogModels?: string[];
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
-  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string }) {
+  resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string },
+  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' = 'normal') {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
@@ -309,7 +310,7 @@ function idle() {
   }
   if (${activityMode === 'delayed-first-rollout'}) {
     process.stdout.write('\\x1b[2J\\x1b[H❯ Ask TraeCode CLI to do anything\\n  GPT-6-Astra xhigh · Context 99% left\\n');
-    if (!submitted) process.stdout.write('\\x1b]7501;state=idle:app=traecli\\x07');
+    if (!submitted && ${nativeStatus !== 'off'}) process.stdout.write('\\x1b]7501;state=idle:app=traecli\\x07');
     return;
   }
   process.stdout.write('\\x1b[2J\\x1b[H╭──────────────────────────────────────────╮\\n│ model: ' + model + ' /model to change │\\n│ directory: ${dataDir} │\\n╰──────────────────────────────────────────╯\\n❯ Ask TraeCode CLI to do anything\\nContext 99% left\\n');
@@ -407,7 +408,10 @@ process.stdin.on('data', chunk => {
       delayedFirstInput = { text, turnId };
       // TraeX can still show a composer while it reports working and has yet
       // to write its first rollout record.
-      process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      if (${nativeStatus === 'normal'}) process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      if (${nativeStatus === 'delayed'}) setTimeout(() => {
+        if (!completed) process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      }, 3_500);
       idle();
       return;
     }
@@ -481,7 +485,7 @@ setInterval(() => {
     else {
       complete();
       idle();
-      if (${activityMode === 'delayed-first-rollout'}) process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
+      if (${activityMode === 'delayed-first-rollout' && nativeStatus !== 'off'}) process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
     }
   }
 }, 50);
@@ -675,7 +679,7 @@ if (__realSend) process.send = function (msg, callback) {
   }
   const init = { type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId: 'traex', cliPathOverride: fake, cliSessionId: freshStart ? undefined : nativeId,
-    ...(activityMode === 'delayed-first-rollout' ? { cliVersion: '0.221.0' } : {}),
+    ...(activityMode === 'delayed-first-rollout' ? { cliVersion: nativeStatus === 'legacy' ? '0.213.1' : '0.221.0' } : {}),
     resume: !freshStart, model: 'core', backendType,
     prompt: preflight?.initialPrompt ?? (quota?.initial ? 'initial quota task' : ''),
     ...((preflight?.initialPrompt || quota?.initial) ? { turnId: preflight?.initialPrompt ? 'om_initial_preflight' : 'om_initial_quota' } : {}),
