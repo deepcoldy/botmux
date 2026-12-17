@@ -7,11 +7,9 @@
  *    order, all of it) and the final answer closes the card;
  *  - otherwise every message is one of its own (an auxiliary one always is).
  *
- * Messages of their own are rate limited — never the final answer: at most
- * the connection's progressMessageLimit per turn (default WECOM_MODEL_SEND_SEPARATE_MAX), at least
- * WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS apart. Card frames are written at most
- * every WECOM_MODEL_SEND_CARD_INTERVAL_MS; what arrives in between goes into
- * the next frame.
+ * Separate messages go straight to the platform. Card frames are written at
+ * most every WECOM_MODEL_SEND_CARD_INTERVAL_MS; what arrives in between goes
+ * into the next frame.
  *
  * Every message is recorded (`attempted`) before the platform is asked and is
  * never asked twice: a message whose send may have reached the platform is
@@ -22,7 +20,6 @@
  * inside the tick.
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
-import { DEFAULT_PROGRESS_MESSAGE_LIMIT as WECOM_MODEL_SEND_SEPARATE_MAX } from '../../../../core/native-gateway-progress-limit.js';
 import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
@@ -32,10 +29,6 @@ import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
 
-/** Default budget for standalone progress and auxiliary messages in one turn. */
-export { WECOM_MODEL_SEND_SEPARATE_MAX };
-/** The least time between two of them. */
-export const WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS = 10_000;
 /** The least time between two card frames written for model progress. */
 export const WECOM_MODEL_SEND_CARD_INTERVAL_MS = 2_000;
 /** The stream card's per-frame UTF-8 byte bound (the platform limit). */
@@ -160,6 +153,14 @@ function renderFinal(bridge: WecomBridge, task: Task, text: string): string {
 /** Reserve for the `[i/n]\n` part marker added by splitWecomText on multi-part messages. */
 const PART_MARKER_RESERVE_BYTES = 16;
 
+/** A pending /stop can still be denied. Leave unsent messages in the queue
+ *  until the stop is confirmed or rolled back. */
+function sendAccess(bridge: WecomBridge, task: Task): 'allow' | 'defer' | 'deny' {
+  if (bridge.halted) return 'defer';
+  if (task.revoked || !bridge.taskAllowed(task) || bridge.isTaskStopAuthoritative(task)) return 'deny';
+  return bridge.isTaskStopPending(task) ? 'defer' : 'allow';
+}
+
 /**
  * One message of its own, in platform-sized parts. A failure before the first
  * part reached the platform is a plain failure; one after it, or an
@@ -180,6 +181,8 @@ async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGateway
   );
   const parts = splitWecomText(text, chunkBudget);
   for (let index = 0; index < parts.length; index++) {
+    // A partial delivery cannot safely be retried as a whole.
+    if (index > 0 && sendAccess(bridge, task) !== 'allow') return 'uncertain';
     try {
       await bridge.sendToTask(task, `${head}${parts[index]}`);
     } catch (error) {
@@ -189,23 +192,15 @@ async function sendSeparate(bridge: WecomBridge, task: Task, send: NativeGateway
   return 'delivered';
 }
 
-/** Deliver one message as one of its own, rate limited unless it is the final answer. */
+/** Persist the attempt before sending so a restart cannot duplicate it. */
 async function deliverSeparate(bridge: WecomBridge, task: Task, send: NativeGatewaySendSnapshot): Promise<void> {
+  // A card request or the previous fallback message may have been in flight
+  // when the task stopped or lost access. Check each message before recording it.
+  const access = sendAccess(bridge, task);
+  if (access === 'defer') return;
+  if (access === 'deny') return refuse(bridge, task, send, 'not_allowed');
   const sends = record(task);
-  const now = Date.now();
-  if (send.kind !== 'final') {
-    const last = sends.separate.at(-1);
-    const limit = bridge.policy().progressMessageLimit ?? WECOM_MODEL_SEND_SEPARATE_MAX;
-    if (sends.separate.length >= limit
-      || (last !== undefined && now - last < WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS)) {
-      await refuse(bridge, task, send, 'rate_limited');
-      return;
-    }
-  }
   sends.settled[send.id] = { kind: send.kind, state: 'attempted', via: 'message' };
-  if (send.kind !== 'final') {
-    sends.separate.push(now);
-  }
   bridge.save();
   const state = await sendSeparate(bridge, task, send);
   const entry = sends.settled[send.id];
@@ -439,9 +434,16 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
   // progress writer suppresses its own frame in the same tick when true, since
   // the model frame already composes the freshest progress text.
   let cardFrameWritten = false;
-  /** Write the waiting card progress; false when it must wait for the next frame time. */
+  /** Write the waiting card progress; false when it must stay queued. */
   const flush = async (): Promise<boolean> => {
     if (!batch.length) {
+      return true;
+    }
+    const access = sendAccess(bridge, task);
+    if (access === 'defer') return false;
+    if (access === 'deny') {
+      for (const send of batch) await refuse(bridge, task, send, 'not_allowed');
+      batch = [];
       return true;
     }
     if (!modelCardFrameDue(task)) {
@@ -467,36 +469,29 @@ export async function dispatchModelSends(bridge: WecomBridge, task: Task): Promi
       await report(bridge, task, send.id, outcomeOf(prior));
       continue;
     }
-    if (task.revoked || !bridge.taskAllowed(task)) {
-      await refuse(bridge, task, send, 'not_allowed');
-      continue;
-    }
-    if (bridge.isTaskStopAuthoritative(task)) {
-      // A lane-confirmed/host stop: settle the send as not_allowed.
-      await refuse(bridge, task, send, 'not_allowed');
-      continue;
-    }
-    if (bridge.isTaskStopPending(task)) {
-      // The off-lane /stop is still awaiting lane confirmation. Refusing here is
-      // a permanent settlement that a later denial cannot undo, so leave the send
-      // unsettled: a later tick delivers it after rollback, or the committed stop
-      // settles it as not_allowed.
-      continue;
-    }
     if (send.kind === 'progress' && modelStreamCardOpen(task)) {
       batch.push(send);
       continue;
     }
-    if (!await flush()) {
+    if (batch.length && !await flush()) {
       // Order holds: nothing goes out before the progress waiting for the card.
       return cardFrameWritten;
+    }
+    const finalInCard = send.kind === 'final' && modelStreamCardOpen(task);
+    if (send.kind === 'topic_post' || finalInCard) {
+      const access = sendAccess(bridge, task);
+      if (access === 'defer') return cardFrameWritten;
+      if (access === 'deny') {
+        await refuse(bridge, task, send, 'not_allowed');
+        continue;
+      }
     }
     // 频道发新帖：不是发给本会话的消息，而是新建一个任务容器。
     if (send.kind === 'topic_post') {
       await deliverTopicPost(bridge, task, send);
       continue;
     }
-    if (send.kind === 'final' && modelStreamCardOpen(task)) {
+    if (finalInCard) {
       if (!modelCardFrameDue(task)) {
         return cardFrameWritten;
       }

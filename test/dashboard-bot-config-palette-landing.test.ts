@@ -292,12 +292,12 @@ type NativeBlock = 'core' | 'platform';
 
 /**
  * 企业微信卡上专属区块按分类的布局：本地核心策略在安全（「授权与额度」，另有合放在共用「Slash 命令」格里的
- * 「对话权限用户可用的命令」）、卡片、高级页，原生平台设置在会话页（「/summary 总结范围」）和高级页（「每轮进度消息上限」）。接入 ⌘K 不能
+ * 「对话权限用户可用的命令」）、卡片、高级页，原生平台设置只在会话页（「/summary 总结范围」）。接入 ⌘K 不能
  * 改变它。
  */
 const NATIVE_LAYOUT: Readonly<Record<NativeBlock, readonly BotDefaultsTab[]>> = {
   core: ['security', 'security', 'cards', 'advanced'],
-  platform: ['sessions', 'advanced'],
+  platform: ['sessions'],
 };
 
 /** 各专属区块组件给自己挂的无障碍名称：用它在页面上认出专属区块，与格子 id、登记表都无关。 */

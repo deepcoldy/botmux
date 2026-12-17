@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { WecomDashboardConfig } from '../src/dashboard/wecom/config.js';
 import { commitWecomConfiguration, parseWecomConfig, type WecomConfig } from '../src/im/wecom/config/config.js';
-import { registerWecomConfig, wecomConfigId } from '../src/im/wecom/config/discovery.js';
-import { readWecomBridgePolicy } from '../src/im/wecom/gateway/command.js';
+import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
 import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
@@ -36,59 +35,6 @@ async function fixture() {
   return { root, file, stateFile, read, patch, dashboard, id, trigger, result, interrupt, progress, reply, send, create };
 }
 describe('WeCom live configuration policy for admitted and later requests', () => {
-  it('persists progress limits per connection and resets only the selected gateway', async () => {
-    const f = await fixture();
-    const started = f.read();
-    const policy = () => readWecomBridgePolicy(f.file, started);
-    const other = join(f.root, 'second.json');
-    await commitWecomConfiguration({ file: other, previous: undefined, config: {
-      ...started, botId: 'second', progressMessageLimit: 37,
-      managedCore: { ...started.managedCore!, botId: 'local_second', cli: 'claude-code', workingDirectory: join(f.root, 'missing') },
-    } });
-    await registerWecomConfig(other, f.root);
-    const initial = f.dashboard.get(f.id);
-    expect(initial.progressMessageLimit).toBeNull();
-    const saved = await f.patch({ progressMessageLimit: 100 });
-    expect(saved.savedRestartRequired).toBe(false);
-    expect(policy().progressMessageLimit).toBe(100);
-    expect(new WecomDashboardConfig(f.root).get(f.id).progressMessageLimit).toBe(100);
-    expect(f.read()).toEqual({ ...started, progressMessageLimit: 100 });
-    await expect(f.dashboard.patch(f.id, { revision: initial.revision, progressMessageLimit: null }))
-      .rejects.toThrow('wecom_configuration_changed');
-    await f.patch({ displayName: 'renamed' });
-    expect(policy().progressMessageLimit).toBe(100);
-    await f.patch({ progressMessageLimit: null });
-    expect(policy().progressMessageLimit).toBeUndefined();
-    expect(f.read()).not.toHaveProperty('progressMessageLimit');
-    const otherId = wecomConfigId(other);
-    const second = f.dashboard.get(otherId);
-    expect(second.progressMessageLimit).toBe(37);
-    // A missing CLI work directory must not block a gateway-only edit.
-    await f.dashboard.patch(otherId, { revision: second.revision, progressMessageLimit: 15 });
-    expect(f.dashboard.get(otherId).progressMessageLimit).toBe(15);
-    expect(policy().progressMessageLimit).toBeUndefined();
-  });
-
-  it('applies a combined limit and model edit atomically with the usual profile checks', async () => {
-    const f = await fixture();
-    const saved = await f.patch({ model: 'test-model', progressMessageLimit: 76 });
-    expect(saved.savedRestartRequired).toBe(true);
-    expect(f.read()).toMatchObject({ progressMessageLimit: 76, managedCore: { model: 'test-model' } });
-    await expect(f.patch({ model: 'ignored', progressMessageLimit: 0 })).rejects.toThrow('wecom_invalid_configuration');
-    await expect(f.patch({ workingDirectory: 'not-absolute', progressMessageLimit: 55 })).rejects.toThrow('wecom_invalid_configuration');
-    expect(f.read()).toMatchObject({ progressMessageLimit: 76, managedCore: { model: 'test-model' } });
-  });
-
-  it('rejects invalid limits without overwriting the previous configuration', async () => {
-    const f = await fixture();
-    await f.patch({ progressMessageLimit: 7 });
-    const before = readFileSync(f.file, 'utf8');
-    for (const progressMessageLimit of [0, -1, 1.5, '100', false, Number.MAX_SAFE_INTEGER + 1]) {
-      await expect(f.patch({ progressMessageLimit })).rejects.toThrow('wecom_invalid_configuration');
-      expect(readFileSync(f.file, 'utf8')).toBe(before);
-    }
-  });
-
   it('freezes an admitted command template and applies live excluded-chat policy only to later requests', async () => {
     const f = await fixture(), bridge = f.create();
     await f.patch({ commandTriggers: { enabled: true, commands: [{ cmd: '/solve', prompt: 'Inspect {args}' }], chats: ['group-a'] } });

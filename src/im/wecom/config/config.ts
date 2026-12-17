@@ -14,7 +14,6 @@ import { randomUUID } from 'node:crypto';
 import { atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLock } from '../../../utils/file-lock.js';
 import { validateWecomCoreUrl } from './core-url.js';
-import { isProgressMessageLimit } from '../../../core/native-gateway-progress-limit.js';
 
 export interface WecomConfig {
   native?: WecomNativeCoreConfig & WecomNativePlatformConfig;
@@ -26,8 +25,6 @@ export interface WecomConfig {
   allowedUsers: string[];
   stateDir?: string;
   message?: WecomMessageConfig;
-  /** Per-turn budget shared by standalone progress and auxiliary messages on this connection. */
-  progressMessageLimit?: number;
   commandTriggers?: CommandTriggerConfig;
   sessionMode?: WecomSessionMode;
   sessionModeEpoch?: string;
@@ -131,9 +128,6 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
   }
   if (value.message !== undefined) {
     validateWecomMessageConfig(value.message);
-  }
-  if (value.progressMessageLimit !== undefined && !isProgressMessageLimit(value.progressMessageLimit)) {
-    throw new Error('progressMessageLimit 必须为正整数');
   }
   if (value.blockedUsers !== undefined
     && (!Array.isArray(value.blockedUsers)

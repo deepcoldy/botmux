@@ -9,8 +9,7 @@ import {build} from 'esbuild';
 import {createServer, type Server} from 'node:http';
 import {existsSync, readFileSync} from 'node:fs';
 import {chromium, type Browser, type Page} from 'playwright';
-import {botProfileCapabilities, botProfileTabs} from '../src/dashboard/web/providers/profile.js';
-import {BOT_DEFAULTS_SECTIONS, botDefaultsSectionDomId, type BotDefaultsTab} from '../src/dashboard/web/bot-defaults.js';
+import {BOT_DEFAULTS_SECTIONS, BOT_DEFAULTS_TABS, botDefaultsSectionDomId, type BotDefaultsTab} from '../src/dashboard/web/bot-defaults.js';
 import {WECOM_FIXTURE_ID, wecomBotDefaultsApi} from './fixtures/wecom-bot-defaults-browser-api.js';
 
 // 非文本断言：真实生产 CSS 作为浏览器夹具，测试只测量渲染出的几何与计算样式。
@@ -18,7 +17,6 @@ const css = readFileSync(new URL('../src/dashboard/web/style.css', import.meta.u
 let server: Server;
 let browser: Browser;
 let origin: string;
-const wecomTabs = botProfileTabs(botProfileCapabilities('wecom'));
 
 beforeAll(async () => {
   const bundle = await build({entryPoints: ['test/fixtures/wecom-bot-defaults-browser.tsx'], bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', loader: {'.css': 'empty'}, logLevel: 'silent'});
@@ -121,7 +119,7 @@ describe('WeCom bot card layout in the real browser', () => {
   it('puts every WeCom-only tile in one column of the two-column grid, with no overlap and nothing clipped', async () => {
     const {page, errors} = await openWecomCard(1440);
     try {
-      for (const tab of wecomTabs) {
+      for (const tab of BOT_DEFAULTS_TABS) {
         const {grid, tiles} = await measurePanel(page, tab);
         const wecom = tiles.filter(tile => tile.wecom);
         const ordinary = tiles.filter(tile => !tile.wecom);
@@ -144,7 +142,7 @@ describe('WeCom bot card layout in the real browser', () => {
     const {page, errors} = await openWecomCard(1440);
     try {
       const runs: Record<string, string[]> = {};
-      for (const tab of wecomTabs) {
+      for (const tab of BOT_DEFAULTS_TABS) {
         const layout = await measurePanel(page, tab);
         // 前提：双栏（行轨道是瀑布流用的细轨道，第二栏里有格子）。
         expect(Number.isFinite(layout.autoRow) && layout.tiles.some(tile => tile.x > layout.grid / 4), `${tab}: grid is not in two-column mode`).toBe(true);
@@ -193,7 +191,7 @@ describe('WeCom bot card layout in the real browser', () => {
       const [input, menu, save] = [common.sharedInputs[0], common.sharedMenus[0], common.sharedSaves[0]];
       expect(input && menu && save, 'shared reference controls on the common tab').toBeTruthy();
       const counts = {inputs: 0, menus: 0, saves: 0};
-      for (const tab of wecomTabs) {
+      for (const tab of BOT_DEFAULTS_TABS) {
         await measurePanel(page, tab);
         const found = await looks(tab);
         counts.inputs += found.wecomInputs.length;
@@ -225,7 +223,7 @@ describe('WeCom bot card layout in the real browser', () => {
   it('falls back to a single column on a narrow screen without overlap or horizontal overflow', async () => {
     const {page, errors} = await openWecomCard(820);
     try {
-      for (const tab of wecomTabs) {
+      for (const tab of BOT_DEFAULTS_TABS) {
         const {grid, tiles} = await measurePanel(page, tab);
         for (const tile of tiles) expect(Math.abs(tile.w - grid), `${tab}: ${tile.id} is not full width in one column`).toBeLessThanOrEqual(1);
         expect(overlaps(tiles), `${tab}: overlapping tiles`).toEqual([]);

@@ -22,8 +22,7 @@ const WECOM_SESSION_DEFAULTS: SessionCapabilitySet = Object.fromEntries(
  * （`BOT_DEFAULTS_SECTIONS` 里登记了 `tile`：分别在沙盒格子、Codex 显示格子里），深链按宿主格子落点。
  * `wecom-*` 是企业微信专属格子（登记表里标了 `provider: 'wecom'`，id 的拼法见 wecomNativeSectionId）：
  * 会话页「/summary 总结范围」、安全页「授权与额度」、卡片页的可操作终端开关、高级页「额度耗尽交接」；
- * `wecom-talk-commands`（对话权限用户可用的命令）放在共用「Slash 命令」格里，
- * `wecom-progress-message-limit` 与「回复投递」一起放在「零注入」格里。
+ * `wecom-talk-commands`（对话权限用户可用的命令）是合放在共用「Slash 命令」格里的企业微信专属区块。
  */
 const WECOM_PROFILE_SECTIONS = [
   'agent', 'working-dir', 'role', 'session-mode', 'command-trigger',
@@ -34,7 +33,7 @@ const WECOM_PROFILE_SECTIONS = [
   'brand', 'slash-commands', 'local-address', 'sender-tag',
   'long-task-reminder', 'owner-reminder',
   'wecom-platform-sessions', 'wecom-core-security', 'wecom-core-cards', 'wecom-core-advanced',
-  'wecom-talk-commands', 'wecom-progress-message-limit',
+  'wecom-talk-commands',
 ] as const;
 
 /** 企业微信回复卡片支持的卡片偏好；没有表情回应、原生思考气泡、置顶、私密卡片和可写链接。 */

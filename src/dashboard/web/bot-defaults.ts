@@ -366,14 +366,6 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
   { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript'] },
   {
-    id: 'wecom-progress-message-limit',
-    tab: 'advanced',
-    provider: 'wecom',
-    titleKey: 'botDefaults.wecom.progressMessageLimit',
-    aliasKeys: ['botDefaults.wecom.platform.aria'],
-    tile: 'prompt-injection',
-  },
-  {
     id: 'compiled-wiki',
     tab: 'advanced',
     titleKey: 'botDefaults.compiledWiki',

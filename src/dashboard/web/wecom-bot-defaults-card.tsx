@@ -2,7 +2,6 @@
 // 与飞书卡共用的区块组件由 bot-defaults-page 经 `shared` 交进来（见 BotProfileSharedParts）。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WecomConnectionAction, WecomConnectionDto } from '../../im/wecom/contract/dashboard-dto.js';
-import { isProgressMessageLimit, DEFAULT_PROGRESS_MESSAGE_LIMIT } from '../../core/native-gateway-progress-limit.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { defaultReplyDeliveryFor } from '../../core/reply-delivery-default.js';
 import { selectionKeyForBot } from '../../setup/cli-selection.js';
@@ -18,7 +17,7 @@ import {
   type CliOptionsState,
 } from './bot-defaults.js';
 import type { StatusMessage } from './bot-defaults-save.js';
-import { BotProfileIdentityFields, BotProfileLayout, BotSettingActions, BotSettingSection, BotSettingStatus } from './bot-profile-ui.js';
+import { BotProfileIdentityFields, BotProfileLayout, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
 import { sendJson } from './dashboard-api.js';
 import { Html, LoadingState } from './dashboard-components.js';
 import {
@@ -468,9 +467,6 @@ export function WecomBotDefaultsCard(props: WecomBotDefaultsCardProps) {
                 <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
                   <PromptInjectionSection bot={bot} patchBot={patchBot} />
                   {shows('reply-delivery') ? <ReplyDeliverySection bot={bot} patchBot={patchBot} /> : null}
-                  {shows('wecom-progress-message-limit') ? (
-                    <WecomProgressMessageLimit value={config?.progressMessageLimit} save={save} />
-                  ) : null}
                 </section>
               ) : null}
               {shows('owner-reminder') ? (
@@ -670,60 +666,6 @@ function WecomNativeTiles(props: {
         />
       ) : null}
     </>
-  );
-}
-
-function WecomProgressMessageLimit({ value, save }: {
-  value?: number | null;
-  save(patch: WecomBotConfigurationPatch): Promise<void>;
-}) {
-  const tr = useT();
-  const [draft, setDraft] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<StatusMessage>(null);
-  const current = value ?? DEFAULT_PROGRESS_MESSAGE_LIMIT;
-  const input = draft ?? String(current);
-  const limit = Number(input);
-  const valid = /^\d+$/.test(input) && isProgressMessageLimit(limit);
-
-  async function persist(next: number | null) {
-    if (busy || (next !== null && !valid)) return;
-    setBusy(true);
-    setStatus(null);
-    try {
-      await save({ progressMessageLimit: next });
-      setDraft(undefined);
-      setStatus({ ok: true, text: tr('botDefaults.cardPrefSaved') });
-    } catch (error) {
-      setStatus({ text: error instanceof Error ? error.message : tr('botDefaults.wecom.saveFailedRetry') });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="bd-section" aria-label={tr('botDefaults.wecom.platform.aria')} data-provider-only="wecom">
-      <h3 className="bd-section-title">{tr('botDefaults.wecom.progressMessageLimit')}</h3>
-      <p className="bd-section-note">{tr('botDefaults.wecom.progressMessageLimitHelp', { limit: DEFAULT_PROGRESS_MESSAGE_LIMIT })}</p>
-      <div className="bd-row">
-        <input
-          type="number" min={1} step={1} inputMode="numeric" aria-label={tr('botDefaults.wecom.progressMessageLimit')} aria-invalid={!valid}
-          data-input="progressMessageLimit" value={input} disabled={busy}
-          onChange={event => { setDraft(event.currentTarget.value); setStatus(null); }}
-        />
-      </div>
-      <div className="actions">
-        <button type="button" className="primary" data-action="save-progress-message-limit"
-          disabled={busy || !valid || limit === current} onClick={() => void persist(limit)}>{tr('botDefaults.save')}</button>
-        <button type="button" data-action="reset-progress-message-limit"
-          disabled={busy || (value == null && draft === undefined)}
-          onClick={() => {
-            if (value != null) void persist(null);
-            else { setDraft(undefined); setStatus(null); }
-          }}>{tr('botDefaults.wecom.progressMessageLimitReset')}</button>
-        <BotSettingStatus status={status ?? (valid ? null : { text: tr('botDefaults.wecom.progressMessageLimitInvalid') })} />
-      </div>
-    </section>
   );
 }
 

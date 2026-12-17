@@ -5,11 +5,10 @@
  * real one (core/native-gateway-sends.ts), the platform a recording fake.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
-import { parseWecomConfig, readWecomBridgePolicy } from '../src/im/wecom/gateway/command.js';
 import { WecomDeliveryUncertainError, type WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -19,11 +18,7 @@ import {
   settleNativeGatewaySend,
 } from '../src/core/native-gateway-sends.js';
 import { WECOM_MODEL_SENT_CLOSE } from '../src/im/wecom/gateway/bridge/answer-delivery.js';
-import {
-  WECOM_MODEL_SEND_CARD_INTERVAL_MS,
-  WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS,
-  WECOM_MODEL_SEND_SEPARATE_MAX,
-} from '../src/im/wecom/gateway/bridge/model-sends.js';
+import { WECOM_MODEL_SEND_CARD_INTERVAL_MS } from '../src/im/wecom/gateway/bridge/model-sends.js';
 import type { NativeGatewaySendKind } from '../src/core/native-gateway-contract.js';
 import type { TriggerResponse } from '../src/services/trigger-types.js';
 
@@ -152,10 +147,59 @@ describe('with the turn\'s stream card open', () => {
     const h = harness(CARD);
     await h.start();
     h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
-    const one = h.model('progress', '进度');
+    const one = h.model('progress', '进度一');
+    const two = h.model('progress', '进度二');
     await h.bridge.tick();
     await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    expect(h.sends()).toEqual([{ kind: 'send', to: 'room', text: '进度' }]);
+    await expect(two.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends().map(send => send.text)).toEqual(['进度一', '进度二']);
+  });
+
+  it('stops a fallback batch and the following auxiliary message on access loss', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const first = h.model('progress', '进度一');
+    const second = h.model('progress', '进度二');
+    const extra = h.model('auxiliary', '补充');
+    await h.bridge.tick();
+    await expect(first.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(second.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    await expect(extra.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps unsent progress queued when a stop is pending during fallback', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop' } });
+    });
+    h.model('progress', '进度一');
+    const second = h.model('progress', '进度二');
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([second.id]);
+    await h.bridge.tick();
+    await expect(second.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks access before closing the card after an in-flight progress update', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.reply.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    h.model('progress', '进度');
+    const final = h.model('final', '答复');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.sends()).toEqual([]);
   });
 });
 
@@ -174,87 +218,59 @@ describe('without a stream card', () => {
     expect(answer.text).toContain('最终答复');
   });
 
-  // Mutation: dropping the interval check, or the per-turn cap, turns this red.
-  it('limits messages of their own by interval and per turn, never the final answer', async () => {
+  it('delivers consecutive progress and auxiliary messages in order without a cooldown', async () => {
     const h = harness(NO_CARD);
     await h.start();
-    h.model('progress', 'p0');
+    const one = h.model('progress', '进度');
+    const two = h.model('auxiliary', '补充');
     await h.bridge.tick();
-    const tooSoon = h.model('progress', 'p1');
-    await h.bridge.tick();
-    await expect(tooSoon.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
-    for (let index = 1; index < WECOM_MODEL_SEND_SEPARATE_MAX; index++) {
-      h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-      h.model('progress', `p${index + 1}`);
+    await expect(one.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(two.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends().map(send => send.text)).toEqual(['进度', '补充']);
+  });
+
+  it('keeps delivering beyond 20 and 100 messages in a single long turn', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const texts = Array.from({ length: 101 }, (_, index) => `p${index}`);
+    for (const text of texts) {
+      h.later(11_000);
+      const progress = h.model('progress', text);
       await h.bridge.tick();
+      await expect(progress.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
     }
-    h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-    const overCap = h.model('auxiliary', 'one too many');
-    await h.bridge.tick();
-    await expect(overCap.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    expect(h.sends().map(send => send.text)).toEqual(texts);
     const final = h.model('final', '答复');
     await h.bridge.tick();
     await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    expect(h.sends()).toHaveLength(WECOM_MODEL_SEND_SEPARATE_MAX + 1);
+    expect(h.sends()).toHaveLength(texts.length + 1);
   });
 
-  it('accepts a per-connection budget, rejects invalid overrides and never counts the final answer', async () => {
-    const config = { botId: 'bot', allowedUsers: ['alice'], secretEnv: 'FAKE_SECRET', coreUrl: 'http://127.0.0.1:19000' };
-    for (const progressMessageLimit of [0, -1, 1.5, null, '100', true, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(() => parseWecomConfig({ ...config, progressMessageLimit })).toThrow();
-    }
-    const dir = mkdtempSync(join(tmpdir(), 'wecom-limit-'));
-    dirs.push(dir);
-    const file = join(dir, 'config.json');
-    writeFileSync(file, JSON.stringify({ ...config, message: NO_CARD, progressMessageLimit: 100 }));
-    const h = harness(readWecomBridgePolicy(file, config));
+  it('ignores the timestamps saved by an older gateway after restart', async () => {
+    const h = harness(NO_CARD);
     await h.start();
-    for (let index = 0; index < 100; index++) {
-      const item = h.model(index % 2 ? 'progress' : 'auxiliary', 'update ' + index);
-      await h.bridge.tick();
-      await expect(item.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-      h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-    }
-    const over = h.model('progress', 'over budget');
+    h.model('progress', '升级前');
     await h.bridge.tick();
-    await expect(over.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
-    const final = h.model('final', 'complete');
-    await h.bridge.tick();
-    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    expect(h.sends()).toHaveLength(101);
-  });
-
-  it('does not count the final answer against subsequent auxiliary messages', async () => {
-    const h = harness({ ...NO_CARD, progressMessageLimit: 1 });
-    await h.start();
-    const final = h.model('final', 'done');
-    await h.bridge.tick();
-    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    const extra = h.model('auxiliary', 'detail');
-    await h.bridge.tick();
-    await expect(extra.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-  });
-
-  it('preserves sent count and spacing across policy changes and a gateway restart', async () => {
-    const policy = { ...NO_CARD, progressMessageLimit: 1 };
-    const h = harness(policy);
-    await h.start();
-    h.model('progress', 'first');
-    await h.bridge.tick();
-    policy.progressMessageLimit = 2;
-    const soon = h.model('progress', 'too soon');
-    await h.bridge.tick();
-    await expect(soon.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
-    h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-    const next = h.model('progress', 'second');
-    await h.bridge.tick();
-    await expect(next.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
-    const resumed = harness(policy, h.file);
-    resumed.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
-    const over = resumed.model('auxiliary', 'after restart');
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.modelSends!.separate = Array(20).fill(Date.now());
+    h.bridge.save();
+    h.bridge.halt();
+    const resumed = harness(NO_CARD, h.file);
+    const next = resumed.model('auxiliary', '升级后');
     await resumed.bridge.tick();
-    await expect(over.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
-    expect(resumed.sends()).toEqual([]);
+    await expect(next.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(resumed.sends().map(send => send.text)).toEqual(['升级后']);
+  });
+
+  it('reports a platform refusal as a failed send without retrying', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    h.transport.send.mockRejectedValueOnce(new Error('platform rate limit'));
+    const send = h.model('progress', '进度');
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'rejected', reason: 'send_failed' });
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
   });
 
   it('reports a send the platform did not confirm as uncertain', async () => {
@@ -264,6 +280,17 @@ describe('without a stream card', () => {
     const one = h.model('progress', '进度');
     await h.bridge.tick();
     await expect(one.outcome()).resolves.toEqual({ status: 'uncertain' });
+  });
+
+  it('stops sending chunks on revocation and reports a partial delivery as uncertain', async () => {
+    const policy = { ...NO_CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const send = h.model('progress', '进度'.repeat(1000));
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
   });
 });
 

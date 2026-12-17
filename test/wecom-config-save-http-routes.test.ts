@@ -19,7 +19,7 @@ afterEach(async () => {
   if (server) await new Promise<void>(done => server!.close(() => done())); server = undefined;
   if (root) rmSync(root, { recursive: true, force: true }); root = undefined;
 });
-async function renderProfile() {
+it('sends real HTTP saves only to the selected WeCom adapter and never to Lark bot routes', async () => {
   root = mkdtempSync(join(tmpdir(), 'wecom-profile-network-'));
   const file = join(root, 'config.json'), id = wecomConfigId(file);
   const executable = join(root, 'fixture-cli.cjs');
@@ -48,51 +48,6 @@ async function renderProfile() {
   })); });
   for (let attempt = 0; attempt < 30 && !renderer!.root.findAllByProps({ 'data-action': 'save-agent' }).length; attempt++) await act(async () => { await new Promise(done => setTimeout(done, 10)); });
   expect(renderer!.root.findAllByProps({ 'data-action': 'save-agent' })).toHaveLength(1);
-  return { configuration, calls, id, origin };
-}
-
-it('saves and resets the standalone progress limit through the selected WeCom connection', async () => {
-  const { configuration, calls, id } = await renderProfile();
-  const field = () => renderer!.root.findByProps({ 'data-input': 'progressMessageLimit' });
-  const action = (name: string) => renderer!.root.findByProps({ 'data-action': name + '-progress-message-limit' });
-  const change = (value: string) => act(async () => field().props.onChange({ currentTarget: { value } }));
-  const original = field().props.value;
-  for (const input of ['', '0', '-2', '1.5', '9007199254740992']) {
-    await change(input);
-    expect(action('save').props.disabled).toBe(true);
-  }
-  expect(calls.some(call => call.method === 'PATCH')).toBe(false);
-  await change('100');
-  expect(action('save').props.disabled).toBe(false);
-  await act(async () => action('save').props.onClick());
-  await vi.waitFor(() => expect(action('reset').props.disabled).toBe(false));
-  expect(configuration.get(id).progressMessageLimit).toBe(100);
-  expect(field().props.value).toBe('100');
-  await act(async () => action('reset').props.onClick());
-  await vi.waitFor(() => expect(field().props.value).toBe(original));
-  expect(configuration.get(id).progressMessageLimit).toBeNull();
-  expect(calls.filter(call => call.method === 'PATCH').map(call => call.url))
-    .toEqual(Array(2).fill(`/api/wecom/connections/${id}/config`));
-});
-
-it('keeps the draft when a successful HTTP response does not confirm the requested limit', async () => {
-  const { configuration, id } = await renderProfile();
-  const config = configuration.get(id);
-  const field = () => renderer!.root.findByProps({ 'data-input': 'progressMessageLimit' });
-  const save = () => renderer!.root.findByProps({ 'data-action': 'save-progress-message-limit' });
-  const reply = vi.fn(async () => ({
-    ok: true, status: 200, json: async () => ({ ok: true, savedRestartRequired: false, config }),
-  }));
-  vi.stubGlobal('fetch', reply);
-  await act(async () => field().props.onChange({ currentTarget: { value: '13' } }));
-  await act(async () => save().props.onClick());
-  expect(reply).toHaveBeenCalled();
-  expect(field().props.value).toBe('13');
-  expect(save().props.disabled).toBe(false);
-});
-
-it('sends real HTTP saves only to the selected WeCom adapter and never to Lark bot routes', async () => {
-  const { configuration, calls, id, origin } = await renderProfile();
   for (const [index, action] of ['save-agent', 'save-access', 'save-role'].entries()) {
     await act(async () => renderer!.root.findByProps({ 'data-action': action }).props.onClick());
     await act(async () => { await vi.waitFor(() => expect(calls.filter(call => call.method === 'PATCH')).toHaveLength(index + 1)); await new Promise(done => setTimeout(done, 20)); });
