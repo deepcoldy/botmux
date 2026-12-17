@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { dispatchDeferredTopicSend, reusableDeferredTopicRoot } from '../src/cli/deferred-topic-send.js';
+import { dispatchDeferredTopicSend, localDeferredTopicBindingStore, reusableDeferredTopicRoot } from '../src/cli/deferred-topic-send.js';
 import {
   deferredTopicBindingPath,
   readDeferredTopicBinding,
@@ -121,6 +121,22 @@ describe('deferred fresh-topic botmux send routing', () => {
     await expect(dispatchDeferredTopicSend(opts)).rejects.toThrow('not materialized');
     expect(opts.sendRoot).not.toHaveBeenCalled();
     expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toBeUndefined();
+  });
+
+  it('re-reads local materialization ownership under the binding lock', async () => {
+    const opts = makeOptions();
+    const current = structuredClone(opts.session);
+    current.deferredScheduleRun.turnId = 'schedule:task-1:recovered-run';
+    opts.store = () => localDeferredTopicBindingStore(dataDir, opts.session, () => current);
+
+    await expect(dispatchDeferredTopicSend(opts)).rejects.toThrow('ownership changed before materialization');
+    expect(opts.sendRoot).not.toHaveBeenCalled();
+    expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toBeUndefined();
+
+    current.deferredScheduleRun.turnId = TURN_ID;
+    await expect(dispatchDeferredTopicSend(opts)).resolves.toMatchObject({
+      handled: true, materializedNow: true, rootMessageId: 'om_alert_root',
+    });
   });
 
   it('rejects a sidecar whose run identity does not match the session', async () => {

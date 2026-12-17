@@ -34,7 +34,7 @@ import { prepareExecutionCapacityObservation, reconcileExecutionCapacityObserver
 import { recordSessionTurnReplies } from '../services/session-turns.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../services/private-guidance.js';
 import { dutyStreamingCardSuppressed, isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
-import { linkRecoveryOutcomeContinuation, observeRecoveryStarted } from './recovery-outcome.js';
+import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
@@ -2216,6 +2216,9 @@ export interface WorkerPoolCallbacks {
    *  inside a sandbox). Absent or undefined → the turn carries no identity. */
   loadScheduledTaskForIdentity?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
   loadScheduledTaskForInput?: (larkAppId: string, taskId: string) => ScheduledTask | undefined;
+  loadScheduledReplayAuthority?: (larkAppId: string, taskId: string) =>
+    import('../services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
+  canAdmitScheduledCapacityReplay?: (ds: DaemonSession, turnId: string) => boolean;
   /** Connector-owned live card for a handoff whose exact input has started. */
   onTriggerTurnStarted?: (ds: DaemonSession, title: string, turnId: string) => void;
   /** Any worker generation of this session reached ready. */
@@ -24806,10 +24809,12 @@ function scheduledRunsForWorker(ds: DaemonSession): Session['scheduledRuns'] {
   }));
 }
 
-function settleScheduledRunBinding(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
+function settleScheduledRunBinding(ds: DaemonSession, turnId: string, dispatchAttempt?: number,
+  beforeSettle?: () => boolean): void {
   const highWater = ds.turnDispatchAttemptHighWater;
   if (dispatchAttempt !== undefined && highWater?.turnId === turnId
     && dispatchAttempt < highWater.dispatchAttempt) return;
+  if (!ds.session.scheduledRunOutstanding?.[turnId] || beforeSettle?.() === false) return;
   if (!settleScheduledSessionRun(ds.session, turnId)) return;
   try { sessionStore.updateSession(ds.session); }
   catch (error) { logger.warn(`[${tag(ds)}] Failed to persist scheduled run binding settlement: ${String(error)}`); }
@@ -30544,7 +30549,11 @@ function forkWorkerPrepared(
       !ds.session.adoptedFrom && !agentCfg.wrapperCli && !agentCfg.cliLaunchMode
         ? agentCfg.traexAutoModel : undefined,
     ),
-    ...(existingAppServerEndpoint ? { existingAppServerEndpoint } : {}),
+    ...(existingAppServerEndpoint ? {
+      existingAppServerEndpoint,
+      sharedThreadDefaults: ds.session.sharedThreadOpening?.threadId === ds.session.cliSessionId
+        ? ds.session.sharedThreadOpening?.pendingDefaults : undefined,
+    } : {}),
     codexAuthSync: effectiveInstanceBinding
       ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
       : botCfg.codexAuthSync ?? 'shared',
@@ -34207,7 +34216,9 @@ function setupWorkerHandlers(
         }
         try { rejectDutyWaiter(ds, msg.turnId, new Error(`Duty input rejected: ${msg.reason}`)); }
         catch (error) { logger.error(`[${t}] Failed to persist rejected private input: ${String(error)}`); }
-        settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt);
+        settleScheduledRunBinding(ds, msg.turnId, msg.dispatchAttempt,
+          msg.rejectedBeforeAdmission && ds.session.failedTurnRecovery?.scheduleReplay
+            ? () => observeUnwrittenScheduledReplayRejection(ds, msg.turnId, workerGeneration) : undefined);
         // A pre-admission rejection never ran: release the accepted-input guard
         // for the exact admission attempt it names. Without an attempt it can
         // only prove the un-attempted execution; a later re-accepted attempt
@@ -34345,7 +34356,9 @@ function setupWorkerHandlers(
           && ds.session.workerGeneration === workerGeneration) {
           try {
             decision = admitScheduledInput(ds.session, ds.larkAppId, msg.turnId, callbacks?.loadScheduledTaskForInput,
-              (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId));
+              (taskId, runId) => scheduledRunTriggerForWorker(ds, taskId, runId),
+              { loadAuthority: callbacks?.loadScheduledReplayAuthority,
+                canStart: () => callbacks?.canAdmitScheduledCapacityReplay?.(ds, msg.turnId) === true });
           }
           catch (error) { logger.warn(`[${t}] Scheduled input admission unavailable: ${String(error)}`); }
         }
@@ -35831,8 +35844,45 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'shared_thread_attached':
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const opening = ds.session.sharedThreadOpening;
+        const sharedThreadAttached = msg.type === 'shared_thread_attached' ? msg.threadId : msg.sharedThreadAttached;
+        if (sharedThreadAttached && opening
+          && opening.threadId === sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
+          const id = ds.session.sessionId;
+          let cleanupConfirmed = !opening.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
+          if (!cleanupConfirmed) {
+            // The clear is best-effort bookkeeping, not the readiness commit. It
+            // runs before ds.cliReady is set below; a store failure (busy timeout,
+            // unavailable store, invariant throw) must not abort this ready edge or
+            // skip turn settlement. On failure the transaction rolls back and no
+            // ACK is sent: the worker keeps its snapshot and retries on ready.
+            try {
+              sessionStore.mutateOwnedSessionsAtomically([id], rows => {
+                const current = rows.get(id)?.sharedThreadOpening;
+                if (current && current.threadId === sharedThreadAttached) delete current.pendingDefaults;
+              }, { sharedThreadOpeningWrite: true });
+              delete opening.pendingDefaults;
+              if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
+              cleanupConfirmed = true;
+            } catch (clearError) {
+              logger.warn(`[${t}] shared-thread defaults cleanup failed; keeping snapshot for retry: ${clearError instanceof Error ? clearError.message : String(clearError)}`);
+            }
+          }
+          if (cleanupConfirmed) {
+            try {
+              // Duplicate confirmations still need an ACK: the previous ACK may
+              // have been lost after the durable cleanup had already committed.
+              worker.send({ type: 'shared_thread_attached_ack', threadId: sharedThreadAttached,
+                cliGeneration: msg.cliGeneration });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to ACK shared-thread defaults cleanup: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        }
+        if (msg.type === 'shared_thread_attached') break;
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }
