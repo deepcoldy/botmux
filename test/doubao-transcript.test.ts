@@ -205,8 +205,9 @@ describe('Doubao export recovery authority', () => {
         answer: turn.finalText, status: turn.terminalStatus
       });
     };
-    const request = (id: string, text: string, nativeText = text, mark?: number) => {
+    const request = (id: string, text: string, nativeText = text, { mark, submitted }: { mark?: number; submitted?: string } = {}) => {
       q.mark(id, text, now, undefined, mark === undefined ? undefined : { jsonlPath: trajectory, offsetAtMark: mark });
+      if (submitted !== undefined) q.setSubmittedInputText(id, submitted);
       appendFileSync(assignment, `## [${new Date(now).toISOString()}] 需求\n${nativeText}\n\n`);
       exported.push({ query: nativeText, response: '' });
       drain();
@@ -259,7 +260,7 @@ describe('Doubao export recovery authority', () => {
     const history = lines.slice(0, before).join('');
     writeFileSync(r.trajectory, history);
     const current = opts.current ?? 'now';
-    r.request('current', current, current, opts.noMark ? undefined : Buffer.byteLength(history));
+    r.request('current', current, current, { mark: opts.noMark ? undefined : Buffer.byteLength(history) });
     appendFileSync(r.trajectory, lines.slice(before).join(''));
     r.drain();
     return r;
@@ -449,6 +450,36 @@ describe('Doubao export recovery authority', () => {
     expect(doubaoExportFrontier(r.trajectory, { ...second, nativeUserProof: { ...first.nativeUserProof!, hash: 'wrong' } })).toBeUndefined();
     expect(doubaoExportFrontier(r.trajectory, { ...second, wholeInputHash: 'wrong' })).toBeUndefined();
   });
+
+  const logical = '<session_id>fixture-session</session_id>\n<user_message>hi</user_message>';
+  const submitted = logical + '\n\n<botmux_skills_refresh>\n<botmux_skills />\n</botmux_skills_refresh>';
+
+  it.each([false, true])('recovers only the submitted catalog refresh from export (capture=%s)', async capture => {
+    const r = rig();
+    commitDoubaoExportMode(r.root, r.trajectory);
+    const native = capture ? doubaoContentWithCaptureId(submitted, 'a'.repeat(32)) : submitted;
+    r.request('om_refresh', logical, native, { submitted });
+    appendFileSync(r.trajectory, JSON.stringify(final('LATE')) + '\n');
+    r.drain(); r.collect();
+    r.readExport.mockResolvedValueOnce([{ query: logical, response: 'OLD' }]);
+    await r.eligible(); await r.recovery.tick();
+    expect(r.emitted).toEqual([]);
+    r.exported[0]!.response = 'CURRENT';
+    r.advance(5_001); await r.recovery.tick(); await r.recovery.tick();
+    expect(r.emitted).toEqual([{ turnId: 'om_refresh', answer: 'CURRENT' }]);
+    expect(r.readExport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([logical, submitted.replace('skills />', 'skills changed />'), submitted + '\nextra'])(
+    'rejects an assignment missing or changing the submitted catalog %#', async native => {
+      const r = rig();
+      const turn = r.request('om_refresh', logical, native, { submitted });
+      expect(turn.started).toBe(true);
+      r.exported[0]!.response = 'WRONG';
+      await r.eligible(); await r.recovery.tick();
+      expect(r.readExport).not.toHaveBeenCalled();
+      expect(r.emitted).toEqual([]);
+    });
 
   it('collects a first-turn envelope prepared by the actual Doubao capture adapter', async () => {
     const r = rig();
