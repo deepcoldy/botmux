@@ -22929,6 +22929,15 @@ function reconcileVcMeetingRestoredProfileMemberships(
   if (!listenerChatId) return { activations: [], pauses: [] };
   const unresolved: VcMeetingConsumerProfileConfig[] = [];
   const pauses: VcMeetingRuntimeSelectedAgent[] = [];
+  // Current on-disk disabled authority. A plain active entry (no removalPending
+  // marker) must also be excluded when its App is disabled-only: the marker
+  // only covers the failed-retirement subset. 'absent' defers to the registry;
+  // 'invalid' is an unknown authority and the resume gate leaves memberships
+  // untouched. Only a readable 'ok' snapshot yields a disabled fact here.
+  const currentSnapshot = readVcBotConfigSnapshot();
+  const disabledOnlyAppIds = currentSnapshot.status === 'ok'
+    ? currentSnapshot.disabledOnlyAppIds
+    : new Set<string>();
   session.selectedAgents = session.selectedAgents.map((selected) => {
     const profile = vcMeetingProfileFromRuntimeAgent(selected);
     const frozen = vcMeetingRuntimeAgentForProfile(profile, selected.status, {
@@ -22944,6 +22953,18 @@ function reconcileVcMeetingRestoredProfileMemberships(
     // (which would fan out to stream_abandoned); keep it non-deliverable until
     // retirement is retried/succeeds (#5463).
     if (selected.removalPending) return frozen;
+    // The App is disabled-only in the current config. Even a plain active row
+    // with a matching active durable member must not be restored to a delivery
+    // reader. Freeze it non-active and do not enqueue activation/pause; durable
+    // member retirement/compensation is tracked with #5463.
+    if (disabledOnlyAppIds.has(selected.agentAppId)) {
+      return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+        activationError: '该 agent App 已停用，重启恢复时不恢复投递',
+        ...(selected.deliveryProfileHash
+          ? { deliveryProfileHash: selected.deliveryProfileHash }
+          : {}),
+      });
+    }
     const member = vcMeetingLatestProfileMember(session, selected.memberId);
     if (member && vcMeetingProfileMemberSemanticsMatchRuntime(member, frozen, listenerChatId)) {
       // Runtime paused is the durable operator/backpressure intent. It is
@@ -23241,7 +23262,44 @@ async function applyVcMeetingConsumerProfileSelection(
         ? result.value
         : existingByProfileId.get(profile.id);
       if (!memberToRetire) {
-        lateDisabled.set(profile.id, { retired: true });
+        // A rejected activation can still have committed a durable projection:
+        // ensureVcMeetingProfileMember posts the receiver/hub projection before
+        // a later step fails, and a brand-new profile has no existing runtime
+        // row. Never claim "retired" without checking the durable side, or an
+        // active orphan receiver projection is left behind (#5477).
+        const orphanHub = vcMeetingLatestProfileMember(session, profile.id);
+        const orphanReceiver = listVcMeetingMemberProjections(config.session.dataDir, {
+          listenerAppId: session.larkAppId,
+          meetingId: session.state.meeting.id,
+        })
+          .filter(member => member.memberId === profile.id)
+          .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+        const hubActive = !!orphanHub && orphanHub.status !== 'removed';
+        const receiverActive = !!orphanReceiver && orphanReceiver.status !== 'removed';
+        if (!hubActive && !receiverActive) {
+          lateDisabled.set(profile.id, { retired: true });
+          continue;
+        }
+        if (!hubActive) {
+          // Receiver-only orphan: the hub removal path has no member to retire
+          // and cannot clear the receiver projection. Keep it removal-pending
+          // for the transaction-compensation work tracked in #5463.
+          const message = 'receiver projection 仍为 active，缺少可退役的 hub member';
+          removalErrors.push(`${profile.id}: ${message}`);
+          lateDisabled.set(profile.id, { retired: false, error: message });
+          continue;
+        }
+        try {
+          await removeVcMeetingProfileMember(
+            session,
+            vcMeetingRuntimeAgentForProfile(profile, 'failed', {}),
+          );
+          lateDisabled.set(profile.id, { retired: true });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          removalErrors.push(`${profile.id}: ${message}`);
+          lateDisabled.set(profile.id, { retired: false, error: message });
+        }
         continue;
       }
       try {
@@ -26098,6 +26156,15 @@ export const __vcMeetingAgentTest = {
         : { activationError: 'profile 的 App 在激活后被停用' }),
     };
     return true;
+  },
+  /** 测试用：从活会话移除某个 profile 的 runtime 行但保留 durable member，
+   *  模拟「新 profile 无既有 runtime、却已有孤儿 projection」。 */
+  forgetSelectedAgentForTest: (larkAppId: string, meetingId: string, profileId: string) => {
+    const session = vcMeetingSessions.get(vcMeetingSessionKey(larkAppId, meetingId));
+    if (!session) return false;
+    const before = session.selectedAgents.length;
+    session.selectedAgents = session.selectedAgents.filter(selected => selected.profileId !== profileId);
+    return session.selectedAgents.length < before;
   },
   /** 测试用：在同一进程直接对活会话重放一次 profile 选择 apply（真实退役/激活链）。 */
   reapplyConsumerProfilesForTest: async (

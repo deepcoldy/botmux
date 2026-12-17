@@ -445,6 +445,7 @@ import * as cliRegistry from '../src/adapters/cli/registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { __testOnly_activeSessions, __vcMeetingAgentTest } from '../src/daemon.js';
+import { setChatReplyMode } from '../src/services/chat-reply-mode-store.js';
 import {
   acceptVcMeetingDelivery,
   applyVcMeetingMemberProjection,
@@ -4387,6 +4388,170 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(restoredRuntime.selectedAgents?.some(selected => selected.status === 'active')).toBe(false);
     // No re-activation fan-out for the abandoned epoch.
     expect(triggerSessionCalls).toHaveLength(0);
+  });
+
+  it('does not resurrect a plain active profile on restart when its App is disabled-only (no pending marker)', async () => {
+    const profileId = 'plain_active_disabled';
+    const meetingId = 'm_joined_242424271';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Plain Active Disabled' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_plain_active_disabled',
+      meeting: { id: 'm_plain_active_disabled_window', meetingNo: '242424271', topic: 'Plain active disabled' },
+      raw: { event: { meeting: { id: 'm_plain_active_disabled_window', meeting_no: '242424271' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const hubBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(hubBefore.status).toBe('active');
+
+    // Flip the on-disk authority to disabled-only AFTER activation, then restart.
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-bots-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      __vcMeetingAgentTest.reset();
+      __vcMeetingAgentTest.setGlobalVcMeetingAgentEnabledForTest(true);
+      __vcMeetingAgentTest.setGlobalVcMeetingListenerBotAppIdForTest(null);
+      __vcMeetingAgentTest.setCrossAppLocalReceiverForTest(true);
+      __vcMeetingAgentTest.setSelfDaemonLarkAppIdForTest(APP_ID);
+      sentMessages.length = 0;
+      triggerSessionCalls.length = 0;
+
+      __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+      for (let i = 0; i < 20; i += 1) {
+        const restored = runtimeStoreRecords.find(record => record.meeting.id === meetingId);
+        if (restored?.selectedAgents?.[0]?.status === 'failed') break;
+        await Promise.resolve();
+      }
+      const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+      expect(restoredRuntime.selectedAgents).toEqual([
+        expect.objectContaining({ profileId, status: 'failed' }),
+      ]);
+      expect(restoredRuntime.selectedAgents?.some(selected => selected.status === 'active')).toBe(false);
+      // A plain disabled row must not be stamped removalPending merely by reconcile.
+      expect(restoredRuntime.selectedAgents?.[0]).not.toHaveProperty('removalPending');
+      expect(triggerSessionCalls).toHaveLength(0);
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an orphan active projection when a rejected new profile is late-disabled (not marked retired blind)', async () => {
+    const profileId = 'orphan_rejected_disabled';
+    const meetingId = 'm_joined_242424272';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Rejected' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_orphan_rejected',
+      meeting: { id: 'm_orphan_rejected_window', meetingNo: '242424272', topic: 'Orphan rejected' },
+      raw: { event: { meeting: { id: 'm_orphan_rejected_window', meeting_no: '242424272' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+    const memberBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(memberBefore.status).toBe('active');
+
+    // Simulate a brand-new profile with no runtime row but a surviving durable
+    // projection (e.g. prior attempt committed the projection then crashed).
+    expect(__vcMeetingAgentTest.forgetSelectedAgentForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-orphan-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      // Flip to disabled exactly while activation is in flight (pin step), and
+      // reject activation before a fresh projection is written.
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(result).toBeTruthy();
+
+      const memberAfter = listVcMeetingHubMembers(config.session.dataDir, {
+        listenerAppId: APP_ID,
+        meetingId,
+      }).filter(member => member.memberId === profileId)
+        .sort((a, b) => b.memberEpoch - a.memberEpoch)[0];
+      // The orphan must be retired, not left active while the row is called retired.
+      expect(memberAfter?.status).toBe('removed');
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
   });
 
   it('re-selecting a removal-pending profile retires the abandoned epoch and mints a new one', async () => {
