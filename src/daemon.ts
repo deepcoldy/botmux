@@ -31758,6 +31758,11 @@ function noteInboundStopBeforeAdmission(
 }
 
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
+  // 结构防线：ask-only 无论在哪个上游失配，都不能成为新会话的首轮业务输入。
+  if (ctx.askTextReplyOnly) {
+    logger.info(`[ask-reply:${ctx.larkAppId}] refusing new-topic admission for ask-only msg=${ctx.messageId}`);
+    return;
+  }
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx);
@@ -34754,7 +34759,9 @@ async function handlePrincipalLaneLiveMessage(
       || ctx.messageListener
       || ctx.promptOverride
       || ctx.substituteTrigger
-      || ctx.forwardSeedData) return false;
+      || ctx.forwardSeedData
+      // 这条消息只允许结算既有话题的待答卡；结算/丢弃之前不能先物化或路由独立 lane。
+      || ctx.askTextReplyOnly) return false;
 
   const sourceDs = activeSessions.get(sessionKey(ctx.anchor, ctx.larkAppId));
   if (!sourceDs || sourceDs.scope !== 'chat' || sourceDs.chatId !== ctx.chatId
@@ -35162,6 +35169,17 @@ async function handleThreadReplyAdmittedInner(
     parsed = parsedResult.parsed;
     resources = parsedResult.resources;
     followupMentions = parsed.mentions;
+  }
+
+  // dispatcher 的路由预览对 post 会忽略标题，而这里才是命令/控制面的权威正文。
+  // ask-only 在任何 callback / workflow / slash 副作用之前再判一次：标题藏多行
+  // /schedule 或 OAuth callback 时直接丢弃，既不执行控制面，也不把它误结算成答案。
+  if (ctx.askTextReplyOnly) {
+    const authoritativeCommandLane = stripLeadingMentions(parsed.content.trim(), parsed.mentions).trim();
+    if (authoritativeCommandLane.startsWith('/') || isCallbackUrl(authoritativeCommandLane)) {
+      logger.info(`[${anchor.substring(0, 12)}] dropping ask-only reply whose authoritative text is a command or callback`);
+      return;
+    }
   }
 
   // OAuth paste-back is control input, not conversation content. Intercept as
@@ -35763,7 +35781,9 @@ async function handleThreadReplyAdmittedInner(
     const notifyAmbiguous = async () => {
       if (ambiguityNotified) return;
       ambiguityNotified = true;
-      await sessionReply(anchor, tr('card.ask.async_ambiguous', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      // 只为作答放行的不 @ 回复没被收下会被丢弃（见下方 askTextReplyOnly），提示不能说「按普通输入继续处理」。
+      const ambiguousKey = ctx.askTextReplyOnly ? 'card.ask.async_ambiguous_reply_only' : 'card.ask.async_ambiguous';
+      await sessionReply(anchor, tr(ambiguousKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     };
     if ((nativeAmbiguous || (!ordinaryPending && initialHostChoices.length > 1)) && !quoted) {
       blockCrossPrincipalBusinessFallback = true;
@@ -35805,6 +35825,12 @@ async function handleThreadReplyAdmittedInner(
         logger.info(`[${anchor.substring(0, 12)}] ask custom reply not accepted (${outcome}); falling through to normal routing`);
       }
     }
+  }
+  if (ctx.askTextReplyOnly) {
+    // 群聊闸只为结算问题卡放行了这条不 @ 的话题回复；卡没收下（已结算、无权作答、
+    // 不收文字等）就按原 @ 策略丢弃，不当作新一轮输入进会话。
+    logger.info(`[${anchor.substring(0, 12)}] un-@ topic reply admitted only for a pending ask was not taken; dropping`);
+    return;
   }
 
   logger.info(`Reply in ${scope}-scope session ${anchor.substring(0, 12)}: ${redactTraeLoginCommand(content, stripLeadingMentions(parsed.content, parsed.mentions)).substring(0, 100)} (resources: ${resources.length})`);

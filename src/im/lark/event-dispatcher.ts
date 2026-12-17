@@ -52,6 +52,7 @@ import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
+import { listPendingAsksByAnchor } from '../../core/ask-broker.js';
 import { classifySlash } from '../../core/command-router.js';
 import { commandSpec, isBuiltinMentionlessInvocation, isBuiltinSlashCommandName, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { pluginCommandGateway } from '../../core/plugins/commands/runtime.js';
@@ -3586,6 +3587,49 @@ export function askCustomReplyCandidate(input: {
 }
 
 /**
+ * 群聊 @ 闸的「问题卡作答」放行判据：这条不 @ 本 bot 的话题回复，是不是在回答
+ * 本 bot 发在**同一话题**、仍接受文字作答的问题卡（`botmux ask`）。
+ *
+ * 卡面写着「都不合适可直接在话题里回复」，但默认 @ 策略（always）下不 @ 的话题
+ * 回复在群聊闸就被丢了，到不了 daemon 的自定义回复拦截（askCustomReplyCandidate →
+ * submitCustomReply），卡一直不结算。这里只为「结算那张卡」开一个口子：
+ *
+ *  - 只认真实话题里的回复（thread_id + root_id）；群外层的不 @ 消息不放行。
+ *  - 与 askCustomReplyCandidate 同口径排除：斜杠命令、带资源（图片/文件）、空正文。
+ *  - 只按本 bot 的 larkAppId + chatId + 原始话题根精确匹配（不走旧版无位置记录的
+ *    群内通配），多 bot 同群时只有发卡的那个 bot 放行。
+ *  - 不判答复权限：仍由 broker 的 submitCustomReply 按 canTalk 判定。调用方给放行的
+ *    消息打 askTextReplyOnly，卡没收下就丢弃，不当作新一轮输入进会话。
+ */
+export function pendingAskTakesTopicTextReply(input: {
+  larkAppId: string;
+  chatId: string;
+  message: { message_type?: string; content?: string; root_id?: string; thread_id?: string };
+  /** 去掉前导 @ 后的路由正文（与 daemon 侧 cmdContent 同源的轻量预览）。 */
+  text: string;
+}): boolean {
+  const rootId = input.message.root_id;
+  if (!input.message.thread_id || typeof rootId !== 'string' || !rootId) return false;
+  const text = input.text.trim();
+  if (!text || text.startsWith('/')) return false;
+  let resourceCount = 0;
+  try {
+    resourceCount = extractResources(input.message.message_type ?? 'text', input.message.content ?? '').length;
+  } catch {
+    return false;
+  }
+  if (resourceCount > 0) return false;
+  return listPendingAsksByAnchor({
+    larkAppId: input.larkAppId,
+    chatId: input.chatId,
+    // anchor 填话题根而不是 chatId：旧版无位置记录的群内通配（legacyFallbackMatches）
+    // 只在 anchor === chatId 时命中，这里不该因它放开整个群。
+    anchor: rootId,
+    messageRootId: rootId,
+  }).length > 0;
+}
+
+/**
  * Generic operate gate for humans and bot senders without Lark app_id evidence.
  * External roster entries are deliberately excluded here: their member-supplied
  * union must never become an operate credential on card/dashboard human paths.
@@ -4180,6 +4224,9 @@ export interface RoutingContext {
   substituteTrigger?: import('../../types.js').SubstituteTrigger;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
+  /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
+   *  结算问题卡，卡没收下就丢弃，不作为新一轮输入进会话（见 pendingAskTakesTopicTextReply）。 */
+  askTextReplyOnly?: boolean;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
   /** True once a read-only plugin observation has been emitted for this admitted
@@ -5708,6 +5755,11 @@ async function dispatchHumanMessageViaHandlers(
       }
       if (ownsSession()) {
         return handlers.handleThreadReply(payload.data, payload.ctx);
+      }
+      // ask-only 只能结算/丢弃，所有权在路由等待中丢失时绝不能改走新话题入口。
+      if (payload.ctx.askTextReplyOnly) {
+        logger.info(`[ask-reply:${appId}] session ownership lost before dispatch; dropping msg=${messageId}`);
+        return;
       }
       if (hasActivePrecheck && listenerMatch && precheckCfg) {
         // Durable inbox multi-process consumers can lose and re-claim events
@@ -9777,6 +9829,8 @@ export function createLarkEventDispatcherRuntime(
       //   p2p                     → allowlist only
       // 免@ 斜杠命令的命中结果：在群聊闸里结算，随 ctx 下发给 daemon 渲染 prompt。
       let commandTrigger: CommandTriggerMatch | undefined;
+      /** Set when this message is admitted only to answer a pending ask in its topic. */
+      let askTextReplyOnly = false;
       /** Set when this message is admitted only as an autoStartOnNewTopic seed. */
       let autoTopicSeed = false;
       if (chatType === 'group') {
@@ -9920,7 +9974,7 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         const topicLeaseRelax = topicLeaseActive && !mentionsOther;
-        const relax = !!crossChatFollowUp
+        const mentionPolicyRelax = !!crossChatFollowUp
           || (!!replyRootId && isAllowed)
           || (!!substituteTrigger && isAllowed)
           || !!messageListener
@@ -9935,7 +9989,46 @@ export function createLarkEventDispatcherRuntime(
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
-        if (relax && topicLeaseMessageClaimEligible && message.root_id) {
+        // 问题卡作答：只在别的条款都不放行、且没 @ 本 bot 时才看（@ 了的走原 @ 路径），放行的消息打 askTextReplyOnly，
+        // daemon 只拿它结算问题卡。点名了别人（mentionsOther）照常让路。
+        const pendingAskTextReply = !mentionPolicyRelax
+          && !explicitlyMentionedThisBot
+          && isAllowed
+          && data.sender?.sender_type === 'user'
+          && !mentionsOther
+          && pendingAskTakesTopicTextReply({ larkAppId, chatId, message, text: strippedRoutingText });
+        // chat/shared 的会话挂在 chatId，root 只通过 replyThreadAlias 关联。默认 always 的常规
+        // alias 折叠不会为这条不 @ 回复运行；只给精确待答 ask 补同一折叠，并仍要求 alias 的
+        // chat-scope 会话 active。mentionPolicyRelax 已在折叠前结算：这里新增的 replyRootId
+        // 是 ask-only 路由结果，不能反过来变成普通输入放行或话题租约认领。
+        if (pendingAskTextReply && !ownsSession && routing.scope === 'thread' && message.root_id) {
+          const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
+          const aliasAnchor = alias ? (alias.anchor ?? alias.chatId) : undefined;
+          if (alias && aliasAnchor
+              && (handlers.isSessionOwner?.(aliasAnchor, larkAppId) ?? false)
+              && await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group') {
+            routing.scope = 'chat';
+            routing.anchor = aliasAnchor;
+            replyRootId = message.root_id;
+            ownsSession = true;
+            logger.info(
+              `[ask-reply:${larkAppId}] 别名话题待答问题卡折叠到 chat-scope `
+              + `root=${message.root_id.substring(0, 12)} chat=${alias.chatId.substring(0, 12)}`,
+            );
+          }
+        }
+        askTextReplyOnly = pendingAskTextReply && ownsSession;
+        const relax = mentionPolicyRelax || askTextReplyOnly;
+        if (askTextReplyOnly) {
+          logger.info(
+            `[ask-reply:${larkAppId}] 话题有待答问题卡，免@ 放行作答 chat=${chatId.substring(0, 12)} ` +
+            `root=${String(message.root_id).substring(0, 12)} msg=${messageId.substring(0, 12)} ` +
+            `sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
+          );
+        }
+        // 话题租约认领只看原有放行条件：问题卡作答放行（askTextReplyOnly）在卡不收时会被
+        // daemon 丢弃，若也参与认领，会把别的 bot 按租约本该接的消息抢走后丢掉。
+        if (mentionPolicyRelax && topicLeaseMessageClaimEligible && message.root_id) {
           // Re-check root participation late as well: a peer grant/revoke may
           // race the earlier handoff, but every potential responder must either
           // join the same claim or preserve the no-lease legacy behavior.
@@ -10174,6 +10267,7 @@ export function createLarkEventDispatcherRuntime(
           : undefined),
         promptOverride,
         commandTrigger,
+        ...(askTextReplyOnly ? { askTextReplyOnly: true } : {}),
         summaryCommand: summaryCommandTriggered && summaryCommandMatch
           ? { name: 'summary-command', chatKind: summaryCommandMatch.chatKind }
           : undefined,
