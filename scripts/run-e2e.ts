@@ -160,9 +160,10 @@ function mockCliEnv(cliId: string, baseUrl: string): Record<string, string> | nu
     case 'antigravity':
       // With the workflow's settings.json (modelProvider "gemini") agy talks
       // to the Gemini API at GOOGLE_GEMINI_BASE_URL with this key, no Google
-      // sign-in. agy compares this var to the literal string "true" (verified
-      // against 1.4.12): "1" still spawns its background updater, which would
-      // swap the pinned binary mid-run.
+      // sign-in. agy compares this var to the literal string "true" (the
+      // "1"/"TRUE" forms spawned its background updater on 1.4.12); the
+      // literal "true" keeps the pinned binary untouched on 1.5.32/1.6.0,
+      // re-verified against the MockLlmServer with a real PTY two-turn run.
       return {
         GEMINI_API_KEY: 'mock-test-key',
         GOOGLE_GEMINI_BASE_URL: baseUrl,

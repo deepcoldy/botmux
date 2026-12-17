@@ -1888,7 +1888,7 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
-        <div>{props.updateBlock}</div>
+        {props.updateBlock}
       </SettingsGroup>
       </SettingsModule>
       <div className="settings-status-row">
