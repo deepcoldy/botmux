@@ -50,7 +50,7 @@ import {
   screenshotUsageLimitDedupSuffix,
   usageLimitEvidenceKey,
 } from '../../src/utils/cli-usage-limit.js';
-import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
+import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
@@ -148,7 +148,12 @@ import { deserializeTraexModelLoadSnapshot } from '../../src/services/traex-mode
 import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../src/services/traex-auto-model.js';
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
-import { ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS, decideFirstPromptTimeoutProgramStatus } from '../../src/core/program-status-gate.js';
+import {
+  ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
+  decideFirstPromptTimeoutProgramStatus,
+  programStatusHoldReasonForBusyProbe,
+  shouldReleaseStaleAntigravityWorkingForBusyProbe,
+} from '../../src/core/program-status-gate.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs } from '../../src/core/argv-first-turn-gate.js';
 import {
   isArgvFirstTurnTypeAheadBooted,
@@ -778,6 +783,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'trackAcceptedPtyWrites') return trackAcceptedPtyWrites;
     if (key === 'hasAcceptedFrozenWriteEvidence') return hasAcceptedFrozenWriteEvidence;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
+    if (key === 'programStatusHoldReasonForBusyProbe') return programStatusHoldReasonForBusyProbe;
+    if (key === 'shouldReleaseStaleAntigravityWorkingForBusyProbe') return shouldReleaseStaleAntigravityWorkingForBusyProbe;
     // Argv first-turn start gate: the extracted worker function delegates to
     // these pure state-machine helpers; wire the real implementations.
     if (key === 'decideArgvFirstTurnGate') return decideArgvFirstTurnGate;
@@ -882,6 +889,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'AntigravityNativeQuotaLog') return AntigravityNativeQuotaLog;
     if (key === 'currentAntigravityNativeQuota') return currentAntigravityNativeQuota;
     if (key === 'supportsAntigravityReadyFooterQuota') return supportsAntigravityReadyFooterQuota;
+    if (key === 'isAntigravityIdleComposerScreen') return isAntigravityIdleComposerScreen;
     if (key === 'isAntigravityNativeLimit') return isAntigravityNativeLimit;
     if (key === 'isTransientRateLimit') return isTransientRateLimit;
     if (key === 'reconcileUsageLimitState') return reconcileUsageLimitState;

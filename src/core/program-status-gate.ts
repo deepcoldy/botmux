@@ -351,3 +351,77 @@ export function decideFirstPromptTimeoutProgramStatus(
   }
   return { action: 'fallback-ready', state };
 }
+
+export interface BusyProbeProgramStatusHoldInput {
+  cliId?: string;
+  programStatusActive: boolean;
+  programStatusBlock: ProgramStatusBlock | null;
+  programStatusHeldWorking: boolean;
+}
+
+/**
+ * Whether an active OSC 7501 status must hold a screen-based busy probe (and
+ * its bounded stale-busy fallback) back from declaring `prompt_ready`.
+ *
+ * - `blocked` holds every CLI: a permission / question / auth gate must never
+ *   be overruled by an absent busy marker or a static screen.
+ * - `working` holds Antigravity (`cliId === 'antigravity'`): Antigravity
+ *   declares `programStatusFollowsInputCycle` and
+ *   `programStatusYieldsToTranscriptTerminal`, and emits `working` before its
+ *   log / transcript / busy footer catch up (e.g. first turn after `/clear`).
+ *   Other CLIs (notably Pi / oh-my-pi) keep their existing probe fallback when
+ *   an OSC `idle` report is lost.
+ */
+export function programStatusHoldReasonForBusyProbe(
+  input: BusyProbeProgramStatusHoldInput,
+): 'blocked' | 'working' | undefined {
+  if (!input.programStatusActive) return undefined;
+  if (input.programStatusBlock !== null) return 'blocked';
+  if (input.cliId === 'antigravity' && input.programStatusHeldWorking) return 'working';
+  return undefined;
+}
+
+export interface StaleAntigravityWorkingProbeInput {
+  cliId?: string;
+  programStatusActive: boolean;
+  programStatusBlock: ProgramStatusBlock | null;
+  programStatusHeldWorking: boolean;
+  /** Structured adapter session-state busy (submit grace / open transcript step). */
+  sessionStateBusy: boolean;
+  /** Authoritative live screen positively shows `readyPattern` and no `busyPattern`. */
+  idleComposerVerified: boolean;
+  /** Antigravity transcript holds a provisional final awaiting its quiet flush. */
+  hasProvisionalFinal: boolean;
+  /** Antigravity transcript or footer still reports pending background work. */
+  hasPendingBackgroundWork: boolean;
+  /** Milliseconds since the last accepted OSC 7501 status report. */
+  programStatusQuietMs: number;
+  /** Milliseconds since the last PTY output or Web terminal input. */
+  ptyQuietMs: number;
+  /** Minimum OSC + PTY silence required before treating a missing closing
+   *  `idle` / `done` / `error` frame as lost (matches `STALE_PROGRAM_STATUS_QUIET_MS`). */
+  staleQuietMs: number;
+}
+
+/**
+ * Bounded lost-`idle` backstop for Antigravity when an OSC 7501 `working` hold
+ * outlives a turn that has no `provisionalFinal` (e.g. a silent command,
+ * pre-transcript cancel, or error screen whose closing OSC report was lost).
+ *
+ * When a `provisionalFinal` is present, `maybeFlushAntigravityTrailingFinalOnQuietTick`
+ * owns the 60s flush + `fireIdle()` release so the reply is never bypassed.
+ * Never overrides a `blocked` human gate, live transcript/footer work, or an
+ * actively outputting / non-idle viewport.
+ */
+export function shouldReleaseStaleAntigravityWorkingForBusyProbe(
+  input: StaleAntigravityWorkingProbeInput,
+): boolean {
+  if (input.cliId !== 'antigravity') return false;
+  if (!input.programStatusActive || input.programStatusBlock !== null || !input.programStatusHeldWorking) {
+    return false;
+  }
+  if (input.sessionStateBusy || !input.idleComposerVerified) return false;
+  if (input.hasProvisionalFinal || input.hasPendingBackgroundWork) return false;
+  return input.programStatusQuietMs >= input.staleQuietMs
+    && input.ptyQuietMs >= input.staleQuietMs;
+}

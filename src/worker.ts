@@ -1084,9 +1084,11 @@ import {
   programStatusBlockHoldsTypeAhead,
   programStatusDisabledByEnv,
   programStatusEnabledForLaunch,
+  programStatusHoldReasonForBusyProbe,
   refreshStructuredPreStartLeaseFromProgramStatus,
   shouldDeferAntigravityQuietFinalForProgramStatus,
   shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseStaleAntigravityWorkingForBusyProbe,
   startupIdleReportScreenAdmits,
 } from './core/program-status-gate.js';
 import { shouldFenceTraexStartupInput, traexStartupInputReady } from './core/traex-startup-input.js';
@@ -10346,6 +10348,18 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         idleDetector?.reset({ inputCycle: true });
         if (typeof armLocalPassthroughTurn === 'function') {
           armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
+        }
+        // `deliverRawInput` already advanced `currentBotmuxTurnId`, which
+        // invalidates any prior turn's probe timer. If Antigravity kept an
+        // OSC `working` hold across `reset({ inputCycle: true })`, re-arm a
+        // probe bound to the new turn so a lost closing `idle` still recovers.
+        if (programStatusHoldReasonForBusyProbe({
+          cliId: cliAdapter?.id,
+          programStatusActive: idleDetector?.programStatusActive?.() === true,
+          programStatusBlock: idleDetector?.programStatusBlock?.() ?? null,
+          programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
+        }) === 'working') {
+          scheduleBusyPatternIdleProbe(`${cliName()} raw-input`);
         }
         log(`Passthrough slash command: ${msg.content}`);
       },
@@ -28247,6 +28261,20 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
       terminalErrorCode: 'antigravity_interrupted',
     }]);
     emitReadyCodexTurns();
+    // If Antigravity lost its closing OSC 7501 `idle`/`error` report on
+    // cancel, release the lingering `working` hold once the interrupted turn
+    // settled and no successor turn is active. The explicit interrupted
+    // viewport above already ended this turn's pending task episode, while
+    // `shouldFireIdleAfterAntigravityQuietFlush` still refuses to override a
+    // `blocked` permission/question gate or an already-started successor turn.
+    if (shouldFireIdleAfterAntigravityQuietFlush({
+      flushedCandidateFinal: owner.finalText !== undefined,
+      heldWorking: idleDetector?.programStatusHeldWorking() === true,
+      hasPendingTasks: false,
+      hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
+    })) {
+      idleDetector?.fireIdle();
+    }
     return;
   }
   if (antigravityObservedWorkingOwner !== owner) {
@@ -46616,16 +46644,121 @@ function probeBusyPatternIdle(
   opts: { requireReadyPattern?: boolean; quietDeferTakeover?: boolean } = {},
 ): boolean {
   if (traexQuestionHoldsIdle(source, be)) return false;
-  if (idleDetector?.programStatusActive?.() && (idleDetector?.programStatusBlock?.() ?? null) !== null) {
-    log(`${source} idle probe skipped: program status authoritatively reports blocked`);
-    return false;
-  }
   const probeGeneration = cliSpawnGeneration;
   const probeTurnId = currentBotmuxTurnId;
   const probeAttempt = currentBotmuxDispatchAttempt;
   const ownsProbe = () => backend === be && cliSpawnGeneration === probeGeneration
     && currentBotmuxTurnId === probeTurnId && currentBotmuxDispatchAttempt === probeAttempt;
   const currentCliSid = lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
+  const programStatusHold = programStatusHoldReasonForBusyProbe({
+    cliId: cliAdapter?.id,
+    programStatusActive: idleDetector?.programStatusActive?.() === true,
+    programStatusBlock: idleDetector?.programStatusBlock?.() ?? null,
+    programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
+  });
+  if (programStatusHold) {
+    if (programStatusHold === 'working' && cliAdapter?.id === 'antigravity') {
+      const detector = idleDetector;
+      const staleQuietMs = typeof STALE_PROGRAM_STATUS_QUIET_MS === 'number'
+        ? STALE_PROGRAM_STATUS_QUIET_MS
+        : 60_000;
+      const evaluateStaleAntigravityWorking = (now: number): { release: boolean; quietMs: number } => {
+        const programStatusQuietMs = detector?.programStatusQuietMs?.(now) ?? 0;
+        const lastActivityAtMs = Math.max(
+          typeof lastPtyOutputAtMs === 'number' ? lastPtyOutputAtMs : 0,
+          typeof lastWebTerminalInputAtMs === 'number' ? lastWebTerminalInputAtMs : 0,
+        );
+        const ptyQuietMs = lastActivityAtMs > 0 ? Math.max(0, now - lastActivityAtMs) : 0;
+        if (programStatusQuietMs < staleQuietMs || ptyQuietMs < staleQuietMs
+          || !backendScreenEvidenceIsAuthoritativeForMutation() || !cliAdapter?.busyPattern) {
+          return { release: false, quietMs: programStatusQuietMs };
+        }
+        let staleScreen = '';
+        try {
+          staleScreen = typeof captureAntigravityFooterScreen === 'function'
+            ? captureAntigravityFooterScreen(be)
+            : captureBackendScreen(be);
+        } catch { staleScreen = ''; }
+        const idleComposerVerified = !!staleScreen && isAntigravityIdleComposerScreen(staleScreen);
+        if (!idleComposerVerified) {
+          return { release: false, quietMs: programStatusQuietMs };
+        }
+        const sessionStateBusy = !!cliAdapter.isSessionBusy?.({
+          sessionId,
+          cliSessionId: currentCliSid,
+          isCliProcessAlive: cliProcessAliveProbe(be),
+          getCurrentScreen: () => staleScreen,
+        });
+        // Evaluate pending tasks first so an un-drained trailing reply lands
+        // in `antigravityBridgeState().provisionalFinal` before we check it.
+        const hasPendingBackgroundWork = typeof hasLiveAntigravityPendingTasks === 'function'
+          && hasLiveAntigravityPendingTasks(staleScreen);
+        const hasProvisionalFinal = typeof antigravityBridgeState === 'function'
+          && !!antigravityBridgeState()?.provisionalFinal;
+        return {
+          release: shouldReleaseStaleAntigravityWorkingForBusyProbe({
+            cliId: cliAdapter.id,
+            programStatusActive: detector?.programStatusActive?.() === true,
+            programStatusBlock: detector?.programStatusBlock?.() ?? null,
+            programStatusHeldWorking: detector?.programStatusHeldWorking?.() === true,
+            sessionStateBusy,
+            idleComposerVerified,
+            hasProvisionalFinal,
+            hasPendingBackgroundWork,
+            programStatusQuietMs,
+            ptyQuietMs,
+            staleQuietMs,
+          }),
+          quietMs: programStatusQuietMs,
+        };
+      };
+      const releaseCheck = evaluateStaleAntigravityWorking(Date.now());
+      if (releaseCheck.release) {
+        if (!be.settleCurrentScreen) {
+          if (detector?.releaseStaleProgramStatus?.() === true) {
+            log(`[program-status] ${source}: Antigravity working held ${Math.round(releaseCheck.quietMs / 1000)}s `
+              + 'with silent OSC/PTY on a clean idle composer — treating lost terminal report as idle');
+            // If `onIdle` → `markPromptReady` was synchronously vetoed (e.g.
+            // composerOwned, quarantine, startupBlocker, readyGate), keep the
+            // probe loop alive so readiness recovers once the veto clears.
+            if (!isPromptReady && ownsProbe()) scheduleBusyPatternIdleProbe(source);
+            return true;
+          }
+        } else {
+          const revisionBeforeSettle = backendScreenRevision;
+          log(`[program-status] ${source}: Antigravity working held ${Math.round(releaseCheck.quietMs / 1000)}s; `
+            + 'settling authoritative screen before releasing lost terminal report');
+          void settleBackendScreenBeforeIdle(be, revisionBeforeSettle).then((settle) => {
+            if (!ownsProbe()) return;
+            if (!settle.proceed || isPromptReady || backendScreenRevision !== revisionBeforeSettle) {
+              if (!isPromptReady) scheduleBusyPatternIdleProbe(source);
+              return;
+            }
+            const recheck = evaluateStaleAntigravityWorking(Date.now());
+            if (recheck.release && detector?.releaseStaleProgramStatus?.() === true) {
+              log(`[program-status] ${source}: Antigravity working held ${Math.round(recheck.quietMs / 1000)}s `
+                + 'with silent OSC/PTY on a settled idle composer — treating lost terminal report as idle');
+              // On snapshot-only backends `onIdle('external')` runs an async
+              // settle before calling `markPromptReady()`. Re-arm as a safety
+              // net; `markPromptReady()` calls `stopBusyPatternIdleProbe()` on
+              // success, while an inner settle abort/resync or veto recovers
+              // on the next probe tick instead of deadlocking.
+              if (!isPromptReady && ownsProbe()) scheduleBusyPatternIdleProbe(source);
+              return;
+            }
+            scheduleBusyPatternIdleProbe(source);
+          });
+          return true;
+        }
+      }
+    }
+    log(`${source} idle probe skipped: program status authoritatively reports ${programStatusHold}`);
+    if (opts.quietDeferTakeover) {
+      scheduleBusyPatternIdleProbe(source);
+      return true;
+    }
+    return false;
+  }
   if (cliAdapter?.isSessionBusy && cliAdapter.isSessionBusy({
     sessionId,
     cliSessionId: currentCliSid,
@@ -46833,6 +46966,17 @@ function probeBusyPatternIdle(
         if (settle.degraded) {
           log(`${source} idle probe: screen settle degraded; finalizing from the last successful snapshot`);
         }
+        const settleProgramStatusHold = programStatusHoldReasonForBusyProbe({
+          cliId: cliAdapter?.id,
+          programStatusActive: idleDetector?.programStatusActive?.() === true,
+          programStatusBlock: idleDetector?.programStatusBlock?.() ?? null,
+          programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
+        });
+        if (settleProgramStatusHold) {
+          log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+          scheduleBusyPatternIdleProbe(source);
+          return;
+        }
         // Agy may append a tool call during an async ZMX capture without
         // changing the composer or its screen revision.
         if (cliAdapter?.id === 'antigravity' && deferPromptReadyWhileBusy(source, be)) return;
@@ -46870,6 +47014,17 @@ function probeBusyPatternIdle(
       }
       if (settle.degraded) {
         log(`${source} idle probe: screen settle degraded; finalizing from the last successful snapshot`);
+      }
+      const settleProgramStatusHold = programStatusHoldReasonForBusyProbe({
+        cliId: cliAdapter?.id,
+        programStatusActive: idleDetector?.programStatusActive?.() === true,
+        programStatusBlock: idleDetector?.programStatusBlock?.() ?? null,
+        programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
+      });
+      if (settleProgramStatusHold) {
+        log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+        scheduleBusyPatternIdleProbe(source);
+        return;
       }
       markPromptReadyFromBusyProbe(be);
       if (!isPromptReady && busyReadyDeferral.active) scheduleBusyPatternIdleProbe(source);
@@ -46963,6 +47118,15 @@ function scheduleBusyPatternIdleProbe(source: string): void {
  * acts on positive composer evidence while the screen is frozen, so a
  * genuinely working CLI keeps deferring. */
 function maybeForceReadyOnStaleBusyMarker(source: string, be: SessionBackend): boolean {
+  if (programStatusHoldReasonForBusyProbe({
+    cliId: cliAdapter?.id,
+    programStatusActive: idleDetector?.programStatusActive?.() === true,
+    programStatusBlock: idleDetector?.programStatusBlock?.() ?? null,
+    programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
+  })) {
+    busyReadyFallbackGate.reset();
+    return false;
+  }
   if (!backendScreenEvidenceIsAuthoritativeForMutation() || !cliAdapter?.busyPattern) return false;
   const currentCliSid = lastSpawnEffectiveCliSessionId ?? lastInitConfig?.cliSessionId;
   const sessionStateBusy = !!cliAdapter.isSessionBusy?.({
