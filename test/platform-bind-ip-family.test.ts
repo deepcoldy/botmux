@@ -31,7 +31,10 @@ import { cmdBind } from '../src/platform/bind.js';
 const blob = Buffer.from(JSON.stringify({ u: 'https://platform.example.com', t: 'code-1' })).toString('base64url');
 const okRes = { status: 200, json: { machineId: 'm-1', machineToken: 'tok-1' } };
 const netErr = () => Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' });
-const hostOnly = { isAgentContext: () => false };
+const hostOnly = {
+  isAgentContext: () => false,
+  repairOpenPlatformRedirects: async () => ({ ok: true as const, results: [], wanted: [] }),
+};
 
 describe('cmdBind 协议族兜底（不落盘 ipFamily）', () => {
   beforeEach(() => {

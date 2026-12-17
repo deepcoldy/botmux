@@ -297,11 +297,19 @@ jobs:
           echo "$HOME/.kimi-code/bin" >> "$GITHUB_PATH"
           curl -fsSL https://x.ai/cli/install.sh | bash -s 1.0.70
           echo "$HOME/.grok/bin" >> "$GITHUB_PATH"
-          # Antigravity: the tarball its own updater installs (manifest at
-          # antigravity-cli-auto-updater-…run.app/manifests/linux_amd64.json),
-          # pinned by version and checksum.
-          curl -fsSL -o /tmp/agy.tar.gz https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.12-4768735748292608/linux-x64/cli_linux_x64.tar.gz
-          echo "ea01c73b772187bca928852cf96235f0d846d6da5ebdac188b9ae719597465737f325540d483ee5f3f62d151029001713344972a187ddfb98cc7b97f7204b7f4  /tmp/agy.tar.gz" | sha512sum -c -
+          # Antigravity: pin the 1.5.32 release that the adapter's 1.5.x gates
+          # target and that is installed on the maintainer machine. The updater
+          # manifest (antigravity-cli-auto-updater-…run.app/manifests/linux_amd64.json)
+          # now advertises the newer 1.6.0, a major TUI release that postdates
+          # the screen/idle contracts the adapter is verified against (through
+          # 1.5.22), so this lane stays on the verified 1.5.x baseline. The
+          # official GitHub Release asset is the same release as the GCS
+          # tarball: its extracted `antigravity` is byte-identical to the
+          # GCS-updater-installed binary (sha256 810cd923…41a0). The sha512
+          # below is recomputed from the downloaded asset; its sha256 also
+          # matches the digest published on the GitHub release.
+          curl -fsSL -o /tmp/agy.tar.gz https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.32/agy_cli_linux_x64.tar.gz
+          echo "f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545  /tmp/agy.tar.gz" | sha512sum -c -
           mkdir -p "$HOME/.local/bin"
           tar -xzf /tmp/agy.tar.gz -C /tmp antigravity
           install -m 0755 /tmp/antigravity "$HOME/.local/bin/agy"
@@ -326,8 +334,10 @@ jobs:
           # (the mock) without a Google sign-in; the onboarding cache skips the
           # first-run colour-scheme and terms screens, which would swallow the
           # first prompt. The worker accepts the folder-trust dialog itself.
-          # agy compares this env var to the literal string "true" (verified
-          # against 1.4.12): "1"/"TRUE" still spawn its background updater.
+          # agy compares this env var to the literal string "true" (the
+          # "1"/"TRUE" forms still spawned its background updater on 1.4.12);
+          # the literal "true" value was re-verified to keep the pinned binary
+          # untouched on 1.5.32 and 1.6.0 against the MockLlmServer.
           mkdir -p ~/.gemini/antigravity-cli/cache
           echo '{"modelProvider":"gemini"}' > ~/.gemini/antigravity-cli/settings.json
           echo '{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"onboardingComplete":true}' > ~/.gemini/antigravity-cli/cache/onboarding.json
@@ -367,6 +377,13 @@ jobs:
           BOTMUX_E2E_RECORD_VIDEO: "1"
           FEISHU_E2E_CASES: ${{ steps.feishu_config.outputs.cases }}
           FEISHU_E2E_CONCURRENCY: ${{ inputs.feishu_concurrency || '2' }}
+          # The 16 GiB runner already hosts Chromium + the mock LLM + a dozen
+          # test daemons; the production reserve (3.9 GiB here) false-blocked
+          # single mock-LLM workers (run 50034833484). scripts/run-e2e.ts turns
+          # the gate off for the spawned test daemons by default
+          # (e2eWorkerAdmissionEnv). Set BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB
+          # here to keep admission on with a custom reserve; set
+          # BOTMUX_WORKER_MEMORY_ADMISSION_ENABLED explicitly to force a value.
         run: bun run test:midscene:feishu
 
       - name: Upload Feishu Midscene data

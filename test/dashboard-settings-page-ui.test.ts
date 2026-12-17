@@ -12,6 +12,7 @@ import {
   isValidOAuthRedirectBase,
   OAuthRedirectBaseRow,
   parseSettings,
+  parseSettingsPlatforms,
   SettingsBody,
   SettingsNav,
   SettingsPage,
@@ -29,6 +30,7 @@ import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { ui } from '../src/dashboard/web/ui.js';
 import { normalizeHttpProxy } from '../src/dashboard/settings-write-applier.js';
 import { TASK_ROUTING_CHANGED_EVENT } from '../src/dashboard/web/task-routing-model.js';
+import { cachedCardBrandLabelEnabled } from '../src/dashboard/web/settings-snapshot.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,6 +46,7 @@ afterEach(() => {
   for (const r of activeRenderers.splice(0)) act(() => r.unmount());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('UpdateCard & UpdateBadge controls', () => {
@@ -388,6 +391,42 @@ describe('HttpProxyRow & OAuthRedirectBaseRow', () => {
     expect(ro.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.disabled).toBe(true);
     expect(ro.root.findByProps({ 'data-action': 'oauth-redirect-base-use-current' }).props.disabled).toBe(true);
+  });
+
+  it('OAuthRedirectBaseRow fills any bound platform URL without saving until submit', () => {
+    const platforms = parseSettingsPlatforms([
+      { platformUrl: 'https://primary.example.com', machineId: 'machine-a', running: true, primary: true },
+      { platformUrl: 'https://secondary.example.com:8443', machineId: 'machine-b', running: false, primary: false },
+      { platformUrl: 'not-a-url', machineId: 'invalid', running: false, primary: false },
+    ]);
+    expect(platforms.map(platform => platform.machineBaseUrl)).toEqual([
+      'https://m-machine-a.primary.example.com',
+      'https://m-machine-b.secondary.example.com:8443',
+    ]);
+    expect(parseSettingsPlatforms(undefined)).toEqual([]);
+    const onSave = vi.fn();
+    const r = mount(React.createElement(OAuthRedirectBaseRow, {
+      value: '', effectiveOAuthRedirectBase: null, oauthRedirectBaseSource: 'loopback',
+      platforms, disabled: false, onSave,
+    }));
+    const menu = r.root.findByType(DropdownMenu);
+    expect(menu.props.options.map((option: DropdownOption<string>) => option.value)).toEqual([
+      '', ...platforms.map(platform => platform.machineBaseUrl),
+    ]);
+    expect(menu.props.options[2].hint).toContain('https://m-machine-b.secondary.example.com:8443');
+
+    act(() => menu.props.onChange(platforms[1]!.machineBaseUrl));
+
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value)
+      .toBe('https://m-machine-b.secondary.example.com:8443');
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => r.root.findByProps({ 'data-action': 'oauth-redirect-base-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith('https://m-machine-b.secondary.example.com:8443');
+
+    act(() => r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.onChange({
+      currentTarget: { value: 'https://custom.example.com' },
+    }));
+    expect(r.root.findByProps({ 'data-input': 'oauthRedirectBase' }).props.value).toBe('https://custom.example.com');
   });
 
   it('OAuthRedirectBaseRow displays the derived platform address without turning it into a manual value', () => {
@@ -881,5 +920,384 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
       .map(([event]) => event as unknown as { type?: string; detail?: unknown })
       .filter(event => event.type === TASK_ROUTING_CHANGED_EVENT);
     expect(navEvents).toEqual([expect.objectContaining({ detail: { enabled: false } })]);
+  });
+
+  it('SettingsPage follows a pending lark-cli probe without a remount', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: { vcMeetingAgent: {
+              larkCliVersion: pending ? null : '1.2.3',
+              larkCliMeetsRequirement: !pending,
+              larkCliProbePending: pending,
+            } },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'pending' }).findAllByType('code')).toHaveLength(0);
+    expect(settingsReads).toBe(1);
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2);
+    const ready = view.root.findByProps({ 'data-lark-cli-state': 'ready' });
+    expect(ready.findByType('strong').children.join('')).toContain('1.2.3');
+    expect(ready.findAllByType('code')).toHaveLength(0);
+    expect(view.root.findAllByProps({ 'data-lark-cli-state': 'pending' })).toHaveLength(0);
+
+    // pending=true → false 后还有一次最终确认读；它不依赖 remount，也不重启轮询。
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' })).toBeDefined();
+  });
+
+  it('SettingsPage keeps the last good document and retries after a transient pending-read failure', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        if (settingsReads === 2) {
+          return { ok: false, status: 503, json: async () => ({ error: 'temporary outage' }) } as Response;
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: {
+              taskRouting: { enabled: true, botOptions: [] },
+              vcMeetingAgent: {
+                larkCliVersion: pending ? null : '1.2.3',
+                larkCliMeetsRequirement: !pending,
+                larkCliProbePending: pending,
+              },
+            },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(true);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(true);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'pending' })).toBeDefined();
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' }).findByType('strong').children.join('')).toContain('1.2.3');
+  });
+
+  it('SettingsPage continues pending reads beyond the former eight-second deadline', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: { vcMeetingAgent: {
+              larkCliVersion: pending ? null : '1.2.3',
+              larkCliMeetsRequirement: !pending,
+              larkCliProbePending: pending,
+            } },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'pending' })).toBeDefined();
+    const beforeReady = settingsReads;
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(settingsReads).toBeGreaterThan(beforeReady);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' }).findByType('strong').children.join('')).toContain('1.2.3');
+  });
+
+  it('SettingsPage does not let an older GET undo a confirmed PUT or its pending state', async () => {
+    vi.useFakeTimers();
+    let serverSettings: Record<string, unknown> = {
+      taskRouting: { enabled: true, botOptions: [] },
+      cardBrandLabel: true,
+      vcMeetingAgent: { larkCliVersion: null, larkCliMeetsRequirement: false, larkCliProbePending: true },
+    };
+    const document = () => ({ settings: serverSettings, authed: true, bound: true });
+    const response = (body: unknown) => ({ ok: true, status: 200, json: async () => body } as Response);
+    let settingsReads = 0;
+    let resolveStale!: () => void;
+    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method?.toUpperCase() ?? 'GET';
+      if (url === '/api/settings' && method === 'GET') {
+        settingsReads++;
+        if (settingsReads === 2) {
+          const stale = JSON.parse(JSON.stringify(document()));
+          return new Promise<Response>(resolve => { resolveStale = () => resolve(response(stale)); });
+        }
+        return Promise.resolve(response(document()));
+      }
+      if (url === '/api/settings' && method === 'PUT') {
+        serverSettings = {
+          ...serverSettings,
+          taskRouting: { enabled: false, botOptions: [] },
+          cardBrandLabel: false,
+          vcMeetingAgent: { larkCliVersion: '1.2.3', larkCliMeetsRequirement: true, larkCliProbePending: false },
+        };
+        return Promise.resolve(response(document()));
+      }
+      return Promise.resolve({ ok: false, status: 503, json: async () => ({}) } as Response);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2);
+
+    await act(async () => {
+      view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.onChange({ currentTarget: { checked: false } });
+    });
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+    expect(cachedCardBrandLabelEnabled()).toBe(false);
+
+    await act(async () => { resolveStale(); await Promise.resolve(); });
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+    expect(cachedCardBrandLabelEnabled()).toBe(false);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' }).findByType('strong').children.join('')).toContain('1.2.3');
+  });
+
+  it('SettingsPage does not roll back a newer read when an uncertain-PUT confirmation is superseded', async () => {
+    vi.useFakeTimers();
+    let serverSettings: Record<string, unknown> = {
+      taskRouting: { enabled: true, botOptions: [] },
+      vcMeetingAgent: { larkCliVersion: null, larkCliMeetsRequirement: false, larkCliProbePending: true },
+    };
+    const response = () => ({
+      ok: true, status: 200,
+      json: async () => ({ settings: serverSettings, authed: true, bound: true }),
+    } as Response);
+    let settingsReads = 0;
+    let resolveConfirmation!: () => void;
+    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method?.toUpperCase() ?? 'GET';
+      if (url === '/api/settings' && method === 'GET') {
+        settingsReads++;
+        if (settingsReads === 2) {
+          return new Promise<Response>(resolve => { resolveConfirmation = () => resolve(response()); });
+        }
+        return Promise.resolve(response());
+      }
+      if (url === '/api/settings' && method === 'PUT') {
+        serverSettings = {
+          ...serverSettings,
+          taskRouting: { enabled: false, botOptions: [] },
+          vcMeetingAgent: { larkCliVersion: '1.2.3', larkCliMeetsRequirement: true, larkCliProbePending: false },
+        };
+        return Promise.reject(new TypeError('response lost after commit'));
+      }
+      return Promise.resolve({ ok: false, status: 503, json: async () => ({}) } as Response);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    act(() => {
+      view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.onChange({ currentTarget: { checked: false } });
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(settingsReads).toBe(2);
+
+    // 较新的 pending GET 先完成并提交 false；较旧的确认 GET 后完成时不得回滚。
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+    await act(async () => { resolveConfirmation(); await Promise.resolve(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+  });
+
+  it('SettingsPage preserves the trailing read across an intervening successful PUT', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    let taskRoutingEnabled = true;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method?.toUpperCase() ?? 'GET';
+      if (url === '/api/settings') {
+        if (method === 'PUT') taskRoutingEnabled = false;
+        else {
+          settingsReads++;
+          if (settingsReads === 3) {
+            return { ok: false, status: 503, json: async () => ({ error: 'temporary trailing outage' }) } as Response;
+          }
+        }
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: {
+              taskRouting: { enabled: taskRoutingEnabled, botOptions: [] },
+              vcMeetingAgent: {
+                larkCliVersion: pending ? null : '1.2.3',
+                larkCliMeetsRequirement: !pending,
+                larkCliProbePending: pending,
+              },
+            },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    });
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2);
+
+    await act(async () => {
+      view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.onChange({ currentTarget: { checked: false } });
+    });
+    expect(settingsReads).toBe(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+    // trailing 自身 503 也必须补排；下一次成功读取后才结束 trailing 生命周期。
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(4);
+    expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
+  });
+
+  it('retries a trailing read whose network request rejects, like an HTTP error', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        if (settingsReads === 3) throw new TypeError('network down');
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: { vcMeetingAgent: {
+              larkCliVersion: pending ? null : '1.2.3',
+              larkCliMeetsRequirement: !pending,
+              larkCliProbePending: pending,
+            } },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(settingsReads).toBe(1);
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2); // pending=false poll schedules the trailing read
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3); // trailing read rejects on the network
+
+    // The rejection must restore trailingDue and schedule one more read.
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(4);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' }).findByType('strong').children.join('')).toContain('1.2.3');
   });
 });

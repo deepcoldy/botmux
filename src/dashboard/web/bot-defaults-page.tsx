@@ -220,7 +220,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
-import { fetchAgents } from './agents-api.js';
+import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
 import {
@@ -229,6 +229,16 @@ import {
 } from './traex-auto-model-preferences.js';
 import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import {
+  botDefaultsConfigHash,
+  canonicalTab,
+  currentEntryIsOncallOwn,
+  parseBotDefaultsHash,
+  pushCurrentHash,
+  replaceCurrentHash,
+  tagCurrentEntryAsOncallOwn,
+  withBotDefaultsQuery,
+} from './bot-defaults-route.js';
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
@@ -238,6 +248,7 @@ import {
   resolveBoardCardConfig,
   type BoardCardConfig,
 } from '../../core/decision-board/task-board-config.js';
+import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
 import {
   BOARD_STATE_LABEL_KEYS,
   DECISION_BOARD_CHANGED_EVENT,
@@ -304,6 +315,13 @@ import {
   type ReplyTagMode,
 } from './reply-style-form.js';
 import { scratchCapabilityNote } from './scratch-capability-note.js';
+import { FeishuLoginModal } from './feishu-login-modal.js';
+import {
+  callRepairRedirects,
+  repairFullySucceeded,
+  repairStatusText,
+  type RedirectRepairItem,
+} from './open-platform-redirect-repair-ui.js';
 
 /** 会话群标签名的输入上限，与服务端 `MAX_SESSION_TAG_NAME_CODEPOINTS`
  *  （services/feed-group-tagger.ts）保持一致。这里不 import 那个常量：该模块会连带
@@ -994,7 +1012,11 @@ export function normalizeDeepLinkForBot(
   // 调用方可能传飞书 BotDefaultsRow 或企微 WecomConnectionDto；只有飞书形态的 brand/apiOnly 参与判定。
   const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
   const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
-  if (oncallWorkspace || !link.section) return link;
+  if (oncallWorkspace) return link;
+  // 不支持 Oncall 工作台的形态：裸 tab=oncall（没有 section）也要确定性降级到 common，
+  // 否则深链消费 effect 会把 tab 写回 oncall、与 Bot 形态归一化 effect 竞争写同一个参数。
+  if (link.tab === 'oncall' && !link.section) return { ...link, tab: 'common' };
+  if (!link.section) return link;
   if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
     const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
     if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
@@ -1194,6 +1216,7 @@ export function BotDefaultsPage() {
   const [revertDirectAppId, setRevertDirectAppId] = useState<string | null>(null);
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
+  const [agentsSnapshot, setAgentsSnapshot] = useState<AgentsSnapshot | null | undefined>(undefined);
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
   const [, setAvatarVersion] = useState(0);
   const [onboardingBusy, setOnboardingBusy] = useState(false);
@@ -1206,11 +1229,55 @@ export function BotDefaultsPage() {
   const [modifiedOnly, setModifiedOnly] = useState(false);
   const [summaryTarget, setSummaryTarget] = useState<BotDefaultsDeepLink | null>(null);
   const clearFilter = () => { setFilterQuery(''); setModifiedOnly(false); };
+  // 每次同路由 hashchange 自增：让「URL 上的 bot 与当前选中 Bot 对账」effect 在 hash 被
+  // 外部改成不带 bot 的同路由 query 时也能重新执行（selectedAppId 不变时依赖不会触发）。
+  const [hashNonce, setHashNonce] = useState(0);
+  // 当前这条 Oncall 历史条目是否由本页点击 Tab 推入。不能用挂载级粘性布尔：同一次挂载内
+  // 若又被外部 hash 导航带到另一个 Bot 的 Oncall，旧标记会让面包屑 history.back() 回到错的 Bot。
+  const oncallOwnEntryRef = useRef(false);
+  const pendingOwnOncallPushRef = useRef(false);
+  const persistTabToHash = (tab: BotDefaultsTab) => {
+    const currentHash = typeof location === 'undefined' ? '' : location.hash;
+    const currentQuery = parseBotDefaultsHash(currentHash);
+    if (tab === 'oncall') {
+      // 切入 Oncall 是一条明确的新历史条目，浏览器 Back 才会回到进入前的 Bot 配置页。
+      if (currentQuery.tab !== 'oncall') {
+        // 防御：个别同路由跳转可能把 ?bot 丢掉，推入时用内存里的当前 Bot 兜底，保证 URL 可刷新/分享。
+        const bot = currentQuery.bot ?? selectedAppId;
+        pendingOwnOncallPushRef.current = true;
+        pushCurrentHash(withBotDefaultsQuery(currentHash, { tab: 'oncall', bot: bot ?? undefined }));
+      }
+      return;
+    }
+    // 其它分类只对齐当前条目上的 tab，不额外污染历史栈；同样补回可能缺失的 bot。
+    const bot = currentQuery.bot ?? selectedAppId;
+    replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
+  };
+  const handleTabChange = (tab: BotDefaultsTab) => {
+    setSummaryTarget(null);
+    setActiveTab(tab);
+    persistTabToHash(tab);
+  };
+  const handleOncallBack = () => {
+    clearFilter();
+    // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
+    // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
+    const ownedHere = oncallOwnEntryRef.current || currentEntryIsOncallOwn();
+    if (ownedHere && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
+      // 与浏览器返回完全同一条路径：回到推入 Oncall 之前的配置条目（保留其 tab / bot）。
+      window.history.back();
+      return;
+    }
+    // 深链直入 / 刷新 / 外部导航带来的 Oncall 条目：没有可信任的同页前驱，显式打开当前 Bot 配置页。
+    setActiveTab('common');
+    pushCurrentHash(botDefaultsConfigHash({ bot: selectedAppId }));
+  };
   const locateSummary = (id: string, field: string | null = null) => {
     const section = findBotDefaultsSection(id);
     if (!section) return;
     clearFilter();
     setActiveTab(section.tab);
+    persistTabToHash(section.tab);
     setSummaryTarget({ tab: section.tab, section, field });
   };
 
@@ -1258,6 +1325,7 @@ export function BotDefaultsPage() {
         for (const appId of confirmedVisibilityIds) next.delete(appId);
         return next;
       });
+      setAgentsSnapshot(nextAgents);
       if (nextAgents) {
         const byId = new Map(nextAgents.agents.map(agent => [agent.id, agent]));
         setLinkedAgentNames(Object.fromEntries(Object.entries(nextAgents.links)
@@ -1320,7 +1388,28 @@ export function BotDefaultsPage() {
       setSelectedAppId(null);
       setActiveTab('common');
     };
+    // Back/Forward 在同一路由内只改 query：tab 以 hash 为唯一事实源同步，缺省回到 common。
+    // 该监听与壳层的 hashchange 处理器并存；壳层对 bot-defaults 只做原地同步、不重挂页面。
+    const syncTabFromHash = () => {
+      const tab = parseBotDefaultsTab(hashQueryParam('tab'));
+      setActiveTab(canonicalTab(tab));
+    };
     const selectHash = () => {
+      // 所有权绑定到具体历史条目，而不是易失的布尔：本次本页 push 的 Oncall 给当前条目打
+      // history.state token；Back/Forward 恢复该条目时从 token 重新识别（Forward 回 Oncall
+      // 后仍为自有），外部深链 / 跨页导航的条目无 token。这样第二次页内返回仍走 history.back()，
+      // 不会退化成 push 新配置条目而增长 history、截断前进栈。
+      const isOwnPush = pendingOwnOncallPushRef.current;
+      pendingOwnOncallPushRef.current = false;
+      if (isOwnPush) tagCurrentEntryAsOncallOwn();
+      oncallOwnEntryRef.current = isOwnPush || currentEntryIsOncallOwn();
+      // 任何到「无一次性落点参数」URL 的真实 hashchange 都意味着导航已离开旧深链上下文：
+      // 作废旧的 pending deepLinkRef，避免延迟名单/配置返回后旧 section 覆盖新分类
+      // （locale 绕行、replaceState 漂移等壳层无法仅靠 routedHash 追踪的情形）。
+      // 初始深链在挂载时读取、不触发本监听；带 section/field 的新深链由壳层整页重挂消费。
+      if (!hashQueryParam('section') && !hashQueryParam('field')) deepLinkRef.current = null;
+      // 触发 bot 对账 effect：外部 hash 可能把 ?bot 丢掉，而 selectedAppId 未必变化。
+      setHashNonce(value => value + 1);
       setRevertDirectAppId(null);
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
@@ -1329,11 +1418,23 @@ export function BotDefaultsPage() {
         setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
         setSelectedAppId(null);
+        syncTabFromHash();
         return;
       }
       if (provider === 'wecom') {
         const id = hashQueryParam('bot');
-        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        if (id) {
+          selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        } else {
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(null);
+          setSelectedAppId(null);
+          setSelectedWecomId(null);
+          setChoosingWecom(true);
+        }
+        syncTabFromHash();
         return;
       }
       // A plain Lark deep link (or the bare defaults hash) must release the
@@ -1344,6 +1445,7 @@ export function BotDefaultsPage() {
       setSelectedWecomId(null);
       const larkBotId = hashQueryParam('bot');
       if (larkBotId) setSelectedAppId(larkBotId);
+      syncTabFromHash();
     };
     if (typeof window === 'undefined') return;
     window.addEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);
@@ -1363,9 +1465,29 @@ export function BotDefaultsPage() {
     if (!selectedAppId || !bots.some(bot => bot.larkAppId === selectedAppId)) {
       const firstBot = bots[0];
       setSelectedAppId(firstBot.larkAppId);
-      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) setActiveTab('advanced');
+      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) {
+        // Advanced 是该受限 Bot 的确定性落点，必须写进当前历史条目，否则 Oncall 再 Back
+        // 时 syncTabFromHash 会把缺省 tab 归一成 common。
+        setActiveTab('advanced');
+        replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, { tab: 'advanced' }));
+      }
     }
   }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
+
+  // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
+  // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
+  // hashNonce 让外部 hashchange 把 ?bot 丢掉（⌘K 裸 tab 项 / 侧栏裸路由）后也能补回。
+  // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
+  useEffect(() => {
+    if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
+    if (!selectedAppId) return;
+    const current = parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash);
+    if (current.bot === selectedAppId && !current.provider) return;
+    replaceCurrentHash(withBotDefaultsQuery(
+      typeof location === 'undefined' ? '' : location.hash,
+      { bot: selectedAppId, provider: null },
+    ));
+  }, [selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
@@ -1409,6 +1531,16 @@ export function BotDefaultsPage() {
     else if (selectedBot) lastShownWecomId = null;
   }, [selectedWecom?.id, selectedBot]);
 
+  // URL 上的 oncall 分类在当前 Bot 形态下不可用（国际版 Lark / apiOnly）时，回落到 common，
+  // 避免 Back/Forward 到一个没有 Oncall tab 的 Bot 后停在空白分类。
+  useEffect(() => {
+    if (activeTab !== 'oncall' || !selectedBot) return;
+    if (selectedBot.apiOnly || selectedBot.brand === 'lark') {
+      setActiveTab('common');
+      replaceCurrentHash(withBotDefaultsQuery(location.hash, { tab: 'common' }));
+    }
+  }, [activeTab, selectedBot]);
+
   const wecomConfigurationKey=selectedWecom?`${selectedWecom.id}:${wecomConfigGeneration}`:null;
   const onWecomConfigurationReady=useCallback(()=>setWecomReadyKey(wecomConfigurationKey),[wecomConfigurationKey]);
   const onWecomConfigurationFailed = useCallback(() => setWecomFailedKey(wecomConfigurationKey), [wecomConfigurationKey]);
@@ -1420,12 +1552,18 @@ export function BotDefaultsPage() {
     if (!link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
-    for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
     // 国际版 Lark / apiOnly 形态没有 Oncall Tab：把迁移到 Oncall 区块的字段校正回 Working Directory。
     const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
     setActiveTab(targetLink.tab);
+    // section/field 是一次性落点参数，消费后清除；tab 是持久路由，对齐到实际分类后保留，
+    // 不再像旧逻辑那样连 tab 一起抹掉（深链 ?tab=oncall 加载后必须仍可 Back/Forward/刷新还原）。
+    replaceCurrentHash(withBotDefaultsQuery(location.hash, {
+      section: null,
+      field: null,
+      tab: targetLink.tab,
+    }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [selectedBot,selectedWecom?.id,wecomReadyKey,wecomConfigurationKey]);
 
@@ -1455,11 +1593,19 @@ export function BotDefaultsPage() {
     });
     if (step === 'wait') return;
     deepLinkRef.current = null;
-    for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
-    if (step === 'drop') return;
+    if (step === 'drop') {
+      // 放弃落点：链接整体作废，一次性参数连同 tab 一起清掉（保持旧语义）。
+      for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
+      return;
+    }
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
     const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
     setActiveTab(targetLink.tab);
+    replaceCurrentHash(withBotDefaultsQuery(location.hash, {
+      section: null,
+      field: null,
+      tab: targetLink.tab,
+    }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [wecomLink, choosingWecom, activeTab, selectedWecom?.id, selectedBot, wecomReadyKey, wecomFailedKey, wecomConfigurationKey]);
 
@@ -1668,7 +1814,13 @@ export function BotDefaultsPage() {
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
-          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
+          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') {
+            // 与自动选择路径一致：Advanced 作为确定性落点写入历史条目，Back 才能还原。
+            setActiveTab('advanced');
+            replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, {
+              bot: bot.larkAppId, provider: null, tab: 'advanced',
+            }));
+          }
         },
       };
     }),
@@ -1718,7 +1870,8 @@ export function BotDefaultsPage() {
         selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
-        onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
+        onTabChange={handleTabChange}
+        onBackFromOncall={handleOncallBack}
         onLocate={locateSummary}
         filterQuery={filterQuery}
         onFilterQuery={setFilterQuery}
@@ -1726,6 +1879,7 @@ export function BotDefaultsPage() {
         onModifiedOnly={setModifiedOnly}
         onClearFilter={clearFilter}
         linkedAgent={linkedAgentNames[selectedBot.larkAppId] ?? null}
+        agentsSnapshot={agentsSnapshot}
         onRevertDirect={ui.hostTerminal ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
       />
     );
@@ -2020,7 +2174,11 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
       disabled: props.bot.cliId === 'riff' },
     ...(!props.bot.apiOnly && props.bot.brand !== 'lark' ? [{
       id: 'oncall-self-improve', section: 'oncall-self-improve', label: tr('botDefaults.sectionOncallSelfImprove'),
-      value: props.oncallStatus?.value ?? tr(props.bot.oncallSelfImprovement?.enabled ? 'botDefaults.oncallImprovePausedPill' : 'botDefaults.summaryOff'),
+      value: props.oncallStatus?.value ?? tr(!props.bot.oncallSelfImprovement?.enabled
+        ? 'botDefaults.summaryOff'
+        : props.bot.defaultOncall?.enabled
+          ? 'botDefaults.oncallImproveStatusLoading'
+          : 'botDefaults.oncallImprovePausedPill'),
       active: props.oncallStatus?.tone === 'ready', warning: props.oncallStatus?.tone === 'warn',
     }] : []),
     { id: 'follow', section: props.supportsOncall ? 'oncall-owner-group-follow' : 'working-dir', field: props.supportsOncall ? undefined : 'botDefaults.ownerGroupFollow', label: tr('botDefaults.summaryFollow'),
@@ -2054,6 +2212,8 @@ export function BotDefaultsCard(props: {
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
   onTabChange(tab: BotDefaultsTab): void;
+  /** Oncall 工作台左上角「← Bot 配置」：与浏览器 Back 同语义，深链直入时回配置路由。 */
+  onBackFromOncall?(): void;
   onLocate(id: string, field?: string): void;
   filterQuery: string;
   onFilterQuery(query: string): void;
@@ -2061,6 +2221,9 @@ export function BotDefaultsCard(props: {
   onModifiedOnly(modified: boolean): void;
   onClearFilter(): void;
   linkedAgent?: AgentLockInfo | null;
+  /** Shared page read; null means the shared read failed, undefined lets a
+   * standalone card retain its own legacy fetch behavior. */
+  agentsSnapshot?: AgentsSnapshot | null;
   onRevertDirect?(): void;
 }) {
   const tr = useT();
@@ -2181,7 +2344,7 @@ export function BotDefaultsCard(props: {
             {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
               <BotAgentSection {...sectionProps.agent} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
               {(!bot.provider || bot.provider === 'lark') && !bot.apiOnly ?
-                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} /> : null}
+                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} /> : null}
               {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
@@ -2191,11 +2354,15 @@ export function BotDefaultsCard(props: {
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
-        {supportsOncall && <div ref={oncallPanel} id="bd-panel-oncall" role="tabpanel" aria-labelledby="bd-tab-oncall" className="bd-tab-panel" hidden={activeTab !== 'oncall'}>
+        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
-              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => { props.onClearFilter(); props.onTabChange('common'); }}
+              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => {
+                props.onClearFilter();
+                if (props.onBackFromOncall) props.onBackFromOncall();
+                else props.onTabChange('common');
+              }}
               target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
               filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
               onAdjustDirectory={() => props.onLocate('working-dir')}>
@@ -2229,7 +2396,7 @@ export function BotDefaultsCard(props: {
                 </section>
               </BdTabGrid>}
             </OncallWorkbench>} />
-        </div>}
+        </LazyTabPanel>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
@@ -4872,122 +5039,6 @@ export function BotDescriptionControl(props: { bot: BotDefaultsRow }) {
         />
       ) : null}
     </div>
-  );
-}
-
-function FeishuLoginModal(props: { onClose(): void; onSuccess(): void }) {
-  const tr = useT();
-  const { onClose, onSuccess } = props;
-  const timerRef = useRef<number | null>(null);
-  const successTimerRef = useRef<number | null>(null);
-  const [hint, setHint] = useState(tr('feishuLogin.starting'));
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
-  const [retry, setRetry] = useState(false);
-
-  const stopTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const renderLogin = useCallback((login: any): 'active' | 'done' => {
-    if (!login) return 'active';
-    if (login.status === 'awaiting_scan' && login.qrDataUrl) {
-      setQrDataUrl(login.qrDataUrl);
-      setHint(login.message || tr('feishuLogin.scanHint'));
-      setRetry(false);
-      return 'active';
-    }
-    if (login.status === 'starting') {
-      setHint(login.message || tr('feishuLogin.starting'));
-      setQrDataUrl(null);
-      setRetry(false);
-      return 'active';
-    }
-    if (login.status === 'success') {
-      stopTimer();
-      setQrDataUrl(null);
-      setRetry(false);
-      setHint(tr('feishuLogin.success'));
-      successTimerRef.current = window.setTimeout(() => onSuccess(), 900);
-      return 'done';
-    }
-    stopTimer();
-    setQrDataUrl(null);
-    setHint(tr('feishuLogin.failed', { reason: login.message || login.reason || '' }));
-    setRetry(true);
-    return 'done';
-  }, [onSuccess, stopTimer, tr]);
-
-  const poll = useCallback(async () => {
-    try {
-      const r = await fetch('/api/feishu-login/status');
-      const body = await r.json().catch(() => ({}));
-      renderLogin(body.login);
-    } catch {
-      // transient; keep polling
-    }
-  }, [renderLogin]);
-
-  const begin = useCallback(async () => {
-    stopTimer();
-    setHint(tr('feishuLogin.starting'));
-    setQrDataUrl(null);
-    setRetry(false);
-    let phase: 'active' | 'done' = 'active';
-    try {
-      const r = await fetch('/api/feishu-login/start', { method: 'POST' });
-      const body = await r.json().catch(() => ({}));
-      phase = renderLogin(body.login);
-    } catch (e: any) {
-      setHint(tr('feishuLogin.failed', { reason: caughtErrorText(e) }));
-      setRetry(true);
-      return;
-    }
-    if (phase === 'active' && timerRef.current === null) {
-      timerRef.current = window.setInterval(() => void poll(), 1500);
-    }
-  }, [poll, renderLogin, stopTimer, tr]);
-
-  useEffect(() => {
-    void begin();
-    return () => {
-      stopTimer();
-      if (successTimerRef.current !== null) window.clearTimeout(successTimerRef.current);
-    };
-  }, [begin, stopTimer]);
-
-  if (typeof document === 'undefined') return null;
-
-  // Portal 到 body:此弹层内联渲染在头像组件(位于 .page 页面容器)的 DOM 里。
-  // 祖先 .page 有 `animation: dashboard-page-enter … both`,其关键帧动画 transform
-  // (translateY→none);fill-mode:both 下动画结束后持续「填充」,浏览器把 .page 的
-  // computed transform 算成 identity matrix(而非关键字 none)——「非 none 的 transform」
-  // 会为后代 position:fixed 建立包含块,于是弹层不再相对视口、被约束进 .page 的几何
-  // 范围,顶到视口下方,用户得滚动才看得到二维码(与主题无关,light/dark 均复现;
-  // 注意不是 .app-shell 的 overflow:hidden——overflow 不建立 fixed 包含块)。挂到
-  // body 顶层后逃出任何祖先包含块,与 auth-expired-overlay 一致,稳定居中。
-  return createPortal(
-    <div
-      className="feishu-login-overlay"
-      onClick={event => {
-        if (event.currentTarget === event.target) onClose();
-      }}
-    >
-      <div className="feishu-login-modal" role="dialog" aria-modal="true">
-        <button type="button" className="feishu-login-close" data-close aria-label={tr('feishuLogin.close')} onClick={onClose}>x</button>
-        <h3 className="feishu-login-title">{tr('feishuLogin.title')}</h3>
-        <p className="feishu-login-hint" data-hint>{hint}</p>
-        <div className="feishu-login-qr" data-qr>
-          {qrDataUrl ? <img className="qr-image" src={qrDataUrl} alt={tr('feishuLogin.qrAlt')} /> : null}
-        </div>
-        <div className="feishu-login-actions">
-          <button type="button" className="primary" data-retry hidden={!retry} onClick={() => void begin()}>{tr('feishuLogin.retry')}</button>
-        </div>
-      </div>
-    </div>,
-    document.body,
   );
 }
 
@@ -10611,7 +10662,7 @@ function ProfileRoles(props: { appId: string }) {
     setState({ loaded: false, loading: true, items: [] });
     void (async () => {
       try {
-        const r = await fetch('/api/role-profiles');
+        const r = await fetch(`/api/role-profiles?bot=${encodeURIComponent(props.appId)}`);
         const body = await r.json().catch(() => ({}));
         if (!active) return;
         if (!r.ok) throw new Error(body?.error ?? String(r.status));
@@ -13351,11 +13402,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [boardSyncHook, setBoardSyncHook] = useState(savedForm.boardSyncHook);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
+  const [ownerSendSignature, setOwnerSendSignature] = useState(savedForm.ownerSendSignature ?? '');
   const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
   const savedVarsKey = JSON.stringify(savedForm.vars ?? {});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
+  const [ownerSendStatus, setOwnerSendStatus] = useState<StatusMessage>(null);
   const [boardCardStatus, setBoardCardStatus] = useState<StatusMessage>(null);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const [guide, setGuide] = useState<{ preset: string; effective: string } | 'offline' | null>(null);
@@ -13385,8 +13438,9 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
+  useEffect(() => { setOwnerSendSignature(savedForm.ownerSendSignature ?? ''); }, [appId, savedForm.ownerSendSignature]);
   useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
-  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
+  useEffect(() => { setStatus(null); setGuideStatus(null); setOwnerSendStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
   useEffect(() => { if (!props.active || !enabled || !taskBoardCard) setBoardCardOpen(false); }, [props.active, enabled, taskBoardCard]);
 
   useEffect(() => {
@@ -13507,6 +13561,10 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     void save({ ...savedForm, workerBot: next }, setStatus, () => setWorkerBot(previous));
   }
 
+  function saveOwnerSendSignature(): void {
+    void save({ ...savedForm, ownerSendSignature }, setOwnerSendStatus);
+  }
+
   function saveGuide(): void {
     if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
@@ -13522,6 +13580,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
 
   const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
     || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
+  const ownerSendDirty = normalizeOwnerSendSignature(ownerSendSignature) !== normalizeOwnerSendSignature(savedForm.ownerSendSignature ?? '');
   const card = resolveBoardCardConfig(boardCard);
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
@@ -13757,6 +13816,25 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          <div className="bd-row bd-steward-owner-send">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>
+              <textarea
+                className="bd-steward-guide-input"
+                data-input="steward-owner-send-signature"
+                aria-label={tr('botDefaults.stewardOwnerSendSignature')}
+                value={ownerSendSignature}
+                rows={2}
+                maxLength={OWNER_SEND_SIGNATURE_MAX}
+                disabled={busy}
+                onChange={event => setOwnerSendSignature(event.currentTarget.value)}
+              />
+              <div className="actions bd-steward-guide-actions">
+                <button type="button" className="primary" data-action="save-owner-send-signature" disabled={busy || !ownerSendDirty} onClick={saveOwnerSendSignature}>{tr('botDefaults.stewardOwnerSendSignatureSave')}</button>
+                <StatusSpan status={ownerSendStatus} attr={{ 'data-steward-owner-send-status': '' }} />
+              </div>
+            </div>
+          </div>
           <div className="bd-row bd-steward-guide">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardGuideHelp')}>{tr('botDefaults.stewardGuide')}</FieldTitle>
@@ -14663,81 +14741,6 @@ function normalizeP2pMode(value: unknown): 'thread' | 'chat' | 'group' {
   return value === 'thread' ? 'thread' : value === 'group' ? 'group' : 'chat';
 }
 
-/** `POST /api/open-platform/repair-redirects` 的单个 bot 结果（服务端契约见
- *  `src/setup/open-platform-redirect-repair.ts` 的 `RedirectRepairItem`）。 */
-type RedirectRepairItem = {
-  appId: string;
-  /** `partial` = 写成功了但 wanted 没写全（典型：最小集兜底），**不算成功**。 */
-  status: 'fixed' | 'unchanged' | 'partial' | 'not_owned' | 'failed';
-  message?: string;
-  redirectUrls?: string[];
-  missingRedirectUrls?: string[];
-};
-
-type RedirectRepairOutcome =
-  | { kind: 'ok'; items: RedirectRepairItem[] }
-  /** 缺登录态（HTTP 200 + errorCode=feishu_login_required）——扫码后重试即可。 */
-  | { kind: 'login_required' }
-  /** 已有一批在跑（409）/ console 报错（502）/ 网络失败 / 超时。 */
-  | { kind: 'error'; message: string };
-
-/** 静默修复的等待上限。授权按钮点下去后用户在等，不能被一次挂住的 console 请求
- *  拖到没有反馈——超时就当「没修成」，照常打开授权页（见 startAuth 的注释）。 */
-const REDIRECT_REPAIR_TIMEOUT_MS = 15_000;
-
-/** 老浏览器 / 非浏览器宿主（react-test-renderer 跑在 node 里）没有
- *  `AbortSignal.timeout` 时退化成「不设超时」，而不是抛异常挡住调用方。 */
-function redirectRepairSignal(): AbortSignal | undefined {
-  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-    ? AbortSignal.timeout(REDIRECT_REPAIR_TIMEOUT_MS)
-    : undefined;
-}
-
-/** 调一次批量修复。`appIds` 省略 = 全量（补齐其它 bot）。
- *  这里刻意不复用 `sendJson`：它没有超时，而这条链路要打开放平台 console。 */
-async function callRepairRedirects(appIds?: string[]): Promise<RedirectRepairOutcome> {
-  try {
-    const r = await fetch('/api/open-platform/repair-redirects', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(appIds ? { appIds } : {}),
-      signal: redirectRepairSignal(),
-    });
-    const body = await r.json().catch(() => ({} as any));
-    if (r.ok && body?.ok === true) {
-      return { kind: 'ok', items: Array.isArray(body.results) ? body.results as RedirectRepairItem[] : [] };
-    }
-    if (body?.errorCode === 'feishu_login_required') return { kind: 'login_required' };
-    return { kind: 'error', message: String(body?.message || body?.error || `HTTP ${r.status}`) };
-  } catch (e: any) {
-    return { kind: 'error', message: caughtErrorText(e) };
-  }
-}
-
-/** 整批都落到 fixed/unchanged 才算「回调地址已就绪」，否则要给用户一条提示。
- *  `partial` 刻意不在成功集合里：想要的回调地址没写全，authorize 照样可能 20029。 */
-function repairFullySucceeded(outcome: RedirectRepairOutcome): boolean {
-  return outcome.kind === 'ok'
-    && outcome.items.length > 0
-    && outcome.items.every(item => item.status === 'fixed' || item.status === 'unchanged');
-}
-
-/** per-bot 结果文案。成功态（fixed/unchanged）用本地化标签即可——服务端消息是中文的，
- *  en 下别直接抛出去；其余状态**必须**把服务端 message 带出来：partial 的「缺了哪几条」
- *  和 failed 的真实原因都只在那句话里，吞掉它用户就只看到一个没有下一步的状态词。 */
-function repairStatusText(tr: ReturnType<typeof useT>, item: RedirectRepairItem): string {
-  if (item.status === 'fixed') return tr('botDefaults.sgTagRepairStatusFixed');
-  if (item.status === 'unchanged') return tr('botDefaults.sgTagRepairStatusUnchanged');
-  const label = item.status === 'partial'
-    ? tr('botDefaults.sgTagRepairStatusPartial')
-    : item.status === 'not_owned'
-      ? tr('botDefaults.sgTagRepairStatusNotOwned')
-      : tr('botDefaults.sgTagRepairStatusFailed');
-  const detail = item.message
-    || (item.missingRedirectUrls?.length ? item.missingRedirectUrls.join('、') : '');
-  return detail ? tr('botDefaults.sgTagRepairStatusDetail', { status: label, detail }) : label;
-}
-
 /** 会话群标签行（p2pMode=group 时显示）：tag mode 选择器 + 按模式分支的
  *  授权 UI（PR review：授权行必须与实际 tagMode 一致）。
  *  - feed-group（默认）：个人侧边栏分组，需一次 OAuth → 显示状态徽标 + 一键授权
@@ -14775,8 +14778,6 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     { kind: 'login_required' } | { kind: 'error'; message: string } | { kind: 'done'; items: RedirectRepairItem[] } | null
   >(null);
   const [repairBusy, setRepairBusy] = useState(false);
-  /** 勾上 = 修复请求不带 appIds，服务端按「全部可修复的 bot」处理。 */
-  const [repairAll, setRepairAll] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   /** 授权轮询 3s×60 跑完仍未授权 —— 大概率是白名单缺条目导致飞书直接报 20029。 */
   const [authTimedOut, setAuthTimedOut] = useState(false);
@@ -14820,7 +14821,6 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     // 修复结果是 per-bot 的，换 bot 后留在屏幕上会指鹿为马。
     setRepairFeedback(null);
     setRepairBusy(false);
-    setRepairAll(false);
     setLoginOpen(false);
     setAuthTimedOut(false);
     setNameInput('');
@@ -14911,14 +14911,14 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
     }
   }
 
-  /** 手动「修复配置」：勾了「顺便补齐其它 bot」就发全量请求。缺登录态时不报错，
-   *  直接弹现成的 FeishuLoginModal 扫码，扫完由 onSuccess 再跑一遍本函数。 */
+  /** 手动「修复配置」严格只修当前 bot，避免单 bot 页串行扫描整批应用。
+   *  缺登录态时弹 FeishuLoginModal，扫码成功后再按同一范围续跑。 */
   async function repairRedirects(): Promise<void> {
     if (repairBusy) return;
     const generation = lifecycle.current.generation;
     setRepairBusy(true);
     setRepairFeedback(null);
-    const outcome = await callRepairRedirects(repairAll ? undefined : [props.bot.larkAppId]);
+    const outcome = await callRepairRedirects([props.bot.larkAppId]);
     if (!lifecycle.current.mounted || generation !== lifecycle.current.generation) return;
     setRepairBusy(false);
     if (outcome.kind === 'login_required') {
@@ -15132,19 +15132,9 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
                   {authBusy ? tr('botDefaults.sgTagAuthWaiting') : tr('botDefaults.sgTagAuthStart')}
                 </button>
               )}
-              {/* 次级入口：只补开放平台的回调白名单，不动授权本身。授权前点它可以
-                  规避 20029，授权后点它（勾上下面的复选框）可以顺手补齐其它 bot。 */}
+              {/* 次级入口：只补当前 bot 的开放平台回调白名单，不动授权本身。
+                  全机批量补齐集中在全局设置页，避免这里误扫几十个应用。 */}
               {repairButton}
-              <label className="bd-sg-repair-all">
-                <input
-                  type="checkbox"
-                  data-input="sessionGroupTagRepairAll"
-                  checked={repairAll}
-                  disabled={repairBusy}
-                  onChange={event => setRepairAll(event.currentTarget.checked)}
-                />
-                {tr('botDefaults.sgTagRepairAllLabel')}
-              </label>
             </>
           )}
           {err && <span className="status-error">✗ {err}</span>}
@@ -15160,11 +15150,11 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
               data-input="sessionGroupTagName"
               aria-label={tr('botDefaults.sgTagName')}
               placeholder={status?.defaultTagName ?? ''}
-              maxLength={MAX_SG_TAG_NAME_LENGTH}
+              maxLength={MAX_SG_TAG_NAME_LENGTH * 2}
               value={nameInput}
               disabled={nameBusy || !status}
               onChange={event => {
-                setNameInput(event.currentTarget.value);
+                setNameInput(clampUnicodeCodePoints(event.currentTarget.value, MAX_SG_TAG_NAME_LENGTH));
                 setNameStatus(null);
               }}
               onBlur={() => void saveName()}
@@ -15188,11 +15178,11 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
               type="text"
               data-input="sessionGroupClosedTagName"
               aria-label={tr('botDefaults.sgClosedTagName')}
-              maxLength={MAX_SG_TAG_NAME_LENGTH}
+              maxLength={MAX_SG_TAG_NAME_LENGTH * 2}
               value={closedNameInput}
               disabled={closedNameBusy || !status}
               onChange={event => {
-                setClosedNameInput(event.currentTarget.value);
+                setClosedNameInput(clampUnicodeCodePoints(event.currentTarget.value, MAX_SG_TAG_NAME_LENGTH));
                 setClosedNameStatus(null);
               }}
               onBlur={() => void saveName('closedName')}

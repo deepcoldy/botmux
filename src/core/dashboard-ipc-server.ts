@@ -149,7 +149,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { accessSync, constants as fsConstants, createReadStream, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { hostDnsServers, networkPolicyWarnings, proxyEnvKeys } from './sandbox-network-policy.js';
+import { networkPolicyWarnings, proxyEnvKeys } from './sandbox-network-policy.js';
 import { join, resolve as resolvePath } from 'node:path';
 import { updateDispatchRegistry } from './dispatch-registry.js';
 import { logger } from '../utils/logger.js';
@@ -272,7 +272,7 @@ import { setGroupDefaultModels } from '../services/group-default-models-store.js
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
 import { isValidRiffAgent, isValidRiffBaseUrl, isValidRiffSandboxCluster } from '../adapters/backend/riff-backend.js';
-import { probeScratchCapability } from '../adapters/backend/scratch-capability.js';
+import { dashboardHostFacts } from '../dashboard/host-facts.js';
 import { ensureBackendAvailable } from '../services/backend-availability.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
@@ -1700,9 +1700,9 @@ let loggedUnsafeIpcSecretAt = 0;
  * user and must NOT be a symlink, and `~/.botmux` must not be
  * group/other-writable. This is a per-request verifier on ~96 daemon IPC routes,
  * so an attacker who can plant a symlink or loose-perms `.dashboard-secret` after
- * boot must not have that content trusted as the HMAC key here (the dashboard
- * caches its secret once at startup; this path re-reads every request, so it is
- * the more exposed reader).
+ * boot must not have that content trusted as the HMAC key here. The small secret
+ * is strictly re-read on every request: metadata timestamps cannot prove content
+ * identity when an equal-length in-place rewrite lands inside one clock tick.
  *
  * Fail-closed either way: an unsafe shape returns `null` (→ nobody can sign →
  * 401) rather than being followed. We log it — throttled, since this runs per
@@ -15983,7 +15983,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     scratchSupported: process.platform === 'linux' || process.platform === 'darwin',
     // Read-only host probe (no mounts, no bwrap): what scratch storage can work
     // on THIS daemon. Advice next to the choice; saving is never blocked on it.
-    scratchCapability: (() => { try { return probeScratchCapability(); } catch { return null; } })(),
+    scratchCapability: (() => { try { return dashboardHostFacts.scratchCapability(); } catch { return null; } })(),
     codexAuthSync,
     // Per-bot archive override (null = inherit sessionCleanup.archiveCodex). Read
     // from the live config so a `/config set archiveCodex` shows up without reload.
@@ -16000,7 +16000,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandboxNetworkPolicy: (() => { try { return getBot(cachedLarkAppId).config.sandboxNetworkPolicy ?? null; } catch { return null; } })(),
     sandboxNetworkPolicyPlatform: process.platform,
     // Inputs for the policy editor's starting template and its proxy hint.
-    sandboxNetworkHostDns: process.platform === 'linux' ? hostDnsServers(path => readFileSync(path, 'utf8')) : [],
+    sandboxNetworkHostDns: process.platform === 'linux' ? dashboardHostFacts.hostDnsServers() : [],
     sandboxNetworkProxyEnv: (() => {
       try {
         const botConfig = getBot(cachedLarkAppId).config;
@@ -20133,10 +20133,11 @@ ipcRoute('GET', '/api/events', (_req, res) => {
 export function startIpcServer(opts: {
   port: number;
   host: string;
-  /** Enable the production trusted-host boundary. The verifier reloads the
-   * tiny secret file for each request so concurrent fleet bootstrap or a
-   * deliberate secret repair cannot strand a daemon on a stale cached key.
-   * Tests that omit this option retain the lightweight in-process server. */
+  /** Enable the production trusted-host boundary. The verifier revalidates the
+   * tiny secret's secure path metadata for each request and reloads changed bytes,
+   * so concurrent fleet bootstrap or deliberate secret repair cannot strand a
+   * daemon on a stale cached key. Tests that omit this option retain the
+   * lightweight in-process server. */
   authRequired?: boolean;
   /** Trusted embedding seam: never selected by request body or Agent env. */
   bytedcliBroker?: BytedcliBroker;

@@ -1397,6 +1397,7 @@ import {
 import type { WorkflowDaemonMutation } from './workflows/v3/daemon-ipc-client.js';
 import type { SavedWorkflowActorContext } from './workflows/v3/library-service.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
+import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
 import { runPluginSlashCommand } from './core/plugins/commands/execute.js';
@@ -45389,6 +45390,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     brand: () => getBotBrand(cfg.larkAppId),
     dashboardOrigin: () => resolveDashboardOrigin(),
     ownerOpenId: () => getOwnerOpenId(cfg.larkAppId),
+    ownerSendMcpPluginIds: () => {
+      try {
+        return resolveEnabledLarkOwnerSendMcpPluginIds(getBot(cfg.larkAppId).config, readGlobalConfig({ fresh: true }));
+      } catch {
+        // 插件注册表暂时不可读时保留旧 guide，不让按需规则查询拖垮看板。
+        return [];
+      }
+    },
     ownerName: async () => {
       const owner = getOwnerOpenId(cfg.larkAppId);
       return owner ? (await resolveSender(cfg.larkAppId, owner, 'user'))?.name : undefined;
