@@ -4936,10 +4936,17 @@ describe('VC meeting daemon session lifecycle', () => {
     }
   });
 
-  it('fails closed when the receiver projection store is malformed during late-disabled settlement', async () => {
-    const profileId = 'orphan_malformed_receiver';
-    const meetingId = 'm_joined_242424277';
-    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Malformed Receiver' });
+  it.each([
+    { label: 'invalid JSON', meetingNo: '242424277', profileId: 'orphan_malformed_receiver', corrupt: '{not-valid-json' },
+    {
+      label: 'legal JSON but wrong schema (members is an array)',
+      meetingNo: '242424278',
+      profileId: 'orphan_bad_schema_receiver',
+      corrupt: JSON.stringify({ schemaVersion: 1, members: [] }),
+    },
+  ])('fails closed when the receiver store is $label during late-disabled settlement', async ({ meetingNo, profileId, corrupt }) => {
+    const meetingId = `m_joined_${meetingNo}`;
+    registerConsumerAgentBot(AGENT_APP_ID, { name: `Orphan Corrupt Receiver ${meetingNo}` });
     registerBot({
       larkAppId: APP_ID,
       larkAppSecret: 'secret',
@@ -4968,9 +4975,9 @@ describe('VC meeting daemon session lifecycle', () => {
       larkAppId: APP_ID,
       kind: 'meeting_invited',
       eventType: 'vc.bot.meeting_invited_v1',
-      eventId: 'evt_invite_orphan_malformed',
-      meeting: { id: 'm_orphan_malformed_window', meetingNo: '242424277', topic: 'Orphan malformed' },
-      raw: { event: { meeting: { id: 'm_orphan_malformed_window', meeting_no: '242424277' } } },
+      eventId: `evt_invite_orphan_corrupt_${meetingNo}`,
+      meeting: { id: `m_orphan_corrupt_window_${meetingNo}`, meetingNo, topic: 'Orphan corrupt' },
+      raw: { event: { meeting: { id: `m_orphan_corrupt_window_${meetingNo}`, meeting_no: meetingNo } } },
     });
     expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
       .toBe('会议 agents 已启用');
@@ -5006,11 +5013,11 @@ describe('VC meeting daemon session lifecycle', () => {
     // Locate the receiver delivery state file for this meeting.
     const deliveryDir = join(config.session.dataDir, 'vc-meeting-delivery');
     const receiverFile = readdirSync(deliveryDir)
-      .find(name => name.includes('242424277') && name.endsWith('.json'));
+      .find(name => name.includes(meetingNo) && name.endsWith('.json'));
     expect(receiverFile).toBeTruthy();
     const receiverPath = join(deliveryDir, receiverFile!);
 
-    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-malformed-'));
+    const cfgDir = mkdtempSync(join(tmpdir(), `p5477-corrupt-${meetingNo}-`));
     const botsPath = join(cfgDir, 'bots.json');
     writeFileSync(botsPath, JSON.stringify([
       { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
@@ -5019,7 +5026,7 @@ describe('VC meeting daemon session lifecycle', () => {
     process.env.BOTS_CONFIG = botsPath;
     try {
       vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
-        writeFileSync(receiverPath, '{not-valid-json', 'utf-8');
+        writeFileSync(receiverPath, corrupt, 'utf-8');
         writeFileSync(botsPath, JSON.stringify([
           { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
         ]));
@@ -5030,8 +5037,9 @@ describe('VC meeting daemon session lifecycle', () => {
       expect(result?.ok).toBe(true);
       const row = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!
         .selectedAgents?.find(selected => selected.profileId === profileId);
-      // An unreadable receiver store must NOT be read as "no projection" and
-      // claimed retired; the row stays removal-pending with an explicit error.
+      // An unreadable / schema-invalid receiver store must NOT be read as "no
+      // projection" and claimed retired; the row stays removal-pending with an
+      // explicit error.
       expect(row).toMatchObject({ status: 'failed', removalPending: true });
       expect(row?.retirementError).toBeTruthy();
     } finally {

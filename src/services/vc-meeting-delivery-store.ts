@@ -329,6 +329,43 @@ function normalizePersistedProjectionPolicies(state: VcMeetingDeliveryStateFile)
  * read failures as StoreFileUnavailableError; the default keeps the historical
  * "unreadable → undefined" behaviour for every other caller.
  */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Structural check for the strict (retirement-safety) read. A parseable but
+ * wrongly-shaped file must fail closed instead of being traversed as an empty
+ * member set (e.g. `members: []` iterates to zero entries and would be mistaken
+ * for "no projection"). Only the containers traversed by
+ * listVcMeetingMemberProjections are validated; the permissive default read is
+ * unchanged.
+ */
+function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeetingDeliveryStateFile {
+  if (!isPlainRecord(raw)) throw new Error('vc meeting delivery state is malformed: root');
+  if (typeof raw.schemaVersion !== 'number') {
+    throw new Error('vc meeting delivery state is malformed: schemaVersion');
+  }
+  if (!isPlainRecord(raw.members)) {
+    throw new Error('vc meeting delivery state is malformed: members must be an object');
+  }
+  for (const [memberId, member] of Object.entries(raw.members)) {
+    if (!isPlainRecord(member)) {
+      throw new Error(`vc meeting delivery state is malformed: member ${memberId}`);
+    }
+    if (member.projections !== undefined && !isPlainRecord(member.projections)) {
+      throw new Error(`vc meeting delivery state is malformed: projections for ${memberId}`);
+    }
+    if (isPlainRecord(member.projections)) {
+      for (const [epoch, projection] of Object.entries(member.projections)) {
+        if (!isPlainRecord(projection)) {
+          throw new Error(`vc meeting delivery state is malformed: projection ${memberId}/${epoch}`);
+        }
+      }
+    }
+  }
+}
+
 function readStateFile(
   fp: string,
   ioErrors: VcMeetingDeliveryReadIoErrors = 'skip',
@@ -351,6 +388,7 @@ function readStateFile(
       if (ioErrors === 'throw') throw new Error('vc meeting delivery state is malformed');
       return undefined;
     }
+    if (ioErrors === 'throw') assertVcMeetingDeliveryStateShape(raw);
     normalizePersistedProjectionPolicies(raw);
     return raw;
   } catch (err) {
