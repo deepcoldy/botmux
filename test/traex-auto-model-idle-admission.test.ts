@@ -74,6 +74,19 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.pendingMessages).toEqual([]);
   });
 
+  it('registers an idle at-most-once noReplay turn before admission so a predecessor latch cannot block it', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.pendingMessages[0].noReplay = true;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(true);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.traexAutoModelController.currentTurnId()).toBe('next');
+    expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(false);
+    expect(scope.pendingMessages).toEqual([]);
+  });
+
   it('keeps the queued presentation stable across admission holds and enters the write cycle only on release', async () => {
     const h = idleAdmissionHarness();
     const { scope } = h;

@@ -11953,8 +11953,22 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     return true;
   }
   if (!controller || !traexAutoModelRuntimeEligible() || !head?.turnId
-    || head.traexAutoModelRecovery || head.noReplay === true
+    || head.traexAutoModelRecovery
     || controller.currentTurnId() === head.turnId) return false;
+  if (head.noReplay === true) {
+    // At-most-once inputs never drive preflight or model selection (see #2691),
+    // so they return before the ordinary registration below. They still must
+    // not wait forever on a predecessor's activity latch: with the composer
+    // observed idle and no switch/quota/preflight in flight, register the new
+    // turn retained on its current model so the stale latch is cleared. A busy
+    // CLI keeps the latch and is held by the screen/type-ahead gates; admission's
+    // composer evidence is the final fence.
+    if (isPromptReady && !traexAutoModelSwitching && !traexQuotaPending
+      && !traexAutoModelPreflightPending && controller.awaitingModelActivity()) {
+      controller.beginTurn(head.turnId, { retainCurrentModel: true });
+    }
+    return false;
+  }
   if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return true;
   // Type-ahead steers the turn that currently owns the CLI. Once a structured
   // terminal has released that turn (no active authority) but the PTY composer
