@@ -45,6 +45,9 @@ import {
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import {
   queryExecutionCapacity, summarizeExecutionCapacity, admitExecutionCapacity,
+  markExecutionCapacitySpawn,
+  reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
+  dequeueExecutionCapacity,
 } from '../src/services/execution-capacity.js';
 import {
   resolveExecutionConcurrencyPolicy,
@@ -498,6 +501,69 @@ describe('execution capacity redesign E2E', () => {
     expect(recordFor(first)?.inFlight).toHaveLength(1);
     expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
     expect(recordFor(second)?.token).toBeTruthy();
+  });
+
+  it('requeues a prepared (never IPC-dispatched) input on worker exit instead of silently archiving it', () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const ds = makeRedesignSession('prepared-exit', 'ou_prep', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const request = {
+      id: 'cap-prep-exit-r1', kind: 'input' as const, turnId: 'om_prep_exit',
+      payload: { content: 'never sent' }, admittedAt: Date.now(), state: 'prepared' as const,
+    };
+    const admission = admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, request, policy, bootId: 'boot-prep' });
+    expect(admission.kind).toBe('dispatch');
+    const token = admission.kind === 'dispatch' ? admission.token : '';
+    markExecutionCapacitySpawn(APP, ds.session.sessionId, token, 0);
+    expect(recordFor(ds)?.inFlight[0]?.state).toBe('prepared');
+
+    const released = reconcileExecutionCapacityWorkerExit({
+      botId: APP, sessionId: ds.session.sessionId, generation: 0, token, backingAbsent: true,
+    });
+
+    expect(released).toBe(true);
+    const rec = recordFor(ds)!;
+    expect(rec.token).toBeUndefined();
+    expect(rec.phase).toBe('waiting_for_capacity');
+    expect(rec.pending).toHaveLength(1);
+    expect(rec.pending[0].turnId).toBe('om_prep_exit');
+    expect(rec.history).toHaveLength(0);
+    // The requeued turn is still selectable by the durable dequeuer.
+    const selected = dequeueExecutionCapacity({
+      botId: APP, policy, bootId: 'boot-prep', now: Date.now(),
+      registered: () => true, canSendFollowup: () => false, allowed: () => true,
+    });
+    expect(selected?.sessionId).toBe(ds.session.sessionId);
+    expect(selected?.request.turnId).toBe('om_prep_exit');
+  });
+
+  it('H5c stale reconciliation requeues a prepared spawn-attempted input whose worker PID is gone', () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const ds = makeRedesignSession('prepared-h5c', 'ou_prep_h5c', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const request = {
+      id: 'cap-prep-h5c-r1', kind: 'input' as const, turnId: 'om_prep_h5c',
+      payload: { content: 'never sent h5c' }, admittedAt: Date.now(), state: 'prepared' as const,
+    };
+    const admission = admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, request, policy, bootId: 'boot-h5c' });
+    expect(admission.kind).toBe('dispatch');
+    const token = admission.kind === 'dispatch' ? admission.token : '';
+    markExecutionCapacitySpawn(APP, ds.session.sessionId, token, 0);
+
+    const result = reconcileExecutionCapacityStaleSlots({
+      botId: APP, policy, bootId: 'boot-h5c', now: Date.now(),
+      inspect: () => ({
+        hasLiveWorker: false, workerGeneration: 0, workerPidGone: true,
+        nonPersistentBackend: true, backingProbe: 'missing',
+      }),
+    });
+
+    expect(result.released.some(item => item.sessionId === ds.session.sessionId)).toBe(true);
+    const rec = recordFor(ds)!;
+    expect(rec.phase).toBe('waiting_for_capacity');
+    expect(rec.pending).toHaveLength(1);
+    expect(rec.pending[0].turnId).toBe('om_prep_h5c');
+    expect(rec.history).toHaveLength(0);
   });
 
   it('enforces safety-bounded activity timeouts: T2 postTerminalStaleMs, T3a idleUnsettledStaleMs, T3b usageLimitReleaseMs, and active progress resets clock', async () => {

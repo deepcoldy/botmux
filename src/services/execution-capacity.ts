@@ -827,16 +827,13 @@ export function reconcileExecutionCapacityWorkerExit(args: {
       return true;
     }
     if (record.inFlight.length > 0) {
-      appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
+      // Every remaining input is still 'prepared': the IPC dispatch barrier
+      // never ran, so the CLI never observed it. Requeue at the head (same
+      // guarantee as H5a/H5b) rather than archiving it as not_started, which
+      // would silently drop a user turn without a failure callback.
+      record.pending.unshift(...record.inFlight);
       record.inFlight = [];
-      record.lastDeliveredAt = undefined;
-      record.warmContinuation = undefined;
-      const nextPhase: ExecutionCapacityPhase = record.pending.length ? 'waiting_for_capacity' : 'rejected';
-      releaseForegroundSlot(record, args.reason ?? 'worker_exited_before_input', { phase: nextPhase });
-      if (record.pending.length) {
-        record.order = state.nextOrder++;
-        record.queuedAt ??= record.pending[0].admittedAt;
-      }
+      releaseForegroundSlot(record, args.reason ?? 'worker_exited_before_input', { phase: 'waiting_for_capacity' });
       publish(rows, record);
       return true;
     }
@@ -981,11 +978,12 @@ export function reconcileExecutionCapacityStaleSlots(args: {
         if (hasUncertain) {
           releaseForegroundSlot(record, 'worker_exited_outcome_unknown', { phase: 'reconciliation_required' });
         } else if (record.inFlight.length > 0) {
-          appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
+          // All inputs are still 'prepared' (never crossed the IPC dispatch
+          // barrier): requeue them like H5a/H5b instead of archiving a turn the
+          // CLI never saw as not_started and silently dropping it.
+          record.pending.unshift(...record.inFlight);
           record.inFlight = [];
-          releaseForegroundSlot(record, 'worker_exited_before_input', {
-            phase: record.pending.length ? 'waiting_for_capacity' : 'rejected',
-          });
+          releaseForegroundSlot(record, 'worker_exited_before_input', { phase: 'waiting_for_capacity' });
         } else {
           record.backgroundTasks = 0;
           releaseForegroundSlot(record, 'worker_exit_reconciled');
