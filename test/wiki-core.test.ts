@@ -854,6 +854,90 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     expect(tilde.diagnostics).toContain('wiki_root_denied');
   });
 
+  it.each([
+    { name: 'blockquote', definition: '> [x]: ../../outside.md', use: '> [x]' },
+    { name: 'bullet list', definition: '- [x]: ../../outside.md', use: '- [x]' },
+    { name: 'ordered list', definition: '1. [x]: ../../outside.md', use: '2. [x]' },
+    { name: 'nested containers', definition: '> - > [x]: ../../outside.md', use: '> - > [x]' },
+    { name: 'multiline blockquote', definition: '> [x]:\n>   <../../outside.md>\n>   "Title"', use: '> [x]' },
+    { name: 'multiline list', definition: '- [x]:\n    <../../outside.md>\n    "Title"', use: '  [x]' },
+    { name: 'blockquote before thematic break', definition: '> [x]: ../../outside.md\n> ---', use: '> [x]' },
+  ])('Gate 3 checks reference targets in $name containers, including unused definitions', ({ definition, use }) => {
+    const root = join(createTempDir(), 'wiki-container-reference');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const base = `${readFileSync(focusPath, 'utf8')}\n\n`;
+    const line = base.split('\n').length;
+
+    expect(countCommonMarkLinks(`${definition}\n\n${use}`)).toBe(1);
+    expect(extractReferenceDefinitionLinks(`${definition}\n\n${use}`)).toEqual([
+      { rawTarget: '../../outside.md', line: 1, isImage: false },
+    ]);
+    expect(extractResolvedMarkdownLinks(`${definition}\n\n${use}`)).toEqual([
+      { rawTarget: '../../outside.md', line: definition.split('\n').length + 2, isImage: false },
+    ]);
+    for (const body of [definition, `${definition}\n\n${use}`]) {
+      writeFileSync(focusPath, `${base}${body}\n`, 'utf8');
+      const report = lintCompiledWiki(root);
+      expect(report.ok).toBe(false);
+      expect(report.errors).toContain(
+        `Gate 3: topics/current-focus.md:${line}: relative link escapes wiki root "../../outside.md"`,
+      );
+    }
+  });
+
+  it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
+    const root = join(createTempDir(), 'wiki-container-valid');
+    initCompiledWiki(root, { template: 'personal' });
+    const indexPath = join(root, 'index.md');
+    const index = [
+      '> [focus]: topics/current-focus.md',
+      '> [focus]',
+      '',
+      '- [style]: preferences/working-style.md',
+      '  [style]',
+      '',
+      '> ```md',
+      '> [bad]: ../../outside.md',
+      '> [inline](missing.md)',
+      '> ```',
+      '',
+      '- ~~~md',
+      '  [bad]: ../../outside.md',
+      '  [inline](missing.md)',
+      '  ~~~',
+      '',
+      '>     [bad]: ../../outside.md',
+      '>     [inline](missing.md)',
+      '',
+      '- Item',
+      '',
+      '      [bad]: ../../outside.md',
+      '      [inline](missing.md)',
+    ].join('\n');
+    expect(countCommonMarkLinks(index)).toBe(2);
+    expect(extractReferenceDefinitionLinks(index).map(link => link.rawTarget)).toEqual([
+      'topics/current-focus.md', 'preferences/working-style.md',
+    ]);
+    expect(extractMarkdownLinks(index)).toEqual([]);
+    writeFileSync(indexPath, `${index}\n`, 'utf8');
+    const report = lintCompiledWiki(root);
+    expect(report.ok, report.errors.join(' | ')).toBe(true);
+    expect(report.stats.indexedLinks).toBe(2);
+  });
+
+  it('does not join reference definitions across sibling container blocks', () => {
+    for (const markdown of [
+      '- [x]:\n- ../../outside.md\n\n[x]',
+      '> [x]:\n\n../../outside.md\n\n[x]',
+      '> ```\n> [x]: ../../outside.md\n> ```\n\n[x]',
+    ]) {
+      expect(countCommonMarkLinks(markdown)).toBe(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+  });
+
   it('Gate 3: ignores reference definitions inside fenced code blocks while preserving exact line numbers and multi-line definitions', () => {
     const sample = [
       '# Doc',
