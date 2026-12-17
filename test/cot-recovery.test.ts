@@ -1054,4 +1054,61 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
       rmSync(tmpPath, { recursive: true, force: true });
     }
   });
+
+  it('blocks the shutdown notice PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_090_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'shutdown prewrite');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const endPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      await settleCotMessageForShutdown(ds);
+      const endPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(endPutsAfter - endPutsBefore).toBe(0);
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks the worker-disconnect notice PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_095_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'worker prewrite');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const endPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      abortCotMessage(ds);
+      await flush();
+      await flush();
+      const endPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(endPutsAfter - endPutsBefore).toBe(0);
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
+
+  it('does not synchronously re-enter the pump when recovery identity changes at terminal', async () => {
+    vi.setSystemTime(1_700_000_100_000);
+    const ds = makeDs(); // resumable codex/antigravity binding
+    update(ds, 'identity reentry');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    // Change the owner identity after the state was created so recovery checks fail.
+    ds.chatId = 'oc_identity_changed';
+    expect(() => finalizeCotMessage(ds, 'om_turn', 'completed')).not.toThrow();
+    await flush();
+    await flush();
+    // The mismatch must not leave a retry timer armed or throw; a fresh sweep
+    // for the new identity simply ignores the stale marker.
+    expect(markers().some(f => f.startsWith('cot1'))).toBe(true);
+  });
 });

@@ -584,11 +584,16 @@ function persistTerminalClockOrRetry(ds: DaemonSession, state: CotState): boolea
     state.terminalCheckpointRetry = undefined;
     return true;
   }
+  // Identity changed: this state no longer owns the marker. Do not arm a retry
+  // or let the pump re-enter; the finally condition also excludes mismatch.
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
   if (!state.terminalCheckpointRetry) {
     state.terminalCheckpointRetry = setTimeout(() => {
       state.terminalCheckpointRetry = undefined;
       if (state.settled) return;
+      // Re-check ownership before re-entering the pump (identity may have changed).
+      if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return;
+      state.pausedForRestore = false;
       if (state.disabled) closeDisabledCot(ds, state);
       else void pump(ds, state);
     }, 1000);
@@ -1794,7 +1799,9 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
             state,
           );
           state.noticeSent = false;
-          recordCotOrphanMarker(ds, state); // persist the advanced clock pre-wire
+          // The advanced clock must be durable before the notice PUT; a failed
+          // checkpoint blocks the send and arms the bounded retry (break).
+          if (!persistTerminalClockOrRetry(ds, state)) break;
           const delivered = await deliverNoticeEvents(ds, state, noticeEvents);
           if (delivered) {
             state.reasoningOpenId = undefined;
@@ -1842,8 +1849,11 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
       state.resumeRequested = false;
       resumeCotMessage(ds);
     }
-    // Work queued while we were failing/finishing a batch above.
-    if (!state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
+    // Work queued while we were failing/finishing a batch above. Do not re-enter
+    // a state whose recovery identity has changed (the checkpoint helper also
+    // refuses to arm a retry in that case); re-entering would recurse synchronously.
+    const recoveryOwned = !state.recovery || recoveryIdentityMatches(ds, state.recovery);
+    if (recoveryOwned && !state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || (state.finishStatus && !state.settled))) {
       void pump(ds, state);
     }
   }
@@ -2058,9 +2068,12 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
     // A prior-generation noticeSent is invalidated for this new closure attempt so
     // a failed send is retried instead of being suppressed as already delivered.
     state.noticeSent = false;
-    recordCotOrphanMarker(ds, state);
+    // The advanced clock must be durable before the notice PUT; if the
+    // checkpoint fails, do not send unchecked events (the marker keeps the old
+    // clock/open span for a later sweep).
+    const clockCheckpointed = recordCotOrphanMarker(ds, state);
     try {
-      const delivered = await deliverNoticeEvents(ds, state, events);
+      const delivered = clockCheckpointed && await deliverNoticeEvents(ds, state, events);
       if (delivered) {
         state.reasoningOpenId = undefined;
         state.noticeSent = true;
