@@ -139,7 +139,7 @@ import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolve
 import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHandler, type UserAuthorizationCardRecoveryBinding } from './user-authorization-card.js';
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
-import { platformUnionIdFor, hostedTurnGrantSourceFromIngressRef } from './platform-credential-source.js';
+import { platformUnionIdFor } from './platform-credential-source.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
 import { DocSubscriptionPermissionError, fetchDocTitle, listDocComments, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
 import { parseDocWatchCommand } from './doc-watch-command.js';
@@ -176,7 +176,6 @@ import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
 import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
-import { hostedIngressTurnSourceRef } from '../im/lark/transport/hosted-connection.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -7004,38 +7003,14 @@ export async function handleCommand(
             const platformLoginCurrent = () =>
               (!includePlatformLark || loginSourceStillCurrent('lark-user'))
               && (!includePlatformBytedcli || loginSourceStillCurrent('bytecloud'));
-            // Hosted /login is a daemon slash command handled before the
-            // dispatch-time turn binding (and may run with no live ds on a
-            // brand-new DM/topic). The hosted ingress layer captured this exact
-            // message's authoritative TurnAuth in ALS; consume it here and bind
-            // the digest to the wire session/turn ids actually sent. The
-            // resolver strict-checks app + message identity and fails closed.
             const loginTurnId = message.messageId;
-            // When no live ds exists (e.g. a fresh-thread /login on the
-            // reply-entry path that does not pre-create a 'default' command
-            // session), the platform still requires a non-empty sessionId and
-            // first-writer-binds it to this turn grant. The inbound message id
-            // is the stable, redelivery-consistent anchor. This grant is
-            // consumed by the terminal daemon command and is never re-bound by a
-            // later CLI dispatch (the /login message is not submitted to a CLI),
-            // so the synthetic session cannot collide with a canonical bind.
-            const loginSessionId = ds?.session.sessionId
-              ?? (botCfg2.larkTransport?.mode === 'hosted' ? loginTurnId : undefined);
-            const loginHostedTurn = botCfg2.larkTransport?.mode === 'hosted'
-              ? hostedTurnGrantSourceFromIngressRef(
-                botCfg2,
-                hostedIngressTurnSourceRef(),
-                { messageId: loginTurnId, sessionId: loginSessionId ?? loginTurnId, turnId: loginTurnId },
-              )
-              : undefined;
             const asked = await askPlatformToAuthorize({
               botConfig: botCfg2,
-              ...(loginSessionId ? { sessionId: loginSessionId } : {}),
+              ...(ds ? { sessionId: ds.session.sessionId } : {}),
               turnId: loginTurnId,
               ...(ds
                 ? { replyAnchor: platformAuthorizationReplyAnchorFor(ds, loginTurnId) }
                 : { replyAnchor: { replyToMessageId: loginTurnId, rootMessageId: message.rootId } }),
-              ...(loginHostedTurn !== undefined ? { hostedTurn: loginHostedTurn } : {}),
               ...(isUsableOpenId(loginOpenId) ? { openId: loginOpenId } : {}),
               ...(message.senderUnionId ? { unionId: message.senderUnionId } : {}),
               isCurrent: platformLoginCurrent,
