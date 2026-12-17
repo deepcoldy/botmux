@@ -23140,6 +23140,26 @@ async function applyVcMeetingConsumerProfileSelection(
         });
       }),
     );
+    // TOCTOU: a profile may be flipped to disabled while the pre-filter/removal
+    // awaits. Its activation then rejects on the fresh gate. Re-read the config
+    // at settlement; when it is still readable and the app is disabled-only,
+    // retire the previous durable member so a late rejection cannot leave
+    // runtime=failed alongside an active hub/receiver member. A malformed
+    // (invalid) final snapshot must NOT trigger deletion.
+    const finalSnapshot = readVcBotConfigSnapshot();
+    for (let index = 0; index < requestedProfiles.length; index++) {
+      const result = settled[index]!;
+      if (result.status !== 'rejected') continue;
+      const profile = requestedProfiles[index]!;
+      if (finalSnapshot.status !== 'ok' || !finalSnapshot.disabledOnlyAppIds.has(profile.agentAppId)) continue;
+      const existing = existingByProfileId.get(profile.id);
+      if (!existing) continue;
+      try {
+        await removeVcMeetingProfileMember(session, existing);
+      } catch (err) {
+        removalErrors.push(`${profile.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const activationErrors: string[] = [];
     const activated = settled.map((result, index) => {
       const profile = requestedProfiles[index]!;

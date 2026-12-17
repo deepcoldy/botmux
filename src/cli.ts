@@ -4820,29 +4820,53 @@ async function ensureSystemDependencies(): Promise<void> {
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
 
   // The dependency probes above are slow; bots.json and the session store can
-  // change while they run (e.g. an active session switches hc→tmux). Re-read a
-  // SINGLE fresh snapshot here and drive BOTH hard-fail gates from it, so the
-  // tmux and hc decisions cannot disagree against stale pre-probe state.
-  const freshEntries = loadBotsJson();
-  const freshBotBackends: Array<string | undefined> = selectStartupBotBackends(
-    freshEntries,
-    config.daemon.backendType,
-  );
-  let freshSessionBackends: Array<string | undefined> | null;
-  try {
-    freshSessionBackends = selectActiveSessionBackendsForEnabledBots(
-      [...loadSessions().values()],
-      freshEntries,
+  // change while they run (e.g. an active session switches hc→tmux). Build a
+  // fresh gate snapshot and, after any extra probes, take the FINAL snapshot so
+  // the tmux and hc hard-fail gates decide from one consistent point in time.
+  const readGateSnapshot = () => {
+    const entries = loadBotsJson();
+    const botBackends: Array<string | undefined> = selectStartupBotBackends(
+      entries,
+      config.daemon.backendType,
     );
-  } catch {
-    freshSessionBackends = null;
+    let sessionBackends: Array<string | undefined> | null;
+    try {
+      sessionBackends = selectActiveSessionBackendsForEnabledBots(
+        [...loadSessions().values()],
+        entries,
+      );
+    } catch {
+      sessionBackends = null;
+    }
+    return { entries, botBackends, sessionBackends, tmuxRequired: resolveTmuxRequired(botBackends, sessionBackends) };
+  };
+
+  let tmuxReport = report.tmux;
+  let hcReport = report.hc;
+  const preliminary = readGateSnapshot();
+  // tmux was skipped during ensureDependencies (no requirement then) but a new
+  // requirement appeared during the slow probes: probe for real now so an
+  // installed tmux is not false-hard-failed on the stale `installed:false`.
+  if (preliminary.tmuxRequired && tmuxReport.reason === 'not required by configured backends') {
+    try {
+      const { ensureTmux } = await import('./setup/ensure-tmux.js');
+      tmuxReport = await ensureTmux();
+    } catch {
+      /* keep the skipped report; the gate fails closed */
+    }
   }
-  const freshTmuxRequired = resolveTmuxRequired(freshBotBackends, freshSessionBackends);
+  if ((preliminary.botBackends.includes('hc') || hcReport) && !hcReport) {
+    hcReport = checkHcDependency();
+    reportHcDependency(hcReport);
+  }
+
+  // Final snapshot after all (slow) extra probes; both gates share it.
+  const finalSnap = readGateSnapshot();
 
   if (shouldHardFailStartupForMissingTmux({
-    tmuxInstalled: report.tmux.installed,
-    tmuxBinaryPresent: report.tmux.binaryPresent === true,
-    anyBotWantsTmux: freshTmuxRequired,
+    tmuxInstalled: tmuxReport.installed,
+    tmuxBinaryPresent: tmuxReport.binaryPresent === true,
+    anyBotWantsTmux: finalSnap.tmuxRequired,
     ptyOptIn,
   })) {
     console.error('');
@@ -4854,19 +4878,15 @@ async function ensureSystemDependencies(): Promise<void> {
     process.exit(1);
   }
 
-  if (freshBotBackends.includes('hc') || report.hc) {
-    // ensureDependencies reads bots.json raw; probe here if it saw no hc bot.
-    let hc = report.hc;
-    if (!hc) {
-      hc = checkHcDependency();
-      reportHcDependency(hc);
-    }
+  if (finalSnap.botBackends.includes('hc') || hcReport) {
+    // Probe here if ensureDependencies did not (or the final snapshot newly wants hc).
+    const hc = hcReport ?? checkHcDependency();
+    if (!hcReport) reportHcDependency(hc);
     if (shouldHardFailStartupForMissingHc({
       hcAvailable: hc.availability.ok,
       hcBinaryPresent: hc.binaryPresent,
-      botBackends: freshBotBackends,
-      // Same fresh snapshot as the tmux gate.
-      activeSessionBackends: () => freshSessionBackends,
+      botBackends: finalSnap.botBackends,
+      activeSessionBackends: () => finalSnap.sessionBackends,
     })) {
       console.error('');
       console.error('❌ herdr-core 未安装，且所有 bot 与活跃会话都使用 hc 后端，已中止 daemon 启动。');
