@@ -68,6 +68,36 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.pendingMessages[0]).toMatchObject({ turnId: 'next', noReplay: true });
   });
 
+  it.each([
+    ['the controller owner was not retired', { retired: false }],
+    ['capture identity still owns the turn', { currentTurn: 'previous' }],
+    ['an active turn authority remains', { authority: true }],
+    ['a type-ahead successor is queued', { queuedTypeAhead: true }],
+    ['a native continuation is active', { continuation: true }],
+  ])('keeps the controller owner when %s', (_label: string, guard: {
+    retired?: boolean; currentTurn?: string; authority?: boolean;
+    queuedTypeAhead?: boolean; continuation?: boolean;
+  }) => {
+    const { scope } = idleAdmissionHarness();
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.currentBotmuxTurnId = undefined;
+    scope.pendingMessages[0].noReplay = true;
+    scope.idleDetector.programStatusHeldBusy = () => false;
+    if (guard.retired === false) scope.retiredTurnIds.delete('previous');
+    if (guard.currentTurn) scope.currentBotmuxTurnId = guard.currentTurn;
+    if (guard.authority) scope.activeTurnAuthority.reserve({ turnId: 'previous' });
+    if (guard.queuedTypeAhead) scope.queuedTypeAheadTurns = [{ turnId: 'ta-successor' }];
+    if (guard.continuation) scope.traexNativeContinuationActive = () => true;
+
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(false);
+    // Releasing the latch would let the next write bypass the activity gate and
+    // be admitted as an independent turn into a still-owned native session.
+    expect(controller.currentTurnId()).toBe('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+  });
+
   it('uses the real timeout and retry timer to recover without another idle event', async () => {
     vi.useFakeTimers();
     const h = idleAdmissionHarness();
