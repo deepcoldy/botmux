@@ -31,7 +31,10 @@ function renderApp() {
 }
 (window as unknown as { __shellRouteCalls?: () => number }).__shellRouteCalls = () => shellRouteCalls;
 window.addEventListener('hashchange', createHashChangeHandler({
-  applyLocale: () => false,
+  // Mirror applyShellLocaleFromHash: a hash carrying ?locale= is a desktop locale
+  // rewrite handled by the shell branch (no route), so routedHash follows the
+  // same-path update rule inside the real handler.
+  applyLocale: () => new URLSearchParams(location.hash.split('?')[1] ?? '').has('locale'),
   route: () => { shellRouteCalls += 1; mountKey += 1; renderApp(); },
   canSyncSameRoute: (from, to, mounted) => findDashboardRoute(to)?.syncQueryInPlace === true && botDefaultsQueryTransitionSyncable(from, to, mounted),
   syncSameRoute: () => { /* shell chrome stays; page syncs itself */ },

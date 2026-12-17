@@ -237,6 +237,25 @@ describe('Oncall workbench browser history', () => {
     }
   });
 
+  it('invalidates a pending deep link across a same-path locale rewrite that drops section', async () => {
+    // 回归（第六轮相邻变体）：section=agent 深链未消费时，桌面同路径 locale 改写把 hash 换成
+    // 干净的 ?locale=en（shell locale 分支不 route 且更新 routedHash），随后导航到 Security。
+    // 页面侧必须在干净 hashchange 时作废旧 deepLinkRef，否则名单返回后旧 section 覆盖 Security。
+    const page = await newPage(undefined, 1500);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&section=agent`);
+      await page.waitForTimeout(300);
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project&locale=en'; });
+      await page.waitForTimeout(100);
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project&tab=security'; });
+      await expect.poll(() => page.locator('#bd-tab-security').getAttribute('aria-selected'), { timeout: 12_000 }).toBe('true');
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=security');
+      await expect.poll(() => page.locator('#bd-panel-security').isHidden()).toBe(false);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('keeps a bare provider=wecom history entry on WeCom after Back instead of rewriting to a Lark bot', async () => {
     const wecom = [{
       id: 'w1', label: 'WeCom w1', botIdHint: '…w1', allowedUserCount: 1, coreMode: 'managed',

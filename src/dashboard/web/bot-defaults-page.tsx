@@ -1385,6 +1385,11 @@ export function BotDefaultsPage() {
       // ⌘K、外部深链）都视为外部条目——面包屑不能假定其前驱一定是当前 Bot 的配置页。
       oncallOwnEntryRef.current = pendingOwnOncallPushRef.current;
       pendingOwnOncallPushRef.current = false;
+      // 任何到「无一次性落点参数」URL 的真实 hashchange 都意味着导航已离开旧深链上下文：
+      // 作废旧的 pending deepLinkRef，避免延迟名单/配置返回后旧 section 覆盖新分类
+      // （locale 绕行、replaceState 漂移等壳层无法仅靠 routedHash 追踪的情形）。
+      // 初始深链在挂载时读取、不触发本监听；带 section/field 的新深链由壳层整页重挂消费。
+      if (!hashQueryParam('section') && !hashQueryParam('field')) deepLinkRef.current = null;
       // 触发 bot 对账 effect：外部 hash 可能把 ?bot 丢掉，而 selectedAppId 未必变化。
       setHashNonce(value => value + 1);
       setRevertDirectAppId(null);
