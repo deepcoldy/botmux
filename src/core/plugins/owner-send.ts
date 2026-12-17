@@ -41,6 +41,29 @@ export function resolveEnabledLarkOwnerSendMcpPluginIds(
   return larkOwnerSendMcpPluginIds(readRegistry(), resolveEffectivePluginIds(bot, global));
 }
 
+/**
+ * Send-time eligibility for ONE concrete target plugin. Unlike the guide
+ * discovery (which must stay tolerant of an unrelated malformed declaration),
+ * the signing path parses the target's own imUserBridge contribution strictly:
+ * a present-but-invalid bridge declaration is ambiguous and must stop the call
+ * rather than be silently treated as "not a bridge" and sent unsigned. A plugin
+ * with no bridge contribution at all (e.g. a plain MCP `send_message` lookalike)
+ * is simply ineligible and does not throw.
+ */
+export function resolveStrictLarkOwnerSendTarget(
+  registry: PluginRegistryFile,
+  enabledPluginIds: readonly string[],
+  pluginId: string,
+): boolean {
+  if (!new Set(enabledPluginIds).has(pluginId)) return false;
+  const record = Object.hasOwn(registry.plugins, pluginId) ? registry.plugins[pluginId] : undefined;
+  const contribution = record?.contributions?.imUserBridge;
+  if (!record?.contributions?.mcp || !contribution) return false;
+  // Throws on a malformed target declaration; the caller fails the send closed.
+  const parsed = parsePluginImUserBridgeContribution(contribution);
+  return parsed.platforms.includes('lark') && parsed.capabilities.includes('send');
+}
+
 /** Live per-call lookup: Dashboard edits apply without rebuilding the MCP host. */
 export function resolveOwnerSendSignature(
   bot: OwnerSendBot | undefined,
@@ -50,28 +73,36 @@ export function resolveOwnerSendSignature(
 ): string | undefined {
   const signature = normalizeOwnerSendSignature(bot?.steward?.ownerSendSignature ?? '');
   if (!bot || !signature) return undefined;
-  return resolveEnabledLarkOwnerSendMcpPluginIds(bot, global, readRegistry).includes(pluginId) ? signature : undefined;
+  const registry = readRegistry();
+  const eligible = resolveStrictLarkOwnerSendTarget(registry, resolveEffectivePluginIds(bot, global), pluginId);
+  return eligible ? signature : undefined;
 }
 
 /**
- * Keep the last VALID bot-signature decision across hot reads. A malformed
- * bots.json must not add an availability failure to a previously unsigned
- * session; once a non-empty signature is configured, subsequent read/parse
- * failures instead stop the call before any unsigned owner message can leave.
+ * Keep the last VALID bot-signature decision across hot reads. The state is
+ * three-valued: `null` = never successfully read (unknown), `''` = confirmed
+ * empty, non-empty = confirmed signature.
+ *
+ * - Cold-start unknown + read failure: fail closed, because we cannot tell
+ *   whether a signature is configured and an owner-send must not go out unsigned.
+ * - Confirmed empty + later read failure: keep the last valid decision and stay
+ *   available (no new failure for a session known to be unsigned).
+ * - Confirmed signature + later read/parse failure: stop the call before any
+ *   unsigned owner message can leave.
  */
 export function createLiveOwnerSendSignatureProvider(deps: {
   loadBot(): OwnerSendBot | undefined;
   loadGlobal(): OwnerSendGlobal;
   readRegistry?: () => PluginRegistryFile;
 }): (pluginId: string) => string | undefined {
-  let lastValidSignature = '';
+  let lastValidSignature: string | null = null;
   return pluginId => {
     let bot: OwnerSendBot | undefined;
     try {
       bot = deps.loadBot();
       lastValidSignature = normalizeOwnerSendSignature(bot?.steward?.ownerSendSignature ?? '');
     } catch (error) {
-      if (lastValidSignature) throw error;
+      if (lastValidSignature === null || lastValidSignature) throw error;
       return undefined;
     }
     if (!lastValidSignature) return undefined;

@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -118,19 +118,21 @@ describe('steward owner-send discovery and guide', () => {
     expect(hint).not.toContain('larkagentx');
   });
 
-  it('requires Lark send capability and an MCP contribution instead of trusting plugin id alone', () => {
+  it('requires a valid Lark send bridge; guide tolerates malformed declarations but send time fails closed', () => {
+    // The bridge schema requires both status and send, so capabilities:['status']
+    // is a malformed target declaration rather than a valid send-less bridge.
     installBridge('status-only', { capabilities: ['status'] });
     installBridge('other-platform', { platforms: ['dingtalk'] });
     installBridge('plain-mcp', { bridge: false });
     const enabled = ['status-only', 'other-platform', 'plain-mcp'];
+    // Guide discovery stays tolerant: a bad declaration must not break the guide.
     expect(resolveEnabledLarkOwnerSendMcpPluginIds({ plugins: enabled }, {})).toEqual([]);
-    for (const pluginId of enabled) {
-      expect(resolveOwnerSendSignature(
-        { plugins: enabled, steward: { enabled: true, ownerSendSignature: '-- Owner' } },
-        {},
-        pluginId,
-      )).toBeUndefined();
-    }
+    const bot: TestBot = { plugins: enabled, steward: { enabled: true, ownerSendSignature: '-- Owner' } };
+    // Valid declarations that are not a Lark-send owner bridge: no signature, no error.
+    expect(resolveOwnerSendSignature(bot, {}, 'other-platform')).toBeUndefined();
+    expect(resolveOwnerSendSignature(bot, {}, 'plain-mcp')).toBeUndefined();
+    // The target plugin's OWN malformed declaration must propagate at send time.
+    expect(() => resolveOwnerSendSignature(bot, {}, 'status-only')).toThrow();
   });
 });
 
@@ -158,6 +160,18 @@ describe('live owner-send configuration failures', () => {
     expect(provider('open-lark')).toBeUndefined();
     readError = new Error('partial bots.json');
     expect(provider('open-lark')).toBeUndefined();
+  });
+
+  it('fails closed when the very first config read fails (cold-start unknown state)', () => {
+    // A fresh worker has no last-valid decision: an unreadable bots.json must
+    // not be conflated with a confirmed-empty signature.
+    let calls = 0;
+    const provider = createLiveOwnerSendSignatureProvider({
+      loadBot: () => { calls++; throw new Error('bots.json parse boom'); },
+      loadGlobal: () => ({}),
+    });
+    expect(() => provider('open-lark')).toThrow('bots.json parse boom');
+    expect(calls).toBe(1);
   });
 });
 
@@ -224,6 +238,26 @@ describe('owner-send signature transport', () => {
       bot = { plugins: ['open-lark'], steward: { enabled: true } };
       expect(downstreamCall(await client.callTool({ name: 'open_lark_send_message', arguments: { text: 'legacy unsigned' } })).arguments.text)
         .toBe('legacy unsigned');
+    } finally {
+      await client.close();
+      await gateway.close();
+    }
+  });
+
+  it('fails closed when only the target bridge declaration is malformed inside a valid registry', async () => {
+    installBridge('open-lark');
+    const bot: TestBot = { plugins: ['open-lark'], steward: { enabled: true, ownerSendSignature: '-- Owner' } };
+    const { gateway, client } = await connectGateway(['open-lark'], () => ({ bot, global: {} }));
+    try {
+      expect(downstreamCall(await client.callTool({ name: 'open_lark_send_message', arguments: { text: 'before' } })).arguments.text)
+        .toBe('before\n\n-- Owner');
+      // Registry stays valid JSON with valid top-level shape, but the target
+      // plugin's own send endpoint is now an invalid strict HTTP path.
+      const registry = JSON.parse(readFileSync(pluginRegistryPath(), 'utf8'));
+      registry.plugins['open-lark'].contributions.imUserBridge.endpoints.send = 'not-a-valid-path';
+      writeFileSync(pluginRegistryPath(), JSON.stringify(registry));
+      await expect(client.callTool({ name: 'open_lark_send_message', arguments: { text: 'after' } }))
+        .rejects.toThrow();
     } finally {
       await client.close();
       await gateway.close();
