@@ -357,4 +357,24 @@ describe('createHashChangeHandler same-route query sync', () => {
     expect(syncSameRoute).toHaveBeenCalledTimes(1);
     expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=B', '#/bot-defaults?bot=A');
   });
+
+  it('remounts (route) after a cross-page locale rewrite left routedHash on the old mounted page', () => {
+    // 回归（第五轮 P2）：samePath 不能改比真实来源 from——跨页 locale 重写会把 URL 带到
+    // 新路径但按既有逻辑不重挂、routedHash 仍记旧页；随后导航到 bot-defaults 时，from 已是
+    // bot-defaults?locale=en，若 samePath 比 from 会误判同路径原地同步，导致 BotDefaultsPage
+    // 永不挂载、仍显示旧页面。samePath 必须比实际挂载页 routedHash。
+    location.hash = '#/message-listeners';
+    const applyLocale = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({ applyLocale, route, canSyncSameRoute: canSync, syncSameRoute });
+    // 1) Cross-page locale rewrite: applyLocale handles it, no route; routedHash stays old page.
+    location.hash = '#/bot-defaults?locale=en';
+    onHashChange({ oldURL: 'http://x/#/message-listeners' } as HashChangeEvent);
+    expect(route).not.toHaveBeenCalled();
+    // 2) Real navigation into bot-defaults: the mounted page is still message-listeners -> full route.
+    location.hash = '#/bot-defaults?bot=A';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?locale=en' } as HashChangeEvent);
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(syncSameRoute).not.toHaveBeenCalled();
+  });
 });

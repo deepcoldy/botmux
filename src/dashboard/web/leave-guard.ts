@@ -164,13 +164,12 @@ export function createHashChangeHandler(deps: {
     const hasRealOldUrl = typeof event?.oldURL === 'string' && event.oldURL !== '';
     const hashChanged = hasRealOldUrl ? from !== target : target !== routedHash;
     if (!synthetic && hashChanged && holdHashNavigation(from, target)) return;
-    // Same-path/same-hash must be judged against the REAL previous entry (`from`,
-    // from event.oldURL), not the tracked routedHash: a replaceState that drifted
-    // the current entry (e.g. bot selection reconciled ?bot=) leaves routedHash
-    // stale, so comparing to it would mistake a real query change back to the
-    // routed hash for an identical-hash replay and remount the page. For manual
-    // calls without an event `from` falls back to routedHash, preserving that path.
-    const samePath = pagePath(target) === pagePath(from);
+    // samePath 必须比「实际挂载页」routedHash：跨页 locale 重写可能已把 URL 带到新路径却按
+    // 既有逻辑不重挂、routedHash 仍记旧页；若改比真实来源 from，会把随后进入新路径误判成
+    // 同路径原地同步，导致目标页永不挂载。sameHash 则比真实上一条 from：replaceState 漂移
+    // （下拉选 Bot 对账 ?bot=）会让当前条目偏离 routedHash，此时回导航到 routedHash 也要能
+    // 被识别为真实 query 变化而非 identical-hash replay。无 event 时 from 回退 routedHash。
+    const samePath = pagePath(target) === pagePath(routedHash);
     const sameHash = target === from;
     routedHash = target;
     // Identical hash (same-hash replay from ⌘K / navigateToHash) deliberately
