@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { createServer, type Server } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright';
 
 // 非文本断言：用生产 style.css + design-tokens.css 和真实 SettingsBody/卡片夹具，
@@ -42,7 +42,16 @@ beforeAll(async () => {
   });
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
   origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  // 与其它 Dashboard e2e 一致：优先 BOTMUX_TEST_BROWSER_EXECUTABLE，其次系统
+  // Chromium/Chrome；都没有时传 undefined，回退 Playwright 自带缓存浏览器。
+  // 否则只有系统浏览器、Playwright 缓存为空的机器会在 beforeAll 直接失败、用例全 skip。
+  const executablePath = process.env.BOTMUX_TEST_BROWSER_EXECUTABLE
+    ?? ['/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
+  browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox'],
+    ...(executablePath ? { executablePath } : {}),
+  });
 }, 60_000);
 
 afterAll(async () => {
