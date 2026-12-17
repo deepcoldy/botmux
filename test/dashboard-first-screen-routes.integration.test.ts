@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
+import { cliAuthBind, signCliAuth } from '../src/dashboard/auth.js';
 
 const botmuxDir = join(homedir(), '.botmux');
 if (!isInsideDir(botmuxDir, process.env.__TEST_DATA_DIR_FENCE)) {
@@ -23,6 +24,8 @@ const larkRelease = join(botmuxDir, 'lark-release');
 const token = 'first-screen-test-token';
 const servers: Server[] = [];
 const roleCalls = new Map<string, number>();
+const roleDelays = new Map<string, number>();
+const roleHangs = new Map<string, boolean>();
 const oncallCalls = new Map<string, number>();
 const oncallHangs = new Map<string, boolean>();
 let child: ChildProcess;
@@ -61,6 +64,9 @@ async function fakeDaemon(appId: string, botIndex: number, hangOncall = false): 
       body = { ok: true, cliId: 'codex', model };
     } else if (path === '/api/role-profiles') {
       roleCalls.set(appId, (roleCalls.get(appId) ?? 0) + 1);
+      if (roleHangs.get(appId)) return;
+      const delay = roleDelays.get(appId) ?? 0;
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
       body = { larkAppId: appId, profiles: [{ profileId: `role-${appId}`, entryCount: 1, updatedAt: 1, hasCurrentBotEntry: true }] };
     } else if (path === '/api/sessions') body = { sessions: [] };
     else if (path === '/api/schedules') body = { schedules: [] };
@@ -92,6 +98,21 @@ async function writeJson(path: string, body: unknown): Promise<{ status: number;
   return { status: response.status, body: await response.json() };
 }
 
+async function cliCurrent(secret: string): Promise<{ status: number; body: any }> {
+  const port = Number(new URL(origin).port);
+  const attempt = signCliAuth(secret, cliAuthBind('POST', '/__cli/current', port));
+  const response = await loopbackFetch(`${origin}/__cli/current`, {
+    method: 'POST',
+    headers: {
+      'x-botmux-cli-ts': attempt.ts,
+      'x-botmux-cli-nonce': attempt.nonce,
+      'x-botmux-cli-auth': attempt.sig,
+    },
+    signal: AbortSignal.timeout(5_000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 beforeAll(async () => {
   mkdirSync(registryDir, { recursive: true });
   mkdirSync(fakeBin, { recursive: true });
@@ -100,7 +121,7 @@ beforeAll(async () => {
     { larkAppId: 'cli_first_b', larkAppSecret: 'test-secret', cliId: 'codex', brand: 'feishu' },
   ]));
   writeFileSync(join(botmuxDir, '.dashboard-token'), token, { mode: 0o600 });
-  writeFileSync(join(botmuxDir, '.dashboard-secret'), 'first-screen-test-secret', { mode: 0o600 });
+  writeFileSync(join(botmuxDir, '.dashboard-secret'), 'A'.repeat(43), { mode: 0o600 });
   const fakeLark = join(fakeBin, 'lark-cli');
   writeFileSync(fakeLark, `#!/bin/sh\nprintf started > ${JSON.stringify(larkStarted)}\nwhile [ ! -f ${JSON.stringify(larkRelease)} ]; do sleep 0.05; done\nprintf 'lark-cli 1.2.3\\n'\n`);
   chmodSync(fakeLark, 0o755);
@@ -169,6 +190,52 @@ describe('Dashboard first-screen routes', () => {
     roleCalls.clear();
     expect((await request('/api/role-profiles?bot=cli_missing')).body).toEqual({ profiles: [] });
     expect(roleCalls.size).toBe(0);
+  });
+
+  it('keeps delayed healthy role profiles in scoped and full-fleet aggregates', async () => {
+    roleDelays.set('cli_first_b', 2_200);
+    try {
+      const scoped = await request('/api/role-profiles?bot=cli_first_b');
+      expect(scoped.status).toBe(200);
+      expect(scoped.body.profiles.map((profile: any) => profile.profileId)).toEqual(['role-cli_first_b']);
+
+      const all = await request('/api/role-profiles');
+      expect(all.status).toBe(200);
+      expect(all.body.profiles.map((profile: any) => profile.profileId).sort()).toEqual(['role-cli_first_a', 'role-cli_first_b']);
+      expect(all.body.profiles.find((profile: any) => profile.profileId === 'role-cli_first_b')?.botEntries)
+        .toEqual([{ larkAppId: 'cli_first_b', hasEntry: true }]);
+    } finally {
+      roleDelays.set('cli_first_b', 0);
+    }
+  }, 12_000);
+
+  it('bounds a fully hung role daemon while preserving healthy profiles', async () => {
+    roleHangs.set('cli_first_b', true);
+    try {
+      const started = performance.now();
+      const result = await request('/api/role-profiles', 8_000);
+      expect(performance.now() - started).toBeLessThan(8_000);
+      expect(result.status).toBe(200);
+      expect(result.body.profiles.map((profile: any) => profile.profileId)).toEqual(['role-cli_first_a']);
+    } finally {
+      roleHangs.set('cli_first_b', false);
+    }
+  }, 12_000);
+
+  it('re-reads the dashboard secret for CLI HMAC after an equal-length rewrite', async () => {
+    const secretPath = join(botmuxDir, '.dashboard-secret');
+    const oldSecret = 'A'.repeat(43);
+    const newSecret = 'C'.repeat(43);
+    try {
+      expect((await cliCurrent(oldSecret)).status).toBe(200);
+      writeFileSync(secretPath, newSecret, { mode: 0o600 });
+      const oldAfter = await cliCurrent(oldSecret);
+      expect(oldAfter.status).toBe(401);
+      expect(oldAfter.body.reason).toBe('sig_mismatch');
+      expect((await cliCurrent(newSecret)).status).toBe(200);
+    } finally {
+      writeFileSync(secretPath, oldSecret, { mode: 0o600 });
+    }
   });
 
   it('answers settings before lark-cli returns, then publishes the async result', async () => {

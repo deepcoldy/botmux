@@ -82,7 +82,17 @@ export function createLarkCliVersionCache(options: {
         .finally(() => { forcedRefresh = undefined; });
       return forcedRefresh;
     }
-    return start();
+    const started = start();
+    if (force) {
+      // An idle forced check is itself the shared forced generation. Later
+      // force callers must join it, not mistake it for an old background probe
+      // and queue a redundant second child.
+      forcedRefresh = started;
+      void started.finally(() => {
+        if (forcedRefresh === started) forcedRefresh = undefined;
+      });
+    }
+    return started;
   };
 
   const cached = (): LarkCliVersionInfo | null => {

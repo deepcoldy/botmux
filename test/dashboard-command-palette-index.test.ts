@@ -486,7 +486,7 @@ describe('⌘K index coverage', () => {
     // 平台专属格子（data-provider-only，或登记表里标了 provider 的区块）。
     // 面板已改为 LazyTabPanel 懒挂载（id 传给组件，运行时仍渲染为 bd-panel-<tab>），按组件开头定位。
     const larkPanels = panelTiles(componentSource(page, 'BotDefaultsCard'), 'BotDefaultsCard', botProfileTabs(botProfileCapabilities('lark')),
-      tab => tab === 'oncall' ? 'id="bd-panel-oncall"' : `<LazyTabPanel id="${tab}"`);
+      tab => `<LazyTabPanel id="${tab}"`);
     const tiles: string[] = [];
     for (const { tab, tiles: found } of larkPanels) {
       expect(found.length, tab).toBeGreaterThan(0);

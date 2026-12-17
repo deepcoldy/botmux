@@ -101,7 +101,7 @@ import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
 import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
-import { acceptDashboardSettingsSnapshot } from './settings-snapshot.js';
+import { acceptDashboardSettingsRead, beginDashboardSettingsRead } from './settings-snapshot.js';
 
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
@@ -1751,6 +1751,7 @@ async function loadAuthState(): Promise<void> {
   lastAuthProbeAt = Date.now();
   // 能力探测与 /api/settings 并行：两者互不依赖，也都在首次 route() 之前完成。
   const capabilitiesProbe = loadWorkbenchCapabilities();
+  const settingsRead = beginDashboardSettingsRead();
   try {
     // Use the unwrapped request: a valid narrow Workbench identity is supposed
     // to get a scoped 401 here, and that is auth-state data rather than an
@@ -1758,7 +1759,7 @@ async function loadAuthState(): Promise<void> {
     const r = await origFetch('/api/settings');
     if (r.ok) {
       const j = await r.json();
-      acceptDashboardSettingsSnapshot(j.settings);
+      acceptDashboardSettingsRead(j.settings, settingsRead);
       isAuthed = !!j.authed;
       ui.authed = isAuthed;
       ui.workbenchAuthed = isAuthed;

@@ -85,6 +85,28 @@ describe('lark-cli version cache', () => {
     });
   });
 
+  it('shares the first forced probe across concurrent idle operator checks', async () => {
+    const probe = deferred<string>();
+    let calls = 0;
+    const cache = createLarkCliVersionCache({
+      probe: () => { calls++; return probe.promise; },
+    });
+
+    const first = cache.check(true);
+    const second = cache.check(true);
+    const third = cache.check(true);
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    probe.resolve('1.2.3');
+    expect(await Promise.all([first, second, third])).toEqual([
+      { version: '1.2.3', meetsVcBotRequirement: true },
+      { version: '1.2.3', meetsVcBotRequirement: true },
+      { version: '1.2.3', meetsVcBotRequirement: true },
+    ]);
+    expect(calls).toBe(1);
+    expect(cache.snapshot().pending).toBe(false);
+  });
+
   it('caches an unavailable CLI and lets an explicit operator action force a retry', async () => {
     let calls = 0;
     const cache = createLarkCliVersionCache({

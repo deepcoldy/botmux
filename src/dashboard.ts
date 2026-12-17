@@ -371,6 +371,7 @@ import {
   resolveCodexNotifierRecipientView,
   resolveGroupCreationSettings,
 } from './dashboard/settings-write-applier.js';
+import { createAutoUpdateSupportResolver } from './dashboard/auto-update-support.js';
 import {
   addBotsToGroup,
   bindOncall,
@@ -619,6 +620,10 @@ const INSIGHT_FANOUT_TIMEOUT_MS = 10_000;
  * agent's much longer socket timeout. Other rows still render from live registry
  * and bots.json fallbacks through botDefaultsPayload. */
 const BOT_DEFAULTS_IPC_TIMEOUT_MS = 1_500;
+// Role profiles are local file reads, not Lark calls. Allow genuinely slow but
+// healthy nodes well beyond the oncall budget while keeping a hung daemon from
+// holding the aggregate forever.
+const ROLE_PROFILE_IPC_TIMEOUT_MS = 5_000;
 const BOTS_JSON_PATH = resolveBotsConfigFile();
 const queryDashboardUsage = createUsageAnalytics();
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
@@ -2887,14 +2892,15 @@ let updateInFlight = false;
 // the successful plan (including its stable package root) so follow-up status,
 // update, and restart requests do not reuse the removed old runtime realpath.
 let lastSuccessfulUpdatePlan: GlobalInstallPlan | undefined;
-// Install layout is fixed for this running process; a successful in-place update
-// is covered by lastSuccessfulUpdatePlan. Probe once before the HTTP listener
-// starts instead of running a synchronous package-manager child per settings read.
-const processAutoUpdateSupported = (() => {
-  try { return isAutoUpdateSupportedInstall(); } catch { return false; }
-})();
+// Install layout success is stable for this process (a successful in-place
+// update is separately covered by lastSuccessfulUpdatePlan). A negative probe
+// may be a transient pnpm failure, so it expires and retries instead of hiding
+// auto-update until the next Dashboard restart.
+const processAutoUpdateSupported = createAutoUpdateSupportResolver({
+  probe: isAutoUpdateSupportedInstall,
+});
 function dashboardAutoUpdateSupported(): boolean {
-  return lastSuccessfulUpdatePlan !== undefined || processAutoUpdateSupported;
+  return lastSuccessfulUpdatePlan !== undefined || processAutoUpdateSupported();
 }
 let pendingBinaryRestart: { target: string; version: string } | undefined;
 let sourceReleaseBackup: string | null | undefined;
@@ -4547,7 +4553,14 @@ function verifyCliRequest(req: IncomingMessage, pathname: string):
   }
   const remote = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
   const bind = cliAuthBind(req.method ?? 'POST', pathname, boundDashboardPort);
-  const r = verifyHmac(SECRET, { ts, nonce, sig }, remote, bind);
+  let secret: string | null;
+  try {
+    secret = loadDashboardSecret(SECRET_PATH);
+  } catch {
+    return { ok: false, status: 401, body: { error: 'unauthorized', reason: 'secret_unavailable' } };
+  }
+  if (!secret) return { ok: false, status: 401, body: { error: 'unauthorized', reason: 'secret_unavailable' } };
+  const r = verifyHmac(secret, { ts, nonce, sig }, remote, bind);
   if (!r.ok) return { ok: false, status: 401, body: { error: 'unauthorized', reason: r.reason } };
   return { ok: true };
 }
@@ -9320,7 +9333,7 @@ const server = createServer(async (req, res) => {
       await Promise.all(daemons.map(async d => {
         try {
           const r = await fetchDaemonIpc(d.ipcPort, '/api/role-profiles', {
-            signal: AbortSignal.timeout(BOT_DEFAULTS_IPC_TIMEOUT_MS),
+            signal: AbortSignal.timeout(ROLE_PROFILE_IPC_TIMEOUT_MS),
           });
           if (!r.ok) return;
           const j = await r.json() as { profiles?: any[]; larkAppId?: string };

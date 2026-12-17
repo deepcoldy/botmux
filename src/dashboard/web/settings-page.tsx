@@ -18,7 +18,7 @@ import {
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
-import { acceptDashboardSettingsSnapshot } from './settings-snapshot.js';
+import { acceptDashboardSettingsRead, acceptDashboardSettingsSnapshot, beginDashboardSettingsRead } from './settings-snapshot.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
@@ -454,7 +454,10 @@ export function SettingsPage() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
-  const larkProbeDeadlineRef = useRef<number | undefined>(undefined);
+  const larkProbeStartedAtRef = useRef<number | undefined>(undefined);
+  const larkProbeWasPendingRef = useRef(false);
+  const larkProbeTrailingDueRef = useRef(false);
+  const [settingsPollRetry, setSettingsPollRetry] = useState(0);
 
   const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
   const upStatus = versionSnapshot.status as UpdateStatus | null;
@@ -525,29 +528,53 @@ export function SettingsPage() {
     }
   }, []);
 
-  const loadSettings = useCallback(async () => {
+  const loadSettings = useCallback(async (background = false, trailing = false) => {
     const revision = store.sessionTitleModeRevision;
-    try {
-      const r = await fetch('/api/settings');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        setSettings(null);
-        setLoadError(body?.error ?? `HTTP ${r.status}`);
+    const scheduleBackgroundRetry = () => {
+      if (trailing) larkProbeTrailingDueRef.current = true;
+      setSettingsPollRetry(value => value + 1);
+    };
+    // If a PUT or another read supersedes this one, retry once with a fresh
+    // generation rather than committing the older document to the page.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = beginDashboardSettingsRead();
+      try {
+        const r = await fetch('/api/settings');
+        const body = await r.json().catch(() => ({}));
+        if (!mountedRef.current) return;
+        if (!r.ok) {
+          if (background) {
+            scheduleBackgroundRetry();
+          } else {
+            setSettings(null);
+            setLoadError(body?.error ?? `HTTP ${r.status}`);
+            setSettingsLoaded(true);
+          }
+          return;
+        }
+        if (!acceptDashboardSettingsRead(body.settings, generation)) continue;
+        setSettings(parseSettings(body.settings));
+        store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
+        setCanWrite(body.authed === true);
+        setBound(body.bound === true);
+        setLoadError(null);
         setSettingsLoaded(true);
         return;
+      } catch (e) {
+        if (!mountedRef.current) return;
+        if (background) {
+          setSettingsPollRetry(value => value + 1);
+        } else {
+          setSettings(null);
+          setLoadError(e instanceof Error ? e.message : String(e));
+          setSettingsLoaded(true);
+        }
+        return;
       }
-      setSettings(parseSettings(body.settings));
-      acceptDashboardSettingsSnapshot(body.settings);
-      store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
-      setCanWrite(body.authed === true);
-      setBound(body.bound === true);
-      setLoadError(null);
-      setSettingsLoaded(true);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setSettings(null);
-      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+    if (background) scheduleBackgroundRetry();
+    else {
+      setLoadError('settings_read_superseded');
       setSettingsLoaded(true);
     }
   }, []);
@@ -563,20 +590,31 @@ export function SettingsPage() {
     };
   }, [clearTimers, loadSettings]);
 
-  // A cold settings response deliberately does not wait for lark-cli. Follow up
-  // only while the server reports pending; the deadline covers delay + child
-  // timeout without leaving an open page polling forever if a server wedges.
+  // A cold settings response deliberately does not wait for lark-cli. Keep
+  // following pending state through the full delay + chained-probe budget, then
+  // back off without stopping. A final read after pending=false closes the race
+  // between the last snapshot and a just-completing background probe.
   useEffect(() => {
-    if (settings?.vcMeetingAgent.larkCliProbePending !== true) {
-      larkProbeDeadlineRef.current = undefined;
-      return;
+    if (settings?.vcMeetingAgent.larkCliProbePending === true) {
+      larkProbeWasPendingRef.current = true;
+      larkProbeTrailingDueRef.current = false;
+      larkProbeStartedAtRef.current ??= Date.now();
+      const elapsed = Date.now() - larkProbeStartedAtRef.current;
+      const timer = window.setTimeout(() => { void loadSettings(true); }, elapsed >= 11_000 ? 1_000 : 250);
+      return () => window.clearTimeout(timer);
     }
-    larkProbeDeadlineRef.current ??= Date.now() + 8_000;
-    const remaining = larkProbeDeadlineRef.current - Date.now();
-    if (remaining <= 0) return;
-    const timer = window.setTimeout(() => { void loadSettings(); }, Math.min(250, remaining));
+    larkProbeStartedAtRef.current = undefined;
+    if (larkProbeWasPendingRef.current) {
+      larkProbeWasPendingRef.current = false;
+      larkProbeTrailingDueRef.current = true;
+    }
+    if (!larkProbeTrailingDueRef.current) return;
+    const timer = window.setTimeout(() => {
+      larkProbeTrailingDueRef.current = false;
+      void loadSettings(true, true);
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [settings, loadSettings]);
+  }, [settings, settingsPollRetry, loadSettings]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -665,25 +703,35 @@ export function SettingsPage() {
       // response (TraeX installation can legitimately take minutes). Re-read
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
+      let confirmationSuperseded = false;
       try {
         const currentRevision = store.sessionTitleModeRevision;
+        const confirmedGeneration = beginDashboardSettingsRead();
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
-          const confirmed = parseSettings(confirmedBody.settings);
-          acceptDashboardSettingsSnapshot(confirmedBody.settings);
-          store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
-          setSettings(confirmed);
-          ui.publicReadOnly = confirmed.publicReadOnly;
-          store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
-          if (key === 'taskRouting') {
-            dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+          if (acceptDashboardSettingsRead(confirmedBody.settings, confirmedGeneration)) {
+            const confirmed = parseSettings(confirmedBody.settings);
+            store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
+            setSettings(confirmed);
+            ui.publicReadOnly = confirmed.publicReadOnly;
+            store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
+            if (key === 'taskRouting') {
+              dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+            }
+            reconciled = true;
+          } else {
+            confirmationSuperseded = true;
           }
-          reconciled = true;
         }
       } catch { /* still offline: fall back to the pre-save snapshot */ }
       if (!mountedRef.current) return;
-      if (!reconciled) setSettings(before);
+      if (!reconciled) {
+        // A newer read/write already owns the page. Never roll it back to the
+        // pre-PUT snapshot; converge through one fresh read instead.
+        if (confirmationSuperseded) void loadSettings(true);
+        else setSettings(before);
+      }
       const code = e instanceof Error ? e.message : String(e);
       // Known error codes have a sentence; anything else is shown as is.
       const known = tr(`settings.saveError.${code}`);
@@ -1877,7 +1925,11 @@ function LarkCliStatus(props: { settings: DashboardSettings['vcMeetingAgent'] })
       : tr('settings.larkCliMissing');
 
   return (
-    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`} role="status">
+    <div
+      className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}
+      role="status"
+      data-lark-cli-state={pending ? 'pending' : ready ? 'ready' : typeof version === 'string' ? 'outdated' : 'missing'}
+    >
       <span aria-hidden="true" />
       <strong>{text}</strong>
       {ready || pending ? null : <code>npm i -g @larksuite/cli@latest</code>}

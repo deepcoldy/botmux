@@ -242,41 +242,6 @@ export function readSecureHostFileSync(filePath: string, maxBytes = 64 * 1024): 
   }
 }
 
-/**
- * Revalidate a credential path without reading its contents, for a metadata-cache
- * hit. The same parent pinning, owner/mode/shape checks are retained; the stamp
- * also covers atomic replacement (dev/ino), writes/chmod (mtime/ctime), size and
- * the parent directory identity. Unsafe or replaced paths therefore never resolve
- * to a previously cached secret merely because its pathname is unchanged.
- */
-export function secureHostFileStampSync(filePath: string, maxBytes = 64 * 1024): string | null {
-  try {
-    lstatSync(dirname(filePath));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  const parent = acquireSecureHostParent(filePath);
-  try {
-    let stats: import('node:fs').Stats;
-    try {
-      stats = lstatSync(join(parent.path, basename(filePath)));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-    assertSecureFileStats(stats, maxBytes);
-    const parentStats = statSync(parent.path);
-    assertSecureParentStats(parentStats);
-    return [
-      parentStats.dev, parentStats.ino, parentStats.mode, parentStats.uid,
-      stats.dev, stats.ino, stats.mode, stats.uid, stats.size, stats.mtimeMs, stats.ctimeMs,
-    ].join(':');
-  } finally {
-    releaseSecureHostParent(parent);
-  }
-}
-
 function writePinnedSecureHostFileSync(
   parent: SecureHostParent,
   directoryFd: number,

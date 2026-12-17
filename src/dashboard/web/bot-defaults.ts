@@ -1,5 +1,5 @@
 import {publishProviderRoster} from './provider-roster.js';
-import { acceptDashboardSettingsSnapshot, cachedCardBrandLabelEnabled } from './settings-snapshot.js';
+import { acceptDashboardSettingsRead, beginDashboardSettingsRead, cachedCardBrandLabelEnabled } from './settings-snapshot.js';
 import { store } from './store.js';
 import type { CliRuntimeConfig as SharedCliRuntimeConfig } from '../../adapters/cli/runtime.js';
 import type { FeedbackPolicyLayer } from '../../services/feedback-policy-resolver.js';
@@ -1522,19 +1522,27 @@ export async function fetchGlobalCompiledWiki(): Promise<import('../../core/wiki
  *  rather than wrongly greying the field — the server is the enforcement point
  *  anyway, this flag only drives the disabled UI state. */
 export async function fetchCardBrandLabelEnabled(): Promise<boolean> {
-  const cached = cachedCardBrandLabelEnabled();
-  if (cached !== undefined) return cached;
-  try {
-    const r = await fetch('/api/settings');
-    if (!r.ok) return true;
-    const body = await r.json().catch(() => ({}));
-    // Present even for tokenless public-readOnly visitors (not redacted).
-    const enabled = body?.settings?.cardBrandLabel !== false;
-    acceptDashboardSettingsSnapshot({ cardBrandLabel: enabled });
-    return enabled;
-  } catch {
-    return true;
+  // A write or a newer settings read may finish while this request is in flight.
+  // Retry a superseded read once rather than returning its stale value to the
+  // caller; a confirmed write already in the snapshot answers immediately.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cached = cachedCardBrandLabelEnabled();
+    if (cached !== undefined) return cached;
+    const generation = beginDashboardSettingsRead();
+    try {
+      const r = await fetch('/api/settings');
+      if (!r.ok) return cachedCardBrandLabelEnabled() ?? true;
+      const body = await r.json().catch(() => ({}));
+      // Present even for tokenless public-readOnly visitors (not redacted).
+      const enabled = body?.settings?.cardBrandLabel !== false;
+      if (acceptDashboardSettingsRead({ cardBrandLabel: enabled }, generation)) return enabled;
+      const current = cachedCardBrandLabelEnabled();
+      if (current !== undefined) return current;
+    } catch {
+      return cachedCardBrandLabelEnabled() ?? true;
+    }
   }
+  return cachedCardBrandLabelEnabled() ?? true;
 }
 
 export async function fetchCliOptions(): Promise<CliOptionsState> {

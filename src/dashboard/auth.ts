@@ -4,7 +4,6 @@ import { dirname } from 'node:path';
 import { WORKBENCH_DOCK_IMMERSIVE_ENTRY, WORKBENCH_IMMERSIVE_ENTRY } from '../core/workbench-shell.js';
 import {
   readSecureHostFileSync,
-  secureHostFileStampSync,
   UnsafeHostAuthorityFileError,
   withSecureHostParentSync,
   writeSecureHostFileSync,
@@ -108,27 +107,12 @@ export function generateToken(): string {
  */
 export function createDashboardSecretLoader(io: {
   read?: (secretPath: string) => string | null;
-  stamp?: (secretPath: string) => string | null;
 } = {}): (secretPath: string) => string | null {
   const read = io.read ?? (path => readSecureHostFileSync(path, 256));
-  const stamp = io.stamp ?? (path => secureHostFileStampSync(path, 256));
-  const cache = new Map<string, { stamp: string | null; secret: string | null }>();
-  return secretPath => {
-    // A rotation between the two stamps is retried rather than associating old
-    // contents with the new file's metadata. After repeated churn, return one
-    // final strictly-read snapshot without caching it.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const before = stamp(secretPath);
-      const hit = cache.get(secretPath);
-      if (hit && hit.stamp === before) return hit.secret;
-      const secret = read(secretPath)?.trim() || null;
-      const after = stamp(secretPath);
-      if (before !== after) continue;
-      cache.set(secretPath, { stamp: after, secret });
-      return secret;
-    }
-    return read(secretPath)?.trim() || null;
-  };
+  // The secret is at most 256 bytes. Metadata stamps cannot prove content
+  // identity on filesystems whose mtime/ctime granularity hides fast in-place
+  // rewrites, so every authentication reads the strictly validated bytes.
+  return secretPath => read(secretPath)?.trim() || null;
 }
 
 export const loadDashboardSecret = createDashboardSecretLoader();

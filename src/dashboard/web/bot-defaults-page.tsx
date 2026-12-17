@@ -2024,7 +2024,11 @@ function BotDefaultsSummary(props: { bot: BotDefaultsRow; cli: string; supportsO
       disabled: props.bot.cliId === 'riff' },
     ...(!props.bot.apiOnly && props.bot.brand !== 'lark' ? [{
       id: 'oncall-self-improve', section: 'oncall-self-improve', label: tr('botDefaults.sectionOncallSelfImprove'),
-      value: props.oncallStatus?.value ?? tr(props.bot.oncallSelfImprovement?.enabled ? 'botDefaults.oncallImprovePausedPill' : 'botDefaults.summaryOff'),
+      value: props.oncallStatus?.value ?? tr(!props.bot.oncallSelfImprovement?.enabled
+        ? 'botDefaults.summaryOff'
+        : props.bot.defaultOncall?.enabled
+          ? 'botDefaults.oncallImproveStatusLoading'
+          : 'botDefaults.oncallImprovePausedPill'),
       active: props.oncallStatus?.tone === 'ready', warning: props.oncallStatus?.tone === 'warn',
     }] : []),
     { id: 'follow', section: props.supportsOncall ? 'oncall-owner-group-follow' : 'working-dir', field: props.supportsOncall ? undefined : 'botDefaults.ownerGroupFollow', label: tr('botDefaults.summaryFollow'),
