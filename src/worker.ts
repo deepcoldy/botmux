@@ -551,6 +551,7 @@ import {
 } from './core/wiki/cli-credential-roots.js';
 import { sessionSkillManifestPath } from './core/skills/manifest-store.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
+import { createLiveOwnerSendSignatureProvider } from './core/plugins/owner-send.js';
 import {
   buildPluginCardActionCapabilitiesSnapshot,
   PLUGIN_CARD_ACTION_CAPABILITIES_ENV,
@@ -4484,9 +4485,18 @@ function beginProtectedMcpCallLifetime(call: ProtectedMcpCallLifetime) {
 async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<void> {
   const strictConfig = lastInitConfig?.bytedcliContainment;
   if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, lastInitConfig?.protectedMcpPolicy);
+  const ownerSendSignature = createLiveOwnerSendSignatureProvider({
+    loadBot: () => {
+      const current = lastInitConfig;
+      if (!current) return undefined;
+      return loadBotConfigs().find(candidate => candidate.larkAppId === current.larkAppId);
+    },
+    loadGlobal: () => readGlobalConfig({ fresh: true }),
+  });
   sessionMcpGatewayHost = await startSessionMcpGatewayHost({
     sessionId,
     dataDir: config.session.dataDir,
+    ownerSendSignature,
     trustedTurnIdentity: currentGatewayTrustedTurnIdentity,
     refreshTrustedTurnIdentity: refreshGatewayInternalTaskIdentity,
     ...(strictConfig ? { readOnly: {
@@ -11579,6 +11589,16 @@ function executeTraexAutoModelSwitch(
     `TraeX auto-model ${action.reason}: ${action.fromModel} -> ${action.toModel} `
     + `(turn=${action.turnId.slice(0, 12)})`,
   );
+  // A catalog-admission switch is a planned exact-resume restart that preserves
+  // the queue. The unwritten at-most-once head must survive the backend-exit
+  // cleanup (which otherwise drops ordinary noReplay items) and be submitted
+  // once on the replacement process. Crash exits still drop it: the marker is
+  // only honored when the exit is the intentional restart below.
+  if (action.reason === 'catalog_unavailable' && !opts.resumeCurrentTurn) {
+    const catalogHead = pendingMessages.find(item =>
+      item.turnId === action.turnId && item.noReplay === true && item.dispatchAttempt === undefined);
+    if (catalogHead) catalogHead.traexSwitchPreserveUnwritten = true;
+  }
   void restartCliProcess(
     `TraeX auto-model ${action.reason}: ${action.fromModel} -> ${action.toModel}`,
     {
@@ -11963,7 +11983,20 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
   if (!controller || !traexAutoModelRuntimeEligible() || !head?.turnId
     || head.traexAutoModelRecovery) return false;
   const previousTurnId = controller.currentTurnId();
-  if (previousTurnId === head.turnId) return false;
+  // Busy with no Botmux authority, queued type-ahead, or native continuation
+  // owning the pane: the head is an independent turn that must wait for the
+  // real idle/composer edge instead of being spliced into the busy CLI.
+  const independentBusyNoOwner = (): boolean => !isPromptReady
+    && !activeTurnAuthority.snapshot()
+    && queuedTypeAheadTurns.length === 0
+    && !traexNativeContinuationActive();
+  if (previousTurnId === head.turnId) {
+    // A noReplay head adopted early by the retain-only latch cleanup is still
+    // unwritten. If an external/manual write invalidated readiness mid-capture
+    // with no Botmux owner, hold it rather than type-ahead it into that turn.
+    if (head.noReplay === true && independentBusyNoOwner()) return true;
+    return false;
+  }
   if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return head.noReplay !== true;
   // An expired ordinary bridge mark retires without emitting turn_terminal,
   // leaving the Auto controller waiting for its activity. Release that hold
@@ -11985,7 +12018,22 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     retryTraexAutoModelAdmission();
     return true;
   }
-  if (head.noReplay === true) return false;
+  if (head.noReplay === true) {
+    // #5482 owns retention of a live/retired predecessor fence; the retired
+    // blocks above have already adjudicated that. We only force-release the
+    // stale latch in the definitive staleness case from #5494 R3: the
+    // predecessor's model has left the catalog, so activity can never satisfy
+    // the fence on it. Retain-only registration skips the catalog gate; the
+    // write-edge catalog guard still routes the removed model into recovery.
+    // When the model is still catalog-eligible, keep the owner/fence untouched
+    // (the merged ownership contract) instead of clearing it on an idle frame.
+    const catalogBlocked = controller.catalogAdmissionDecision(head.turnId).kind !== 'none';
+    if (isPromptReady && !traexAutoModelSwitching && !traexQuotaPending
+      && !traexAutoModelPreflightPending && controller.awaitingModelActivity() && catalogBlocked) {
+      controller.beginRetainedTurn(head.turnId);
+    }
+    return false;
+  }
   // Type-ahead steers the turn that currently owns the CLI. Once a structured
   // terminal has released that turn (no active authority) but the PTY composer
   // has not been re-observed yet, the queued message is an independent turn —
@@ -12001,10 +12049,7 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
   // queuedTypeAheadTurns are both empty). When positive native-continuation
   // evidence proves the CLI is actively running that continuation, fall through
   // to normal busy type-ahead handling instead of holding until it finishes.
-  if (!isPromptReady
-    && !activeTurnAuthority.snapshot()
-    && queuedTypeAheadTurns.length === 0
-    && !traexNativeContinuationActive()) return true;
+  if (independentBusyNoOwner()) return true;
   if (!isPromptReady) return traexAutoModelInputHold();
   if (admitTraexCatalogModelBeforeInput(head.turnId, head.dispatchAttempt)) return true;
   if (controller.config.trigger === 'quota') return selectTraexQuotaModelBeforeTurn(head);
@@ -12013,8 +12058,25 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     controller.beginTurn(head.turnId, { retainCurrentModel: true });
     return false;
   }
-  if (head.dispatchAttempt !== undefined) return false;
-  if (!controller.config.reselectPerTurn || controller.currentModelIndex() === 0) return false;
+  if (head.dispatchAttempt !== undefined) {
+    // Durable attempts bypass the write-edge beginTurn, so register the new
+    // turn early (retain) to clear the stale latch. A dispatched attempt cannot
+    // be type-ahead'd (pendingInputAllowsTypeAhead rejects dispatchAttempt) and
+    // the durable flush gate additionally fences it while busy.
+    if (controller.awaitingModelActivity()) {
+      controller.beginTurn(head.turnId, { retainCurrentModel: true });
+    }
+    return false;
+  }
+  if (!controller.config.reselectPerTurn || controller.currentModelIndex() === 0) {
+    // Ordinary no-switch input: clear only the predecessor latch. Do NOT adopt
+    // head.turnId here — the write-edge beginTurn registers the turn. Keeping
+    // the predecessor id means a re-flush after a busy invalidation does not hit
+    // the same-turn early return and still passes the independent-turn busy gate
+    // above, so an unwritten head cannot be spliced into an external busy turn.
+    if (controller.awaitingModelActivity()) controller.clearStaleActivityLatch();
+    return false;
+  }
   // commitSwitch can only be reached through executeTraexAutoModelSwitch,
   // which requires the exact native id before advancing the pool index.
   // Restoring an index also requires validTraexAutoModelRuntime's native id.
@@ -41751,6 +41813,14 @@ function traexAutoModelInputHold(): boolean {
 }
 
 let traexAutoModelAdmissionRetry: ReturnType<typeof setTimeout> | undefined;
+let traexAutoModelAdmissionRetryAttempt = 0;
+let traexAutoModelAdmissionRetryHead: PendingCliInput | undefined;
+let traexAutoModelAdmissionHoldDiagnostic: {
+  item: PendingCliInput;
+  reason: string;
+  sinceMs: number;
+  lastLogAtMs: number;
+} | undefined;
 let traexContinuationGrantRecheckAt = 0;
 let traexContinuationGrantWait: {
   input: PendingCliInput;
@@ -41797,14 +41867,42 @@ function armTraexContinuationGrantWait(): void {
 }
 
 /** Unknown/stale reads must retain the input and remain live even when a
- * static screen emits no further output. One bounded retry drives the normal
- * flush guards again; it never replays a dequeued or ambiguous submission. */
+ * static screen emits no further output. Retry forever with a capped backoff:
+ * giving up would strand the head, while relaxing admission could write into a
+ * busy CLI. The test override remains a fixed interval for deterministic
+ * integration tests. A successful admission or a replacement head resets it. */
 function retryTraexAutoModelAdmission(): void {
+  const baseRetryMs = 200;
+  const maxRetryMs = 5_000;
+  const head = pendingMessages[0];
+  if (traexAutoModelAdmissionRetryHead !== head) {
+    if (traexAutoModelAdmissionRetry) clearTimeout(traexAutoModelAdmissionRetry);
+    traexAutoModelAdmissionRetry = undefined;
+    traexAutoModelAdmissionRetryAttempt = 0;
+    traexAutoModelAdmissionHoldDiagnostic = undefined;
+    traexAutoModelAdmissionRetryHead = head;
+  }
   if (traexAutoModelAdmissionRetry) return;
-  const retryMs = parseTestMsEnv('BOTMUX_TEST_TRAEX_ADMISSION_RETRY_MS') ?? 200;
+  const testRetryMs = parseTestMsEnv('BOTMUX_TEST_TRAEX_ADMISSION_RETRY_MS');
+  const retryMs = testRetryMs ?? Math.min(
+    maxRetryMs,
+    baseRetryMs * 2 ** traexAutoModelAdmissionRetryAttempt,
+  );
+  traexAutoModelAdmissionRetryAttempt = Math.min(traexAutoModelAdmissionRetryAttempt + 1, 6);
+  const scheduledHead = head;
   traexAutoModelAdmissionRetry = setTimeout(() => {
     traexAutoModelAdmissionRetry = undefined;
+    if (traexAutoModelAdmissionRetryHead !== scheduledHead || pendingMessages[0] !== scheduledHead) {
+      traexAutoModelAdmissionRetryHead = pendingMessages[0];
+      traexAutoModelAdmissionRetryAttempt = 0;
+      traexAutoModelAdmissionHoldDiagnostic = undefined;
+    }
     if (traexAutoModelRuntimeEligible() && backend && pendingMessages.length > 0) void flushPending();
+    else {
+      traexAutoModelAdmissionRetryHead = undefined;
+      traexAutoModelAdmissionRetryAttempt = 0;
+      traexAutoModelAdmissionHoldDiagnostic = undefined;
+    }
   }, retryMs);
   traexAutoModelAdmissionRetry.unref();
 }
@@ -41814,7 +41912,15 @@ function retryTraexAutoModelAdmission(): void {
  * Authorize only a fresh read and its captured input/generation/turn; the
  * next item must obtain its own read after the preceding write settles. */
 async function admitTraexAutoModelPendingInput(item: PendingCliInput): Promise<boolean> {
-  if (!traexAutoModelRuntimeEligible()) return true;
+  const allow = (): boolean => {
+    if (traexAutoModelAdmissionRetry) clearTimeout(traexAutoModelAdmissionRetry);
+    traexAutoModelAdmissionRetry = undefined;
+    traexAutoModelAdmissionRetryAttempt = 0;
+    traexAutoModelAdmissionRetryHead = undefined;
+    traexAutoModelAdmissionHoldDiagnostic = undefined;
+    return true;
+  };
+  if (!traexAutoModelRuntimeEligible()) return allow();
   if (traexQuotaPending) return false;
   const target = backend;
   const controller = traexAutoModelController;
@@ -41828,25 +41934,51 @@ async function admitTraexAutoModelPendingInput(item: PendingCliInput): Promise<b
   const gridRevision = observedPaneGridRevision;
   const readinessRevision = promptReadinessRevision;
   const webInputGeneration = webTerminalInputGeneration;
-  const current = () => backend === target && cliSpawnGeneration === generation
-    && promptReadinessRevision === readinessRevision
-    && webTerminalInputGeneration === webInputGeneration
-    && traexAutoModelController === controller && controller?.currentTurnId() === poolTurnId
-    && controller?.currentModel() === poolModel && controller?.awaitingModelActivity() === awaitingActivity
-    && currentBotmuxTurnId === turnId && pendingMessages[0] === item
-    && renderer === targetRenderer && !cliRestartInProgress
-    && !traexAutoModelSwitching && traexAutoModelRuntimeEligible();
-  const hold = () => {
+  const currentFailureReason = (): string | undefined => {
+    if (backend !== target) return 'backend_changed';
+    if (cliSpawnGeneration !== generation) return 'generation_changed';
+    if (promptReadinessRevision !== readinessRevision) return 'readiness_revision_changed';
+    if (webTerminalInputGeneration !== webInputGeneration) return 'web_input_generation_changed';
+    if (traexAutoModelController !== controller) return 'controller_changed';
+    if (controller?.currentTurnId() !== poolTurnId) return 'pool_turn_changed';
+    if (controller?.currentModel() !== poolModel) return 'pool_model_changed';
+    if (controller?.awaitingModelActivity() !== awaitingActivity) return 'awaiting_activity_changed';
+    if (currentBotmuxTurnId !== turnId) return 'botmux_turn_changed';
+    if (pendingMessages[0] !== item) return 'queue_head_changed';
+    if (renderer !== targetRenderer) return 'renderer_changed';
+    if (cliRestartInProgress) return 'restart_in_progress';
+    if (traexAutoModelSwitching) return 'model_switch_in_progress';
+    if (!traexAutoModelRuntimeEligible()) return 'runtime_ineligible';
+    return undefined;
+  };
+  const hold = (reason: string, detail?: string): false => {
+    const holdLogMs = 15_000;
     retryTraexAutoModelAdmission();
+    const nowMs = Date.now();
+    const previous = traexAutoModelAdmissionHoldDiagnostic?.item === item
+      ? traexAutoModelAdmissionHoldDiagnostic : undefined;
+    const reasonChanged = previous?.reason !== reason;
+    if (!previous || reasonChanged || nowMs - previous.lastLogAtMs >= holdLogMs) {
+      const sinceMs = previous?.sinceMs ?? nowMs;
+      traexAutoModelAdmissionHoldDiagnostic = { item, reason, sinceMs, lastLogAtMs: nowMs };
+      log(
+        `TraeX auto-model admission hold: reason=${reason} awaitingActivity=${controller?.awaitingModelActivity() ?? false} `
+        + `poolTurnId=${poolTurnId ?? '-'} headTurnId=${item.turnId ?? '-'} isPromptReady=${isPromptReady} `
+        + `retryAttempt=${traexAutoModelAdmissionRetryAttempt} heldForMs=${nowMs - sinceMs}`
+        + (detail ? ` detail=${detail}` : ''),
+      );
+    }
     return false;
   };
-  if (!target || !current()) return hold();
+  if (!target) return hold('backend_unavailable');
+  const initialFailure = currentFailureReason();
+  if (initialFailure) return hold(initialFailure);
   // Keep other native screen/history backends on their existing admission
   // contract. Do not disguise their synchronous capture as an async read.
   if (!backendScreenEvidenceIsAuthoritativeForMutation()
     || (!target.captureViewportAsync && (target.captureViewport || target.captureCurrentScreen))) {
     return controller?.awaitingModelActivity()
-      && (!item.traexAutoModelRecovery || item.turnId !== poolTurnId) ? hold() : true;
+      && (!item.traexAutoModelRecovery || item.turnId !== poolTurnId) ? hold('awaiting_model_activity') : allow();
   }
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -41860,26 +41992,34 @@ async function admitTraexAutoModelPendingInput(item: PendingCliInput): Promise<b
       read(),
       new Promise<string>(resolve => { timeout = setTimeout(() => resolve(''), 1_200); }),
     ])).trimEnd();
-    if (!current() || backendScreenRevision !== revision || observedPaneGridRevision !== gridRevision
-      || commandLineWritesPending > 0 || injectionFlushing || sessionRenameInFlight()
-      || currentInputDeliveryQuarantine() || currentPostTerminalInputFence()
-      || shouldDeferUserFlush(pendingInjections) || activeTurnBlocks(item)) return hold();
-    if (!screen || traexCapacityQueueVisible(screen) || cliAdapter?.startupPendingPattern?.test(screen)) return hold();
+    const staleFailure = currentFailureReason();
+    if (staleFailure) return hold(staleFailure);
+    if (backendScreenRevision !== revision) return hold('screen_revision_changed');
+    if (observedPaneGridRevision !== gridRevision) return hold('grid_revision_changed');
+    if (commandLineWritesPending > 0) return hold('command_line_write_pending');
+    if (injectionFlushing) return hold('injection_flushing');
+    if (sessionRenameInFlight()) return hold('session_rename_in_flight');
+    if (currentInputDeliveryQuarantine()) return hold('input_delivery_quarantine');
+    if (currentPostTerminalInputFence()) return hold('post_terminal_input_fence');
+    if (shouldDeferUserFlush(pendingInjections)) return hold('deferred_injection');
+    if (activeTurnBlocks(item)) return hold('active_turn_block');
+    if (!screen) return hold('empty_capture');
+    if (traexCapacityQueueVisible(screen)) return hold('capacity_queue_visible');
+    if (cliAdapter?.startupPendingPattern?.test(screen)) return hold('startup_pending');
     const progressing = traexModelProgressVisible(screen) || traexQueuedTypeAheadVisible(screen);
     if (controller?.awaitingModelActivity()
       && (!item.traexAutoModelRecovery || item.turnId !== poolTurnId)) {
-      if (!progressing) return hold();
+      if (!progressing) return hold('awaiting_model_activity');
       controller.observeCapacityQueue({ turnId: poolTurnId, queued: false, progressing: true, nowMs: Date.now() });
     }
     // Absence of Queued is insufficient: empty/skeleton/unknown frames cannot
     // grant input. Use positive model activity or the actual composer marker;
     // readyPattern's Context percentage is also present on queue screens.
-    return progressing
-      || traexQueuedTypeAheadVisible(screen)
-      || /(?:^|[\n\r])\s*[›❯](?!\s*\d+\.)/.test(screen)
-      || hold();
-  } catch {
-    return hold();
+    if (progressing || traexQueuedTypeAheadVisible(screen)
+      || /(?:^|[\n\r])\s*[›❯](?!\s*\d+\.)/.test(screen)) return allow();
+    return hold('composer_marker_missing');
+  } catch (error: any) {
+    return hold('capture_error', error?.message ?? String(error));
   } finally {
     if (timeout) clearTimeout(timeout);
   }
@@ -42613,13 +42753,24 @@ async function flushPending(): Promise<void> {
     if (typeof publishWorkerQueueState === 'function' && publishedWorkerQueueState !== undefined) publishWorkerQueueState();
   };
   const codexAppPromptReplay = new CodexAppFlushPromptReplay();
+  // TraeX admission is a read-only pre-write fence. Keep the observed idle /
+  // queued presentation and its wait clock intact while that fence is polled.
+  // The write cycle still starts synchronously after a successful admission and
+  // before any later await or literal write, so final/ready edges cannot be
+  // cleared retroactively. Startup commands and administrative writes retain
+  // the original eager cycle because they can write before this admission.
+  let traexAdmissionWriteCyclePending = traexAutoModelRuntimeEligible()
+    && pendingMessages.length > 0 && bareShellChecked && hasRunStartupCommands
+    && !rawInputReady && !supportedSessionRenameReady && !adoptInputReady;
   // Raw input and native rename own their explicit command-line/session gates;
   // pending adopt writes re-arm inside writeAdoptMessage. Clearing readiness
   // here would make an adopt rename's in-queue readiness recheck always see a
   // synthetic false. Normal prompt/startup flushes keep the original re-arm.
-  if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady) {
+  if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
+    && !traexAdmissionWriteCyclePending) {
     // No queue item has been dequeued yet. A viewport/admission refusal here is
     // not a new native cycle and must not erase an already-observed completion.
+    // The TraeX admission path defers its cycle until admission succeeds below.
     beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
   }
 
@@ -42904,6 +43055,7 @@ async function flushPending(): Promise<void> {
       const admissionBackend = backend;
       const admissionGeneration = cliSpawnGeneration;
       const admissionReadinessRevision = promptReadinessRevision;
+      const admissionPromptReadyEdge = promptReadyEdges;
       const admissionWebInputGeneration = webTerminalInputGeneration;
       if (traexAutoModelRuntimeEligible()
         && !(await admitTraexAutoModelPendingInput(admissionHead))) {
@@ -42913,11 +43065,27 @@ async function flushPending(): Promise<void> {
         // static composer never produces the new idle edge it waits for. The
         // retry still rechecks admission; never carry readiness to a replacement
         // backend, generation, or a later input/busy cycle while capture was in flight.
-        if (backend === admissionBackend && cliSpawnGeneration === admissionGeneration
+        const acceptedReadyAfterCapture = promptReadyEdges !== admissionPromptReadyEdge && isPromptReady;
+        if (traexAdmissionWriteCyclePending && !acceptedReadyAfterCapture
+          && (backend !== admissionBackend || cliSpawnGeneration !== admissionGeneration
+            || promptReadinessRevision !== admissionReadinessRevision
+            || webTerminalInputGeneration !== admissionWebInputGeneration || cliRestartInProgress)) {
+          // Deferring the speculative write cycle must not carry readiness
+          // across a real external write, replacement, or restart. Conversely,
+          // an accepted-ready newer than this capture owns the retry and must
+          // not be revoked by the stale capture's refusal.
+          revokePromptReadiness({ preserveTraexStartupEvidence: true });
+        }
+        if (!traexAdmissionWriteCyclePending
+          && backend === admissionBackend && cliSpawnGeneration === admissionGeneration
           && promptReadinessRevision === admissionReadinessRevision
           && webTerminalInputGeneration === admissionWebInputGeneration
           && !cliRestartInProgress) keepPromptReadyAfterHold();
         break;
+      }
+      if (traexAdmissionWriteCyclePending) {
+        traexAdmissionWriteCyclePending = false;
+        beginCliWriteCycle();
       }
       if (webTerminalInputWireDirty()) break;
       // The auto-model admission above awaits: a lifecycle path may have retired

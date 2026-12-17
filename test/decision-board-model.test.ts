@@ -204,6 +204,14 @@ describe('管家配置', () => {
     expect(normalizeStewardConfig(undefined)).toEqual({ ok: true, value: null });
   });
 
+  it('owner 发消息签名默认关闭，保留显式多行配置并拒绝非法值', () => {
+    expect(normalizeStewardConfig({ enabled: false, ownerSendSignature: ' \r\n ' })).toEqual({ ok: true, value: null });
+    expect(normalizeStewardConfig({ enabled: false, ownerSendSignature: '  -- Owner\r\n第二行  ' }))
+      .toEqual({ ok: true, value: { enabled: false, ownerSendSignature: '-- Owner\n第二行' } });
+    expect(normalizeStewardConfig({ enabled: true, ownerSendSignature: 1 })).toMatchObject({ ok: false });
+    expect(normalizeStewardConfig({ enabled: true, ownerSendSignature: 'bad\0signature' })).toMatchObject({ ok: false });
+  });
+
   it('追加模式是默认值，不写进字段；替换模式必须有正文', () => {
     expect(normalizeStewardConfig({ enabled: true, chatId: 'oc_a', guideMode: 'append', guideText: 'x' }))
       .toEqual({ ok: true, value: { enabled: true, chatId: 'oc_a', guideText: 'x' } });
@@ -264,6 +272,43 @@ describe('管家规则与提示', () => {
 
   it('替换模式只输出自定义', () => {
     expect(composeStewardGuide({ enabled: true, guideMode: 'replace', guideText: '只做这些' }, 'en')).toBe('只做这些');
+  });
+
+  it.each(['zh', 'en'] as const)('按当前用户桥与签名配置渲染 %s 推进规则', locale => {
+    const signature = locale === 'zh' ? '-- Owner\n管家代发' : '-- Owner\nSent by steward';
+    const guide = composeStewardGuide(
+      { enabled: true, ownerSendSignature: signature },
+      locale,
+      'ou_owner',
+      { ownerSendMcpPluginIds: ['larkagentx'] },
+    );
+    expect(guide).toContain('larkagentx');
+    expect(guide).toContain('send_message');
+    expect(guide).toContain(JSON.stringify(signature));
+    expect(guide).toContain(locale === 'zh' ? '与当前项目目录无关' : 'regardless of the current project directory');
+    expect(guide).toContain(locale === 'zh' ? '管家群里直接回复 owner' : 'Direct replies to the owner in the steward chat');
+    expect(guide).toContain(locale === 'zh' ? '不要手动重复签名' : 'do not repeat the signature yourself');
+    // 替换模式仍严格只有 owner 自己写的内容，不被动态预置重新污染。
+    expect(composeStewardGuide(
+      { enabled: true, guideMode: 'replace', guideText: 'custom only', ownerSendSignature: signature },
+      locale,
+      undefined,
+      { ownerSendMcpPluginIds: ['larkagentx'] },
+    )).toBe('custom only');
+  });
+
+  it.each(['zh', 'en'] as const)('签名里的替换符与模板花括号都按字面值进入 %s guide', locale => {
+    for (const ownerSendSignature of ['-- $&', "-- $'", '-- $`', '-- {{owner}} / {{custom}}']) {
+      const guide = composeStewardGuide(
+        { enabled: true, ownerSendSignature, vars: { custom: 'must-not-expand' } },
+        locale,
+        'ou_owner',
+        { ownerSendMcpPluginIds: ['open-lark'] },
+      );
+      expect(guide).toContain(JSON.stringify(ownerSendSignature));
+      expect(guide).not.toContain('must-not-expand');
+      expect(guide).not.toContain(locale === 'en' ? 'Unset variables:' : '未设置的变量：');
+    }
   });
 
   it('常驻提示只指向 guide，chat_id 里的特殊字符被剥掉', () => {

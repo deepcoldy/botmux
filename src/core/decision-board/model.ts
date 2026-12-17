@@ -12,6 +12,7 @@ import { chatAppLink, larkHosts, threadAppLink, type Brand } from '../../im/lark
 import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink, noticeMarkdownLink } from './notice-card.js';
 import type { BoardStep } from './steps.js';
 import { normalizeBoardCardConfig, type BoardCardConfig } from './task-board-config.js';
+import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../owner-send-signature.js';
 
 export {
   BOARD_STEP_LIMITS,
@@ -462,6 +463,8 @@ export interface StewardConfig {
   workerBot?: string;
   guideMode?: StewardGuideMode;
   guideText?: string;
+  /** 经已启用的 Lark 用户桥 MCP 以 owner 身份发文本时自动追加；空/缺省不追加。 */
+  ownerSendSignature?: string;
   taskBoardCard?: boolean;
   boardCard?: BoardCardConfig;
   vars?: Record<string, string>;
@@ -509,7 +512,7 @@ export function normalizeStewardConfig(raw: unknown):
   if (raw === null || raw === undefined) return { ok: true, value: null };
   if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'steward 必须是对象' };
   const r = raw as Record<string, unknown>;
-  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'boardSyncHook', 'vars']);
+  const known = new Set(['enabled', 'chatId', 'dispatchChatId', 'workerBot', 'guideMode', 'guideText', 'ownerSendSignature', 'autoJoinNewGroups', 'autoJoinSoloGroups', 'closeHints', 'decisionCards', 'taskHints', 'taskBoardCard', 'boardCard', 'boardSyncHook', 'vars']);
   const unknown = Object.keys(r).filter(k => !known.has(k));
   if (unknown.length) return { ok: false, reason: `steward 有未知字段：${unknown.join(', ')}` };
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') return { ok: false, reason: 'steward.enabled 必须是布尔值' };
@@ -582,6 +585,14 @@ export function normalizeStewardConfig(raw: unknown):
     if (trimmed.length > STEWARD_GUIDE_TEXT_MAX) return { ok: false, reason: `自定义提示词太长（上限 ${STEWARD_GUIDE_TEXT_MAX} 字）` };
     if (trimmed) guideText = trimmed;
   }
+  let ownerSendSignature: string | undefined;
+  if (r.ownerSendSignature !== undefined && r.ownerSendSignature !== null) {
+    if (typeof r.ownerSendSignature !== 'string') return { ok: false, reason: 'steward.ownerSendSignature 必须是字符串' };
+    const trimmed = normalizeOwnerSendSignature(r.ownerSendSignature);
+    if (trimmed.length > OWNER_SEND_SIGNATURE_MAX) return { ok: false, reason: `owner 发消息签名太长（上限 ${OWNER_SEND_SIGNATURE_MAX} 字）` };
+    if (trimmed.includes('\0')) return { ok: false, reason: 'owner 发消息签名不能包含 NUL 字符' };
+    if (trimmed) ownerSendSignature = trimmed;
+  }
   const enabled = r.enabled === true;
   // 替换模式没有自定义正文等于没有规则：拒绝，而不是悄悄退回预置。
   if (guideMode === 'replace' && !guideText) return { ok: false, reason: '选了「替换预置」就要填写自定义提示词' };
@@ -592,6 +603,7 @@ export function normalizeStewardConfig(raw: unknown):
     ...(workerBot ? { workerBot } : {}),
     ...(guideMode && guideMode !== 'append' ? { guideMode } : {}),
     ...(guideText ? { guideText } : {}),
+    ...(ownerSendSignature ? { ownerSendSignature } : {}),
     ...(r.autoJoinNewGroups === false ? { autoJoinNewGroups: false } : {}),
     ...(r.autoJoinSoloGroups === true ? { autoJoinSoloGroups: true } : {}),
     ...(r.decisionCards === false ? { decisionCards: false } : {}),
@@ -603,6 +615,7 @@ export function normalizeStewardConfig(raw: unknown):
     ...(vars ? { vars } : {}),
   };
   if (!value.enabled && !value.chatId && !value.dispatchChatId && !value.workerBot && !value.guideMode && !value.guideText
+    && !value.ownerSendSignature
     && value.autoJoinNewGroups !== false && value.autoJoinSoloGroups !== true && value.closeHints !== true
     && value.decisionCards !== false && value.taskHints !== true && value.taskBoardCard !== true
     && value.boardSyncHook !== true && !value.boardCard && !value.vars) {
@@ -883,9 +896,62 @@ function withTaskHintSection(text: string, locale: Locale): string {
 const STANDARD_HEADING: Record<Locale, string> = { zh: '## 推进标准', en: '## Standard' };
 const CUSTOM_HEADING: Record<Locale, string> = { zh: '## owner 的自定义规则（与上文冲突时以这里为准）', en: '## Owner custom rules (these win over anything above)' };
 
-export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig): string {
+export interface StewardGuideOptions {
+  /** 当前 bot 已启用、声明 Lark send 能力且有 MCP 入口的用户桥插件。 */
+  ownerSendMcpPluginIds?: readonly string[];
+}
+
+const OWNER_SEND_DEFAULT_RULE: Record<Locale, string> = {
+  zh: `- 默认用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
+  一条消息只 @ 一个 bot，@ 放在句首；对方正在工作就先不发，记进历史，下次再发；短时间内催过、对方没有新进展的，不重复催。`,
+  en: `- By default, post as your own bot in the relevant chat: \`botmux send --chat-id <chat> --top-level --mention <open_id:name> "…"\`.
+  Mention exactly one bot per message, at the start. If that bot is busy, do not post; note it in the history and retry later. Do not nag about the same thing again soon if nothing changed.`,
+};
+
+function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | undefined, options: StewardGuideOptions): string {
+  const pluginIds = [...new Set(options.ownerSendMcpPluginIds ?? [])].sort((a, b) => a.localeCompare(b));
+  const signature = normalizeOwnerSendSignature(cfg?.ownerSendSignature ?? '');
+  if (!pluginIds.length && !signature) return text;
+  const plugins = pluginIds.map(id => `\`${id}\``).join(locale === 'en' ? ', ' : '、');
+  const bridgeRule = pluginIds.length
+    ? locale === 'en'
+      ? `- Direct replies to the owner in the steward chat remain ordinary bot replies; do not route them through a user bridge.
+- To post to another chat or thread as the owner, use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\`). botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
+      : `- 在管家群里直接回复 owner 仍然是普通 bot 回复，不要改走用户桥。
+- 要以 owner 身份发往其他群或话题时，直接使用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`）。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
+    : '';
+  const signatureRule = signature
+    ? locale === 'en'
+      ? `- \`ownerSendSignature\` is configured as ${JSON.stringify(signature)}. botmux appends it exactly once to text sent through an enabled Lark user-bridge \`send_message\` tool. Supply only the body and do not repeat the signature yourself; steward-chat bot replies and \`botmux send\` are never signed.`
+      : `- 当前 \`ownerSendSignature\` 配置为 ${JSON.stringify(signature)}：经已启用的 Lark 用户桥 \`send_message\` 发送文本时，botmux 会自动追加一次该签名。调用时只写正文，不要手动重复签名；管家群 bot 回复和 \`botmux send\` 不追加。`
+    : '';
+  const anchor = OWNER_SEND_DEFAULT_RULE[locale];
+  if (text.includes(anchor)) {
+    const botRule = pluginIds.length
+      ? locale === 'en'
+        ? `- When bot identity is specifically intended, post as your own bot in the relevant chat: \`botmux send --chat-id <chat> --top-level --mention <open_id:name> "…"\`.
+  Mention exactly one bot per message, at the start. If that bot is busy, do not post; note it in the history and retry later. Do not nag about the same thing again soon if nothing changed.`
+        : `- 明确需要 bot 身份时，再用你自己的 bot 身份到相关群发消息推进：\`botmux send --chat-id <群> --top-level --mention <open_id:名字> "…"\`。
+  一条消息只 @ 一个 bot，@ 放在句首；对方正在工作就先不发，记进历史，下次再发；短时间内催过、对方没有新进展的，不重复催。`
+      : anchor;
+    const replacement = [bridgeRule, botRule, signatureRule].filter(Boolean).join('\n');
+    // Replacement callbacks keep literal $&, $' and $` in user signatures intact.
+    return text.replace(anchor, () => replacement);
+  }
+  // Entry-flow presets intentionally remove the normal pushing section. Preserve
+  // their pruning while still exposing the same dynamic rules to effective/preset.
+  const before = locale === 'en' ? '## Asking the owner to decide' : '## 要 owner 拍板';
+  const at = text.indexOf(before);
+  if (at < 0) return text;
+  const heading = locale === 'en' ? '## Owner user-bridge messages' : '## 用户桥发消息';
+  const section = `${heading}\n${[bridgeRule, signatureRule].filter(Boolean).join('\n')}\n\n`;
+  return text.slice(0, at) + section + text.slice(at);
+}
+
+export function stewardGuidePreset(locale: Locale, cfg?: StewardConfig, options: StewardGuideOptions = {}): string {
   const preset = locale === 'en' ? GUIDE_PRESET_EN : GUIDE_PRESET_ZH;
-  const withHints = stewardCloseHintsOn(cfg) ? withHintRules(preset, locale) : preset;
+  const withOwnerSend = withOwnerSendRules(preset, locale, cfg, options);
+  const withHints = stewardCloseHintsOn(cfg) ? withHintRules(withOwnerSend, locale) : withOwnerSend;
   return stewardTaskHintsOn(cfg) ? withTaskHintSection(withHints, locale) : withHints;
 }
 
@@ -1041,10 +1107,13 @@ function stewardEntryPreset(locale: Locale, cfg: StewardConfig | undefined, entr
  * guide 输出 = 预置 +（追加 | 替换）。追加时去掉预置里「owner 没有写推进标准」那一节的
  * 占位正文，让自定义整段接在后面——通常自定义里写的就是推进标准。
  */
-export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string): string {
+export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Locale, ownerOpenId?: string, options: StewardGuideOptions = {}): string {
   const custom = cfg?.guideText?.trim();
   const entry = custom ? '' : stewardEntryFlowSection(locale, cfg);
-  const preset = entry ? stewardEntryPreset(locale, cfg, entry) : stewardGuidePreset(locale, cfg);
+  // Defer ALL owner-send rules until after steward variable substitution so a
+  // signature is literal data, including its only-signature/no-plugin form.
+  const presetCfg = cfg ? { ...cfg, ownerSendSignature: undefined } : undefined;
+  const preset = entry ? stewardEntryPreset(locale, presetCfg, entry) : stewardGuidePreset(locale, presetCfg);
   let text: string;
   if (!custom) text = preset;
   else if (cfg?.guideMode === 'replace') text = custom;
@@ -1065,9 +1134,10 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
     missing.add(key);
     return match;
   });
-  if (!missing.size) return rendered;
+  if (!missing.size) return custom && cfg?.guideMode === 'replace' ? rendered : withOwnerSendRules(rendered, locale, cfg, options);
   const names = [...missing].join(locale === 'en' ? ', ' : '、');
-  return `${rendered}\n${locale === 'en' ? `Unset variables: ${names}; ask the owner first` : `未设置的变量：${names}，先问 owner`}`;
+  const renderedWithMissing = `${rendered}\n${locale === 'en' ? `Unset variables: ${names}; ask the owner first` : `未设置的变量：${names}，先问 owner`}`;
+  return custom && cfg?.guideMode === 'replace' ? renderedWithMissing : withOwnerSendRules(renderedWithMissing, locale, cfg, options);
 }
 
 /**
