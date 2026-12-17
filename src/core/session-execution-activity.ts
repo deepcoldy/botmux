@@ -7,6 +7,10 @@ export function sessionExecutionSource(ds: DaemonSession) {
   return capture ?? ds.managedTurnOrigin;
 }
 
+export function executionDisplayTurnId(ds: DaemonSession) {
+  return ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.openingDisplayTurnId ?? ds.session.rootMessageId;
+}
+
 /** Shared source selection for the card, Dashboard row, and observe projection. */
 export function sessionExecutionActivity(ds: DaemonSession, nowMs = Date.now()) {
   if (ds.session.queued || !ds.worker || ds.worker.killed) return undefined;
@@ -15,7 +19,7 @@ export function sessionExecutionActivity(ds: DaemonSession, nowMs = Date.now()) 
   const highWater = ds.turnDispatchAttemptHighWater;
   // Fresh topics bypass beginNewTurn; their exact root/reply turn still binds
   // the execution evidence. A successor's currentTurnId remains authoritative.
-  const displayTurnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  const displayTurnId = executionDisplayTurnId(ds);
   const validSource = source?.turnId === displayTurnId && source?.turnId
     && (highWater?.turnId !== source.turnId || (source.dispatchAttempt !== undefined && source.dispatchAttempt >= highWater.dispatchAttempt));
   const execution = validSource ? ds.replyExecutionStarts?.get(JSON.stringify([source.turnId, source.dispatchAttempt ?? null])) : undefined;
