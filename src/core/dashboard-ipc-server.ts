@@ -3333,6 +3333,7 @@ ipcRoute('GET', '/api/execution-capacity', async (req, res) => {
         reconciliationStaleMs: numOrNull(effective.reconciliationStaleMs),
         executionStaleMs: numOrNull(effective.executionStaleMs),
         maxColdStartsPerDrain: numOrNull(effective.maxColdStartsPerDrain),
+        warmContinuationWindowMs: numOrNull(effective.warmContinuationWindowMs),
       },
       summary,
       subjects,

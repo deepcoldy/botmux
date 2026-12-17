@@ -2,6 +2,7 @@
  * or "unlimited" removes only that gate. Absent fields inherit; both layers
  * absent (or enabled:false) preserve legacy admission. */
 export type ExecutionCapacityLimit = number | null | 'unlimited';
+export type ExecutionQueueStrategy = 'continuous_delivery' | 'fair_round_robin' | 'fifo';
 export interface ExecutionConcurrencyConfig {
   enabled?: boolean;
   defaultPerInitiator?: ExecutionCapacityLimit;
@@ -51,6 +52,18 @@ export interface ExecutionConcurrencyConfig {
   maxColdStartsPerDrain?: ExecutionCapacityLimit;
   /** Spacing (ms) before waking the next paced cold-start batch. Default 1000ms. */
   coldStartSpacingMs?: number;
+  /** Queue scheduling strategy when slots free up:
+   *  - "continuous_delivery" (default): strictly prioritize same-session warm
+   *    continuations (L0) within warmContinuationWindowMs over new/cold tasks (L1);
+   *    round-robin across initiators within each lane.
+   *  - "fair_round_robin": round-robin across all waiting initiators regardless of lane.
+   *  - "fifo": global arrival order across all waiting sessions. */
+  queueStrategy?: ExecutionQueueStrategy;
+  /** Time window (ms) after a normal session turn delivery during which the same
+   *  session's follow-up enters the L0 warm continuation lane under
+   *  continuous_delivery. null / "unlimited" keeps warm eligibility unbounded;
+   *  0 disables warm eligibility. Default 20 minutes. */
+  warmContinuationWindowMs?: ExecutionCapacityLimit;
 }
 export interface ExecutionConcurrencyPolicy {
   enabled: boolean;
@@ -73,6 +86,8 @@ export interface ExecutionConcurrencyPolicy {
   staleExecutionRelease: boolean;
   maxColdStartsPerDrain: number;
   coldStartSpacingMs: number;
+  queueStrategy: ExecutionQueueStrategy;
+  warmContinuationWindowMs: number;
 }
 function limit(value: unknown, name: string): ExecutionCapacityLimit {
   if (value === null || value === 'unlimited') return value;
@@ -95,8 +110,14 @@ export function normalizeExecutionConcurrencyConfig(raw: unknown): ExecutionConc
       output[key] = input[key] as boolean;
     }
   }
-  for (const key of ['defaultPerInitiator', 'totalPerBot'] as const) {
+  for (const key of ['defaultPerInitiator', 'totalPerBot', 'warmContinuationWindowMs'] as const) {
     if (Object.hasOwn(input, key)) output[key] = limit(input[key], key);
+  }
+  if (input.queueStrategy !== undefined) {
+    if (input.queueStrategy !== 'continuous_delivery' && input.queueStrategy !== 'fair_round_robin' && input.queueStrategy !== 'fifo') {
+      throw new Error('invalid executionConcurrency.queueStrategy');
+    }
+    output.queueStrategy = input.queueStrategy;
   }
   for (const key of [
     'postTerminalStaleMs', 'idleUnsettledStaleMs', 'reservedStaleMs',
@@ -151,5 +172,7 @@ export function resolveExecutionConcurrencyPolicy(global?: ExecutionConcurrencyC
     staleExecutionRelease: (b.staleExecutionRelease ?? g.staleExecutionRelease) === true,
     maxColdStartsPerDrain: pickLimit('maxColdStartsPerDrain', Infinity),
     coldStartSpacingMs: b.coldStartSpacingMs ?? g.coldStartSpacingMs ?? 1_000,
+    queueStrategy: b.queueStrategy ?? g.queueStrategy ?? 'continuous_delivery',
+    warmContinuationWindowMs: pickLimit('warmContinuationWindowMs', 20 * 60_000),
   };
 }

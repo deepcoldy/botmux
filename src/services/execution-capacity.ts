@@ -19,6 +19,7 @@ export interface ExecutionCapacityProjection {
   reason?: string;
   pendingInputs: number;
   queuePosition?: number;
+  queueLane?: 'warm';
   detachedBackgroundTasks?: number;
 }
 export interface ExecutionCapacityCompletedTurn {
@@ -110,6 +111,8 @@ export interface ExecutionCapacityRecord {
   spawnAttempted?: boolean;
   reservedAt?: number;
   lastProgressAt?: number;
+  lastDeliveredAt?: number;
+  warmContinuation?: boolean;
   backgroundTasks?: number;
   detachedBackgroundTasks?: number;
   lastCompletedTurn?: ExecutionCapacityCompletedTurn;
@@ -157,6 +160,7 @@ const projection = (record: ExecutionCapacityRecord): ExecutionCapacityProjectio
   phase: record.phase, initiator: record.initiator, token: record.token,
   queuedAt: record.queuedAt, reason: record.reason, pendingInputs: record.pending.length,
   queuePosition: record.queueNotice?.position,
+  ...(record.phase === 'waiting_for_capacity' && record.warmContinuation ? { queueLane: 'warm' as const } : {}),
   ...(record.detachedBackgroundTasks ? { detachedBackgroundTasks: record.detachedBackgroundTasks } : {}),
 });
 function publish(rows: Map<string, Session>, record: ExecutionCapacityRecord): void {
@@ -182,6 +186,8 @@ function reserve(state: ExecutionCapacityState, record: ExecutionCapacityRecord,
   record.backgroundTasks = undefined;
   record.detachedBackgroundTasks = undefined;
   record.lastCompletedTurn = undefined;
+  record.lastDeliveredAt = undefined;
+  record.warmContinuation = undefined;
   record.sawWorking = false;
   record.spawnAttempted = false;
   record.workerGeneration = undefined;
@@ -402,6 +408,15 @@ export function admitExecutionCapacity(args: {
     if (record.phase !== 'waiting_for_capacity'
       && Object.values(state.records).filter(other => other.phase === 'waiting_for_capacity').length >= args.policy.maxQueuedSessions) return { kind: 'rejected', reason: 'capacity_queue_full' };
     if (record.phase !== 'waiting_for_capacity') {
+      const elapsedSinceDelivery = record.lastDeliveredAt !== undefined
+        ? args.request.admittedAt - record.lastDeliveredAt
+        : undefined;
+      const isWarm = args.policy.queueStrategy === 'continuous_delivery'
+        && !v3
+        && elapsedSinceDelivery !== undefined
+        && elapsedSinceDelivery >= -5_000
+        && elapsedSinceDelivery <= args.policy.warmContinuationWindowMs;
+      record.warmContinuation = isWarm ? true : undefined;
       record.order = state.nextOrder++;
       record.retryNotBefore = undefined;
       record.queuedAt = args.request.admittedAt;
@@ -409,8 +424,10 @@ export function admitExecutionCapacity(args: {
         (record.priorQueueNotices ??= []).push(record.queueNotice);
         trimExecutionCapacityPriorNotices(record);
       }
-      record.queueNotice = { requestId: input.id, position: 1 + Object.values(state.records).filter(other =>
-        other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0).length,
+      const aheadCount = Object.values(state.records).filter(other =>
+        other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0
+        && (!isWarm || other.warmContinuation === true)).length;
+      record.queueNotice = { requestId: input.id, position: 1 + aheadCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }
     if (previous) record.history = record.history.filter(candidate => candidate !== previous);
@@ -445,6 +462,7 @@ export function dequeueExecutionCapacity(args: {
           outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
           terminalReason: reason, terminalAt: args.now, terminalPreDispatch: true })));
         record.pending = [];
+        record.warmContinuation = undefined;
         record.phase = reason === 'session_closed' ? 'cancelled' : 'rejected';
         record.reason = reason;
         publish(rows, record);
@@ -475,22 +493,43 @@ export function dequeueExecutionCapacity(args: {
     }
     const waiters = Object.values(state.records).filter(record => record.phase === 'waiting_for_capacity'
       && record.pending.length && (record.retryNotBefore ?? 0) <= args.now).sort((a, b) => a.order - b.order);
+    if (!waiters.length) return undefined;
+    if (args.policy.queueStrategy === 'fifo') {
+      for (const record of waiters) {
+        if (!args.registered(record.sessionId)) continue;
+        if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
+        const request = record.pending.shift()!;
+        const result = reserve(state, record, request, args.bootId);
+        publish(rows, record);
+        if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+      }
+      return undefined;
+    }
     const creators = state.initiators ??= [...new Set(Object.values(state.records).sort((a, b) => a.order - b.order).map(record => record.initiator))];
     for (const record of waiters) if (!creators.includes(record.initiator)) creators.push(record.initiator);
     // Keep the cursor in the complete creator ring even when its queue is empty:
     // deleting it here would repeatedly restart at the oldest creator and starve others.
     const cursorIndex = creators.indexOf(state.cursor ?? '');
     const roundRobin = cursorIndex < 0 ? creators : [...creators.slice(cursorIndex + 1), ...creators.slice(0, cursorIndex + 1)];
-    for (const initiator of roundRobin) {
-      const record = waiters.find(candidate => candidate.initiator === initiator);
-      if (!record || !args.registered(record.sessionId)) continue;
-      if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
-      const request = record.pending.shift()!;
-      const result = reserve(state, record, request, args.bootId);
-      publish(rows, record);
-      if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+    const pickRoundRobin = (pool: ExecutionCapacityRecord[]) => {
+      if (!pool.length) return undefined;
+      for (const initiator of roundRobin) {
+        const record = pool.find(candidate => candidate.initiator === initiator);
+        if (!record || !args.registered(record.sessionId)) continue;
+        if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
+        const request = record.pending.shift()!;
+        const result = reserve(state, record, request, args.bootId);
+        publish(rows, record);
+        if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+      }
+      return undefined;
+    };
+    if (args.policy.queueStrategy === 'continuous_delivery') {
+      const selectedWarm = pickRoundRobin(waiters.filter(record => record.warmContinuation === true));
+      if (selectedWarm) return selectedWarm;
+      return pickRoundRobin(waiters.filter(record => record.warmContinuation !== true));
     }
-    return undefined;
+    return pickRoundRobin(waiters);
   });
 }
 export function markExecutionCapacityDispatch(botId: string, sessionId: string, token: string, requestId: string, generation?: number, worker?: { pid?: number; procStart?: string; ownerEpoch?: string }): void {
@@ -590,6 +629,7 @@ export function failExecutionCapacityStart(botId: string, sessionId: string, tok
         : { ...input, outcome: 'not_started' as const }));
       record.inFlight = [];
       record.token = undefined;
+      record.warmContinuation = undefined;
       record.phase = record.pending.length ? 'waiting_for_capacity' : 'rejected';
       if (record.pending.length) {
         record.order = state.nextOrder++;
@@ -673,6 +713,7 @@ export function settleExecutionCapacityTurnWithOutcome(
         ? 'foreground_delivered_background_detached'
         : 'foreground_delivered';
       const released = releaseForegroundSlot(record, reason, { preserveBackground: true });
+      if (released) record.lastDeliveredAt = now;
       publish(rows, record);
       return { settled: completed.length > 0, released };
     }
@@ -728,6 +769,7 @@ export function observeExecutionCapacityFinalDelivery(args: {
       ? 'foreground_delivered_background_detached'
       : 'foreground_delivered';
     const released = releaseForegroundSlot(record, reason, { preserveBackground: true });
+    if (released) record.lastDeliveredAt = now;
     publish(rows, record);
     return released;
   });
@@ -778,6 +820,8 @@ export function reconcileExecutionCapacityWorkerExit(args: {
       || !capacityEpochMatches(record, args.ownerEpoch)) return false;
     const hasUncertain = record.inFlight.some(input => input.state === 'attempted' || input.state === 'submitted');
     if (hasUncertain) {
+      record.lastDeliveredAt = undefined;
+      record.warmContinuation = undefined;
       releaseForegroundSlot(record, args.reason ?? 'worker_exited_outcome_unknown', { phase: 'reconciliation_required' });
       publish(rows, record);
       return true;
@@ -785,6 +829,8 @@ export function reconcileExecutionCapacityWorkerExit(args: {
     if (record.inFlight.length > 0) {
       appendExecutionCapacityHistory(record, record.inFlight.map(input => ({ ...input, outcome: 'not_started' as const })));
       record.inFlight = [];
+      record.lastDeliveredAt = undefined;
+      record.warmContinuation = undefined;
       const nextPhase: ExecutionCapacityPhase = record.pending.length ? 'waiting_for_capacity' : 'rejected';
       releaseForegroundSlot(record, args.reason ?? 'worker_exited_before_input', { phase: nextPhase });
       if (record.pending.length) {
@@ -963,6 +1009,7 @@ export function reconcileExecutionCapacityStaleSlots(args: {
             ? 'foreground_delivered_background_detached'
             : 'foreground_delivered';
           releaseForegroundSlot(record, reason, { preserveBackground: true });
+          record.lastDeliveredAt = now;
           publish(rows, record);
           released.push({ sessionId: record.sessionId, reason });
           continue;
@@ -976,6 +1023,9 @@ export function reconcileExecutionCapacityStaleSlots(args: {
           if (now - terminalAt >= policy.postTerminalIdleGraceMs) {
             record.backgroundTasks = 0;
             releaseForegroundSlot(record, 'post_terminal_idle_reconciled', { phase: 'idle' });
+            if (!record.lastCompletedTurn || record.lastCompletedTurn.status === 'completed') {
+              record.lastDeliveredAt = now;
+            }
             publish(rows, record);
             released.push({ sessionId: record.sessionId, reason: 'post_terminal_idle_reconciled' });
             continue;
@@ -1071,6 +1121,9 @@ export function observeExecutionCapacityScreen(botId: string, sessionId: string,
     // Empty restore/wake starts have no main input to submit. Their first real
     // idle frame ends startup, but a nonempty prepared opening remains held.
     const released = status === 'idle' && !options.inputsPending && releaseIfSettled(record);
+    if (released && (record.lastCompletedTurn?.status === 'completed' || (!record.lastCompletedTurn && record.sawWorking))) {
+      record.lastDeliveredAt = Date.now();
+    }
     publish(rows, record);
     return released;
   }, status === 'working' || status === 'analyzing' ? {
@@ -1093,6 +1146,7 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
     appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
       terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now(), terminalPreDispatch: true })));
     record.pending = [];
+    record.warmContinuation = undefined;
     record.phase = 'cancelled';
     record.retryNotBefore = undefined;
     record.reason = 'capacity_wait_cancelled';
@@ -1261,6 +1315,8 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     if (disposition === 'suspend' && sessionStatus === 'active') {
       record.token = undefined;
       record.backgroundTasks = 0;
+      record.lastDeliveredAt = undefined;
+      record.warmContinuation = undefined;
       const unresolved = record.inFlight.length > 0 || record.pending.length > 0;
       record.phase = unresolved ? 'reconciliation_required' : 'idle';
       record.reason = unresolved ? 'suspended_input_outcome_unknown' : undefined;
@@ -1280,6 +1336,8 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     record.inFlight = [];
     record.pending = [];
     record.token = undefined;
+    record.lastDeliveredAt = undefined;
+    record.warmContinuation = undefined;
     record.phase = 'cancelled';
     record.reason = 'execution_teardown_confirmed';
     publish(rows, record);
@@ -1360,6 +1418,10 @@ export function queryExecutionCapacity(botId: string, now = Date.now()) {
       token: record.token, initiator: record.initiator,
       creator: record.creatorBirth ?? { kind: 'unattributed' as const, receiverBot: botId, reason: 'legacy_birth_missing' },
       phase: record.phase, queuePosition: record.queueNotice?.position, queuedAt: record.queuedAt,
+      queueLane: record.phase === 'waiting_for_capacity'
+        ? (record.warmContinuation ? 'warm' as const : 'standard' as const)
+        : undefined,
+      lastDeliveredAt: record.lastDeliveredAt,
       occupiedMs: record.token ? Math.max(0, now - (record.reservedAt ?? now)) : 0,
       lastProgressAt,
       silentMs: record.token && lastProgressAt !== undefined ? Math.max(0, now - lastProgressAt) : 0,
@@ -1391,11 +1453,17 @@ export function summarizeExecutionCapacity(botId: string, now = Date.now(), stal
   let postTerminalBackground = 0;
   let reconciliationHeld = 0;
   let waiting = 0;
+  let waitingWarm = 0;
+  let waitingStandard = 0;
   let detachedBackgroundSessions = 0;
   let detachedBackgroundTasksTotal = 0;
   let staleHeld = 0;
   for (const item of subjects) {
-    if (item.phase === 'waiting_for_capacity') waiting++;
+    if (item.phase === 'waiting_for_capacity') {
+      waiting++;
+      if (item.queueLane === 'warm') waitingWarm++;
+      else waitingStandard++;
+    }
     if ((item.detachedBackgroundTasks ?? 0) > 0 && !item.token) {
       detachedBackgroundSessions++;
       detachedBackgroundTasksTotal += item.detachedBackgroundTasks!;
@@ -1415,6 +1483,8 @@ export function summarizeExecutionCapacity(botId: string, now = Date.now(), stal
     postTerminalBackground,
     reconciliationHeld,
     waiting,
+    waitingWarm,
+    waitingStandard,
     detachedBackgroundSessions,
     detachedBackgroundTasksTotal,
     staleHeld,

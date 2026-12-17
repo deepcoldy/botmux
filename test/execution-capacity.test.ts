@@ -46,7 +46,11 @@ import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import {
   queryExecutionCapacity, summarizeExecutionCapacity, admitExecutionCapacity,
 } from '../src/services/execution-capacity.js';
-import { resolveExecutionConcurrencyPolicy, type ExecutionConcurrencyConfig } from '../src/core/execution-capacity-policy.js';
+import {
+  resolveExecutionConcurrencyPolicy,
+  normalizeExecutionConcurrencyConfig,
+  type ExecutionConcurrencyConfig,
+} from '../src/core/execution-capacity-policy.js';
 import * as sessionStore from '../src/services/session-store.js';
 
 const sessions = new Map<string, DaemonSession>();
@@ -163,7 +167,16 @@ describe('execution capacity redesign E2E', () => {
 
   function makeRedesignSession(label: string, creator = 'ou_creator_a', backendType: 'pty' | 'tmux' = 'pty'): DaemonSession {
     const id = ++seq;
-    const session = sessionStore.createSession(`oc_redesign_${id}`, `om_root_${id}`, label, 'group', 'thread');
+    const session = sessionStore.createSession(`oc_redesign_${id}`, `om_root_${id}`, label, 'group', 'thread', {
+      freezeCreator: true,
+      creatorFacts: {
+        receiverBot: APP,
+        kind: 'person',
+        stableId: creator,
+        source: 'im',
+        evidenceId: `om_root_${id}`,
+      },
+    });
     session.larkAppId = APP;
     session.creatorOpenId = creator;
     session.backendType = backendType;
@@ -202,6 +215,35 @@ describe('execution capacity redesign E2E', () => {
     child.emit('message', { type: 'native_input_consumed', turnId });
     await vi.advanceTimersByTimeAsync(0);
     return child;
+  }
+
+  async function emitDeliveredFinal(ds: DaemonSession, child: ChildProcess, turnId: string, bg = 0): Promise<void> {
+    const ledger = new TurnSendLedger(dataDir);
+    try {
+      await ledger.execute(
+        { larkAppId: APP, sessionId: ds.session.sessionId, turnId },
+        'final', `done-${turnId}`, async () => `om_final_${turnId}`,
+      );
+    } finally {
+      ledger.close();
+    }
+    child.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId,
+      status: 'completed',
+      backgroundTasks: bg,
+    });
+    if (bg === 0) {
+      child.emit('message', {
+        type: 'screen_update',
+        content: `idle-${turnId}`,
+        status: 'idle',
+        backgroundTasks: 0,
+      });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    drainExecutionCapacityQueue();
   }
 
   beforeEach(() => {
@@ -654,8 +696,8 @@ describe('execution capacity redesign E2E', () => {
       totalPerBot: 1,
       reservedStaleMs: 30_000,
     });
-    const stuck = makeRedesignSession('stuck-reserved', 'ou_t1');
-    const waiter = makeRedesignSession('waiter-t1', 'ou_t1');
+    const stuck = makeRedesignSession('stuck-reserved', 'ou_t1_stuck');
+    const waiter = makeRedesignSession('waiter-t1', 'ou_t1_waiter');
     const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 2, totalPerBot: 1, reservedStaleMs: 30_000 });
     const admission = admitExecutionCapacity({
       botId: APP,
@@ -672,5 +714,211 @@ describe('execution capacity redesign E2E', () => {
     drainExecutionCapacityQueue();
     expect(recordFor(stuck)?.reason).toBe('reserved_stale_timeout');
     expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaults queueStrategy to continuous_delivery with 20-minute warm window and rejects invalid values', () => {
+    const defaults = resolveExecutionConcurrencyPolicy({ enabled: true });
+    expect(defaults.queueStrategy).toBe('continuous_delivery');
+    expect(defaults.warmContinuationWindowMs).toBe(20 * 60_000);
+
+    const overridden = resolveExecutionConcurrencyPolicy(
+      { enabled: true, queueStrategy: 'fifo', warmContinuationWindowMs: 60_000 },
+      { queueStrategy: 'fair_round_robin', warmContinuationWindowMs: 'unlimited' },
+    );
+    expect(overridden.queueStrategy).toBe('fair_round_robin');
+    expect(overridden.warmContinuationWindowMs).toBe(Infinity);
+
+    const zeroWindow = resolveExecutionConcurrencyPolicy({ enabled: true, warmContinuationWindowMs: 0 });
+    expect(zeroWindow.warmContinuationWindowMs).toBe(0);
+
+    expect(() => normalizeExecutionConcurrencyConfig({ queueStrategy: 'unknown_mode' }))
+      .toThrow('invalid executionConcurrency.queueStrategy');
+  });
+
+  it('continuous_delivery (default) prioritizes same-session warm follow-ups ahead of queued new sessions while binding strictly to sessionId and respecting concurrency caps', async () => {
+    configureBot({
+      enabled: true,
+      defaultPerInitiator: 2,
+      totalPerBot: 1,
+      releaseOnDeliveredFinal: true,
+    });
+
+    const sessionA = makeRedesignSession('warm-a', 'ou_alice');
+    const sessionB = makeRedesignSession('cold-b', 'ou_bob');
+    const sessionC = makeRedesignSession('cold-c', 'ou_carol');
+    const sessionANew = makeRedesignSession('cold-a-new', 'ou_alice');
+
+    // Round 1: sessionA executes and delivers final cleanly.
+    expect(forkWorker(sessionA, 'a-turn-1', { resume: false, turnId: 'om_a_1' })).toBe(true);
+    const workerA = await bootWorker(sessionA, 'om_a_1', 0);
+
+    // Meanwhile cold sessions B and C queue up behind A.
+    expect(forkWorker(sessionB, 'b-turn-1', { resume: false, turnId: 'om_b_1' })).toBe(true);
+    expect(forkWorker(sessionC, 'c-turn-1', { resume: false, turnId: 'om_c_1' })).toBe(true);
+    expect(recordFor(sessionB)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(sessionC)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(sessionB)?.warmContinuation).toBeUndefined();
+
+    // A finishes turn 1 -> B takes the single slot.
+    await emitDeliveredFinal(sessionA, workerA, 'om_a_1', 0);
+    expect(recordFor(sessionA)?.lastDeliveredAt).toBeDefined();
+    expect(recordFor(sessionB)?.token).toBeDefined();
+    const workerB = await bootWorker(sessionB, 'om_b_1', 0);
+
+    // 30s later: Alice sends a brand-new session (sessionANew) AND a follow-up on sessionA.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(forkWorker(sessionANew, 'a-new-1', { resume: false, turnId: 'om_anew_1' })).toBe(true);
+    sessionA.workerReady = true;
+    expect(sendWorkerInput(sessionA, 'a-turn-2', 'om_a_2')).toBe(true);
+
+    // Strict sessionId binding: sessionA enters L0 warm lane (position 1); sessionANew stays in L1 standard lane.
+    expect(recordFor(sessionA)?.warmContinuation).toBe(true);
+    expect(recordFor(sessionA)?.queueNotice?.position).toBe(1);
+    expect(sessionA.session.executionCapacity?.queueLane).toBe('warm');
+    expect(recordFor(sessionANew)?.warmContinuation).toBeUndefined();
+    expect(sessionANew.session.executionCapacity?.queueLane).toBeUndefined();
+
+    const summary = summarizeExecutionCapacity(APP);
+    expect(summary.heldTotal).toBe(1);
+    expect(summary.waiting).toBe(3);
+    expect(summary.waitingWarm).toBe(1);
+    expect(summary.waitingStandard).toBe(2);
+
+    // When B finishes, sessionA (L0) MUST run ahead of older cold waiters C and sessionANew.
+    await emitDeliveredFinal(sessionB, workerB, 'om_b_1', 0);
+    expect(recordFor(sessionA)?.token).toBeDefined();
+    expect(recordFor(sessionC)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(sessionANew)?.phase).toBe('waiting_for_capacity');
+    // Strict totalPerBot=1 cap never violated.
+    expect(summarizeExecutionCapacity(APP).heldTotal).toBe(1);
+
+    // Consecutive rounds without streak cap: A finishes turn 2, C takes the slot, A sends turn 3 within 20 min -> still L0 ahead of sessionANew.
+    workerA.emit('message', { type: 'native_input_consumed', turnId: 'om_a_2' });
+    await emitDeliveredFinal(sessionA, workerA, 'om_a_2', 0);
+    const workerC = await bootWorker(sessionC, 'om_c_1', 0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    sessionA.workerReady = true;
+    expect(sendWorkerInput(sessionA, 'a-turn-3', 'om_a_3')).toBe(true);
+    expect(recordFor(sessionA)?.warmContinuation).toBe(true);
+
+    await emitDeliveredFinal(sessionC, workerC, 'om_c_1', 0);
+    expect(recordFor(sessionA)?.token).toBeDefined();
+    expect(recordFor(sessionANew)?.phase).toBe('waiting_for_capacity');
+
+    // Finish turn 3 -> sessionANew now drains; then wait past 20-min window (21 min) -> A falls back to L1!
+    workerA.emit('message', { type: 'native_input_consumed', turnId: 'om_a_3' });
+    await emitDeliveredFinal(sessionA, workerA, 'om_a_3', 0);
+    const workerANew = await bootWorker(sessionANew, 'om_anew_1', 0);
+    const sessionD = makeRedesignSession('cold-d', 'ou_dave');
+    expect(forkWorker(sessionD, 'd-turn-1', { resume: false, turnId: 'om_d_1' })).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(21 * 60_000);
+    sessionA.workerReady = true;
+    expect(sendWorkerInput(sessionA, 'a-turn-4-cold', 'om_a_4')).toBe(true);
+    expect(recordFor(sessionA)?.warmContinuation).toBeUndefined();
+    expect(sessionA.session.executionCapacity?.queueLane).toBeUndefined();
+
+    // Since A missed the 20-min window, Dave's queued sessionD runs before A.
+    await emitDeliveredFinal(sessionANew, workerANew, 'om_anew_1', 0);
+    expect(recordFor(sessionD)?.token).toBeDefined();
+    expect(recordFor(sessionA)?.phase).toBe('waiting_for_capacity');
+  });
+
+  it('continuous_delivery does not grant warm lane after failed turn and never head-of-line blocks other initiators at perInitiator cap', async () => {
+    configureBot({
+      enabled: true,
+      defaultPerInitiator: 1,
+      totalPerBot: 2,
+      releaseOnDeliveredFinal: true,
+    });
+
+    const a1 = makeRedesignSession('a-fail', 'ou_alice');
+    const a2 = makeRedesignSession('a-hold', 'ou_alice');
+    const b1 = makeRedesignSession('b-hold', 'ou_bob');
+    const c1 = makeRedesignSession('c-wait', 'ou_carol');
+
+    // a1 fails its turn -> must NOT stamp lastDeliveredAt.
+    expect(forkWorker(a1, 'a1-fail', { resume: false, turnId: 'om_a1_fail' })).toBe(true);
+    const workerA1 = await bootWorker(a1, 'om_a1_fail', 0);
+    workerA1.emit('message', { type: 'turn_terminal', sessionId: a1.session.sessionId, turnId: 'om_a1_fail', status: 'failed', backgroundTasks: 0 });
+    workerA1.emit('message', { type: 'screen_update', content: 'idle-fail', status: 'idle', backgroundTasks: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recordFor(a1)?.token).toBeUndefined();
+    expect(recordFor(a1)?.lastDeliveredAt).toBeUndefined();
+
+    // Occupy both slots (a2 for Alice, b1 for Bob); queue c1 (Carol), then follow-up on failed a1.
+    expect(forkWorker(a2, 'a2-run', { resume: false, turnId: 'om_a2' })).toBe(true);
+    await bootWorker(a2, 'om_a2', 0);
+    expect(forkWorker(b1, 'b1-run', { resume: false, turnId: 'om_b1' })).toBe(true);
+    const workerB1 = await bootWorker(b1, 'om_b1', 0);
+    expect(forkWorker(c1, 'c1-run', { resume: false, turnId: 'om_c1' })).toBe(true);
+    a1.workerReady = true;
+    expect(sendWorkerInput(a1, 'a1-retry', 'om_a1_retry')).toBe(true);
+    expect(recordFor(a1)?.warmContinuation).toBeUndefined();
+
+    // When Bob finishes, Alice is STILL at perInitiator=1 (a2 running), so Carol (c1) takes the free slot.
+    await emitDeliveredFinal(b1, workerB1, 'om_b1', 0);
+    expect(recordFor(c1)?.token).toBeDefined();
+    expect(recordFor(a1)?.phase).toBe('waiting_for_capacity');
+  });
+
+  it('fair_round_robin ignores warm continuation and rotates strictly by initiator', async () => {
+    configureBot({
+      enabled: true,
+      defaultPerInitiator: 2,
+      totalPerBot: 1,
+      releaseOnDeliveredFinal: true,
+      queueStrategy: 'fair_round_robin',
+    });
+
+    const sessionA = makeRedesignSession('rr-a', 'ou_alice');
+    const sessionB = makeRedesignSession('rr-b', 'ou_bob');
+    const sessionC = makeRedesignSession('rr-c', 'ou_carol');
+
+    expect(forkWorker(sessionA, 'a-1', { resume: false, turnId: 'om_rr_a1' })).toBe(true);
+    const workerA = await bootWorker(sessionA, 'om_rr_a1', 0);
+    expect(forkWorker(sessionB, 'b-1', { resume: false, turnId: 'om_rr_b1' })).toBe(true);
+    expect(forkWorker(sessionC, 'c-1', { resume: false, turnId: 'om_rr_c1' })).toBe(true);
+
+    // A completes -> B takes the slot.
+    await emitDeliveredFinal(sessionA, workerA, 'om_rr_a1', 0);
+    const workerB = await bootWorker(sessionB, 'om_rr_b1', 0);
+
+    // A replies 10s later: under fair_round_robin it is NOT warm, and cursor is at Bob -> Carol runs before Alice!
+    await vi.advanceTimersByTimeAsync(10_000);
+    sessionA.workerReady = true;
+    expect(sendWorkerInput(sessionA, 'a-2', 'om_rr_a2')).toBe(true);
+    expect(recordFor(sessionA)?.warmContinuation).toBeUndefined();
+    expect(new Set([recordFor(sessionA)?.initiator, recordFor(sessionB)?.initiator, recordFor(sessionC)?.initiator]).size).toBe(3);
+
+    await emitDeliveredFinal(sessionB, workerB, 'om_rr_b1', 0);
+    expect(recordFor(sessionC)?.token).toBeDefined();
+    expect(recordFor(sessionA)?.phase).toBe('waiting_for_capacity');
+  });
+
+  it('fifo dispatches strictly in global arrival order while enforcing perInitiator caps', async () => {
+    configureBot({
+      enabled: true,
+      defaultPerInitiator: 2,
+      totalPerBot: 1,
+      releaseOnDeliveredFinal: true,
+      queueStrategy: 'fifo',
+    });
+
+    const a1 = makeRedesignSession('fifo-a1', 'ou_alice');
+    const a2 = makeRedesignSession('fifo-a2', 'ou_alice');
+    const b1 = makeRedesignSession('fifo-b1', 'ou_bob');
+
+    // Arrival order: a1 (dispatched), a2 (queued #1), b1 (queued #2).
+    expect(forkWorker(a1, 'a1', { resume: false, turnId: 'om_fifo_a1' })).toBe(true);
+    const workerA1 = await bootWorker(a1, 'om_fifo_a1', 0);
+    expect(forkWorker(a2, 'a2', { resume: false, turnId: 'om_fifo_a2' })).toBe(true);
+    expect(forkWorker(b1, 'b1', { resume: false, turnId: 'om_fifo_b1' })).toBe(true);
+    expect(recordFor(a2)?.initiator).not.toBe(recordFor(b1)?.initiator);
+
+    // Under FIFO (unlike fair_round_robin), a2 arrived before b1 -> a2 runs before b1!
+    await emitDeliveredFinal(a1, workerA1, 'om_fifo_a1', 0);
+    expect(recordFor(a2)?.token).toBeDefined();
+    expect(recordFor(b1)?.phase).toBe('waiting_for_capacity');
   });
 });
