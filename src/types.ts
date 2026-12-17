@@ -2815,6 +2815,8 @@ type DaemonToWorkerBase =
   /** A version-gated launch notice was visibly delivered, accepted by the
    * outbox, or superseded by a newer report; the worker may stop reporting it. */
   | { type: 'cli_launch_notice_ack'; key: string }
+  /** Durable shared-thread cleanup succeeded; the worker may drop its snapshot. */
+  | { type: 'shared_thread_attached_ack'; threadId: string; cliGeneration?: number }
   | { type: 'scheduled_input_admitted'; requestId: string; decision: import('./core/scheduled-input-admission.js').ScheduledInputAdmission }
   | { type: 'deployment_continuation_cancelled'; requestId: string; ok: boolean }
   | { type: 'codex_cli_effort'; requestId: string; effort: string; deadline: number }
@@ -3587,6 +3589,9 @@ export type WorkerToDaemonBase =
       rpcGeneration: string;
       eligible: boolean;
     }
+  /** Shared-thread confirmation after a deduped prompt-ready re-entry. Retried
+   *  until the daemon ACKs durable cleanup; never replays ready/turn settlement. */
+  | { type: 'shared_thread_attached'; threadId: string; cliGeneration?: number }
   | {
       type: 'prompt_ready';
       sharedThreadAttached?: string;

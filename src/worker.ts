@@ -5458,6 +5458,9 @@ function ensureZellijAttachConfig(): string {
 
 let sessionId = '';
 let lastInitConfig: Extract<DaemonToWorker, { type: 'init' }> | null = null;
+/** Confirmed shared-thread attach whose durable cleanup has not been ACKed.
+ *  Keep the launch snapshot until that ACK so later ready edges can retry. */
+let sharedThreadAttachConfirmationPending: { threadId: string; cliGeneration: number } | undefined;
 let traexAutoModelController: TraexAutoModelController | null = null;
 let traexAutoModelSwitching = false;
 let traexAutoModelTurnReplayForbidden = false;
@@ -39272,6 +39275,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   // clear it (releaseFirstPromptTimeout) before their markPromptReady call, so
   // this also separates a genuine first prompt from an unconfirmed forced ready.
   const wasAwaitingFirstPrompt = awaitingFirstPrompt;
+  const confirmedPrompt = wasAwaitingFirstPrompt || source !== undefined || opts?.promptEvidenceConfirmed === true;
+  if (confirmedPrompt && lastInitConfig?.sharedThreadDefaults && lastInitConfig.cliSessionId) {
+    const pending = sharedThreadAttachConfirmationPending;
+    if (pending?.threadId !== lastInitConfig.cliSessionId || pending.cliGeneration !== cliSpawnGeneration) {
+      sharedThreadAttachConfirmationPending = {
+        threadId: lastInitConfig.cliSessionId,
+        cliGeneration: cliSpawnGeneration,
+      };
+    }
+  }
+  const pendingSharedThreadAttach = sharedThreadAttachConfirmationPending;
+  const sharedThreadAttached = lastInitConfig?.sharedThreadDefaults && pendingSharedThreadAttach
+    && pendingSharedThreadAttach.threadId === lastInitConfig.cliSessionId
+    && pendingSharedThreadAttach.cliGeneration === cliSpawnGeneration
+    ? pendingSharedThreadAttach.threadId : undefined;
   if (workerSessionEventScope && !hasCurrentSessionRuntime()) {
     warnPromptReadySkipped('turn-authority-missing');
     return;
@@ -39356,6 +39374,13 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
     // ready latched is the first real prompt confirmation for this generation;
     // retire the carry then (the generation gate makes it one-shot).
     if (source !== undefined) retireStartedCarryForConfirmedPrompt(true);
+    // A source-less timeout/busy-probe ready may already have latched the
+    // dedup flag without confirming this shared-thread attach. Once confirmed,
+    // keep retrying on later ready re-entries until the daemon ACKs the durable
+    // cleanup. Never replay a second full prompt_ready and its turn settlement.
+    if (sharedThreadAttached) {
+      send({ type: 'shared_thread_attached', threadId: sharedThreadAttached, cliGeneration: cliSpawnGeneration });
+    }
     return;  // guard against duplicate calls
   }
   stopStructuredStartGraceRecheck();
@@ -39704,11 +39729,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   // normal authoritative first-ready even when the call is source-less
   // (transcript-final external / Herdr idle); timeout/gate forced paths cleared
   // it before calling, so they stay unconfirmed unless evidence/opts says so.
-  const confirmedPrompt = wasAwaitingFirstPrompt || source !== undefined || opts?.promptEvidenceConfirmed === true;
   retireStartedCarryForConfirmedPrompt(confirmedPrompt);
-  const sharedThreadAttached = confirmedPrompt && lastInitConfig?.sharedThreadDefaults
-    ? lastInitConfig.cliSessionId : undefined;
-  if (sharedThreadAttached && lastInitConfig) delete lastInitConfig.sharedThreadDefaults;
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
@@ -63502,6 +63523,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       }
       setWorkerSessionTempRoot(msg.sessionTmpRoot);
+      sharedThreadAttachConfirmationPending = undefined;
       lastInitConfig = msg;
       resetFollowUpReplyStateForInit();
       resetFoldBackgroundUpdatesStateForInit();
@@ -65225,6 +65247,16 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         }
       } catch {
         send({ type: 'qoder_mode_result', requestId: msg.requestId, status: 'error' });
+      }
+      break;
+    }
+
+    case 'shared_thread_attached_ack': {
+      const pending = sharedThreadAttachConfirmationPending;
+      if (pending && pending.threadId === msg.threadId && pending.cliGeneration === msg.cliGeneration
+        && lastInitConfig?.cliSessionId === msg.threadId) {
+        delete lastInitConfig.sharedThreadDefaults;
+        sharedThreadAttachConfirmationPending = undefined;
       }
       break;
     }

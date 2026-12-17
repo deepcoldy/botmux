@@ -35453,29 +35453,45 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'shared_thread_attached':
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
         const opening = ds.session.sharedThreadOpening;
-        if (msg.sharedThreadAttached && opening?.pendingDefaults
-          && opening.threadId === msg.sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
+        const sharedThreadAttached = msg.type === 'shared_thread_attached' ? msg.threadId : msg.sharedThreadAttached;
+        if (sharedThreadAttached && opening
+          && opening.threadId === sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
           const id = ds.session.sessionId;
-          // The clear is best-effort bookkeeping, not the readiness commit. It
-          // runs before ds.cliReady is set below; a store failure (busy timeout,
-          // unavailable store, invariant throw) must not abort this ready edge or
-          // skip turn settlement. On failure the transaction rolls back and the
-          // snapshot stays: the next re-fork re-applies it and a later confirmed
-          // marker clears it, which is the safe fail-closed direction.
-          try {
-            sessionStore.mutateOwnedSessionsAtomically([id], rows => {
-              const current = rows.get(id)?.sharedThreadOpening;
-              if (current && current.threadId === msg.sharedThreadAttached) delete current.pendingDefaults;
-            }, { sharedThreadOpeningWrite: true });
-            delete opening.pendingDefaults;
-            if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
-          } catch (clearError) {
-            logger.warn(`[${t}] shared-thread defaults cleanup failed; keeping snapshot for retry: ${clearError instanceof Error ? clearError.message : String(clearError)}`);
+          let cleanupConfirmed = !opening.pendingDefaults && !ds.initConfig?.sharedThreadDefaults;
+          if (!cleanupConfirmed) {
+            // The clear is best-effort bookkeeping, not the readiness commit. It
+            // runs before ds.cliReady is set below; a store failure (busy timeout,
+            // unavailable store, invariant throw) must not abort this ready edge or
+            // skip turn settlement. On failure the transaction rolls back and no
+            // ACK is sent: the worker keeps its snapshot and retries on ready.
+            try {
+              sessionStore.mutateOwnedSessionsAtomically([id], rows => {
+                const current = rows.get(id)?.sharedThreadOpening;
+                if (current && current.threadId === sharedThreadAttached) delete current.pendingDefaults;
+              }, { sharedThreadOpeningWrite: true });
+              delete opening.pendingDefaults;
+              if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
+              cleanupConfirmed = true;
+            } catch (clearError) {
+              logger.warn(`[${t}] shared-thread defaults cleanup failed; keeping snapshot for retry: ${clearError instanceof Error ? clearError.message : String(clearError)}`);
+            }
+          }
+          if (cleanupConfirmed) {
+            try {
+              // Duplicate confirmations still need an ACK: the previous ACK may
+              // have been lost after the durable cleanup had already committed.
+              worker.send({ type: 'shared_thread_attached_ack', threadId: sharedThreadAttached,
+                cliGeneration: msg.cliGeneration });
+            } catch (error) {
+              logger.warn(`[${t}] Failed to ACK shared-thread defaults cleanup: ${error instanceof Error ? error.message : String(error)}`);
+            }
           }
         }
+        if (msg.type === 'shared_thread_attached') break;
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }

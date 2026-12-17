@@ -121,7 +121,15 @@ it.skipIf(!codexBin)('hands the persisted thread to the real remote worker and e
     worker = source.child;
     worker.stdout?.on('data', data => logs.push(String(data)));
     worker.stderr?.on('data', data => logs.push(String(data)));
-    worker.on('message', message => messages.push(message as WorkerToDaemon));
+    worker.on('message', message => {
+      messages.push(message as WorkerToDaemon);
+      const attached = message.type === 'prompt_ready' ? message.sharedThreadAttached
+        : message.type === 'shared_thread_attached' ? message.threadId : undefined;
+      if (attached && typeof message.cliGeneration === 'number') {
+        worker?.send({ type: 'shared_thread_attached_ack', threadId: attached,
+          cliGeneration: message.cliGeneration } satisfies DaemonToWorker);
+      }
+    });
     await source.loaded;
     worker.send({ type: 'init', sessionId: 'shared-worker-test', chatId: 'oc_test',
       rootMessageId: 'om_test', workingDir: home, cliId: 'codex', cliPathOverride: codexBin, backendType: 'pty',

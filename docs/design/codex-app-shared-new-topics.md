@@ -23,8 +23,13 @@ The resolved model and reasoning effort, including group defaults and per-turn
 overrides, are captured once for both thread creation and the first remote TUI
 resume. Omitting them on resume lets the TUI reset the thread to server defaults.
 The creation receipt keeps these values until the worker confirms a prompt for
-that thread. Launch failures can retry with the same values. Later restarts
-resume without reapplying them, preserving terminal model changes.
+that thread and the daemon persists their removal. If an unconfirmed forced-ready
+edge wins first, the first later evidence-bearing prompt re-entry sends a
+dedicated attach receipt without replaying readiness or turn settlement. Later
+ready re-entries retry until a matching-generation ACK; only that ACK discards
+the worker's snapshot, and duplicate receipts are ACKed idempotently. Launch
+failures can retry with the same values. Later restarts resume without
+reapplying them, preserving terminal model changes.
 Each configured field overrides the server default independently;
 unset fields inherit the server configuration. Different bots can therefore
 use different defaults on the same server. Forks and already-created threads

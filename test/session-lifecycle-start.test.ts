@@ -519,6 +519,37 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
   });
 
+  it('accepts a late shared-thread attach receipt without publishing another ready transition', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'late-attach-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    const worker = forkMock.mock.results.at(-1)!.value;
+
+    worker.emit('message', { type: 'prompt_ready' });
+    expect(ds.cliReady).toBe(true);
+    const readyGeneration = ds.cliReadyGeneration;
+    worker.emit('message', { type: 'shared_thread_attached', threadId: 'other-thread', cliGeneration: 7 });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    expect(ds.cliReadyGeneration).toBe(readyGeneration);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'shared_thread_attached_ack', threadId, cliGeneration: 7 });
+    // A duplicate confirmation is an ACK retry, not another readiness edge.
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+    expect(ds.cliReadyGeneration).toBe(readyGeneration);
+    expect(worker.send.mock.calls.filter(([message]) => message.type === 'shared_thread_attached_ack')).toHaveLength(2);
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+  });
+
   it('still commits the ready latch when the durable defaults cleanup throws', async () => {
     const ds = setup();
     const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
@@ -531,12 +562,22 @@ describe('new topics on the existing shared server', () => {
     vi.mocked(sessionStore.mutateOwnedSessionsAtomically).mockImplementationOnce(() => {
       throw new Error('shared-store busy');
     });
-    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId });
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId, cliGeneration: 7 });
     // A cleanup persistence failure must not abort the authoritative ready edge.
     await vi.waitFor(() => expect(ds.cliReady).toBe(true));
-    // The snapshot is retained for the next re-fork's fail-closed retry.
+    // No ACK: the worker retains its snapshot and can retry the durable cleanup.
     expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
     expect(ds.initConfig?.sharedThreadDefaults).toEqual(pendingDefaults);
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'shared_thread_attached_ack' }));
+
+    worker.emit('message', { type: 'shared_thread_attached', threadId, cliGeneration: 7 });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    expect(worker.send).toHaveBeenCalledWith({ type: 'shared_thread_attached_ack', threadId, cliGeneration: 7 });
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
   });
 
   it('does not attach pending defaults when the opening and bound thread ids differ', () => {
