@@ -196,7 +196,7 @@ export async function fixture(enabled: boolean, loadData: false | 'busy' | 'orde
     catalogAfterStart?: string[] },
   restoreInterruptedStructuredTurn = false, restoreExhaustedOnLast = false, withContract = false,
   resumeRolloutDelayMs = 0, observation?: { runId: string; output: string; socket: string },
-  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' = 'normal') {
+  nativeStatus: 'normal' | 'legacy' | 'off' | 'delayed' | 'missing' | 'early' = 'normal') {
   const scope = sharedScope;
   const root = mkdtempSync(join(tmpdir(), 'botmux-auto-model-'));
   // Private tmux starts the user's shell in this empty HOME. Suppress zsh's
@@ -412,6 +412,18 @@ process.stdin.on('data', chunk => {
       if (${nativeStatus === 'delayed'}) setTimeout(() => {
         if (!completed) process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
       }, 3_500);
+      if (${nativeStatus === 'early'}) {
+        // Native completion is real but its user row cannot be linked to the
+        // pending Botmux mark. It arrives BEFORE the pre-start lease expires.
+        delayedFirstInput = undefined;
+        completed = true;
+        line({ type: 'user_message', message: 'unlinked native input', images: [], local_images: [], text_elements: [], turn_id: turnId });
+        line({ type: 'task_complete', turn_id: turnId, last_agent_message: 'done', duration_ms: 10 });
+        fs.writeFileSync(release, 'allow the successor to complete');
+        idle();
+        process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
+        return;
+      }
       idle();
       return;
     }
@@ -553,7 +565,7 @@ setInterval(() => {
   const options = {
     cwd: resolve('.'),
     env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
-      ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '1500' } : {}),
+      ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: nativeStatus === 'early' ? '4000' : '1500' } : {}),
       CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,
   };

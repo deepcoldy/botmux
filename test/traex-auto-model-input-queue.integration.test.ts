@@ -48,6 +48,24 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
   }, 65_000);
 
+  it('adopts positive native completion observed before attribution retirement', async () => {
+    const f = await fixture(true, false, false, undefined, false, undefined, false, 'delayed-first-rollout',
+      0, 0, false, false, undefined, undefined, undefined, false, false, false, 0, undefined, 'early');
+    f.sendInput('first request completes before retirement', 'om_first');
+    await f.wait(() => rows(f.submissions).length === 1, 'first input accepted by TraeX');
+    // Let the early unmatched native user+terminal and OSC done drain while the
+    // structured mark remains unstarted and its attribution lease stays valid.
+    await new Promise(resolve => setTimeout(resolve, 1_500));
+    f.sendInput('second request after early completion', 'om_second');
+    await f.wait(() => f.messages.some(message => message.type === 'turn_input_superseded'
+      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'), 'first attribution expired');
+    await f.wait(() => f.messages.some(message => message.type === 'turn_terminal'
+      && message.turnId === 'om_second' && message.status === 'completed'), 'successor uses the retained completion proof', 8_000);
+    expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
+      'first request completes before retirement', 'second request after early completion',
+    ]);
+  }, 65_000);
+
   it('buffers rapid fresh-start follow-ups until capacity switches to a working model', async () => {
     const f = await fixture(true, 'ordered', false, undefined, false, undefined, true, 'delayed-first-queue');
     f.child.send({ type: 'message', content: 'first request', turnId: 'om_first' } satisfies DaemonToWorker);

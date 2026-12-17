@@ -174,13 +174,41 @@ describe('idle auto-model input after a transient admission refusal', () => {
     scope.traexAutoModelController.markInputSubmitted('previous');
     scope.currentBotmuxTurnId = undefined;
     scope.retiredTurnIds.add('previous');
-    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
     scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
     scope.pendingMessages[0].noReplay = true;
     await h.flush();
     expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
     expect(scope.pendingMessages).toHaveLength(1);
     expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(true);
+  });
+
+  it('uses native completion observed before retirement without requiring another event', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.currentBotmuxTurnId = undefined;
+    scope.retiredTurnIds.add('previous');
+    scope.traexRetiredOwnerIdleGate.noteCompleted(scope.cliSpawnGeneration);
+    scope.traexRetiredOwnerIdleGate.retire('previous', scope.cliSpawnGeneration);
+    scope.pendingMessages[0].noReplay = true;
+
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
+  it('retains proof for a flush-entry probe but invalidates it for a concrete write cycle', () => {
+    const { scope } = idleAdmissionHarness();
+    const gate = scope.traexRetiredOwnerIdleGate;
+    gate.noteCompleted(scope.cliSpawnGeneration);
+    scope.beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
+    gate.retire('previous', scope.cliSpawnGeneration);
+    expect(gate.canRelease('previous', scope.cliSpawnGeneration)).toBe(true);
+
+    scope.beginCliWriteCycle();
+    expect(gate.canRelease('previous', scope.cliSpawnGeneration)).toBe(false);
   });
 
   it.each([undefined, 1])('releases the retired Auto owner after a manual command terminal (attempt %s)', async attempt => {
