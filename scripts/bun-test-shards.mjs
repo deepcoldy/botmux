@@ -293,6 +293,27 @@ const PROCESS_MUTATING_CALLS = new Set([
   'setUncaughtExceptionCaptureCallback', 'on', 'once', 'addListener',
   'prependListener', 'prependOnceListener',
 ]);
+// Production entry points that mutate the PROCESS-GLOBAL platform binding
+// store anchored at ~/.botmux/platform.json + the monotonic
+// platform-binding-revision tombstone (paths are computed from homedir() at
+// module load, so every co-batched file in the shared fenced HOME observes the
+// result). A writer's cleanup deliberately keeps the revision tombstone, which
+// makes platform-team-store treat ownerless legacy snapshots in unrelated
+// sibling tests as explicitly unbound (issue #5471: platform-multi-binding
+// + team-bot-directory failed only inside one 38-file Bun batch). These calls
+// are real filesystem mutations with no mock/spy syntax, so the generic
+// MUTATING_CALL_NAMES rule cannot see them; name them explicitly. As with the
+// other conservative rules, a same-named local method only costs a process
+// boundary — it can never launder a failure into a false green.
+const GLOBAL_BINDING_MUTATOR_NAMES = new Set([
+  'clearPlatformBinding',
+  'removePlatformBinding',
+  'unbindPlatformAtomic',
+  'writePlatformBinding',
+  'upsertPlatformBinding',
+  'setPrimaryPlatformBinding',
+  'setPlatformTeams',
+]);
 const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
 
 function unwrapExpression(node) {
@@ -362,6 +383,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
       const parts = path?.split('.') ?? [];
       const name = parts.at(-1);
       if (path && (MUTATING_CALL_NAMES.has(name)
+        || GLOBAL_BINDING_MUTATOR_NAMES.has(name)
         || path.endsWith('mock.module') || path === 'expect.extend'
         || (rootOf(path) === 'process' && PROCESS_MUTATING_CALLS.has(name)))) {
         calls.add(`${path}()`);

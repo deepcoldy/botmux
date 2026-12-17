@@ -25,6 +25,7 @@ import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
 import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { parseLarkTransportConfig } from '../im/lark/hosted/transport-config.js';
 
@@ -69,11 +70,18 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
         return { ok: false, message: `bots.json entry ${i} must be an object` };
       }
 
-      const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
-
       if (typeof entry.larkAppId !== 'string' || entry.larkAppId.trim().length === 0) {
         return { ok: false, message: `bots.json entry ${i} is missing larkAppId` };
       }
+      if (entry.disabled !== undefined && typeof entry.disabled !== 'boolean') {
+        return { ok: false, message: `bots.json entry ${i} has invalid disabled (must be a boolean)` };
+      }
+      // A disabled row is only a reserved slot now. It must not block the rest
+      // of the fleet because its old secret / CLI / transport config has since
+      // gone stale; the exact daemon loader refuses to launch it anyway.
+      if (isBotEntryDisabled(entry)) continue;
+
+      const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
 
       if (entry.mojo !== undefined) {
         const normalizedMojo = normalizeMojoConfig(entry.mojo);
