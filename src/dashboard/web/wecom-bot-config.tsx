@@ -18,6 +18,7 @@ export interface WecomBotConfiguration {
   model?: string;
   workingDirectory: string;
   requiresRestart: true;
+  progressMessageLimit?: number | null;
   sessionMode?: { p2pMode: 'chat'; regularGroupReplyMode: 'user' | 'chat'; regularGroupMentionMode: 'never' };
   commandTriggers?: Record<string, unknown> | null;
   botConfig?: Record<string, unknown>;
@@ -37,6 +38,7 @@ export type WecomBotConfigurationPatch = Partial<Pick<WecomBotConfiguration,
   | 'sessionMode'
   | 'commandTriggers'
   | 'botConfig'
+  | 'progressMessageLimit'
   | 'allowedUsers'
   | 'blockedUsers'
   | 'role'
@@ -95,9 +97,10 @@ export function useWecomBotConfiguration(id: string, onSaved?: () => void) {
         controlCsrfHeaders(),
       );
       const saved = response.ok
-        && response.body.savedRestartRequired
+        && typeof response.body.savedRestartRequired === 'boolean'
         && response.body.config
-        && typeof response.body.config.revision === 'string';
+        && typeof response.body.config.revision === 'string'
+        && (patch.progressMessageLimit === undefined || response.body.config.progressMessageLimit === patch.progressMessageLimit);
       if (!saved) throw new Error(t('botDefaults.wecom.configSaveFailed'));
       if (version === epoch.current && active.current) {
         current.current = response.body.config;

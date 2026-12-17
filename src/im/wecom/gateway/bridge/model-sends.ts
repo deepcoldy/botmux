@@ -22,6 +22,7 @@
  * inside the tick.
  */
 import { WecomDeliveryUncertainError } from '../../protocol/types.js';
+import { DEFAULT_PROGRESS_MESSAGE_LIMIT as WECOM_MODEL_SEND_SEPARATE_MAX } from '../../../../core/native-gateway-progress-limit.js';
 import { renderWecomFinal } from '../presentation.js';
 import { wecomGroupAnswerHead } from '../mention-relay.js';
 import { clipWecomStreamTail, splitWecomText, WECOM_PROACTIVE_MESSAGE_MAX_BYTES } from '../text-chunks.js';
@@ -32,7 +33,7 @@ import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
 
 /** Default budget for standalone progress and auxiliary messages in one turn. */
-export const WECOM_MODEL_SEND_SEPARATE_MAX = 20;
+export { WECOM_MODEL_SEND_SEPARATE_MAX };
 /** The least time between two of them. */
 export const WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS = 10_000;
 /** The least time between two card frames written for model progress. */

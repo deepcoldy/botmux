@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLock } from '../../../utils/file-lock.js';
 import { validateWecomCoreUrl } from './core-url.js';
+import { isProgressMessageLimit } from '../../../core/native-gateway-progress-limit.js';
 
 export interface WecomConfig {
   native?: WecomNativeCoreConfig & WecomNativePlatformConfig;
@@ -131,9 +132,7 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
   if (value.message !== undefined) {
     validateWecomMessageConfig(value.message);
   }
-  if (value.progressMessageLimit !== undefined
-    && (typeof value.progressMessageLimit !== 'number'
-      || !Number.isSafeInteger(value.progressMessageLimit) || value.progressMessageLimit < 1)) {
+  if (value.progressMessageLimit !== undefined && !isProgressMessageLimit(value.progressMessageLimit)) {
     throw new Error('progressMessageLimit 必须为正整数');
   }
   if (value.blockedUsers !== undefined

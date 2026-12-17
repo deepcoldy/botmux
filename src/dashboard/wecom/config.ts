@@ -81,6 +81,7 @@ export class WecomDashboardConfig {
       workingDirectory: core.workingDirectory,
       sessionMode: config.sessionMode ?? DEFAULT_WECOM_SESSION_MODE,
       botConfig: { ...core.botConfig, ...effectiveWecomMessageConfig(config.message) },
+      progressMessageLimit: config.progressMessageLimit ?? null,
       runtime: this.runtime(core),
       allowedUsers: config.allowedUsers,
       blockedUsers: config.blockedUsers ?? [],
@@ -242,10 +243,29 @@ export class WecomDashboardConfig {
     }
     if (Object.keys(body).some(key => ![
       'revision', 'displayName', 'cli', 'replaceCliSelection', 'backend', 'model', 'workingDirectory', 'botConfig',
-      'sessionMode', 'commandTriggers', 'allowedUsers', 'blockedUsers', 'role', 'native',
+      'sessionMode', 'commandTriggers', 'allowedUsers', 'blockedUsers', 'role', 'native', 'progressMessageLimit',
     ].includes(key))) {
       throw new Error('wecom_invalid_configuration');
     }
+    const commit = async (build: () => unknown, savedRestartRequired: boolean) => {
+      try {
+        const next = parseWecomConfig(build());
+        await commitWecomConfiguration({ file, previous: snapshot, config: next });
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('另一个向导')) {
+          throw new Error('wecom_configuration_changed');
+        }
+        throw new Error('wecom_invalid_configuration');
+      }
+      return { ok: true, savedRestartRequired, config: this.get(id) };
+    };
+    // A limit-only save is live. Avoid rewriting unrelated message and core defaults.
+    const limitOnly = body.progressMessageLimit !== undefined
+      && Object.keys(body).every(key => key === 'revision' || key === 'progressMessageLimit');
+    const connection = body.progressMessageLimit === undefined
+      ? config
+      : { ...config, progressMessageLimit: body.progressMessageLimit ?? undefined };
+    if (limitOnly) return commit(() => connection, false);
     // A quota above the bound an earlier version allowed may stay as it is (grants take the bound), never be set anew.
     const quota = (body.native as Record<string, unknown> | undefined)?.messageQuotaDefaultLimit;
     if (typeof quota === 'number' && quota > WECOM_MESSAGE_QUOTA_MAX && quota !== config.native?.messageQuotaDefaultLimit) {
@@ -345,13 +365,13 @@ export class WecomDashboardConfig {
     if (isTMatesSelection(cli, typeof profile.wrapperCli === 'string' ? profile.wrapperCli : undefined)) {
       throw new Error('wecom_invalid_configuration');
     }
-    try {
+    return commit(() => {
       const sessionMode = body.sessionMode !== undefined ? validateWecomSessionMode(body.sessionMode) : config.sessionMode;
       const sessionModeEpoch = JSON.stringify(sessionMode ?? DEFAULT_WECOM_SESSION_MODE) !== JSON.stringify(config.sessionMode ?? DEFAULT_WECOM_SESSION_MODE)
         ? randomUUID()
         : config.sessionModeEpoch;
-      const next = parseWecomConfig({
-        ...config,
+      return {
+        ...connection,
         ...(body.native !== undefined ? { native: body.native } : {}),
         sessionMode,
         sessionModeEpoch,
@@ -371,14 +391,7 @@ export class WecomDashboardConfig {
           workingDirectory,
           botConfig: validateCoreOnlyBotProfile(profile),
         },
-      });
-      await commitWecomConfiguration({ file, previous: snapshot, config: next });
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('另一个向导')) {
-        throw new Error('wecom_configuration_changed');
-      }
-      throw new Error('wecom_invalid_configuration');
-    }
-    return { ok: true, savedRestartRequired: true, config: this.get(id) };
+      };
+    }, true);
   }
 }

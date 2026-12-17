@@ -94,6 +94,7 @@ describe('the WeCom-only blocks of the card', () => {
       `security: ${t('botDefaults.wecom.core.canTalkDaemonCommands')} (in bd-section-slash-commands)`,
       `cards: ${t('botDefaults.wecom.core.cardsTitle')} (own tile)`,
       `advanced: ${t('botDefaults.wecom.core.advancedTitle')} (own tile)`,
+      `advanced: ${t('botDefaults.wecom.progressMessageLimit')} (in bd-section-prompt-injection)`,
     ]);
     // The shared card tile lists the WeCom card buttons and no stand-in ("代答") button, under no Feishu or raw label.
     const cardTile = textOf(root.find(node => node.type === 'section' && node.props.id === 'bd-section-card-behavior'));
