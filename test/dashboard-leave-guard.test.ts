@@ -321,4 +321,23 @@ describe('createHashChangeHandler same-route query sync', () => {
     expect(replaceState.mock.calls[0]?.[2]).toBe('#/bot-defaults?bot=B');
     release?.();
   });
+
+  it('guards a real navigation back to a hash equal to the stale routedHash after replaceState drift', () => {
+    // 回归（独立对抗复核 P1）：页面用 replaceState 把当前条目 A 归一化成 B（无 hashchange），
+    // routedHash 仍停在 A；随后真实浏览器导航回 A（oldURL=B）。守卫门不能只比 target 与陈旧
+    // routedHash（A===A 会跳过守卫直接 route() 销毁带未保存草稿的页面）。
+    release = setLeaveGuard(() => PROMPT);
+    confirmMock.mockResolvedValue(false);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route });
+    // Initial routedHash is ?bot=A (beforeEach). Page replaceState drifts the entry to B.
+    location.hash = '#/bot-defaults?bot=B';
+    replaceState(null, '', '#/bot-defaults?bot=B');
+    // Real Back to A: target equals the stale routedHash, but oldURL is B.
+    location.hash = '#/bot-defaults?bot=A';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=B' } as HashChangeEvent);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(route).not.toHaveBeenCalled();
+    expect(replaceState.mock.calls[0]?.[2]).toBe('#/bot-defaults?bot=B');
+    release?.();
+  });
 });

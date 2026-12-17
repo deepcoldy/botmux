@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   botDefaultsConfigHash,
   botDefaultsQuerySyncsInPlace,
+  botDefaultsQueryTransitionSyncable,
   canonicalTab,
   parseBotDefaultsHash,
   withBotDefaultsQuery,
@@ -66,5 +67,18 @@ describe('bot-defaults hash route helpers', () => {
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?tab=oncall&field=foo')).toBe(false);
     // Desktop one-shot open action is consumed by route(), so it also remounts.
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?open=bot-onboarding')).toBe(false);
+  });
+
+  it('requires both source and target clean for an in-place transition', () => {
+    // Target clean but source still carries an unconsumed section deep link: remount.
+    expect(botDefaultsQueryTransitionSyncable(
+      '#/bot-defaults?bot=cli_project&section=agent',
+      '#/bot-defaults?bot=local_assistant&tab=security',
+    )).toBe(false);
+    // Both clean (normal tab/bot navigation): in-place.
+    expect(botDefaultsQueryTransitionSyncable(
+      '#/bot-defaults?bot=A',
+      '#/bot-defaults?bot=A&tab=oncall',
+    )).toBe(true);
   });
 });

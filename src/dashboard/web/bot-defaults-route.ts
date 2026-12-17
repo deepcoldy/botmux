@@ -102,3 +102,14 @@ export function botDefaultsQuerySyncsInPlace(hash: string): boolean {
   const params = new URLSearchParams(hash.slice(queryIndex + 1));
   return !params.has('section') && !params.has('field') && !params.has('open');
 }
+
+/**
+ * 一次同路径 hashchange 是否可原地同步：来源与目标都必须是「干净」query。
+ *
+ * 来源条目仍带 section/field/open 时，说明上一条一次性深链尚未被页面消费，保留挂载页会
+ * 留下旧 deepLinkRef，可能在名单/配置数据到达后把旧落点重新应用到新分类上；此时即便目标
+ * 干净，也必须整页重挂以丢弃旧深链。
+ */
+export function botDefaultsQueryTransitionSyncable(fromHash: string, toHash: string): boolean {
+  return botDefaultsQuerySyncsInPlace(fromHash) && botDefaultsQuerySyncsInPlace(toHash);
+}

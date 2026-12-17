@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright';
-import { botDefaultsLayoutApi } from './fixtures/bot-defaults-layout-api.js';
+import { botDefaultsLayoutApi, botDefaultsLayoutBots } from './fixtures/bot-defaults-layout-api.js';
 
 // 非文本断言：用真实 Chromium 的 history.back/forward 验证 Oncall 路由栈与页内返回，
 // 断言的是 URL / 面板可见性 / 壳层是否重挂，而不是源码文本。
@@ -36,7 +36,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function newPage(extraBots?: Array<Record<string, unknown>>): Promise<Page> {
+async function newPage(extraBots?: Array<Record<string, unknown>>, delayBotsMs = 0, extraWecom?: Array<Record<string, unknown>>): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
   page.setDefaultTimeout(10_000);
   await page.route('**/api/**', async route => {
@@ -45,6 +45,10 @@ async function newPage(extraBots?: Array<Record<string, unknown>>): Promise<Page
     if (extraBots && path === '/api/bots' && body && Array.isArray((body as { bots?: unknown[] }).bots)) {
       (body as { bots: unknown[] }).bots = [...(body as { bots: unknown[] }).bots, ...extraBots];
     }
+    if (extraWecom && path === '/api/wecom/connections' && body && Array.isArray((body as { connections?: unknown[] }).connections)) {
+      (body as { connections: unknown[] }).connections = [...(body as { connections: unknown[] }).connections, ...extraWecom];
+    }
+    if (delayBotsMs > 0 && path === '/api/bots') await new Promise(resolve => setTimeout(resolve, delayBotsMs));
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }).catch(() => {});
   });
   return page;
@@ -210,6 +214,74 @@ describe('Oncall workbench browser history', () => {
       await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
       // 必须回到当前 B Bot 的配置页，而不是历史里的 A。
       await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project_b');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('discards an unconsumed section deep link when navigating to another clean tab before bots load', async () => {
+    // 回归（独立对抗复核 P2）：旧 section=agent 深链尚未消费时，同路由跳到另一 Bot 的
+    // Security；来源带一次性参数必须触发整页重挂，旧 deepLinkRef 不能在名单到达后覆盖新分类。
+    const page = await newPage(undefined, 1500);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project&section=agent`);
+      // 名单被延迟：旧深链仍 pending。在响应前跳到干净的 Security 目标。
+      await page.waitForTimeout(300);
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=local_assistant&tab=security'; });
+      // 等待延迟名单返回并完成落点消费。
+      await expect.poll(() => page.locator('#bd-tab-security').getAttribute('aria-selected'), { timeout: 12_000 }).toBe('true');
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=security');
+      await expect.poll(() => page.locator('#bd-panel-security').isHidden()).toBe(false);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps a bare provider=wecom history entry on WeCom after Back instead of rewriting to a Lark bot', async () => {
+    const wecom = [{
+      id: 'w1', label: 'WeCom w1', botIdHint: '…w1', allowedUserCount: 1, coreMode: 'managed',
+      configuration: 'ready', gateway: 'running', connection: 'connected', ownership: 'fleet',
+      canStart: false, canStop: true, canRestart: true,
+    }];
+    const page = await newPage(undefined, 0, wecom);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?provider=wecom`);
+      await expect.poll(() => page.locator('#bd-bot-selector').innerText()).toContain('WeCom w1');
+
+      // 同挂载内打开一个飞书 Bot（压入一条历史），再 Back 回不带 bot 的企微条目。
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project'; });
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.goBack();
+      await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?provider=wecom');
+      await expect.poll(() => page.locator('#bd-bot-selector').innerText()).toContain('WeCom w1');
+      expect(await page.locator('#bd-panel-oncall').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('restores the quota-blocked bot Advanced tab through Oncall Back', async () => {
+    const base = botDefaultsLayoutBots.find(b => b.larkAppId === 'cli_project')!;
+    const quotaBot = {
+      ...base,
+      larkAppId: 'quota_bot', botName: '配额受限机器人',
+      startupBlocked: { reason: 'quota_fallback_cycle', cycle: ['codex', 'claude-code'] },
+    };
+    const page = await newPage([quotaBot]);
+    try {
+      await page.goto(`${origin}/#/bot-defaults`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-bot-selector').click();
+      await page.getByRole('option', { name: /配额受限机器人/ }).first().click();
+      // 手动选中受限 Bot 后 Advanced 必须落到当前历史条目。
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=advanced');
+      await expect.poll(() => page.locator('#bd-tab-advanced').getAttribute('aria-selected')).toBe('true');
+      // 进入 Oncall 再 Back：回到的应是 Advanced，而不是被缺省归一化成 Common。
+      await page.locator('#bd-tab-oncall').click();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await page.goBack();
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=advanced');
+      await expect.poll(() => page.locator('#bd-tab-advanced').getAttribute('aria-selected')).toBe('true');
     } finally {
       await page.close();
     }

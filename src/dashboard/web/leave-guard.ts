@@ -156,7 +156,14 @@ export function createHashChangeHandler(deps: {
     // page replaceState'd its query (which fires no hashchange). Manual dispatches
     // / unit calls without an event fall back to the tracked routed hash.
     const from = hashFromFullUrl(event?.oldURL) ?? routedHash;
-    if (!synthetic && target !== routedHash && holdHashNavigation(from, target)) return;
+    // A real hashchange carries the exact previous entry in oldURL: gate the guard
+    // on that transition rather than the possibly stale routedHash. Otherwise a
+    // replaceState drift (A->B) followed by a real navigation back to A would see
+    // target === routedHash === A and skip the guard, then route() tear down a
+    // page that holds unsaved drafts.
+    const hasRealOldUrl = typeof event?.oldURL === 'string' && event.oldURL !== '';
+    const hashChanged = hasRealOldUrl ? from !== target : target !== routedHash;
+    if (!synthetic && hashChanged && holdHashNavigation(from, target)) return;
     const samePath = pagePath(target) === pagePath(routedHash);
     const sameHash = target === routedHash;
     routedHash = target;

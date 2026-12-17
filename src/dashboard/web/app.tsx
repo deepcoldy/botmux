@@ -24,7 +24,7 @@ import {
 import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
 import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
 import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
-import { botDefaultsQuerySyncsInPlace } from './bot-defaults-route.js';
+import { botDefaultsQueryTransitionSyncable } from './bot-defaults-route.js';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
@@ -2066,9 +2066,12 @@ void (async () => {
     applyLocale: applyShellLocaleFromHash,
     route: () => { void route(); },
     // `#/bot-defaults` 的 bot/tab query 变化由已挂载页面自行同步，避免整页 dispose/重挂；
-    // 带 section/field 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
-    canSyncSameRoute: (_from, to) =>
-      findDashboardRoute(to)?.syncQueryInPlace === true && botDefaultsQuerySyncsInPlace(to),
+    // 带 section/field/open 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
+    // 来源条目也必须干净：若来源仍带一次性参数，说明旧 deepLinkRef 尚未消费，保留挂载页会让
+    // 旧落点在数据到达后覆盖新分类，因此来源不干净时同样整页重挂。
+    canSyncSameRoute: (from, to) =>
+      findDashboardRoute(to)?.syncQueryInPlace === true
+      && botDefaultsQueryTransitionSyncable(from, to),
     syncSameRoute: (_from, to) => {
       activeHash = to;
       renderShell();

@@ -1400,7 +1400,17 @@ export function BotDefaultsPage() {
       }
       if (provider === 'wecom') {
         const id = hashQueryParam('bot');
-        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        if (id) {
+          selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        } else {
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(null);
+          setSelectedAppId(null);
+          setSelectedWecomId(null);
+          setChoosingWecom(true);
+        }
         syncTabFromHash();
         return;
       }
@@ -1432,7 +1442,12 @@ export function BotDefaultsPage() {
     if (!selectedAppId || !bots.some(bot => bot.larkAppId === selectedAppId)) {
       const firstBot = bots[0];
       setSelectedAppId(firstBot.larkAppId);
-      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) setActiveTab('advanced');
+      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) {
+        // Advanced 是该受限 Bot 的确定性落点，必须写进当前历史条目，否则 Oncall 再 Back
+        // 时 syncTabFromHash 会把缺省 tab 归一成 common。
+        setActiveTab('advanced');
+        replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, { tab: 'advanced' }));
+      }
     }
   }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
 
@@ -1776,7 +1791,13 @@ export function BotDefaultsPage() {
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
-          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
+          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') {
+            // 与自动选择路径一致：Advanced 作为确定性落点写入历史条目，Back 才能还原。
+            setActiveTab('advanced');
+            replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, {
+              bot: bot.larkAppId, provider: null, tab: 'advanced',
+            }));
+          }
         },
       };
     }),
