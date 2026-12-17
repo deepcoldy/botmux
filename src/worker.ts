@@ -28262,15 +28262,23 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     }]);
     emitReadyCodexTurns();
     // If Antigravity lost its closing OSC 7501 `idle`/`error` report on
-    // cancel, release the lingering `working` hold once the interrupted turn
-    // settled and no successor turn is active. The explicit interrupted
-    // viewport above already ended this turn's pending task episode, while
-    // `shouldFireIdleAfterAntigravityQuietFlush` still refuses to override a
-    // `blocked` permission/question gate or an already-started successor turn.
+    // cancel, release the lingering `working` hold once `turn_aborted` has
+    // settled `owner` (`owner` was open at lookup; an unmatched open owner also
+    // keeps `hasActiveStartedTurn` true) AND no surviving footer background
+    // tasks/subagents, `blocked` gate, or active successor turn remain.
+    const interruptedFooter = screen && typeof parseAntigravityFooterEvidence === 'function'
+      ? parseAntigravityFooterEvidence(screen)
+      : undefined;
+    const interruptedFooterCounts = interruptedFooter?.counts ?? interruptedFooter?.visibleCounts
+      ?? (screen && typeof parseAntigravityFooterCounts === 'function'
+        ? parseAntigravityFooterCounts(screen)
+        : undefined);
+    const interruptedHasLiveFooterTasks = !!interruptedFooterCounts
+      && (interruptedFooterCounts.tasks > 0 || interruptedFooterCounts.subagents > 0);
     if (shouldFireIdleAfterAntigravityQuietFlush({
       flushedCandidateFinal: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
-      hasPendingTasks: false,
+      hasPendingTasks: interruptedHasLiveFooterTasks,
       hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
     })) {
       idleDetector?.fireIdle();
@@ -46706,9 +46714,7 @@ function probeBusyPatternIdle(
   if (programStatusHold) {
     if (programStatusHold === 'working' && cliAdapter?.id === 'antigravity') {
       const detector = idleDetector;
-      const staleQuietMs = typeof STALE_PROGRAM_STATUS_QUIET_MS === 'number'
-        ? STALE_PROGRAM_STATUS_QUIET_MS
-        : 60_000;
+      const staleQuietMs = STALE_PROGRAM_STATUS_QUIET_MS;
       const evaluateStaleAntigravityWorking = (now: number): { release: boolean; quietMs: number } => {
         const programStatusQuietMs = detector?.programStatusQuietMs?.(now) ?? 0;
         const lastActivityAtMs = Math.max(
@@ -46737,11 +46743,14 @@ function probeBusyPatternIdle(
           getCurrentScreen: () => staleScreen,
         });
         // Evaluate pending tasks first so an un-drained trailing reply lands
-        // in `antigravityBridgeState().provisionalFinal` before we check it.
+        // in `antigravityBridgeState().provisionalFinal` and `codexBridgeQueue`
+        // before we inspect them.
         const hasPendingBackgroundWork = typeof hasLiveAntigravityPendingTasks === 'function'
           && hasLiveAntigravityPendingTasks(staleScreen);
         const hasProvisionalFinal = typeof antigravityBridgeState === 'function'
           && !!antigravityBridgeState()?.provisionalFinal;
+        const hasActiveStartedTurn = typeof codexBridgeQueue?.peek === 'function'
+          && codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined);
         return {
           release: shouldReleaseStaleAntigravityWorkingForBusyProbe({
             cliId: cliAdapter.id,
@@ -46752,6 +46761,7 @@ function probeBusyPatternIdle(
             idleComposerVerified,
             hasProvisionalFinal,
             hasPendingBackgroundWork,
+            hasActiveStartedTurn,
             programStatusQuietMs,
             ptyQuietMs,
             staleQuietMs,

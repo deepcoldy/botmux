@@ -1655,9 +1655,10 @@ describe('Antigravity replies while background work is still running', () => {
   });
 
   it.each([
-    ['blocked', { blocked: true, heldWorking: false, successorStarted: false }],
-    ['not heldWorking', { blocked: false, heldWorking: false, successorStarted: false }],
-    ['successor already started', { blocked: false, heldWorking: true, successorStarted: true }],
+    ['blocked', { blocked: true, heldWorking: false, successorStarted: false, footerTasks: false }],
+    ['not heldWorking', { blocked: false, heldWorking: false, successorStarted: false, footerTasks: false }],
+    ['successor already started', { blocked: false, heldWorking: true, successorStarted: true, footerTasks: false }],
+    ['surviving footer background task', { blocked: false, heldWorking: true, successorStarted: false, footerTasks: true }],
   ])('does not fire idle after antigravity_interrupted when OSC/queue state is %s', (_label, mode) => {
     const h = rig();
     try {
@@ -1681,7 +1682,9 @@ describe('Antigravity replies while background work is still running', () => {
         if (nextTurn) nextTurn.started = true;
       }
 
-      h.scope.screen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+      h.scope.screen = mode.footerTasks
+        ? '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts · 1 task(s)\r\n'
+        : '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
       h.tick();
       expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
       expect(fireIdle).not.toHaveBeenCalled();

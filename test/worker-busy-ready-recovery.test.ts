@@ -1002,14 +1002,26 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.markPromptReady).not.toHaveBeenCalled();
     expect(detector.programStatusHeldWorking()).toBe(true);
 
-    // 4. Recent PTY/Web activity (ptyQuietMs < 60s) -> MUST stay held even when OSC quiet > 60s.
+    // 4. Active started turn in codexBridgeQueue without finalText -> MUST stay
+    //    held past 60s even when isSessionBusy() is false and composer is clean.
     sessionBusy = false;
+    let activeQueueTurns: Array<{ started: boolean; finalText?: string }> = [{ started: true, finalText: undefined }];
+    h.scope.codexBridgeQueue = {
+      hasBlockingTurn: () => false,
+      peek: () => activeQueueTurns,
+    };
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // 5. Recent PTY/Web activity (ptyQuietMs < 60s) -> MUST stay held even when OSC quiet > 60s.
+    activeQueueTurns = [{ started: true, finalText: 'done' }];
     h.scope.lastWebTerminalInputAtMs = Date.now();
     await vi.advanceTimersByTimeAsync(500);
     expect(h.scope.markPromptReady).not.toHaveBeenCalled();
     expect(detector.programStatusHeldWorking()).toBe(true);
 
-    // 5. Once PTY/Web activity also goes quiet for 60s on clean idle composer -> releases cleanly.
+    // 6. Once PTY/Web activity also goes quiet for 60s on clean idle composer -> releases cleanly.
     await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
     expect(detector.programStatusActive()).toBe(false);
     expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);

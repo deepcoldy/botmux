@@ -394,6 +394,8 @@ export interface StaleAntigravityWorkingProbeInput {
   hasProvisionalFinal: boolean;
   /** Antigravity transcript or footer still reports pending background work. */
   hasPendingBackgroundWork: boolean;
+  /** Bridge queue holds a started turn that has not reached a terminal final yet. */
+  hasActiveStartedTurn: boolean;
   /** Milliseconds since the last accepted OSC 7501 status report. */
   programStatusQuietMs: number;
   /** Milliseconds since the last PTY output or Web terminal input. */
@@ -405,13 +407,14 @@ export interface StaleAntigravityWorkingProbeInput {
 
 /**
  * Bounded lost-`idle` backstop for Antigravity when an OSC 7501 `working` hold
- * outlives a turn that has no `provisionalFinal` (e.g. a silent command,
- * pre-transcript cancel, or error screen whose closing OSC report was lost).
+ * outlives a turn that has no `provisionalFinal` and no open started turn in
+ * the bridge queue (e.g. a silent command, pre-transcript cancel, or error
+ * screen whose closing OSC report was lost).
  *
- * When a `provisionalFinal` is present, `maybeFlushAntigravityTrailingFinalOnQuietTick`
- * owns the 60s flush + `fireIdle()` release so the reply is never bypassed.
- * Never overrides a `blocked` human gate, live transcript/footer work, or an
- * actively outputting / non-idle viewport.
+ * When a `provisionalFinal` or an open started turn is present, the transcript
+ * quiet-flush / terminal path owns turn completion so long silent thinking or
+ * pending answers are never bypassed. Never overrides a `blocked` human gate,
+ * live transcript/footer work, or an actively outputting / non-idle viewport.
  */
 export function shouldReleaseStaleAntigravityWorkingForBusyProbe(
   input: StaleAntigravityWorkingProbeInput,
@@ -421,7 +424,7 @@ export function shouldReleaseStaleAntigravityWorkingForBusyProbe(
     return false;
   }
   if (input.sessionStateBusy || !input.idleComposerVerified) return false;
-  if (input.hasProvisionalFinal || input.hasPendingBackgroundWork) return false;
+  if (input.hasProvisionalFinal || input.hasPendingBackgroundWork || input.hasActiveStartedTurn) return false;
   return input.programStatusQuietMs >= input.staleQuietMs
     && input.ptyQuietMs >= input.staleQuietMs;
 }

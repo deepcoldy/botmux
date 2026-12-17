@@ -1144,6 +1144,7 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
       idleComposerVerified: true,
       hasProvisionalFinal: false,
       hasPendingBackgroundWork: false,
+      hasActiveStartedTurn: false,
       programStatusQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
       ptyQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
       staleQuietMs: STALE_PROGRAM_STATUS_QUIET_MS,
@@ -1171,5 +1172,6 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, idleComposerVerified: false })).toBe(false);
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasProvisionalFinal: true })).toBe(false);
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasPendingBackgroundWork: true })).toBe(false);
+    expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasActiveStartedTurn: true })).toBe(false);
   });
 });

@@ -92,6 +92,7 @@ import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import {
+  STALE_PROGRAM_STATUS_QUIET_MS,
   TRAEX_STALE_RECOVERY_MAX_MS,
   traexStaleRecoveryWithinQuietWindow,
 } from '../../src/utils/stale-program-status.js';
@@ -456,6 +457,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // Pure TRAE stale-recovery helper/constant referenced by checkStaleProgramStatus.
   if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
   if (key === 'TRAEX_STALE_RECOVERY_MAX_MS') return TRAEX_STALE_RECOVERY_MAX_MS;
+  if (key === 'STALE_PROGRAM_STATUS_QUIET_MS') return STALE_PROGRAM_STATUS_QUIET_MS;
   if (key === 'traexNativeViewportEvidence') {
     return (scope.traexNativeViewportEvidence ??= new TraexNativeViewportEvidenceStore());
   }
