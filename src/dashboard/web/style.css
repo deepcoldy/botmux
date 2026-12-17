@@ -18734,6 +18734,37 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .settings-group-ops .settings-group-card {
   grid-template-columns: minmax(360px, 5fr) minmax(0, 7fr);
+  /* 左列两行（开机自启 / 版本与更新），右列维护卡跨两行。第二行用 1fr：
+     维护卡比左列两张卡高时，多出的高度被吸收到「版本与更新」行的下方，
+     而不是撑高第一行把自启卡和更新卡拉开。旧布局靠自动放置把三张卡排成
+     「自启/维护」「更新」，再加 align-items: stretch + height:100%，第一行被
+     维护卡拉到同高，自启卡内留下数百 px 空白、更新卡被挤到维护卡下方。 */
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "autostart maintenance"
+    "update maintenance";
+  align-items: start;
+}
+
+.settings-group-ops #settings-autostart {
+  grid-area: autostart;
+}
+
+.settings-group-ops #settings-maintenance {
+  grid-area: maintenance;
+}
+
+.settings-group-ops #settings-update {
+  grid-area: update;
+}
+
+/* 收回通用的 height:100%：左列两张卡按内容取高，不被所在轨道（含 1fr 行）拉伸。
+   维护卡仍可填满跨两行的区域，但内部 align-content:start，内容顶部对齐。 */
+.settings-group-ops #settings-autostart,
+.settings-group-ops #settings-update,
+.settings-group-ops #settings-autostart .settings-card,
+.settings-group-ops #settings-update .settings-card {
+  height: auto;
 }
 
 .settings-group-card > .settings-block {
@@ -19311,6 +19342,15 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
   .settings-group-ops .settings-group-card {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    grid-template-areas: none;
+  }
+
+  /* 单列时取消命名区域放置，按 DOM 顺序自然堆叠（自启 → 维护 → 更新）。 */
+  .settings-group-ops #settings-autostart,
+  .settings-group-ops #settings-maintenance,
+  .settings-group-ops #settings-update {
+    grid-area: auto;
   }
 
   .settings-group-main .settings-vc-block {
