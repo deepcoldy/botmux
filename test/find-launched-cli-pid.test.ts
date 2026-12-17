@@ -2696,4 +2696,25 @@ describe('runtime-plugin wrapped CLI leaf attestation', () => {
       .find((call: unknown[]) => call[0] === 152 && (call[2] as any)?.expectedCliProcStart === 'reused-birth-152');
     expect(publication).toBeDefined();
   });
+
+  it('refuses a leaf that left the launch payload subtree between BFS and publication', () => {
+    const children: Record<number, number[]> = { 150: [151], 151: [152] };
+    let broke = false;
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: '', runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children,
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude' },
+      afterFind: pid => {
+        // The intermediate wrapper exits and the leaf is reparented out of the
+        // payload before the fresh lineage re-walk in attest().
+        if (pid === 152 && !broke) {
+          broke = true;
+          children[151] = [];
+        }
+      },
+    });
+    expect(broke).toBe(true);
+    expect(publicationPids(result)).not.toContain(152);
+  });
 });
