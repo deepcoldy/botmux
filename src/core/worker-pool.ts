@@ -42,6 +42,7 @@ import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMar
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
 import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from './bytedcli-worker-retirement.js';
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
+import { gatewayMergedTurnsEnabled } from './runtime-mode.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
 import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { cascadeTiming } from './cli-idle-wait.js';
@@ -40006,6 +40007,23 @@ function setupWorkerHandlers(
             }
           }
         }
+        // The host terminal may be the last IPC. Freeze membership before
+        // yielding so its durable outcome can settle every pending member.
+        // An ambiguous observation does not establish a group outcome.
+        const gatewayGroup = confirmedHostMembers.size > 0
+          && (msg.status === 'completed' || msg.status === 'failed' || msg.status === 'cancelled')
+          && msg.outputDisposition !== 'boundary_unobserved' && effectiveCliId === 'codex' && isGatewayGroupHost(ds, msg);
+        if (gatewayGroup) {
+          try {
+            asyncTriggerStore.bindGatewayAbsorptionsStrict(msg.sessionId, ds.larkAppId, msg.turnId,
+              [...confirmedHostMembers], ds.asyncTriggerResults);
+          } catch (err) {
+            failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway absorption: ${String(err)}`);
+            // Do not write a host-only terminal after the group transaction
+            // failed. Keep every convergence stamp for a retry or worker exit.
+            break;
+          }
+        }
         // Detach any mid-turn absorbed member that was omitted or rejected at
         // host settlement (TOCTOU, #3880 gate refusal, or own reply) BEFORE
         // host's next-step/recap handlers consult sameMergedTurnGroup.
@@ -40751,7 +40769,27 @@ function setupWorkerHandlers(
             nonLarkFailureHandled = true;
             rememberHttpTerminal(ds, msg.turnId);
             const failedAt = Date.now();
-            if (asyncResult?.status === 'completed') {
+            // After a restart the host may exist only on disk. Require its
+            // owned, pending group receipt before accepting a cancellation.
+            const gatewayMember = msg.absorbedCoverage === 'host_execution' && !!msg.absorbedIntoTurnId
+              && effectiveCliId === 'codex' && isGatewayGroupHost(ds, msg);
+            let saved: ReturnType<typeof asyncTriggerStore.lookupStrict>;
+            if (gatewayMember || (gatewayGroup && msg.status === 'cancelled'
+              && (!asyncResult || asyncResult.status === 'interrupted'))) {
+              try { saved = asyncTriggerStore.lookupStrict(ds.session.sessionId, msg.turnId); }
+              catch (error) {
+                failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway terminal lookup: ${String(error)}`);
+                break;
+              }
+            }
+            const interrupted = msg.status === 'cancelled' && (asyncResult?.status === 'pending'
+              || (saved?.ownerLarkAppId === ds.larkAppId && saved?.result.status === 'pending'
+                && !!saved.result.absorbedTurnIds?.length));
+            if (gatewayMember && saved?.ownerLarkAppId === ds.larkAppId && saved?.result.reason === 'turn_terminal') {
+              // A repeated group terminal cannot replace a member's own failure.
+              if (asyncResult?.status === 'pending') ds.asyncTriggerResults?.delete(msg.turnId);
+              ds.idempotentAsyncTurns?.delete(msg.turnId);
+            } else if (asyncResult?.status === 'completed') {
               // final_output is stronger and may have settled immediately before
               // the ordered terminal IPC. Never replace known output with a
               // later failure boundary, even if its best-effort durable write
@@ -40761,14 +40799,12 @@ function setupWorkerHandlers(
                 `[${t}] Ignored failed terminal for completed async HTTP turn `
                 + msg.turnId.substring(0, 8),
               );
-            } else if (msg.status !== 'cancelled'
-              || asyncResult?.status === 'pending' || asyncResult?.status === 'failed') {
+            } else if (msg.status !== 'cancelled' || interrupted || asyncResult?.status === 'failed') {
               // MiniMax's bare cancellation interrupts a pending trigger only.
               // remote-runner sends turnFailed first: retain that failure and
               // upgrade its generic code with this terminal's provider code.
               // Use the same snapshot for memory and disk; a virtual/headless
               // sink alone must not create a cancelled trigger out of nothing.
-              const interrupted = msg.status === 'cancelled' && asyncResult?.status === 'pending';
               if (asyncResult?.status === 'pending' || asyncResult?.status === 'failed') {
                 if (interrupted) {
                   asyncResult.status = 'interrupted';
@@ -40803,6 +40839,7 @@ function setupWorkerHandlers(
                   // pending/failed projection so trigger-result reads that proof.
                   ds.asyncTriggerResults?.delete(msg.turnId);
                 }
+                ds.idempotentAsyncTurns?.delete(msg.turnId);
               } catch (err) {
                 // The live failed projection still terminates current-daemon
                 // polling. Keep it when durable persistence is unavailable and
@@ -40812,8 +40849,14 @@ function setupWorkerHandlers(
                   + `${msg.turnId.substring(0, 8)}: `
                   + `${err instanceof Error ? err.message : String(err)}`,
                 );
+                // A live worker need not exit after a failed turn. Retain
+                // convergence and close the session if a group write failed.
+                if (gatewayGroup || gatewayMember) {
+                  failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, 'gateway terminal persist failure');
+                } else {
+                  ds.idempotentAsyncTurns?.delete(msg.turnId);
+                }
               }
-              ds.idempotentAsyncTurns?.delete(msg.turnId);
               logger.info(
                 `[${t}] Settled async HTTP turn ${msg.turnId.substring(0, 8)} `
                 + `${interrupted ? 'interrupted' : 'failed'} (${failureCode})`,
@@ -41234,6 +41277,7 @@ function setupWorkerHandlers(
             }
           }
         }
+        if (gatewayGroup) syncGatewayAbsorptions(ds, msg.turnId);
         // Resolve the terminal-strip route once and share it with the legacy
         // silent-turn receipt below. A frozen Lark context alone is not enough:
         // card-off/private/transcript turns deliberately skip the strip and
@@ -43069,6 +43113,16 @@ function setupWorkerHandlers(
       }
     };
     if (admission.kind === 'defer') { logDeferred('ingest'); return; }
+    // ingest has committed the execution output. The next IPC can commit
+    // its terminal while flushPrimary is blocked, before either is delivered.
+    if (msg.type === 'final_output' && msg.gatewayMergedTurnIds?.length && !suppressOutputProjection) {
+      if (msg.sessionOutputOrigin?.scope.execution && msg.sessionOutputOrigin.scope.execution.executionId !== admission.context.scope.execution?.executionId) return;
+      try { bindGatewayOutputGroup(ds, msg); }
+      catch (err) {
+        failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway absorption: ${String(err)}`);
+        return;
+      }
+    }
     if (msg.type === 'managed_turn_origin' && metadata?.version === 2
       && Number.isSafeInteger(metadata.sequence) && metadata.sequence >= 1) {
       // Preserve the latest authenticated-ingest publication per execution
@@ -44920,6 +44974,45 @@ function rememberHttpTerminal(ds: DaemonSession, turnId: string): void {
   while (turns.size > 256) turns.delete(turns.values().next().value!);
 }
 
+function isGatewayGroupHost(ds: DaemonSession, msg: { sessionId?: string; turnId: string; dispatchAttempt?: number }): boolean {
+  return gatewayMergedTurnsEnabled() && msg.dispatchAttempt === undefined && msg.sessionId === ds.session.sessionId
+    && ds.chatId.startsWith('http_async_') && !ds.session.vcMeetingReceiver && msg.turnId.startsWith('trg_');
+}
+
+function bindGatewayOutputGroup(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type: 'final_output' }>): void {
+  if (!msg.gatewayMergedTurnIds?.length || !isGatewayGroupHost(ds, msg)
+    || sessionCliId(ds, getBot(ds.larkAppId).config) !== 'codex') return;
+  const ids = msg.gatewayMergedTurnIds.filter(id => !ds.session.turnReplyContexts?.[id]?.crossChatOrigin
+    && !ds.session.replyTargets?.[id]?.crossChatOrigin && sameChatReplyDestination(ds, msg.turnId, id)
+    && (!privateReplyEnabled(ds.session) || samePrivateReplySender(ds, msg.turnId, id)));
+  if (ids.length) asyncTriggerStore.bindGatewayAbsorptionsStrict(ds.session.sessionId, ds.larkAppId, msg.turnId,
+    ids, ds.asyncTriggerResults);
+}
+
+/** The final or an interrupt may arrive before the terminal populates the
+ * in-memory links. Retire only the members in the host's committed receipt. */
+export function syncGatewayAbsorptions(ds: DaemonSession, hostId: string): void {
+  if (!gatewayMergedTurnsEnabled() || !ds.chatId.startsWith('http_async_') || !hostId.startsWith('trg_')) return;
+  for (const [id, result] of asyncTriggerStore.settledGatewayGroup(ds.session.sessionId, ds.larkAppId, hostId)) {
+    const live = ds.asyncTriggerResults?.get(id);
+    if (live?.status === 'pending') {
+      live.status = result.status;
+      if (live.status === 'completed') {
+        live.content = result.content;
+        if (result.usage) live.usage = result.usage;
+        live.completedAt = result.completedAt;
+      } else if (live.status === 'interrupted') live.interruptedAt = result.interruptedAt;
+      else {
+        live.failedAt = result.failedAt;
+        live.errorCode = 'trigger_failed';
+        live.terminalErrorCode = result.terminalErrorCode;
+      }
+    }
+    rememberHttpTerminal(ds, id);
+    ds.idempotentAsyncTurns?.delete(id);
+  }
+}
+
 function markFailedTurnIdle(ds: DaemonSession, turnId: string): void {
   const latestTurn = ds.replyCardRunningTurnId ?? ds.currentTurnId;
   if (latestTurn && latestTurn !== turnId) return;
@@ -45105,12 +45198,45 @@ function deliverFinalOutput(
     onComplete?.(true);
     return;
   }
+  // A failed final can be the only remaining IPC after a core restart. Restore
+  // just an owned durable pending host; never invent an unknown, foreign or
+  // already-terminal trigger merely because the final carries group ids.
+  if (msg.gatewayMergedTurnIds?.length && msg.turnFailed && !managedReceiver
+    && !ds.asyncTriggerResults?.has(msg.turnId) && isGatewayGroupHost(ds, msg)) {
+    try {
+      const codexHost = sessionCliId(ds, getBot(ds.larkAppId).config) === 'codex';
+      const persisted = codexHost
+        ? asyncTriggerStore.lookupStrict(ds.session.sessionId, msg.turnId)
+        : undefined;
+      if (persisted?.ownerLarkAppId === ds.larkAppId && persisted.result.status === 'pending') {
+        ds.asyncTriggerResults ??= new Map();
+        ds.asyncTriggerResults.set(msg.turnId, {
+          status: 'pending', createdAt: persisted.result.createdAt,
+        });
+      }
+    } catch (error) {
+      failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway failure notice lookup: ${String(error)}`);
+      onComplete?.(false);
+      return;
+    }
+  }
+  // Journal replay and legacy IPC can reach the HTTP sink directly. Bind
+  // before either a provider failure or a successful answer is persisted.
+  if (msg.gatewayMergedTurnIds?.length && !managedReceiver && ds.asyncTriggerResults?.has(msg.turnId)) {
+    try { bindGatewayOutputGroup(ds, msg); }
+    catch (error) {
+      failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, `gateway absorption: ${String(error)}`);
+      onComplete?.(false);
+      return;
+    }
+  }
   if (msg.turnFailed && !managedReceiver) {
     // Older workers mark failed fallbacks without a structured provider code.
     const failureCode = msg.turnFailureCode || 'worker_turn_failed';
     const failedWait = ds.pendingWaitPromises?.get(msg.turnId);
     const failedAsync = ds.asyncTriggerResults?.get(msg.turnId);
     if (failedAsync?.status === 'completed' || failedAsync?.status === 'interrupted') {
+      if (msg.gatewayMergedTurnIds?.length) syncGatewayAbsorptions(ds, msg.turnId);
       rememberHttpTerminal(ds, msg.turnId);
       onComplete?.(true);
       return;
@@ -45146,10 +45272,14 @@ function deliverFinalOutput(
           }
         } catch (error) {
           logger.error(`[${t}] Failed to persist structured failure: ${error instanceof Error ? error.message : String(error)}`);
+          if (msg.gatewayMergedTurnIds?.length && isGatewayGroupHost(ds, msg)) {
+            failCloseSessionAfterAsyncPersistFailure(ds, msg.turnId, 'gateway failure notice persist failure');
+          }
           onComplete?.(false); return;
         }
       }
       if (!completedAlready) markFailedTurnIdle(ds, msg.turnId);
+      if (msg.gatewayMergedTurnIds?.length) syncGatewayAbsorptions(ds, msg.turnId);
       rememberHttpTerminal(ds, msg.turnId);
       ds.idempotentAsyncTurns?.delete(msg.turnId);
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
@@ -45232,6 +45362,7 @@ function deliverFinalOutput(
     // turn as completed in memory (which would otherwise beat the durable
     // interrupted record during trigger-result resolution).
     if (asyncResult.status === 'interrupted' || asyncResult.status === 'failed') {
+      syncGatewayAbsorptions(ds, msg.turnId);
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
       logger.info(`[${t}] Ignored final_output for terminal Async HTTP turn (turn ${msg.turnId.substring(0, 8)})`);
       onComplete?.(true);
@@ -45239,17 +45370,22 @@ function deliverFinalOutput(
     }
     const completedAt = Date.now();
     let completedOutcome: 'completed' | 'terminal';
+    // Durably persist the outcome so trigger-result can rebuild `completed`
+    // (with content + usage) after a daemon restart drops the in-memory Map.
+    // Stamp the owning bot for cross-bot isolation.
     try { completedOutcome = asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, msg.turnId, msg.content, completedAt, ds.larkAppId, msg.usage); }
     catch (error) { logger.warn(`[${t}] HTTP result remains pending: ${String(error)}`); onComplete?.(false); return; }
-    if (completedOutcome === 'terminal') { onComplete?.(true); return; }
+    if (completedOutcome === 'terminal') {
+      // A concurrent poll may already have recovered the committed answer.
+      syncGatewayAbsorptions(ds, msg.turnId);
+      onComplete?.(true);
+      return;
+    }
     asyncResult.status = 'completed';
     asyncResult.content = msg.content;
     asyncResult.completedAt = completedAt;
     if (msg.usage) asyncResult.usage = msg.usage;
-    // Durably persist the outcome so trigger-result can rebuild `completed`
-    // (with content + usage) after a daemon restart drops the in-memory Map.
-    // Stamp the owning bot for cross-bot isolation.
-
+    syncGatewayAbsorptions(ds, msg.turnId);
     // This idempotent async turn produced its terminal output — drop its
     // worker-exit convergence entry so a later graceful exit of this generation
     // is not retro-failed (codex #776 round-6 finding #1). Per-triggerId delete so

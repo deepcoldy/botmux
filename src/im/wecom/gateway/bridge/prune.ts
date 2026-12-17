@@ -37,6 +37,11 @@ export const WECOM_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
+/** Admission checks the same cutoff as pruning, even between two sweeps. */
+export function recentGroupInput(at: unknown, now: number): boolean {
+  return finite(at) && at <= now && at + WECOM_TASK_RETENTION_MS > now;
+}
+
 /**
  * Prune when due: the first tick of a process prunes, later ones once
  * WECOM_PRUNE_INTERVAL_MS has passed since the last prune. Never on a halted
@@ -157,7 +162,7 @@ export function pruneWecomState(state: State, now: number, taskRetentionMs: numb
     // A group nobody wrote in for a task retention period: a hand-over there
     // waits until someone writes again.
     for (const [chatId, at] of Object.entries(native.seenGroups ?? {})) {
-      if (!finite(at) || at + WECOM_TASK_RETENTION_MS <= now) {
+      if (!recentGroupInput(at, now)) {
         delete native.seenGroups![chatId];
       }
     }

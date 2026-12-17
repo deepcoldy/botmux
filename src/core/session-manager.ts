@@ -1156,7 +1156,7 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   try {
     const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
-    return renderStewardHintBlock(chatId);
+    return renderStewardHintBlock(chatId, steward);
   } catch {
     return '';
   }

@@ -3134,6 +3134,8 @@ export interface WorkerFinalOutput {
   lastUuid: string;
   turnId: string;
   replyTurnId?: string;
+  /** Opted-in gateway only. The final can survive a crash without its host terminal. */
+  gatewayMergedTurnIds?: string[];
   /** Shared answer for a folded HTTP caller. Discard if that caller has no sink. */
   httpOnly?: true;
   /** Zero-injection terminal input uses normal final rendering, with the

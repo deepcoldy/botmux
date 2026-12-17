@@ -390,6 +390,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         report: coreProfile => runtime.update({ coreProfile }),
         log: line => console.error(line),
       });
+      let publishGroups = config.native?.botToBotMention === true;
       const bridge: WecomBridge = new WecomBridge({
         botId: config.botId,
         connectionId: wecomConfigId(configFile),
@@ -404,6 +405,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
           }
           // What the core runs (the start configuration for an external core).
           const core = profileSync?.effective() ?? config.managedCore;
+          publishGroups = latest.native?.botToBotMention === true;
           return {
             ...latest.message,
             ...latest.native,
@@ -426,6 +428,7 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
             customPassthroughCommands: core?.botConfig?.customPassthroughCommands as string[] | undefined,
           };
         },
+        onGroupInput: () => { if (publishGroups) runtime.refreshGroups(); },
         onAdmission: event => {
           runtime.admission(event);
           if (event.outcome === 'denied') {
@@ -454,7 +457,10 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
           profileSync ? { beforeTrigger: () => profileSync.sync() } : {},
         ),
       });
-      const runtime = createWecomRuntimePublisher(config.botId, configFile, { botmuxVersion: botmuxVersion() });
+      const runtime = createWecomRuntimePublisher(config.botId, configFile, {
+        botmuxVersion: botmuxVersion(),
+        seenGroups: () => publishGroups ? bridge.state.native?.seenGroups ?? {} : undefined,
+      });
       let stopping = false;
       const coreAbort = new AbortController();
       let coreStarting: Promise<WecomManagedCoreHandle> | undefined;
