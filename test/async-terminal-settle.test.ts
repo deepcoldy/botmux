@@ -88,10 +88,13 @@ const recordTerminalFailureStrictMock = vi.fn(() => 'written_failed');
 const recordInterruptedStrictMock = vi.fn(() => 'written_failed');
 const lookupMock = vi.fn();
 const lookupStrictMock = vi.fn();
+const bindGatewayAbsorptionsStrictMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/async-trigger-store.js')>();
+  bindGatewayAbsorptionsStrictMock.mockImplementation(actual.bindGatewayAbsorptionsStrict);
   return {
     ...actual,
+    bindGatewayAbsorptionsStrict: (...args: any[]) => bindGatewayAbsorptionsStrictMock(...args),
     recordCompleted: (...args: any[]) => recordCompletedMock(...args),
     recordCompletedStrict: (...args: any[]) => recordCompletedStrictMock(...args),
     recordTerminalFailureStrict: (...args: any[]) => recordTerminalFailureStrictMock(...args),
@@ -267,6 +270,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
   it.each([
     'failed', 'cancelled', 'cold cancellation', 'ambiguous', 'disabled', 'failure notice', 'legacy notice first',
     'write failure', 'notice write failure', 'cold read failure', 'retry cancellation',
+    'bind failure', 'bind retry cancellation', 'cold failure notice',
   ] as const)(
     'settles only definite gateway failures when all member IPCs are lost (%s)', async scenario => {
       vi.stubEnv('BOTMUX_CORE_ONLY', '1');
@@ -276,7 +280,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       const previous = config.session.dataDir;
       const dir = mkdtempSync(join(tmpdir(), 'gateway-terminal-'));
       config.session.dataDir = dir;
-      const closeSession = vi.fn(async () => scenario !== 'retry cancellation');
+      const closeSession = vi.fn(async () => scenario !== 'retry cancellation' && scenario !== 'bind retry cancellation');
       initWorkerPool({ sessionReply: sessionReplyMock, getSessionWorkingDir: () => dir, getActiveCount: () => 1, closeSession } as any);
       try {
         const ds = makeDs();
@@ -292,15 +296,20 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
         }]));
         lookupMock.mockImplementation(store.lookup);
         const cold = scenario === 'cold cancellation' || scenario === 'cold read failure';
+        const coldFailureNotice = scenario === 'cold failure notice';
         if (cold) ds.asyncTriggerResults.delete('trg_host');
+        if (coldFailureNotice) ds.asyncTriggerResults = new Map();
         if (scenario === 'cold read failure') lookupStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
         lookupStrictMock.mockImplementation(store.lookupStrict);
+        const bindError = scenario === 'bind failure' || scenario === 'bind retry cancellation';
+        if (bindError) bindGatewayAbsorptionsStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
         if (scenario === 'legacy notice first') {
           store.recordTerminalFailureStrict(sid, 'trg_host', 2, ds.larkAppId, 'worker_turn_failed');
           ds.asyncTriggerResults.get('trg_host')!.status = 'failed';
         }
-        const cancelled = scenario === 'cancelled' || cold || scenario === 'retry cancellation';
-        const notice = scenario === 'failure notice' || scenario === 'notice write failure';
+        const cancelled = scenario === 'cancelled' || cold || scenario === 'retry cancellation'
+          || scenario === 'bind retry cancellation';
+        const notice = scenario === 'failure notice' || scenario === 'notice write failure' || coldFailureNotice;
         const writeError = scenario === 'write failure' || scenario === 'notice write failure';
         if (scenario === 'retry cancellation') recordInterruptedStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
         if (writeError) recordTerminalFailureStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
@@ -318,11 +327,17 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
         } : terminalMsg('trg_host', { status, errorCode: 'provider_error',
           absorbedTurnIds: scenario === 'failed' ? [...members, 'trg_prior'] : members }));
         emitHost();
-        if (writeError || scenario === 'cold read failure' || scenario === 'retry cancellation') {
+        if (writeError || scenario === 'cold read failure' || scenario === 'retry cancellation' || bindError) {
           await vi.waitFor(() => expect(closeSession).toHaveBeenCalledWith(ds));
           expect([...ds.idempotentAsyncTurns.keys()]).toEqual(ids);
           expect(store.lookupStrict(sid, 'trg_host')?.result.status).toBe('pending');
-          if (scenario !== 'retry cancellation') return;
+          if (bindError) {
+            // A failed bind must not be followed by a host-only terminal write.
+            expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('pending');
+            expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+            expect(recordInterruptedStrictMock).not.toHaveBeenCalled();
+          }
+          if (scenario !== 'retry cancellation' && scenario !== 'bind retry cancellation') return;
           emitHost();
         }
         await vi.waitFor(() => expect(ds.idempotentAsyncTurns!.has('trg_host')).toBe(false));
@@ -333,12 +348,21 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
           expect(receipt?.status).toBe(expected);
           if (expected === 'failed') expect(receipt?.terminalErrorCode).toBe(
             scenario === 'legacy notice first' ? 'worker_turn_failed' : 'provider_error');
-          expect(ds.asyncTriggerResults.get(id)?.status).toBe(expected);
-          expect(ds.asyncTriggerResults.get(id)?.terminalErrorCode).toBe(receipt?.terminalErrorCode);
+          if (!coldFailureNotice) {
+            expect(ds.asyncTriggerResults.get(id)?.status).toBe(expected);
+            expect(ds.asyncTriggerResults.get(id)?.terminalErrorCode).toBe(receipt?.terminalErrorCode);
+          }
           expect(ds.idempotentAsyncTurns.has(id)).toBe(expected === 'pending');
         }
         expect(store.lookupStrict(sid, 'trg_other')?.result.status).toBe('pending');
         expect(ds.idempotentAsyncTurns.has('trg_other')).toBe(true);
+        if (coldFailureNotice) {
+          expect(bindGatewayAbsorptionsStrictMock).toHaveBeenCalledOnce();
+          expect(store.lookupStrict(sid, 'trg_host')?.result).toMatchObject({
+            status: 'failed', terminalErrorCode: 'provider_error', absorbedTurnIds: members,
+          });
+          expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('failed');
+        }
         if (scenario === 'failed') {
           // A delayed member event is the same shared failure, not a new
           // provider error for the independently settled member.
@@ -351,6 +375,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
         }
       } finally {
         lookupStrictMock.mockReset();
+        recordTerminalFailureStrictMock.mockReset().mockReturnValue('written_failed');
         recordInterruptedStrictMock.mockReset().mockReturnValue('written_failed');
         config.session.dataDir = previous;
         rmSync(dir, { recursive: true, force: true });
