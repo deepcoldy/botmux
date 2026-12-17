@@ -41,6 +41,7 @@ function loadAutoModelReset(scope: Record<string, any>): () => boolean {
     traexAutoModelPreflightEnabled,
     traexQuotaPending: scope.traexQuotaPending,
     traexAutoModelPreflightPending: scope.traexAutoModelPreflightPending,
+    retiredTurnIds: scope.retiredTurnIds ?? new Set<string>(),
   });
   return loadWorkerFunction<() => boolean>('resetTraexAutoModelBeforePendingTurn', scope);
 }
