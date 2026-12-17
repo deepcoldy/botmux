@@ -766,8 +766,8 @@ function StatusSpan(props: { status: StatusMessage; attr?: Record<string, string
   return <span key={props.status?.text ?? ''} role="status" aria-live="polite" className={statusClass(props.status)} {...(props.attr ?? {})}>{props.status?.text ?? ''}</span>;
 }
 
-function InfoTip(props: { children: ReactNode }) {
-  const ariaLabel = typeof props.children === 'string' ? props.children : undefined;
+function InfoTip(props: { children: ReactNode; label?: string }) {
+  const ariaLabel = props.label ?? (typeof props.children === 'string' ? props.children : undefined);
   return <BaseInfoTip className="bd-info-tip" label={ariaLabel}>{props.children}</BaseInfoTip>;
 }
 
@@ -1819,25 +1819,90 @@ export function wecomRosterStateText(bot: { connection: string; gateway: string;
 }
 
 /**
- * 名字行右侧的 oncall 群计数。autoboundChatCount 是自动绑定名单（tombstone）的长度：
- * 已解绑、切出 oncall 模式被释放的群都还在里面，单独显示会被读成「还绑着这么多群」，
- * 所以和当前绑定数并排给出，并在悬浮说明里讲清名单里的群不会再自动绑定。
+ * 档案头 meta 行的 Oncall 状态胶囊：把原来孤零零的「上次启用时间」和两段群计数
+ * 收敛成一个紧凑胶囊，完整明细（当前值班绑定数、历史自动绑定名单及解释、上次启用
+ * 时间）全部收进 InfoTip。autoboundChatCount 是自动绑定名单（tombstone）的长度：
+ * 已解绑、切出 oncall 模式被释放的群都还在里面，不能单独读成「还绑着这么多群」。
  */
-export function OncallChatCounts(props: { bot: Pick<BotDefaultsRow, 'autoboundChatCount' | 'oncallChatCount'> }) {
+export function OncallProfileChip(props: {
+  bot: Pick<BotDefaultsRow, 'autoboundChatCount' | 'oncallChatCount' | 'defaultOncall'>;
+}) {
   const tr = useT();
   const autobound = props.bot.autoboundChatCount ?? 0;
-  // 旧 daemon 不报当前绑定数（null）：只显示自动绑定过的数量，不猜。
+  // 旧 daemon 不报当前绑定数（null/undefined）：明细里省略这一行，不猜。
   const bound = typeof props.bot.oncallChatCount === 'number' ? props.bot.oncallChatCount : null;
-  if (autobound <= 0 && !bound) return null;
-  const parts = [
-    ...(bound !== null ? [tr('botDefaults.oncallBound', { count: bound })] : []),
-    ...(autobound > 0 ? [tr('botDefaults.autobound', { count: autobound })] : []),
-  ];
+  const since = props.bot.defaultOncall?.since ?? 0;
+  if (autobound <= 0 && !(bound !== null && bound > 0) && !(since > 0)) return null;
+  const label = bound !== null && bound > 0
+    ? tr('botDefaults.oncallChipBound', { count: bound })
+    : autobound > 0
+      ? tr('botDefaults.oncallChipAuto', { count: autobound })
+      : tr('botDefaults.oncallChipEnabled');
+  // 明细同时作为 InfoTip 的无障碍名：关闭的浮层不进测试树，读 aria-label 即可证明
+  // 三条明细都在；浮层内按行结构化渲染（.ui-info-pop 本身 pre-line）。
+  const detailLines: string[] = [];
+  if (bound !== null) detailLines.push(tr('botDefaults.oncallTipBound', { count: bound }));
+  if (autobound > 0) {
+    detailLines.push(tr('botDefaults.oncallTipAuto', { count: autobound }));
+    detailLines.push(tr('botDefaults.autoboundHelp'));
+  }
+  if (since > 0) detailLines.push(tr('botDefaults.oncallTipSince', { time: fmtSince(since) }));
   return (
-    <small data-oncall-chat-counts>
-      {parts.join(' · ')}
-      {autobound > 0 ? <InfoTip>{tr('botDefaults.autoboundHelp')}</InfoTip> : null}
-    </small>
+    <span className="bd-meta-chip bd-oncall-chip" data-oncall-profile-chip>
+      <span className="bd-meta-chip-label">{label}</span>
+      <InfoTip label={detailLines.join('\n')}>
+        <span className="bd-meta-tip-body">
+          {bound !== null ? <span className="bd-meta-tip-line">{tr('botDefaults.oncallTipBound', { count: bound })}</span> : null}
+          {autobound > 0 ? <>
+            <span className="bd-meta-tip-line">{tr('botDefaults.oncallTipAuto', { count: autobound })}</span>
+            <span className="bd-meta-tip-line bd-meta-tip-help">{tr('botDefaults.autoboundHelp')}</span>
+          </> : null}
+          {since > 0 ? <span className="bd-meta-tip-line">{tr('botDefaults.oncallTipSince', { time: fmtSince(since) })}</span> : null}
+        </span>
+      </InfoTip>
+    </span>
+  );
+}
+
+/**
+ * 档案头 meta 行的平台托管状态胶囊，取代正文里整块占高的 .bd-hosted-transport 横幅。
+ * - 正常托管：中性胶囊 + 说明 InfoTip + 紧凑「切回直连」动作；
+ * - revertDirectPending（解绑中断、本地仍保留可重试配置）：警示色胶囊 +「继续恢复」；
+ * - 没有 host 权限（onRevertDirect 缺省，如协作管理者）时只显示只读状态，不给动作。
+ * data-hosted-transport / data-action 钩子保留给既有交互测试与自动化。
+ */
+export function HostedTransportChip(props: {
+  bot: Pick<BotDefaultsRow, 'transportMode' | 'revertDirectPending'>;
+  onRevertDirect?: () => void;
+}) {
+  const tr = useT();
+  const pending = props.bot.revertDirectPending === true;
+  if (!pending && props.bot.transportMode !== 'hosted') return null;
+  const titleKey = pending ? 'revertDirect.pendingTitle' : 'revertDirect.hostedTitle';
+  const descriptionKey = pending ? 'revertDirect.pendingDescription' : 'revertDirect.hostedDescription';
+  return (
+    <span
+      className={`bd-meta-chip bd-hosted-chip${pending ? ' is-pending' : ''}`}
+      data-hosted-transport={pending ? 'pending' : 'hosted'}
+    >
+      <span className="bd-meta-chip-label">{tr(pending ? 'revertDirect.pendingChip' : 'revertDirect.hostedChip')}</span>
+      <InfoTip label={tr(titleKey)}>
+        <span className="bd-meta-tip-body">
+          <strong className="bd-meta-tip-title">{tr(titleKey)}</strong>
+          <span className="bd-meta-tip-line">{tr(descriptionKey)}</span>
+        </span>
+      </InfoTip>
+      {props.onRevertDirect ? (
+        <button
+          type="button"
+          className="bd-meta-chip-action"
+          data-action="open-revert-direct"
+          onClick={props.onRevertDirect}
+        >
+          {tr(pending ? 'revertDirect.chipResume' : 'revertDirect.chipRevert')}
+        </button>
+      ) : null}
+    </span>
   );
 }
 
@@ -2033,18 +2098,8 @@ export function BotDefaultsCard(props: {
     return res;
   }, [bot.larkAppId, cardPrefsUrl, patchBot]);
 
-  const hostedTransportControl = (bot.transportMode === 'hosted' || bot.revertDirectPending === true)
-    && props.onRevertDirect ? (
-    <div className="bd-hosted-transport" data-hosted-transport={bot.revertDirectPending === true ? 'pending' : 'hosted'}>
-      <div>
-        <strong>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingTitle' : 'revertDirect.hostedTitle')}</strong>
-        <small>{tr(bot.revertDirectPending === true ? 'revertDirect.pendingDescription' : 'revertDirect.hostedDescription')}</small>
-      </div>
-      <button type="button" data-action="open-revert-direct" onClick={props.onRevertDirect}>
-        {tr(bot.revertDirectPending === true ? 'revertDirect.pendingButton' : 'revertDirect.button')}
-      </button>
-    </div>
-  ) : null;
+  // 托管状态收敛进档案头 meta 行的紧凑胶囊；错误降级卡也复用同一个胶囊，不再铺大横幅。
+  const hostedChip = <HostedTransportChip bot={bot} onRevertDirect={props.onRevertDirect} />;
 
   if (bot.error) {
     return (
@@ -2057,12 +2112,10 @@ export function BotDefaultsCard(props: {
           </div>
         </header>
         <p className="hint-warn-inline">查询失败：{bot.error}</p>
-        {hostedTransportControl}
+        <div className="bd-profile-meta bd-profile-error-meta">{hostedChip}</div>
       </article>
     );
   }
-
-  const def = bot.defaultOncall ?? { enabled: false, workingDir: '', since: 0 };
 
   const filterBar = <div className="bd-filter-bar" role="search" aria-label={tr('botDefaults.filterPlaceholder')}>
     <label className="bd-filter-search">
@@ -2088,8 +2141,8 @@ export function BotDefaultsCard(props: {
                     ? <small className="bd-meta-blocked">● {tr(bot.startupBlocked.reason === 'retired_cli' ? 'botDefaults.metaRetiredCli' : 'botDefaults.metaStartupBlocked')}</small>
                     : bot.online === false ? <small>● {tr('botDefaults.metaOffline')}</small>
                     : <small className="bd-meta-ok">● {tr('botDefaults.metaOnline')}</small>}
-                  {(def.since ?? 0) > 0 ? <small data-oncall-since>{tr('botDefaults.lastEnabled')}: {fmtSince(def.since ?? 0)}</small> : null}
-                  <OncallChatCounts bot={bot} />
+                  {hostedChip}
+                  <OncallProfileChip bot={bot} />
                 </>
               )}
             />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
@@ -2098,7 +2151,6 @@ export function BotDefaultsCard(props: {
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
-      {hostedTransportControl}
       {bot.startupBlocked?.reason === 'quota_fallback_cycle' ? (
         <div className="bd-startup-blocked" role="alert" data-startup-blocked>
           <strong>{tr('botDefaults.startupBlockedTitle')}</strong>
