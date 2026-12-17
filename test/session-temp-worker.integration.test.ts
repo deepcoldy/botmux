@@ -61,7 +61,7 @@ describe('real worker session temp injection', () => {
     const dataDir = join(root, '.botmux', 'data');
     const ambientTemp = join(root, 'ambient');
     const customTemp = join(root, 'data-disk', 'session-tmp');
-    mkdirSync(dataDir, { recursive: true }); mkdirSync(ambientTemp);
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 }); mkdirSync(ambientTemp);
     if (pinned) {
       mkdirSync(customTemp, { recursive: true, mode: 0o700 });
       // Once init pins the root, a later bad global edit must not move this worker.
