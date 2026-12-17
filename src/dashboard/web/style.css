@@ -40217,11 +40217,38 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   gap: 10px;
 }
 
-.cognition-metric-card strong {
+.cognition-metric-card > strong {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* Pills nested in a metric card must keep the resource-pill row layout and
+   sizing. The shared descendant rules `.metric-card span` / `.metric-card
+   strong` otherwise force every nested span to `display:block` and every
+   nested strong to 28px, stacking the pill label over its count and
+   overflowing the fixed-height pill. */
+.cognition-metric-card .resource-pill {
+  display: inline-flex;
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.cognition-metric-card .resource-pill > span {
+  display: inline;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.cognition-metric-card .resource-pill strong {
+  display: inline;
+  margin-top: 0;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0;
 }
 
 .cognition-inline-pill {
