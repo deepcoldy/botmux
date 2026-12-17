@@ -22548,6 +22548,12 @@ dialog select[multiple]:hover:not(:disabled) {
   border-radius: 14px 14px 0 0;
   background: var(--workspace-card-bg);
 }
+/* 没有分类/筛选导航时，概览自身就是完整卡片：补回底边与下圆角。 */
+.bot-defaults-page .bd-profile-no-nav .bd-profile-overview {
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 14px;
+  box-shadow: var(--sh-sm);
+}
 
 .bd-page-bulk {
   margin-bottom: 14px;

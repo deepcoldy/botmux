@@ -1734,6 +1734,9 @@ export function BotDefaultsPage() {
     detail = null;
   }
 
+  // 批量注入只面向带 larkAppId 的机器人；折叠标题的计数与展开后的实际目标集保持一致。
+  const fleetBots = bots.filter(bot => Boolean(bot.larkAppId));
+
   return (
     <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
       <div className="page-heading">
@@ -1796,8 +1799,8 @@ export function BotDefaultsPage() {
       <div className="bd-page-utilities">
         {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
         {ui.authed ? <details className="bd-page-bulk">
-          <summary>{tr('sessionInjection.fleetTitle')}<span>{tr('botDefaults.rosterCount', { count: bots.length })}</span></summary>
-          <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} />
+          <summary>{tr('sessionInjection.fleetTitle')}<span>{tr('botDefaults.rosterCount', { count: fleetBots.length })}</span></summary>
+          <SessionPromptInjectionFleet bots={fleetBots} />
         </details> : null}
       </div>
       <div className="bd-layout">

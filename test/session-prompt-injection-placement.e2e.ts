@@ -173,6 +173,8 @@ describe('existing-session updates inside prompt injection settings', () => {
   const fleet = () => page.locator('[data-session-prompt-injection-fleet]');
   async function openFleet() {
     await page.goto(`${origin}/?scenario=${scenario}#/bot-defaults?bot=bot-alpha`);
+    // 批量入口默认折叠为原生 details，先展开再等待内部面板可见。
+    await page.locator('.bd-page-bulk > summary').click();
     await fleet().waitFor();
   }
   it('restores the fleet entry: all bots with the temporary mode and confirmation', async () => {

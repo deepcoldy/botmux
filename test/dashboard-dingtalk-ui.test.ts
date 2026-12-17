@@ -12,6 +12,7 @@ import { useDingtalkConnections } from '../src/dashboard/web/dingtalk-connection
 import { DashboardRequestError } from '../src/dashboard/web/dashboard-api.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
 import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { MateCard, OverviewPage } from '../src/dashboard/web/overview-page.js';
 import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
 import { buildBotCards, __setGroupsSnapshotForTest } from '../src/dashboard/web/overview.js';
@@ -250,8 +251,8 @@ describe('DingTalk overview and page integration', () => {
     const page = await mount(React.createElement(BotDefaultsPage));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(1);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
-    const rosterRow = page.root.findByType(BotRosterRow);
-    expect(rosterRow.props.id).toBe(`dingtalk:${row.id}`);
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    expect(selector.props.value).toBe(`dingtalk:${row.id}`);
     expect(urls.filter(url => /models|terminal|\/api\/sessions\/|\/api\/wecom\//.test(url))).toEqual([]);
   });
 
@@ -263,8 +264,8 @@ describe('DingTalk overview and page integration', () => {
     const page = await mount(React.createElement(BotDefaultsPage));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(1);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(0);
-    const larkRow = page.root.findAllByType(BotRosterRow).find(item => item.props.id === 'cli_lark')!;
-    await act(async () => larkRow.props.onSelect());
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    await act(async () => selector.props.onChange('lark:cli_lark'));
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(0);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
   });
@@ -285,7 +286,8 @@ describe('DingTalk overview and page integration', () => {
     });
     expect(page.root.findAllByType(DingtalkBotDefaultsCard)).toHaveLength(0);
     expect(page.root.findAllByType(BotDefaultsCard)).toHaveLength(1);
-    expect(page.root.findAllByType(BotRosterRow).find(item => item.props.id === 'cli_lark')?.props.selected).toBe(true);
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    expect(selector.props.value).toBe('lark:cli_lark');
   });
 
   it('preserves a registry warning and known roster rather than showing an empty deployment', async () => {
