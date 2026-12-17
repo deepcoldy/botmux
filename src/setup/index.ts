@@ -26,6 +26,7 @@ import { ensureFonts, type FontResult } from './ensure-fonts.js';
 import { ensureHerdr, type HerdrResult } from './ensure-herdr.js';
 import { ensureHerdrIntegrations, type HerdrIntegrationResult } from './ensure-herdr-integrations.js';
 import { HC_MIN_VERSION, hcBinaryCandidates, hcBotmuxRoot, probeHcAvailability, type HcAvailability } from './ensure-hc.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export interface HcDependencyResult {
@@ -99,6 +100,55 @@ export function resolveTmuxRequired(
 }
 
 /**
+ * Resolve the backend demanded by ENABLED bot rows for startup dependency
+ * probes. Disabled slots keep their array position but own no daemon, so a
+ * stale `backendType: 'tmux'/'hc'` on one must not force installation or
+ * hard-fail a host that lacks the binary while every real bot uses another
+ * backend. Active-session recovery demand is computed separately.
+ */
+export function selectStartupBotBackends(
+  entries: readonly unknown[] | null | undefined,
+  defaultBackend: string | undefined,
+): Array<string | undefined> {
+  return selectEnabledBotEntries(entries)
+    .map(bot => bot.backendType ?? defaultBackend);
+}
+
+/**
+ * Active-session backend demand for startup recovery. Sessions owned by a
+ * disabled-only App are excluded: that Bot has no daemon to restore them and
+ * its stale tmux/hc stamp must not block healthy bots. If the same App ID also
+ * has an enabled duplicate row, retain its sessions because the App remains
+ * configured and startable.
+ */
+export function selectActiveSessionBackendsForEnabledBots(
+  sessions: readonly unknown[],
+  entries: readonly unknown[],
+): Array<string | undefined> {
+  const appIdOf = (value: unknown): string => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+    const appId = (value as { larkAppId?: unknown }).larkAppId;
+    return typeof appId === 'string' ? appId : '';
+  };
+  const enabledAppIds = new Set(
+    entries.filter(entry => !isBotEntryDisabled(entry)).map(appIdOf).filter(Boolean),
+  );
+  const disabledOnlyAppIds = new Set(
+    entries.filter(isBotEntryDisabled).map(appIdOf).filter(appId => appId && !enabledAppIds.has(appId)),
+  );
+  const backends: Array<string | undefined> = [];
+  for (const session of sessions) {
+    if (!session || typeof session !== 'object' || Array.isArray(session)) continue;
+    const row = session as { status?: unknown; backendType?: unknown };
+    if (row.status !== 'active') continue;
+    const appId = appIdOf(session);
+    if (appId && disabledOnlyAppIds.has(appId)) continue;
+    backends.push(typeof row.backendType === 'string' ? row.backendType : undefined);
+  }
+  return backends;
+}
+
+/**
  * Decide whether `botmux start`/`restart` must refuse to spawn the daemon
  * because hc is missing. Same rule as tmux: only a binary that is GENUINELY
  * ABSENT (no discovery candidate on disk) can be fatal; a present binary that
@@ -155,11 +205,18 @@ function readBotsJsonRaw(): any[] {
   return Array.isArray(parsed) ? parsed : [];
 }
 
+/** Enabled object rows shared by startup backend/dependency scans. */
+export function selectEnabledBotEntries(
+  entries: readonly unknown[] | null | undefined,
+): Array<Record<string, any>> {
+  return (entries ?? []).filter((bot): bot is Record<string, any> =>
+    !!bot && typeof bot === 'object' && !Array.isArray(bot) && !isBotEntryDisabled(bot));
+}
+
 /** Which CLIs have the herdr backend selected. */
 function herdrCliIds(): CliId[] {
   const out = new Set<CliId>();
-  for (const bot of readBotsJsonRaw()) {
-    if (!bot || typeof bot !== 'object') continue;
+  for (const bot of selectEnabledBotEntries(readBotsJsonRaw())) {
     if (bot.backendType !== 'herdr') continue;
     const cli = (bot.cliId ?? 'claude-code') as CliId;
     out.add(cli);
@@ -169,7 +226,8 @@ function herdrCliIds(): CliId[] {
 
 /** A bot resolves to hc by its own `backendType`, else BACKEND_TYPE (the built-in default is never hc). */
 function anyBotWantsHc(defaultBackend: string | undefined = process.env.BACKEND_TYPE): boolean {
-  return readBotsJsonRaw().some(bot => !!bot && typeof bot === 'object' && (bot.backendType ?? defaultBackend) === 'hc');
+  return selectEnabledBotEntries(readBotsJsonRaw())
+    .some(bot => (bot.backendType ?? defaultBackend) === 'hc');
 }
 
 export async function ensureDependencies(options: { tmuxRequired?: boolean } = {}): Promise<DependenciesReport> {
