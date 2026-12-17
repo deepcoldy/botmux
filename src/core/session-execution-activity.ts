@@ -8,7 +8,13 @@ export function sessionExecutionSource(ds: DaemonSession) {
 }
 
 export function executionDisplayTurnId(ds: DaemonSession) {
-  return ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.openingDisplayTurnId ?? ds.session.rootMessageId;
+  // Mirror live pending turns and the queued/raw resolver before the retained
+  // survivor. The survivor must already name the actual dispatch fallback when
+  // a mixed-caller fold revokes the live pointer, so it remains valid after ACK.
+  return ds.currentTurnId ?? ds.currentReplyTarget?.turnId
+    ?? ds.session.queuedActivationRawTurnId
+    ?? ds.pendingTurnId ?? ds.pendingRawTurnId ?? ds.session.queuedActivationTurnId
+    ?? ds.session.pendingRepoSetup?.turnId ?? ds.openingDisplayTurnId ?? ds.session.rootMessageId;
 }
 
 /** Shared source selection for the card, Dashboard row, and observe projection. */
