@@ -2147,7 +2147,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * worker AND the CLI are killed to reclaim memory, and the session
    * cold-resumes from its on-disk transcript on the next message. Unset → the
    * built-in default {@link DEFAULT_MAX_LIVE_WORKERS} (30); an explicit positive
-   * integer overrides it. Pure count-based: there is NO idle-time threshold.
+   * integer overrides it. Settled Codex HTTP rate-limit failures also qualify
+   * after their provider retry window. Idle sessions have no time threshold.
    * Configured per bot from the dashboard (Groups & Bots → bot card). Adopted
    * sessions are never suspended. See core/idle-worker-sweeper.ts.
    */

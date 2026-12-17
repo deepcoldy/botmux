@@ -1480,6 +1480,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
           expect(control.markers.filter(m => m.kind === 'thinking').map(m => m.payload)).toEqual([
             { turnId: 'om_async_input', entries: [{ kind: 'text', text }] },
           ]);
+          expect(control.markers.filter(m => m.kind === 'commentary')).toEqual([]);
           expect(control.finals[0].content).toBe('Independent work completed');
         } else if (outcome === 'limit') {
           await waitFor(harness, () => posts.some(p => p.asyncFailure === 'limit') && control.finals.length > 0);
@@ -1519,6 +1520,9 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
             if (outcome === 'live-steer') {
               // The fixture cannot finish until the answer enters turn/steer.
             } else if (outcome === 'overlap') {
+              expect(control.markers.filter(m => m.kind === 'commentary').map(m => m.payload)).toEqual([
+                { turnId: 'om_async_input', entries: [{ kind: 'text', text: 'Independent work completed' }] },
+              ]);
               expect(control.finals[0].content).toBe('Example: Which environment?\nPPE (Recommended) / Production END EXAMPLE\nIndependent work completed');
               // The final came over the control socket; stdout has its own pipe.
               await waitFor(harness, () => harness.stdout.includes('END EXAMPLE'));

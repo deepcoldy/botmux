@@ -5,7 +5,7 @@ import { t } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async () => true) }));
 
-import { SessionPromptInjectionBulk, SessionPromptInjectionFleet } from '../src/dashboard/web/session-prompt-injection.js';
+import { SessionPromptInjectionBulk } from '../src/dashboard/web/session-prompt-injection.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 let renderer: TestRenderer.ReactTestRenderer;
@@ -195,57 +195,5 @@ describe('scoped existing-session mode control', () => {
     const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => node.children.join(''));
     expect(alerts.some(text => text.includes('bot_not_configured'))).toBe(true);
     expect(alerts.some(text => text.includes('请重试查询状态'))).toBe(false);
-  });
-});
-
-describe('fleet multi-bot entry', () => {
-  async function renderFleet() {
-    await act(async () => { renderer = TestRenderer.create(createElement(SessionPromptInjectionFleet, { bots })); });
-  }
-  async function clickFleet() { await act(async () => { renderer.root.findByType('button').props.onClick(); }); }
-  it('pins all confirmed ids even in the all-bots case', async () => {
-    fetchWith(async () => response([]));
-    await renderFleet();
-    expect(renderer.root.findAllByType('select')).toHaveLength(1);
-    await clickFleet();
-    expect(calls[0]).toMatchObject({ method: 'POST', body: { mode: 'none', botIds: ['a', 'b'] } });
-  });
-  it('submits an explicit subset and the chosen temporary mode', async () => {
-    fetchWith(async () => response([]));
-    await renderFleet();
-    const inputs = renderer.root.findAllByType('input');
-    await act(async () => { inputs[0].props.onChange({ target: { checked: false } }); });
-    const boxes = renderer.root.findAllByType('input');
-    await act(async () => { boxes[1].props.onChange({ target: { checked: true } }); });
-    await act(async () => { boxes[2].props.onChange({ target: { checked: true } }); });
-    await act(async () => { renderer.root.findByType('select').props.onChange({ target: { value: 'default' } }); });
-    await clickFleet();
-    expect(calls[0].body).toEqual({ mode: 'default', botIds: ['a', 'b'] });
-  });
-  it('pins the confirmed fleet ids so bots added while confirming are not included', async () => {
-    // P2 R3: opening "all" with A/B, then the roster grows to A/B/C before the
-    // user accepts; the POST must target the confirmed A/B snapshot, not bare {mode}.
-    let accept!: (value: boolean) => void;
-    vi.mocked(confirm).mockImplementationOnce(() => new Promise<boolean>(resolve => { accept = resolve; }));
-    fetchWith(async () => response([]));
-    await renderFleet();
-    await clickFleet();
-    await act(async () => {
-      renderer.update(createElement(SessionPromptInjectionFleet, { bots: [...bots, { larkAppId: 'c', botName: 'C' }] }));
-    });
-    await act(async () => { accept(true); await Promise.resolve(); });
-    expect(calls[0].body).toEqual({ mode: 'none', botIds: ['a', 'b'] });
-  });
-  it('does not dispatch when the confirmation is cancelled', async () => {
-    vi.mocked(confirm).mockResolvedValue(false);
-    fetchWith(async () => response([]));
-    await renderFleet(); await clickFleet();
-    expect(calls).toHaveLength(0);
-  });
-  it('keeps the apply button disabled for an empty subset', async () => {
-    fetchWith(async () => response([]));
-    await renderFleet();
-    await act(async () => { renderer.root.findAllByType('input')[0].props.onChange({ target: { checked: false } }); });
-    expect(renderer.root.findByType('button').props.disabled).toBe(true);
   });
 });

@@ -52,7 +52,6 @@ let setLarkRoot: (root: string | null) => void;
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'botmux-tua-status-'));
   vi.stubEnv('HOME', root);
-  vi.resetModules();
   ({ queryTriggerUserAuthStatus } = await import('../src/services/trigger-user-auth-status.js'));
   ({ bytedcliHomeFor } = await import('../src/services/bytedcli-auth.js'));
   const lark = await import('../src/services/lark-cli-auth.js');

@@ -2641,6 +2641,26 @@ describe('pi buildArgs', () => {
     expect(args).toContain('--session-id');
   });
 
+  it('keeps the own-dir --session-dir in scratchMode so cold resume finds existing history', () => {
+    const sid = '12345678-1234-4123-8123-123456789abc';
+    const ownDir = join(homedir(), '.pi', 'agent', 'sessions', 'botmux', sid);
+    mkdirSync(ownDir, { recursive: true });
+    writeFileSync(
+      join(ownDir, `2026-12-16T00-00-00-000Z_${sid}.jsonl`),
+      JSON.stringify({ type: 'session', version: 3, id: sid, cwd: '/tmp' }) + '\n',
+    );
+    try {
+      for (const scratchMode of [false, true]) {
+        const args = adapter.buildArgs({ sessionId: sid, resume: true, scratchMode });
+        const dirIdx = args.indexOf('--session-dir');
+        expect(dirIdx).toBeGreaterThanOrEqual(0);
+        expect(args[dirIdx + 1]).toBe(ownDir);
+      }
+    } finally {
+      rmSync(ownDir, { recursive: true, force: true });
+    }
+  });
+
   it('loads the turn-boundary extension on every spawn so mid-turn retries are not read as failures', () => {
     // Pi's `stopReason:"error"` is per-REQUEST and its loop retries inside the
     // same turn, so the transcript alone cannot say when a turn ended. The
@@ -2715,6 +2735,74 @@ describe('pi buildArgs', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-pi', resume: true, reasoningEffort: 'high' });
     expect(args).not.toContain('--thinking');
     expect(args[args.indexOf('--session-id') + 1]).toBe('sess-pi');
+  });
+
+  it('passes rotated resumeSessionId as --session-id when resuming, and keeps sessionId on fresh launch', () => {
+    const rotated = '22222222-2222-4222-8222-222222222222';
+    const resumed = adapter.buildArgs({
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      resume: true,
+      resumeSessionId: rotated,
+    });
+    expect(resumed[resumed.indexOf('--session-id') + 1]).toBe(rotated);
+
+    const fresh = adapter.buildArgs({
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      resume: false,
+      resumeSessionId: rotated,
+    });
+    expect(fresh[fresh.indexOf('--session-id') + 1]).toBe('11111111-1111-4111-8111-111111111111');
+  });
+
+  describe.each(piTurnBoundaryImplementations)('session state publishing: %s', (_name, load) => {
+    it('writes active sessionId/sessionFile/reason on session_start and stays inert without the env var', async () => {
+      const register = await load();
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-pi-ext-state-'));
+      const stateFile = join(dir, 'pi-active-session.json');
+      try {
+        const handlers: Record<string, (event?: any, ctx?: any) => any> = {};
+        register({ on: (event: string, handler: any) => { handlers[event] = handler; }, appendEntry: vi.fn() } as any);
+
+        // Without BOTMUX_PI_SESSION_STATE_FILE, standalone Pi / oh-my-pi writes nothing.
+        vi.stubEnv('BOTMUX_PI_SESSION_STATE_FILE', '');
+        handlers.session_start(
+          { type: 'session_start', reason: 'new' },
+          { sessionManager: { getSessionId: () => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', getSessionFile: () => join(dir, 't_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl') } },
+        );
+        expect(existsSync(stateFile)).toBe(false);
+
+        vi.stubEnv('BOTMUX_PI_SESSION_STATE_FILE', stateFile);
+        const newId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+        const newFile = join(dir, `2026-12-16T00-00-00-000Z_${newId}.jsonl`);
+        handlers.session_start(
+          { type: 'session_start', reason: 'new', previousSessionFile: '/old.jsonl' },
+          { sessionManager: { getSessionId: () => newId, getSessionFile: () => newFile } },
+        );
+        expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({
+          sessionId: newId,
+          sessionFile: newFile,
+          reason: 'new',
+        });
+
+        // Fallback when an older SessionManager exposes only getSessionFile().
+        const resumeId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+        const resumeFile = join(dir, `2026-12-16T00-01-00-000Z_${resumeId}.jsonl`);
+        writeFileSync(resumeFile, 'history\n');
+        handlers.session_start(
+          { type: 'session_start', reason: 'resume' },
+          { sessionManager: { getSessionFile: () => resumeFile } },
+        );
+        expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({
+          sessionId: resumeId,
+          sessionFile: resumeFile,
+          sessionFileOffset: Buffer.byteLength('history\n'),
+          reason: 'resume',
+        });
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe.each(piTurnBoundaryImplementations)('resume fallback: %s', (_name, load) => {
@@ -4755,10 +4843,14 @@ describe('buildResumeCommand', () => {
     expect(a.buildResumeCommand?.({ sessionId: 'bm-ag' })).toBeNull();
   });
 
-  it('pi emits `pi --session-id <sessionId>`', () => {
+  it('pi prefers cliSessionId (after /new or /resume) and falls back to sessionId', () => {
     const a = createPiAdapter('/bin/pi');
-    expect(a.buildResumeCommand?.({ sessionId: 'bm-pi', cliSessionId: 'ignored' }))
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-pi', cliSessionId: 'cli-pi-99' }))
+      .toBe('pi --session-id cli-pi-99');
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-pi' }))
       .toBe('pi --session-id bm-pi');
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-pi', cliSessionId: 'bad;id $(whoami)' }))
+      .toBe("pi --session-id 'bad;id $(whoami)'");
   });
 
   it('oh-my-pi returns null when its isolated exact transcript is absent', () => {
@@ -5437,10 +5529,10 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
-      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.()).toBe(home('plugins'));
   });
 
   it('antigravity terminal and ACP adapters share ~/.gemini/config/mcp_config.json', () => {
@@ -5465,10 +5557,10 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
-      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.()).toBe(home('plugins'));
   });
 
   it.each([
@@ -5482,12 +5574,12 @@ describe('traex/coco sandbox authPaths', () => {
     // custom plugin cache is exposed; the default root is not widened with it.
     expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: custom })).toEqual([
       join(custom, 'traecli.toml'),
-      join(custom, 'plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
       join(custom, '.coco-rollouts-migrated'),
       join(custom, '.coco-migrated'),
     ]);
+    expect(adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: custom })).toBe(join(custom, 'plugins'));
     // The plugin cache never becomes a writable authPath or writable file.
     expect(adapter.sandboxWritableFiles?.({ TRAE_HOME: custom })).toEqual([join(custom, 'installation_id')]);
     // The RW state dir follows the TRAE_HOME the worker pins for the spawn.
@@ -5511,14 +5603,14 @@ describe('traex/coco sandbox authPaths', () => {
       for (const target of ['.', 'hooks', 'skills', external, 'missing-target']) {
         symlinkSync(target, plugins, 'dir');
         expect(
-          () => adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome }),
+          () => adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: traeHome }),
           `target=${target}`,
         ).toThrow(/expected a real directory/);
         rmSync(plugins);
       }
       // A real directory remains the supported cold-start layout.
       mkdirSync(plugins);
-      expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome })).toContain(plugins);
+      expect(adapter.sandboxPinnedReadonlyPath?.({ TRAE_HOME: traeHome })).toBe(plugins);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -108,9 +108,9 @@ describe('Unified bot creation in the real browser DOM', () => {
       state.job=job('completed',{externalBotCreated:true,saved:true,liveStarted:true,connectionId:'fixture-connection'});
       await page.getByRole('button',{name:'查看机器人列表'}).waitFor();await expectNoOverflow(page);await screenshot(page,`completed-${width}`);
       await page.getByRole('button',{name:'查看机器人列表'}).click();expect(new URL(page.url()).hash).toBe('#/bot-defaults?provider=wecom&bot=fixture-connection');
-      await page.locator('#bd-roster').getByText('新创建企微助理',{exact:true}).waitFor();
+      await page.locator('#bd-bot-selector .bd-bot-choice strong').filter({ hasText: '新创建企微助理' }).waitFor();
       await page.locator('[data-bot-name]').filter({hasText:'新创建企微助理'}).waitFor();
-      expect(await page.locator('#bd-roster .bd-roster-item.on').innerText()).toContain('新创建企微助理');
+      expect(await page.locator('#bd-bot-selector .bd-bot-choice strong').innerText()).toContain('新创建企微助理');
       const write=calls.find(call=>call.url.endsWith('/start'))!;expect(write.body).toMatchObject({platform:'wecom',appName:'项目助理',backend:'pty',mode:'qr'});expect(write.csrf).toBe('fixture-csrf');expect(errors).toEqual([]);
     } finally {await page.close();}
   },20_000);

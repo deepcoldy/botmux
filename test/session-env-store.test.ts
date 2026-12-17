@@ -106,6 +106,25 @@ describe('bot layer (bots.json env + envUnset)', () => {
     expect(readBot().env).toEqual({ ZDOTDIR: '/z' });
   });
 
+  it('persists the exact hosted-proxy port range while keeping other BOTMUX keys reserved', async () => {
+    const { registry, store } = await loaded();
+    const key = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+    const saved = await store.applyBotSessionEnvRequest('app_a', [
+      { op: 'set', key, value: '30000-30019' },
+    ]);
+    expect(saved.ok).toBe(true);
+    expect(readBot().env).toEqual({ [key]: '30000-30019' });
+    expect(registry.getBot('app_a').config.env).toEqual({ [key]: '30000-30019' });
+
+    const spec = store.findConfigField('env')!;
+    expect(store.coerceConfigValue(spec, `{"${key}":"31000-31019"}`))
+      .toEqual({ ok: true, value: { [key]: '31000-31019' } });
+    for (const reserved of ['BOTMUX_LARK_TOOL_PROXY_PORT', 'BOTMUX_LARK_TOOL_PROXY_PORTS_EXTRA']) {
+      expect(store.coerceConfigValue(spec, `{"${reserved}":"30000-30019"}`))
+        .toEqual({ ok: false, reason: 'reserved_env' });
+    }
+  });
+
   it('refuses a save that would grow the bot layer past the pane-argv budget', async () => {
     const { store } = await loaded({ larkToolBinding: false });
     expect((await store.applyBotSessionEnvRequest('app_a', [{ op: 'set', key: 'A', value: 'x'.repeat(3000) }])).ok).toBe(true);

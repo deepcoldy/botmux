@@ -84,6 +84,8 @@ export interface PluginCardActionsContribution {
   schemaVersion: 1;
   actions?: string[];
   actionPrefixes?: string[];
+  /** Opt in to provenance-bound `botmux.micro_feedback.*` callback routing. */
+  microFeedback?: true;
   endpoint: string;
 }
 

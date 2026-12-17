@@ -53,7 +53,7 @@ import {
   resolveCodexLaunchReasoningEffort,
 } from './services/codex-reasoning-effort.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
-import { CodexAppCotCollector, prepareCodexAppCotMarker } from './services/codex-app-cot.js';
+import { CodexAppCotCollector, prepareCodexAppCotMarker, prepareCodexCommentaryMarker } from './services/codex-app-cot.js';
 import { CodexAppSideQuestion } from './services/codex-app-side-question.js';
 
 import { bridgeCodexPermissionRequest, bridgeCodexUserInput, postCodexAsk } from './services/codex-user-input.js';
@@ -474,7 +474,9 @@ class AppServerClient {
   constructor(codexBin: string, cwd: string) {
     this.child = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
       cwd,
-      env: process.env,
+      // Capability hint for integrations that otherwise send their own cards.
+      // The daemon still applies the live chat/turn display policy per update.
+      env: { ...process.env, BOTMUX_CODEX_COMMENTARY_SUPPORTED: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -1093,7 +1095,10 @@ function publishTurnThinking(turn: ActiveTurn, method: string, params: JsonObjec
   if (privateIntermediateOutput(turn)) return;
   const entries = cotCollector.observe(method, params);
   const replyTurnId = replyOwner(turn)?.replyTurnId;
-  if (!replyTurnId || entries.length === 0) return;
+  if (!replyTurnId) return;
+  const commentary = prepareCodexCommentaryMarker(replyTurnId, method, params.item);
+  if (commentary) emitMarker('commentary', commentary);
+  if (!entries.length) return;
   const marker = prepareCodexAppCotMarker(replyTurnId, entries);
   if (marker) emitMarker('thinking', marker);
 }

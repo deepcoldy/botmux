@@ -15196,15 +15196,8 @@ async function cmdSend(
           process.exit(2);
         }
       }
-      const { resolvePluginCardActionRoute } = await import('./core/plugins/card-actions/gateway.js');
-      const { isBotmuxCardAction } = await import('./core/card-action-namespace.js');
-      callbackPolicy = {
-        allowsAction(action: string): boolean {
-          if (isBotmuxCardAction(action)) return false;
-          const route = resolvePluginCardActionRoute(enabledRecords, action);
-          return route.kind === 'matched' && route.record.id === pluginCardActionId;
-        },
-      };
+      const { createPluginCardCallbackPolicy } = await import('./core/plugins/card-actions/gateway.js');
+      callbackPolicy = createPluginCardCallbackPolicy(enabledRecords, pluginCardActionId);
     }
     const normalizedCard = normalizeInteractiveCardInput(rawCard, { callbackPolicy });
     if (!normalizedCard.ok) { console.error(`botmux send: ${normalizedCard.error}`); process.exit(2); }
@@ -25470,6 +25463,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'topic-indexer') await import('./index-topic-indexer.js');
   else if (__entrySubcommand === 'topic-search-query') await import('./index-topic-search-query.js');
   else if (__entrySubcommand === 'sandbox-network-runner') await import('./sandbox-network-runner.js');
+  else if (__entrySubcommand === 'sandbox-mount-launcher') await import('./sandbox-mount-launcher.js');
   else if (__entrySubcommand === 'program-status-relay') await import('./program-status-relay.js');
   else if (__entrySubcommand === 'reply-file-sanitizer') {
     await import('./reply-file-sanitizer.js');

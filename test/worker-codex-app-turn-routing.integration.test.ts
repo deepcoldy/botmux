@@ -183,11 +183,23 @@ function replacementInit(
   };
 }
 
+// Hosted 4-vCPU Bun shards run four heavy real-worker files concurrently; each
+// case spawns a Node+tsx worker, the built codex-app runner and often a private
+// tmux server. The old shared 20s waitFor budget expired at ~20.1-24s on the
+// cold worker/runner authentication chain under that load (#5407). Follow the
+// repo's real-worker convention (60s startup / 30s event / 120s case, #4513
+// family): every wait still returns on its deterministic signal, so the caps
+// only bound a genuinely stuck chain. Explicit shorter budgets that encode
+// product timers (compact recovery, exit teardown) are intentionally kept.
+const STARTUP_TIMEOUT_MS = 60_000;
+const EVENT_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 120_000;
+
 function waitFor(
   child: ChildProcess,
   logs: string[],
   predicate: () => boolean,
-  timeoutMs = 20_000,
+  timeoutMs = EVENT_TIMEOUT_MS,
 ): Promise<void> {
   if (predicate()) return Promise.resolve();
   return new Promise((resolvePromise, rejectPromise) => {
@@ -242,7 +254,7 @@ describe.skipIf(process.platform !== 'linux')('Codex App worker engine identity'
       });
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
       await waitFor(child, logs, () => readJsonLines<{ ack: number }>(report).some(entry => entry.ack === 1)
-        && messages.some(message => message.type === 'prompt_ready'));
+        && messages.some(message => message.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       const proofs = readJsonLines<{ proofs: Array<{ pid: number; procStart: string }> }>(report)[0]!.proofs;
       expect(messages.findLast(message => message.type === 'local_process_attestation')).toMatchObject({
         enginePid: proofs[0]!.pid, engineProcStart: proofs[0]!.procStart,
@@ -287,7 +299,7 @@ describe.skipIf(process.platform !== 'linux')('Codex App worker engine identity'
         expect(messages.findLast(message => message.type === 'local_process_attestation'))
           .not.toHaveProperty('enginePid');
       }
-    },
+    }, CASE_TIMEOUT_MS,
   );
 
   it.skipIf(!pidNamespaceAvailable).each(['pty', 'tmux'] as const)(
@@ -339,7 +351,7 @@ describe.skipIf(process.platform !== 'linux')('Codex App worker engine identity'
       expect(Number(status.match(/^NSpid:\s+(.+)$/m)![1]!.trim().split(/\s+/).at(-1))).toBe(namespacePid);
       expect(messages.filter(message => message.type === 'error')).toEqual([]);
       expect(child.exitCode).toBeNull();
-    },
+    }, CASE_TIMEOUT_MS,
   );
 
   it.each(['pty', 'tmux'] as const)('%s resumes the existing thread after a real idle app-server exit', async backendType => {
@@ -392,7 +404,7 @@ describe.skipIf(process.platform !== 'linux')('Codex App worker engine identity'
       .toEqual(['thread-fake']);
     expect(requests.filter(request => request.method === 'turn/start').map(request => request.params.clientUserMessageId))
       .toEqual(['om_idle_before', 'om_idle_after', 'om_idle_next']);
-  });
+  }, CASE_TIMEOUT_MS);
 
   it.each(['oncall', 'scratch', 'environment', 'legacy-read'] as const)(
     'rejects an unsupported Linux file sandbox immediately: %s', async mode => {
@@ -554,7 +566,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   // Blocking 2 (codex review 4849144576): the runner aggregates four-bucket
   // token usage into the signed final marker, but the worker's final_output IPC
@@ -590,6 +602,7 @@ describe('Codex App worker queued-turn attribution', () => {
         FAKE_CODEX_VERSION: '0.136.0',
         FAKE_CODEX_BEHAVIOR: 'success',
         FAKE_TOKEN_USAGE: '1',
+        FAKE_COMMENTARY: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -624,6 +637,11 @@ describe('Codex App worker queued-turn attribution', () => {
       const final = messages.find(
         (message): message is Extract<WorkerToDaemon, { type: 'final_output' }> => message.type === 'final_output',
       );
+      expect(messages.filter(m => m.type === 'codex_commentary')).toMatchObject([
+        { turnId: init.turnId, text: 'First finding.' },
+      ]);
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'turn_progress', turnId: init.turnId, stage: 'model_output' }));
+      expect(messages.some(m => m.type === 'turn_execution_started' && m.turnId === init.turnId)).toBe(true);
       // fixture total inputTokens=100, cachedInputTokens=40, outputTokens=30,
       // cacheWriteInputTokens=0 → runner four buckets: fresh input 60, output 30,
       // cacheRead 40, cacheCreate 0. The worker MUST forward this verbatim.
@@ -636,7 +654,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   // Blocking 2 companion: a malformed/poisoned tokenUsage packet must leave the
   // final_output usage absent (normalizeFinalUsage drops non-integer/negative),
@@ -708,7 +726,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it.each(['retry-exhausted-429', 'quoted-429'])('projects only a proven native rate limit: %s', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-rate-'));
@@ -742,7 +760,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it.each(['legacy-rate', 'structured-rate'])('uses the signed runner capability before suppressing screen 429 (%s)', async mode => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-rate-capability-'));
@@ -761,7 +779,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(message => message.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(message => message.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       writeFileSync(trigger, 'go');
       await waitFor(child, logs, () => messages.some(message => message.type === 'screen_update' && message.content.includes('429 Too Many Requests')));
       const frame = messages.find(message => message.type === 'screen_update' && message.content.includes('429 Too Many Requests'));
@@ -769,7 +787,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it('native compact traverses the worker control socket and restores readiness', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-'));
@@ -783,7 +801,7 @@ describe('Codex App worker queued-turn attribution', () => {
     const child = spawnWorker(root, sessionId, fakeCodex, logPath, 'success', logs, messages);
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'om_compact', content: '/compact' });
       await waitFor(child, logs, () => messages.some(m => m.type === 'turn_terminal')
@@ -797,7 +815,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 
   it('warns once for the first uncertain compact but stays quiet on repeated unattended retries', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-notify-'));
@@ -817,7 +835,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
 
       // First unattended compact: the one genuine uncertainty is reported once.
@@ -850,7 +868,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('leaves an idle auto-compact uncertainty notice to the daemon sweep', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-idle-notify-'));
@@ -868,7 +886,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId, content: '/compact' });
       await waitFor(child, logs, () => messages.some(m => m.type === 'turn_terminal' && m.turnId === turnId));
@@ -880,7 +898,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('fails the worker generation closed when an uncertain compact terminal is permanently lost', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-lost-'));
@@ -898,7 +916,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       child.send({ type: 'raw_input', turnId: 'auto-compact:lost', content: '/compact' });
       await waitFor(child, logs, () => messages.some(
         m => m.type === 'user_notify' && m.turnId === 'auto-compact:lost',
@@ -913,7 +931,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 30_000);
+  }, CASE_TIMEOUT_MS);
 
   it.each(['om_compact_early_fatal', 'auto-compact:idle:early_fatal'])('settles compact before an early runner fatal, %s', async turnId => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-early-fatal-'));
@@ -928,7 +946,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId, content: '/compact' });
       await waitForChildExit(child, logs, 20_000);
@@ -941,7 +959,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('settles a pending native compact exactly once when the CLI generation restarts', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-restart-'));
@@ -957,7 +975,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       child.send({ type: 'raw_input', turnId: 'om_compact_restart', content: '/compact' });
       await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
       child.send({ type: 'restart', reason: 'operator', attemptId: 'restart-during-compact' });
@@ -971,7 +989,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('does not spend the replacement generation warning budget on an old auto-compact close', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-restart-auto-'));
@@ -989,7 +1007,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:old-generation', content: '/compact' });
       await waitFor(child, logs, () => readRequests(logPath).some(request => request.method === 'thread/compact/start'));
@@ -997,7 +1015,7 @@ describe('Codex App worker queued-turn attribution', () => {
       await waitFor(child, logs, () => messages.some(
         m => m.type === 'turn_terminal' && m.turnId === 'auto-compact:old-generation',
       ), 10_000);
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       expect(messages.filter(m => m.type === 'user_notify' && m.turnId === 'auto-compact:old-generation')).toHaveLength(1);
 
       writeFileSync(compactModePath, 'rpc-error');
@@ -1009,7 +1027,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('warns once across repeated unattended compacts when the RPC keeps failing definitely', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-rpcerr-'));
@@ -1027,7 +1045,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:e1', content: '/compact' });
       await waitFor(child, logs, () => messages.some(
@@ -1036,7 +1054,7 @@ describe('Codex App worker queued-turn attribution', () => {
 
       // Wait for the runner to settle back to ready before the coordinator's
       // next cooldown-dispatched attempt.
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:e2', content: '/compact' });
       await waitFor(child, logs, () => messages.some(
@@ -1047,7 +1065,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('warns once per generation when an older runner has no compact capability', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-compact-no-capability-'));
@@ -1065,7 +1083,7 @@ describe('Codex App worker queued-turn attribution', () => {
     });
     try {
       child.send(replacementInit(sessionId, fakeCodex, '', { backendType: 'pty' }));
-      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'));
+      await waitFor(child, logs, () => messages.some(m => m.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
       messages.length = 0;
       child.send({ type: 'raw_input', turnId: 'auto-compact:no-capability-1', content: '/compact' });
       await waitFor(child, logs, () => messages.some(
@@ -1086,7 +1104,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('steers the public messages and keeps the private attachment in its own reply', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-worker-duty-'));
@@ -1136,7 +1154,7 @@ describe('Codex App worker queued-turn attribution', () => {
       const privateStart = requests.find(r => r.method === 'turn/start' && r.params.clientUserMessageId === ids[3]);
       expect(privateStart?.params.input).toContainEqual({ type: 'localImage', path: screenshot, detail: 'original' });
     } finally { await stopChild(child); }
-  }, 30_000);
+  }, CASE_TIMEOUT_MS);
 
   it.each(['steer', 'steer-429'])('settles only the last member of an ordered steer group with the real outcome (%s)', async behavior => {
     // Blocking 1 end-to-end through the worker: two follow-ups steer into an open
@@ -1270,7 +1288,7 @@ describe('Codex App worker queued-turn attribution', () => {
     } finally {
       await stopChild(child);
     }
-  }, 25_000);
+  }, CASE_TIMEOUT_MS);
 });
 
 describe('Codex App worker replacement durable handoff', () => {
@@ -1346,7 +1364,7 @@ describe('Codex App worker replacement durable handoff', () => {
     expect(logs.join('')).toContain('worker replacement requires exact recovery');
     expect(readRequests(requestLog).filter(request => request.method === 'turn/start'))
       .toHaveLength(1);
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 
   it('reattaches a surviving tmux runner and settles its unacked final with an empty replacement prompt', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-replace-'));
@@ -1436,7 +1454,7 @@ describe('Codex App worker replacement durable handoff', () => {
     });
     expect(logs2.join('')).toContain('warm reattach');
     expect(readRequests(requestLog).filter(request => request.method === 'turn/start')).toHaveLength(1);
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 
   it('replaces a surviving runner it cannot authenticate on the server that pane lives on', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-unauth-'));
@@ -1500,7 +1518,7 @@ describe('Codex App worker replacement durable handoff', () => {
     let survivorAlive = true;
     try { process.kill(Number(survivingRunner), 0); } catch { survivorAlive = false; }
     expect(survivorAlive).toBe(false);
-  }, 45_000);
+  }, CASE_TIMEOUT_MS);
 
   it('kills a rejected fresh generation on the server its pane lives on', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-reject-'));
@@ -1540,7 +1558,7 @@ describe('Codex App worker replacement durable handoff', () => {
     expect(logs.join('')).toContain('cannot adopt a recovered prepared dispatch');
     expect(paneSeen).toBe(true);
     expect(paneAlive()).toBe(false);
-  }, 45_000);
+  }, CASE_TIMEOUT_MS);
 
   it('holds N+1 behind replayed empty N until daemon durability ACKs final-end', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-codex-empty-replace-'));
@@ -1669,7 +1687,7 @@ describe('Codex App worker replacement durable handoff', () => {
     expect(order).toEqual(['final-first', 'ack-first', 'submit-second', 'final-second']);
     expect(readRequests(requestLog).filter(request => request.method === 'turn/start'))
       .toHaveLength(2);
-  }, 40_000);
+  }, CASE_TIMEOUT_MS);
 
   it('R7-B2: worker durable superseded expansion — each member persists (codexAppSettlement), commits only after ACK, clears awaiting on the real final, and a genuine second cycle runs (no wedge)', async () => {
     // WORKER-SIDE of the round-trip (the daemon-side ledger preview/store/ACK is
@@ -1875,7 +1893,7 @@ describe('Codex App worker replacement durable handoff', () => {
     } finally {
       await stopChild(worker);
     }
-  }, 45_000);
+  }, CASE_TIMEOUT_MS);
 });
 
 it('correlates Codex App side answers to the exact Feishu message while the business turn stays live', async () => {
@@ -1918,7 +1936,7 @@ it('correlates Codex App side answers to the exact Feishu message while the busi
   } finally {
     await stopChild(worker);
   }
-}, 45_000);
+}, CASE_TIMEOUT_MS);
 
 describe('Codex App worker native stop', () => {
   it('settles the exact interrupted dispatch and accepts another turn on the same thread', async () => {
@@ -1987,7 +2005,7 @@ describe('Codex App worker native stop', () => {
       { threadId: 'thread-fake', turnId: 'turn-fake-2' },
     ]);
     expect(worker.exitCode).toBeNull();
-  }, 45_000);
+  }, CASE_TIMEOUT_MS);
 });
 
 describe('Codex App worker live effort', () => {
@@ -2033,7 +2051,7 @@ describe('Codex App worker live effort', () => {
     expect(requests.filter(r => r.method === 'turn/settings/update').map(r => r.params)).toEqual([
       { threadId: 'thread-fake', turnId: 'turn-fake-1', effort: 'high' },
     ]);
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 });
 
 describe('Codex App resume reasoning gate', () => {
@@ -2082,7 +2100,7 @@ child.on('exit', code => process.exit(code ?? 1));
     const worker = spawnWorker(root, sessionId, fakeCodex, requestLog, 'success', logs, messages);
     worker.send(resumeInit(sessionId, fakeCodex, requestLog, 'success'));
     await waitFor(worker, logs, () => readRequests(requestLog).some(r => r.method === 'thread/resume')
-      && messages.some(message => message.type === 'prompt_ready'));
+      && messages.some(message => message.type === 'prompt_ready'), STARTUP_TIMEOUT_MS);
 
     const resume = readRequests(requestLog).find(r => r.method === 'thread/resume');
     expect(resume.params.config?.model_reasoning_effort).toBeUndefined();
@@ -2090,7 +2108,7 @@ child.on('exit', code => process.exit(code ?? 1));
     expect(existsSync(probeLog)).toBe(false);
     expect(messages.filter(message => message.type === 'user_notify'
       && message.message.includes('本次启动未使用思考强度'))).toEqual([]);
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 
   it('missing-thread fallback still gates the real fresh thread/start and notifies once', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-resume-fallback-gate-'));
@@ -2118,5 +2136,5 @@ child.on('exit', code => process.exit(code ?? 1));
       turnId: 'om_resume_gate',
       message: expect.stringContaining('已按 CLI 默认强度启动；设置未改动'),
     });
-  }, 35_000);
+  }, CASE_TIMEOUT_MS);
 });

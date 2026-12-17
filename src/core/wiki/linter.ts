@@ -7,6 +7,8 @@ import {
   statSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import MarkdownIt from 'markdown-it';
+import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import { parse as parseYaml } from 'yaml';
 import {
   countWikiLines,
@@ -42,6 +44,26 @@ const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_MARKDOWN_LINK_NESTING = 64;
 const PRIVATE_IM_ID_RE = /(?<![A-Za-z0-9_])(oc|ou|om|omt|on|cli)_[A-Za-z0-9]{12,}\b/g;
+// Only run block parsing; the bounded scanner handles inline links. Retain the
+// source of consumed definitions for raw-target checks, including duplicates.
+const markdownBlocks = new MarkdownIt({ html: false });
+// Lint destinations without rendering them; unsafe schemes must remain visible
+// to the linter's own target classification rather than disappearing as prose.
+markdownBlocks.validateLink = () => true;
+const referenceRule = (markdownBlocks.block.ruler as unknown as {
+  __rules__: Array<{ name: string; alt: string[]; fn: RuleBlock }>;
+}).__rules__.find(rule => rule.name === 'reference');
+if (!referenceRule) throw new Error('markdown-it reference rule is unavailable');
+const parseReferenceBlock = referenceRule.fn;
+markdownBlocks.block.ruler.at('reference', (state, startLine, endLine, silent) => {
+  const consumed = parseReferenceBlock(state, startLine, endLine, silent);
+  if (consumed && !silent) {
+    const token = state.push('wiki_reference', '', 0);
+    token.map = [startLine, state.line];
+    token.content = state.getLines(startLine, state.line, state.blkIndent, false);
+  }
+  return consumed;
+}, { alt: referenceRule.alt });
 
 interface SecretRule {
   readonly id: string;
@@ -177,50 +199,6 @@ export function parseWikiFrontmatter(rawContent: string): ParsedFrontmatterResul
   };
 }
 
-/**
- * Replaces fenced code block bodies with empty lines while keeping line numbers intact.
- */
-function stripFencedCodeBlocksPreserveLines(markdown: string): string {
-  const lines = markdown.split(/\r?\n/);
-  const output: string[] = [];
-  let inFence = false;
-  let fenceChar = '';
-  let fenceLen = 0;
-
-  for (const line of lines) {
-    if (!inFence) {
-      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-      if (openMatch) {
-        const marker = openMatch[1] ?? '';
-        const info = openMatch[2] ?? '';
-        const char = marker[0] ?? '';
-        // CommonMark: backtick fence info strings cannot contain backticks.
-        if (char === '~' || !info.includes('`')) {
-          inFence = true;
-          fenceChar = char;
-          fenceLen = marker.length;
-          output.push('');
-          continue;
-        }
-      }
-      output.push(line);
-    } else {
-      const trimmed = line.replace(/^ {0,3}/, '');
-      const closeRe = fenceChar === '`'
-        ? new RegExp(`^\`{${fenceLen},}[ \\t]*$`)
-        : new RegExp(`^~{${fenceLen},}[ \\t]*$`);
-      if (closeRe.test(trimmed)) {
-        inFence = false;
-        fenceChar = '';
-        fenceLen = 0;
-      }
-      output.push('');
-    }
-  }
-
-  return output.join('\n');
-}
-
 function normalizeMarkdownLinkLabel(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ').toLowerCase();
 }
@@ -291,7 +269,8 @@ function buildCodeSpanIndex(text: string): CodeSpanIndex {
   const read = (start: number): CodeSpanRead => {
     const run = runLengthAt.get(start) ?? 0;
     if (run === 0) return { next: start + 1, newlines: 0, closed: false };
-    const positions = positionsByLength.get(run)!;
+    const positions = positionsByLength.get(run);
+    if (!positions) return { next: start + run, newlines: 0, closed: false };
     let lo = 0;
     let hi = positions.length;
     while (lo < hi) {
@@ -485,7 +464,7 @@ interface ParsedReferenceDefinitions {
   readonly definitionLineIndices: ReadonlySet<number>;
 }
 
-function parseReferenceDefinitionsInternal(strippedMarkdown: string): ParsedReferenceDefinitions {
+function parseReferenceDefinitionParagraph(strippedMarkdown: string): ParsedReferenceDefinitions {
   const lines = strippedMarkdown.split('\n');
   const codeStarts = inlineCodeStartByPosition(strippedMarkdown);
   const lineOffsets: number[] = [];
@@ -583,6 +562,64 @@ function parseReferenceDefinitionsInternal(strippedMarkdown: string): ParsedRefe
   }
 
   return { definitions, byLabel, definitionLineIndices };
+}
+
+/** Strip code and discover definitions with CommonMark container boundaries. */
+function prepareMarkdownLinkScan(markdown: string): {
+  stripped: string;
+  parsedDefs: ParsedReferenceDefinitions;
+} {
+  const source = markdown.replace(/\r\n?/g, '\n');
+  const tokens: ReturnType<MarkdownIt['parse']> = [];
+  markdownBlocks.block.parse(source, markdownBlocks, {}, tokens);
+  const lines = source.split('\n');
+  const definitions: ReferenceLinkDefinition[] = [];
+  const byLabel = new Map<string, ReferenceLinkDefinition>();
+  const definitionLineIndices = new Set<number>();
+
+  // Flat token stream with block open/close markers; track whether the current
+  // token sits inside a blockquote or list item. Container paragraphs are only
+  // trusted via the strict `wiki_reference` signal below: a `[label]: target`
+  // line that continues an existing container paragraph is prose under
+  // CommonMark (a reference definition cannot interrupt a paragraph), and the
+  // lenient legacy paragraph scan must not manufacture a definition there.
+  // At top level the same lenient scan is retained for historical fixtures.
+  let containerDepth = 0;
+
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const token = tokens[idx]!;
+    if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
+      containerDepth += 1;
+    } else if (token.type === 'blockquote_close' || token.type === 'list_item_close') {
+      containerDepth -= 1;
+    }
+    if (!token.map) continue;
+    const [start, end] = token.map;
+    if (token.type === 'fence' || token.type === 'code_block') {
+      for (let line = start; line < end; line += 1) lines[line] = '';
+    } else if (token.type === 'wiki_reference'
+      || (token.type === 'inline'
+        && containerDepth === 0
+        && tokens[idx - 1]?.type === 'paragraph_open')) {
+      // Paragraph content has quote/list prefixes removed. Parse each paragraph
+      // separately so a destination/title cannot leak into a sibling list item.
+      // A tab right after a blockquote marker is accounted for via tShift by
+      // markdown-it's reference rule but left in getLines() output, so the
+      // captured first line can still begin with a tab. Remove that leading
+      // horizontal whitespace; this never changes the number of lines and thus
+      // keeps the source-line offset below valid.
+      const content = token.content.replace(/^[ \t]+/, '');
+      const parsed = parseReferenceDefinitionParagraph(content);
+      for (const definition of parsed.definitions) {
+        const located = { ...definition, line: definition.line + start };
+        definitions.push(located);
+        if (!byLabel.has(located.label)) byLabel.set(located.label, located);
+      }
+      for (const line of parsed.definitionLineIndices) definitionLineIndices.add(line + start);
+    }
+  }
+
+  return { stripped: lines.join('\n'), parsedDefs: { definitions, byLabel, definitionLineIndices } };
 }
 
 function maskDefinitionLinesPreserveLines(
@@ -927,8 +964,7 @@ function scanMarkdownLinks(
  * escaped brackets.
  */
 export function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
-  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
-  const parsedDefs = parseReferenceDefinitionsInternal(stripped);
+  const { stripped, parsedDefs } = prepareMarkdownLinkScan(markdown);
   const maskedText = maskDefinitionLinesPreserveLines(stripped, parsedDefs.definitionLineIndices);
   return scanMarkdownLinks(maskedText);
 }
@@ -939,8 +975,7 @@ export function extractMarkdownLinks(markdown: string): ExtractedMarkdownLink[] 
  * definitions in the same document, preserving exact 1-based line numbers.
  */
 export function extractResolvedMarkdownLinks(markdown: string): ExtractedMarkdownLink[] {
-  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
-  const parsedDefs = parseReferenceDefinitionsInternal(stripped);
+  const { stripped, parsedDefs } = prepareMarkdownLinkScan(markdown);
   const maskedText = maskDefinitionLinesPreserveLines(stripped, parsedDefs.definitionLineIndices);
   return scanMarkdownLinks(
     maskedText,
@@ -959,8 +994,7 @@ interface DiscoveredFile {
  * validates all definition targets with exact 1-based line numbers.
  */
 export function extractReferenceDefinitionLinks(markdown: string): ExtractedMarkdownLink[] {
-  const stripped = stripFencedCodeBlocksPreserveLines(markdown);
-  const { definitions } = parseReferenceDefinitionsInternal(stripped);
+  const { parsedDefs: { definitions } } = prepareMarkdownLinkScan(markdown);
   return definitions.map((def) => ({
     rawTarget: def.rawTarget,
     line: def.line,
@@ -1254,10 +1288,17 @@ export function lintCompiledWiki(
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
-    const links: ExtractedMarkdownLink[] = [
-      ...extractMarkdownLinks(content),
-      ...extractReferenceDefinitionLinks(content),
-    ];
+    let links: ExtractedMarkdownLink[];
+    try {
+      links = [
+        ...extractMarkdownLinks(content),
+        ...extractReferenceDefinitionLinks(content),
+      ];
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      errors.push(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`);
+      continue;
+    }
 
     for (const link of links) {
       const classified = classifyLinkTarget(link.rawTarget);

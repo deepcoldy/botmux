@@ -3,7 +3,7 @@ import { parseBotSteerDirective } from './bot-steer-directive.js';
 import { isHistoryInput } from '../utils/duty-steering.js';
 import { isDutyTurn, privateHistoryDeliveryContext } from '../utils/duty-turn.js';
 import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { config } from '../config.js';
 import { resolveAssistantSpawn } from './assistant-spawn.js';
 import { bindWebhookToolCredential, clearWebhookToolCredential, rememberWebhookGitPreDispatchProcesses } from './webhook-tool-credential.js';
@@ -46,8 +46,8 @@ import { beginReplyTargetTurn } from './reply-target.js';
 import { renderInboundMessageLocation } from './reply-message.js';
 import { getChatMode, getMessageChatId, sendMessage, replyMessage, resolveUnionIdFromOpenIdStrict, type ChatMode } from '../im/lark/client.js';
 import { resolveRegularGroupMode, type ChatReplyMode } from '../services/chat-reply-mode-store.js';
-import { localeForBot, t, type Locale } from '../i18n/index.js';
-import { validateWorkingDir } from './working-dir.js';
+import { localeForBot, t } from '../i18n/index.js';
+import { resolveNativeGatewayWorkingDirectory, validateWorkingDir } from './working-dir.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput, ensureSessionWhiteboard, getAvailableBots, rememberLastCliInput } from './session-manager.js';
 import { stageSessionTurnInbound } from '../services/session-turns.js';
 import { markSessionActivity } from './session-activity.js';
@@ -69,7 +69,7 @@ import { currentDeviceIsolationFreezeLease } from './device-isolation-activation
 import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionKey, larkTransportEnabled, isHttpVirtualSession } from './types.js';
-import type { TriggerErrorCode, TriggerRequest, TriggerResponse } from '../services/trigger-types.js';
+import type { TriggerErrorCode, TriggerRequest, TriggerResponse, WebhookWorkingDirAuthority } from '../services/trigger-types.js';
 import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
@@ -101,6 +101,10 @@ export interface TriggerSessionDeps {
   webhookCredentialProof?: string;
   /** Supplied by the host-only connector dispatch route; read only when opening a session. */
   connectorAgent?: ConnectorAgent;
+  /** Trusted webhook directory authority. The deferred form validates the raw
+   *  candidate after the durable lease lookup so filesystem/config changes
+   *  cannot change an exact retry's requestHash or replay verdict. */
+  webhookWorkingDir?: WebhookWorkingDirAuthority;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -462,27 +466,8 @@ function resolveWorkingDir(larkAppId: string, chatId: string, explicit?: string)
   return { ok: true, workingDir: v.resolvedPath, fromBotDefault };
 }
 
-/**
- * Resolve `options.connectorWorkingDirectory` against the configured root of a
- * fresh core-only session. In core-only mode `/api/trigger` is a public route
- * (no host HMAC), so this containment check is the only thing standing between
- * a caller and an arbitrary directory: the root and the candidate are both
- * resolved with realpath (symlinks followed) and the candidate must be the root
- * itself or lie below it. Returns the directory to run in, or undefined when
- * the candidate does not exist, escapes the root, or is not a usable directory.
- */
-export function resolveNativeGatewayWorkingDirectory(root: string, candidate: string, locale?: Locale): string | undefined {
-  try {
-    const realRoot = realpathSync(root);
-    const realCandidate = realpathSync(candidate);
-    const fromRoot = relative(realRoot, realCandidate);
-    const escapesRoot = fromRoot === '..' || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot);
-    if (escapesRoot) return undefined;
-    const validated = validateWorkingDir(realCandidate, locale);
-    return validated.ok ? validated.resolvedPath : undefined;
-  } catch {
-    return undefined;
-  }
+function realDirectory(path: string): string {
+  try { return realpathSync(path); } catch { return path; }
 }
 
 function activeBySessionId(activeSessions: Map<string, DaemonSession>, sessionId: string): DaemonSession | undefined {
@@ -1690,6 +1675,25 @@ async function dispatchSessionTurn(
       idempotencyTakeover = hit;
     }
   }
+  // Deferred webhook directories reach this point only after an exact durable
+  // replay had a chance to return above. On a lease miss, validate the current
+  // root and candidate before any session is opened; no root means the field is
+  // event data and selects no directory, matching the non-durable contract.
+  let executionWorkingDir = req.options?.workingDir;
+  if (typeof deps.webhookWorkingDir === 'object') {
+    const authority = deps.webhookWorkingDir;
+    const candidate = Object.hasOwn(authority, 'candidate') ? authority.candidate : req.options?.workingDir;
+    if (candidate !== undefined && (typeof candidate !== 'string' || !isAbsolute(candidate))) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'workingDir must be an absolute path' };
+    }
+    const root = authority.root;
+    executionWorkingDir = root && candidate !== undefined
+      ? resolveNativeGatewayWorkingDirectory(root, candidate)
+      : undefined;
+    if (root && candidate !== undefined && !executionWorkingDir) {
+      return { ok: false, triggerId, errorCode: 'bad_request', error: 'workingDir must be an existing directory inside the connector workingDirRoot' };
+    }
+  }
   if (deps.connectorAgent?.kind === 'template-replay-only') {
     return { ok: false, errorCode: 'bad_request', error: 'Unknown Agent alias for this connector' };
   }
@@ -1977,8 +1981,18 @@ async function dispatchSessionTurn(
       return { ok: false, errorCode: 'agent_template_conflict', error: 'Session uses another Agent template. Start a new topic.' };
     }
   };
+  // A webhook names its directory for the session it opens; an existing
+  // session keeps its own directory, so a different one is refused.
+  const workingDirConflict = (target: DaemonSession): TriggerResponse | undefined => {
+    const requested = deps.webhookWorkingDir ? executionWorkingDir : undefined;
+    if (requested === undefined) return;
+    const current = target.workingDir ?? target.session.workingDir;
+    if (current !== undefined && realDirectory(current) === realDirectory(requested)) return;
+    return { ok: false, triggerId, errorCode: 'bad_request',
+      error: `workingDir does not match the working directory of existing session ${target.session.sessionId}; omit workingDir or open a new topic` };
+  };
   if (dryRun) {
-    const conflict = ds && templateConflict(ds.session);
+    const conflict = ds && (templateConflict(ds.session) ?? workingDirConflict(ds));
     if (conflict) return conflict;
     return {
       ok: true,
@@ -2030,7 +2044,7 @@ async function dispatchSessionTurn(
       : runAsPerson;
     if (ownerOpenId && getStrictOwnerOpenId(larkAppId) !== owner?.openId) return ownerUnresolved();
     const checkExistingRunnable = (): TriggerResponse | undefined => {
-      const conflict = templateConflict(target.session);
+      const conflict = templateConflict(target.session) ?? workingDirConflict(target);
       if (conflict) return conflict;
       const policyError = webhookPolicyError(target);
       if (policyError) return policyError;
@@ -2644,7 +2658,7 @@ async function dispatchSessionTurn(
 
   if (ds) return deliverToExisting(ds);
 
-  let resolvedWd = resolveWorkingDir(larkAppId, chatId, req.options?.workingDir);
+  let resolvedWd = resolveWorkingDir(larkAppId, chatId, executionWorkingDir);
   const gatewayDirectory = req.options?.connectorWorkingDirectory;
   if (gatewayDirectory) {
     // Only a fresh HTTP virtual session of an apiOnly bot may pick a directory,
@@ -2667,7 +2681,7 @@ async function dispatchSessionTurn(
   if (assistantSpawn.kind === 'unclaimed') {
     return { ok: false, errorCode: 'trigger_failed', error: 'assistant mode: this chat has no assistant owner' };
   }
-  if (assistantSpawn.kind === 'owner' && req.options?.workingDir !== undefined) {
+  if (assistantSpawn.kind === 'owner' && executionWorkingDir !== undefined) {
     return { ok: false, errorCode: 'bad_request', error: 'assistant mode: options.workingDir is not supported; the session runs in the chat owner work dir' };
   }
   if (assistantSpawn.kind === 'owner' && runAs !== undefined) {

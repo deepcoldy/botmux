@@ -9,8 +9,8 @@ export class SessionPromptScopeError extends Error {
 export interface ResolvedPromptScope {
   botIds: string[];
   mode: PromptMode;
-  /** bot/agent: mode is derived from saved configuration; fleet: caller chose the mode. */
-  kind: 'bot' | 'agent' | 'fleet';
+  /** Mode and targets are derived from the selected Bot or Agent configuration. */
+  kind: 'bot' | 'agent';
 }
 
 function parseExpectedSnapshot(body: Record<string, unknown>): { mode: PromptMode; botIds: string[] } {
@@ -26,15 +26,7 @@ function parseExpectedSnapshot(body: Record<string, unknown>): { mode: PromptMod
   return { mode: expected.mode, botIds: expected.botIds as string[] };
 }
 
-/**
- * Resolve targets and mode.
- *
- * - `{botId, expected}` / `{agentId, expected}`: the scope is derived from saved
- *   configuration and the confirmed snapshot must still match it (drift → 409).
- * - `{mode}` / `{mode, botIds?}`: the published fleet/multi-bot contract (v3.63).
- *   The mode is an explicit per-operation choice and may differ from saved config;
- *   omitting `botIds` means every configured bot. This legacy shape stays accepted.
- */
+/** Resolve Bot or Agent targets from saved configuration and verify the confirmed snapshot. */
 export function resolveSessionPromptScope(
   body: Record<string, unknown>,
   bots: readonly { larkAppId: string; promptInjection?: PromptMode }[],
@@ -74,34 +66,7 @@ export function resolveSessionPromptScope(
     }
     return scope;
   }
-  return resolveFleetScope(body, bots);
-}
-
-/** Published fleet/multi-bot contract: explicit temp mode, optional subset. */
-export function resolveFleetScope(
-  body: Record<string, unknown>,
-  bots: readonly { larkAppId: string }[],
-): ResolvedPromptScope {
-  const mode = body.mode;
-  if (mode !== 'none' && mode !== 'default') {
-    throw new SessionPromptScopeError(400, 'invalid_prompt_injection');
-  }
-  const configured = bots.map(bot => bot.larkAppId);
-  let botIds: string[];
-  if (body.botIds === undefined) {
-    botIds = [...new Set(configured)];
-  } else {
-    const raw = body.botIds;
-    if (!Array.isArray(raw) || !raw.length || raw.length > 1000 || raw.some(id => typeof id !== 'string')) {
-      throw new SessionPromptScopeError(400, 'invalid_bot_scope');
-    }
-    if ((raw as string[]).some(id => !configured.includes(id))) {
-      throw new SessionPromptScopeError(400, 'invalid_bot_scope');
-    }
-    // The legacy route deduplicated rather than rejecting duplicates.
-    botIds = [...new Set(raw as string[])];
-  }
-  return { kind: 'fleet', botIds, mode };
+  throw new SessionPromptScopeError(400, 'invalid_update_scope');
 }
 
 export interface SessionPromptInjectionBulkDeps {
@@ -136,8 +101,7 @@ export async function handleSessionPromptInjectionBulkRoute(
   }
   const configured = [...new Set(deps.bots())];
   // POST targets are server-resolved; re-check defensively. GET is a status read:
-  // absent botIds means every configured bot (published default), and an id that
-  // vanished mid-update is reported per-bot instead of failing the whole poll.
+  // ids that vanished mid-update are reported per-bot instead of failing the whole poll.
   let targets: string[];
   const synthetic: unknown[] = [];
   if (req.method === 'POST') {
@@ -150,7 +114,7 @@ export async function handleSessionPromptInjectionBulkRoute(
   } else {
     const raw = url.searchParams.get('botIds');
     if (raw === null) {
-      targets = configured;
+      deps.respond(res, 400, { ok: false, error: 'invalid_bot_scope' }); return true;
     } else {
       const requested = raw.split(',');
       if (!requested.length || requested.length > 1000 || requested.some(id => typeof id !== 'string' || id.length === 0)) {

@@ -17,7 +17,7 @@ import { config } from '../src/config.js';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
-import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
 import { buildDocCommentTurnInput } from '../src/core/doc-comment-prompt.js';
@@ -911,7 +911,14 @@ describe('session application identity route', () => {
       expect(await response.text()).not.toContain('late-token');
     },
   );
-  it.skipIf(process.platform !== 'linux')('rejects a new tool child of an old shell after another user takes over', async () => {
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('rejects a new tool child of an old shell after another user takes over', async () => {
+    if (process.platform === 'darwin') {
+      session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
+      const rootBirth = readAttestedProcessStartIdentity(process.pid);
+      expect(rootBirth).toBeTruthy();
+      session.localProcessAttestation.cliProcStart = rootBirth;
+      session.managedTurnOrigin.preexistingProcessIdentities = [`${process.pid}:${rootBirth}`];
+    }
     const url = `http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`;
     const source = `const response = await fetch(${JSON.stringify(url)}, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': ${JSON.stringify(binding.accessKey)} },
@@ -932,14 +939,84 @@ describe('session application identity route', () => {
       session.managedTurnOrigin = { ...session.managedTurnOrigin, turnId: 'om_new', callerOpenId: 'ou_new',
         capability: 'new-capability', preexistingProcessIdentities: [
           ...session.managedTurnOrigin.preexistingProcessIdentities,
-          `${shell.pid}:${readProcessStartIdentity(shell.pid!)}`,
+          `${shell.pid}:${readAttestedProcessStartIdentity(shell.pid!)}`,
         ] };
       const finished = new Promise<number | null>(resolve => shell.once('close', resolve));
       shell.send('run');
       expect(await finished).toBe(0);
       expect(JSON.parse(output)).toEqual({ status: 403, body: { ok: false, error: 'current_execution_unverified' } });
       expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+      vi.mocked(identities.resolveVerifiedUserIdentity).mockResolvedValue({ openId: 'ou_new', type: 'user' } as any);
+      vi.mocked(tokens.resolveUserToken).mockResolvedValue('bound-new-user-token');
+      const current = await request('user');
+      expect(current.status).toBe(200);
+      expect(await current.json()).toMatchObject({ credential: 'bound-new-user-token' });
     } finally { shell.kill(); }
+  });
+  it.skipIf(process.platform !== 'darwin')('withholds an in-flight single credential after the worker reports proven', async () => {
+    const started = Promise.withResolvers<void>();
+    const credential = Promise.withResolvers<string>();
+    vi.mocked(tokens.resolveUserToken).mockImplementation(() => {
+      started.resolve();
+      return credential.promise;
+    });
+    const pending = request('user');
+    await started.promise;
+    session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
+    credential.resolve('single-credential-must-not-leak');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('single-credential-must-not-leak');
+  });
+  it('refuses personal credentials while a sticky identity decision conflict is unresolved on Darwin', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // ABA: the worker reported proven while the bot binding was disabled, so
+    // the daemon recorded a conflict and normalized the stored model to single.
+    // Re-enabling the binding does not clear the sticky conflict until a live
+    // worker re-reports; the route must not drop back to key-only attestation.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    expect(session.reportedIdentityModel.model).toBe('single');
+    // Operator re-enables the binding before the worker reports again.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    const response = await request('user');
+    expect(response.status).not.toBe(200);
+    expect(await response.text()).not.toContain('bound-user-token');
+  });
+  it('withholds a personal credential when a conflict forms while the token is in flight', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const started = Promise.withResolvers<void>();
+    const credential = Promise.withResolvers<string>();
+    vi.mocked(tokens.resolveUserToken).mockImplementation(() => {
+      started.resolve();
+      return credential.promise;
+    });
+    const pending = request('user');
+    await started.promise;
+    // Conflict forms after admission but before the token resolves: a proven
+    // report arrives while binding is disabled, is normalized to single and
+    // keeps a sticky conflict; binding is restored without a worker re-report.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    credential.resolve('in-flight-conflict-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('in-flight-conflict-token');
   });
   it.each([false, true])('runs the real tool process with only the selected application credentials (headless=%s)', async headless => {
     if (headless) {
