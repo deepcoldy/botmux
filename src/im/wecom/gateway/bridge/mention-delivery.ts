@@ -158,7 +158,8 @@ export async function relayMentions(bridge: WecomBridge, task: Task): Promise<vo
       response = await bridge.sendPeer(intent.peerId, {
         ...bridge.peerBody(intent.peerId, task.message, 'mention', intent.requestId),
         mention: {
-          text: (task.result ?? '').slice(0, WECOM_MENTION_TEXT_MAX),
+          // A saved result may predate a stricter address policy.
+          text: bridge.sanitize(task.result ?? '').slice(0, WECOM_MENTION_TEXT_MAX),
           chainId: intent.chainId,
           budget: intent.budget,
           ...(intent.kind === 'reply' ? { kind: 'reply' as const } : {}),

@@ -393,22 +393,165 @@ describe('a group reply that mentions a trusted peer', () => {
     expect(final?.text.startsWith(`${wecomMentionReplyPrefix('source bot')}\n`)).toBe(true);
   });
 
-  it('posts and hands over a merged fallback only once after the host loses access', async () => {
+  async function mergedFallback(content: string) {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const n = network();
     await n.greet(1);
-    for (const id of ['first', 'second', 'host']) {
-      await n.bot(0).receive(groupMessage(id));
+    n.connections[0].write({ botToBotMention: true }, ['alice', 'bob', 'carol']);
+    n.connections[0].override({
+      sessionMode: { p2pMode: 'chat', regularGroupReplyMode: 'chat', regularGroupMentionMode: 'never' },
+    });
+    for (const user of ['alice', 'bob', 'carol']) {
+      await n.bot(0).receive(groupMessage(user, 'question', user));
       await n.bot(0).tick();
     }
-    const host = Object.values(n.bot(0).state.tasks).at(-1)!;
-    n.bot(0).revoke(host);
+    // Carol's last input hosted the others in this shared group session.
+    const host = n.tasks(0).at(-1)!;
+    n.connections[0].write({ botToBotMention: true }, ['alice', 'bob']);
     n.core(0).core.result.mockImplementation(async () => ({
-      ok: true, state: 'completed', output: { content: '@target bot 合并评审' }, absorbedIntoTurnId: host.triggerId,
+      ok: true, state: 'completed', output: { content }, absorbedIntoTurnId: host.triggerId,
     }));
-    await n.tickAll(2);
+    return n;
+  }
+
+  it('posts and hands over a merged fallback only once after the host loses access', async () => {
+    const n = await mergedFallback('@target bot 合并评审');
+    // The members are polled before the host. No one can take over until
+    // revocation is durable, since access can be restored before a restart.
+    await n.tickAll();
+    expect(n.tasks(0).at(-1)?.revoked).toBe(true);
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    await n.tickAll();
     const answers = n.events.filter(e => e.bot === 'source bot' && e.kind !== 'peer' && e.text.includes('合并评审'));
     expect(answers).toHaveLength(1);
     expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('does not replay planned mentions after a sibling posts and the source restarts', async () => {
+    const n = await mergedFallback('@target bot 合并评审');
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValueOnce(new Error('callback expired'));
+    vi.spyOn(transport, 'send').mockRejectedValueOnce(new Error('not sent'));
+    n.core(1).answer(''); // The peer is free again, so a duplicate would actually run.
+    await n.tickAll();
+    expect(n.tasks(1)).toHaveLength(1);
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.restart(0);
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1)).toHaveLength(1);
+    expect(n.tasks(0).flatMap(task => task.mentions ?? []).map(intent => intent.status)).toEqual(['accepted']);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('identifies one merged answer across a restart and changed address redaction', async () => {
+    const n = await mergedFallback('@target bot /workspace/private-file');
+    n.connections[0].override({ hideLocalAddresses: true, workingDirectory: '/workspace' });
+    const unavailable = new Error('first poll unavailable');
+    n.core(0).core.result.mockRejectedValueOnce(unavailable);
+    await n.tickAll();
+    n.core(0).core.result.mockRejectedValueOnce(unavailable);
+    n.core(1).answer('');
+    await n.tickAll();
+    expect(mentionCalls(n.events)[0].body.mention?.text).not.toContain('/workspace/');
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.connections[0].override({ hideLocalAddresses: false });
+    n.restart(0);
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.events.filter(e => e.bot === 'source bot' && e.kind !== 'peer' && e.text.includes('private-file'))).toHaveLength(1);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('applies the current address policy to a saved fallback before handing it over', async () => {
+    const address = 'http://localhost:3000/ops';
+    const n = await mergedFallback(`@target bot 请看 ${address}`);
+    n.connections[0].override({ hideLocalAddresses: false });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    vi.spyOn(transport, 'send').mockRejectedValue(new Error('not sent'));
+    await n.tickAll();
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    expect(n.tasks(0)[0].result).toContain(address);
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.connections[0].override({ hideLocalAddresses: true });
+    n.restart(0);
+    await n.tickAll(2);
+    const calls = mentionCalls(n.events);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.mention!.text).not.toContain(address);
+    expect(n.tasks(1)).toHaveLength(1);
+  });
+
+  it('does not hand over the rest of a fallback dropped after a privacy change', async () => {
+    const n = await mergedFallback('a'.repeat(5000) + '\n@target bot 请看 http://localhost:3000/ops');
+    n.connections[0].override({ hideLocalAddresses: false });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    const send = transport.send;
+    transport.send = async (to, text) => {
+      await send(to, text);
+      n.connections[0].override({ hideLocalAddresses: true });
+    };
+    await n.tickAll(4);
+    expect(sends(n.events, 'source bot')).toHaveLength(1);
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it.each([
+    'retry', 'revoke before restart', 'revoke during send', 'change privacy', 'redact sent prefix', 'redact on retry',
+  ])('resumes a multipart merged fallback once on %s', async mode => {
+    const address = 'http://localhost:3000/ops';
+    const redact = mode === 'redact sent prefix' || mode === 'redact on retry';
+    const prefix = redact ? `首段 ${address}` : '首段';
+    const n = await mergedFallback(`@target bot ${prefix}\n` + 'a'.repeat(5000) + '尾段');
+    n.connections[0].override({ replyFooterEnabled: true, replyFooterRecipients: true });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    const send = transport.send;
+    const revokeFirst = () => n.connections[0].write({ botToBotMention: true }, ['bob']);
+    let attempts = 0;
+    transport.send = async (to, text) => {
+      if (++attempts === 2 && mode !== 'revoke during send') throw new Error('second part not sent');
+      await send(to, text);
+      if (mode === 'revoke during send') revokeFirst();
+    };
+    await n.tickAll();
+    if (mode !== 'revoke during send') {
+      expect(sends(n.events, 'source bot')).toHaveLength(1);
+      expect(mentionCalls(n.events)).toHaveLength(0);
+    }
+    if (mode !== 'retry' && mode !== 'revoke during send' && mode !== 'redact on retry') revokeFirst();
+    if (mode === 'change privacy' || redact) {
+      n.connections[0].override({ hideLocalAddresses: true, replyFooterEnabled: true, replyFooterRecipients: true });
+    }
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.restart(0);
+    await n.tickAll(2);
+    const parts = n.events.flatMap(e => e.bot === 'source bot' && e.kind !== 'peer' ? [e.text] : []);
+    const endings = parts.filter(part => part.includes('尾段'));
+    expect(endings).toHaveLength(1);
+    if (redact) {
+      // The new first part differs, so resuming at part two would skip text.
+      const resumed = parts.slice(parts.findIndex(part => part.includes('首段')) + 1).join('');
+      expect(resumed).toContain('首段');
+      expect(resumed).not.toContain(address);
+      expect(resumed.match(/a/g)?.length).toBeGreaterThanOrEqual(5000);
+    } else {
+      expect(parts.filter(part => part.includes('首段'))).toHaveLength(1);
+    }
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1)).toHaveLength(1);
     expect(n.tasks(0).every(task => task.delivered)).toBe(true);
   });
 
