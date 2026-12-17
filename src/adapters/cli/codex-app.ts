@@ -55,7 +55,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -84,6 +84,9 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       // app-server thread/start (model + config.model_reasoning_effort).
       pushOpt(args, '--model', model && model.trim() ? model.trim() : undefined);
       pushOpt(args, '--reasoning-effort', reasoningEffort);
+      if (resume && resumeSessionId && !forkSession && model && codexAppResumePin) {
+        args.push('--resume-pin', codexAppResumePin);
+      }
       // Only a missing-thread resume fallback probes in the runner. Fresh
       // starts were already judged by the worker; successful resumes use the
       // thread's persisted effort and must not probe at all.

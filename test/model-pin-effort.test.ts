@@ -961,3 +961,17 @@ it('preserves a live Antigravity observation that follows a different-value seed
   expect(ds.activeReasoningEffort).toBe('medium');
   expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
 });
+
+it('distinguishes a Codex App pin from defaults on cold launch, restart and unpin', () => {
+  const { ds, worker } = fixture('codex-app');
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model-effort');
+  requestSessionRestart(ds, { source: 'card', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', codexAppResumePin: 'model-effort' });
+  __testOnly_resetRestartCoordinator();
+  ds.spawnModelOverride = model;
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBeNull();
+  delete ds.spawnModelOverride;
+  writeSessionModelPin(ds, undefined);
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBeNull();
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBeUndefined();
+});

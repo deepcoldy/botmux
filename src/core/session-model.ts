@@ -54,6 +54,7 @@ export type LaunchModelBotConfig = {
 };
 
 export type SessionLaunchModelChoice = {
+  codexAppResumePin?: 'model' | 'model-effort';
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
   /** A durable pool state that forbids launching any out-of-pool default. */
@@ -108,6 +109,11 @@ export function resolveSessionLaunchModelChoice(
     logicalModel = ds.session.codexModelSelection.override;
   } else if (ds.session.modelPin && modelPinMatchesCli(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+    // Carry provenance, not just the resolved name: a default must never
+    // override the native model of an existing Codex App thread.
+    if (cliId === 'codex-app') return {
+      model: logicalModel, codexAppResumePin: ds.session.modelPin.effort ? 'model-effort' : 'model',
+    };
   } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
     logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {

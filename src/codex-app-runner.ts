@@ -79,6 +79,7 @@ interface Args {
   controlLocatorPath?: string;
   threadId?: string;
   strictResume?: boolean;
+  resumePin?: 'model' | 'model-effort';
   forkThread?: boolean;
   disableCliBypass?: boolean;
   botName?: string;
@@ -305,6 +306,7 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--cwd' && val !== undefined) { out.cwd = val; i++; }
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--fork-thread') out.forkThread = true;
+    else if (key === '--resume-pin' && (val === 'model' || val === 'model-effort')) { out.resumePin = val; i++; }
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
@@ -2299,18 +2301,35 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
           throw new Error('Unverified Codex App fork identity');
         }
         forkPending = false;
-      } else if (strictThreadResume && resumedThreadId !== threadId) {
+      } else if ((strictThreadResume || args.resumePin) && resumedThreadId !== threadId) {
         throw new Error(`Strict resume expected thread ${threadId}, received ${resumedThreadId}`);
       }
       threadId = resumedThreadId;
       currentModel = resumed.model;
+      // Resume restores the original provider. Only an explicit session pin
+      // may replace its settings, before the first turn can be dispatched.
+      const pinnedModel = method === 'thread/resume' && args.resumePin ? args.model?.trim() : undefined;
+      const effort = args.resumePin === 'model-effort' ? args.reasoningEffort : undefined;
+      if (pinnedModel && (pinnedModel !== resumed.model || (effort && effort !== resumed.reasoningEffort))) {
+        try {
+          await client.request('thread/settings/update', {
+            threadId: resumedThreadId, model: pinnedModel, ...(effort ? { effort } : {}),
+          }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/settings/update') });
+        } catch (error) {
+          // A settings failure must never be treated as a missing thread.
+          throw new Error('Could not apply Codex App session model pin', { cause: error });
+        }
+        currentModel = pinnedModel;
+      }
+      // An idle app-server reconnect must preserve newer interactive edits.
+      args.resumePin = undefined;
       threadReady = true;
       // A bootstrap-only opening deliberately persists no title. Its daemon-side
       // awaiting-content marker re-arms naming on the next runner generation;
       // ordinary/legacy resume has no groupJoinPrompt and remains untouched.
       if (args.groupJoinPrompt) pendingThreadTitle = { threadId: resumedThreadId, attempts: 0 };
       emitMarker('thread', { threadId: resumedThreadId });
-      reportThreadRuntime(resumedThreadId, resumed);
+      reportThreadRuntime(resumedThreadId, pinnedModel && effort ? { reasoningEffort: effort } : resumed);
       return resumedThreadId;
     } catch (err: any) {
       // A transport error or timeout is an ambiguous acceptance boundary. It
@@ -2357,6 +2376,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
   currentModel = started.model;
+  args.resumePin = undefined;
   threadReady = true;
   pendingThreadTitle = { threadId: startedThreadId, attempts: 0 };
   emitMarker('thread', { threadId: startedThreadId });
