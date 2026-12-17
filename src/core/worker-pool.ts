@@ -20,7 +20,10 @@ import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
   flushExecutionCapacityTerminals, type ExecutionCapacityState,
   markExecutionCapacitySpawn, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput,
-  settleExecutionCapacityTurn, observeExecutionCapacityScreen, reconcileExecutionCapacity,
+  settleExecutionCapacityTurnWithOutcome, observeExecutionCapacityFinalDelivery,
+  rollbackExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
+  rollbackExecutionCapacityUnspawnedStart,
+  observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
@@ -2471,10 +2474,14 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
   capacityAdministrativeStops.clear();
   executionCapacityWaiterOptions.clear();
   executionCapacityAdoptWaiters.clear();
+  executionCapacityReprobeLastAt.clear();
   executionCapacityRecoveryReady = !cb.larkAppId;
   if (executionCapacityTimer) clearInterval(executionCapacityTimer);
   executionCapacityTimer = undefined;
   executionCapacityTimerKey = undefined;
+  if (executionCapacityColdStartTimer) clearTimeout(executionCapacityColdStartTimer);
+  executionCapacityColdStartTimer = undefined;
+  executionCapacityLastColdStartAt = 0;
   callbacks = cb;
   refreshExecutionCapacityQueueTimer();
   setFinalOutputOriginRecorder((ds, turnId, context, opts) => {
@@ -25175,6 +25182,69 @@ let executionCapacityRecoveryReady = false;
 let executionCapacityTimer: ReturnType<typeof setInterval> | undefined;
 let executionCapacityTimerKey: string | undefined;
 let executionCapacityWakeScheduled = false;
+let executionCapacityColdStartTimer: ReturnType<typeof setTimeout> | undefined;
+let executionCapacityLastColdStartAt = 0;
+const executionCapacityReprobeLastAt = new Map<string, number>();
+const EXECUTION_CAPACITY_REPROBE_INTERVAL_MS = 30_000;
+
+function noteExecutionActivity(ds: DaemonSession, now = Date.now()): void {
+  ds.lastExecutionActivityAt = Math.max(ds.lastExecutionActivityAt ?? 0, now);
+}
+
+function executionCapacityQueuedPendingInputs(ds: DaemonSession): boolean {
+  return ds.session.queuedActivationPending === true
+    || (ds.session.queuedActivationTail?.length ?? 0) > 0 || hasPendingSessionTurns(ds.session.sessionId);
+}
+
+function executionCapacityInputsPending(ds: DaemonSession): boolean {
+  return hasUnsettledAcceptedInput(ds) || executionCapacityQueuedPendingInputs(ds);
+}
+
+/** Verify an exact-attempt final delivery receipt in TurnSendLedger. Rejects
+ *  progress/auxiliary sends, older attempts, failed sends, and detoured sends
+ *  that did not answer this session's thread. */
+function readVerifiedFinalForCapacity(
+  ds: Pick<DaemonSession, 'larkAppId' | 'chatId' | 'session'>,
+  turnId: string,
+  dispatchAttempt?: number,
+): { messageId: string } | undefined {
+  if (!turnId) return undefined;
+  const ledger = new TurnSendLedger(config.session.dataDir);
+  try {
+    const final = ledger.readFinalForAttempt({
+      larkAppId: ds.larkAppId,
+      sessionId: ds.session.sessionId,
+      turnId,
+      dispatchAttempt,
+    });
+    if (!final?.messageId) return undefined;
+    if (final.marker) {
+      const marker = { ...final.marker, sentAtMs: final.sentAtMs ?? final.deliveredAtMs };
+      const ownThread = (marker.deliveryKind === undefined || marker.deliveryKind === 'current_session_send')
+        && finalBridgeSendMarkerCoversOwnThread({
+          sessionId: ds.session.sessionId,
+          chatId: ds.chatId,
+          rootMessageId: ds.session.rootMessageId,
+        }, marker);
+      if (!ownThread) return undefined;
+    }
+    return { messageId: final.messageId };
+  } catch (error) {
+    logger.debug(`[capacity] TurnSendLedger verification skipped for ${ds.session.sessionId}/${turnId}: ${String(error)}`);
+    return undefined;
+  } finally {
+    ledger.close();
+  }
+}
+
+function schedulePacedColdStartWake(delayMs: number): void {
+  if (executionCapacityColdStartTimer) return;
+  executionCapacityColdStartTimer = setTimeout(() => {
+    executionCapacityColdStartTimer = undefined;
+    requestExecutionCapacityQueueWake();
+  }, Math.max(1, delayMs));
+  executionCapacityColdStartTimer.unref?.();
+}
 function refreshExecutionCapacityQueueTimer(): void {
   const appId = callbacks?.larkAppId ?? executionCapacitySessionOwners.values().next().value?.larkAppId ?? executionCapacityDriverReceiver();
   const key = appId ? JSON.stringify([appId, config.session.dataDir]) : undefined;
@@ -25305,12 +25375,30 @@ function capacityRequestFor(ds: DaemonSession, payload: string | CliTurnPayload,
     replyContext: structuredClone(ds.session.turnReplyContexts?.[id] ?? reply),
     state: 'prepared', admittedAt: Date.now() };
 }
-function seedLiveExecutionCapacity(appId: string): void {
-  const live = [...(activeSessionsRegistry?.values() ?? [])].filter(ds => ds.larkAppId === appId && ds.worker
+function collectLiveExecutionWorkers(appId: string): Array<{ sessionId: string; generation?: number; backgroundTasks?: number; pid?: number; procStart?: string }> {
+  return [...(activeSessionsRegistry?.values() ?? [])].filter(ds => ds.larkAppId === appId && ds.worker
     && ((ds.backgroundTaskCount ?? 0) > 0 || ds.lastScreenStatus !== 'idle'))
     .map(ds => ({ sessionId: ds.session.sessionId, generation: ds.workerGeneration,
-      backgroundTasks: ds.backgroundTaskCount }));
+      backgroundTasks: ds.backgroundTaskCount, pid: ds.worker?.pid ?? ds.session.pid,
+      procStart: ds.session.pidProcStart }));
+}
+function seedLiveExecutionCapacity(
+  appId: string,
+  precollected?: Array<{ sessionId: string; generation?: number; backgroundTasks?: number; pid?: number; procStart?: string }>,
+): void {
+  const live = precollected ?? collectLiveExecutionWorkers(appId);
   seedExistingExecutionCapacity(appId, live, DAEMON_BOOT_ID);
+  if (!live.length) return;
+  const records = sessionStore.readExecutionCapacityState(appId)?.records;
+  if (!records) return;
+  for (const ds of activeSessionsRegistry?.values() ?? []) {
+    if (ds.larkAppId !== appId || !ds.worker) continue;
+    const record = records[ds.session.sessionId];
+    if (record?.token && record.bootId === DAEMON_BOOT_ID && !executionCapacityOwnerReceipts.has(ds)) {
+      executionCapacityOwnerReceipts.set(ds, { token: record.token, ownerEpoch: record.ownerEpoch });
+      executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+    }
+  }
 }
 
 /** Inert test carrier: primitive metadata only, no live journal references.
@@ -25383,6 +25471,7 @@ export function reconcileExecutionCapacityBeforeRestore(sessions: Session[]): vo
         }
       }
     }
+    executionCapacityReprobeLastAt.set(record.sessionId, Date.now());
     reconcileExecutionCapacity(appId, record.sessionId, proof, DAEMON_BOOT_ID, fence.token, { receipt: fence, kind, ptyTerminal });
     const cached = sessionStore.getOwnedSession(record.sessionId);
     if (session && cached) session.executionCapacity = cached.executionCapacity;
@@ -25400,10 +25489,17 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
   if (executionCaller?.source === 'schedule_creator' && executionCaller.taskId
     && executionCaller.requestLarkAppId === ds.larkAppId) request.executionKind = 'scheduled';
   executionCapacitySessionOwners.set(ds.session.sessionId, ds);
-  const admission = admitExecutionCapacity({ botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID });
+  // A finite cold-start budget must cover direct admission too, not only waiters
+  // that happened to form while every slot was occupied. Route new cold workers
+  // through the same durable drain; live-worker followups remain direct.
+  const forceQueue = policy.enabled && Number.isFinite(policy.maxColdStartsPerDrain) && (!ds.worker || ds.worker.killed);
+  const admission = admitExecutionCapacity({ botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID, forceQueue });
   if (admission.kind === 'dispatch') executionCapacityOwnerReceipts.set(ds, { token: admission.token, ownerEpoch: admission.ownerEpoch });
   publishExecutionCapacity(ds);
-  if (admission.kind === 'waiting') notifyExecutionCapacityQueue(ds);
+  if (admission.kind === 'waiting') {
+    notifyExecutionCapacityQueue(ds);
+    if (forceQueue) requestExecutionCapacityQueueWake();
+  }
   return admission;
 }
 
@@ -25436,7 +25532,11 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
 /** Enable dequeue only after restore has reconciled backing processes. */
 export function resumeExecutionCapacityQueue(): void {
   const appId = callbacks?.larkAppId ?? executionCapacityDriverReceiver();
-  const records = appId ? sessionStore.readExecutionCapacityState(appId)?.records : undefined;
+  const capacityState = appId ? sessionStore.readExecutionCapacityState(appId) : undefined;
+  const records = capacityState?.records;
+  if (capacityState?.lastColdStartAt !== undefined) {
+    executionCapacityLastColdStartAt = Math.max(executionCapacityLastColdStartAt, capacityState.lastColdStartAt);
+  }
   for (const ds of activeSessionsRegistry?.values() ?? []) {
     const record = records?.[ds.session.sessionId];
     if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) {
@@ -25479,25 +25579,192 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
     const notices: Array<{ ds: DaemonSession; notice: NonNullable<ReturnType<typeof claimExecutionCapacityQueueNotice>> }> = [];
     const rejectedSubjects: Array<{ driver: NonNullable<ReturnType<typeof executionCapacitySubjectDriver>>; reason: string }> = [];
     let terminalRecords: ExecutionCapacityState['records'] = {};
+    let coldStartsPaced = false;
+    let reconciledReleases: Array<{ sessionId: string; reason: string }> = [];
+    let staleObservations: Array<{ sessionId: string; silentMs: number }> = [];
+    // Pre-collect all external OS/process/backing/ledger probes BEFORE entering
+    // the SQLite BEGIN IMMEDIATE housekeeping transaction so no cross-process
+    // probe or subprocess spawn ever runs while holding the DB write lock.
+    const precollectedLive = policy.enabled ? collectLiveExecutionWorkers(appId) : [];
+    const probeNow = Date.now();
+    const externalProbes = new Map<string, {
+      probeToken: string;
+      probeRevision: number;
+      deliveredFinalMessageId?: string;
+      workerPidGone?: boolean;
+      backingProbe?: 'exists' | 'missing' | 'unknown';
+      nonPersistentBackend?: boolean;
+      ptyTerminalProof?: ClaudePtyTerminalProof;
+    }>();
+    const probeCandidates: DaemonSession[] = [];
+    const seenCandidateIds = new Set<string>();
+    for (const ds of [...(activeSessionsRegistry?.values() ?? []), ...executionCapacitySessionOwners.values()]) {
+      if (ds.larkAppId !== appId || seenCandidateIds.has(ds.session.sessionId)) continue;
+      seenCandidateIds.add(ds.session.sessionId);
+      const cap = ds.session.executionCapacity;
+      if (!cap?.token) continue;
+      const liveWorker = !!ds.worker && !ds.worker.killed;
+      const needsReprobe = !liveWorker && (
+        cap.phase === 'reconciliation_required'
+        || cap.phase === 'executing'
+        // A bound worker can die after spawn but before the first IPC dispatch.
+        // Excluding reserved records here would bypass H5c forever, while H5b
+        // deliberately covers only records that never attempted spawn.
+        || cap.phase === 'reserved'
+      );
+      const needsFinalCheck = policy.releaseOnDeliveredFinal && ds.lastTurnTerminalStatus === 'completed' && !!ds.lastTurnTerminalTurnId;
+      if (needsReprobe || needsFinalCheck) probeCandidates.push(ds);
+    }
+    if (probeCandidates.length > 0) {
+      const preRecords = sessionStore.readExecutionCapacityState(appId)?.records;
+      if (preRecords) {
+        for (const ds of probeCandidates) {
+          const record = preRecords[ds.session.sessionId];
+          if (!record?.token || record.subject?.kind === 'v3_attempt') continue;
+          const hasLiveWorker = !!ds.worker && !ds.worker.killed;
+          const isPostTerminalCompleted = record.inFlight.length === 0 && record.pending.length === 0
+            && record.lastCompletedTurn?.status === 'completed';
+          const deliveredFinalMessageId = isPostTerminalCompleted && policy.releaseOnDeliveredFinal
+            ? readVerifiedFinalForCapacity(ds, record.lastCompletedTurn!.turnId, record.lastCompletedTurn!.dispatchAttempt)?.messageId
+            : undefined;
+          let workerPidGone: boolean | undefined;
+          let backingProbe: 'exists' | 'missing' | 'unknown' | undefined;
+          let nonPersistentBackend: boolean | undefined;
+          let ptyTerminalProof: ClaudePtyTerminalProof | undefined;
+          const needsBackingReprobe = !hasLiveWorker && (
+            record.phase === 'reconciliation_required'
+            || (record.bootId === DAEMON_BOOT_ID && record.spawnAttempted === true)
+          );
+          if (needsBackingReprobe) {
+            const lastProbe = executionCapacityReprobeLastAt.get(record.sessionId);
+            if (record.phase === 'reconciliation_required' && lastProbe === undefined) {
+              // Wait one full reprobe interval after first observing a quarantined
+              // record so boot/rollback paths are never probed on the same tick.
+              executionCapacityReprobeLastAt.set(record.sessionId, probeNow);
+            } else {
+              const due = record.phase !== 'reconciliation_required'
+                || probeNow - (lastProbe ?? 0) >= EXECUTION_CAPACITY_REPROBE_INTERVAL_MS;
+              if (due) {
+                executionCapacityReprobeLastAt.set(record.sessionId, probeNow);
+                const row = sessionStore.getOwnedSession(record.sessionId) ?? ds.session;
+                const target = row ? persistentBackendTargetForSession({ session: row, larkAppId: appId, adoptedFrom: row.adoptedFrom } as DaemonSession) : undefined;
+                nonPersistentBackend = !target;
+                if (record.workerPid && record.workerProcStart) {
+                  const birth = readWorkerProcessStart(record.workerPid);
+                  workerPidGone = birth !== record.workerProcStart && !defaultPidLiveness(record.workerPid)
+                    && retiringWorkersForSession(record.sessionId).length === 0;
+                } else if (record.workerPid && !hasLiveWorker && retiringWorkersForSession(record.sessionId).length === 0) {
+                  workerPidGone = !defaultPidLiveness(record.workerPid);
+                }
+                // No PID means an unbound spawn intent, hence UNKNOWN liveness —
+                // never evidence that the child is gone. Keep it fenced until an
+                // exact exit/binding proof exists rather than spawning a successor.
+                if (workerPidGone && target) {
+                  backingProbe = probePersistentBackendTarget(target);
+                } else if (workerPidGone && !target && row) {
+                  ptyTerminalProof = proveClaudePtyTerminal(row, record);
+                }
+              }
+            }
+          }
+          if (deliveredFinalMessageId !== undefined || workerPidGone !== undefined || backingProbe !== undefined || ptyTerminalProof !== undefined) {
+            externalProbes.set(record.sessionId, {
+              probeToken: record.token,
+              probeRevision: record.revision ?? 0,
+              deliveredFinalMessageId,
+              workerPidGone,
+              backingProbe,
+              nonPersistentBackend,
+              ptyTerminalProof,
+            });
+          }
+        }
+      }
+    }
     sessionStore.runExecutionCapacityHousekeeping(appId, () => {
-      if (policy.enabled) seedLiveExecutionCapacity(appId);
-      for (let count = 0; count < maxDispatch; count++) {
-        const selected = dequeueExecutionCapacity({ botId: appId, policy, bootId: DAEMON_BOOT_ID, now: Date.now(),
-        registered: id => {
-          if (executionCapacitySubjectDriver(id)?.receiverBot === appId) return true;
-          const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
-          return !!ds && canForkRegisteredSession(ds);
+      if (policy.enabled) seedLiveExecutionCapacity(appId, precollectedLive);
+      const now = Date.now();
+      const reconcileResult = reconcileExecutionCapacityStaleSlots({
+        botId: appId,
+        policy,
+        bootId: DAEMON_BOOT_ID,
+        now,
+        inspect: record => {
+          const ds = findActiveBySessionId(record.sessionId) ?? executionCapacitySessionOwners.get(record.sessionId);
+          const hasLiveWorker = !!ds?.worker && !ds.worker.killed;
+          const probed = externalProbes.get(record.sessionId);
+          return {
+            hasLiveWorker,
+            workerGeneration: ds?.workerGeneration ?? ds?.session.workerGeneration,
+            screenStatus: ds?.lastScreenStatus,
+            screenTurnId: ds?.lastScreenTurnId ?? ds?.currentTurnId,
+            screenTurnGeneration: ds?.lastScreenTurnGeneration ?? ds?.workerGeneration,
+            hasPostTerminalLiveWork: ds ? sessionHasLiveWorkAfterTerminal(ds) : false,
+            backgroundTaskCount: ds?.backgroundTaskCount,
+            idleSinceAt: ds?.idleSinceAt,
+            usageLimitSinceAt: ds?.usageLimitRecordedAtMs,
+            lastActivityAt: ds?.lastExecutionActivityAt,
+            inputsPending: ds ? executionCapacityInputsPending(ds) : false,
+            hasQueuedPendingInputs: ds ? executionCapacityQueuedPendingInputs(ds) : false,
+            ...(probed ?? {}),
+          };
         },
-        canSendFollowup: id => {
-          const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
-          return !!ds?.worker && !ds.worker.killed && ds.workerReady === true;
-        },
-        allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
-        allowed: (row, request) => queuedExecutionAllowed(appId, row, request),
       });
+      reconciledReleases = reconcileResult.released;
+      staleObservations = reconcileResult.staleObserved;
+      let coldStartsSelected = 0;
+      const pacingActive = policy.enabled && Number.isFinite(policy.maxColdStartsPerDrain);
+      const coldStartCooldownRemaining = pacingActive && executionCapacityLastColdStartAt > 0
+        ? Math.max(0, policy.coldStartSpacingMs - (now - executionCapacityLastColdStartAt))
+        : 0;
+      const coldStartBudget = !pacingActive ? Infinity
+        : coldStartCooldownRemaining > 0 ? 0 : policy.maxColdStartsPerDrain;
+      for (let count = 0; count < maxDispatch; count++) {
+        const allowColdStart = coldStartsSelected < coldStartBudget;
+        const selected = dequeueExecutionCapacity({ botId: appId, policy, bootId: DAEMON_BOOT_ID, now: Date.now(),
+          registered: id => {
+            if (executionCapacitySubjectDriver(id)?.receiverBot === appId) {
+              // A queued v3 attempt is a new cold execution too. Restored leases
+              // return directly from reserve() and never pass through this queue.
+              if (!allowColdStart) {
+                coldStartsPaced = true;
+                return false;
+              }
+              return true;
+            }
+            const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
+            if (!ds || !canForkRegisteredSession(ds)) return false;
+            const isColdStart = !ds.worker || ds.worker.killed;
+            if (isColdStart && !allowColdStart) {
+              coldStartsPaced = true;
+              return false;
+            }
+            return true;
+          },
+          canSendFollowup: id => {
+            const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
+            return !!ds?.worker && !ds.worker.killed && ds.workerReady === true;
+          },
+          isColdStart: pacingActive ? record => {
+            const driver = executionCapacitySubjectDriver(record.sessionId);
+            if (driver) return driver.receiverBot === appId;
+            const ds = findActiveBySessionId(record.sessionId) ?? executionCapacitySessionOwners.get(record.sessionId);
+            return !ds?.worker || ds.worker.killed;
+          } : undefined,
+          allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
+          allowed: (row, request) => queuedExecutionAllowed(appId, row, request),
+        });
         if (!selected) break;
+        const subjectDriver = executionCapacitySubjectDriver(selected.sessionId);
+        if (subjectDriver) {
+          coldStartsSelected++;
+        } else {
+          const ds = findActiveBySessionId(selected.sessionId) ?? executionCapacitySessionOwners.get(selected.sessionId);
+          if (!ds?.worker || ds.worker.killed) coldStartsSelected++;
+        }
         admissions.push(selected);
       }
+      if (pacingActive && coldStartsSelected > 0) executionCapacityLastColdStartAt = now;
       // Filter once; claims remain CAS decisions in the same fresh transaction.
       const records = sessionStore.readExecutionCapacityState(appId)?.records ?? {};
       terminalRecords = records;
@@ -25515,6 +25782,13 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
         if (notice) notices.push({ ds, notice });
       }
     });
+    for (const item of reconciledReleases) {
+      logger.info(`[capacity] Reconciled stale/settled slot session=${item.sessionId} reason=${item.reason}`);
+    }
+    for (const item of staleObservations) {
+      logger.warn(`[capacity] Executing session silent without progress session=${item.sessionId} silentMs=${item.silentMs}`);
+    }
+    if (coldStartsPaced) schedulePacedColdStartWake(policy.coldStartSpacingMs);
     // Housekeeping has committed. Prune runtime owners from that one snapshot
     // before publishing anything that could invoke a subscriber/new admission.
     // A per-owner fresh read here repeatedly decoded the entire queued payload
@@ -25542,7 +25816,8 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           (ds.session.turnReplyContexts ??= {})[request.turnId] = structuredClone(request.replyContext);
           sessionStore.updateSession(ds.session);
         }
-        if (ds.worker && !ds.worker.killed && request.payload.content.length > 0) {
+        if (ds.worker && !ds.worker.killed
+          && (request.payload.content.length > 0 || !!request.payload.codexAppInput || !!request.payload.localImages?.length)) {
           const key = executionCapacityWaiterKey(ds, request.id);
           const waiter = executionCapacityWaiterOptions.get(key);
           executionCapacityWaiterOptions.delete(key);
@@ -25781,6 +26056,7 @@ function sendWorkerInputUnmetered(
   const bot = getBot(ds.larkAppId);
   // 个人助理模式：活着的 worker 也要按当前归属核对（开模式时没能退役的存量会话、主人已变）。
   if (!assistantLiveInputAdmission(ds, turnId, { notifyRejection: opts.notifyRejection, bot })) return false;
+  let localCapacityReceipt: ExecutionCapacityReceipt | undefined;
   if (!executionCapacityReceipt) {
     const request = capacityRequestFor(ds, payload, turnId, 'input');
     request.dispatchAttempt = opts.dispatchAttempt;
@@ -25794,6 +26070,7 @@ function sendWorkerInputUnmetered(
     if (admission && admission.kind !== 'dispatch') return true;
     if (admission?.kind === 'dispatch') {
       executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
+      localCapacityReceipt = executionCapacityReceipt;
       turnId = request.turnId;
     }
   }
@@ -26072,6 +26349,14 @@ function sendWorkerInputUnmetered(
         opts.dispatchAttempt,
       );
       rollbackIdleRetry();
+      if (localCapacityReceipt) {
+        const released = rollbackExecutionCapacityPreparedInput(
+          ds.larkAppId, ds.session.sessionId, localCapacityReceipt.token,
+          localCapacityReceipt.requestId, 'capacity_input_send_failed', localCapacityReceipt.ownerEpoch,
+        );
+        publishExecutionCapacity(ds);
+        if (released) requestExecutionCapacityQueueWake();
+      }
       return false;
     }
     if (ds.crashDiagnosticParked) {
@@ -26089,6 +26374,18 @@ function sendWorkerInputUnmetered(
       opts.dispatchAttempt,
     );
     rollbackIdleRetry();
+    if (localCapacityReceipt) {
+      try {
+        const released = rollbackExecutionCapacityPreparedInput(
+          ds.larkAppId, ds.session.sessionId, localCapacityReceipt.token,
+          localCapacityReceipt.requestId, 'capacity_input_send_error', localCapacityReceipt.ownerEpoch,
+        );
+        publishExecutionCapacity(ds);
+        if (released) requestExecutionCapacityQueueWake();
+      } catch (rollbackError) {
+        logger.warn(`[${tag(ds)}] Prepared capacity rollback failed: ${String(rollbackError)}`);
+      }
+    }
     if (opts.throwOnSendError) throw error;
     return false;
   }
@@ -30007,7 +30304,8 @@ function forkWorkerPrepared(
   }
   if (opts.executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0, opts.executionCapacityReceipt.ownerEpoch);
-  worker = (workerSpawnerImpl ?? spawnWorker)({
+  try {
+    worker = (workerSpawnerImpl ?? spawnWorker)({
     distDir: join(__dirname, '..'),
     cwd,
     execArgv: workerForkExecArgv(),
@@ -30028,6 +30326,19 @@ function forkWorkerPrepared(
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
+  } catch (error) {
+    if (opts.executionCapacityReceipt) {
+      rollbackExecutionCapacityUnspawnedStart({
+        botId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        token: opts.executionCapacityReceipt.token,
+        ownerEpoch: opts.executionCapacityReceipt.ownerEpoch,
+        bootId: DAEMON_BOOT_ID,
+        reason: `worker_spawn_failed: ${String(error)}`,
+      });
+    }
+    throw error;
+  }
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   spawnedWorker = worker;
   if (opts.executionCapacityReceipt) bindExecutionCapacityWorker(ds.larkAppId, ds.session.sessionId,
@@ -33969,6 +34280,13 @@ function setupWorkerHandlers(
         // below also re-arms its existing card's post-terminal settlement.
         const rememberTerminal = msg.rememberTerminal !== false;
         settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, rememberTerminal);
+        if (rememberTerminal) {
+          noteExecutionActivity(ds);
+          observeCapacity(ds, ownerEpoch => settleExecutionCapacityTurnWithOutcome(
+            ds.larkAppId, ds.session.sessionId, msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch,
+            { status: 'superseded', inputsPending: executionCapacityInputsPending(ds) },
+          ).released);
+        }
         const supersededCurrent = ds.currentTurnId === msg.turnId
           && currentTurnDispatchAttempt(ds) === msg.dispatchAttempt;
         noteSupersededLiveTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
@@ -36976,9 +37294,16 @@ function setupWorkerHandlers(
         if (!stalePostTerminalBusy) {
           const capacityStatus = ds.lastScreenStatus ?? '';
           const capacityBackground = ds.backgroundTaskCount ?? 0;
+          const contentSig = typeof msg.content === 'string'
+            ? createHash('sha256').update(msg.content, 'utf8').digest('hex') : '';
+          if (capacityStatus !== prevStatus
+            || capacityBackground !== (prevBackgroundTaskCount ?? 0)
+            || contentSig !== ds.lastScreenContentSignature) {
+            ds.lastScreenContentSignature = contentSig;
+            noteExecutionActivity(ds);
+          }
           const capacityOptions = {
-            inputsPending: hasUnsettledAcceptedInput(ds) || ds.session.queuedActivationPending === true
-              || (ds.session.queuedActivationTail?.length ?? 0) > 0 || hasPendingSessionTurns(ds.session.sessionId),
+            inputsPending: executionCapacityInputsPending(ds),
             mainSettled: capacityStatus === 'idle' && !hasUnsettledAcceptedInput(ds)
               && !turnTerminalReportingCliIds.has(workerCliId(ds) ?? ''),
           };
@@ -39413,6 +39738,7 @@ function setupWorkerHandlers(
             replyMessageId: msg.messageId,
           });
         }
+        noteExecutionActivity(ds);
         if (msg.responseKind === 'final' && msg.messageId) {
           const marker = {
             sentAtMs: 0,
@@ -39437,6 +39763,21 @@ function setupWorkerHandlers(
             // flip the audit row to answered with a foreign message id.
             if (ownsLifecycleMutation() && msg.messageId && msg.responseKind === 'final') {
               recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, msg.messageId);
+            }
+            const verifiedFinal = readVerifiedFinalForCapacity(ds, msg.turnId, msg.dispatchAttempt);
+            if (verifiedFinal) {
+              const policy = executionPolicyFor(ds.larkAppId);
+              observeCapacity(ds, ownerEpoch => observeExecutionCapacityFinalDelivery({
+                botId: ds.larkAppId,
+                sessionId: ds.session.sessionId,
+                turnId: msg.turnId,
+                dispatchAttempt: msg.dispatchAttempt,
+                generation: workerGeneration,
+                ownerEpoch,
+                messageId: verifiedFinal.messageId,
+                inputsPending: executionCapacityInputsPending(ds),
+                releaseOnDeliveredFinal: policy.releaseOnDeliveredFinal,
+              }));
             }
             const binding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
@@ -40141,8 +40482,21 @@ function setupWorkerHandlers(
         // accepted-input guard for it, and only for the exact attempt it names:
         // a late terminal from an older attempt must not release a newer one.
         settleAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, true);
-        observeCapacity(ds, ownerEpoch => settleExecutionCapacityTurn(ds.larkAppId, ds.session.sessionId,
-          msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch));
+        noteExecutionActivity(ds);
+        const capacityPolicy = executionPolicyFor(ds.larkAppId);
+        const capacityFinal = msg.status === 'completed'
+          ? readVerifiedFinalForCapacity(ds, msg.turnId, msg.dispatchAttempt)
+          : undefined;
+        observeCapacity(ds, ownerEpoch => settleExecutionCapacityTurnWithOutcome(
+          ds.larkAppId, ds.session.sessionId, msg.turnId, workerGeneration, msg.dispatchAttempt, ownerEpoch,
+          {
+            status: msg.status,
+            deliveredFinal: capacityFinal,
+            inputsPending: executionCapacityInputsPending(ds),
+            backgroundTasks: msg.backgroundTasks,
+            releaseOnDeliveredFinal: capacityPolicy.releaseOnDeliveredFinal,
+          },
+        ).released);
         // The health entry owns the exact attempt decision: an attempt-less
         // compatibility terminal closes its turn, while an explicitly older
         // attempt cannot close a newer retry. Keep this OUTSIDE the high-water
@@ -43541,25 +43895,37 @@ function setupWorkerHandlers(
       ? taskContinuationWorkerExitRecovery(ds, workerGeneration)
       : undefined;
     const preReadyExit = !startupState.ready;
-    if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker && preReadyExit) {
+    const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
+    if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker) {
       const receipt = sessionStore.readExecutionCapacityState(ds.larkAppId)?.records[ds.session.sessionId];
       const target = persistentBackendTargetForSession(ds);
       const backingAbsent = !target || (target.backendType === 'tmux'
         ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
         : probePersistentBackendTarget(target)) === 'missing';
-      if (receipt?.token && receipt.workerGeneration === workerGeneration
+      if (preReadyExit && receipt?.token && receipt.workerGeneration === workerGeneration
           && receipt.inFlight.every(input => input.state === 'prepared') && backingAbsent) {
         const token = receipt.token;
         observeCapacity(ds, ownerEpoch => {
           failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, token, 'worker_exited_before_input', ownerEpoch);
           return true;
         });
+      } else if (!preReadyExit && ds.session.status === 'active'
+          && receipt?.token && !receipt.recoveryFence && receipt.workerGeneration === workerGeneration && backingAbsent) {
+        const token = receipt.token;
+        observeCapacity(ds, ownerEpoch => reconcileExecutionCapacityWorkerExit({
+          botId: ds.larkAppId,
+          sessionId: ds.session.sessionId,
+          generation: workerGeneration,
+          token,
+          ownerEpoch,
+          backingAbsent: true,
+          reason: retiredRuntimeExit ? 'worker_retired_exit' : undefined,
+        }));
       }
     }
     // The worker ended itself because this daemon retired its live runtime and
     // no lifecycle operation took it over: as deliberate as a suspend, and it
     // handed its unwritten inputs to the next worker the same way.
-    const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
     const deliberateRetirement = lifecycleRetirement || retiredRuntimeExit;
     const suppressDeliveryFailure = transferRetirement
       || deliberateRetirement
@@ -45502,14 +45868,32 @@ function deliverFinalOutput(
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
       });
       const ledger = new TurnSendLedger(config.session.dataDir);
-      return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId }, 'final',
+      return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt }, 'final',
         JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
         uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
           { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
           noSideEffect: error => error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
             || [LARK_CODE_CARD_CONTENT_REJECTED, LARK_CODE_MESSAGE_CONTENT_TOO_LONG].includes(larkErrorCode(error) ?? -1) },
-      ).then(result => { handoff.suppressed = result.replayed; return result.messageId; })
+      ).then(result => {
+        handoff.suppressed = result.replayed;
+        if (result.messageId && ds.workerGeneration !== undefined) {
+          const gen = ds.workerGeneration;
+          const policy = executionPolicyFor(ds.larkAppId);
+          observeCapacity(ds, ownerEpoch => observeExecutionCapacityFinalDelivery({
+            botId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            turnId: msg.turnId,
+            dispatchAttempt: msg.dispatchAttempt,
+            generation: gen,
+            ownerEpoch,
+            messageId: result.messageId,
+            inputsPending: executionCapacityInputsPending(ds),
+            releaseOnDeliveredFinal: policy.releaseOnDeliveredFinal,
+          }));
+        }
+        return result.messageId;
+      })
         .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
@@ -46904,7 +47288,9 @@ function forkAdoptWorkerUnmetered(
   // hidden `__worker` subcommand over the same IPC channel (see self-spawn.ts).
   if (executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     executionCapacityReceipt.token, workerGeneration, executionCapacityReceipt.ownerEpoch);
-  const worker = spawnWorker({
+  let worker: ChildProcess;
+  try {
+    worker = spawnWorker({
     distDir: join(__dirname, '..'),
     cwd: adoptCwd,
     execArgv: workerForkExecArgv(),
@@ -46920,6 +47306,19 @@ function forkAdoptWorkerUnmetered(
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
+  } catch (error) {
+    if (executionCapacityReceipt) {
+      rollbackExecutionCapacityUnspawnedStart({
+        botId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        token: executionCapacityReceipt.token,
+        ownerEpoch: executionCapacityReceipt.ownerEpoch,
+        bootId: DAEMON_BOOT_ID,
+        reason: `adopt_spawn_failed: ${String(error)}`,
+      });
+    }
+    throw error;
+  }
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   const startupState: WorkerStartupState = {
     ready: false, failureNotified: false,
