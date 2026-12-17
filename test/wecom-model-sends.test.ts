@@ -201,6 +201,23 @@ describe('with the turn\'s stream card open', () => {
     await expect(final.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
     expect(h.sends()).toEqual([]);
   });
+
+  // Mutation: dropping the flush entry access check lets a card batch through
+  // after an earlier standalone send revoked the user mid-flight.
+  it('blocks a queued card batch when access is lost during an earlier standalone send', async () => {
+    const policy = { ...CARD, allowedUsers: ['alice'] };
+    const h = harness(policy);
+    await h.start();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    h.transport.send.mockImplementationOnce(async () => { policy.allowedUsers = ['bob']; });
+    const auxiliary = h.model('auxiliary', '补充');
+    const progress = h.model('progress', '撤权后的卡片进度');
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(progress.outcome()).resolves.toEqual({ status: 'rejected', reason: 'not_allowed' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+    expect(h.frames().some(frame => frame.text.includes('撤权后的卡片进度'))).toBe(false);
+  });
 });
 
 describe('without a stream card', () => {
