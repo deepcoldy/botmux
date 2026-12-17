@@ -4845,13 +4845,9 @@ async function ensureSystemDependencies(): Promise<void> {
       hcAvailable: hc.availability.ok,
       hcBinaryPresent: hc.binaryPresent,
       botBackends,
-      activeSessionBackends: () => {
-        try {
-          return [...loadSessions().values()].filter(s => s.status === 'active').map(s => s.backendType);
-        } catch {
-          return null;
-        }
-      },
+      // Reuse the same disabled-aware session filter as the tmux gate so the hc
+      // hard-fail cannot be forced by a disabled-only bot's stale session stamp.
+      activeSessionBackends: () => activeSessionBackends,
     })) {
       console.error('');
       console.error('❌ herdr-core 未安装，且所有 bot 与活跃会话都使用 hc 后端，已中止 daemon 启动。');

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadBotConfigAtIndex, loadBotConfigs, parseBotConfigsFromText, registerBotConfigs, getBot } from '../src/bot-registry.js';
 import { resolveFleetBotsFromEntries } from '../src/core/fleet-runtime.js';
-import { disabledBotStartRejection, isDisabledBotSlot, resolveBotStartSlot } from '../src/core/bot-entry-disabled.js';
+import { disabledBotStartRejection, resolveBotStartSlot } from '../src/core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { findInvalidFleetCredentials } from '../src/setup/local-bot.js';
 import { findQuotaFallbackCycles, isQuotaFallbackTargetEligible } from '../src/services/quota-fallback.js';
@@ -120,19 +120,19 @@ describe('disabled bots.json entries', () => {
     expect(cycles).toEqual([]);
   });
 
-  it('matches a queued start to a disabled slot by appId or stable index', () => {
+  it('resolves a queued start to disabled/enabled/missing slots by appId or index', () => {
     const entries = [
       { larkAppId: 'cli_a' },
       { larkAppId: 'cli_off', disabled: true },
       { larkAppId: 'cli_c' },
     ];
-    expect(isDisabledBotSlot(entries, { appId: 'cli_off', botIndex: 1 })).toBe(true);
-    expect(isDisabledBotSlot(entries, { appId: 'cli_off' })).toBe(true);
-    expect(isDisabledBotSlot(entries, { botIndex: 1 })).toBe(true);
-    expect(isDisabledBotSlot(entries, { appId: 'cli_a', botIndex: 0 })).toBe(false);
-    // Index drift: index 1 now holds cli_off but the command is for cli_c.
-    expect(isDisabledBotSlot(entries, { appId: 'cli_c', botIndex: 1 })).toBe(false);
-    expect(isDisabledBotSlot(entries, { appId: 'cli_missing' })).toBe(false);
+    expect(resolveBotStartSlot(entries, { appId: 'cli_off', botIndex: 1 })).toMatchObject({ action: 'discard', reason: 'disabled' });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_off' })).toMatchObject({ action: 'discard', reason: 'disabled' });
+    expect(resolveBotStartSlot(entries, { botIndex: 1 })).toMatchObject({ action: 'discard', reason: 'disabled' });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_a', botIndex: 0 })).toMatchObject({ action: 'start', botIndex: 0 });
+    // Index drift: index 1 now holds cli_off but the command is for cli_c → relocate.
+    expect(resolveBotStartSlot(entries, { appId: 'cli_c', botIndex: 1 })).toMatchObject({ action: 'start', botIndex: 2 });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_missing' })).toMatchObject({ action: 'discard', reason: 'missing' });
   });
 
   it('relocates a drifted start by unique appId instead of spawning the stale index', () => {

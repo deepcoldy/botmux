@@ -117,6 +117,7 @@ import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolContextForInbound, hasBoundDispatchKickoff, selectDispatchKickoffContent } from './core/dispatch-turn-protocol.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
+import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
@@ -3605,7 +3606,9 @@ function vcMeetingConfiguredBotConfigs(): BotConfig[] {
   }
   try {
     for (const cfg of loadBotConfigs()) {
-      if (cfg.larkAppId && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
+      // Disabled slots own no daemon and must not become VC meeting consumers,
+      // even while a stale online-daemon heartbeat is still fresh.
+      if (cfg.larkAppId && !isBotEntryDisabled(cfg) && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
     }
   } catch (err) {
     logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
@@ -3615,6 +3618,16 @@ function vcMeetingConfiguredBotConfigs(): BotConfig[] {
 
 function vcMeetingConfiguredBotConfig(larkAppId: string): BotConfig | undefined {
   return vcMeetingConfiguredBotConfigs().find(cfg => cfg.larkAppId === larkAppId);
+}
+
+/** A persistently disabled app must never be selected as a VC consumer, even
+ *  while its last online-daemon heartbeat is still within the freshness window. */
+function vcMeetingBotIsDisabled(larkAppId: string): boolean {
+  try {
+    return loadBotConfigs().some(cfg => cfg.larkAppId === larkAppId && isBotEntryDisabled(cfg));
+  } catch {
+    return false;
+  }
 }
 
 export type VcMeetingJoinProfileResult =
@@ -3775,6 +3788,7 @@ function vcMeetingConsumerCandidates(cfg: VcMeetingAgentConfig): VcMeetingConsum
   if (configuredCandidates && configuredCandidates.length > 0) {
     const candidates = configuredCandidates.filter(candidate =>
       candidate.larkAppId
+      && !vcMeetingBotIsDisabled(candidate.larkAppId)
       && vcMeetingConsumerBotOnline(candidate.larkAppId),
     );
     if (candidates.length === 0) {
@@ -25842,6 +25856,7 @@ export const __vcMeetingAgentTest = {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     vcMeetingEagerJoinFailureNotified.clear();
   },
+  vcMeetingConsumerCandidates: (cfg: VcMeetingAgentConfig) => vcMeetingConsumerCandidates(cfg),
 };
 
 // ─── Event handling ──────────────────────────────────────────────────────────

@@ -78,15 +78,6 @@ export function resolveBotStartSlot(
   };
 }
 
-/** Backwards-compatible boolean view of the disabled-slot decision. */
-export function isDisabledBotSlot(
-  entries: readonly unknown[],
-  ref: { appId?: string; botIndex?: number },
-): boolean {
-  const resolution = resolveBotStartSlot(entries, ref);
-  return resolution.action === 'discard' && resolution.reason === 'disabled';
-}
-
 /**
  * The `start-bot` activation gate verdict for a disabled slot, or `null` when
  * the entry is not disabled. Kept as a pure seam so the CLI gate is testable
