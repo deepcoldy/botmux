@@ -129,9 +129,11 @@ export function splitWecomMentionBudget(budget: number, targets: number): number
   return Array.from({ length: handed }, (_, index) => Math.floor(rest / handed) + (index < rest % handed ? 1 : 0));
 }
 
-/** The trusted line of a group turn naming the peers it may mention; empty without any. */
+/** Supersede older rosters in a long-lived group conversation, even when empty. */
 export function wecomMentionPeersLine(names: readonly string[]): string {
-  return names.length ? `本群可以 @ 的同机机器人：${names.join('、')}。${wecomPromptLine('wecom.task.mention_peers')}` : '';
+  return names.length
+    ? `本轮仅可向以下在本群收到过消息的同机机器人转交任务：${names.join('、')}。${wecomPromptLine('wecom.task.mention_peers')}`
+    : '本轮没有可转交任务的同机机器人。不要沿用历史消息里的机器人名单。';
 }
 
 /**

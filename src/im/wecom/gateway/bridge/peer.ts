@@ -14,6 +14,7 @@
  * (the class in ../bridge.ts forwards to them), so they share its state and lane.
  */
 import { type NativePeerRequest, peerRequestHash, requestNativePeer, wecomPeerControl } from '../native-peers.js';
+import { recentGroupInput } from './prune.js';
 import {
   readLocalWecomConnection,
   readLocalWecomConnections,
@@ -83,9 +84,9 @@ export function peerAccepted(this: WecomBridge, peerId: string, operation: Wecom
  * towards a peer that is stopped: the turn goes on and its limit result reaches
  * the user as usual.
  */
-export function peerOnline(this: WecomBridge, peerId: string): boolean {
+export function peerOnline(this: WecomBridge, peerId: string, groupId?: string): boolean {
   try {
-    wecomPeerControl(peerId, root(this));
+    wecomPeerControl(peerId, root(this), groupId);
     return true;
   } catch {
     return false;
@@ -110,12 +111,9 @@ export function selfDisplayName(this: WecomBridge): string | undefined {
   }
 }
 
-/**
- * The peers a group reply of this connection may mention now: the mention
- * targets (below) whose gateway is running. A turn's instruction names these.
- */
-export function mentionablePeers(this: WecomBridge): Array<{ id: string; name: string }> {
-  return this.mentionTargets().filter(peer => this.peerOnline(peer.id));
+/** Only name running peers with a recent input from this exact group. */
+export function mentionablePeers(this: WecomBridge, groupId: string): Array<{ id: string; name: string }> {
+  return this.mentionTargets().filter(peer => this.peerOnline(peer.id, groupId));
 }
 
 /**
@@ -154,7 +152,9 @@ export function mentionTargets(this: WecomBridge): Array<{ id: string; name: str
 
 /** Send one request to a peer connection of this host. */
 export function sendPeer(this: WecomBridge, peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {
-  return (this.options.peerRequest ?? requestNativePeer)(peerId, body, root(this));
+  const peerRoot = root(this);
+  const control = body.operation === 'mention' ? wecomPeerControl(peerId, peerRoot, body.sourceChat) : undefined;
+  return (this.options.peerRequest ?? requestNativePeer)(peerId, body, peerRoot, control);
 }
 
 export function peerBody(
@@ -593,7 +593,7 @@ async function acceptMention(bridge: WecomBridge, input: NativePeerRequest): Pro
   const sessionId = bridge.state.routes[route];
   /** What refuses the hand-over now, judged again after every await. */
   const refusal = (): WecomMentionRejection | undefined => {
-    if (!bridge.state.native!.seenGroups?.[input.sourceChat]) {
+    if (!recentGroupInput(bridge.state.native!.seenGroups?.[input.sourceChat], Date.now())) {
       return 'not_in_group';
     }
     if (bridge.capability(message) === 'denied') {

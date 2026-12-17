@@ -163,6 +163,7 @@ export class WecomBridge {
     allowedUsers: string[];
     policy?: () => WecomBridgePolicy;
     onAdmission?: (event: WecomAdmissionEvent) => void | Promise<void>;
+    onGroupInput?: () => void;
     coreIdentity?: string;
     stateFile: string;
     transport: BridgeTransport;
@@ -434,8 +435,8 @@ export class WecomBridge {
     return peer.peerAccepted.call(this, peerId, operation);
   }
 
-  peerOnline(peerId: string): boolean {
-    return peer.peerOnline.call(this, peerId);
+  peerOnline(peerId: string, groupId?: string): boolean {
+    return peer.peerOnline.call(this, peerId, groupId);
   }
 
   localPeerIds(): string[] {
@@ -446,8 +447,8 @@ export class WecomBridge {
     return peer.selfDisplayName.call(this);
   }
 
-  mentionablePeers(): Array<{ id: string; name: string }> {
-    return peer.mentionablePeers.call(this);
+  mentionablePeers(groupId: string): Array<{ id: string; name: string }> {
+    return peer.mentionablePeers.call(this, groupId);
   }
 
   mentionTargets(): Array<{ id: string; name: string }> {

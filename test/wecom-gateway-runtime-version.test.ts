@@ -9,7 +9,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runWecomCommand } from '../src/im/wecom/gateway/command.js';
-import { readWecomRuntime, wecomBotRoot } from '../src/im/wecom/config/runtime.js';
+import { readWecomRuntime, wecomBotRoot, wecomMentionGroupKey } from '../src/im/wecom/config/runtime.js';
+import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
 import { botmuxVersion } from '../src/utils/install-info.js';
 
 const SECRET_ENV = 'RUNTIME_VERSION_WECOM_SECRET';
@@ -82,4 +83,34 @@ describe('the version in a gateway\'s runtime record', () => {
     expect(record?.pid).toBe(1234);
     expect(record?.botmuxVersion).toBeUndefined();
   });
+
+  it('publishes group evidence for peers even when the first input is a gateway command', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'wecom-runtime-group-'));
+    const botId = `runtime-group-${process.pid}`;
+    roots.push(root, wecomBotRoot(botId));
+    const file = join(root, 'config.json');
+    writeFileSync(file, JSON.stringify({
+      botId, secretEnv: SECRET_ENV, coreUrl: 'http://127.0.0.1:1', allowedUsers: ['alice'],
+      stateDir: root, native: { botToBotMention: true },
+    }));
+    vi.stubEnv(SECRET_ENV, 'fake-secret');
+    const socket = new FakeSocket();
+    const running = runWecomCommand(['--config', file], { socketFactory: () => socket as never });
+    await vi.waitFor(() => expect(socket.listenerCount('open')).toBe(1), { timeout: 30_000 });
+    socket.emit('open');
+    try {
+      await vi.waitFor(() => expect(readWecomRuntime(botId)?.phase).toBe('running'));
+      const chatid = 'room-for-group-presence';
+      socket.frame({
+        cmd: 'aibot_msg_callback', headers: { req_id: 'callback' },
+        body: { msgid: 'hello', chattype: 'group', chatid, from: { userid: 'alice' }, msgtype: 'text', text: { content: '/help' } },
+      });
+      const key = wecomMentionGroupKey(wecomConfigId(file), chatid);
+      await vi.waitFor(() => expect(readWecomRuntime(botId)?.mentionGroups?.[key]).toBeGreaterThan(0));
+      expect(JSON.stringify(readWecomRuntime(botId))).not.toContain(chatid);
+    } finally {
+      socket.frame({ cmd: 'aibot_event_callback', body: { event: { eventtype: 'disconnected_event' } } });
+      await running;
+    }
+  }, 60_000);
 });

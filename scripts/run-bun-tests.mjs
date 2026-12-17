@@ -400,6 +400,11 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // Keep both readiness deadlines intact and isolate their startup windows.
   'test/worker-restart-interruption.integration.test.ts',
   'test/session-temp-worker.integration.test.ts',
+  // Run 49973913914, Bun 1/12 attempts 1/2 (jobs 154040605908 and
+  // 154053379621): the first restored PTY prompt missed its 22s window on two
+  // slots, while all five cases passed alone. Keep that deadline intact
+  // and remove sibling process-tree overlap instead of relaxing the assertion.
+  'test/worker-deployment-continuation.integration.test.ts',
   // Existing serial tail: real antigravity scheduled-turn recovery.
   'test/worker-antigravity-scheduled-turn.integration.test.ts',
   // ~172s measured; CI shard 6 missed the compact-capability user_notify
