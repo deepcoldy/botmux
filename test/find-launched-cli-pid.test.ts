@@ -120,6 +120,8 @@ function runWorkerWiring(late: boolean, options: {
   directCliBin?: string;
   /** Mutable birth identities and zombie states used by the startup liveness monitor. */
   processStarts?: Record<number, string | undefined>;
+  /** Darwin's live attestation wire format is intentionally distinct from ps lstart. */
+  attestedProcessStarts?: Record<number, string | undefined>;
   /** Optional executable identity overrides for wrapper replacement scenarios. */
   installInos?: Record<string, string>;
   /** Direct CLI identity captured immediately before this spawn. */
@@ -257,6 +259,9 @@ function runWorkerWiring(late: boolean, options: {
   const currentProcessStart = (pid: number): string | undefined =>
     options.exited?.includes(pid) ? undefined
       : options.processStarts ? options.processStarts[pid] : `birth-${pid}`;
+  const currentAttestedProcessStart = (pid: number): string | undefined =>
+    options.exited?.includes(pid) ? undefined
+      : options.attestedProcessStarts ? options.attestedProcessStarts[pid] : currentProcessStart(pid);
   const context = {
     cliAdapter: { resolvedBin: options.resolvedCliExecutable ?? options.cliRuntime?.executable },
     cfg: {
@@ -338,7 +343,7 @@ function runWorkerWiring(late: boolean, options: {
     readComm: (pid: number) => (pid === 100 ? (options.comm ?? 'node') : (options.childComms?.[pid] ?? 'claude')),
     readCwd: () => '/work',
     readProcessStartIdentity: currentProcessStart,
-    readAttestedProcessStartIdentity: currentProcessStart,
+    readAttestedProcessStartIdentity: currentAttestedProcessStart,
     readRunningExeIdentity: (pid: number, expectedProcStart?: string) => {
       const path = options.runningExes?.[pid];
       const procStart = currentProcessStart(pid);
@@ -356,7 +361,7 @@ function runWorkerWiring(late: boolean, options: {
     actuallyReattachedPersistent: options.reattached ?? false,
     publishLocalProcessAttestation: vi.fn((pid?: number, _enginePid?: number, opts?: { expectedCliProcStart?: string }) => {
       const expectedProcStart = opts?.expectedCliProcStart;
-      if (pid && expectedProcStart !== undefined && currentProcessStart(pid) !== expectedProcStart) return false;
+      if (pid && expectedProcStart !== undefined && currentAttestedProcessStart(pid) !== expectedProcStart) return false;
       return true;
     }), observeCursorCliSessionId: vi.fn(), observeAntigravityCliSessionId: vi.fn(), observeZcodeCliSessionId: vi.fn(),
     setTimeout: scheduler.schedule, advanceTime: scheduler.advance, log: vi.fn(),
@@ -2613,6 +2618,32 @@ describe('runtime-plugin wrapped CLI leaf attestation', () => {
     expect(result.backend.cliPid).toBe(152);
     expect(result.bridgeCliPid).toBe(152);
     expect(result.publishLocalProcessAttestation.mock.calls.filter((call: unknown[]) => call[0] === 152)).toHaveLength(1);
+  });
+
+  it('keeps the Darwin attested birth format through discovery, rewiring, publication, and deduplication', () => {
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: 'launcher', claudeDataDir: '/claude',
+      runtimePluginRewroteLaunch: true, realCodexSearch: true, currentTurnId: 'om_darwin',
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude' },
+      processStarts: {
+        100: 'Wed Dec 17 23:00:00 2026', 150: 'Wed Dec 17 23:00:01 2026',
+        151: 'Wed Dec 17 23:00:02 2026', 152: 'Wed Dec 17 23:00:03 2026',
+      },
+      attestedProcessStarts: {
+        100: '1781776800.000100', 150: '1781776801.000150',
+        151: '1781776802.000151', 152: '1781776803.000152',
+      },
+    });
+    const publish = result.publishLocalProcessAttestation;
+    const leafCallIndex = publish.mock.calls.findIndex((call: unknown[]) => call[0] === 152);
+    expect(leafCallIndex).toBeGreaterThanOrEqual(0);
+    expect(publish.mock.calls[leafCallIndex]?.[2]).toEqual({ expectedCliProcStart: '1781776803.000152' });
+    expect(publish.mock.results[leafCallIndex]?.value).toBe(true);
+    expect(result.backend.cliPid).toBe(152);
+    expect(result.bridgeCliPid).toBe(152);
+    expect(publish.mock.calls.filter((call: unknown[]) => call[0] === 152)).toHaveLength(1);
   });
 
   it('does not swap roots on a verified persistent reattach without durable leaf identity', () => {
