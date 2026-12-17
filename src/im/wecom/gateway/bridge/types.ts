@@ -261,7 +261,8 @@ export interface ModelSends {
   }>;
   /** The progress written into the stream card, in order. */
   card: string[];
-  /** When each separate progress / auxiliary message was sent (epoch ms). */
+  /** Legacy timestamps, ignored here. Keep an empty array on new records
+   *  so older gateways can still read them after a rollback. */
   separate: number[];
   /** When the last stream frame of a model message was written (epoch ms). */
   lastCardAt?: number;

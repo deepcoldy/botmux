@@ -24,6 +24,9 @@ import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
+import { platformMachineBaseUrlForBinding } from '../../platform/machine-url.js';
+import { FeishuLoginModal } from './feishu-login-modal.js';
+import { callRepairRedirects } from './open-platform-redirect-repair-ui.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
@@ -49,9 +52,45 @@ import {
 } from '../session-cleanup.js';
 
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
+// The server owns a 60s single-flight deadline. A browser timeout must not turn
+// a queued latest-address repair into one immediate 409 followed by silence.
+const REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS = 2_000;
+const REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES = 40;
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
 interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
+
+export interface SettingsPlatformOption {
+  platformUrl: string;
+  machineId: string;
+  running: boolean;
+  primary: boolean;
+  machineBaseUrl: string;
+}
+
+/** Safe projection returned at the authenticated GET /api/settings top level.
+ * Older daemons omit it; malformed entries simply do not become selectable. */
+export function parseSettingsPlatforms(raw: unknown): SettingsPlatformOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const platforms: SettingsPlatformOption[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as Record<string, unknown>;
+    if (typeof item.platformUrl !== 'string' || typeof item.machineId !== 'string') continue;
+    const machineBaseUrl = platformMachineBaseUrlForBinding({ platformUrl: item.platformUrl, machineId: item.machineId });
+    if (!machineBaseUrl || seen.has(machineBaseUrl)) continue;
+    seen.add(machineBaseUrl);
+    platforms.push({
+      platformUrl: item.platformUrl,
+      machineId: item.machineId,
+      running: item.running === true,
+      primary: item.primary === true,
+      machineBaseUrl,
+    });
+  }
+  return platforms;
+}
 
 interface DashboardSettings {
   groupNamePrefix: string;
@@ -418,6 +457,12 @@ export function SettingsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [canWrite, setCanWrite] = useState(true);
   const [bound, setBound] = useState(false);
+  const [platforms, setPlatforms] = useState<SettingsPlatformOption[]>([]);
+  const [redirectRepairBusy, setRedirectRepairBusy] = useState(false);
+  const [redirectRepairMsg, setRedirectRepairMsg] = useState<StatusMessage>(null);
+  const [redirectRepairLoginOpen, setRedirectRepairLoginOpen] = useState(false);
+  const redirectRepairInFlightRef = useRef(false);
+  const redirectRepairQueuedRef = useRef(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
@@ -495,6 +540,70 @@ export function SettingsPage() {
     }
   }, []);
 
+  const runRedirectRepair = useCallback(async (): Promise<void> => {
+    if (redirectRepairInFlightRef.current) {
+      // If the user saves another address during a slow batch, run once more with
+      // the newest server-side config instead of silently losing that trigger.
+      redirectRepairQueuedRef.current = true;
+      return;
+    }
+    redirectRepairInFlightRef.current = true;
+    setRedirectRepairBusy(true);
+    let inFlightRetries = 0;
+    try {
+      let repeat = true;
+      while (repeat && mountedRef.current) {
+        redirectRepairQueuedRef.current = false;
+        setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairRunning') });
+        const outcome = await callRepairRedirects();
+        if (!mountedRef.current) return;
+        if (outcome.kind === 'login_required') {
+          redirectRepairQueuedRef.current = false;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNeedLogin'), cls: 'hint-warn-inline' });
+          setRedirectRepairLoginOpen(true);
+          repeat = false;
+          continue;
+        }
+        if (outcome.kind === 'error' && outcome.code === 'repair_in_flight'
+          && inFlightRetries < REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES) {
+          inFlightRetries += 1;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairWaiting') });
+          await new Promise<void>(resolve => window.setTimeout(resolve, REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS));
+          // Keep the current intent alive even when this was the request queued
+          // by a newer save. The next attempt reads the latest persisted config.
+          repeat = mountedRef.current;
+          continue;
+        }
+        inFlightRetries = 0;
+        if (outcome.kind === 'error') {
+          setRedirectRepairMsg({
+            text: tr('settings.oauthRedirectRepairFailed', { reason: outcome.message }),
+            cls: 'hint-warn-inline',
+          });
+        } else if (outcome.items.length === 0) {
+          // 服务端成功但没有任何可修复目标（bots.json 可读但无符合条件的飞书 Bot）。
+          // 这不是「已补齐」：一个 Bot 都没检查，用中性提示而不是绿色成功。
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNoTargets'), cls: 'hint-muted' });
+        } else {
+          const incomplete = outcome.items.filter(item => item.status !== 'fixed' && item.status !== 'unchanged').length;
+          setRedirectRepairMsg(incomplete > 0
+            ? { text: tr('settings.oauthRedirectRepairPartial', { count: incomplete }), cls: 'hint-warn-inline' }
+            : { text: tr('settings.oauthRedirectRepairSuccess'), cls: 'hint-ok' });
+        }
+        repeat = redirectRepairQueuedRef.current;
+      }
+    } finally {
+      redirectRepairInFlightRef.current = false;
+      if (mountedRef.current) setRedirectRepairBusy(false);
+    }
+  }, [tr]);
+
+  const closeRedirectRepairLogin = useCallback(() => setRedirectRepairLoginOpen(false), []);
+  const resumeRedirectRepairAfterLogin = useCallback(() => {
+    setRedirectRepairLoginOpen(false);
+    void runRedirectRepair();
+  }, [runRedirectRepair]);
+
   const loadSettings = useCallback(async (background = false, trailing = false) => {
     const revision = store.sessionTitleModeRevision;
     const scheduleBackgroundRetry = () => {
@@ -521,6 +630,7 @@ export function SettingsPage() {
         }
         if (!acceptDashboardSettingsRead(body.settings, generation)) continue;
         setSettings(parseSettings(body.settings));
+        setPlatforms(parseSettingsPlatforms(body.platforms));
         store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
         setCanWrite(body.authed === true);
         setBound(body.bound === true);
@@ -659,6 +769,11 @@ export function SettingsPage() {
       setSettingsMsg({ text: tr('settings.saved'), cls: 'hint-ok' });
       // 成功轻反馈 1.5s 后淡出；错误不自动清
       setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
+      if (key === 'oauthRedirectBase' && saved.oauthRedirectBase.trim()) {
+        // The setting is already committed. Repair is a separate best-effort
+        // operation: QR/login/network outcomes never enter this save's catch path.
+        void runRedirectRepair();
+      }
     } catch (e) {
       if (!mountedRef.current) return;
       // The PUT may have committed before a proxy/browser timeout dropped its
@@ -674,6 +789,7 @@ export function SettingsPage() {
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
           if (acceptDashboardSettingsRead(confirmedBody.settings, confirmedGeneration)) {
             const confirmed = parseSettings(confirmedBody.settings);
+            setPlatforms(parseSettingsPlatforms(confirmedBody.platforms));
             store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
             setSettings(confirmed);
             ui.publicReadOnly = confirmed.publicReadOnly;
@@ -988,6 +1104,10 @@ export function SettingsPage() {
       settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
       canWrite={canWrite}
       bound={bound}
+      platforms={platforms}
+      redirectRepairBusy={redirectRepairBusy}
+      redirectRepairMessage={redirectRepairMsg}
+      onRepairRedirects={() => void runRedirectRepair()}
       savingKey={savingKey}
       message={settingsMsg}
       autostartBlock={autostartBlock}
@@ -1012,6 +1132,9 @@ export function SettingsPage() {
         </div>
       </div>
       {settingsBody}
+      {redirectRepairLoginOpen ? (
+        <FeishuLoginModal onClose={closeRedirectRepairLogin} onSuccess={resumeRedirectRepairAfterLogin} />
+      ) : null}
     </section>
   );
 }
@@ -1033,6 +1156,10 @@ export function SettingsBody(props: {
   settings: DashboardSettings;
   canWrite: boolean;
   bound: boolean;
+  platforms?: SettingsPlatformOption[];
+  redirectRepairBusy?: boolean;
+  redirectRepairMessage?: StatusMessage;
+  onRepairRedirects?(): void;
   savingKey: string | null;
   message: StatusMessage;
   autostartBlock: ReactNode;
@@ -1131,6 +1258,10 @@ export function SettingsBody(props: {
             value={settings.oauthRedirectBase}
             effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
             oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
+            platforms={props.platforms ?? []}
+            repairBusy={props.redirectRepairBusy ?? false}
+            repairMessage={props.redirectRepairMessage ?? null}
+            onRepair={props.onRepairRedirects}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
@@ -3085,6 +3216,10 @@ export function OAuthRedirectBaseRow(props: {
   value: string;
   effectiveOAuthRedirectBase: string | null;
   oauthRedirectBaseSource: OAuthRedirectBaseSource;
+  platforms?: SettingsPlatformOption[];
+  repairBusy?: boolean;
+  repairMessage?: StatusMessage;
+  onRepair?(): void;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
@@ -3109,6 +3244,21 @@ export function OAuthRedirectBaseRow(props: {
     if (props.disabled) return;
     void props.onSave('');
   };
+  const platformOptions = [
+    { value: '', label: tr('settings.oauthRedirectBaseSelectPlatform'), disabled: true },
+    ...(props.platforms ?? []).map(platform => {
+      const states = [
+        platform.primary ? tr('settings.oauthRedirectBasePrimaryPlatform') : '',
+        platform.running ? '' : tr('settings.oauthRedirectBaseOfflinePlatform'),
+      ].filter(Boolean).join(' · ');
+      return {
+        value: platform.machineBaseUrl,
+        label: `${new URL(platform.platformUrl).host} · ${platform.machineId}${states ? ` (${states})` : ''}`,
+        hint: tr('settings.oauthRedirectBasePlatformOptionHint', { url: platform.machineBaseUrl }),
+      };
+    }),
+  ];
+  const selectedPlatform = platformOptions.some(option => option.value === trimmed) ? trimmed : '';
 
   return (
     <div className="settings-subfield settings-oauth-redirect-base-editor">
@@ -3125,6 +3275,20 @@ export function OAuthRedirectBaseRow(props: {
           onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
         />
       </div>
+      {(props.platforms?.length ?? 0) > 0 ? (
+        <div className="settings-field-row" data-oauth-platform-picker>
+          <span>{tr('settings.oauthRedirectBaseBoundPlatforms')}</span>
+          <DropdownMenu
+            id="settings-oauth-platform-select"
+            ariaLabel={tr('settings.oauthRedirectBaseBoundPlatforms')}
+            disabled={props.disabled}
+            value={selectedPlatform}
+            label={dropdownLabel(platformOptions, selectedPlatform)}
+            options={platformOptions}
+            onChange={value => { if (value) setDraft(value); }}
+          />
+        </div>
+      ) : null}
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
         {automatic && !dirty && trimmed
           ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
@@ -3153,6 +3317,16 @@ export function OAuthRedirectBaseRow(props: {
             {tr('settings.oauthRedirectBaseUseLoopback')}
           </button>
         ) : null}
+        {props.onRepair ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-repair-all"
+            disabled={props.disabled || props.repairBusy}
+            onClick={() => props.onRepair?.()}
+          >
+            {props.repairBusy ? tr('settings.oauthRedirectRepairBusy') : tr('settings.oauthRedirectRepairAll')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"
@@ -3163,6 +3337,9 @@ export function OAuthRedirectBaseRow(props: {
           {tr('settings.oauthRedirectBaseSave')}
         </button>
       </div>
+      {props.repairMessage ? (
+        <p className={props.repairMessage.cls} data-oauth-redirect-repair-message>{props.repairMessage.text}</p>
+      ) : null}
     </div>
   );
 }
