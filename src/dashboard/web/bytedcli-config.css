@@ -5,6 +5,9 @@
 .bytedcli-config-heading > div { min-width: 0; }
 .bytedcli-config-heading > button { flex-shrink: 0; }
 .bytedcli-config-heading p { max-width: 850px; line-height: 1.6; }
+.bytedcli-config-scope { margin: 16px 0; padding: 14px 16px; border: 1px solid var(--accent); border-left-width: 4px; border-radius: 8px; background: var(--accent-soft, var(--bg-secondary, var(--bg))); line-height: 1.6; }
+.bytedcli-config-scope strong { display: block; font-size: 14px; }
+.bytedcli-config-scope p { margin: 4px 0 0; font-size: 13px; }
 .bytedcli-config-version, .bytedcli-config-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
 .bytedcli-config-version { font-size: 12px; color: var(--muted); padding: 12px; background: var(--bg-secondary, var(--bg)); border: 1px solid var(--border); border-radius: 8px; }
 .bytedcli-config-page code { overflow-wrap: anywhere; }

@@ -34,9 +34,11 @@ export function bytedcliConfigCommands(registry: BytedcliCommandRegistry): Byted
       const id = typeof value.id === 'string' ? value.id : '';
       const rawPath = source === 'apis' && Array.isArray(value.invocations) ? value.invocations[0]?.path : declaration.path;
       const path = Array.isArray(rawPath) ? rawPath.filter((word): word is string => typeof word === 'string') : [];
+      const execution = source === 'apis' || source === 'grammar' && !collection && (declaration.effect === 'auth' || declaration.effect === 'help')
+        ? 'host-api' : source === 'custom' ? 'isolated-native' : String(value.execution ?? 'audited-native');
       return [{ key: `${source}:${collection ? `${collection}:` : ''}${index}`, source, index, collection, id, path,
         effect: typeof declaration.effect === 'object' ? 'conditional' : String(declaration.effect ?? 'unknown'),
-        execution: String(value.execution ?? (source === 'apis' ? 'host-api' : source === 'custom' ? 'isolated-native' : 'audited-native')), value }];
+        execution, value }];
     });
   });
 }

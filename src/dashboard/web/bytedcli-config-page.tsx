@@ -177,6 +177,9 @@ export function BytedcliConfigPage() {
   return <section className="bytedcli-config-page">
     <div className="bytedcli-config-heading"><div><h2>{tr('bytedcliConfig.title')}</h2><p className="muted">{tr('bytedcliConfig.subtitle')}</p></div>
       <button type="button" disabled={busy} onClick={() => void reload()}>{tr('bytedcliConfig.refresh')}</button></div>
+    <aside className="bytedcli-config-scope" role="note" aria-label={tr('bytedcliConfig.scope')}>
+      <strong>{tr('bytedcliConfig.scopeTitle')}</strong><p>{tr('bytedcliConfig.scopeDetail')}</p>
+    </aside>
     {error ? <p className="bytedcli-config-error" role="alert">{error}</p> : null}
     {notice ? <p role="status">{notice}</p> : null}
     {!snapshot && busy ? <p role="status">{tr('bytedcliConfig.loading')}</p> : null}

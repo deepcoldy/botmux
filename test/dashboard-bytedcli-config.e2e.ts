@@ -9,7 +9,11 @@ export function bytedcliConfigBrowserFixture(): BytedcliCommandRegistry {
   return {
     schema: 'botmux.bytedcli-command-registry.v3', cliVersion: '0.199.0', catalogVersion: 'fixture-2026.12',
     grammar: { schema: 'botmux.bytedcli-operation-catalog.v1', cliVersion: '0.199.0', catalogVersion: 'fixture-2026.12',
-      validators: {}, commonFlags: [], entries: [{ id: 'base.status', path: ['base', 'status'], aliases: [], effect: 'read', flags: [] }] },
+      validators: {}, commonFlags: [], entries: [
+        { id: 'base.status', path: ['base', 'status'], aliases: [], effect: 'read', flags: [] },
+        { id: 'auth.status', path: ['auth', 'status'], aliases: [], effect: 'auth', flags: [] },
+        { id: 'help.root', path: [], aliases: [], effect: 'help', flags: [] },
+      ], adapters: [{ id: 'git.push', path: ['git', 'push'], aliases: [], effect: 'write', execution: 'host-git', allowedFlags: [] }] },
     business: [{ id: 'slardar.web.data.get', path: ['slardar', 'web', 'data', 'get'], aliases: [], effect: 'read', execution: 'isolated-native',
       flags: { '--ev-type': { type: 'string', enum: ['view'], minLength: 1, maxLength: 256 }, '--page-size': { type: 'integer', minimum: 1, maximum: 100 } },
       required: ['--ev-type'], positional: [], condition: 'Fixture event query', inputFlags: [] }],
@@ -87,7 +91,18 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await page.goto('http://bytedcli-config.test/#/bytedcli-config');
       await page.getByRole('alert').waitFor();
       await page.getByRole('button', { name: '重新读取', exact: true }).click();
-      await expect.poll(() => page.locator('tbody tr').count()).toBe(4);
+      await expect.poll(() => page.locator('tbody tr').count()).toBe(7);
+      const scope = page.getByRole('note', { name: '生效范围', exact: true });
+      const bounds = await scope.boundingBox();
+      expect(bounds).not.toBeNull(); expect(bounds!.y).toBeGreaterThanOrEqual(0);
+      expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(900);
+      const apiExecution = await page.locator('tr[data-command-id="fixture.api.read"] td').nth(3).innerText();
+      for (const id of ['auth.status', 'help.root']) {
+        expect(await page.locator(`tr[data-command-id="${id}"] td`).nth(3).innerText()).toBe(apiExecution);
+      }
+      const nativeExecution = await page.locator('tr[data-command-id="base.status"] td').nth(3).innerText();
+      const gitExecution = await page.locator('tr[data-command-id="git.push"] td').nth(3).innerText();
+      expect(nativeExecution).not.toBe(apiExecution); expect(gitExecution).not.toBe(apiExecution); expect(gitExecution).not.toBe(nativeExecution);
       expect(await page.locator('textarea:visible').count()).toBe(0);
       expect(await page.locator('tbody tr[data-source="custom"]').innerText()).toContain('cli_fixture');
       expect(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled()).toBe(true);
@@ -134,7 +149,7 @@ it('edits all registry sources, preserves drafts on conflict, imports/exports an
       await page.getByRole('button', { name: '确认恢复', exact: true }).click();
       await page.getByText('历史版本已恢复。', { exact: true }).waitFor();
       expect(restored).toEqual([{ revision: 'revision-0', expectedRevision: 'revision-3' }]);
-      await page.getByLabel('声明来源', { exact: true }).selectOption('custom');
+      await page.getByLabel('声明类型', { exact: true }).selectOption('custom');
       await page.getByRole('button', { name: '新增命令', exact: true }).click();
       await page.getByLabel('命令 ID', { exact: true }).fill('custom.new-inspect');
       await page.getByLabel('命令路径', { exact: true }).fill('new-service inspect');
