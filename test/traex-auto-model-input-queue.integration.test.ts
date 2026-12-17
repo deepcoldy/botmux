@@ -7,6 +7,34 @@ import { fixture, rows, interruptionNote, interruptionNotices, modelOrderNoticeF
 useTraexAutoModelIntegrationCleanup();
 
 describe("TraeX auto-model input queue and worker restart real Worker and PTY", () => {
+  it.each(['while busy', 'after idle'] as const)('submits an IM arriving %s after an attribution timeout', async arrival => {
+    const f = await fixture(true, false, false, undefined, false, undefined, false, 'delayed-first-rollout');
+    const readyCount = () => f.messages.filter(message => message.type === 'prompt_ready').length;
+    const readyBefore = readyCount();
+    f.sendInput('first request with delayed rollout', 'om_first');
+    await f.wait(() => rows(f.submissions).length === 1, 'first input accepted by TraeX');
+    await f.wait(() => f.logs.join('').includes('status received (state=working)'), 'TraeX reports working');
+    const sendFollowUp = () => f.sendInput('second request that was queued', 'om_second');
+    if (arrival === 'while busy') sendFollowUp();
+    await f.wait(() => f.messages.some(message => message.type === 'turn_input_superseded'
+      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'), 'first attribution expired');
+    // Give post-retirement flush retries a chance to run while the stale
+    // composer is visible but native working still owns the session.
+    if (arrival === 'while busy') await new Promise(resolveWait => setTimeout(resolveWait, 800));
+    expect(rows(f.submissions)).toHaveLength(1);
+    expect(readyCount()).toBe(readyBefore);
+
+    writeFileSync(f.release, 'finish first native turn');
+    await f.wait(() => readyCount() > readyBefore, 'TraeX composer is ready');
+    if (arrival === 'after idle') sendFollowUp();
+    await f.wait(() => f.messages.some(message => message.type === 'turn_terminal'
+      && message.turnId === 'om_second' && message.status === 'completed'), 'queued IM submitted and completed', 8_000);
+    expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
+      'first request with delayed rollout', 'second request that was queued',
+    ]);
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
+  }, 65_000);
+
   it('buffers rapid fresh-start follow-ups until capacity switches to a working model', async () => {
     const f = await fixture(true, 'ordered', false, undefined, false, undefined, true, 'delayed-first-queue');
     f.child.send({ type: 'message', content: 'first request', turnId: 'om_first' } satisfies DaemonToWorker);

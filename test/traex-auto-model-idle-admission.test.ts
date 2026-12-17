@@ -51,6 +51,23 @@ function idleAdmissionHarness() {
 }
 
 describe('idle auto-model input after a transient admission refusal', () => {
+  it('releases the retired model owner for an independent at-most-once input at idle', () => {
+    const { scope } = idleAdmissionHarness();
+    const controller = scope.traexAutoModelController;
+    controller.markInputSubmitted('previous');
+    scope.retiredTurnIds.add('previous');
+    scope.currentBotmuxTurnId = undefined;
+    scope.pendingMessages[0].noReplay = true;
+    scope.idleDetector.programStatusHeldBusy = () => true;
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(false);
+    expect(controller.awaitingModelActivity()).toBe(true);
+
+    scope.idleDetector.programStatusHeldBusy = () => false;
+    expect(scope.resetTraexAutoModelBeforePendingTurn()).toBe(false);
+    expect(controller.awaitingModelActivity()).toBe(false);
+    expect(scope.pendingMessages[0]).toMatchObject({ turnId: 'next', noReplay: true });
+  });
+
   it('uses the real timeout and retry timer to recover without another idle event', async () => {
     vi.useFakeTimers();
     const h = idleAdmissionHarness();

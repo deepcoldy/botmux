@@ -11952,9 +11952,21 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     return true;
   }
   if (!controller || !traexAutoModelRuntimeEligible() || !head?.turnId
-    || head.traexAutoModelRecovery || head.noReplay === true
-    || controller.currentTurnId() === head.turnId) return false;
-  if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return true;
+    || head.traexAutoModelRecovery) return false;
+  const previousTurnId = controller.currentTurnId();
+  if (previousTurnId === head.turnId) return false;
+  if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return head.noReplay !== true;
+  // An expired ordinary bridge mark retires without emitting turn_terminal,
+  // leaving the Auto controller waiting for its activity. Release that hold
+  // only on an accepted idle boundary with no live owner. The native turn can
+  // still be working after attribution expires, even with a visible composer.
+  if (isPromptReady && previousTurnId && retiredTurnIds.has(previousTurnId)
+    && !currentBotmuxTurnId && !activeTurnAuthority.snapshot()
+    && queuedTypeAheadTurns.length === 0 && !idleDetector?.programStatusHeldBusy()
+    && !traexNativeContinuationActive()) {
+    controller.endTurn(previousTurnId);
+  }
+  if (head.noReplay === true) return false;
   // Type-ahead steers the turn that currently owns the CLI. Once a structured
   // terminal has released that turn (no active authority) but the PTY composer
   // has not been re-observed yet, the queued message is an independent turn —

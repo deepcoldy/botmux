@@ -185,7 +185,7 @@ export function rows(path: string): any[] {
 
 export async function fixture(enabled: boolean, loadData: false | 'busy' | 'ordered' = false, reselectPerTurn = false,
   rpcPolicy?: { override?: boolean; global: boolean }, restoreWithoutBanner = false, startupExtraArgs?: string,
-  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue', terminalDelayMs = 0,
+  freshStart = false, activityMode?: 'working' | 'queue-after-second' | 'delayed-first-queue' | 'delayed-first-rollout', terminalDelayMs = 0,
   delaySecondModelOrderNoticeMs = 0, exitFirstReplacement = false, holdPreferredSuccessor = false,
   quota?: { code: string; message?: string; trigger?: 'quota' | 'capacity'; queueModels?: string[];
     modelErrors?: Record<string, { codex_error_info: string; message?: string }>;
@@ -291,6 +291,7 @@ process.stdin.setEncoding('utf8');
 process.stdout.write('\\x1b[?2004h');
 let input = '', pasted = '', submitted = false, completed = false, submissionCount = 0;
 let turnId;
+let delayedFirstInput;
 const startedAt = Date.now();
 function line(payload) { fs.writeSync(rolloutWriter(), JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload }) + '\\n'); }
 function idle() {
@@ -304,6 +305,11 @@ function idle() {
     } else {
       process.stdout.write('\\x1b[2J\\x1b[H■ Conversation interrupted - use /feedback if something went wrong\\n⚠ This session was recorded with model core but is resuming with backup. Consider switching back as it may affect TRAE CLI performance.\\n──────── Configure botmux environment ─\\n❯ Explain this codebase\\n───────────────────────────────────────\\n  ' + model + ' xhigh · ~ · Context 89% left\\n  ☢ Full Access · ? for shortcuts\\n');
     }
+    return;
+  }
+  if (${activityMode === 'delayed-first-rollout'}) {
+    process.stdout.write('\\x1b[2J\\x1b[H❯ Ask TraeCode CLI to do anything\\n  GPT-6-Astra xhigh · Context 99% left\\n');
+    if (!submitted) process.stdout.write('\\x1b]7501;state=idle:app=traecli\\x07');
     return;
   }
   process.stdout.write('\\x1b[2J\\x1b[H╭──────────────────────────────────────────╮\\n│ model: ' + model + ' /model to change │\\n│ directory: ${dataDir} │\\n╰──────────────────────────────────────────╯\\n❯ Ask TraeCode CLI to do anything\\nContext 99% left\\n');
@@ -396,6 +402,15 @@ process.stdin.on('data', chunk => {
     const appendHistory = () => fs.appendFileSync(${JSON.stringify(historyPath)}, JSON.stringify({ session_id: nativeId, ts: Date.now() / 1000, text }) + '\\n');
     if (submissionCount + 1 === ${delayedHistoryReceipt?.submission ?? 0}) setTimeout(appendHistory, ${delayedHistoryReceipt?.ms ?? 0});
     else appendHistory();
+    if (${activityMode === 'delayed-first-rollout'} && submissionCount === 0) {
+      submissionCount++;
+      delayedFirstInput = { text, turnId };
+      // TraeX can still show a composer while it reports working and has yet
+      // to write its first rollout record.
+      process.stdout.write('\\x1b]7501;state=working:app=traecli\\x07');
+      idle();
+      return;
+    }
     if (${JSON.stringify(activityMode === 'queue-after-second')}) {
       submissionCount++;
       acceptCapacityTurn(turnId, text, submissionCount === 1);
@@ -450,6 +465,11 @@ setInterval(() => {
   if (${JSON.stringify(activityMode === 'queue-after-second')}) { settleCapacityTurns(); return; }
   if (submitted && !completed && fs.existsSync(release)) {
     completed = true;
+    if (delayedFirstInput) {
+      line({ type: 'task_started', turn_id: delayedFirstInput.turnId, root_turn_id: delayedFirstInput.turnId });
+      line({ type: 'user_message', message: delayedFirstInput.text, images: [], local_images: [], text_elements: [], turn_id: delayedFirstInput.turnId });
+      delayedFirstInput = undefined;
+    }
     // Keep the preferred successor open so its later crash exercises the
     // ordinary interruption scan after a resumeCurrentTurn=false reset.
     if (${JSON.stringify(holdPreferredSuccessor)} && model === 'last') fs.unlinkSync(release);
@@ -458,7 +478,11 @@ setInterval(() => {
     // the exact window where a capacity-held follow-up must not be type-ahead
     // written into the still-running degraded pane.
     if (${terminalDelayMs} > 0) { idle(); setTimeout(complete, ${terminalDelayMs}); }
-    else { complete(); idle(); }
+    else {
+      complete();
+      idle();
+      if (${activityMode === 'delayed-first-rollout'}) process.stdout.write('\\x1b]7501;state=done:app=traecli\\x07');
+    }
   }
 }, 50);
 }
@@ -525,6 +549,7 @@ setInterval(() => {
   const options = {
     cwd: resolve('.'),
     env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
+      ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: '1500' } : {}),
       CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,
   };
@@ -650,6 +675,7 @@ if (__realSend) process.send = function (msg, callback) {
   }
   const init = { type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId: 'traex', cliPathOverride: fake, cliSessionId: freshStart ? undefined : nativeId,
+    ...(activityMode === 'delayed-first-rollout' ? { cliVersion: '0.221.0' } : {}),
     resume: !freshStart, model: 'core', backendType,
     prompt: preflight?.initialPrompt ?? (quota?.initial ? 'initial quota task' : ''),
     ...((preflight?.initialPrompt || quota?.initial) ? { turnId: preflight?.initialPrompt ? 'om_initial_preflight' : 'om_initial_quota' } : {}),
