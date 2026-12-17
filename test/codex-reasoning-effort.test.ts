@@ -196,6 +196,13 @@ describe('Grok model-aware reasoning efforts', () => {
 });
 
 describe('TraeX model-aware reasoning efforts', () => {
+  it.each(['GPT-6.2-Sol', 'gpt-6.2-sol', 'GPT-6.2-Astra'])('offers the four static TraeX levels for %s', model => {
+    expect(reasoningEffortsForCliModel('traex', model)).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(cliModelSupportsReasoningEffort('traex', model, 'xhigh')).toBe(true);
+    expect(cliModelSupportsReasoningEffort('traex', model, 'max')).toBe(false);
+    expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
+  });
+
   it('uses the TraeX catalog levels for known models and fails closed otherwise', () => {
     expect(reasoningEffortsForCliModel('traex', 'GPT-5.5')).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(cliModelSupportsReasoningEffort('traex', 'GPT-5.5', 'xhigh')).toBe(true);
