@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { config } from '../../config.js';
 import { emitHookEvent, type ManagedHookOrigin } from '../../services/hook-runner.js';
 import { logger } from '../../utils/logger.js';
@@ -113,21 +114,18 @@ type AllBotProbeConfig = Pick<BotConfig,
   'larkAppId' | 'larkAppSecret' | 'cliId' | 'brand' | 'openApiBaseUrl' | 'clientAssertion' | 'larkTransport'
 >;
 
-function loadAllBotClientConfigs(): AllBotProbeConfig[] {
-  // Exclude apiOnly (core-only) bots from every Lark-client consumer: they have
-  // a synthetic appId + (possibly empty) secret and never connect to Feishu, so
-  // instantiating a Client for them is useless AND actively harmful — a NORMAL
-  // bot's roster probe (getAvailableBots → is_in_chat over getAllBotClients)
-  // would otherwise auth-fail against the synthetic app, adding latency+noise to
-  // the healthy bot path. Filtering here covers both discovery and the strict
-  // stable-App resolver from one place.
-  const notApiOnly = (c: { apiOnly?: boolean }) => c.apiOnly !== true;
+export function loadAllBotClientConfigs(): AllBotProbeConfig[] {
+  // Exclude apiOnly (core-only) and disabled slots from every Lark-client
+  // consumer: neither owns a live Feishu connection. A disabled stub may also
+  // carry an empty secret that makes detached client construction throw.
+  const clientEligible = (c: { apiOnly?: boolean; disabled?: unknown }) =>
+    c.apiOnly !== true && !isBotEntryDisabled(c);
   try {
-    return loadBotConfigs().filter(notApiOnly);
+    return loadBotConfigs().filter(clientEligible);
   } catch {
     // riff sandbox：没有 bots.json，只有经 env 合成注册进 registry 的 bot——
     // 降级用注册表里的配置，`botmux bots list` 等只读探测照常可用。
-    return getAllBots().map((b) => b.config).filter(notApiOnly);
+    return getAllBots().map((b) => b.config).filter(clientEligible);
   }
 }
 

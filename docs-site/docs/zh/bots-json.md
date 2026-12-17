@@ -86,6 +86,7 @@
 | 会话一直等人处理时提醒 owner | `sessionOwnerReminder`（见[等待提醒与无进展提醒](#reminders)） |
 | 用国际版 Lark | `brand: "lark"` |
 | 只让当前 Bot 走自定义 OpenAPI 网关 | `openApiBaseUrl` |
+| 暂时停用某个 Bot，但保留它在数组中的位置 | `disabled: true`（见下方[停用单个 Bot](#停用单个-bot)） |
 
 ## 必填
 
@@ -99,6 +100,14 @@
 可选的 `brand` 说明这个应用属于哪个平台：`feishu`（默认，中国版飞书）或 `lark`（国际版 Lark）。接口地址、授权链接都按它来。`botmux setup` 会自动识别并写入；一个 bot 绑定一个租户，要换平台就重新配一个 bot。
 
 可选的 `openApiBaseUrl` 只覆盖当前 Bot 的 OpenAPI 与 WS 长连握手基址，例如 `"openApiBaseUrl": "https://open-api.example.com"`。它优先于品牌环境变量、用户全局配置和平台下发默认值，不影响其它 Bot，也不改官方控制台域名。可通过 `/botconfig set openApiBaseUrl https://open-api.example.com` 设置、`/botconfig unset openApiBaseUrl` 清除；保存后立即热切 Client/WSClient，无需重启或中断会话。手改 `bots.json` 由 daemon 的 30 秒周期核对自动接入。完整优先级和 URL 校验规则见[全局设置](/global-settings#自定义-openapi-基址)。
+
+## 停用单个 Bot
+
+在要停用的条目里写 `"disabled": true`，然后执行 `botmux restart`。supervisor 的启动、重启和 watchdog 都不会拉起这个 Bot，`botmux start-bot` 也不能覆盖该状态；要恢复时删掉这个字段或改为 `false`，再重启。
+
+停用只影响进程启动，不会删除条目或凭据。该条目仍占着原来的数组下标，因此后面 Bot 的 `BOTMUX_BOT_INDEX`、默认进程名（`botmux-<序号>`）和日志文件名都不会前移。停用行即使缺少旧凭据或 CLI 已失效，也不会阻塞其它 Bot 的启动预检。
+
+它和 `apiOnly` 不同：`apiOnly: true` 仍会启动一个 core-only daemon，只是不连接飞书并提供 HTTP 控制 API；`disabled: true` 不启动任何 Bot daemon。
 
 ## CLI 与模型
 

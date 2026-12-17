@@ -42,6 +42,16 @@ export interface VcMeetingRuntimeSelectedAgent {
   status: VcMeetingRuntimeSelectedAgentStatus;
   /** Last activation failure shown on the profile card. Cleared on retry/success. */
   activationError?: string;
+  /**
+   * The App is disabled-only and a durable member retirement was attempted but
+   * failed. Such an entry must never be resurrected to active on restart (the
+   * delivery epoch may already be abandoned); it stays non-deliverable until the
+   * member is successfully removed / retirement is retried.
+   */
+  removalPending?: boolean;
+  /** Separate retirement (member removal) failure reason, kept distinct from
+   *  activationError so the original activation cause is not truncated away. */
+  retirementError?: string;
   filter?: VcMeetingConsumerProfileFilter;
   responseMode: VcMeetingConsumerResponseMode;
   listenerPlacement: VcMeetingListenerOutputPlacement;
@@ -360,6 +370,8 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
     'capabilities',
     'ownedSinks',
     'deliveryProfileHash',
+    'removalPending',
+    'retirementError',
   ]);
   if (Object.keys(agent).some(key => !allowedKeys.has(key))) return { ok: false };
   if (!isSafeRuntimeId(agent.profileId) || !isSafeRuntimeId(agent.memberId)) return { ok: false };
@@ -370,6 +382,9 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
   if (agent.label !== undefined && (typeof agent.label !== 'string' || !agent.label.trim())) return { ok: false };
   if (agent.activationError !== undefined
     && (typeof agent.activationError !== 'string' || !agent.activationError.trim())) return { ok: false };
+  if (agent.removalPending !== undefined && typeof agent.removalPending !== 'boolean') return { ok: false };
+  if (agent.retirementError !== undefined
+    && (typeof agent.retirementError !== 'string' || !agent.retirementError.trim())) return { ok: false };
   if (!(['activating', 'active', 'failed', 'paused'] as const).includes(
     agent.status as VcMeetingRuntimeSelectedAgentStatus,
   )) return { ok: false };
@@ -402,6 +417,10 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
       status: agent.status as VcMeetingRuntimeSelectedAgentStatus,
       ...(typeof agent.activationError === 'string'
         ? { activationError: agent.activationError.trim().slice(0, 500) }
+        : {}),
+      ...(agent.removalPending === true ? { removalPending: true } : {}),
+      ...(typeof agent.retirementError === 'string'
+        ? { retirementError: agent.retirementError.trim().slice(0, 500) }
         : {}),
       ...(filter.filter ? { filter: filter.filter } : {}),
       responseMode: agent.responseMode,
