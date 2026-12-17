@@ -132,6 +132,11 @@ describe('model display names', () => {
     ['symbol-only last word', { model: 'Model -' }, 'Model -', 'Model'],
     ['escaped trailing character', { model: 'foo>' }, 'foo>', 'foo'],
     ['escaped bracket pair', { model: 'x[y]' }, 'x[y]', 'x[y'],
+    ['trailing named HTML entity', { model: 'Model&amp;' }, 'Model&', 'Model'],
+    ['trailing named symbol entity', { model: 'Model&copy;' }, 'Model©', 'Model'],
+    ['trailing decimal entity', { model: 'Model&#35;' }, 'Model#', 'Model'],
+    ['trailing hex entity', { model: 'Model&#x23;' }, 'Model#', 'Model'],
+    ['entity before parenthesized qualifier', { model: 'Model&amp; (Medium)' }, 'Model& (Medium)', 'Model'],
   ])('renders a model-only footer bold for a %s', (_name, identity, visible, strong) => {
     const footer = modelOnlyFooter(identity);
     const md = new MarkdownIt();

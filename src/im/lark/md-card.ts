@@ -1027,12 +1027,17 @@ function runtimeEffortLabel(
  * truncated to `…` rendered its asterisks literally. A trailing parenthesized
  * qualifier (ASCII or full-width) stays outside the bold, matching the mapped
  * `**Name** (Effort)` form; any other trailing punctuation run is moved past
- * the closer together with the whitespace before it. An all-punctuation
- * label is left unbolded rather than emitting an unpairable delimiter. */
+ * the closer together with the whitespace before it. HTML entities (`&amp;`,
+ * `&#35;`, `&#x23;`) move as one unit so splitting at their final `;` does
+ * not corrupt the decoded text. An all-punctuation label is left unbolded
+ * rather than emitting an unpairable delimiter. */
 function strongRuntimeLabel(label: string): string {
   const { isMdAsciiPunct, isPunctChar } = md.utils;
   const punct = (char: string | undefined) => char !== undefined
     && (isMdAsciiPunct(char.codePointAt(0)!) || isPunctChar(char));
+  // A complete trailing HTML entity (named / decimal / hex) is one unit:
+  // moving only its `;` would leave `&amp` behind and change the visible text.
+  const trailingEntity = /&(?:[A-Za-z][A-Za-z0-9]{1,31}|#\d{1,8}|#[xX][0-9A-Fa-f]{1,8});$/u;
   let head = label;
   let tail = '';
   for (let qualifier; (qualifier = /^(.*[^\s])(\u00a0\([^()]*\)|\u00a0?（[^（）]*）)$/su.exec(head));) {
@@ -1045,9 +1050,17 @@ function strongRuntimeLabel(label: string): string {
   // inside the bold; whitespace (NBSP) left in front of the moved run would
   // stop the closer from closing, so it moves with it.
   for (;;) {
-    if (cut >= 2 && chars[cut - 2] === '\\' && punct(chars[cut - 1])) cut -= 2;
-    else if (cut > 0 && (punct(chars[cut - 1]) || /\s/u.test(chars[cut - 1]))) cut--;
-    else break;
+    const prefix = chars.slice(0, cut).join('');
+    const entity = trailingEntity.exec(prefix);
+    if (entity) {
+      cut -= entity[0].length;
+    } else if (cut >= 2 && chars[cut - 2] === '\\' && punct(chars[cut - 1])) {
+      cut -= 2;
+    } else if (cut > 0 && (punct(chars[cut - 1]) || /\s/u.test(chars[cut - 1]))) {
+      cut--;
+    } else {
+      break;
+    }
   }
   tail = chars.slice(cut).join('') + tail;
   head = chars.slice(0, cut).join('');
