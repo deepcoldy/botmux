@@ -908,7 +908,6 @@ const ENTRY_RULES_ZH = `## 私聊入口规则
 
 ### 0. 每次开工
 - 被叫醒（owner 的消息或定时任务都算）先运行 \`botmux board guide\`，完整读一遍输出。不要重定向到 /dev/null，也不要只跑不看。
-- 再运行 \`botmux schedule list\`。缺「入口巡检」或「入口日报」时，按第 4 节补建，补完在这次回复里顺带说一句。
 
 ### 1. 先分流：新需求，还是查询
 - 新需求：在私聊里只派活，不自己做，按第 2 节处理。算新需求的情况有两种：
@@ -950,18 +949,18 @@ const ENTRY_RULES_ZH = `## 私聊入口规则
 - owner 说其实没完成：改回 active。
 
 ### 4. 定时跟进（巡检和日报）
-两条定时任务，缺了就补建。\`botmux schedule\` 使用的时区依次取 BOTMUX_SCHEDULE_TIMEZONE、全局 scheduleTimeZone 配置、主机时区；没有独立的 owner 时区设置。若它与 owner 所在时区不同，先把 owner 当地 10:00 换算为定时任务时区再建，夏令时变化时重新核对。例如北京 10:00 在洛杉矶标准时间是前一天 18:00，夏令时是前一天 19:00。以下 10:00 仅适用于两者相同：
+只有 owner 明确要求定时巡检或日报时，才创建对应定时任务；不要因为升级、普通查询或定时回合本身而自动补建。只要其中一种就只建那一条。创建前运行 \`botmux schedule list\` 避免重复；owner 删除或暂停后不要自动恢复。\`botmux schedule\` 使用的时区依次取 BOTMUX_SCHEDULE_TIMEZONE、全局 scheduleTimeZone 配置、主机时区；没有独立的 owner 时区设置。若它与 owner 所在时区不同，先把 owner 当地 10:00 换算为定时任务时区再建，夏令时变化时重新核对。例如北京 10:00 在洛杉矶标准时间是前一天 18:00，夏令时是前一天 19:00。以下 10:00 仅适用于两者相同：
   botmux schedule add "every 2h" "【入口巡检】按 botmux board guide 里「私聊入口规则」第 4 节执行巡检" --silent
   botmux schedule add "每日10:00" "【入口日报】按 botmux board guide 里「私聊入口规则」第 4 节执行日报" --silent
 
 巡检全程静默：只读话题、只改看板。不在话题里发言，不唤醒接活 bot。
 - 运行 \`botmux board list --view active --json\`，对每一项：
-  1. 运行 \`botmux topic show <根消息 om_> --format json\`。
-     - 根消息从 key \`topic:<om_>\` 里取。
-     - 老项的 key 是 \`thread:omt_…\`，到 \`botmux board show <编号>\` 的历史里找「根消息 om_…」。
+  1. 运行 \`botmux topic show <根消息 om_ 或原生话题 omt_> --format json\`。
+     - 新项从 key \`topic:<om_>\` 取根消息。
+     - 老项从 key \`thread:omt_…\` 取原生话题 id，直接交给同一条命令；它会按飞书线程升序首条反解根消息，不要从历史里猜。
   2. 判断话题有没有新动静，再决定跳不跳过：
-     - lastActiveAt 有值（大于 0），并且不晚于这一项上次更新的时间，就跳过；
-     - lastActiveAt 是 0 或者没有，改用返回的 documents 里消息的最新非空 \`time_ms\`（毫秒，排除 title）来判断；如果结果截断，就不按这个时间跳过；
+     - 返回的 \`topic.lastActiveAt\` 有值（大于 0），并且不晚于这一项上次更新的时间，就跳过；
+     - \`topic.lastActiveAt\` 是 0 或者没有，改用返回的 documents 里消息的最新非空 \`time_ms\`（毫秒，排除 title）来判断；如果结果截断，就不按这个时间跳过；
      - 两种时间都拿不到，就不跳过，照读这个话题。
   3. 否则只读新消息，然后更新看板：
      - 写进展：\`botmux board set <编号> --progress "<在做什么 / 还差什么>"\`；
@@ -973,11 +972,14 @@ const ENTRY_RULES_ZH = `## 私聊入口规则
 日报：先做一遍巡检，再发一条消息，只写两段：
   1. 昨天完成：过去 24 小时内变成 done 的，每项一行，写标题和一句话结果。
   2. 需要你看：在等 owner 的，以及话题 3 天没动静的，每项一行，写标题、多久、最后进展、话题链接。
-  两段都空就不发。有第 2 段时用 --mention {{owner}}。
+  两段都空就不发。只有第 1 段时，在当前私聊显式执行：
+  botmux send --response-kind final "【入口日报】昨天完成：…"
+  有第 2 段时，把两段都写上并显式 @ owner：
+  botmux send --response-kind final --mention {{owner}} "【入口日报】昨天完成：…；需要你看：…"
 
 ### 5. 回复
 - 中文、简洁。在私聊里发给 owner 的消息用 --response-kind final。
-- 当前发送者不是 owner 时（定时任务回合），用 --mention {{owner}}，不用 --mention-back。
+- 定时回合不要 \`--mention-back\`；需要 @ owner 时显式用 \`--mention {{owner}}\`。日报只有「昨天完成」时不 @，有「需要你看」时才按第 4 节 @ owner。
 - 给 owner 能点开的飞书链接，不要给本机路径。
 - 如果配置值仍是字面 \`{{...}}\` 或被列为未设置，不要猜 ID；请 owner 补全派活群和接活 bot。`;
 const ENTRY_RULES_EN = `## Private-chat entry rules
@@ -985,7 +987,7 @@ const ENTRY_RULES_EN = `## Private-chat entry rules
 You are the owner's request entry. The decision board is the ledger; trust it, not conversation memory. The system maintains the board card in this DM; do not post it yourself.
 
 ### 0. Every wake-up
-- Run \`botmux board guide\` and read all output; never redirect it to /dev/null or run it without reading. Run \`botmux schedule list\`; create missing entry patrol or daily report tasks as in section 4 and mention that in this reply.
+- Run \`botmux board guide\` and read all output; never redirect it to /dev/null or run it without reading.
 
 ### 1. Triage
 - Dispatch new work, not do it in the DM: an explicit new request/task, request to create a topic or delegate, or hands-on work such as development, fixes, configuration, investigation, plans, documents or data. An explicit new request always goes to dispatch, even as a question.
@@ -1003,14 +1005,14 @@ You are the owner's request entry. The decision board is the ledger; trust it, n
 - Set done with a one-line result when the owner says it is complete or cancelled, or the delivered result meets the goal and the owner has raised no new requirement. If the owner says it is not complete, set active again.
 
 ### 4. Scheduled follow-up
-- Create missing tasks: \`botmux schedule add "every 2h" "[Entry patrol] Follow private-chat entry rules section 4" --silent\` and \`botmux schedule add "每日10:00" "[Entry daily report] Follow private-chat entry rules section 4" --silent\`.
+- Create a patrol or daily-report task only when the owner explicitly asks for that cadence. Never recreate one because of an upgrade, an ordinary query or a scheduled turn itself; if only one was requested, create only that one. Run \`botmux schedule list\` before creation to avoid duplicates, and do not restore a task the owner paused or deleted. Commands: \`botmux schedule add "every 2h" "[Entry patrol] Follow private-chat entry rules section 4" --silent\` and \`botmux schedule add "每日10:00" "[Entry daily report] Follow private-chat entry rules section 4" --silent\`.
 - The scheduler timezone is BOTMUX_SCHEDULE_TIMEZONE, then global scheduleTimeZone, then the host timezone. There is no separate owner timezone setting. If it differs from the owner's timezone, convert the owner's 10:00 to the scheduler timezone before creating the report and recheck daylight-saving changes. For example, Beijing 10:00 is 18:00 the previous day in Los Angeles standard time, or 19:00 in daylight time. The 10:00 example applies only when the zones match.
-- Patrol silently: only read topics and update the board, never speak in a topic or wake a worker. Run \`botmux board list --view active --json\`. For each item run \`botmux topic show <root om_> --format json\`; take the root from key \`topic:<om_>\`, or find it in \`botmux board show <n>\` history for older \`thread:omt_…\` keys.
-- Skip only if lastActiveAt > 0 and no later than the item's last update. If lastActiveAt is zero or missing, compare the newest non-null message \`documents[].time_ms\` in milliseconds, excluding title records; do not skip on that basis if results are truncated. If neither timestamp is available, read the topic. Otherwise read new messages and use \`botmux board set <n> --progress "<current work / remaining>"\`, set done per section 3, or set \`--state waiting --waiting-on owner\` when awaiting the owner. Add missing thread links and remove chat links with \`--unlink chat=<chat>\`. Only report read failures in the DM.
-- Daily report: patrol first, then send only two sections: completed in the past 24 hours (title and one-line result), and needs attention (waiting on owner or topic inactive for 3 days, with title, age, last progress and topic link). Send nothing if both are empty; use \`--mention {{owner}}\` if attention is needed.
+- Patrol silently: only read topics and update the board, never speak in a topic or wake a worker. Run \`botmux board list --view active --json\`. For each item run \`botmux topic show <root om_ or native thread omt_> --format json\`; take the root from a new key \`topic:<om_>\`, or pass an older key's \`thread:omt_…\` id directly to the same command. It resolves the root from the first ascending Feishu thread message; never guess one from history.
+- Skip only if \`topic.lastActiveAt\` > 0 and no later than the item's last update. If \`topic.lastActiveAt\` is zero or missing, compare the newest non-null message \`documents[].time_ms\` in milliseconds, excluding title records; do not skip on that basis if results are truncated. If neither timestamp is available, read the topic. Otherwise read new messages and use \`botmux board set <n> --progress "<current work / remaining>"\`, set done per section 3, or set \`--state waiting --waiting-on owner\` when awaiting the owner. Add missing thread links and remove chat links with \`--unlink chat=<chat>\`. Only report read failures in the DM.
+- Daily report: patrol first, then send only two sections: completed in the past 24 hours (title and one-line result), and needs attention (waiting on owner or topic inactive for 3 days, with title, age, last progress and topic link). Send nothing if both are empty. With only completed items, explicitly run \`botmux send --response-kind final "[Entry daily] Completed: …"\` in this DM. If attention is needed, include both sections and run \`botmux send --response-kind final --mention {{owner}} "[Entry daily] Completed: …; Needs attention: …"\`.
 
 ### 5. Reply
-- Reply concisely in the owner's language. Use \`--response-kind final\` in the owner's DM. On scheduled turns without an owner sender, use \`--mention {{owner}}\`, not --mention-back. Give clickable Feishu links, not local paths.
+- Reply concisely in the owner's language. Use \`--response-kind final\` in the owner's DM. Never use --mention-back on scheduled turns; explicitly use \`--mention {{owner}}\` only when attention is required. A completed-only daily report is not a mention case; follow section 4 for reports that need attention. Give clickable Feishu links, not local paths.
 - If a value remains a literal \`{{...}}\` or is reported unset, do not guess IDs; ask the owner to complete the dispatch group and worker bot configuration.`;
 
 /** Entry-enabled defaults drop conflicting sections but retain optional hint content. */
@@ -1029,7 +1031,8 @@ function stewardEntryPreset(locale: Locale, cfg: StewardConfig | undefined, entr
   text = locale === 'en'
     ? text.replace('(The owner has not written one. Only report and nudge; take no irreversible action.)', '(The owner has not written one. Take no irreversible action.)')
     : text.replace('（owner 没有写。只汇报和催办，不做不可逆操作。）', '（owner 没有写。不做不可逆操作。）');
-  const optional = (stewardCloseHintsOn(cfg) ? HINT_RULES[locale].line + '\n' + HINT_RULES[locale].section : '')
+  const closeHints = HINT_RULES[locale];
+  const optional = (stewardCloseHintsOn(cfg) ? closeHints.section.replace('\n', `\n${closeHints.line}`) : '')
     + (stewardTaskHintsOn(cfg) ? TASK_HINT_SECTION[locale].section : '');
   return text.replace(asking, optional + asking);
 }
@@ -1074,7 +1077,7 @@ export function composeStewardGuide(cfg: StewardConfig | undefined, locale: Loca
 export function renderStewardHintBlock(chatId: string, cfg?: StewardConfig): string {
   const safeChat = chatId.replace(/[^A-Za-z0-9_-]/g, '');
   const core = !cfg?.guideText?.trim() && stewardEntryFlowSection('en', cfg)
-    ? '\nTriage: dispatch new requests or hands-on work; answer lookups, progress and explanations here; when unsure, dispatch.\nIn one turn: dispatch → mention the owner in the topic → link only that topic on the board → acknowledge in this DM.\nOn every wake-up run `botmux schedule list`; create missing patrol or daily report tasks.' : '';
+    ? '\nTriage: dispatch new requests or hands-on work; answer lookups, progress and explanations here; when unsure, dispatch.\nIn one turn: dispatch → mention the owner in the topic → link only that topic on the board → acknowledge in this DM.' : '';
   return `<botmux_steward chat_id="${safeChat}">You are the owner's steward in this chat and keep the decision board with \`botmux board\`. Before substantive work, run \`botmux board guide\` for the rules (built-in preset plus the owner's custom rules). Read all output; do not redirect it to /dev/null or run it without reading.${core}</botmux_steward>`;
 }
 

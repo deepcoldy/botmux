@@ -219,7 +219,7 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
@@ -10017,7 +10017,7 @@ ${SEND_HELP_BODY}
   topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
-  topic show <anchor|messageId> [--limit N] [--format json|text]
+  topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
   input-capture register|inspect|revoke|revoke-set --bot <appId> --session <id> ...
@@ -20121,6 +20121,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   返回 JSON：seedMessageId / threadRootId 仍为 om_...；新增 threadId 为 omt_... 或 null。
   普通群和话题群均在话题回复成功后读取 threadId；--standby 在 /repo 回复后读取，--into 读取已有根消息。
   threadId 查询失败、超时或暂不可用时返回 null，不改变派发/接单结果；不要将 om_... 用作话题链接。
+  多话题协作关闭时，仅「单 --bot-app + title + brief-file + --result-delivery publish」自动降级为
+  legacy-fallback（顶层种子 + 话题内 kickoff）；其它新建话题形态仍按 multi_topic_disabled 拒绝。
 
 选项:
   --title <t>           子项目标题（新开话题时必填）
@@ -20185,7 +20187,13 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--apply 仅配合 --continue-binding 使用。');
     process.exit(1);
   }
-  if (!dispatchArgs.into && !isMultiTopicOrchestrationEnabled()) {
+  if (dispatchArgs.into !== undefined && !dispatchArgs.into.trim()) {
+    console.error(JSON.stringify({ success: false, errorCode: 'INVALID_INTO_ROOT', detail: '--into 需要非空的话题根消息 id（om_…）。' }));
+    process.exit(2);
+  }
+  const multiTopicEnabled = dispatchArgs.into ? true : isMultiTopicOrchestrationEnabled();
+  const legacyPublishFallback = shouldUseLegacyPublishFallback(dispatchArgs, multiTopicEnabled);
+  if (!dispatchArgs.into && !multiTopicEnabled && !legacyPublishFallback) {
     console.error(JSON.stringify({
       success: false,
       errorCode: 'multi_topic_disabled',
@@ -21072,13 +21080,14 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       return;
     }
 
-    // New-thread mode.
-    // Ask the owning daemon to create the seed and persist the HMAC-bound
-    // report target as one trusted host-side action. The CLI never supplies a
-    // pre-existing registry key that another co-tenant session could claim.
+    // New-thread mode. The daemon applies the same origin, output-sink and
+    // target-chat policy fences in both modes. Full orchestration also persists
+    // the HMAC-bound report target; the narrow legacy fallback returns just
+    // after the seed send, then uses the existing --into-capable delivery route.
     const registration = await dispatchRoute(DISPATCH_REPORT_REGISTER_ROUTE, {
       seedText: built.seedText,
-      ...(resultDelivery === 'reply' ? { resultDelivery: 'reply' } : {}),
+      ...(legacyPublishFallback ? { legacyPublishFallback: true, resultDelivery: 'publish' }
+        : resultDelivery === 'reply' ? { resultDelivery: 'reply' } : {}),
       targetChatId,
       targetAppIds: parsedBotApps.map(item => item.appId),
       acceptanceRequested: !standby && parsedBotApps.length > 0,
@@ -21145,17 +21154,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       ? 'dispatched'
       : accepted ? 'accepted' : 'timed_out';
     const errorCode = !acceptance || accepted ? null : 'ACCEPTANCE_TIMEOUT';
-    const receiptState = await persistDispatchLifecycle({
-      dispatchRoot: seedId,
-      sourceSessionId: sid,
-      attemptStartedAt: taskTreeAttemptStartedAt,
-      status: lifecycleStatus,
-      transportState: 'dispatched',
-      acceptanceState,
-      errorCode,
-      acceptedBotAppIds: acceptance?.acceptedBotAppIds,
-      missingBotAppIds: acceptance?.missingBotAppIds,
-    });
+    const receiptState: DispatchReceiptState = legacyPublishFallback
+      ? { transportState: 'dispatched', acceptanceState, errorCode }
+      : await persistDispatchLifecycle({
+        dispatchRoot: seedId,
+        sourceSessionId: sid,
+        attemptStartedAt: taskTreeAttemptStartedAt,
+        status: lifecycleStatus,
+        transportState: 'dispatched',
+        acceptanceState,
+        errorCode,
+        acceptedBotAppIds: acceptance?.acceptedBotAppIds,
+        missingBotAppIds: acceptance?.missingBotAppIds,
+      });
     await syncDispatchTaskTreeAfterDispatch({
       originClaim: dispatchOriginClaim,
       sessionId: sid,
@@ -21185,7 +21196,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       targetAppIds: parsedBotApps.map(item => item.appId),
       ...receiptState,
       taskSent: !standby,
-      mode: standby ? 'standby' : 'dispatch',
+      mode: legacyPublishFallback ? 'legacy-fallback' : standby ? 'standby' : 'dispatch',
       seedMessageId: seedId,
       threadRootId: seedId,
       // A normal-group seed may only become a topic after the prime/kickoff reply.
@@ -21221,7 +21232,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       acceptanceState: 'failed',
       errorCode: 'TRANSPORT_FAILED',
     };
-    if (dispatchRootForLifecycle) {
+    if (dispatchRootForLifecycle && !legacyPublishFallback) {
       receiptState = await persistDispatchLifecycle({
         dispatchRoot: dispatchRootForLifecycle,
         sourceSessionId: sid,
@@ -27504,7 +27515,22 @@ switch (command) {
   case 'history':  await cmdHistory(process.argv.slice(3)); break;
   case 'topic': {
     const { topicSearchCommand } = await import('./cli/topic-search.js');
-    process.exitCode = await topicSearchCommand(process.argv.slice(3));
+    process.exitCode = await topicSearchCommand(process.argv.slice(3), undefined, {
+      beforeThreadRootLookup: async () => {
+        // Only omt_ resolution needs Lark. Local index operations stay available
+        // in no-transport sessions and never pay for credential registration.
+        assertTurnTransportOrExit('topic show');
+        const appId = process.env.BOTMUX_LARK_APP_ID;
+        if (appId) {
+          try {
+            const { loadBotConfigs, registerBot } = await import('./bot-registry.js');
+            const live = loadBotConfigs().find(cfg => cfg.larkAppId === appId);
+            if (live) registerBot(live);
+          } catch { /* read-isolated sessions fall through to the cred channel */ }
+        }
+        await registerSelfFromCredFile();
+      },
+    });
     break;
   }
   case 'quoted':   await cmdQuoted(process.argv.slice(3)); break;

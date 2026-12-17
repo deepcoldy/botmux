@@ -87,6 +87,22 @@ export async function getLatestThreadPosition(larkAppId: string, threadId: strin
   return parseThreadMessagePosition(res.data?.items?.[0]?.thread_message_position);
 }
 
+/** Resolve a native topic id to its root message without scanning later replies.
+ * The first ascending item is the root; any incomplete or contradictory shape
+ * stays unresolved instead of guessing from another message in the topic. */
+export async function getThreadRootMessageId(larkAppId: string, threadId: string, options?: LarkRequestOptions): Promise<string | undefined> {
+  if (!/^omt_[\w-]+$/.test(threadId)) return undefined;
+  const res = await larkGet(getBotClient(larkAppId), '/open-apis/im/v1/messages', {
+    container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeAsc', page_size: 1,
+  }, options);
+  if (res?.code !== 0) throw larkApiError('get thread root message', res);
+  const item = res.data?.items?.[0];
+  if (typeof item?.message_id !== 'string' || !/^om_[\w-]+$/.test(item.message_id)
+    || item.thread_id !== threadId
+    || (item.root_id !== undefined && item.root_id !== null && item.root_id !== '' && item.root_id !== item.message_id)) return undefined;
+  return item.message_id;
+}
+
 // Cached lightweight Lark clients for all configured bots (for isInChat checks).
 // Detached clients retain the redacting debug logger: probe misses are expected
 // for other-tenant bots and must not splash Axios config into daemon logs.

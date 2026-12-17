@@ -62,6 +62,25 @@ describe('private entry guide compatibility', () => {
     for (const value of ['oc_dispatch', 'cli_worker', 'ou_owner']) expect(guide).toContain(value);
     for (const removed of locale === 'zh' ? ['## 接任务（', '## 推进\n', '## 定时巡检（'] : ['## Taking a task (', '## Pushing work forward', '## Scheduled patrol (']) expect(guide).not.toContain(removed);
   });
+  it.each(['zh', 'en'] as const)('requires explicit scheduling consent and supports legacy thread ids (%s)', locale => {
+    const guide = composeStewardGuide({ enabled: true, chatId: 'oc_x', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' }, locale, 'ou_owner');
+    expect(guide).toContain(locale === 'zh' ? '只有 owner 明确要求定时巡检或日报时' : 'only when the owner explicitly asks for that cadence');
+    expect(guide).not.toContain(locale === 'zh' ? '缺「入口巡检」或「入口日报」' : 'create missing entry patrol');
+    expect(guide).toContain('thread:omt_');
+    expect(guide).toContain('topic.lastActiveAt');
+    expect(guide).toContain('botmux send --response-kind final --mention ou_owner');
+    expect(guide).toContain(locale === 'zh' ? '日报只有「昨天完成」时不 @' : 'A completed-only daily report is not a mention case');
+    expect(guide).not.toContain(locale === 'zh' ? '历史里找「根消息' : 'history for older');
+  });
+  it.each(['zh', 'en'] as const)('keeps close-when guidance inside the board-hints section (%s)', locale => {
+    const guide = composeStewardGuide({ enabled: true, chatId: 'oc_x', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', closeHints: true }, locale, 'ou_owner');
+    const section = guide.indexOf(locale === 'zh' ? '## 收到提示' : '## Board hints');
+    const closeWhen = guide.indexOf('--close-when');
+    const originalBullet = guide.indexOf(locale === 'zh' ? '- 这是后台巡检' : '- These come from a background check', section);
+    expect(section).toBeGreaterThanOrEqual(0);
+    expect(closeWhen).toBeGreaterThan(section);
+    expect(closeWhen).toBeLessThan(originalBullet);
+  });
   it('requires reading the guide for all stewards and includes the triage core only when entry is active', () => {
     for (const cfg of [undefined, { enabled: true }, { enabled: true, dispatchChatId: 'oc_x', guideText: 'custom' }]) {
       const hint = renderStewardHintBlock('oc_x', cfg);
@@ -69,7 +88,9 @@ describe('private entry guide compatibility', () => {
       expect(hint).not.toContain('Triage:');
     }
     const hint = renderStewardHintBlock('oc_x', { enabled: true, vars: { 派活群: 'oc_x' } });
-    for (const text of ['Triage:', 'dispatch → mention the owner', 'botmux schedule list']) expect(hint).toContain(text);
+    for (const text of ['Triage:', 'dispatch → mention the owner']) expect(hint).toContain(text);
+    expect(hint).not.toContain('botmux schedule list');
+    expect(hint).not.toContain('create missing patrol');
   });
 });
 

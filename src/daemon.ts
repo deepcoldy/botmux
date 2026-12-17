@@ -11464,6 +11464,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     return jsonRes(res, 403, { ok: false, error: 'session_identity_incomplete' });
   }
 
+  const legacyPublishFallback = body?.legacyPublishFallback === true;
   // Machine-wide multi-topic orchestration kill-switch. This daemon route is
   // the authoritative sink that actually creates a new sub-project topic: the
   // CLI never sends the seed itself, it posts here and the daemon performs the
@@ -11473,9 +11474,13 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   // CLI-side gate in cmdDispatch cannot cover for a hand-rolled POST. Mirror the
   // workflow feature's daemon-side 409. Appending to an existing topic via
   // `dispatch --into` never reaches this route, so only new-topic creation is
-  // refused.
-  if (!isMultiTopicOrchestrationEnabled()) {
+  // refused. The narrowly validated legacy-publish marker is the sole exception:
+  // it sends the seed but returns before creating any orchestration binding.
+  if (!isMultiTopicOrchestrationEnabled() && !legacyPublishFallback) {
     return jsonRes(res, 409, { ok: false, error: 'multi_topic_disabled' });
+  }
+  if (legacyPublishFallback && isMultiTopicOrchestrationEnabled()) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_legacy_publish_fallback' });
   }
 
   // An isolated pane that calls this route directly (capability-authenticated,
@@ -11502,7 +11507,8 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     : [];
   const targetAppIds = stringArray(body?.targetAppIds);
   const replyRequested = body?.resultDelivery === 'reply';
-  if (body?.resultDelivery !== undefined && !replyRequested) {
+  if (body?.resultDelivery !== undefined && !replyRequested
+    && !(legacyPublishFallback && body.resultDelivery === 'publish')) {
     return jsonRes(res, 400, { ok: false, error: 'bad_result_delivery' });
   }
   if (replyRequested && (targetAppIds.length !== 1 || body?.hasLegacyBots === true || !acceptanceRequested
@@ -11521,6 +11527,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   const rawRequestedLaunch = body?.requestedLaunch;
   const rawEffectiveRuntime = body?.effectiveRuntime;
   const hasLaunchSpec = rawRequestedLaunch !== undefined || rawEffectiveRuntime !== undefined;
+  if (legacyPublishFallback && (body.resultDelivery !== 'publish'
+    || targetAppIds.length !== 1 || !acceptanceRequested || body?.hasLegacyBots === true
+    || !title || !purpose || hasLaunchSpec)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_legacy_publish_fallback' });
+  }
   // Zod-parse both sides at the daemon boundary so a malformed enum, extra key,
   // or missing model can never reach on-disk bindings — nor (via
   // applyDispatchLaunchBinding) the codex `-c model_reasoning_effort=` argv.
@@ -11551,6 +11562,9 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     existingDispatch: false,
   });
   if (!dispatchPolicy.ok) return jsonRes(res, 403, dispatchPolicy);
+  if (legacyPublishFallback && dispatchPolicy.projectMode) {
+    return jsonRes(res, 409, { ok: false, error: 'legacy_fallback_project_mode_unsupported' });
+  }
 
   // The classic `--repo` path is now subject to the same target-authoritative
   // dispatch launch policy that gates the direct-IPC coordinator: when a launch
@@ -11597,6 +11611,9 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       error: 'dispatch_seed_send_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+  if (legacyPublishFallback) {
+    return jsonRes(res, 200, { ok: true, dispatchRoot, mode: 'legacy-fallback' });
   }
   if (requestedLaunch && effectiveRuntime) {
     registerDispatchLaunchBinding(config.session.dataDir, {
