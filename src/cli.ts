@@ -4819,10 +4819,30 @@ async function ensureSystemDependencies(): Promise<void> {
 
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
 
+  // The dependency probes above are slow; bots.json and the session store can
+  // change while they run (e.g. an active session switches hc→tmux). Re-read a
+  // SINGLE fresh snapshot here and drive BOTH hard-fail gates from it, so the
+  // tmux and hc decisions cannot disagree against stale pre-probe state.
+  const freshEntries = loadBotsJson();
+  const freshBotBackends: Array<string | undefined> = selectStartupBotBackends(
+    freshEntries,
+    config.daemon.backendType,
+  );
+  let freshSessionBackends: Array<string | undefined> | null;
+  try {
+    freshSessionBackends = selectActiveSessionBackendsForEnabledBots(
+      [...loadSessions().values()],
+      freshEntries,
+    );
+  } catch {
+    freshSessionBackends = null;
+  }
+  const freshTmuxRequired = resolveTmuxRequired(freshBotBackends, freshSessionBackends);
+
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: report.tmux.installed,
     tmuxBinaryPresent: report.tmux.binaryPresent === true,
-    anyBotWantsTmux: tmuxRequired,
+    anyBotWantsTmux: freshTmuxRequired,
     ptyOptIn,
   })) {
     console.error('');
@@ -4834,7 +4854,7 @@ async function ensureSystemDependencies(): Promise<void> {
     process.exit(1);
   }
 
-  if (botBackends.includes('hc')) {
+  if (freshBotBackends.includes('hc') || report.hc) {
     // ensureDependencies reads bots.json raw; probe here if it saw no hc bot.
     let hc = report.hc;
     if (!hc) {
@@ -4844,18 +4864,9 @@ async function ensureSystemDependencies(): Promise<void> {
     if (shouldHardFailStartupForMissingHc({
       hcAvailable: hc.availability.ok,
       hcBinaryPresent: hc.binaryPresent,
-      botBackends,
-      // Lazy fresh read: this callback runs after the slow dependency probes, so
-      // re-read sessions then (a session may have switched hc→tmux meanwhile)
-      // and apply the same disabled-only filter. A precomputed snapshot here
-      // could hard-fail on a stale hc stamp.
-      activeSessionBackends: () => {
-        try {
-          return selectActiveSessionBackendsForEnabledBots([...loadSessions().values()], botEntries);
-        } catch {
-          return null;
-        }
-      },
+      botBackends: freshBotBackends,
+      // Same fresh snapshot as the tmux gate.
+      activeSessionBackends: () => freshSessionBackends,
     })) {
       console.error('');
       console.error('❌ herdr-core 未安装，且所有 bot 与活跃会话都使用 hc 后端，已中止 daemon 启动。');
@@ -11818,7 +11829,7 @@ async function resolveSessionAppId(
       // Disabled slots own no daemon and may carry an empty secret; skip them.
       if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
       // One bad row must not truncate registration of the healthy rows after it.
-      try { registerBot(cfg); } catch { /* isolate per row */ }
+      try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
     }
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
@@ -16279,7 +16290,7 @@ async function cmdSend(
   try {
     for (const cfg of loadBotConfigs()) {
       if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-      try { registerBot(cfg); } catch { /* isolate per row */ }
+      try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
     }
   } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
@@ -16665,7 +16676,7 @@ async function cmdSend(
     try {
       for (const cfg of loadBotConfigs()) {
         if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-        try { registerBot(cfg); } catch { /* isolate per row */ }
+        try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
       }
     } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
@@ -20493,9 +20504,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
   for (const cfg of botConfigs) {
     if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-    try { registerBot(cfg); } catch { /* one bad row must not abort dispatch */ }
+    try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
   }
-  if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
+  // The env-pinned Riff identity is an authorization pin: if it cannot register
+  // we must NOT continue under a stale App identity. Keep this fatal (unlike the
+  // best-effort bulk rows above).
+  if (envPinnedRiffBot) {
+    try {
+      registerBot(envPinnedRiffBot);
+    } catch (err: any) {
+      console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  }
   const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;
 
@@ -21745,7 +21766,7 @@ async function cmdReport(rest: string[]): Promise<void> {
           try {
             for (const cfg of loadBotConfigs()) {
               if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-              try { registerBot(cfg); } catch { /* isolate per row */ }
+              try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
             }
           } catch { /* 已注册/读不到 */ }
           const { buildIssueDeliveryCard } = await import('./im/lark/issue-card.js');
@@ -22030,7 +22051,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   try {
     for (const cfg of loadBotConfigs()) {
       if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-      try { registerBot(cfg); } catch { /* isolate per row */ }
+      try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
     }
   } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }

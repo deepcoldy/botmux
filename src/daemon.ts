@@ -3630,7 +3630,11 @@ function readVcBotConfigSnapshot(): VcBotConfigSnapshot {
     // isolated tests): there is no on-disk disabled fact, so selection falls back
     // to the in-memory registry rather than failing closed. A present-but-broken
     // config is a real fault and direct selection paths reject it.
-    if (err?.code === 'ENOENT' || err?.name === 'BotConfigNotFoundError') {
+    // Only a genuinely absent DEFAULT config is the registry-driven/unit-test
+    // case (BotConfigNotFoundError). A raw ENOENT on an explicit pinned
+    // BOTS_CONFIG that was deleted is a broken authority and stays invalid
+    // (fail-closed), not "absent".
+    if (err?.name === 'BotConfigNotFoundError') {
       return { status: 'absent', rows: [], disabledOnlyAppIds: new Set() };
     }
     logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
@@ -3646,7 +3650,16 @@ function vcMeetingConfiguredBotConfigs(): BotConfig[] {
   }
   if (snapshot.status === 'ok') {
     for (const cfg of snapshot.rows) {
-      if (cfg.larkAppId && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
+      const id = cfg.larkAppId;
+      if (!id) continue;
+      const existing = configs.get(id);
+      if (!existing) {
+        configs.set(id, cfg);
+      } else if (isBotEntryDisabled(existing) && !isBotEntryDisabled(cfg)) {
+        // Duplicate App-ID rows: prefer an enabled row over a disabled one so
+        // the chosen runtime config does not depend on row order.
+        configs.set(id, cfg);
+      }
     }
     // Exclude disabled-only apps even when an in-memory registry copy is stale
     // (registered while enabled, then the row was flipped to disabled on disk).
@@ -23041,7 +23054,18 @@ async function applyVcMeetingConsumerProfileSelection(
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
   try {
     clearVcMeetingConsumerSelectionTimer(session);
-    const resolution = vcMeetingConsumerProfileResolutionForSession(session, cfg, selectedProfileIds);
+    const resolvedSelection = vcMeetingConsumerProfileResolutionForSession(session, cfg, selectedProfileIds);
+    // Pre-filter disabled-only / unreadable-config profiles BEFORE any state
+    // write. They must not be activated; dropping them from the requested set
+    // lets the existing removal loop retire their durable hub/receiver member,
+    // so we never leave runtime=failed alongside a still-active durable member.
+    const vcSnapshot = readVcBotConfigSnapshot();
+    const resolution = {
+      ...resolvedSelection,
+      selectedProfiles: resolvedSelection.selectedProfiles.filter(
+        profile => !vcMeetingSelectionRejected(profile.agentAppId, vcSnapshot),
+      ),
+    };
     if (resolution.selectedProfiles.length === 0) {
       const removalFailures: string[] = [];
       for (const selected of session.selectedAgents) {

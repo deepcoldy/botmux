@@ -92,6 +92,16 @@ describe('VC meeting consumer candidates exclude disabled bots', () => {
     expect(candidates).toEqual([]);
   });
 
+  it('rejects explicit candidates when a pinned BOTS_CONFIG disappears (raw ENOENT is not absent)', () => {
+    // An explicit pinned path that is now missing is an authority fault, unlike
+    // the absent DEFAULT config (BotConfigNotFoundError) used by registry-driven tests.
+    process.env.BOTS_CONFIG = join(dir, 'pinned-missing.json');
+    const candidates = __vcMeetingAgentTest.vcMeetingConsumerCandidates({
+      meetingConsumer: { agentCandidates: [{ larkAppId: 'cli_on' }] },
+    } as any);
+    expect(candidates).toEqual([]);
+  });
+
   it('excludes a stale in-memory registered bot after its row is disabled (default chain)', () => {
     // Registered while enabled in this process, then the on-disk row flips disabled.
     registerBot({ larkAppId: 'cli_stale_r6', larkAppSecret: 's', cliId: 'claude-code', workingDir: dir } as any);
