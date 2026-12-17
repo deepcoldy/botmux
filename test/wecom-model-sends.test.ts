@@ -218,6 +218,47 @@ describe('with the turn\'s stream card open', () => {
     expect(h.transport.send).toHaveBeenCalledTimes(1);
     expect(h.frames().some(frame => frame.text.includes('撤权后的卡片进度'))).toBe(false);
   });
+
+  it('does not let later card progress overtake a budget-deferred auxiliary message', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.later(WECOM_MODEL_SEND_CARD_INTERVAL_MS);
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 2, entries: [{ kind: 'text', text: 'AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY' }],
+    }));
+    const tail = 'UNIQUE_AUXILIARY_TAIL_BEFORE_CARD';
+    const auxiliary = h.model('auxiliary', `${'补'.repeat(19_900)}${tail}`);
+    const progress = h.model('progress', 'PROGRESS_AFTER_DEFERRED_AUXILIARY');
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([auxiliary.id, progress.id]);
+    expect(h.frames().some(frame => frame.text.includes('PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(false);
+    expect(h.frames().some(frame => frame.text.includes('AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(false);
+
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    await expect(progress.outcome()).resolves.toEqual({ status: 'delivered', via: 'card' });
+    expect(h.sends().map(send => send.text).join('')).toContain(tail);
+    expect(h.frames().some(frame => frame.text.includes('PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(true);
+    expect(h.frames().some(frame => frame.text.includes('AUTO_PROGRESS_AFTER_DEFERRED_AUXILIARY'))).toBe(true);
+  });
+
+  it.each(['unified', 'legacy'] as const)('holds %s automatic progress behind a deferred message and retries it next tick', async mode => {
+    const h = harness({ disableStreamingCard: false, replyCardMode: mode });
+    await h.start();
+    const auto = `AUTO_${mode.toUpperCase()}_AFTER_DEFER`;
+    (h.core as any).progress = vi.fn(async () => ({
+      turnId: 'turn', workerGeneration: 2, entries: [{ kind: 'text', text: auto }],
+    }));
+    const auxiliary = h.model('auxiliary', '补'.repeat(19_900));
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id)).toEqual([auxiliary.id]);
+    const visibleText = () => [...h.frames(), ...h.sends()].map(frame => frame.text).join('\n');
+    expect(visibleText()).not.toContain(auto);
+
+    await h.bridge.tick();
+    await expect(auxiliary.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(visibleText()).toContain(auto);
+  });
 });
 
 describe('without a stream card', () => {
@@ -261,6 +302,64 @@ describe('without a stream card', () => {
     await h.bridge.tick();
     await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
     expect(h.sends()).toHaveLength(texts.length + 1);
+  });
+
+  it('bounds separate platform calls per tick and resumes the remainder on the next tick', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const messages = Array.from({ length: 25 }, (_, index) => h.model('progress', `p${index}`));
+    await h.bridge.tick();
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+    expect(firstTickCalls).toBeLessThan(messages.length);
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id))
+      .toEqual(messages.slice(firstTickCalls).map(send => send.id));
+
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(messages.length);
+    for (const message of messages) {
+      await expect(message.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    }
+  });
+
+  it('continues a multipart final on the next tick when its send budget runs out', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    const tail = 'UNIQUE_TAIL_AFTER_TICK_BUDGET';
+    const send = h.model('final', `${'界'.repeat(19_900)}${tail}`);
+    await h.bridge.tick();
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const texts = h.transport.send.mock.calls.map(call => call[1] as string);
+    expect(texts.join('')).toContain(tail);
+    const markers = texts.map(text => text.match(/\[(\d+)\/\d+\]/)?.[1]);
+    expect(markers).toEqual(Array.from({ length: texts.length }, (_, index) => String(index + 1)));
+  });
+
+  it('shares the tick budget between card fallback and later standalone messages', async () => {
+    const h = harness(CARD);
+    await h.start();
+    h.transport.reply.mockRejectedValueOnce(new Error('stream expired'));
+    const progress = Array.from({ length: 15 }, (_, index) => h.model('progress', `p${index}`));
+    const auxiliary = Array.from({ length: 10 }, (_, index) => h.model('auxiliary', `a${index}`));
+    const messages = [...progress, ...auxiliary];
+    await h.bridge.tick();
+    const firstTickCalls = h.transport.send.mock.calls.length;
+    expect(firstTickCalls).toBeGreaterThan(0);
+    expect(firstTickCalls).toBeLessThan(messages.length);
+    expect(pendingNativeGatewaySends('sid', 'turn').map(send => send.id))
+      .toEqual(messages.slice(firstTickCalls).map(send => send.id));
+
+    await h.bridge.tick();
+    expect(h.transport.send).toHaveBeenCalledTimes(messages.length);
+    expect(h.sends().map(send => send.text)).toEqual(messages.map((_, index) => index < 15 ? `p${index}` : `a${index - 15}`));
+    for (const message of messages) {
+      await expect(message.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    }
   });
 
   it('ignores the timestamps saved by an older gateway after restart', async () => {
@@ -308,6 +407,77 @@ describe('without a stream card', () => {
     await h.bridge.tick();
     await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
     expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('resumes unsent chunks after a pending stop is rolled back', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-defer', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-defer' } });
+    });
+    const tail = 'UNIQUE_TAIL_AFTER_STOP_ROLLBACK';
+    const send = h.model('final', `${'答案正文段落。'.repeat(800)}${tail}`);
+    await h.bridge.tick();
+    await stop;
+    // The first part may have arrived, but a speculative stop must not settle
+    // the whole message: the lane can still deny /stop and roll its mark back.
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.stopRequested = false;
+    h.bridge.pendingTaskStops.delete(task.streamId);
+    h.bridge.save();
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const texts = h.transport.send.mock.calls.map(call => call[1] as string);
+    expect(texts.join('')).toContain(tail);
+    const markers = texts.map(text => text.match(/\[(\d+)\/\d+\]/)?.[1]);
+    expect(markers).toEqual(Array.from({ length: texts.length }, (_, index) => String(index + 1)));
+  });
+
+  it('settles a deferred partial send as uncertain when the stop becomes authoritative', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-commit', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-commit' } });
+    });
+    const send = h.model('final', '答复'.repeat(3000));
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+
+    await h.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(h.transport.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not resume a deferred partial send after a restart', async () => {
+    const h = harness(NO_CARD);
+    await h.start();
+    let stop: Promise<void> | undefined;
+    h.transport.send.mockImplementationOnce(async () => {
+      stop = h.bridge.receive({ messageId: 'stop-restart', userId: 'alice', conversationId: 'room', chatType: 'group',
+        text: '/stop', attachments: [], replyContext: { requestId: 'stop-restart' } });
+    });
+    const send = h.model('final', '答复'.repeat(3000));
+    await h.bridge.tick();
+    await stop;
+    expect(pendingNativeGatewaySends('sid', 'turn').map(item => item.id)).toEqual([send.id]);
+    const task = Object.values(h.bridge.state.tasks)[0];
+    task.stopRequested = false;
+    h.bridge.pendingTaskStops.delete(task.streamId);
+    h.bridge.save();
+    h.bridge.halt();
+
+    const resumed = harness(NO_CARD, h.file);
+    await resumed.bridge.tick();
+    await expect(send.outcome()).resolves.toEqual({ status: 'uncertain' });
+    expect(resumed.transport.send).not.toHaveBeenCalled();
   });
 });
 
