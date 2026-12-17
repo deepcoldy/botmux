@@ -8281,6 +8281,16 @@ describe('Codex App clean-input feature gate', () => {
       expect(reserveQueuedActivationTailAdmission(ds).codexAppInputAccepted).toBe(true);
     });
 
+    it('clean-input gate follows a selected Codex RPC transport without requiring Codex App clean-input', () => {
+      vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'claude-code', codexRpcInput: true }));
+      const ds = preForkSelectedDs('codex');
+      expect(codexAppCleanInputAcceptedForSession(ds)).toBe(true);
+      expect(reserveQueuedActivationTailAdmission(ds).codexAppInputAccepted).toBe(true);
+
+      ds.initConfig = { codexRpcInput: false } as any;
+      expect(codexAppCleanInputAcceptedForSession(ds)).toBe(false);
+    });
+
     it('clean-input gate rejects a selected non-Codex-App CLI even when the bot default is codex-app', () => {
       vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex-app', codexAppCleanInput: true }));
       const ds = preForkSelectedDs('claude-code');

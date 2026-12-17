@@ -608,6 +608,28 @@ describe('Codex App clean prompt sidecar', () => {
     expect(ds.session.lastCodexAppInput?.text).toBe('visible');
   });
 
+  it('persists a Codex RPC structured sidecar for hidden-context retry', () => {
+    registerBot({
+      larkAppId: 'clean-persist-codex-rpc',
+      larkAppSecret: 's',
+      cliId: 'codex',
+      codexRpcInput: true,
+    });
+    const ds: any = {
+      larkAppId: 'clean-persist-codex-rpc',
+      session: { sessionId: 'sid-codex-rpc', cliId: 'codex', backendType: 'tmux' },
+    };
+    const payload = buildFollowUpCliInput('rpc hidden retry', 'sid-codex-rpc', {
+      cliId: 'codex', larkAppId: 'clean-persist-codex-rpc', sessionBackendType: 'tmux',
+    });
+
+    rememberLastCliInput(ds, 'rpc hidden retry', payload, 'om_rpc_retry');
+
+    expect(payload.codexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.lastCodexAppInput?.text).toBe('rpc hidden retry');
+    expect(ds.session.lastCodexAppInput?.text).toBe('rpc hidden retry');
+  });
+
   it('persists input ownership with the payload and clears it for an uncorrelated input', () => {
     registerBot({ larkAppId: 'input-owner', larkAppSecret: 's', cliId: 'codex' });
     const ds: any = { larkAppId: 'input-owner', session: { sessionId: 'sid-owner', cliId: 'codex' } };

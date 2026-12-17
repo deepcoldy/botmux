@@ -1,7 +1,9 @@
-import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { existsSync, statSync, openSync, readSync, closeSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { parse as parseToml } from 'smol-toml';
 import { randomBytes } from 'node:crypto';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { normalizeCliConfigDir } from '../../core/cli-config-dir.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
@@ -26,10 +28,71 @@ import { discoverRolloutSessions } from '../../services/resumable-session-discov
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
 import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
+import { userPromptHookCommand } from '../hook-command.js';
+import { codexVersionAtLeast, parseCodexVersion } from './codex-app-turn.js';
 
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
 export const CODEX_PROGRAM_STATUS_MIN_VERSION = '0.163.0';
+/** First release whose UserPromptSubmit additionalContext was verified end-to-end
+ * against the native hook protocol by Botmux. Older/unknown versions stay inline. */
+export const CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION = '0.177.4';
+
+const invisiblePromptHookVersionCache = new Map<string, {
+  at: number;
+  supported: boolean;
+  path: string;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}>();
+export function invalidateCodexInvisiblePromptHookVersionCache(): void {
+  invisiblePromptHookVersionCache.clear();
+}
+
+export function codexInvisiblePromptHookVersionSupported(output: string): boolean {
+  const version = parseCodexVersion(output);
+  const minimum = parseCodexVersion(CODEX_INVISIBLE_PROMPT_HOOK_MIN_VERSION)!;
+  return !!version && codexVersionAtLeast(version, minimum.major, minimum.minor, minimum.patch);
+}
+
+type CodexTomlTable = Record<string, unknown>;
+function codexTomlTable(value: unknown): CodexTomlTable | undefined {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    ? value as CodexTomlTable : undefined;
+}
+function readCodexToml(path: string): CodexTomlTable | undefined | null {
+  try { return codexTomlTable(parseToml(readFileSync(path, 'utf8'))) ?? null; }
+  catch (error) { return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? undefined : null; }
+}
+function codexHooksFeature(config: CodexTomlTable | undefined): boolean | undefined {
+  const enabled = codexTomlTable(config?.features)?.hooks;
+  return typeof enabled === 'boolean' ? enabled : undefined;
+}
+
+/** hooks are stable and default-on in the verified Codex release, but an explicit
+ * base/profile opt-out must force inline. Unreadable config is inconclusive and
+ * therefore also fails closed. */
+export function codexPromptHookConfigEnabled(configPath: string, profile?: string): boolean {
+  const base = readCodexToml(configPath);
+  if (base === null) return false;
+  let enabled = codexHooksFeature(base);
+  const selectedProfile = profile ?? (typeof base?.profile === 'string' ? base.profile : undefined);
+  if (selectedProfile) {
+    const legacy = codexTomlTable(base?.profiles)?.[selectedProfile];
+    const legacyEnabled = codexHooksFeature(codexTomlTable(legacy));
+    if (legacyEnabled !== undefined) enabled = legacyEnabled;
+    if (/^[A-Za-z0-9_-]{1,128}$/.test(selectedProfile)) {
+      const layered = readCodexToml(join(dirname(configPath), `${selectedProfile}.config.toml`));
+      if (layered === null) return false;
+      const layeredEnabled = codexHooksFeature(layered);
+      if (layeredEnabled !== undefined) enabled = layeredEnabled;
+    }
+  }
+  return enabled !== false;
+}
+
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
 const CODEX_CONTEXT_FOOTER_PATTERN = /^\s*\S[^\r\n]* · Context \d+% (?:left|used)(?: · [^\r\n]*)?$/;
 
@@ -233,6 +296,43 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
   // is a spawn-time concern.
   const rawBin = pathOverride ?? 'codex';
   let cachedBin: string | undefined;
+  let invisiblePromptHookSupported: boolean | undefined;
+  const supportsInvisiblePromptHook = (): boolean => {
+    if (invisiblePromptHookSupported !== undefined) return invisiblePromptHookSupported;
+    const cacheKey = `${rawBin}\0${dataHome()}\0${process.env.PATH ?? ''}`;
+    const cached = invisiblePromptHookVersionCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < (cached.supported ? 60_000 : 5_000)) {
+      try {
+        const stat = statSync(cached.path);
+        if (stat.ino === cached.ino && stat.size === cached.size
+          && stat.mtimeMs === cached.mtimeMs && stat.ctimeMs === cached.ctimeMs) {
+          invisiblePromptHookSupported = cached.supported;
+          return cached.supported;
+        }
+      } catch { /* replaced/unreadable binaries are never cached as supported */ }
+      invisiblePromptHookVersionCache.delete(cacheKey);
+    }
+    let supported = false;
+    try {
+      const output = execFileSync((cachedBin ??= resolveCommand(rawBin)), ['--version'], {
+        encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'],
+        env: explicitHome ? { ...process.env, CODEX_HOME: explicitHome } : process.env,
+      });
+      supported = codexInvisiblePromptHookVersionSupported(output);
+    } catch { /* unknown versions fail closed */ }
+    invisiblePromptHookSupported = supported;
+    try {
+      const path = cachedBin ??= resolveCommand(rawBin);
+      const stat = statSync(path);
+      invisiblePromptHookVersionCache.set(cacheKey, {
+        at: Date.now(), supported, path,
+        ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+      });
+    } catch {
+      invisiblePromptHookVersionCache.delete(cacheKey);
+    }
+    return supported;
+  };
   const detectModelCapabilities = async (
     options?: { env?: NodeJS.ProcessEnv },
   ): Promise<readonly DebugModelCapabilities[] | null> => {
@@ -282,6 +382,17 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
     // the host ~/.codex would only leak history/sessions it never touches.
     authPaths: [explicitHome ?? '~/.codex'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
+    get supportsInvisiblePromptHook(): boolean { return supportsInvisiblePromptHook(); },
+    get hookInstall() {
+      // Declarative config access must stay side-effect free: invalid launches
+      // are rejected before any CLI probe. Version gating lives solely in the
+      // supportsInvisiblePromptHook decision above.
+      return {
+        configPath: join(dataHome(), 'hooks.json'),
+        format: 'codex-hooks' as const,
+        userPromptSubmitCommand: userPromptHookCommand(),
+      };
+    },
 
     buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
