@@ -175,7 +175,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { hostedIngressTurnSourceRef } from '../im/lark/transport/hosted-connection.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
@@ -266,16 +266,22 @@ interface LocalLoginRecoveryPayload {
   requested: string[];
   governed: boolean;
   source: TriggerUserAuthCredentialSource;
+  /** Required for context-sensitive talk legs such as p2pOpen; old bindings stay fail-closed there. */
+  chatType?: 'p2p' | 'group';
 }
 
 function localLoginRecoveryPayload(value: unknown): LocalLoginRecoveryPayload | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const candidate = value as Record<string, unknown>;
-  if (!Object.keys(candidate).every(key => ['requested', 'governed', 'source'].includes(key))) return null;
+  if (!Object.keys(candidate).every(key => ['requested', 'governed', 'source', 'chatType'].includes(key))) return null;
   if (!Array.isArray(candidate.requested) || candidate.requested.length > 64
     || candidate.requested.some(scope => typeof scope !== 'string' || !/^[a-z0-9_.:-]{1,256}$/i.test(scope))) return null;
   if (typeof candidate.governed !== 'boolean' || !['auto', 'platform', 'local'].includes(String(candidate.source))) return null;
-  return { requested: [...candidate.requested], governed: candidate.governed, source: candidate.source as TriggerUserAuthCredentialSource };
+  if (candidate.chatType !== undefined && candidate.chatType !== 'p2p' && candidate.chatType !== 'group') return null;
+  return {
+    requested: [...candidate.requested], governed: candidate.governed, source: candidate.source as TriggerUserAuthCredentialSource,
+    ...(candidate.chatType ? { chatType: candidate.chatType } : {}),
+  };
 }
 
 function localLoginRecoveryCurrent(binding: UserAuthorizationCardRecoveryBinding): boolean {
@@ -283,11 +289,12 @@ function localLoginRecoveryCurrent(binding: UserAuthorizationCardRecoveryBinding
   if (!payload) return false;
   try {
     const bot = getBot(binding.appId);
-    // The card can outlive the process, but not the person's membership in the
-    // current allowlist or the credential-source policy under which it was issued.
-    return bot.resolvedAllowedUsers.includes(binding.openId)
-      && capabilityOn(bot.config.triggerUserAuth, 'lark-user') === payload.governed
-      && credentialSourceOf(bot.config.triggerUserAuth, 'lark-user') === payload.source;
+    // Recovery uses the same admission tier as /login itself: operators, open
+    // bots and current talk-only grants are valid; p2pOpen requires the chatType
+    // captured at issuance, so old context-free bindings remain fail-closed.
+    return capabilityOn(bot.config.triggerUserAuth, 'lark-user') === payload.governed
+      && credentialSourceOf(bot.config.triggerUserAuth, 'lark-user') === payload.source
+      && loginRecoveryStillAllowed(binding.appId, binding.chatId, binding.openId, payload.chatType);
   } catch { return false; }
 }
 
@@ -6828,8 +6835,9 @@ export async function handleCommand(
         // Any reply carrying an authorization link reaches only the sender: a
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
+        const loginChatType = ds?.chatType ?? message.chatType;
         const authLinkReply = (text: string, privateCommand = '/login') => deliverAuthLink({
-          privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+          privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
           text,
           replyInPlace: content => sessionReply(rootId, content),
@@ -6868,7 +6876,7 @@ export async function handleCommand(
             botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
             openId,
             locale: loc,
-            privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+            privateChat: loginChatType === 'p2p',
             authorization: track(authUrl, state),
             ...(loginChatId ? { chatId: loginChatId } : {}),
             replyText: content => sessionReply(rootId, content),
@@ -6877,7 +6885,10 @@ export async function handleCommand(
             isCurrent: () => loginSourceStillCurrent('lark-user'),
             recovery: {
               kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
-              payload: { requested: [...requested], governed: larkGoverned, source: larkSource },
+              payload: {
+                requested: [...requested], governed: larkGoverned, source: larkSource,
+                ...(loginChatType ? { chatType: loginChatType } : {}),
+              },
             },
           });
         };

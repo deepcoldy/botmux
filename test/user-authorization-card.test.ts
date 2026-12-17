@@ -436,6 +436,51 @@ describe('user authorization Card 2.0', () => {
     expect(recoveryRestart).toHaveBeenCalledOnce();
   });
 
+  it('retries a transient success continuation online without waiting for a restart', async () => {
+    vi.useFakeTimers();
+    recoveryCompleted.mockResolvedValueOnce(false).mockResolvedValue(true);
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(auth);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'pending' });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recoveryCompleted).toHaveBeenCalledTimes(2);
+    expect(readUserAuthorizationCardRecovery(cardId)).toMatchObject({ status: 'success', continuationStatus: 'done' });
+  });
+
+  it('bounds continuation retries and does not resurrect a retry wait after reset', async () => {
+    vi.useFakeTimers();
+    recoveryCompleted.mockResolvedValue(false);
+    const first = authorization();
+    vi.mocked(first.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const { cardId } = await deliverRecoverable(first);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 24; i += 1) await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const exhaustedCalls = recoveryCompleted.mock.calls.length;
+    expect(exhaustedCalls).toBeGreaterThan(1);
+    for (let i = 0; i < 24; i += 1) await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(recoveryCompleted).toHaveBeenCalledTimes(exhaustedCalls);
+    expect(readUserAuthorizationCardRecovery(cardId)?.continuationStatus).toBe('pending');
+
+    __testOnly_resetUserAuthorizationCards();
+    recoveryCompleted.mockClear();
+    recoveryCompleted.mockResolvedValue(false);
+    const second = authorization(NEXT_STATE);
+    vi.mocked(second.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    await deliverRecoverable(second);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+    __testOnly_resetUserAuthorizationCards();
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    expect(recoveryCompleted).toHaveBeenCalledOnce();
+  });
+
   it('resumes a success continuation left pending by a restart', async () => {
     vi.useFakeTimers();
     recoveryCompleted.mockImplementationOnce(() => new Promise<boolean>(() => {}));

@@ -59,8 +59,8 @@ export interface UserAuthorizationCardRecoveryHandler {
   resume?: (binding: UserAuthorizationCardRecoveryBinding) => UserAuthorizationRequest;
   /** Reused by loopback reissue and every later restart generation. */
   isCurrent?: (binding: UserAuthorizationCardRecoveryBinding) => boolean;
-  /** True only when every continuation is complete; false remains startup-recoverable. */
-  completed?: (binding: UserAuthorizationCardRecoveryBinding) => Promise<boolean>;
+  /** True only when every continuation is complete; false retries, auth_required stops this run. */
+  completed?: (binding: UserAuthorizationCardRecoveryBinding) => Promise<boolean | 'auth_required'>;
 }
 
 const handlers = new Map<string, UserAuthorizationCardRecoveryHandler>();

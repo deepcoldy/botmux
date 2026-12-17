@@ -180,6 +180,8 @@ const cards = new Map<string, CardRecord>();
 const activeRecords = new Set<CardRecord>();
 const recoveredRecords = new Map<string, Promise<CardRecord>>();
 const recoveryCompletions = new Map<string, Promise<void>>();
+const RECOVERY_COMPLETION_RETRY_BASE_MS = 1_000;
+const RECOVERY_COMPLETION_MAX_ATTEMPTS = 5;
 let resetGeneration = 0;
 
 function recoveryBinding(record: CardRecord, status: 'active' | 'success' = 'active'): UserAuthorizationCardRecoveryBinding | null {
@@ -227,17 +229,34 @@ function runRecoveryCompletion(
   const existing = recoveryCompletions.get(binding.cardId);
   if (existing) return existing;
   const generation = resetGeneration;
+  const current = () => {
+    if (generation !== resetGeneration || record?.disposed) return false;
+    try { return handler.isCurrent?.(binding) !== false; }
+    catch { return false; }
+  };
   const pending = (async () => {
-    try {
-      const done = await handler.completed!(binding);
-      // A reset/restart during an in-flight continuation leaves the durable phase
-      // pending. The idempotent operation is retried by the next restore instead
-      // of letting the old generation mark a possibly partial drain as done.
-      if (!done || generation !== resetGeneration || record?.disposed) return;
-      writeUserAuthorizationCardRecovery({ ...binding, continuationStatus: 'done' });
-      if (record) record.continuationStatus = 'done';
-    } catch (error) {
-      logger.warn(`[user-oauth-card] completion continuation failed: ${error instanceof Error ? error.message : String(error)}`);
+    for (let attempt = 1; attempt <= RECOVERY_COMPLETION_MAX_ATTEMPTS; attempt += 1) {
+      if (!current()) return;
+      try {
+        const outcome = await handler.completed!(binding);
+        // A reset/restart or policy revocation during an in-flight continuation
+        // leaves the durable phase pending. Only the same live generation may
+        // mark the idempotent operation done.
+        if (!current() || outcome === 'auth_required') return;
+        if (outcome) {
+          writeUserAuthorizationCardRecovery({ ...binding, continuationStatus: 'done' });
+          if (record) record.continuationStatus = 'done';
+          return;
+        }
+      } catch (error) {
+        logger.warn(`[user-oauth-card] completion continuation failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!current() || attempt === RECOVERY_COMPLETION_MAX_ATTEMPTS) return;
+      // A terminal success card has no poll watcher left. Keep a short bounded
+      // backoff here so transient feed/API failures drain online; the unref'd
+      // wait never holds daemon shutdown and durable pending survives a restart.
+      const delay = RECOVERY_COMPLETION_RETRY_BASE_MS * 2 ** (attempt - 1);
+      await new Promise<void>(resolve => { setTimeout(resolve, delay).unref(); });
     }
   })();
   recoveryCompletions.set(binding.cardId, pending);
