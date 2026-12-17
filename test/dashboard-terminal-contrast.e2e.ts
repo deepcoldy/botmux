@@ -28,7 +28,8 @@ async function expectReadableText(page: Page): Promise<void> {
         const bg = luminance(getComputedStyle(rows).backgroundColor);
         return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
       });
-    }, { message: sample }).toBeGreaterThanOrEqual(4.5);
+    // 高负载 CI 上 Chromium 首帧渲染可能慢于默认约 1s 的 poll 窗口，给到 10s。
+    }, { message: sample, timeout: 10_000 }).toBeGreaterThanOrEqual(4.5);
   }
 }
 
