@@ -763,6 +763,24 @@ export function lookupStrict(sessionId: string, triggerId?: string): {
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
 }
 
+/** The latest result of an owned session whose async turns are all terminal.
+ *  Check the full file because a daemon restart drops the in-memory queue, and
+ *  an older pending turn can coexist with a newer failed one. */
+export function lookupLatestSettledResultStrict(sessionId: string, ownerLarkAppId: string): {
+  triggerId: string;
+  result: PersistedAsyncTriggerResult;
+} | undefined {
+  const file = loadStrict(sessionId);
+  const triggerId = file.latestTriggerId;
+  if (!ownerLarkAppId || file.ownerLarkAppId !== ownerLarkAppId || !triggerId) return undefined;
+  const result = file.results[triggerId];
+  if (!isValidPersistedResult(result)
+    || !Object.values(file.results).every(value => isValidPersistedResult(value) && value.status !== 'pending')) {
+    return undefined;
+  }
+  return { triggerId, result };
+}
+
 /** Walk a durable steer-park chain (T1→T2→…→Tn) from `firstSuccessorTurnId`
  *  to the first TERMINAL successor. Returns undefined when the chain is absent,
  *  ends in a pending record without a pointer, or a hop is missing — the caller
