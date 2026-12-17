@@ -69,16 +69,24 @@ describe('bot-defaults hash route helpers', () => {
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?open=bot-onboarding')).toBe(false);
   });
 
-  it('requires both source and target clean for an in-place transition', () => {
+  it('requires source, target and mounted hash all clean for an in-place transition', () => {
     // Target clean but source still carries an unconsumed section deep link: remount.
     expect(botDefaultsQueryTransitionSyncable(
       '#/bot-defaults?bot=cli_project&section=agent',
       '#/bot-defaults?bot=local_assistant&tab=security',
+      '#/bot-defaults?bot=cli_project',
     )).toBe(false);
-    // Both clean (normal tab/bot navigation): in-place.
+    // Source/target clean but the mounted hash still hides a one-shot link (locale detour): remount.
+    expect(botDefaultsQueryTransitionSyncable(
+      '#/message-listeners?locale=en',
+      '#/bot-defaults?bot=A&tab=security',
+      '#/bot-defaults?bot=A&section=agent',
+    )).toBe(false);
+    // All three clean (normal tab/bot navigation): in-place.
     expect(botDefaultsQueryTransitionSyncable(
       '#/bot-defaults?bot=A',
       '#/bot-defaults?bot=A&tab=oncall',
+      '#/bot-defaults?bot=A',
     )).toBe(true);
   });
 });

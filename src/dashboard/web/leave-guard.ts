@@ -131,7 +131,7 @@ function pagePath(hash: string): string {
 export function createHashChangeHandler(deps: {
   applyLocale(): boolean;
   route(): void;
-  canSyncSameRoute?(fromHash: string, toHash: string): boolean;
+  canSyncSameRoute?(fromHash: string, toHash: string, mountedHash: string): boolean;
   syncSameRoute?(fromHash: string, toHash: string): void;
 }): (event?: HashChangeEvent) => void {
   // The hash the mounted page belongs to.
@@ -171,10 +171,14 @@ export function createHashChangeHandler(deps: {
     // 被识别为真实 query 变化而非 identical-hash replay。无 event 时 from 回退 routedHash。
     const samePath = pagePath(target) === pagePath(routedHash);
     const sameHash = target === from;
+    // Capture the pre-update mounted hash: the syncability predicate must also see
+    // whether the currently mounted entry still hides an unconsumed one-shot link
+    // (a locale cross-page detour can leave routedHash dirty while `from` is clean).
+    const mountedHash = routedHash;
     routedHash = target;
     // Identical hash (same-hash replay from ⌘K / navigateToHash) deliberately
     // falls through to route(): the page must re-read its deep-link params.
-    if (!synthetic && samePath && !sameHash && deps.canSyncSameRoute?.(from, target)) {
+    if (!synthetic && samePath && !sameHash && deps.canSyncSameRoute?.(from, target, mountedHash)) {
       deps.syncSameRoute?.(from, target);
       return;
     }

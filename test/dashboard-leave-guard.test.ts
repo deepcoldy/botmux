@@ -4,6 +4,7 @@ const confirmMock = vi.fn(async () => true);
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: (...a: any[]) => confirmMock(...a) }));
 
 const { createHashChangeHandler, holdHashNavigation, navigateToHash, pendingLeavePrompt, setLeaveGuard, shouldForceSameRouteRemount } = await import('../src/dashboard/web/leave-guard.js');
+const { botDefaultsQueryTransitionSyncable } = await import('../src/dashboard/web/bot-defaults-route.js');
 const PROMPT = { title: 'Unsaved', message: 'Leave anyway?' };
 
 describe('leave guard', () => {
@@ -263,7 +264,7 @@ describe('createHashChangeHandler same-route query sync', () => {
     location.hash = '#/bot-defaults?bot=A&tab=oncall';
     onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=A' } as HashChangeEvent);
     expect(route).not.toHaveBeenCalled();
-    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=A', '#/bot-defaults?bot=A&tab=oncall');
+    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=A', '#/bot-defaults?bot=A&tab=oncall', '#/bot-defaults?bot=A');
     expect(syncSameRoute).toHaveBeenCalledWith('#/bot-defaults?bot=A', '#/bot-defaults?bot=A&tab=oncall');
   });
 
@@ -355,7 +356,7 @@ describe('createHashChangeHandler same-route query sync', () => {
     onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=B' } as HashChangeEvent);
     expect(route).not.toHaveBeenCalled();
     expect(syncSameRoute).toHaveBeenCalledTimes(1);
-    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=B', '#/bot-defaults?bot=A');
+    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=B', '#/bot-defaults?bot=A', '#/bot-defaults?bot=A');
   });
 
   it('remounts (route) after a cross-page locale rewrite left routedHash on the old mounted page', () => {
@@ -374,6 +375,32 @@ describe('createHashChangeHandler same-route query sync', () => {
     // 2) Real navigation into bot-defaults: the mounted page is still message-listeners -> full route.
     location.hash = '#/bot-defaults?bot=A';
     onHashChange({ oldURL: 'http://x/#/bot-defaults?locale=en' } as HashChangeEvent);
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(syncSameRoute).not.toHaveBeenCalled();
+  });
+
+  it('forces route when the mounted hash still hides an unconsumed deep link behind a locale detour', () => {
+    // 回归（第六轮 P2）：bot-defaults?section=agent 的旧深链未消费时，跨页 locale 重写到
+    // message-listeners?locale=en 被 applyLocale 处理且不 route，routedHash 仍带脏 section；
+    // 再导航回 bot-defaults?tab=security，若只检查 from/to（都干净）会原地同步，旧 deepLinkRef
+    // 随后覆盖 Security。必须把更新前的 mountedHash 也纳入一次性参数检查。
+    location.hash = '#/bot-defaults?bot=cli_project&section=agent';
+    const applyLocale = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const canSync = vi.fn((from: string, to: string, mounted?: string) =>
+      botDefaultsQueryTransitionSyncable(from, to, mounted));
+    const onHashChange = createHashChangeHandler({ applyLocale, route, canSyncSameRoute: canSync, syncSameRoute });
+    // Cross-page locale rewrite: handled by applyLocale, no route, routedHash keeps the dirty section hash.
+    location.hash = '#/message-listeners?locale=en';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=cli_project&section=agent' } as HashChangeEvent);
+    expect(route).not.toHaveBeenCalled();
+    // Navigate back to a clean bot-defaults tab.
+    location.hash = '#/bot-defaults?bot=cli_project&tab=security';
+    onHashChange({ oldURL: 'http://x/#/message-listeners?locale=en' } as HashChangeEvent);
+    expect(canSync).toHaveBeenLastCalledWith(
+      '#/message-listeners?locale=en',
+      '#/bot-defaults?bot=cli_project&tab=security',
+      '#/bot-defaults?bot=cli_project&section=agent',
+    );
     expect(route).toHaveBeenCalledTimes(1);
     expect(syncSameRoute).not.toHaveBeenCalled();
   });

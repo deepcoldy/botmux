@@ -33,7 +33,7 @@ function renderApp() {
 window.addEventListener('hashchange', createHashChangeHandler({
   applyLocale: () => false,
   route: () => { shellRouteCalls += 1; mountKey += 1; renderApp(); },
-  canSyncSameRoute: (from, to) => findDashboardRoute(to)?.syncQueryInPlace === true && botDefaultsQueryTransitionSyncable(from, to),
+  canSyncSameRoute: (from, to, mounted) => findDashboardRoute(to)?.syncQueryInPlace === true && botDefaultsQueryTransitionSyncable(from, to, mounted),
   syncSameRoute: () => { /* shell chrome stays; page syncs itself */ },
 }));
 

@@ -104,12 +104,16 @@ export function botDefaultsQuerySyncsInPlace(hash: string): boolean {
 }
 
 /**
- * 一次同路径 hashchange 是否可原地同步：来源与目标都必须是「干净」query。
+ * 一次同路径 hashchange 是否可原地同步：真实来源 `from`、目标 `to`、以及当前实际挂载条目
+ * `mountedHash` 三者都不能带一次性落点参数。
  *
- * 来源条目仍带 section/field/open 时，说明上一条一次性深链尚未被页面消费，保留挂载页会
- * 留下旧 deepLinkRef，可能在名单/配置数据到达后把旧落点重新应用到新分类上；此时即便目标
- * 干净，也必须整页重挂以丢弃旧深链。
+ * 只查 from/to 不够：跨页 locale 重写可能把 URL 带到别的路径却不重挂（routedHash 仍保留
+ * 带 section/field 的旧 bot-defaults hash），随后从 locale 绕行回到干净目标时，from/to 都
+ * 干净但挂载页仍藏着未消费的旧深链；若原地同步会保留旧 deepLinkRef，在数据到达后覆盖新分类。
+ * mountedHash 由壳层在更新 routedHash 之前传入。
  */
-export function botDefaultsQueryTransitionSyncable(fromHash: string, toHash: string): boolean {
-  return botDefaultsQuerySyncsInPlace(fromHash) && botDefaultsQuerySyncsInPlace(toHash);
+export function botDefaultsQueryTransitionSyncable(fromHash: string, toHash: string, mountedHash: string): boolean {
+  return botDefaultsQuerySyncsInPlace(fromHash)
+    && botDefaultsQuerySyncsInPlace(toHash)
+    && botDefaultsQuerySyncsInPlace(mountedHash);
 }

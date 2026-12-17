@@ -2069,9 +2069,9 @@ void (async () => {
     // 带 section/field/open 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
     // 来源条目也必须干净：若来源仍带一次性参数，说明旧 deepLinkRef 尚未消费，保留挂载页会让
     // 旧落点在数据到达后覆盖新分类，因此来源不干净时同样整页重挂。
-    canSyncSameRoute: (from, to) =>
+    canSyncSameRoute: (from, to, mounted) =>
       findDashboardRoute(to)?.syncQueryInPlace === true
-      && botDefaultsQueryTransitionSyncable(from, to),
+      && botDefaultsQueryTransitionSyncable(from, to, mounted),
     syncSameRoute: (_from, to) => {
       activeHash = to;
       renderShell();
