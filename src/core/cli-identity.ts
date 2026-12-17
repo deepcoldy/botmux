@@ -3449,7 +3449,7 @@ export function prepareTriggerUserCliEnv(
   let identityResolver: string[] | undefined;
   let gitResolver: string[] | undefined;
   let gitWebhookResolver: string[] | undefined;
-  if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
+  if (gitCommitIdentity || (model === 'proven' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
       args[index - 1] === '--import' && arg === 'tsx' ? createRequire(import.meta.url).resolve('tsx') : arg);
@@ -3458,10 +3458,10 @@ export function prepareTriggerUserCliEnv(
       : resolveEntrySpawn('cli-identity-runner', resolve(moduleDir, '..'));
     const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
     if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
-    if (model === 'proven' && process.platform === 'linux' && execution) {
+    if (model === 'proven' && execution) {
       const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
       identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
-      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+      if (process.platform === 'linux' && webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
         gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
       }
     }
