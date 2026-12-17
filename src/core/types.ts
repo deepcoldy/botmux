@@ -809,6 +809,13 @@ export interface DaemonSession {
   backgroundTaskCount?: number;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
+  /** In-memory timestamp (ms) of the latest meaningful execution activity
+   *  (screen content/status change, tool/input/reply/terminal event). Used by
+   *  the level-triggered capacity reconciler without adding SQLite writes. */
+  lastExecutionActivityAt?: number;
+  /** Short digest/length signature of the last observed screen content to tell
+   *  real viewport progress apart from unchanged heartbeat frames. */
+  lastScreenContentSignature?: string;
   /** A completed turn whose CoT message is left open while background tasks
    *  run; closing it renders 「任务已完成」. See finalizeOrHoldCotMessage. */
   cotHeldForBackground?: { turnId: string; dispatchAttempt?: number };
