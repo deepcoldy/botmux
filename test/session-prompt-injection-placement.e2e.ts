@@ -133,6 +133,10 @@ describe('existing-session updates inside prompt injection settings', () => {
     await openBot(); await page.locator('#bd-tab-oncall').click();
     await page.locator('#bd-panel-oncall:not([hidden])').waitFor();
     expect(await page.locator('main').evaluate(node => getComputedStyle(node).overflowY)).toBe('hidden');
+    // Oncall 全屏态必须连同拆分出去的资料概览（身份头 + 摘要）一起隐藏，不能只藏导航 chrome。
+    expect(await page.locator('.bd-profile-overview').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-head').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-chrome').isVisible()).toBe(false);
   });
   it('places the Bot action in Advanced and submits only that Bot', async () => {
     await openBot();

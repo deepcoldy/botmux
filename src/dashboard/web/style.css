@@ -39278,7 +39278,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-profile-chrome { display: none; }
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }

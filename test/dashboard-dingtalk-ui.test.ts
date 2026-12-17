@@ -11,7 +11,6 @@ import { DingtalkBotDefaultsCard, dingtalkConfigPatch, dingtalkConnectionLabel, 
 import { useDingtalkConnections } from '../src/dashboard/web/dingtalk-connections-section.js';
 import { DashboardRequestError } from '../src/dashboard/web/dashboard-api.js';
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
-import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';
 import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { MateCard, OverviewPage } from '../src/dashboard/web/overview-page.js';
 import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
@@ -423,17 +422,6 @@ describe('DingTalk overview and page integration', () => {
       const cardText = JSON.stringify(cardPage.toJSON());
       expect(cardText).toContain(enTr('dingtalk.invalidLabel'));
       expect(cardText).not.toContain('钉钉配置不可读');
-
-      const rosterHtml = renderToStaticMarkup(React.createElement(BotRosterRow, {
-        id: `dingtalk:${invalidRow.id}`,
-        name: dingtalkConnectionLabel(invalidRow, enTr),
-        subtitle: `${enTr('provider.dingtalk')} · ${enTr('dingtalk.connection.unknown')}`,
-        avatar: null,
-        selected: true,
-        onSelect: () => {},
-      }));
-      expect(rosterHtml).toContain(enTr('dingtalk.invalidLabel'));
-      expect(rosterHtml).not.toContain('钉钉配置不可读');
 
       // Exercise the real BotDefaultsPage roster + detail card in English.
       vi.stubGlobal('fetch', vi.fn(async (input: string) => {
