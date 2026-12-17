@@ -1870,6 +1870,31 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     });
   });
 
+  it('does not infer output language from a code/comment subject that merely ends in an extension', async () => {
+    // Negative: the global `code` subject field can be a script whose trailing
+    // comment mentions `agent.py`; stdout must not be tagged python.
+    const dsCode = makeDs();
+    handleCotThinkingUpdate(dsCode, upd([
+      { kind: 'tool_call', id: 'run_code', name: 'run_code', args: JSON.stringify({ code: '# see agent.py' }) },
+      { kind: 'tool_result', id: 'run_code', result: 'ok' },
+    ]));
+    await flush();
+    const codeResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'run_code')!;
+    const codeBlock = JSON.parse(codeResult.content.content);
+    expect(codeBlock.language).toBeUndefined();
+    expect(codeBlock.code).toBe('ok');
+
+    // Positive control: a genuine file-path subject still names the language.
+    const dsPath = makeDs();
+    handleCotThinkingUpdate(dsPath, upd([
+      { kind: 'tool_call', id: 'write_py', name: 'Write', args: JSON.stringify({ file_path: '/repo/script.py', content: 'print(1)' }) },
+      { kind: 'tool_result', id: 'write_py', result: 'written' },
+    ]));
+    await flush();
+    const pathResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'write_py')!;
+    expect(JSON.parse(pathResult.content.content).language).toBe('python');
+  });
+
   it('recovers codemode script from truncated JSON args including escaped backslashes and ignores malformed fragments', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([

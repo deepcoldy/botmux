@@ -508,6 +508,9 @@ function recoveredCotState(rec: any): CotState {
     toolParentIds: parseMarkerStringMap(rec.toolParentIds),
     toolCallScripts: parseMarkerStringMap(rec.toolCallScripts),
     lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
+    // Carry the delivered-notice flag across resume so re-recording the marker
+    // (and a later sweep) does not duplicate an already-sent interruption notice.
+    noticeSent: rec.noticeSent === true,
     recovery: { larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
       nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey },
   };
@@ -654,6 +657,12 @@ export async function sweepOrphanCotMessages(
               continue;
             }
             assertCotResponse(rec.larkAppId, noticeResponse);
+            // Legacy mode tolerates non-zero business codes in assertCotResponse;
+            // a notice that was not accepted must not be recorded as delivered,
+            // otherwise a failed completion would make every later sweep skip it.
+            if (noticeResponse?.code !== 0) {
+              logger.warn(`[cot] orphan notice ${rec.cotId} not accepted (code=${noticeResponse?.code}); will retry`);
+            } else {
             // Persist notice delivery + updated clock/closed span before
             // POST /complete so a failed completion retry does not replay a
             // duplicate notice with regressed timestamps or stray REASONING_END.
@@ -669,6 +678,7 @@ export async function sweepOrphanCotMessages(
               }), { mode: 0o600 });
               renameSync(tmp, p);
             } catch { /* best-effort */ }
+            }
           } catch (err) {
             if (err instanceof TopicSendError) throw err;
             logger.warn(`[cot] orphan notice ${rec.cotId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1078,17 +1088,17 @@ async function apiAppend(
   state: CotState,
   events: CotEvent[],
   allowSettled = false,
-): Promise<void> {
-  if (events.length === 0) return;
+): Promise<boolean> {
+  if (events.length === 0) return true;
   events = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const c = getBotClient(ds.larkAppId);
   // PUT body caps events at 50 per call.
   for (let i = 0; i < events.length; i += 50) {
-    if (state.owns?.() === false || (!allowSettled && state.settled)) return;
+    if (state.owns?.() === false || (!allowSettled && state.settled)) return false;
     if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
       await assertCotWriteAllowed(ds, state, state.messageId);
     }
-    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return;
+    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return false;
     const response = await c.request({
       method: 'PUT',
       url: '/open-apis/im/v1/message_cot',
@@ -1096,7 +1106,12 @@ async function apiAppend(
       timeout: COT_REQUEST_TIMEOUT_MS,
     } as any);
     assertCotResponse(ds.larkAppId, response, state);
+    // assertCotResponse tolerates non-zero business codes in legacy/non-recovery
+    // mode. A terminal notice must only be marked delivered when the endpoint
+    // actually accepted it; an already-terminal bubble needs no retry.
+    if (response?.code != null && response.code !== 0 && !cotAlreadyTerminal(response)) return false;
   }
+  return true;
 }
 
 /** Explicit completion when the normal event stream cannot close the bubble. */
@@ -1395,7 +1410,11 @@ function resultLanguage(toolName: string | undefined, subject: string | undefine
   // that toolMeta groups under the search icon.
   if (n.includes('fetch') || n.includes('search') || n.includes('grep') || n.includes('glob')) return undefined;
   // File tools: the subject is the path, so the extension names the language.
-  const ext = subject?.match(/\.([A-Za-z0-9]+)\s*$/)?.[1]?.toLowerCase();
+  // Inspect only the final path segment and require it to be a clean filename
+  // token: a code/description subject (e.g. a script comment ending in
+  // `agent.py`) must not mislabel stdout as that language.
+  const lastSegment = subject?.split(/[/\\]/).pop() ?? '';
+  const ext = /^[^/\s\\]*\.([A-Za-z0-9]+)$/.exec(lastSegment)?.[1]?.toLowerCase();
   return ext ? COT_EXT_LANGUAGES[ext] : undefined;
 }
 
@@ -1921,15 +1940,22 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
     );
     // Persist finishStatus + advanced lastEventTimestamp before touching the wire,
     // while keeping reasoningOpenId unchanged until notice PUT actually succeeds.
+    // A prior-generation noticeSent is invalidated for this new closure attempt so
+    // a failed send is retried instead of being suppressed as already delivered.
+    state.noticeSent = false;
     recordCotOrphanMarker(ds, state);
     try {
-      await apiAppend(ds, state, events, true);
-      state.reasoningOpenId = undefined;
-      state.noticeSent = true;
+      const delivered = await apiAppend(ds, state, events, true);
+      if (delivered) {
+        state.reasoningOpenId = undefined;
+        state.noticeSent = true;
+      }
       recordCotOrphanMarker(ds, state);
     } catch {
       // Notice failed — fall through to explicit completion below while keeping
       // the open reasoningOpenId intact for any later orphan sweep retry.
+      state.noticeSent = false;
+      recordCotOrphanMarker(ds, state);
     }
   } else {
     recordCotOrphanMarker(ds, state);

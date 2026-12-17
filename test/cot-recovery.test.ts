@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -828,5 +828,51 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     for (let i = 1; i < evs2.length; i++) {
       expect(evs2[i].timestamp).toBeGreaterThan(evs2[i - 1].timestamp);
     }
+  });
+});
+
+describe('PR #5499 review fixes: notice delivery confirmation and resume flag', () => {
+  it('does not mark the interrupted notice sent when legacy mode accepts a non-zero code, then sweep retries once', async () => {
+    vi.setSystemTime(1_700_000_040_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before rejected notice');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Legacy (non-stop-policy, non-recovery) mode tolerates a non-zero business
+    // code in assertCotResponse; the notice must still count as undelivered.
+    intercept = (req: any) => {
+      if (req.method === 'PUT') return Promise.resolve({ code: 230099, msg: 'business rejected' });
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined; // fall through to deliver() for the create POST
+    };
+    await settleCotMessageForShutdown(ds);
+    const retained = marker();
+    expect(retained.noticeSent).toBeUndefined();
+    expect(retained.reasoningOpenId).toBeTruthy();
+
+    // Healthy retry sweep delivers exactly one interrupted notice.
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs = entities.get('cot1')!.events;
+    expect(evs.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // real thinking + one notice
+    expect(evs.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+  });
+
+  it('restores noticeSent on resume so re-recording the marker does not strip it', () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    // Default tmux target key for makeDs()'s sessionId ('session1').
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 1,
+      reasoningOpenId: null, noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    expect(marker().noticeSent).toBe(true);
   });
 });
