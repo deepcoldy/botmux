@@ -18,6 +18,8 @@
 .bytedcli-audit-page time, .bytedcli-audit-page small { display: block; color: var(--muted, #667085); font-size: 12px; margin: 5px 0; }
 .bytedcli-audit-page code { font-size: 12px; }
 .bytedcli-audit-command { display: block; margin: 10px 0; white-space: pre-wrap; }
+.bytedcli-audit-session-link { color: var(--accent, #4f56e8); text-decoration: underline; text-underline-offset: 3px; }
+.bytedcli-audit-session-link:focus-visible { outline: 2px solid var(--accent, #4f56e8); outline-offset: 3px; border-radius: 3px; }
 .bytedcli-audit-badge { display: inline-block; padding: 4px 9px; border-radius: 5px; margin-bottom: 7px; font-weight: 600; font-size: 12px; }
 .bytedcli-audit-badge.identity-machine { background: #eaf0ff; color: #3158bc; }
 .bytedcli-audit-badge.identity-actor { background: #f0eaff; color: #7044b5; }

@@ -6,9 +6,10 @@ import { chromium } from 'playwright';
 import { expect, it } from 'vitest';
 import { appendBytedcliInvocation, bytedcliInvocationRoot, type BytedcliInvocationRecord } from '../src/core/bytedcli-invocation-audit.js';
 import { readDashboardBytedcliAudit } from '../src/dashboard/bytedcli-audit-api.js';
+import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 
 // 非文本断言：真实组件和 CSS 交给浏览器，断言查询、导出、失败恢复和窄屏几何行为。
-it('queries and exports actual stored invocation rows on desktop and mobile, with failure recovery', async () => {
+it('queries and exports invocation rows, opens archived session details, and recovers from failures on desktop and mobile', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dashboard-bytedcli-audit-'));
   const base: BytedcliInvocationRecord = { schema: 'botmux.bytedcli-invocation.v1', phase: 'result', requestId: 'call-1',
     sessionId: 'session-001', botAppId: 'cli_demo', timestamp: '2026-12-17T06:00:00.000Z', command: ['codebase', 'repo', 'get', 'demo/service'],
@@ -27,9 +28,21 @@ it('queries and exports actual stored invocation rows on desktop and mobile, wit
     appendBytedcliInvocation(bytedcliInvocationRoot(root, row.sessionId), row);
   }
   const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
-    import React from 'react'; import { createRoot } from 'react-dom/client';
-    import { BytedcliAuditPage } from './src/dashboard/web/bytedcli-audit-page.tsx';
-    createRoot(document.getElementById('root')).render(<BytedcliAuditPage />);
+    import { renderBytedcliAuditPage } from './src/dashboard/web/bytedcli-audit-page.tsx';
+    import { renderSessionsPage } from './src/dashboard/web/sessions-page.tsx';
+    import { bootstrap } from './src/dashboard/web/store.ts';
+    class Stream { addEventListener() {} close() {} }
+    window.EventSource = Stream;
+    let dispose;
+    function render() {
+      dispose?.();
+      const root = document.getElementById('root');
+      if (location.hash.startsWith('#/sessions')) {
+        dispose = renderSessionsPage(root);
+        void bootstrap({canReadSchedules:()=>false});
+      } else dispose = renderBytedcliAuditPage(root);
+    }
+    window.addEventListener('hashchange',render); render();
   ` }, bundle: true, write: false, platform: 'browser', format: 'esm', jsx: 'automatic', loader: { '.css': 'empty' } });
   const css = readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8')
     + readFileSync('src/dashboard/web/bytedcli-audit.css', 'utf8');
@@ -39,6 +52,7 @@ it('queries and exports actual stored invocation rows on desktop and mobile, wit
     for (const width of [1280, 390]) {
       const context = await browser.newContext({ viewport: { width, height: 850 }, reducedMotion: 'reduce' });
       let fail = true, forbidden = false;
+      const sessionReads: string[] = [];
       await context.route('http://bytedcli-audit.test/**', async route => {
         const url = new URL(route.request().url());
         if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<html lang="zh" data-theme="light"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>' });
@@ -49,6 +63,17 @@ it('queries and exports actual stored invocation rows on desktop and mobile, wit
           if (fail) { fail = false; return route.fulfill({ status: 503, json: { error: 'bytedcli_audit_unavailable' } }); }
           return route.fulfill({ json: readDashboardBytedcliAudit(url, root, join(root, 'missing-broker')) });
         }
+        if (url.pathname === '/api/sessions') {
+          const single = url.searchParams.get('view') === 'single';
+          if (single) sessionReads.push(url.searchParams.get('sessionId') ?? '');
+          const sessions = single ? [{ sessionId: 'session-001', larkAppId: 'cli_demo', botName: 'Fixture bot', cliId: 'codex',
+            chatId: 'oc_fixture', chatDisplayName: 'Fixture chat', title: 'Audit target session', status: 'closed',
+            lastMessageAt: 1700000000000, spawnedAt: 1700000000000 }] : [];
+          return route.fulfill({ json: selectSessionPage(sessions, url.searchParams) });
+        }
+        if (url.pathname.endsWith('/private-guidance')) return route.fulfill({ json: { title: 'Fixture guidance', question: '', turns: [], revision: 'fixture', busy: false } });
+        if (url.pathname.endsWith('/turns')) return route.fulfill({ json: { turns: [], next: '0' } });
+        if (url.pathname.startsWith('/api/')) return route.fulfill({ json: { bots: [], groups: [], failures: [], sessions: [], schedules: [] } });
         return route.fulfill({ status: 404 });
       });
       const page = await context.newPage(), errors: string[] = [];
@@ -79,6 +104,14 @@ it('queries and exports actual stored invocation rows on desktop and mobile, wit
       const download = await downloadPromise;
       const exported = JSON.parse(readFileSync((await download.path())!, 'utf8'));
       expect(exported).toHaveLength(1); expect(exported[0]).toMatchObject({ actorOpenId: 'ou_demo_user', sessionId: 'session-001', success: false });
+      const sessionLink = page.getByRole('link', { name: 'session-001', exact: true });
+      await sessionLink.focus();
+      if (width === 390) await sessionLink.press('Enter'); else await sessionLink.click();
+      await page.locator('#drawer').getByRole('heading', { name: 'Audit target session', exact: true }).waitFor();
+      expect(new URL(page.url()).hash).toBe('#/sessions?session=session-001');
+      expect(sessionReads).toEqual(['session-001']);
+      await page.goto('http://bytedcli-audit.test/#/bytedcli-audit');
+      await expect.poll(() => page.locator('.bytedcli-audit-page tbody tr').count()).toBe(3);
       forbidden = true; await page.getByRole('button', { name: '刷新', exact: true }).click(); await page.getByRole('alert').waitFor();
       expect(await page.locator('tbody tr').count()).toBe(0);
       expect(await page.getByRole('button', { name: '导出 JSON' }).isDisabled()).toBe(true);

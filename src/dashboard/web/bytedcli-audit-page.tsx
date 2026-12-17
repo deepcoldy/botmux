@@ -68,7 +68,9 @@ export function BytedcliAuditPage() {
                   {row.accountUsername ? <div>{row.accountUsername}</div> : null}{row.accountEmail ? <div>{row.accountEmail}</div> : null}
                   {row.actorOpenId ? <code>{row.actorOpenId}</code> : null}<small>{row.executionMode === 'mixed' ? text('混合模式', 'Mixed mode')
                     : row.executionMode === 'user' ? text('普通用户模式', 'User mode') : text('原生模式', 'Native mode')}{row.source ? ` · ${row.source}` : ''}</small></td>
-                <td><code>{row.sessionId}</code><small>{row.botAppId || '—'}</small>{row.turnId ? <small>{row.turnId}</small> : null}</td>
+                <td><a className="bytedcli-audit-session-link" href={`#/sessions?session=${encodeURIComponent(row.sessionId)}`}
+                  title={text('打开会话详情', 'Open session details')}><code>{row.sessionId}</code></a>
+                  <small>{row.botAppId || '—'}</small>{row.turnId ? <small>{row.turnId}</small> : null}</td>
                 <td><span className={`bytedcli-audit-badge result-${row.success === true ? 'success' : row.success === false ? 'failure' : 'unknown'}`}>
                   {row.success === true ? text('成功', 'Success') : row.success === false ? text('失败', 'Failure') : text('结果未知', 'Unknown')}</span>
                   {row.exitCode !== undefined ? <small>exit {row.exitCode}</small> : null}{row.durationMs !== undefined ? <small>{row.durationMs} ms</small> : null}
