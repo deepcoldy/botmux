@@ -30,6 +30,7 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
@@ -2199,7 +2200,7 @@ export function isKnownPeerBot(dataDir: string, larkAppId: string, senderOpenId:
 
 /**
  * 同机兄弟 bot 的身份解析：飞书盖章的发送方 union_id 精确对上**此刻** bots.json 里
- * 唯一一个兄弟应用（非本 bot、非 apiOnly）自己学到的 union_id，返回那个兄弟的配置。
+ * 唯一一个兄弟应用（非本 bot、非 apiOnly、非 disabled）自己学到的 union_id，返回那个兄弟的配置。
  *
  * 与跨部署团队 peer（isTeamBot / isPlatformTeamBot）同一口径：只认租户稳定、发送方专属
  * 的 union_id，不看名字、不看 cross-ref。兄弟的 union_id 只从「它自己被 @ / 自己消息回声」
@@ -2220,7 +2221,7 @@ export function resolveLocalSiblingBotByUnionId(
   try {
     for (const cfg of loadBotConfigsCached()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId || cfg.apiOnly === true) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) !== unionId) continue;
       if (match) return undefined; // 两个兄弟学到同一个 union_id → 有歧义，不认
       match = cfg;
@@ -2368,7 +2369,7 @@ export function resolveSiblingBotNameByUnionId(
   try {
     for (const cfg of loadBotConfigs()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) === unionId) {
         if (siblingAppId) return undefined; // two siblings share a union_id → ambiguous
         siblingAppId = appId;
