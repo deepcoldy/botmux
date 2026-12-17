@@ -875,4 +875,68 @@ describe('PR #5499 review fixes: notice delivery confirmation and resume flag', 
     expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
     expect(marker().noticeSent).toBe(true);
   });
+
+  it('worker-disconnect path does not record noticeSent when the legacy PUT rejects, and sweep retries', async () => {
+    vi.setSystemTime(1_700_000_050_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before worker loss');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    intercept = (req: any) => {
+      if (req.method === 'PUT') return Promise.resolve({ code: 230099, msg: 'business rejected' });
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined;
+    };
+    abortCotMessage(ds);
+    await flush();
+    await flush();
+    const retained = marker();
+    expect(retained.noticeSent).toBeUndefined();
+    expect(retained.reasoningOpenId).toBeTruthy();
+
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs = entities.get('cot1')!.events;
+    expect(evs.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // real thinking + one notice
+  });
+
+  it('advances and persists the sweep clock before the PUT so an ACK-lost retry never reuses timestamps', async () => {
+    vi.setSystemTime(1_700_000_060_000);
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const base = 1_700_000_000_000;
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      reasoningOpenId: 'r-open', lastReasoningId: 'r-open', lastParentId: 'r-open',
+      nextNodeIndex: 1, lastEventTimestamp: base,
+    }), { mode: 0o600 });
+
+    // First sweep: notice PUT reaches the wire but the ACK is lost; complete fails.
+    let firstPutEvents: any[] = [];
+    intercept = (req: any) => {
+      if (req.method === 'PUT') {
+        firstPutEvents = req.data.events.map((e: any) => e.timestamp);
+        return Promise.reject(new Error('ACK lost'));
+      }
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined;
+    };
+    await sweepOrphanCotMessages('app1');
+    const afterFirst = JSON.parse(readFileSync(join(dir, 'cot1.json'), 'utf8'));
+    expect(afterFirst.lastEventTimestamp).toBeGreaterThan(base);
+    expect(afterFirst.noticeSent).toBeUndefined();
+    expect(firstPutEvents.length).toBeGreaterThan(0);
+
+    // Second healthy sweep: its timestamps must be strictly after the first attempt.
+    intercept = undefined;
+    request.mockClear();
+    await sweepOrphanCotMessages('app1');
+    const secondTs = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT')
+      .flatMap(([r]: any) => r.data.events.map((e: any) => e.timestamp));
+    expect(secondTs.length).toBeGreaterThan(0);
+    expect(Math.min(...secondTs)).toBeGreaterThan(Math.max(...firstPutEvents));
+  });
 });

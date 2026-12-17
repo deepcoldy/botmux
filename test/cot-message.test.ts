@@ -1872,22 +1872,27 @@ describe('AG-UI event ordering and tool call parent binding', () => {
 
   it('does not infer output language from a code/comment subject that merely ends in an extension', async () => {
     // Negative: the global `code` subject field can be a script whose trailing
-    // comment mentions `agent.py`; stdout must not be tagged python.
-    const dsCode = makeDs();
-    handleCotThinkingUpdate(dsCode, upd([
-      { kind: 'tool_call', id: 'run_code', name: 'run_code', args: JSON.stringify({ code: '# see agent.py' }) },
-      { kind: 'tool_result', id: 'run_code', result: 'ok' },
-    ]));
-    await flush();
-    const codeResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'run_code')!;
-    const codeBlock = JSON.parse(codeResult.content.content);
-    expect(codeBlock.language).toBeUndefined();
-    expect(codeBlock.code).toBe('ok');
+    // comment mentions `agent.py` (with or without a space after #); stdout must
+    // not be tagged python. Source-field distinction: only path fields count.
+    for (const code of ['# see agent.py', '#agent.py', 'const x = 1 // script.py']) {
+      const dsCode = makeDs();
+      const id = `code_${code.length}`;
+      handleCotThinkingUpdate(dsCode, upd([
+        { kind: 'tool_call', id, name: 'run_code', args: JSON.stringify({ code }) },
+        { kind: 'tool_result', id, result: 'ok' },
+      ]));
+      await flush();
+      const codeResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === id)!;
+      const codeBlock = JSON.parse(codeResult.content.content);
+      expect(codeBlock.language, `code=${code}`).toBeUndefined();
+      expect(codeBlock.code).toBe('ok');
+    }
 
-    // Positive control: a genuine file-path subject still names the language.
+    // Positive controls: genuine path fields name the language, including a
+    // path that contains spaces.
     const dsPath = makeDs();
     handleCotThinkingUpdate(dsPath, upd([
-      { kind: 'tool_call', id: 'write_py', name: 'Write', args: JSON.stringify({ file_path: '/repo/script.py', content: 'print(1)' }) },
+      { kind: 'tool_call', id: 'write_py', name: 'Write', args: JSON.stringify({ file_path: '/repo/my file.py', content: 'print(1)' }) },
       { kind: 'tool_result', id: 'write_py', result: 'written' },
     ]));
     await flush();
@@ -2073,5 +2078,39 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('continues sending remaining 50-event chunks after a legacy non-zero business reject on the first chunk', async () => {
+    // Regression: a strict delivery boolean must not abort the shared
+    // best-effort apiAppend chunk loop. Legacy mode tolerates non-zero codes
+    // for ordinary batches; all chunks (and sentCount advancement) must still
+    // happen so later entries are not silently dropped.
+    const ds = makeDs();
+    let batchChunks = 0;
+    let rejectedFirst = false;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+      }
+      if (req.method === 'PUT' && req.data?.events?.length >= 50) {
+        batchChunks++;
+        if (!rejectedFirst) {
+          rejectedFirst = true;
+          return { code: 230099, msg: 'legacy tolerated reject' };
+        }
+      }
+      return { code: 0, data: {} };
+    });
+    // 30 call/result pairs produce well over 50 events -> >=2 chunks.
+    const entries = Array.from({ length: 30 }, (_, i) => ([
+      { kind: 'tool_call' as const, id: `tc_${i}`, name: 'Bash', args: '{"command":"echo hi"}' },
+      { kind: 'tool_result' as const, id: `tc_${i}`, result: 'hi' },
+    ])).flat();
+    handleCotThinkingUpdate(ds, upd(entries));
+    await flush();
+    expect(batchChunks).toBeGreaterThanOrEqual(2);
+    // The final tool result of the batch must still be on the wire.
+    const all = request.mock.calls.filter(([r]) => r.method === 'PUT').flatMap(([r]) => r.data.events as any[]);
+    expect(all.some(e => e.event_type === 'TOOL_CALL_RESULT' && e.content.includes('tc_29'))).toBe(true);
   });
 });

@@ -51,7 +51,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFile
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
-import { boundSubjectForTitle, isCodemodeToolName, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
+import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
 import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
@@ -633,22 +633,35 @@ export async function sweepOrphanCotMessages(
             const orphanClock: EventClock = {
               lastEventTimestamp: validMarkerTimestamp(rec.lastEventTimestamp),
             };
+            const noticeEvents = prepareCotEvents(
+              bracketedInterruptedNoticeEvents(
+                rec.larkAppId,
+                markerReasoningOpenId(rec),
+                orphanLastReasoningId,
+                'cot.interrupted',
+                orphanClock,
+              ),
+              rec.larkAppId,
+            );
+            // Durably advance the clock BEFORE the PUT. If the server accepts
+            // the notice but the ACK is lost (or complete later fails), the
+            // retry must not reuse the same timestamps and be reordered. The
+            // span stays open and noticeSent stays unset until code===0.
+            const advancedTimestamp = validMarkerTimestamp(orphanClock.lastEventTimestamp);
+            if (advancedTimestamp !== undefined) {
+              try {
+                const preTmp = `${p}.${process.pid}.pretmp`;
+                writeFileSync(preTmp, JSON.stringify({ ...rec, lastEventTimestamp: advancedTimestamp }), { mode: 0o600 });
+                renameSync(preTmp, p);
+              } catch { /* best-effort; the PUT/success write still proceeds */ }
+            }
             const noticeResponse = await c.request({
               method: 'PUT',
               url: '/open-apis/im/v1/message_cot',
               data: {
                 cot_id: rec.cotId,
                 message_id: rec.messageId,
-                events: prepareCotEvents(
-                  bracketedInterruptedNoticeEvents(
-                    rec.larkAppId,
-                    markerReasoningOpenId(rec),
-                    orphanLastReasoningId,
-                    'cot.interrupted',
-                    orphanClock,
-                  ),
-                  rec.larkAppId,
-                ),
+                events: noticeEvents,
               },
               timeout: COT_REQUEST_TIMEOUT_MS,
             } as any);
@@ -663,17 +676,16 @@ export async function sweepOrphanCotMessages(
             if (noticeResponse?.code !== 0) {
               logger.warn(`[cot] orphan notice ${rec.cotId} not accepted (code=${noticeResponse?.code}); will retry`);
             } else {
-            // Persist notice delivery + updated clock/closed span before
-            // POST /complete so a failed completion retry does not replay a
-            // duplicate notice with regressed timestamps or stray REASONING_END.
+            // Persist notice delivery + closed span after explicit acceptance.
+            // The advanced clock was already checkpointed before the PUT.
             try {
               const tmp = `${p}.${process.pid}.tmp`;
               writeFileSync(tmp, JSON.stringify({
                 ...rec,
                 reasoningOpenId: null,
                 noticeSent: true,
-                ...(validMarkerTimestamp(orphanClock.lastEventTimestamp) !== undefined
-                  ? { lastEventTimestamp: orphanClock.lastEventTimestamp }
+                ...(advancedTimestamp !== undefined
+                  ? { lastEventTimestamp: advancedTimestamp }
                   : {}),
               }), { mode: 0o600 });
               renameSync(tmp, p);
@@ -1088,17 +1100,17 @@ async function apiAppend(
   state: CotState,
   events: CotEvent[],
   allowSettled = false,
-): Promise<boolean> {
-  if (events.length === 0) return true;
+): Promise<void> {
+  if (events.length === 0) return;
   events = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
   const c = getBotClient(ds.larkAppId);
   // PUT body caps events at 50 per call.
   for (let i = 0; i < events.length; i += 50) {
-    if (state.owns?.() === false || (!allowSettled && state.settled)) return false;
+    if (state.owns?.() === false || (!allowSettled && state.settled)) return;
     if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
       await assertCotWriteAllowed(ds, state, state.messageId);
     }
-    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return false;
+    if (state.pausedForRestore || state.owns?.() === false || (!allowSettled && state.settled)) return;
     const response = await c.request({
       method: 'PUT',
       url: '/open-apis/im/v1/message_cot',
@@ -1106,12 +1118,40 @@ async function apiAppend(
       timeout: COT_REQUEST_TIMEOUT_MS,
     } as any);
     assertCotResponse(ds.larkAppId, response, state);
-    // assertCotResponse tolerates non-zero business codes in legacy/non-recovery
-    // mode. A terminal notice must only be marked delivered when the endpoint
-    // actually accepted it; an already-terminal bubble needs no retry.
-    if (response?.code != null && response.code !== 0 && !cotAlreadyTerminal(response)) return false;
   }
-  return true;
+}
+
+/**
+ * Strict delivery for a terminal interrupted-notice bracket (always a handful
+ * of events, so a single PUT). Unlike {@link apiAppend}, which keeps the
+ * legacy best-effort chunk semantics for ordinary batches, this returns true
+ * only when the endpoint explicitly accepted the notice (`code === 0`) or the
+ * CoT is already terminal. A legacy-tolerated non-zero business code, an
+ * ownership/paused short-circuit, or a network failure resolves/rejects as not
+ * delivered so callers must not persist `noticeSent` or close the open span.
+ */
+async function deliverNoticeEvents(
+  ds: DaemonSession,
+  state: CotState,
+  events: CotEvent[],
+): Promise<boolean> {
+  if (events.length === 0) return true;
+  if (state.owns?.() === false || state.pausedForRestore) return false;
+  const prepared = prepareCotEvents(events, ds.larkAppId, ds.workingDir ?? ds.session.workingDir);
+  if (getBot(ds.larkAppId)?.config?.topicUnavailablePolicy === 'stop') {
+    await assertCotWriteAllowed(ds, state, state.messageId);
+  }
+  if (state.owns?.() === false || state.pausedForRestore) return false;
+  const c = getBotClient(ds.larkAppId);
+  const response = await c.request({
+    method: 'PUT',
+    url: '/open-apis/im/v1/message_cot',
+    data: { cot_id: state.cotId, message_id: state.messageId, events: prepared.slice(0, 50) },
+    timeout: COT_REQUEST_TIMEOUT_MS,
+  } as any);
+  if (cotAlreadyTerminal(response)) return true;
+  assertCotResponse(ds.larkAppId, response, state);
+  return response?.code === 0;
 }
 
 /** Explicit completion when the normal event stream cannot close the bubble. */
@@ -1394,7 +1434,23 @@ function buildToolCallResultContent(
   });
 }
 
-function resultLanguage(toolName: string | undefined, subject: string | undefined): string | undefined {
+/**
+ * Path value used for syntax-highlight language. For structured JSON args the
+ * source is known, so only path-like fields qualify — a `code`/`description`
+ * value ending in `agent.py` must not tag stdout as python. For empty or
+ * non-JSON args (legacy bare-string tools, or a transcript that supplied the
+ * untruncated subject separately) fall back to that full subject so a long
+ * path whose extension survives only in the full input is still highlighted.
+ */
+function languagePathForEntry(entry: { args: string; subject?: string }): string | undefined {
+  const trimmed = (entry.args ?? '').trim();
+  if (trimmed.startsWith('{')) {
+    return pathSubjectFromArgsString(trimmed) || undefined;
+  }
+  return entry.subject ? toolTitleSubject(entry).full : undefined;
+}
+
+function resultLanguage(toolName: string | undefined, pathSubject: string | undefined): string | undefined {
   if (!toolName) return undefined;
   const n = toolName.toLowerCase();
   // Codemode output is execution stdout/JSON, never shell or the file extension
@@ -1409,12 +1465,11 @@ function resultLanguage(toolName: string | undefined, subject: string | undefine
   // would label prose or match-lists as that language. Mirrors the same family
   // that toolMeta groups under the search icon.
   if (n.includes('fetch') || n.includes('search') || n.includes('grep') || n.includes('glob')) return undefined;
-  // File tools: the subject is the path, so the extension names the language.
-  // Inspect only the final path segment and require it to be a clean filename
-  // token: a code/description subject (e.g. a script comment ending in
-  // `agent.py`) must not mislabel stdout as that language.
-  const lastSegment = subject?.split(/[/\\]/).pop() ?? '';
-  const ext = /^[^/\s\\]*\.([A-Za-z0-9]+)$/.exec(lastSegment)?.[1]?.toLowerCase();
+  // File tools: the language is derived only from a path-like argument field
+  // (never from the generic title subject, which may be a `code`/comment text
+  // ending in e.g. `agent.py`). Paths may contain spaces (`my file.py`).
+  const lastSegment = pathSubject?.split(/[/\\]/).pop() ?? '';
+  const ext = /\.([A-Za-z0-9]+)$/.exec(lastSegment)?.[1]?.toLowerCase();
   return ext ? COT_EXT_LANGUAGES[ext] : undefined;
 }
 
@@ -1521,11 +1576,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     const meta = toolMeta(entry.name);
     const subject = toolTitleSubject(entry);
     // A tool_result entry carries only {id, result} — no tool name — so the
-    // language has to be resolved here, while the call's name and subject are
-    // in hand, and remembered for the matching result. Detection uses the
-    // UNTRUNCATED subject: a path longer than the title cap still ends in its
-    // extension, which the display string has already lost to the ellipsis.
-    const lang = resultLanguage(entry.name, subject.full);
+    // language has to be resolved here, while the call's name is in hand, and
+    // remembered for the matching result. Extension detection is source-aware:
+    // structured args only contribute path-like fields (never `code`/comment
+    // text); empty/non-JSON args (legacy bare strings or a transcript-provided
+    // full subject) keep the full-subject extension behaviour.
+    const lang = resultLanguage(entry.name, languagePathForEntry(entry));
     if (lang) {
       if (!state.resultLanguages) state.resultLanguages = new Map();
       state.resultLanguages.set(entry.id, lang);
@@ -1685,17 +1741,25 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
       if (state.finishStatus && !state.settled) {
         if (!checkpointCotTerminal(ds, state)) break;
         const terminalEvents: CotEvent[] = [];
-        const closesReasoningSpan = Boolean(state.workerDisconnected || state.reasoningOpenId);
         if (state.workerDisconnected) {
-          terminalEvents.push(
-            ...bracketedInterruptedNoticeEvents(
-              ds.larkAppId,
-              state.reasoningOpenId,
-              state.lastReasoningId,
-              'cot.worker_disconnected',
-              state,
-            ),
+          // Strict confirmation: only close the span / record noticeSent when
+          // the bracket is accepted. A legacy business reject resolves false
+          // (so the marker stays retryable); a transport/TopicSendError rejects
+          // and is handled by the pump outer catch exactly as before.
+          const noticeEvents = bracketedInterruptedNoticeEvents(
+            ds.larkAppId,
+            state.reasoningOpenId,
+            state.lastReasoningId,
+            'cot.worker_disconnected',
+            state,
           );
+          state.noticeSent = false;
+          recordCotOrphanMarker(ds, state); // persist the advanced clock pre-wire
+          const delivered = await deliverNoticeEvents(ds, state, noticeEvents);
+          if (delivered) {
+            state.reasoningOpenId = undefined;
+            state.noticeSent = true;
+          }
           recordCotOrphanMarker(ds, state);
         } else if (state.reasoningOpenId) {
           terminalEvents.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
@@ -1703,12 +1767,8 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         if (state.finishStatus === 'done') {
           terminalEvents.push(ev('RUN_FINISHED', { threadId: ds.session.sessionId, runId: state.turnId, status: 'done' }, state));
         }
-        await apiAppend(ds, state, terminalEvents);
-        if (closesReasoningSpan) state.reasoningOpenId = undefined;
-        if (state.workerDisconnected) {
-          state.noticeSent = true;
-          recordCotOrphanMarker(ds, state);
-        }
+        if (terminalEvents.length > 0) await apiAppend(ds, state, terminalEvents);
+        if (!state.workerDisconnected && state.reasoningOpenId) state.reasoningOpenId = undefined;
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
         if (state.finishStatus === 'interrupted') await apiComplete(ds, state, 'error');
@@ -1945,7 +2005,7 @@ export async function settleCotMessageForShutdown(ds: DaemonSession): Promise<vo
     state.noticeSent = false;
     recordCotOrphanMarker(ds, state);
     try {
-      const delivered = await apiAppend(ds, state, events, true);
+      const delivered = await deliverNoticeEvents(ds, state, events);
       if (delivered) {
         state.reasoningOpenId = undefined;
         state.noticeSent = true;

@@ -21,6 +21,13 @@ export const COT_SUBJECT_FIELDS = [
   'toolAction', 'toolSummary', 'description', 'prompt', 'code',
 ] as const;
 
+/** Fields whose value is a filesystem path. Syntax-highlight language is derived
+ *  only from these, never from `code`/`description`/`prompt` text that may end
+ *  in something like `agent.py` inside a comment. */
+export const COT_PATH_SUBJECT_FIELDS = [
+  'file_path', 'path', 'TargetFile', 'AbsolutePath',
+] as const;
+
 /** 标题里主题的显示上限：标题是气泡里单行不折行的文本，这是布局约束，不是数据约束。 */
 export const COT_TOOL_TITLE_SUBJECT_MAX_CHARS = 80;
 
@@ -81,6 +88,41 @@ export function subjectFromArgsString(args: string): string {
     if (m) return collapseSubject(m[1]);
   }
   return collapseSubject(raw);
+}
+
+/** 只取文件路径类字段的主题（供语法高亮判断扩展名）；`code`/描述等文本不参与。 */
+export function pathSubjectFromInputObject(input: unknown): string {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return '';
+  const o = input as Record<string, unknown>;
+  for (const key of COT_PATH_SUBJECT_FIELDS) {
+    const v = o[key];
+    if (typeof v === 'string' && v.trim().length > 0) return collapseSubject(v);
+  }
+  return '';
+}
+
+/** 从 args 字符串取文件路径：完整 JSON 走对象解析；被截断的 JSON 用路径字段正则
+ *  回捞（与 {@link recoverSubjectFromTruncatedJson} 同形，但只认路径字段）。 */
+export function pathSubjectFromArgsString(args: string): string {
+  const raw = args.trim();
+  if (!raw) return '';
+  if (raw.startsWith('{')) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+    if (parsed && typeof parsed === 'object') {
+      const path = pathSubjectFromInputObject(parsed);
+      if (path) return path;
+    }
+  }
+  for (const key of COT_PATH_SUBJECT_FIELDS) {
+    const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
+    if (!m) continue;
+    try {
+      const value = JSON.parse(`"${m[1]}"`);
+      if (typeof value === 'string' && value.trim().length > 0) return collapseSubject(value);
+    } catch { /* bad escape */ }
+  }
+  return '';
 }
 
 /** 从中途被切断的 JSON 里回捞第一个优先字段。只匹配完整的 `"key":"value"`，
