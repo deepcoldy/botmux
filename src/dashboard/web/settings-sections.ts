@@ -30,7 +30,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     section: 'settings.sectionExperimental',
     fields: [
       'settings.chatBotDiscovery',
-      'settings.herdrTraexPlugin',
       'settings.codexRpcInput',
       'settings.autoUpgradeCodexSessions',
       'settings.terminalEffortWriteback',
