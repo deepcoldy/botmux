@@ -290,6 +290,11 @@ function terminalFor(result: Extract<UserAuthorizationPollResult, { status: 'fai
 
 async function settle(record: CardRecord, terminal: Terminal, patch = true): Promise<void> {
   if (record.disposed || record.terminal) return;
+  // The patch await can outlive a restart/rebind that reuses this same record
+  // for a replacement state. Capture the generation so the stale settle neither
+  // persists its old terminal over the new grant nor removes the new watcher's
+  // active-membership in finally.
+  const settledAuthorization = record.authorization;
   record.terminal = terminal;
   record.error = undefined;
   stop(record);
@@ -302,6 +307,7 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
       try { await patchRecord(record); }
       catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
     }
+    if (record.disposed || record.authorization !== settledAuthorization) return;
     persistRecovery(record, terminal.kind === 'success' ? 'success' : 'active');
     const completedBinding = terminal.kind === 'success' ? recoveryBinding(record, 'success') : null;
     if (completedBinding?.continuationStatus === 'pending' && record.recoveryHandler?.completed && !record.disposed) {
@@ -310,7 +316,7 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
       void runRecoveryCompletion(completedBinding, record.recoveryHandler, record);
     }
   } finally {
-    activeRecords.delete(record);
+    if (record.authorization === settledAuthorization) activeRecords.delete(record);
   }
 }
 
@@ -514,7 +520,13 @@ function restartRecord(record: CardRecord): Promise<boolean> {
     // Active cards do not render restart. Keep a direct/forged action from
     // reopening a pending grant; only a terminal or callback error is retryable.
     if (!record.terminal && !record.error) throw new Error('authorization card is not retryable');
-    if (record.isCurrent?.() === false) throw new Error('authorization origin changed');
+    // Durable recovery cards carry a policy-based isCurrent that stays meaningful
+    // after the original grant TTL; re-check it before minting. Process-bound
+    // IPC cards bind isCurrent to the OLD requestId, which is deliberately false
+    // once that request expires: their restart callback mints a fresh grant under
+    // restartAuthorizationStillValid (live session/app/policy), so pre-blocking
+    // here would break expired-card retry for agent authorization.
+    if (record.recoveryId && record.isCurrent?.() === false) throw new Error('authorization origin changed');
     const replacement = await record.restart!(previous, record.delivery);
     if (record.disposed) throw new Error('authorization card disposed');
     if (!replacement.state) throw new Error('authorization request has no state');

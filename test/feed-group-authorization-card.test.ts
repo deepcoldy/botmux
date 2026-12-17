@@ -99,6 +99,7 @@ beforeEach(() => {
       larkAppId: APP,
       larkAppSecret: 'feed-secret',
       clientAssertion: ASSERTION,
+      allowedUsers: [OWNER],
       sessionGroup: { tag: { mode: 'feed-group', name: 'Active' } },
     },
     botName: 'Premium',
@@ -238,15 +239,39 @@ describe('feed-group interactive authorization card', () => {
     expect((await handleUserAuthorizationCardAction(tampered, APP)).toast.type).toBe('error');
     expect(state.generate).toHaveBeenCalledTimes(1);
 
-    state.owner = 'ou_new_owner';
+    // The authorizing person must stay in the resolved allowlist. Removing the
+    // owner (or replacing the allowlist with someone else) fail-closes the card.
+    state.botState.resolvedAllowedUsers = ['ou_replacement_owner'];
     expect((await handleUserAuthorizationCardAction(restartAction(cardId, oldState), APP)).toast.type).toBe('error');
     expect(state.generate).toHaveBeenCalledTimes(1);
-    state.owner = OWNER;
+    state.botState.resolvedAllowedUsers = [OWNER];
 
     const result = await handleUserAuthorizationCardAction(restartAction(cardId, oldState), APP);
     expect(JSON.stringify(result.card.data)).toContain(state.authorizations[1]!.state);
     expect(state.generate).toHaveBeenCalledTimes(2);
     expect(state.generate.mock.calls[1]).toEqual([APP, 'feed-secret', 'feishu', FEED_SCOPES, OWNER, undefined, ASSERTION]);
+  });
+
+  it('still issues and recovers per-sender cards for any allowed user, not only the first owner', async () => {
+    const userB = 'ou_second_allowed_user';
+    const chatB = 'oc_second_sender_chat';
+    state.botState.config.allowedUsers = [OWNER, userB];
+    state.botState.resolvedAllowedUsers = [OWNER, userB];
+
+    await tagSessionGroup(APP, chatB, userB);
+    const card = await flushNudge();
+    expect(state.generate).toHaveBeenCalledWith(
+      APP, 'feed-secret', 'feishu', FEED_SCOPES, userB, undefined, ASSERTION,
+    );
+    expect(vi.mocked(sendUserMessage).mock.calls.some(call => call[1] === userB && call[3] === 'interactive')).toBe(true);
+
+    const cardId = cardIdOf(card);
+    const oldState = state.authorizations[0]!.state!;
+    vi.mocked(state.authorizations[0]!.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    __testOnly_resetUserAuthorizationCards();
+    const result = await handleUserAuthorizationCardAction(restartAction(cardId, oldState, userB), APP);
+    expect(JSON.stringify(result.card.data)).toContain(state.authorizations[1]!.state);
+    expect(state.generate.mock.calls[1]?.[4]).toBe(userB);
   });
 
   it('drains every pending chat even when later nudges are throttled', async () => {

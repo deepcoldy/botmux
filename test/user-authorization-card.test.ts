@@ -330,6 +330,31 @@ describe('user authorization Card 2.0', () => {
     expect(recoveryRestart).toHaveBeenCalledOnce();
   });
 
+  it('keeps the replacement watcher alive when a stale terminal patch settles after rebind', async () => {
+    vi.useFakeTimers();
+    let resolvePatch!: () => void;
+    vi.mocked(updateMessage).mockImplementationOnce(() => new Promise<void>(resolve => { resolvePatch = resolve; }));
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });
+    const replacement = authorization(NEXT_STATE);
+    recoveryRestart.mockResolvedValue(replacement);
+    const { cardId } = await deliverRecoverable(original);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(original.poll).toHaveBeenCalled();
+
+    const result = await handleUserAuthorizationCardAction(recoveryAction(cardId, STATE), APP);
+    expect(JSON.stringify(result.card.data)).toContain(NEXT_STATE);
+    expect(replacement.poll).not.toHaveBeenCalled();
+
+    // The old terminal patch resolves only after the restart rebound the record.
+    resolvePatch();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replacement.poll).toHaveBeenCalled();
+    expect(readUserAuthorizationCardRecovery(cardId)?.state).toBe(NEXT_STATE);
+  });
+
   it('fail-closes recovered restarts for another person, bot, message, stale state, or injected scope', async () => {
     const original = authorization();
     vi.mocked(original.poll).mockResolvedValue({ status: 'failed', error: 'expired_token' });

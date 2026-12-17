@@ -35,7 +35,8 @@
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { getBot, getBotClient, getOwnerOpenId, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
+import { getBot, getBotClient, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
+import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import { config } from '../config.js';
 import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, trackAuthorizationCodeRequest, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -56,6 +57,7 @@ import {
   registerPendingFeedGroupContinuation,
   type FeedGroupAuthorizationContinuation,
 } from './feed-group-pending.js';
+import { feedItemAlreadyAbsent } from './feed-group-idempotency.js';
 
 /** 连 bot 显示名都拿不到时的最后兜底（多 bot 下毫无区分度，仅作保底）。 */
 const DEFAULT_TAG_NAME = 'Botmux群会话';
@@ -193,6 +195,19 @@ function nudgeThrottled(appId: string): boolean {
   cache.lastAuthNudgeAt = now;
   saveCache(appId, cache);
   return false;
+}
+
+/** Peek the throttle window without consuming it; paired with {@link markNudgeThrottled}. */
+function peekNudgeThrottled(appId: string): boolean {
+  const cache = loadCache(appId);
+  return !!cache.lastAuthNudgeAt && Date.now() - cache.lastAuthNudgeAt < NUDGE_INTERVAL_MS;
+}
+
+/** Consume one nudge window only once a grant/card issuance actually succeeded. */
+function markNudgeThrottled(appId: string): void {
+  const cache = loadCache(appId);
+  cache.lastAuthNudgeAt = Date.now();
+  saveCache(appId, cache);
 }
 
 // ─── 自愈：分组 / 标签「已不存在」的判定与缓存丢弃（两种模式共用） ──────────────
@@ -485,11 +500,18 @@ async function callFeedGroupApi(
 
 const FEED_GROUP_CARD_RECOVERY_KIND = 'feed-group-v1';
 
-/** Recovery must still name the live owner and an enabled feed-group mode. */
+/** Recovery must still name a person allowed to use this bot and an enabled feed-group mode. */
 function feedGroupAuthorizationStillCurrent(larkAppId: string, ownerOpenId: string): boolean {
   try {
-    const cfg = getBot(larkAppId).config;
-    return getOwnerOpenId(larkAppId) === ownerOpenId && resolveTagMode(cfg.sessionGroup?.tag) === 'feed-group';
+    const state = getBot(larkAppId);
+    const cfg = state.config;
+    if (resolveTagMode(cfg.sessionGroup?.tag) !== 'feed-group') return false;
+    // Feed groups are the authorizing person's own inbox sidebar: every admitted
+    // sender is tagged under their own token. In a restricted bot that person must
+    // remain in the resolved allowlist (removed users fail closed). An open bot
+    // with no allowlist boundary keeps admitting the sender, matching birth flow.
+    if (!botHasConfiguredAllowlist(state)) return true;
+    return state.resolvedAllowedUsers.includes(ownerOpenId);
   } catch { return false; }
 }
 
@@ -574,11 +596,14 @@ async function maybeNudgeOwnerForAuth(
     logger.warn(`[session-tag] pending continuation persist failed: ${err}`);
     return;
   }
-  if (nudgeThrottled(larkAppId)) return;
+  if (peekNudgeThrottled(larkAppId)) return;
   try {
     const cfg = getBot(larkAppId).config;
     const loc = localeForBot(larkAppId);
+    // Issuance re-validates live owner/policy and can throw for a removed user;
+    // do not consume the app-level throttle on a nudge that never goes out.
     const authorization = issueFeedGroupAuthorization(larkAppId, ownerOpenId);
+    markNudgeThrottled(larkAppId);
     const result = await deliverUserAuthorizationCard({
       appId: cfg.larkAppId,
       botName: effectiveBotDisplayName(getBot(larkAppId)),
@@ -1007,8 +1032,11 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     if (sourceId && sourceId !== targetId) {
       const removed = await callFeedGroupApi(host, token, 'POST',
         `/open-apis/im/v1/groups/${encodeURIComponent(sourceId)}/batch_remove_item`, items, signal);
-      if ((!removed.ok && !isFeedGroupGone(removed))
-        || (Array.isArray(removed.data?.failed_items) && removed.data.failed_items.length > 0)) {
+      // A retry after the remove already succeeded reports the exact chat as
+      // absent (230005); treat that as done so the durable continuation drains.
+      const alreadyAbsent = feedItemAlreadyAbsent(removed.data, chatId);
+      if ((!removed.ok && !isFeedGroupGone(removed) && !alreadyAbsent)
+        || (Array.isArray(removed.data?.failed_items) && removed.data.failed_items.length > 0 && !alreadyAbsent)) {
         logger.warn(`[session-tag] active group removal failed: code=${removed.code}`);
         return { status: 'failed' };
       }
