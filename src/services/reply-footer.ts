@@ -9,6 +9,7 @@ export const REPLY_FOOTER_DEFAULTS = {
   replyFooterRecipients: true,
   replyFooterSession: false,
   replyFooterVoice: true,
+  replyFooterCompact: false,
 } as const;
 export type ReplyFooterKey = keyof typeof REPLY_FOOTER_DEFAULTS;
 export const REPLY_FOOTER_KEYS = Object.keys(REPLY_FOOTER_DEFAULTS) as readonly ReplyFooterKey[];
@@ -33,6 +34,7 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
   const enabled = preferences.replyFooterEnabled !== false;
   return {
     enabled,
+    compact: preferences.replyFooterCompact === true,
     brand: enabled && preferences.replyFooterBrand !== false,
     console: enabled && preferences.replyFooterConsole !== false,
     model: enabled && preferences.replyFooterModel !== false,

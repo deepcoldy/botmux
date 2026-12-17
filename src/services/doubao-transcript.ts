@@ -489,9 +489,14 @@ export function doubaoExportFrontier(path: string, turn: CodexPendingTurn,
     hash: createHash('sha256').update(turn.userText!).digest('hex'),
     timestampMs: turn.transcriptStartTimeMs!,
   } : undefined);
-  const inputHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
+  const markHash = turn.wholeInputHash ?? (localInput ? wholeInputHash(turn.userText!) : undefined);
   const sessionId = /[/\\]\.sessions[/\\](\d{10,24})[/\\]agents[/\\]/.exec(path)?.[1];
-  if (!sessionId || !proof || !inputHash) return;
+  if (!sessionId || !proof || !markHash) return;
+  // A deferred catalog can change what the worker writes after the logical
+  // prompt is marked. When available, require the entire submitted input so
+  // a stale copy of the unwrapped prompt cannot claim this reply.
+  const inputHash = !turn.isLocal && turn.submittedInputText
+    ? wholeInputHash(turn.submittedInputText) : markHash;
   const assignment = join(dirname(path), ASSIGNMENT_FILE);
   let fd: number | undefined;
   try {

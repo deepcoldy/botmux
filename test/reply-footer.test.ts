@@ -4,7 +4,8 @@ import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-n
 import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signature.js';
 import { measureReplyTiming, replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
-import { REPLY_FOOTER_KEYS } from '../src/services/reply-footer.js';
+import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -277,5 +278,31 @@ describe('reply footer console entry', () => {
   ])('rejects credentials and markup in console entries: %s', consoleUrl => {
     expect(normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: {}, consoleUrl })?.consoleUrl).toBeUndefined();
     expect(buildReplyCardFooter({ presentation: { footerPreferences: {}, consoleUrl } })?.content).not.toContain(consoleUrl);
+  });
+});
+
+describe('compact reply layout', () => {
+  const presentation = { footerPreferences: normalizeReplyFooter({ replyFooterCompact: true }), consoleUrl: 'https://example.org/' };
+  const compact = { ...opts, presentation, brand: '✨ Powered by [Demo](https://example.org/demo)', executionDurationMs: 516300 };
+  it('preserves both destinations, time and mention without redundant labels', () => {
+    const line = buildReplyCardFooter({ ...compact, waitingDurationMs: 5000 })!.content;
+    expect(line).toContain('✨ [Demo](https://example.org/demo)');
+    expect(line).toContain('](https://example.org/)');
+    expect(line).toContain('⏱ 8m36s · <at id=ou_test></at>');
+    expect(line).not.toContain('5s');
+    expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content)
+      .toContain('5s · ⏱ 1m');
+  });
+  it('omits only normal completion and allows an authorization wait to be resolved', () => {
+    const card = buildCanonicalFinalReplyCard({ ...compact, markdown: 'Answer' });
+    const patch = { compact: true };
+    expect(buildTurnTerminalFooterPatch(card, 'completed', 'en', patch)?.alreadyApplied).toBe(true);
+    const wait = buildTurnTerminalFooterPatch(card, 'awaiting_authorization', 'en', patch)!;
+    expect(wait.alreadyApplied).toBe(false);
+    const waiting = JSON.parse(card);
+    waiting.body.elements.at(-1).content = wait.content;
+    const done = buildTurnTerminalFooterPatch(JSON.stringify(waiting), 'completed', 'en', patch)!;
+    expect(done.alreadyApplied).toBe(false);
+    expect(done.content).not.toContain(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, 'en'));
   });
 });

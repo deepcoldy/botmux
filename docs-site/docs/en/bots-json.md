@@ -86,6 +86,7 @@ Two bots, one on Claude Code and one on Codex:
 | Remind the owner when a session keeps waiting on a person | `sessionOwnerReminder` (see [Waiting and no-progress reminders](#reminders)) |
 | Use international Lark | `brand: "lark"` |
 | Route only this Bot through a custom OpenAPI gateway | `openApiBaseUrl` |
+| Temporarily disable a Bot while preserving its array slot | `disabled: true` (see [Disabling one Bot](#disabling-one-bot)) |
 
 ## Required
 
@@ -97,6 +98,14 @@ Two bots, one on Claude Code and one on Codex:
 The optional `brand` says which platform the app belongs to: `feishu` (default, Feishu in China) or `lark` (international Lark). API hosts and authorization links follow it. `botmux setup` detects it and writes it for you. A bot is bound to one tenant; to switch platforms, set up another bot.
 
 The optional `openApiBaseUrl` overrides OpenAPI and WS handshake origins for this Bot only, for example `"openApiBaseUrl": "https://open-api.example.com"`. It takes precedence over brand environment variables, user global settings, and platform defaults without affecting other Bots or the official console host. Use `/botconfig set openApiBaseUrl https://open-api.example.com` to set it and `/botconfig unset openApiBaseUrl` to clear it. Saving hot-switches Client/WSClient immediately without restarting or interrupting sessions; manual `bots.json` edits are picked up by the daemon's 30-second reconciliation. See [Global settings](/en/global-settings#custom-openapi-base-urls) for full precedence and URL validation.
+
+## Disabling one Bot
+
+Add `"disabled": true` to the entry and run `botmux restart`. The supervisor's start, restart and watchdog paths will not launch that Bot, and `botmux start-bot` cannot override the flag. Remove the field or set it to `false`, then restart to enable it again.
+
+Disabling affects process launch only: the entry and its credentials stay in place. It keeps its original array index, so later Bots keep the same `BOTMUX_BOT_INDEX`, default process name (`botmux-<index>`) and log filenames. A disabled row with stale credentials or a removed CLI also does not block startup preflight for the other Bots.
+
+This is different from `apiOnly`: `apiOnly: true` still starts a core-only daemon and serves its HTTP control API, but does not connect to Feishu; `disabled: true` starts no Bot daemon at all.
 
 ## CLI and model
 
@@ -623,6 +632,7 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterSession` | off | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
+| `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
 - Turning the master switch off doesn't clear the individual settings; turning it back on restores them. If every part is off or empty, the footer and divider are left out entirely.
