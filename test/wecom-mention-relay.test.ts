@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { wecomPeerAccepts } from '../src/im/wecom/config/peer-trust.js';
 import { wecomConfigId } from '../src/im/wecom/config/discovery.js';
-import { wecomBotRoot } from '../src/im/wecom/config/runtime.js';
+import { wecomBotRoot, wecomMentionGroupKey, WECOM_RUNTIME_EVIDENCE_MS } from '../src/im/wecom/config/runtime.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
 import {
@@ -128,6 +128,7 @@ interface Connection {
   /** Settings this bot's gateway runs with on top of its configuration file. */
   override(extra: Partial<WecomBridgePolicy>): void;
   online(phase?: string): string;
+  groups(): Record<string, number> | undefined;
 }
 
 function host() {
@@ -152,14 +153,17 @@ function host() {
       name,
       file,
       write,
+      groups: () => undefined,
       override: next => { extra = next; },
-      online: (phase = 'running') => {
+      online(phase = 'running') {
         const dir = wecomBotRoot(`${key}-bot`, root);
         mkdirSync(dir, { recursive: true });
         const record = join(dir, 'runtime.json');
         writeFileSync(record, JSON.stringify({
           version: 1, configId: id, pid: process.pid, processStart: 'fixture', instanceId: 'fixture',
           control: { port: port + 100, instanceId: 'fixture' }, connection: 'connected', phase, updatedAt: Date.now(),
+          mentionGroups: Object.fromEntries(Object.entries(this.groups() ?? {})
+            .map(([group, at]) => [wecomMentionGroupKey(id, group), at])),
         }));
         return record;
       },
@@ -242,6 +246,7 @@ function network(count = 2) {
     const bridge = new WecomBridge({
       botId: `${connection.name.split(' ')[0]}-bot`, connectionId: connection.id, allowedUsers: ['alice', 'bob'],
       policy: connection.policy, peerRoot: h.root,
+      onGroupInput: () => { connection.online(); },
       stateFile: join(h.root, `${connection.name.split(' ')[0]}-state.json`),
       transport: {
         reply: async (_message, text) => { events.push({ bot: key, kind: 'reply', text }); },
@@ -259,6 +264,7 @@ function network(count = 2) {
         return custom ? custom(body) : bridges.get(target.name)!.receivePeer(body);
       },
     });
+    connection.groups = () => bridge.state.native?.seenGroups;
     bridges.set(key, bridge);
     return bridge;
   };
@@ -284,12 +290,15 @@ const sends = (events: Event[], bot: string) => events.filter((e): e is Extract<
 
 describe('a group reply that mentions a trusted peer', () => {
   it('names the peers a group turn may mention in its instruction, and none in a private chat', async () => {
-    const n = network();
+    const n = network(3);
+    await n.greet(1);
+    await n.greet(2, 'elsewhere');
     await n.bot(0).receive(groupMessage('g1'));
     await n.bot(0).receive({ ...groupMessage('p1', 'hi', 'bob', 'bob'), chatType: 'single' });
     await n.tickAll();
     const [group, single] = n.core(0).requests;
     expect(group.instruction).toContain(wecomMentionPeersLine(['target bot']));
+    expect(group.instruction).not.toContain(n.connections[2].name);
     expect(single.instruction).not.toContain(wecomMentionPeersLine(['target bot']));
   });
 
@@ -384,6 +393,192 @@ describe('a group reply that mentions a trusted peer', () => {
     expect(final?.text.startsWith(`${wecomMentionReplyPrefix('source bot')}\n`)).toBe(true);
   });
 
+  async function mergedFallback(content: string) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    n.connections[0].write({ botToBotMention: true }, ['alice', 'bob', 'carol']);
+    n.connections[0].override({
+      sessionMode: { p2pMode: 'chat', regularGroupReplyMode: 'chat', regularGroupMentionMode: 'never' },
+    });
+    for (const user of ['alice', 'bob', 'carol']) {
+      await n.bot(0).receive(groupMessage(user, 'question', user));
+      await n.bot(0).tick();
+    }
+    // Carol's last input hosted the others in this shared group session.
+    const host = n.tasks(0).at(-1)!;
+    n.connections[0].write({ botToBotMention: true }, ['alice', 'bob']);
+    n.core(0).core.result.mockImplementation(async () => ({
+      ok: true, state: 'completed', output: { content }, absorbedIntoTurnId: host.triggerId,
+    }));
+    return n;
+  }
+
+  it('posts and hands over a merged fallback only once after the host loses access', async () => {
+    const n = await mergedFallback('@target bot 合并评审');
+    // The members are polled before the host. No one can take over until
+    // revocation is durable, since access can be restored before a restart.
+    await n.tickAll();
+    expect(n.tasks(0).at(-1)?.revoked).toBe(true);
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    await n.tickAll();
+    const answers = n.events.filter(e => e.bot === 'source bot' && e.kind !== 'peer' && e.text.includes('合并评审'));
+    expect(answers).toHaveLength(1);
+    expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('does not replay planned mentions after a sibling posts and the source restarts', async () => {
+    const n = await mergedFallback('@target bot 合并评审');
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValueOnce(new Error('callback expired'));
+    vi.spyOn(transport, 'send').mockRejectedValueOnce(new Error('not sent'));
+    n.core(1).answer(''); // The peer is free again, so a duplicate would actually run.
+    await n.tickAll();
+    expect(n.tasks(1)).toHaveLength(1);
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.restart(0);
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1)).toHaveLength(1);
+    expect(n.tasks(0).flatMap(task => task.mentions ?? []).map(intent => intent.status)).toEqual(['accepted']);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('identifies one merged answer across a restart and changed address redaction', async () => {
+    const n = await mergedFallback('@target bot /workspace/private-file');
+    n.connections[0].override({ hideLocalAddresses: true, workingDirectory: '/workspace' });
+    const unavailable = new Error('first poll unavailable');
+    n.core(0).core.result.mockRejectedValueOnce(unavailable);
+    await n.tickAll();
+    n.core(0).core.result.mockRejectedValueOnce(unavailable);
+    n.core(1).answer('');
+    await n.tickAll();
+    expect(mentionCalls(n.events)[0].body.mention?.text).not.toContain('/workspace/');
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.connections[0].override({ hideLocalAddresses: false });
+    n.restart(0);
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.events.filter(e => e.bot === 'source bot' && e.kind !== 'peer' && e.text.includes('private-file'))).toHaveLength(1);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('applies the current address policy to a saved fallback before handing it over', async () => {
+    const address = 'http://localhost:3000/ops';
+    const n = await mergedFallback(`@target bot 请看 ${address}`);
+    n.connections[0].override({ hideLocalAddresses: false });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    vi.spyOn(transport, 'send').mockRejectedValue(new Error('not sent'));
+    await n.tickAll();
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    expect(n.tasks(0)[0].result).toContain(address);
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.connections[0].override({ hideLocalAddresses: true });
+    n.restart(0);
+    await n.tickAll(2);
+    const calls = mentionCalls(n.events);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.mention!.text).not.toContain(address);
+    expect(n.tasks(1)).toHaveLength(1);
+  });
+
+  it('does not hand over the rest of a fallback dropped after a privacy change', async () => {
+    const n = await mergedFallback('a'.repeat(5000) + '\n@target bot 请看 http://localhost:3000/ops');
+    n.connections[0].override({ hideLocalAddresses: false });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    const send = transport.send;
+    transport.send = async (to, text) => {
+      await send(to, text);
+      n.connections[0].override({ hideLocalAddresses: true });
+    };
+    await n.tickAll(4);
+    expect(sends(n.events, 'source bot')).toHaveLength(1);
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it.each([
+    'retry', 'revoke before restart', 'revoke during send', 'change privacy', 'redact sent prefix', 'redact on retry',
+  ])('resumes a multipart merged fallback once on %s', async mode => {
+    const address = 'http://localhost:3000/ops';
+    const redact = mode === 'redact sent prefix' || mode === 'redact on retry';
+    const prefix = redact ? `首段 ${address}` : '首段';
+    const n = await mergedFallback(`@target bot ${prefix}\n` + 'a'.repeat(5000) + '尾段');
+    n.connections[0].override({ replyFooterEnabled: true, replyFooterRecipients: true });
+    await n.tickAll();
+    const transport = n.bot(0).options.transport;
+    vi.spyOn(transport, 'reply').mockRejectedValue(new Error('callback expired'));
+    const send = transport.send;
+    const revokeFirst = () => n.connections[0].write({ botToBotMention: true }, ['bob']);
+    let attempts = 0;
+    transport.send = async (to, text) => {
+      if (++attempts === 2 && mode !== 'revoke during send') throw new Error('second part not sent');
+      await send(to, text);
+      if (mode === 'revoke during send') revokeFirst();
+    };
+    await n.tickAll();
+    if (mode !== 'revoke during send') {
+      expect(sends(n.events, 'source bot')).toHaveLength(1);
+      expect(mentionCalls(n.events)).toHaveLength(0);
+    }
+    if (mode !== 'retry' && mode !== 'revoke during send' && mode !== 'redact on retry') revokeFirst();
+    if (mode === 'change privacy' || redact) {
+      n.connections[0].override({ hideLocalAddresses: true, replyFooterEnabled: true, replyFooterRecipients: true });
+    }
+    n.bot(0).halt();
+    vi.advanceTimersByTime(2000);
+    n.restart(0);
+    await n.tickAll(2);
+    const parts = n.events.flatMap(e => e.bot === 'source bot' && e.kind !== 'peer' ? [e.text] : []);
+    const endings = parts.filter(part => part.includes('尾段'));
+    expect(endings).toHaveLength(1);
+    if (redact) {
+      // The new first part differs, so resuming at part two would skip text.
+      const resumed = parts.slice(parts.findIndex(part => part.includes('首段')) + 1).join('');
+      expect(resumed).toContain('首段');
+      expect(resumed).not.toContain(address);
+      expect(resumed.match(/a/g)?.length).toBeGreaterThanOrEqual(5000);
+    } else {
+      expect(parts.filter(part => part.includes('首段'))).toHaveLength(1);
+    }
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1)).toHaveLength(1);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+  });
+
+  it('hands over a final posted by a folded input once and frees the conversation for another bot', async () => {
+    const n = network();
+    await n.greet(1);
+    await n.bot(0).receive(groupMessage('first'));
+    await n.tickAll();
+    n.core(0).modelSend('final', '@target bot 请看');
+    await n.tickAll();
+    await n.bot(0).receive(groupMessage('second'));
+    await n.tickAll();
+    const [first, second] = n.tasks(0);
+    expect(first.sessionId).toBe(second.sessionId);
+    n.core(0).core.result.mockImplementation(async (_sid, id) => ({
+      ok: true, state: 'completed', output: { content: '' },
+      ...(id === first.triggerId ? { absorbedIntoTurnId: second.triggerId } : {}),
+    }));
+    await n.tickAll(3);
+    expect(n.tasks(0).every(task => task.delivered)).toBe(true);
+    expect(sends(n.events, 'source bot').filter(e => e.text.includes('@target bot'))).toHaveLength(1);
+    expect(mentionCalls(n.events).map(c => c.to)).toEqual(['target bot']);
+    n.core(1).answer('看过了');
+    await n.tickAll(3);
+    expect(n.tasks(1).find(t => t.relay).mentions[0]).toMatchObject({ kind: 'reply', status: 'accepted' });
+  });
+
   // Mutation: returning the answer to a reply as well (dropping the kind check in planMentions) turns this red.
   it('returns the peer\'s answer to the bot that mentioned it, once; the asker\'s answer goes on only if it mentions again', async () => {
     const n = network();
@@ -439,6 +634,7 @@ describe('a group reply that mentions a trusted peer', () => {
     n.core(0).answer('收到第一份意见');
     await n.tickAll(2);
     vi.setSystemTime(Date.now() + WECOM_MENTION_BUSY_RETRY_DELAYS_MS[0]);
+    n.connections[0].online();
     await n.tickAll(2);
     expect(n.tasks(0).filter(t => t.relay?.kind === 'reply')).toHaveLength(2);
     const told = [...sends(n.events, 'target bot'), ...sends(n.events, 'third bot')].map(e => e.text);
@@ -471,15 +667,89 @@ describe('a group reply that mentions a trusted peer', () => {
     expect(n.tasks(2).filter(t => t.relay)).toHaveLength(1);
   });
 
-  // Mutation: dropping the seenGroups check in acceptMention turns this red.
-  it('is refused by a peer nobody has written to in the group, and the group is told', async () => {
+  it('never offers or sends the answer to a peer seen only in a different group, even for an explicit mention', async () => {
     const n = network();
     await n.greet(1, 'another-room');
     n.core(0).answer('@target bot 请看');
     await n.bot(0).receive(groupMessage('m1'));
     await n.tickAll(2);
+    expect(n.core(0).requests[0].instruction).not.toContain(n.connections[1].name);
+    expect(n.core(0).requests[0].instruction).toContain(wecomMentionPeersLine([]));
+    expect(mentionCalls(n.events)).toEqual([]);
     expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
     expect(sends(n.events, 'source bot')).toContainEqual({ bot: 'source bot', kind: 'send', to: 'room', text: wecomMentionNotice('not_in_group', ['target bot']) });
+  });
+
+  it('rechecks group evidence at delivery and receiver admission before periodic pruning', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.bot(0).tick();
+    expect(n.core(0).requests[0].instruction).toContain(n.connections[1].name);
+    vi.setSystemTime(Date.now() + WECOM_TASK_RETENTION_MS);
+    n.connections[1].online();
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).tick();
+    expect(mentionCalls(n.events)).toEqual([]);
+    expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'rejected', reason: 'not_in_group' });
+    // An old sending gateway may still issue the request directly.
+    const direct = {
+      ...n.bot(0).peerBody(n.connections[1].id, groupMessage('m1'), 'mention', 'legacy'),
+      mention: { text: '请看', chainId: 'chain', budget: 1 },
+    };
+    expect(await n.bot(1).receivePeer(direct)).toMatchObject({ ok: false, reason: 'not_in_group' });
+    expect(n.tasks(1)).toEqual([]);
+    await n.greet(1);
+    expect(await n.bot(1).receivePeer(direct)).toMatchObject({ ok: true, accepted: true });
+  });
+
+  it.each(['old', 'stale', 'poisoned'])('waits without sending content for a %s gateway record', async failure => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    const record = n.connections[1].online();
+    const runtime = JSON.parse(readFileSync(record, 'utf8'));
+    if (failure === 'old') delete runtime.mentionGroups;
+    if (failure === 'stale') runtime.updatedAt -= WECOM_RUNTIME_EVIDENCE_MS;
+    if (failure === 'poisoned') runtime.stateWriteFailure = { at: Date.now(), directory: n.h.root };
+    writeFileSync(record, JSON.stringify(runtime));
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    await n.tickAll(2);
+    expect(n.core(0).requests[0].instruction).not.toContain(n.connections[1].name);
+    expect(mentionCalls(n.events)).toEqual([]);
+    expect(n.tasks(0)[0].mentions[0].uncertain).not.toBe(true);
+    vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0]);
+    n.connections[1].online();
+    await n.tickAll(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
+  });
+
+  it('keeps a lost acceptance uncertain when group evidence expires during a source restart', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const n = network();
+    await n.greet(1);
+    vi.setSystemTime(Date.now() + WECOM_TASK_RETENTION_MS - 1);
+    n.connections[1].online();
+    const lost = gate();
+    n.channel.set('target bot', async body => {
+      const response = await n.bot(1).receivePeer(body);
+      if (body.operation === 'mention') await lost.wait();
+      return response;
+    });
+    n.core(0).answer('@target bot 请看');
+    await n.bot(0).receive(groupMessage('m1'));
+    const source = n.bot(0);
+    void source.tick();
+    await lost.waiting;
+    source.halt();
+    vi.setSystemTime(Date.now() + 2);
+    await n.restart(0).tick();
+    expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'failed', reason: 'uncertain' });
+    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
   });
 
   it('is refused while the person\'s conversation with the peer is busy, without queueing', async () => {
@@ -560,6 +830,7 @@ describe('a group reply that mentions a trusted peer', () => {
 
   it('gives up on a peer that never answers after the last wait, and says it is unavailable', async () => {
     const n = network();
+    await n.greet(1);
     n.channel.set('target bot', async () => { throw new Error('wecom_peer_offline'); });
     vi.useFakeTimers({ toFake: ['Date'] });
     n.core(0).answer('@target bot 请看');
@@ -567,6 +838,7 @@ describe('a group reply that mentions a trusted peer', () => {
     await n.tickAll(2);
     for (const delay of WECOM_MENTION_RETRY_DELAYS_MS) {
       vi.setSystemTime(Date.now() + delay);
+      n.connections[1].online();
       await n.tickAll(1);
     }
     expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
@@ -769,9 +1041,14 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(open.map(t => t.message.messageId === 'h1' ? 'h1' : t.relay?.sourceName)).toEqual(['source bot', 'h1']);
     await n.bot(1).tick();
     await n.bot(1).tick();
+    expect(n.core(1).requests).toHaveLength(1);
+    n.core(1).answer('已评审');
+    await n.bot(1).tick();
     const [handOver, person] = n.tasks(1);
+    expect(handOver.mentions[0]).toMatchObject({ kind: 'reply', status: 'accepted' });
     expect(handOver.sessionId).toBeDefined();
     expect(person.request.target.sessionId).toBe(handOver.sessionId);
+    expect(person.sessionId).toBe(handOver.sessionId);
   });
 
   // K3 高危回归绊线：选仓等待期间真人 /stop 必须取消尚在 lane 外受理的转交，
@@ -1156,12 +1433,12 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     await n.tickAll(2);
     // The turn was not offered the peer that is not running; its reply is still read for it.
     expect(n.core(0).requests[0].instruction).not.toContain(wecomMentionPeersLine(['target bot']));
-    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(mentionCalls(n.events)).toHaveLength(0);
     expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
     n.connections[1].online();
     vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS[0]);
     await n.tickAll(2);
-    expect(mentionCalls(n.events)).toHaveLength(2);
+    expect(mentionCalls(n.events)).toHaveLength(1);
     expect(n.tasks(1).filter(t => t.relay)).toHaveLength(1);
     expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'accepted' });
     expect(sends(n.events, 'source bot')).toEqual([]);
@@ -1238,6 +1515,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     await n.bot(0).tick();
     for (const delay of WECOM_MENTION_RETRY_DELAYS_MS) {
       vi.setSystemTime(Date.now() + delay);
+      n.connections[1].online();
       await n.bot(0).tick();
     }
     expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
@@ -1269,6 +1547,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     expect(calls).toBe(2);
     for (const delay of [WECOM_MENTION_BUSY_RETRY_DELAYS_MS[0], ...WECOM_MENTION_RETRY_DELAYS_MS]) {
       vi.setSystemTime(Date.now() + delay);
+      n.connections[0].online();
       await n.bot(1).tick();
     }
     expect(calls).toBe(2 + WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
@@ -1316,12 +1595,13 @@ describe('a hand-over when the peer, the trust or the conversation changes under
       vi.setSystemTime(Date.now() + delay);
       await n.bot(0).tick();
     }
-    expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length);
+    expect(mentionCalls(n.events)).toHaveLength(0);
+    expect(n.tasks(0)[0].mentions[0].attempts).toBe(WECOM_MENTION_RETRY_DELAYS_MS.length);
     // The peer is back; the source goes down while its last request is out.
-    n.connections[1].online();
     const out = gate();
     n.channel.set('target bot', async () => out.wait().then(() => ({})));
     vi.setSystemTime(Date.now() + WECOM_MENTION_RETRY_DELAYS_MS.at(-1)!);
+    n.connections[1].online();
     void n.bot(0).tick();
     await out.waiting;
     n.bot(0).halt();
@@ -1330,7 +1610,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     vi.setSystemTime(Date.now() + 60_000);
     await restarted.tick();
     await restarted.tick();
-    expect(mentionCalls(n.events)).toHaveLength(WECOM_MENTION_RETRY_DELAYS_MS.length + 1);
+    expect(mentionCalls(n.events)).toHaveLength(1);
     expect(n.tasks(0)[0].mentions[0]).toMatchObject({ status: 'failed', reason: 'uncertain' });
     expect(sends(n.events, 'source bot').map(e => e.text)).toEqual([wecomMentionNotice('uncertain', ['target bot'])]);
   });
@@ -1345,7 +1625,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     await n.bot(0).receive(groupMessage('m1'));
     await n.bot(0).tick();
     await n.bot(0).tick();
-    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(mentionCalls(n.events)).toHaveLength(0);
     // The source is down past the deadline; meanwhile the peer is back.
     n.bot(0).halt();
     n.connections[1].online();
@@ -1353,7 +1633,7 @@ describe('a hand-over when the peer, the trust or the conversation changes under
     const restarted = n.restart(0);
     await restarted.tick();
     await restarted.tick();
-    expect(mentionCalls(n.events)).toHaveLength(1);
+    expect(mentionCalls(n.events)).toHaveLength(0);
     expect(n.tasks(1).filter(t => t.relay)).toEqual([]);
     expect(sends(n.events, 'source bot').map(e => e.text)).toEqual([wecomMentionNotice('expired', ['target bot'])]);
   });

@@ -143,18 +143,48 @@ function hostPostedMergedAnswer(host: Task | undefined): boolean {
 
 /**
  * Whether the host is terminal in a way that guarantees it will never post the
- * merged answer: record gone, revoked (permission removed mid-turn), access
- * lost, settled failed/interrupted (only status copy), or completed but silent
- * (posted nothing). A still-running host, or a completed non-silent host that
- * has not yet run delivery, returns false so the member waits for the next tick.
+ * merged answer. Wait for the host's own tick to commit revocation: a temporary
+ * permission change can be reversed before the host gets its turn.
  */
-function absorbedHostCannotAnswer(bridge: WecomBridge, host: Task | undefined): boolean {
+function absorbedHostCannotAnswer(host: Task | undefined): boolean {
   if (!host) return true;
   if (host.revoked) return true;
-  if (!bridge.taskAllowed(host)) return true;
   if (host.turnTerminalState === 'failed' || host.turnTerminalState === 'interrupted') return true;
   if (host.turnTerminalState === 'completed' && host.silent) return true;
   return false;
+}
+
+/** Closing a task makes it eligible for relayDelivered. Preserve only
+ * hand-overs already attempted when this task did not post the answer. */
+function discardUnsentMentions(task: Task): void {
+  if (task.mentions) {
+    task.mentions = task.mentions.filter(intent =>
+      intent.status === 'accepted' || intent.attempts > 0 || intent.deadline !== undefined);
+  }
+}
+
+/** Every already-sent chunk (the first `count`) must still equal the new
+ * rendering in order. One diverged chunk invalidates the resume point even if
+ * a later chunk happens to match; resuming past it would skip a re-send. */
+export function sentPrefixMatches(sent: readonly string[], current: readonly string[], count: number): boolean {
+  if (count <= 0) return false;
+  return sent.length >= count && sent.slice(0, count).every((part, index) => part === current[index]);
+}
+
+/** Compare the body parts already sent, excluding their per-requester heads.
+ * The cached rendering precedes redaction, so use the sender's privacy setting
+ * for its copy. The unsent tail may have a different recipient footer. */
+function sameSentPrefix(bridge: WecomBridge, previous: Task, current: string, policy: WecomBridgePolicy): boolean {
+  const count = previous.nextPart ?? 0;
+  if (!previous.renderedResult || count <= 0) return false;
+  const prior = { ...policy, hideLocalAddresses: true };
+  if (previous.renderedPrivacyKey !== bridge.resultPrivacyKey(prior)) {
+    prior.hideLocalAddresses = false;
+    if (previous.renderedPrivacyKey !== bridge.resultPrivacyKey(prior)) return false;
+  }
+  const sent = splitWecomText(bridge.sanitize(previous.renderedResult, prior));
+  const parts = splitWecomText(current);
+  return sentPrefixMatches(sent, parts, count);
 }
 
 /** Deliver a settled task's answer (or close its silent turn), then its auxiliary cards. */
@@ -164,31 +194,20 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
     const host = findAbsorbedHostTask(bridge, task, task.absorbedIntoTurnId);
     // 只有能证明宿主已把【合并答复正文】发出去时才抑制本成员；silent /
     // interrupted / failed / revoked 宿主都不算，必须进入下面的回退。
-    if (hostPostedMergedAnswer(host)) {
-      // Host already posted the one merged answer: this requester only gets the
-      // admission closed and its DONE/auxiliary bookkeeping.
-      rememberSummary(bridge, task, policy);
-      await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
-      await closeRelayAck(bridge, task);
-      task.delivered = true;
-      bridge.save();
-      await bridge.auxiliaryCards(task);
-      return 'nextTask';
-    }
-    if (!absorbedHostCannotAnswer(bridge, host)) {
+    const hostPosted = hostPostedMergedAnswer(host);
+    if (!hostPosted && !absorbedHostCannotAnswer(host)) {
       // Host is still in flight or has not delivered yet. Do NOT mark this
       // member delivered: if the host is revoked/loses access before posting,
       // the next tick takes the fallback branch and this member still gets the
       // merged answer. Returning without a state change retries next tick.
       return 'nextTask';
     }
-    // Host is missing/revoked/unauthorized/failed and will not deliver the
-    // merged answer: fall back to the merged copy this absorbed turn captured.
+    // A host that cannot post leaves the member's captured copy as fallback.
     // If the member's own result was empty (core did not echo host output at
     // absorption time) but the completed host has since settled its real text,
     // read that as a last resort — only a completed host result is an answer;
     // failed/interrupted results are status copy, not merged content.
-    const hostCompletedText = host?.turnTerminalState === 'completed' ? (host.result ?? '') : '';
+    const hostCompletedText = !hostPosted && host?.turnTerminalState === 'completed' ? (host.result ?? '') : '';
     const mergedText = task.absorbedOutput || task.result || hostCompletedText || '';
     const fallback = mergedText.trim();
     // 先把回退正文落到 task.result，rememberSummary 才能写到真实合并文本。
@@ -196,8 +215,20 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
       task.result = mergedText;
       task.silent = false;
     }
+    // The shared host identifies the answer. Sanitization may change between
+    // polls, and a member's own explicit final is a separate delivery.
+    const members = !hostPosted && task.sessionId ? Object.values(bridge.state.tasks).filter(other =>
+      other.sessionId === task.sessionId && other.route === task.route
+      && (other.absorbedIntoTurnId === task.absorbedIntoTurnId || (other === host && other.revoked))
+      && other.modelSends?.final !== 'delivered') : [];
+    const alreadyPosted = hostPosted || members.some(other => other.answerDelivered === true && hostPostedMergedAnswer(other));
+    // After the first part, only that member can resume without replaying the
+    // prefix. A definite failure before part one still lets a sibling take over.
+    const partial = members.find(other => !other.delivered && (other.nextPart ?? 0) > 0);
+    if (!alreadyPosted && partial && partial !== task) return 'nextTask';
     rememberSummary(bridge, task, policy);
-    if (!fallback) {
+    if (!fallback || alreadyPosted) {
+      if (alreadyPosted) discardUnsentMentions(task);
       await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
       await closeRelayAck(bridge, task);
       task.delivered = true;
@@ -208,6 +239,22 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
     // 回退投递是这条成员消息自己的答案：与 recordSettled 一样规划群 @mention，
     // 否则宿主在 poll 前就失权时合并文本里的提及不会转发（topic 为 no-op）。
     planMentions(bridge, task);
+    // A stricter policy after restart can shorten part one and move some
+    // unsent text into it, even if the sender has not changed.
+    if (task.nextPart && task.renderedPrivacyKey !== bridge.resultPrivacyKey(policy)) {
+      const previous = { ...task };
+      if (!sameSentPrefix(bridge, previous, bridge.renderTaskResult(task, policy), policy)) task.nextPart = 0;
+    }
+    // The previous sender may have lost access mid-message.
+    for (const other of members) {
+      if (!other.revoked || (other.nextPart ?? 0) <= (task.nextPart ?? 0)) continue;
+      if (!sameSentPrefix(bridge, other, bridge.renderTaskResult(task, policy), policy)) continue;
+      task.nextPart = other.nextPart;
+      if (!task.proactive) {
+        task.proactive = true;
+        await closeOpenStreamCard(bridge, task, WECOM_ABSORBED_TURN_CLOSE);
+      }
+    }
     // Continue through the ordinary delivery path below (stream/proactive).
   } else {
     rememberSummary(bridge, task, policy);
@@ -250,6 +297,8 @@ export async function deliverAnswer(bridge: WecomBridge, task: Task): Promise<Ex
   if (task.proactive && await sendProactiveParts(bridge, task, result) === 'endTick') {
     return 'endTick';
   }
+  // A revocation between parts left only a prefix, which a member may resume.
+  if (task.revoked) return 'nextTask';
   // Commit answer delivery before awaiting any auxiliary card. A lost
   // card ACK must never replay an already published final answer.
   task.answerDelivered = true;
@@ -333,6 +382,7 @@ async function sendProactiveParts(bridge: WecomBridge, task: Task, result: strin
     }
     if (bridge.resultPrivacyKey(bridge.policy()) !== task.renderedPrivacyKey) {
       delete task.renderedResult;
+      discardUnsentMentions(task);
       task.delivered = true;
       bridge.save();
       break;

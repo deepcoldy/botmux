@@ -15,6 +15,8 @@ import { mkdtempSync, rmSync, mkdirSync, realpathSync, symlinkSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { TriggerRequest } from '../src/services/trigger-types.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
+import type { DaemonSession } from '../src/core/types.js';
 
 let tempDir: string;
 let prevDataDir: string | undefined;
@@ -122,6 +124,54 @@ afterEach(() => {
 });
 
 describe('triggerSessionTurn — idempotency dispatch (real stores)', () => {
+  it.each(['member first', 'host first', 'worker exit', 'opt out'])(
+    'recovers a committed gateway answer across the receipt write gap (%s)', async scenario => {
+      const sessionId = 'gateway-boot', member = 'trg_member', host = 'trg_host';
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+      vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+      try {
+        createdSessions.push({ sessionId, larkAppId: APP, status: 'active', cliId: 'codex', chatId: 'http_async_boot' });
+        const ref = { appId: APP, sessionId };
+        const store = sessionContractStore(tempDir, APP);
+        store.ensure(ref);
+        const execution = store.admitExecution(ref, host).ref;
+        for (const id of [member, host]) {
+          const lease = idempotencyStore.claim({ kind: 'turn', ownerLarkAppId: APP, sessionId, triggerId: id,
+            requestHash: 'request', ownerBootId: 'old', key: id, now: 1000 });
+          idempotencyStore.transition(APP, id, lease.record, { state: 'attempting', now: 1001 }, 'turn');
+          asyncTriggerStore.recordPending(sessionId, id, 1000, APP);
+        }
+        asyncTriggerStore.bindGatewayAbsorptionsStrict(sessionId, APP, host, [member]);
+        store.apply(ref, { type: 'execution_output', execution,
+          output: { availability: 'available', completeness: 'final', content: 'saved answer' } });
+        store.apply(ref, { type: 'execution_terminal', execution, status: 'succeeded', evidence: 'native_terminal' });
+        if (scenario === 'worker exit') {
+          const ds = { session: { sessionId }, idempotentAsyncTurns: new Map(
+            [member, host].map(id => [id, { workerGeneration: 1, ownerLarkAppId: APP }])) } as DaemonSession;
+          expect(convergeIdempotentAsyncTurnOnWorkerExit(ds, 1)).toBe('converged');
+        }
+        if (scenario === 'opt out') vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+        // Filesystem order varies. Exercise both orders with real leases and receipts.
+        const leases = idempotencyStore.listAllForOwner(APP);
+        const first = scenario === 'host first' ? host : member;
+        leases.sort((a, b) => Number(b.record.triggerId === first) - Number(a.record.triggerId === first));
+        vi.spyOn(idempotencyStore, 'listAllForOwner').mockReturnValue(leases);
+        expect(await reconcileIdempotencyLeasesOnBoot(APP, 'new')).not.toContain(sessionId);
+        expect(asyncTriggerStore.lookupStrict(sessionId, host)?.result.content).toBe('saved answer');
+        if (scenario === 'opt out') {
+          expect(asyncTriggerStore.lookupStrict(sessionId, member)?.result).toMatchObject({ status: 'failed', reason: 'dispatch_unknown' });
+        } else {
+          expect(asyncTriggerStore.lookupGatewayAbsorption(sessionId, APP, member)).toEqual({
+            absorbedIntoTurnId: host, output: { content: 'saved answer' },
+          });
+        }
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+      }
+    });
+
   it.each(['turn', 'fresh'] as const)('restores a committed %s result before boot can quarantine it', async kind => {
     const turnId = 'trg_interrupted_write';
     const sessionId = 'session-with-output';

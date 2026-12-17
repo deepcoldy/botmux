@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import type { CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { drainCodexRollout } from '../src/services/codex-transcript.js';
 import { checkpointCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import { readBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,9 +12,10 @@ import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import { isValidMarkerIdentityTurnId } from '../src/core/turn-id-shape.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { gatewayMergedTurnsEnabled, NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 import { advanceAncestorSessionTurn, readProcessStartIdentity, resolveSessionContext } from '../src/core/session-marker.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
-import { bridgeGateInputForTurn, structuredFallbackKind } from '../src/services/bridge-fallback-gate.js';
+import { bridgeGateInputForTurn, bridgePostText, hasDeliveredFinalBridgeMarker, shouldSuppressStructuredFallback, structuredFallbackKind } from '../src/services/bridge-fallback-gate.js';
 
 function harness() {
   const scope: Record<string, any> = {
@@ -224,6 +226,9 @@ describe('structured turn send attribution retirement', () => {
 });
 
 describe('structured bridge terminal delivery', () => {
+  const gateway = { BOTMUX_CORE_ONLY: '1', BOTMUX_NATIVE_GATEWAY_CORE: '1' };
+  const optedIn = () => gatewayMergedTurnsEnabled({ ...gateway, [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1' });
+
   function emitOne(turn: CodexPendingTurn | CodexBridgeQueue, overrides: Record<string, unknown> = {}) {
     const scope: Record<string, any> = {
       sessionId: 'sid', universalOutputHandoff: false,
@@ -248,6 +253,97 @@ describe('structured bridge terminal delivery', () => {
     loadWorkerFunction('emitReadyCodexTurns', scope)();
     return scope.emitTurnTerminal.mock.calls as unknown[][];
   }
+
+  function mergedGatewayTurn(finalText: string, overrides: Record<string, unknown> = {}) {
+    const queue = new CodexBridgeQueue(() => 5_000);
+    const dir = mkdtempSync(join(tmpdir(), 'codex-gateway-steer-'));
+    try {
+      const path = join(dir, 'rollout.jsonl');
+      const rows = ['trg_1', 'trg_2', 'trg_3', 'trg_4'].map((id, index) => {
+        const time = 1_000 + index * 10;
+        queue.mark(id, id, time);
+        return { timestamp: new Date(time + 1), type: 'response_item',
+          payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: id }] } };
+      });
+      writeFileSync(path, [
+        { timestamp: new Date(1_000), type: 'event_msg', payload: { type: 'task_started', turn_id: 'execution' } },
+        ...rows,
+        { timestamp: new Date(2_000), type: 'event_msg',
+          payload: { type: 'task_complete', turn_id: 'execution', last_agent_message: finalText } },
+      ].map(row => JSON.stringify(row)).join('\n') + '\n');
+      queue.ingest(drainCodexRollout(path, 0).events);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const send = vi.fn();
+    const terminals = emitOne(queue, {
+      lastInitConfig: { cliId: 'codex', apiOnly: true, chatId: 'http_async_fixture' },
+      gatewayMergedTurnsEnabled: optedIn, codexRpcEngine: undefined, send,
+      bridgeGateInputForTurn, bridgePostText, hasDeliveredFinalBridgeMarker,
+      shouldSuppressStructuredFallback, structuredFallbackKind, deliveredFinalFailureNoticeSuppressed: () => false,
+      ...overrides,
+    });
+    return { terminals, send };
+  }
+
+  it.each(['one answer', 'BOTMUX_NOTHING_TO_SEND', ''])('closes each folded Codex gateway trigger once for %j', final => {
+    const { terminals, send } = mergedGatewayTurn(final, {
+      readSendMarkers: () => final ? [] : [{
+        sessionId: 'sid', turnId: 'trg_1', responseKind: 'final', deliveryKind: 'current_session_send',
+        messageId: 'posted', sentAtMs: 1_900, attachmentsExpected: 0,
+      }],
+    });
+    if (final === 'one answer') {
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        type: 'final_output', turnId: 'trg_4', content: final,
+        gatewayMergedTurnIds: ['trg_1', 'trg_2', 'trg_3'],
+      }));
+    } else {
+      expect(send).not.toHaveBeenCalled();
+      expect(terminals[0][4]).toBe(final ? 'nothing_to_send' : 'explicit_final_delivered');
+    }
+    expect(terminals[0][0]).toBe('trg_4');
+    expect(terminals[0][11]).toMatchObject({ absorbedTurnIds: ['trg_1', 'trg_2', 'trg_3'] });
+    expect(terminals.slice(1).map(args => [args[0], args[1], args[11]])).toEqual(
+      ['trg_1', 'trg_2', 'trg_3'].map(id => [id, 'completed', {
+        absorbedIntoTurnId: 'trg_4', absorbedCoverage: 'host_execution',
+      }]));
+  });
+
+  it('keeps the single terminal for a gateway without opt-in and for a standalone core', () => {
+    for (const env of [gateway, { BOTMUX_CORE_ONLY: '1', [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1' }]) {
+      const { terminals, send } = mergedGatewayTurn('one answer', {
+        gatewayMergedTurnsEnabled: () => gatewayMergedTurnsEnabled(env),
+      });
+      expect(terminals.map(args => args[0])).toEqual(['trg_4']);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'trg_4', content: 'one answer' }));
+      expect(send.mock.calls[0][0].gatewayMergedTurnIds).toBeUndefined();
+    }
+  });
+
+  it('propagates an unsuccessful native execution to all folded gateway triggers', () => {
+    const send = vi.fn();
+    const terminals = emitOne({
+      turnId: 'trg_failed', steeredMidTurn: true, sourceTurnId: 'execution', started: true,
+      supersededTurns: [{ turnId: 'trg_old' }, { turnId: 'trg_retry', dispatchAttempt: 2 }, { turnId: 'local-other' }],
+      terminalStatus: 'failed', terminalErrorSummary: 'provider failed', terminalErrorCode: 'provider_error',
+      finalText: '', markTimeMs: 200,
+    }, {
+      lastInitConfig: { cliId: 'codex', apiOnly: true, chatId: 'http_async_fixture' },
+      gatewayMergedTurnsEnabled: optedIn, codexRpcEngine: undefined, hasDeliveredFinalBridgeMarker,
+      send, structuredFallbackKind: () => 'failed', shouldSuppressStructuredFallback: () => false,
+      failedBridgeFailureText: () => 'failure', composeFailedBridgeFallbackContent: () => 'failure',
+      deliveredFinalFailureNoticeSuppressed: () => false, bridgePostText,
+    });
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      turnId: 'trg_failed', turnFailed: true, gatewayMergedTurnIds: ['trg_old'],
+    }));
+    expect(terminals[0][11]).toMatchObject({ absorbedTurnIds: ['trg_old'] });
+    expect(terminals.map(args => [args[0], args[1], args[2], args[7]])).toEqual([
+      ['trg_failed', 'failed', 'provider_error', 'provider failed'],
+      ['trg_old', 'failed', 'provider_error', 'provider failed'],
+    ]);
+  });
 
   it('keeps the structured mark through a failed v2 handoff and clears it only after retry succeeds', () => {
     const dir = mkdtempSync(join(tmpdir(), 'structured-handoff-'));
