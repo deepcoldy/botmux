@@ -23196,18 +23196,23 @@ async function applyVcMeetingConsumerProfileSelection(
               : {}),
           });
         }
-        // Retirement failed: preserve the real runtime outcome so runtime and
-        // the still-present durable member stay consistent. A fulfilled result
-        // stays active; a rejected activation keeps the prior runtime agent
-        // (e.g. active) rather than rewriting it to failed while the member is
-        // still live. The removal error makes the incomplete state retryable.
-        if (result.status === 'fulfilled') return result.value;
-        const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
-        activationErrors.push(`${profile.id}: ${message}`);
-        // existing is undefined here because the `if (existing) return` above
-        // already handled the defined case; fall back to a failed runtime entry.
-        if (existing) return existing;
-        return vcMeetingRuntimeAgentForProfile(profile, 'failed', { activationError: message });
+        // Retirement failed: removeVcMeetingProfileMember already abandoned the
+        // delivery stream before its receiver/hub actions, so restoring an active
+        // runtime would fan out to stream_abandoned. Do NOT recover active and do
+        // NOT fan out. Settle as a non-deliverable failed/removal-pending entry
+        // with an explicit retryable error; durable-member cleanup/new-epoch is
+        // tracked separately (#5463).
+        const baseReason = result.status === 'rejected'
+          ? (result.reason instanceof Error ? result.reason.message : String(result.reason))
+          : 'profile 的 App 在激活后被停用';
+        const reason = `停用退役未完成：${late.error ?? 'unknown'}；${baseReason}`.slice(0, 500);
+        activationErrors.push(`${profile.id}: ${reason}`);
+        return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+          activationError: reason,
+          ...(existing?.deliveryProfileHash
+            ? { deliveryProfileHash: existing.deliveryProfileHash }
+            : {}),
+        });
       }
       if (result.status === 'fulfilled') return result.value;
       const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
