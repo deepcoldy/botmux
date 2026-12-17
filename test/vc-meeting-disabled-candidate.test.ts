@@ -51,4 +51,35 @@ describe('VC meeting consumer candidates exclude disabled bots', () => {
     } as any);
     expect(candidates.map(c => c.larkAppId)).not.toContain('cli_off');
   });
+
+  it('allows an explicitly listed duplicate App that has an enabled row alongside a disabled one', () => {
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([
+      { larkAppId: 'cli_dup', larkAppSecret: 's', cliId: 'claude-code', workingDir: dir },
+      { larkAppId: 'cli_dup', disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: dir },
+    ]));
+    writeFileSync(join(dir, 'dashboard-daemons', 'cli_dup.json'), JSON.stringify({
+      larkAppId: 'cli_dup',
+      ipcPort: 19997,
+      lastHeartbeat: Date.now(),
+    }));
+    const candidates = __vcMeetingAgentTest.vcMeetingConsumerCandidates({
+      meetingConsumer: { agentCandidates: [{ larkAppId: 'cli_dup' }] },
+    } as any);
+    expect(candidates.map(c => c.larkAppId)).toContain('cli_dup');
+  });
+
+  it('rejects an explicitly listed App whose every row is disabled', () => {
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([
+      { larkAppId: 'cli_only_off', disabled: true, larkAppSecret: 's', cliId: 'claude-code' },
+    ]));
+    writeFileSync(join(dir, 'dashboard-daemons', 'cli_only_off.json'), JSON.stringify({
+      larkAppId: 'cli_only_off',
+      ipcPort: 19996,
+      lastHeartbeat: Date.now(),
+    }));
+    const candidates = __vcMeetingAgentTest.vcMeetingConsumerCandidates({
+      meetingConsumer: { agentCandidates: [{ larkAppId: 'cli_only_off' }] },
+    } as any);
+    expect(candidates.map(c => c.larkAppId)).not.toContain('cli_only_off');
+  });
 });

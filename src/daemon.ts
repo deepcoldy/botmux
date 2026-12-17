@@ -3620,11 +3620,16 @@ function vcMeetingConfiguredBotConfig(larkAppId: string): BotConfig | undefined 
   return vcMeetingConfiguredBotConfigs().find(cfg => cfg.larkAppId === larkAppId);
 }
 
-/** A persistently disabled app must never be selected as a VC consumer, even
- *  while its last online-daemon heartbeat is still within the freshness window. */
+/** A persistently disabled-only app must never be selected as a VC consumer,
+ *  even while its last online-daemon heartbeat is still within the freshness
+ *  window. Duplicate App-ID rows are legitimate (hosted/direct, or an enabled
+ *  copy alongside a disabled one): the app stays selectable as long as at least
+ *  one row is enabled, and only an app whose every row is disabled is rejected. */
 function vcMeetingBotIsDisabled(larkAppId: string): boolean {
   try {
-    return loadBotConfigs().some(cfg => cfg.larkAppId === larkAppId && isBotEntryDisabled(cfg));
+    const rows = loadBotConfigs().filter(cfg => cfg.larkAppId === larkAppId);
+    if (rows.length === 0) return false;
+    return rows.every(cfg => isBotEntryDisabled(cfg));
   } catch {
     return false;
   }
