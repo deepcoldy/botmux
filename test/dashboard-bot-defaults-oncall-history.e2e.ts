@@ -169,6 +169,39 @@ describe('Oncall workbench browser history', () => {
     }
   });
 
+  it('honors the entry token at crumb-click time after a cross-page remount and Back restore', async () => {
+    // 回归（第八轮 P2）：Oncall → 跨页 Settings 触发真实 route+remount → Back 恢复 Oncall
+    // 时新页面可能错过 hashchange，oncallOwnEntryRef 停在 false；点击页内返回必须直接读
+    // 当前条目 history.state token 走 history.back()，否则退化为 push 并截断前进栈，Forward 回不来。
+    const page = await newPage();
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-tab-oncall').click();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+
+      // Cross-page navigation forces the shell route()/remount path.
+      await page.evaluate(() => { location.hash = '#/settings'; });
+      await page.waitForTimeout(200);
+      // Back restores the token-tagged Oncall entry; the page remounts and may miss the hashchange.
+      await page.goBack();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=oncall');
+
+      // Crumb must use history.back(), preserving the forward entry.
+      await page.locator('.oc-crumb > button.oc-link').first().click();
+      await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+
+      // Forward must still restore Oncall (a fallback push would have truncated the stack).
+      await page.goForward();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=oncall');
+    } finally {
+      await page.close();
+    }
+  });
+
   it('still remounts (shell route) for a same-path deep link carrying section/field locate params', async () => {
     const page = await newPage();
     try {

@@ -1252,7 +1252,10 @@ export function BotDefaultsPage() {
   };
   const handleOncallBack = () => {
     clearFilter();
-    if (oncallOwnEntryRef.current && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
+    // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
+    // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
+    const ownedHere = oncallOwnEntryRef.current || currentEntryIsOncallOwn();
+    if (ownedHere && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
       // 与浏览器返回完全同一条路径：回到推入 Oncall 之前的配置条目（保留其 tab / bot）。
       window.history.back();
       return;
