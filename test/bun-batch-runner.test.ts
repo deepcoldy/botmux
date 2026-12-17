@@ -84,6 +84,31 @@ describe('conservative Bun batch classification', () => {
     expect(classifyBunTestFile('test/pure.test.ts', source).batchable).toBe(true);
   });
 
+  it.each([
+    'clearPlatformBinding();',
+    'removePlatformBinding();',
+    'unbindPlatformAtomic({ mode: "all" });',
+    'writePlatformBinding(binding);',
+    'upsertPlatformBinding(binding);',
+    'setPrimaryPlatformBinding("https://p.example.com");',
+    'setPlatformTeams([]);',
+    'bindingStore.upsertPlatformBinding(binding);',
+  ])('isolates the process-global platform binding mutation: %s', source => {
+    const result = classifyBunTestFile('test/binding-writer.test.ts', source);
+    expect(result.batchable).toBe(false);
+    expect(result.reasons).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^stateful call .*(clearPlatformBinding|removePlatformBinding|unbindPlatformAtomic|writePlatformBinding|upsertPlatformBinding|setPrimaryPlatformBinding|setPlatformTeams)\(\)$/),
+    ]));
+  });
+
+  it('keeps platform binding READS batchable (positive control for the mutator rule)', () => {
+    const source = [
+      "import { readPlatformBinding, readPlatformBindingRevision } from '../src/platform/binding.js';",
+      "it('reads only', () => { readPlatformBinding(); expect(readPlatformBindingRevision()).toBe(0); });",
+    ].join('\n');
+    expect(classifyBunTestFile('test/binding-reader.test.ts', source)).toEqual(expect.objectContaining({ batchable: true, reasons: [] }));
+  });
+
   it('does not classify comments, strings, local functions, or reads as mutations', () => {
     const source = `
       // vi.mock("comment-only");
