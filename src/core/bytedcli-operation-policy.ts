@@ -241,6 +241,7 @@ function parseConfiguredBytedcliOperation(argv: readonly string[], inputs?: Byte
     const gitArgs=adapter?['botmux-git','push',...args.slice(matchedPath.length)]:args;
     const git = matchGitPushOperation(gitArgs, snapshots);
     if (git && registry && !adapter)deny();
+    if (git && adapter && git.argv.slice(2).some((flag,index)=>index%2===0&&!adapter.allowedFlags.includes(flag)))deny();
     const canonicalGit=git&&(adapter?[...adapter.path,...git.argv.slice(2)]:[...git.argv]);
     if (git) return Object.freeze({ ...result(adapter?.id??GIT_PUSH_OPERATION_ID, 'write', canonicalGit!,
       { repo: git.repo, branch: git.branch, commit: git.commit }, git.bundle ? [{ id: git.bundle.id,

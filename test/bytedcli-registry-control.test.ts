@@ -38,6 +38,21 @@ const slardar=(type:string)=>['slardar','web','data','list','--origin','https://
   '--ev-type',type,'--start-time','1797490140','--end-time','1797493740','--filter-conditions-json',JSON.stringify({type:'and',children:[{type:'expression',field:'device_id',op:'eq',values:['123']}]}),
   '--metrics-json','["timestamp","device_id"]','--page-size','20','--order','asc'];
 describe('configuration migration and control',()=>{
+  it('enforces configured Git parameter restrictions for native and alias bundle inputs',()=>{
+    const original=createBytedcliRegistrySeed(),raw=structuredClone(original) as any;
+    raw.grammar.adapters[0].allowedFlags=raw.grammar.adapters[0].allowedFlags.filter((flag:string)=>flag!=='--body-file');
+    const restricted=parseBytedcliCommandRegistry(raw),flags=['--repo','org/repo','--branch','main','--commit','a'.repeat(40)];
+    const inputs={files:[{id:'bundle',dataBase64:'b2s='}]};
+    for(const path of [['git','push'],['botmux-git','push']]) {
+      const argv=[...path,...flags,'--body-file','bundle'];
+      withBytedcliRegistrySync(original,()=>expect(parseBytedcliOperation(argv,inputs)).toMatchObject({id:'git.push',execution:'host-git',
+        stagedInputs:[{flag:'--body-file',encoding:'binary'}]}));
+      withBytedcliRegistrySync(restricted,()=>{
+        expect(()=>parseBytedcliOperation(argv,inputs)).toThrow();
+        expect(parseBytedcliOperation([...path,...flags])).toMatchObject({id:'git.push',stagedInputs:[]});
+      });
+    }
+  });
   it('rejects IDs that cannot cross the execution wire and bounds help IDs for long configured paths',()=>{
     const registry=structuredClone(createBytedcliRegistrySeed()) as any;
     registry.business[0].id='a'.repeat(129);expect(()=>parseBytedcliCommandRegistry(registry)).toThrow();
