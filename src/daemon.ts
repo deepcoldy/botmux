@@ -22955,6 +22955,13 @@ async function resumeVcMeetingRestoredProfileMemberships(
   if (activations.length > 0 && session.consumerClosingRequested) return;
   const listenerChatId = session.listenerChatId ?? configuredVcMeetingListenerChatId(cfg);
   if (!listenerChatId) return;
+  // A malformed/unreadable config is an unknown authority: do not remove paused
+  // members or activate profiles (which could fail after a deletion). Leave the
+  // durable memberships untouched for a later retry once config is readable.
+  if (readVcBotConfigSnapshot().status === 'invalid') {
+    logger.warn('[vc-agent] skip restored profile membership resume: bots.json is unreadable');
+    return;
+  }
   session.consumerSelectionApplying = true;
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
   try {
@@ -23140,29 +23147,68 @@ async function applyVcMeetingConsumerProfileSelection(
         });
       }),
     );
-    // TOCTOU: a profile may be flipped to disabled while the pre-filter/removal
-    // awaits. Its activation then rejects on the fresh gate. Re-read the config
-    // at settlement; when it is still readable and the app is disabled-only,
-    // retire the previous durable member so a late rejection cannot leave
-    // runtime=failed alongside an active hub/receiver member. A malformed
-    // (invalid) final snapshot must NOT trigger deletion.
+    // TOCTOU reconciliation at settlement. A profile may be flipped to disabled
+    // while the pre-filter/removal/activation awaits — including one that
+    // activated successfully. Re-read the config at settlement; when it is
+    // readable and the app is disabled-only, retire its durable member regardless
+    // of fulfillment. A malformed (invalid) snapshot never triggers deletion.
+    // If retirement fails, preserve the real runtime outcome and report an
+    // explicit incomplete/removal error instead of settling as clean.
     const finalSnapshot = readVcBotConfigSnapshot();
+    const lateDisabled = new Map<string, { retired: boolean; error?: string }>();
     for (let index = 0; index < requestedProfiles.length; index++) {
-      const result = settled[index]!;
-      if (result.status !== 'rejected') continue;
       const profile = requestedProfiles[index]!;
       if (finalSnapshot.status !== 'ok' || !finalSnapshot.disabledOnlyAppIds.has(profile.agentAppId)) continue;
-      const existing = existingByProfileId.get(profile.id);
-      if (!existing) continue;
+      const result = settled[index]!;
+      const memberToRetire = result.status === 'fulfilled'
+        ? result.value
+        : existingByProfileId.get(profile.id);
+      if (!memberToRetire) {
+        lateDisabled.set(profile.id, { retired: true });
+        continue;
+      }
       try {
-        await removeVcMeetingProfileMember(session, existing);
+        await removeVcMeetingProfileMember(session, memberToRetire);
+        lateDisabled.set(profile.id, { retired: true });
       } catch (err) {
-        removalErrors.push(`${profile.id}: ${err instanceof Error ? err.message : String(err)}`);
+        const message = err instanceof Error ? err.message : String(err);
+        removalErrors.push(`${profile.id}: ${message}`);
+        lateDisabled.set(profile.id, { retired: false, error: message });
       }
     }
     const activationErrors: string[] = [];
     const activated = settled.map((result, index) => {
       const profile = requestedProfiles[index]!;
+      const late = lateDisabled.get(profile.id);
+      if (late) {
+        const existing = existingByProfileId.get(profile.id);
+        if (late.retired) {
+          // Durable member retired; settle the runtime entry as disabled/failed
+          // so it cannot count as an active consumer.
+          const reason = result.status === 'rejected'
+            ? (result.reason instanceof Error ? result.reason.message : String(result.reason))
+            : 'profile 的 App 在激活后被停用，已退役成员';
+          activationErrors.push(`${profile.id}: ${reason}`);
+          return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+            activationError: reason,
+            ...(existing?.deliveryProfileHash
+              ? { deliveryProfileHash: existing.deliveryProfileHash }
+              : {}),
+          });
+        }
+        // Retirement failed: keep the actual runtime result so runtime and the
+        // still-present durable member stay consistent; the removal error makes
+        // the incomplete state explicit and retryable.
+        if (result.status === 'fulfilled') return result.value;
+        const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        activationErrors.push(`${profile.id}: ${message}`);
+        return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+          activationError: message,
+          ...(existing?.deliveryProfileHash
+            ? { deliveryProfileHash: existing.deliveryProfileHash }
+            : {}),
+        });
+      }
       if (result.status === 'fulfilled') return result.value;
       const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
       activationErrors.push(`${profile.id}: ${message}`);

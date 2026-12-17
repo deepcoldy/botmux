@@ -4862,6 +4862,17 @@ async function ensureSystemDependencies(): Promise<void> {
 
   // Final snapshot after all (slow) extra probes; both gates share it.
   const finalSnap = readGateSnapshot();
+  // The requirement may only appear in the final snapshot (e.g. a session
+  // switched hc→tmux during the hc probe). If tmux is still the skipped report,
+  // probe for real so an installed tmux is not false-hard-failed on stale false.
+  if (finalSnap.tmuxRequired && tmuxReport.reason === 'not required by configured backends') {
+    try {
+      const { ensureTmux } = await import('./setup/ensure-tmux.js');
+      tmuxReport = await ensureTmux();
+    } catch {
+      /* probe failure: keep the report; the gate fails closed */
+    }
+  }
 
   if (shouldHardFailStartupForMissingTmux({
     tmuxInstalled: tmuxReport.installed,
