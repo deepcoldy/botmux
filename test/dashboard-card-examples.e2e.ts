@@ -45,6 +45,31 @@ describe('message card examples in Bot Defaults', () => {
     return page;
   }
 
+  it.each(['zh', 'en'] as const)('saves the compact footer independently from reply timing (%s)', async locale => {
+    const page = await open(locale);
+    try {
+      await page.evaluate(locale => {
+        (window as any).setLocale(locale);
+        (window as any).render({ cliId: 'codex-app', showReplyTiming: true });
+      }, locale);
+      const group = page.locator('[data-reply-footer-group]');
+      const compact = group.locator('[data-action="toggle-replyFooterCompact"]');
+      const timing = group.locator('[data-action="toggle-showReplyTiming"]');
+      await expect.poll(() => timing.isChecked()).toBe(true);
+      expect(await compact.isChecked()).toBe(false);
+      for (const checked of [true, false]) {
+        await compact.locator('..').locator('.switch').click();
+        await expect.poll(() => page.evaluate(() => (window as any).writes.at(-1))).toEqual({ replyFooterCompact: checked });
+        expect(await compact.isChecked()).toBe(checked);
+        expect(await timing.isChecked()).toBe(true);
+        if (checked && process.env.BOTMUX_TEST_ARTIFACT_DIR) {
+          mkdirSync(process.env.BOTMUX_TEST_ARTIFACT_DIR, { recursive: true });
+          await group.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, `compact-footer-${locale}.png`) });
+        }
+      }
+    } finally { await page.close(); }
+  });
+
   it.each(['zh', 'en'] as const)('shows reasoning effort examples only in help and saves the independent switch (%s)', async locale => {
     const page = await open(locale);
     try {

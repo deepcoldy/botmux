@@ -35906,6 +35906,13 @@ async function handleTrustedCodexAppMarker(
     }
     return true;
   }
+  if (kind === 'runtime' && isCodexAppCliId(lastInitConfig?.cliId)) {
+    if (!payload.threadId || payload.threadId !== inputDeliveryObservedCliSessionId
+      || typeof payload.model !== 'string' || payload.model.length > 256) return false;
+    publishActiveRuntime({ model: payload.model,
+      ...(isCodexReasoningEffort(payload.reasoningEffort) ? { reasoningEffort: payload.reasoningEffort } : {}) });
+    return true;
+  }
   if (kind === 'runtime' && acpRuntimeCliId) {
     if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
@@ -37202,10 +37209,21 @@ async function handleTrustedCodexAppMarker(
       // synthesized terminal from this settlement before our own emitTurnTerminal
       // below runs, so both must report the same numbers.
       const settlementTiming = turnExecutionClock.peek(turnId, dispatchAttempt, completedAtMs);
+      // A surviving runner can finish after the worker that observed the CLI
+      // write is gone. Only carry the signed native start for reply presentation.
+      // Do not change settlement / analytics or restart the execution clock.
+      const recoveredStart = settlementTiming?.durationMs === undefined
+        && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= completedAtMs
+        && payload.completedAtMs === completedAtMs
+        && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+          && entry.dispatchId === codexAppDispatchId && entry.turnId === turnId
+          && entry.dispatchAttempt === dispatchAttempt)
+        ? startedAtMs : undefined;
       // A superseded member is durably settled but NEVER delivered: force empty
       // content + suppressDelivery so the daemon persists the FIFO advance without
       // deliverFinalOutput, and tag the disposition so the sink is explicit.
       const persisted = await waitForCodexAppDaemonPersistence(requestId, () => send({
+        ...(recoveredStart !== undefined ? { executionStartedAtMs: recoveredStart } : {}),
         type: 'final_output',
         content: (suppressDelivery || isSuperseded) ? '' : deliverableContent,
         lastUuid: turnId,

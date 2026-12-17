@@ -2177,6 +2177,8 @@ export const messages: Record<string, string> = {
   'card.action.stop_sent': '⏹ 已发送停止信号（^C），会话保留',
   'card.action.stop_unsupported': '⚠️ 当前 CLI 模式不支持卡片停止（实验性 RPC 输入），请用 /close 关闭会话',
   'card.action.stop_no_worker': '⚠️ CLI 未运行，无法停止',
+  'card.effort.restart_pending': '待重启',
+  'card.effort.app_updating': '正在向 Codex App 确认思考强度。',
   'card.effort.select': '思考强度',
   'card.effort.low': '低',
   'card.effort.medium': '中',
