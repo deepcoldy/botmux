@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
+import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -41,6 +43,24 @@ it('keeps the latest public note visible and older notes folded on the same live
   for (let i = 0; i < 50; i++) add('step-' + i);
   expect(snapshot().commentary).not.toContain('first');
   expect(snapshot().commentary?.at(-1)).toBe('step-49');
+});
+
+it('shows the opening reply in an existing thread without attributing it to the root or a successor', () => {
+  const { ds, add, snapshot } = fixture();
+  Object.assign(ds, {
+    scope: 'thread', currentTurnId: undefined, openingDisplayTurnId: 'om_turn',
+    worker: { killed: false }, lastScreenStatus: 'working',
+    captureIdentity: { workerGeneration: 1, revision: 1, turnId: 'om_turn', dispatchAttempt: 2 },
+  });
+  beginReplyTargetTurn(ds, ds.session.rootMessageId, 'om_turn');
+  expect(add('checking')).toBe(true);
+  expect(snapshot().commentary).toEqual(['checking']);
+  expect(sessionExecutionActivity(ds, 5001)?.elapsedSeconds).toBe(5);
+  expect(notePublicCommentary(ds, 'om_root', 2, 'wrong root')).toBe(false);
+  ds.currentTurnId = 'om_next';
+  expect(add('late')).toBe(false);
+  expect(snapshot().commentary).toBeUndefined();
+  expect(sessionExecutionActivity(ds, 6001)?.startedAtMs).toBeUndefined();
 });
 
 it('accepts the fresh root before beginNewTurn and fences a successor', () => {

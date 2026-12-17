@@ -92,6 +92,25 @@ function idlePreflightProbe(options: { reply?: ReplyKind; catalog?: typeof backu
 }
 
 describe('idle catalog reconciliation settles the queued input', () => {
+  it('clears a stale activity latch when idle preflight retains the current model', async () => {
+    const p = idlePreflightProbe({ catalog: {
+      catalogModels: new Set(['core', 'backup']), loads: new Map([['core', 20], ['backup', 10]]), reasoningEfforts: new Map(),
+    } });
+    p.controller.markInputSubmitted('previous');
+    expect(p.controller.awaitingModelActivity()).toBe(true);
+    const awaitingAtAdmission: boolean[] = [];
+    p.scope.backend.captureViewportAsync.mockImplementation(async () => {
+      awaitingAtAdmission.push(p.controller.awaitingModelActivity());
+      return '❯ Use /skills to list available skills';
+    });
+    await p.flush();
+    await vi.waitFor(() => expect(p.controller.currentTurnId()).toBe('next'));
+    await vi.waitFor(() => expect(awaitingAtAdmission.length).toBeGreaterThan(0));
+    expect(awaitingAtAdmission[0]).toBe(false);
+    await vi.waitFor(() => expect(p.scope.cliAdapter.writeInput).toHaveBeenCalledOnce());
+    expect(p.scope.pendingMessages).toEqual([]);
+  });
+
   it.each(['superseded', 'failed'] as const)('falls back to the pre-catalog flow after %s instead of stranding the head', async reply => {
     const p = idlePreflightProbe({ reply });
     await p.flush();

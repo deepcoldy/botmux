@@ -1,7 +1,7 @@
 /** Per-invocation native CLI transport. Credentials stay in the daemon's hosted adapter. */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -119,6 +119,8 @@ export async function startLarkToolProxy(input: {
   try {
     writeFileSync(cfg, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${host}\n[ext]\nsubjectAltName=DNS:${host}\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\n`, { mode: 0o600 });
     execFileSync('openssl', buildLarkToolProxyOpenSslArgs(cfg, key, cert), { timeout: 10_000, stdio: 'ignore' });
+    // lark-cli rejects a group-writable CA file (e.g. OpenSSL under umask 0002).
+    if (process.platform !== 'win32') chmodSync(cert, 0o600);
     const handle = async (req: IncomingMessage, res: import('node:http').ServerResponse) => {
       try {
         if (req.headers.host !== host || req.headers.authorization !== `Bearer ${token}` || !safePath(req.url ?? '')) {

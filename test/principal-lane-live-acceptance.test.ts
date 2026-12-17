@@ -129,6 +129,8 @@ import {
   __testOnly_decideLivePrincipalLaneReference as decideLivePrincipalLaneReference,
   __testOnly_driveNextPrincipalLaneTurn as driveNextPrincipalLaneTurn,
   __testOnly_handlePrincipalLaneLiveMessage as handlePrincipalLaneLiveMessage,
+  __testOnly_handleNewTopic as handleRealNewTopic,
+  __testOnly_handleThreadReply as handleRealThreadReply,
   __testOnly_onPrincipalLaneWorkerExit as onPrincipalLaneWorkerExit,
   __testOnly_onPrincipalLaneTurnTerminal as onPrincipalLaneTurnTerminal,
   __testOnly_sessionReply as sessionReply,
@@ -143,6 +145,13 @@ import {
   type CardHandlerDeps,
 } from '../src/im/lark/card-handler.js';
 import * as sessionStore from '../src/services/session-store.js';
+import {
+  _resetForTest as resetAskBroker,
+  registerAsk,
+  setCanTalkChecker,
+  setCardDispatcher,
+} from '../src/core/ask-broker.js';
+import type { AskResult } from '../src/core/ask-types.js';
 import { __resetPeerCrossRefCacheForTest } from '../src/services/peer-cross-ref-store.js';
 
 const appId = 'app-principal-live';
@@ -341,6 +350,7 @@ describe('principal lane production live acceptance', () => {
 
   afterEach(() => {
     process.env.BOTMUX_XPI_ENABLED = 'true';
+    resetAskBroker();
     activeSessions.clear();
     sessionStore.init(appId);
     __resetPeerCrossRefCacheForTest();
@@ -355,6 +365,97 @@ describe('principal lane production live acceptance', () => {
       appId, handlers, { data, ctx, ownsSession: true }, 0,
     );
   };
+
+  it('ask-only folded-topic replies settle or drop without creating principal lanes', async () => {
+    resetAskBroker();
+    const settled: Array<{ askId: string; result: AskResult }> = [];
+    const delivered: string[] = [];
+    const principalHandled: boolean[] = [];
+    setCanTalkChecker(() => true);
+    setCardDispatcher({
+      send: async ask => { delivered.push(ask.askId); return { messageId: `om_ask_card_${delivered.length}` }; },
+      onSettle: (ask, result) => { settled.push({ askId: ask.askId, result }); },
+    });
+    const registerTopicAsk = (requestId: string, answererOpenId?: string): Promise<AskResult> => {
+      const waiting = registerAsk({
+        larkAppId: appId, chatId, rootMessageId: 'om_folded_ask_root', sessionId: sourceDs.session.sessionId,
+        requestId, originKind: 'explicit', ...(answererOpenId ? { answererOpenId } : {}),
+        questions: [{
+          prompt: '选哪个？', multiSelect: false,
+          options: [{ key: 'one', label: '一' }, { key: 'two', label: '二' }],
+        }],
+        timeoutMs: 60_000,
+      });
+      void waiting.catch(() => undefined);
+      return waiting;
+    };
+    const probeHandlers: EventHandlers = {
+      ...handlers,
+      handlePrincipalLaneMessage: async (data, ctx, ownsSession) => {
+        const handled = await handlePrincipalLaneLiveMessage(data, ctx, ownsSession);
+        principalHandled.push(handled);
+        return handled;
+      },
+      handleThreadReply: handleRealThreadReply,
+    };
+    const dispatchAskOnly = async (sender: 'b' | 'c', messageId: string, text: string) => {
+      const beforeWorkerInputs = mocks.workerInputs.length;
+      const data = message(sender, messageId, text) as any;
+      data.message.root_id = 'om_folded_ask_root';
+      data.message.thread_id = 'omt_folded_ask_root';
+      const ctx: RoutingContext = {
+        ...context(messageId), replyRootId: 'om_folded_ask_root', regularGroupTopLevel: false, askTextReplyOnly: true,
+      };
+      await __testOnly_dispatchHumanMessageViaHandlers(appId, probeHandlers, { data, ctx, ownsSession: true }, 0);
+      expect(mocks.workerInputs.slice(beforeWorkerInputs)).toEqual([]);
+    };
+
+    await dispatch('a', 'om_ask_only_source_a1', 'A long task');
+    const answered = registerTopicAsk('ask-only-normal');
+    await vi.waitFor(() => expect(delivered).toHaveLength(1));
+    await dispatchAskOnly('b', 'om_ask_only_b1', '两个都不要');
+    await expect(answered).resolves.toMatchObject({ kind: 'answered', comment: '两个都不要' });
+
+    // Dispatcher saw the card, but it settled before daemon admission: late text is dropped.
+    await dispatchAskOnly('b', 'om_ask_only_b2_late', '迟到的一句');
+
+    // A talk-allowed but non-designated sender must not settle the card or start business work.
+    const unauthorized = registerTopicAsk('ask-only-designated', 'ou_b');
+    void unauthorized;
+    await vi.waitFor(() => expect(delivered).toHaveLength(2));
+    await dispatchAskOnly('c', 'om_ask_only_c1_unauthorized', '我来替他回答');
+
+    expect(settled).toHaveLength(1);
+    expect({
+      principalHandled,
+      bLaneCreated: !!laneByPrincipal('user:union:on_b'),
+      cLaneCreated: !!laneByPrincipal('user:union:on_c'),
+    }).toEqual({ principalHandled: [false, false, false], bLaneCreated: false, cLaneCreated: false });
+  }, 30_000);
+
+  it.each(['dispatch', 'direct'] as const)('ask-only ownership loss via %s never creates a topic or worker turn', async mode => {
+    await dispatch('a', `om_ask_only_lost_source_${mode}`, 'A long task');
+    const beforeWorkerInputs = mocks.workerInputs.length;
+    activeSessions.clear(); // The alias owner closes while ask-only routing is in flight.
+    const messageId = `om_ask_only_lost_${mode}`;
+    const data = message('b', messageId, '两个都不要') as any;
+    data.message.root_id = 'om_folded_ask_root';
+    data.message.thread_id = 'omt_folded_ask_root';
+    const ctx: RoutingContext = {
+      ...context(messageId), replyRootId: 'om_folded_ask_root', regularGroupTopLevel: false, askTextReplyOnly: true,
+    };
+
+    if (mode === 'direct') {
+      await handleRealNewTopic(data, ctx);
+    } else {
+      await __testOnly_dispatchHumanMessageViaHandlers(appId, {
+        ...handlers, handleThreadReply: handleRealThreadReply, handleNewTopic: handleRealNewTopic,
+      }, { data, ctx, ownsSession: false }, 0);
+    }
+
+    expect(mocks.workerInputs.slice(beforeWorkerInputs)).toEqual([]);
+    expect(activeSessions.size).toBe(0);
+  }, 30_000);
 
   it('drives the real live handler through durable B/C lanes and isolated worker turns', async () => {
     await dispatch('a', 'om_a1', 'A long task');

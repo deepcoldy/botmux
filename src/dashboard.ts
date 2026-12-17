@@ -511,7 +511,6 @@ import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, per
 import { buildApprovalConsoleUrl } from './setup/approval-scope-resolver.js';
 import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repair.js';
 import { checkVcMeetingPreflightScopes } from './setup/verify-permissions.js';
-import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
 import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
@@ -1761,10 +1760,6 @@ interface ResolvedDashboardSettings {
   sessionTitleMode: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default ON. */
   chatBotDiscovery: boolean;
-  /** Machine-wide opt-in TraeX herdr plugin bootstrap. Default OFF.
-   *  `recommendedSource`/`recommendedRef` are a non-default, author-recommended
-   *  source the SPA can offer as a one-click fill; never persisted unless picked. */
-  herdrTraexPlugin: { enabled: boolean; source: string; ref: string; recommendedSource: string; recommendedRef: string };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback?: boolean;
@@ -2561,13 +2556,6 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     localCliOpenMode: dashboard.localCliOpenMode ?? 'attach',
     sessionTitleMode: dashboard.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: dashboard.chatBotDiscovery !== false, // default ON
-    herdrTraexPlugin: {
-      enabled: dashboard.herdrTraexPlugin?.enabled === true,
-      source: dashboard.herdrTraexPlugin?.source ?? '',
-      ref: dashboard.herdrTraexPlugin?.ref ?? '',
-      recommendedSource: TRAEX_RECOMMENDED_SOURCE,
-      recommendedRef: TRAEX_RECOMMENDED_REF,
-    },
     codexRpcInput: dashboard.codexRpcInput === true, // default OFF until live-verified
     autoUpgradeCodexSessions: dashboard.autoUpgradeCodexSessions === true, // default OFF until live-verified
     terminalEffortWriteback: dashboard.terminalEffortWriteback === true,
@@ -6304,18 +6292,7 @@ const server = createServer(async (req, res) => {
           && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
         await broadcastOpenApiTransportReload();
       }
-      // Opt-in TraeX herdr plugin: when this write enabled it (with a spec),
-      // install right away instead of waiting for the next daemon restart, and
-      // echo the outcome back so the SPA can toast success/failure. No-op for
-      // any settings write that didn't touch herdrTraexPlugin (or left it off /
-      // spec-less). Runs in-daemon (herdr on PATH here); never throws.
-      const herdrTraexInstall = await maybeInstallTraexPluginOnSettingsChange(
-        typeof parsed === 'object' && parsed !== null && 'herdrTraexPlugin' in parsed,
-        result.settings.herdrTraexPlugin,
-      );
-      return jsonRes(res, 200, herdrTraexInstall
-        ? { ok: true, settings: result.settings, herdrTraexInstall }
-        : { ok: true, settings: result.settings });
+      return jsonRes(res, 200, { ok: true, settings: result.settings });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/autostart') {

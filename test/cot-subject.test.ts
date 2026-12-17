@@ -38,9 +38,10 @@ describe('subjectFromInputObject', () => {
     expect(subjectFromInputObject({ toolAction: 'Analyzing repository' })).toBe('Analyzing repository');
     expect(subjectFromInputObject({ toolSummary: 'Repo analysis' })).toBe('Repo analysis');
   });
-  it('description / prompt as last resort', () => {
-    expect(subjectFromInputObject({ description: '子任务', prompt: '做点事' })).toBe('子任务');
-    expect(subjectFromInputObject({ prompt: '做点事' })).toBe('做点事');
+  it('description / prompt / code as last resort (preserving higher-priority fields)', () => {
+    expect(subjectFromInputObject({ description: '子任务', prompt: '做点事', code: 'return 1;' })).toBe('子任务');
+    expect(subjectFromInputObject({ prompt: '做点事', code: 'return 1;' })).toBe('做点事');
+    expect(subjectFromInputObject({ code: 'const x = 1;\n  return x;' })).toBe('const x = 1; return x;');
   });
   it('blank / unknown / non-object → empty', () => {
     expect(subjectFromInputObject({ command: '   ' })).toBe('');
