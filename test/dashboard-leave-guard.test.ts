@@ -293,6 +293,22 @@ describe('createHashChangeHandler same-route query sync', () => {
     expect(canSync).not.toHaveBeenCalled();
   });
 
+  it('treats a synthetic hashchange (oldURL empty) as an explicit remount and never re-guards', () => {
+    release = setLeaveGuard(() => PROMPT);
+    confirmMock.mockResolvedValue(false);
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route, canSyncSameRoute: canSync });
+    // Routed hash is stale relative to the replaceState-normalized current hash.
+    location.hash = '#/bot-defaults?tab=security';
+    onHashChange({ oldURL: '' } as HashChangeEvent);
+    // Synthetic ⌘K replay: navigateToHash already asked the guard; the shell
+    // must remount rather than prompt again or take the in-place shortcut.
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(canSync).not.toHaveBeenCalled();
+    expect(confirmMock).not.toHaveBeenCalled();
+    release?.();
+  });
+
   it('uses event.oldURL as the guard source so replaceState-normalized queries revert correctly', () => {
     release = setLeaveGuard(() => PROMPT);
     confirmMock.mockResolvedValue(false);

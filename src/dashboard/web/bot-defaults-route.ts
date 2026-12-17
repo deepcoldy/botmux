@@ -92,12 +92,13 @@ export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): B
  * 同一路由下的 query 变化是否可以只做原地状态同步。
  *
  * 只含 bot/provider/tab 的变化由页面自己的 hashchange 监听同步；一旦带了 `section` /
- * `field` 这类一次性落点参数（典型来源：在本页打开 ⌘K 选区块），仍需壳层整页重挂来
- * 重新消费深链、滚动定位，否则落点不会生效。这也与需求「仅 query（bot/tab）变化时原地同步」一致。
+ * `field` 这类一次性落点参数（典型来源：在本页打开 ⌘K 选区块），或桌面壳的一次性
+ * `open` 动作，仍需壳层整页重挂来重新消费 / 定位，否则副作用不会执行。这也与需求
+ * 「仅 query（bot/tab）变化时原地同步」一致。
  */
 export function botDefaultsQuerySyncsInPlace(hash: string): boolean {
   const queryIndex = hash.indexOf('?');
   if (queryIndex < 0) return true;
   const params = new URLSearchParams(hash.slice(queryIndex + 1));
-  return !params.has('section') && !params.has('field');
+  return !params.has('section') && !params.has('field') && !params.has('open');
 }

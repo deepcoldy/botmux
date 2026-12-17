@@ -36,12 +36,16 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function newPage(): Promise<Page> {
+async function newPage(extraBots?: Array<Record<string, unknown>>): Promise<Page> {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
   page.setDefaultTimeout(10_000);
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(botDefaultsLayoutApi(path)) }).catch(() => {});
+    const body = botDefaultsLayoutApi(path);
+    if (extraBots && path === '/api/bots' && body && Array.isArray((body as { bots?: unknown[] }).bots)) {
+      (body as { bots: unknown[] }).bots = [...(body as { bots: unknown[] }).bots, ...extraBots];
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }).catch(() => {});
   });
   return page;
 }
@@ -151,6 +155,61 @@ describe('Oncall workbench browser history', () => {
       await expect.poll(() => page.locator('#bd-panel-common .bd-tile').first().isVisible()).toBe(true);
       // The unavailable Oncall panel must not exist at all for this bot.
       expect(await page.locator('#bd-panel-oncall').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('re-adds the current bot when a same-route hash navigation drops ?bot, and keeps it on Oncall push + reload', async () => {
+    const page = await newPage();
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+
+      // 模拟本页 ⌘K 分类项 / 侧栏裸 #/bot-defaults：同路径跳转但不带 bot。
+      await page.evaluate(() => { location.hash = '#/bot-defaults?tab=security'; });
+      // 选中的 Bot 必须被 replace 补回当前条目，而不是让 URL 永久丢失 bot。
+      await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project');
+
+      await page.locator('#bd-tab-oncall').click();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => {
+        const hashQuery = new URL(page.url()).hash.split('?')[1] ?? '';
+        const p = new URLSearchParams(hashQuery);
+        return p.get('bot') === 'cli_project' && p.get('tab') === 'oncall';
+      }).toBe(true);
+
+      // 刷新 / 分享必须仍落在 cli_project 的 Oncall，而不是名单第一个 apiOnly Bot。
+      await page.reload();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('crumb back after an external jump to another bot Oncall returns that bot config, not the stale first bot', async () => {
+    const secondBot = {
+      larkAppId: 'cli_project_b', botName: '项目助理 B', cliId: 'claude-code', online: true,
+      defaultWorkingDir: '/workspace/project-b',
+    };
+    const page = await newPage([secondBot]);
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      await page.locator('#bd-tab-oncall').click();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      // 回到 A 配置，再经外部 hash 导航直接进入 B 的 Oncall（同挂载、非本页 push）。
+      await page.goBack();
+      await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project');
+      await page.evaluate(() => { location.hash = '#/bot-defaults?bot=cli_project_b&tab=oncall'; });
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => new URL(page.url()).hash).toContain('bot=cli_project_b');
+
+      await page.locator('.oc-crumb > button.oc-link').first().click();
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      // 必须回到当前 B Bot 的配置页，而不是历史里的 A。
+      await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project_b');
     } finally {
       await page.close();
     }

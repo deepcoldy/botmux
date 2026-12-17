@@ -138,6 +138,12 @@ export function createHashChangeHandler(deps: {
   let routedHash = location.hash || '#/';
   return (event?: HashChangeEvent) => {
     const target = location.hash || '#/';
+    // A synthetic `new HashChangeEvent('hashchange')` (⌘K same-hash replay) has
+    // oldURL === ''; navigateToHash already ran the leave guard before replaying,
+    // and it is an explicit request to remount, so skip the guard and the
+    // query-only in-place path below. Real browser hashchange events always carry
+    // a non-empty oldURL.
+    const synthetic = Boolean(event && event.oldURL === '');
     // A locale flag rewritten onto the same page keeps that page mounted, so it
     // now owns this hash too; leaving it later must still go through the guard.
     // A locale change that also switches page is not routed (as before), so the
@@ -150,13 +156,13 @@ export function createHashChangeHandler(deps: {
     // page replaceState'd its query (which fires no hashchange). Manual dispatches
     // / unit calls without an event fall back to the tracked routed hash.
     const from = hashFromFullUrl(event?.oldURL) ?? routedHash;
-    if (target !== routedHash && holdHashNavigation(from, target)) return;
+    if (!synthetic && target !== routedHash && holdHashNavigation(from, target)) return;
     const samePath = pagePath(target) === pagePath(routedHash);
     const sameHash = target === routedHash;
     routedHash = target;
     // Identical hash (same-hash replay from ⌘K / navigateToHash) deliberately
     // falls through to route(): the page must re-read its deep-link params.
-    if (samePath && !sameHash && deps.canSyncSameRoute?.(from, target)) {
+    if (!synthetic && samePath && !sameHash && deps.canSyncSameRoute?.(from, target)) {
       deps.syncSameRoute?.(from, target);
       return;
     }

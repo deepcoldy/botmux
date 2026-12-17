@@ -64,5 +64,7 @@ describe('bot-defaults hash route helpers', () => {
     // One-shot locate params must still force a full route/remount to consume.
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&section=agent')).toBe(false);
     expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?tab=oncall&field=foo')).toBe(false);
+    // Desktop one-shot open action is consumed by route(), so it also remounts.
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?open=bot-onboarding')).toBe(false);
   });
 });

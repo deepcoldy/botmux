@@ -1003,7 +1003,11 @@ export function normalizeDeepLinkForBot(
   // 调用方可能传飞书 BotDefaultsRow 或企微 WecomConnectionDto；只有飞书形态的 brand/apiOnly 参与判定。
   const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
   const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
-  if (oncallWorkspace || !link.section) return link;
+  if (oncallWorkspace) return link;
+  // 不支持 Oncall 工作台的形态：裸 tab=oncall（没有 section）也要确定性降级到 common，
+  // 否则深链消费 effect 会把 tab 写回 oncall、与 Bot 形态归一化 effect 竞争写同一个参数。
+  if (link.tab === 'oncall' && !link.section) return { ...link, tab: 'common' };
+  if (!link.section) return link;
   if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
     const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
     if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
@@ -1215,21 +1219,29 @@ export function BotDefaultsPage() {
   const [modifiedOnly, setModifiedOnly] = useState(false);
   const [summaryTarget, setSummaryTarget] = useState<BotDefaultsDeepLink | null>(null);
   const clearFilter = () => { setFilterQuery(''); setModifiedOnly(false); };
-  // 最近一次由本页推入的 Oncall 历史条目：页内「← Bot 配置」据此走 history.back()，
-  // 深链直入 / 刷新后该 ref 为 false，改为显式写回配置路由。
-  const oncallPushRef = useRef(false);
+  // 每次同路由 hashchange 自增：让「URL 上的 bot 与当前选中 Bot 对账」effect 在 hash 被
+  // 外部改成不带 bot 的同路由 query 时也能重新执行（selectedAppId 不变时依赖不会触发）。
+  const [hashNonce, setHashNonce] = useState(0);
+  // 当前这条 Oncall 历史条目是否由本页点击 Tab 推入。不能用挂载级粘性布尔：同一次挂载内
+  // 若又被外部 hash 导航带到另一个 Bot 的 Oncall，旧标记会让面包屑 history.back() 回到错的 Bot。
+  const oncallOwnEntryRef = useRef(false);
+  const pendingOwnOncallPushRef = useRef(false);
   const persistTabToHash = (tab: BotDefaultsTab) => {
     const currentHash = typeof location === 'undefined' ? '' : location.hash;
+    const currentQuery = parseBotDefaultsHash(currentHash);
     if (tab === 'oncall') {
       // 切入 Oncall 是一条明确的新历史条目，浏览器 Back 才会回到进入前的 Bot 配置页。
-      if (parseBotDefaultsHash(currentHash).tab !== 'oncall') {
-        pushCurrentHash(withBotDefaultsQuery(currentHash, { tab: 'oncall' }));
-        oncallPushRef.current = true;
+      if (currentQuery.tab !== 'oncall') {
+        // 防御：个别同路由跳转可能把 ?bot 丢掉，推入时用内存里的当前 Bot 兜底，保证 URL 可刷新/分享。
+        const bot = currentQuery.bot ?? selectedAppId;
+        pendingOwnOncallPushRef.current = true;
+        pushCurrentHash(withBotDefaultsQuery(currentHash, { tab: 'oncall', bot: bot ?? undefined }));
       }
       return;
     }
-    // 其它分类只对齐当前条目上的 tab，不额外污染历史栈。
-    replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab }));
+    // 其它分类只对齐当前条目上的 tab，不额外污染历史栈；同样补回可能缺失的 bot。
+    const bot = currentQuery.bot ?? selectedAppId;
+    replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
   };
   const handleTabChange = (tab: BotDefaultsTab) => {
     setSummaryTarget(null);
@@ -1238,12 +1250,12 @@ export function BotDefaultsPage() {
   };
   const handleOncallBack = () => {
     clearFilter();
-    if (oncallPushRef.current && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
+    if (oncallOwnEntryRef.current && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
       // 与浏览器返回完全同一条路径：回到推入 Oncall 之前的配置条目（保留其 tab / bot）。
       window.history.back();
       return;
     }
-    // 深链直入 / 刷新落在 Oncall：没有可回退的同页条目，显式打开当前 Bot 的配置页。
+    // 深链直入 / 刷新 / 外部导航带来的 Oncall 条目：没有可信任的同页前驱，显式打开当前 Bot 配置页。
     setActiveTab('common');
     pushCurrentHash(botDefaultsConfigHash({ bot: selectedAppId }));
   };
@@ -1369,6 +1381,12 @@ export function BotDefaultsPage() {
       setActiveTab(canonicalTab(tab));
     };
     const selectHash = () => {
+      // 区分这条 hashchange 是否为本页点击 Oncall 触发的自有 push；其余（浏览器 Back/Forward、
+      // ⌘K、外部深链）都视为外部条目——面包屑不能假定其前驱一定是当前 Bot 的配置页。
+      oncallOwnEntryRef.current = pendingOwnOncallPushRef.current;
+      pendingOwnOncallPushRef.current = false;
+      // 触发 bot 对账 effect：外部 hash 可能把 ?bot 丢掉，而 selectedAppId 未必变化。
+      setHashNonce(value => value + 1);
       setRevertDirectAppId(null);
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
@@ -1420,6 +1438,7 @@ export function BotDefaultsPage() {
 
   // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
   // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
+  // hashNonce 让外部 hashchange 把 ?bot 丢掉（⌘K 裸 tab 项 / 侧栏裸路由）后也能补回。
   // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
   useEffect(() => {
     if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
@@ -1430,7 +1449,7 @@ export function BotDefaultsPage() {
       typeof location === 'undefined' ? '' : location.hash,
       { bot: selectedAppId, provider: null },
     ));
-  }, [selectedAppId, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
+  }, [selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
