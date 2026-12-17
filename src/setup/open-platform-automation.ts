@@ -2249,6 +2249,33 @@ export async function automateOpenPlatformSetup(
   // Web 创建的是普通企业自建应用（不是 SDK PersonalAgent），需要显式开启
   // 机器人能力并把事件接收方式切到长连接。对已启用的 SDK/已有应用重复调用
   // 是幂等的；这里设为致命步骤，因为缺任一项 daemon 都无法正常收消息。
+  //
+  // 事件通道的窄窗口复查：开头的保护读取只证明了运行开始时的模式，而那次读取
+  // 到下面这个无条件 event/switch 之间隔着 redirect/scope/权限范围等多次写，
+  // 真实耗时不短。外部操作者或另一套集成可能在这个窗口里把应用改成 HTTP 接收；
+  // 在主劫持写之前立刻再读一次。读取失败同样 fail-closed，与开头守卫一致。
+  if (options.preserveExternalEventMode === true) {
+    try {
+      const preSwitchEventState = extractOpenPlatformEventState(
+        await postJson(`/developers/v1/event/${options.appId}`, { needEventDetail: true }),
+      );
+      if (isExternalHttpDeliveryState({
+        mode: preSwitchEventState.eventMode,
+        requestUrl: preSwitchEventState.requestUrl,
+      })) {
+        return externalDeliverySkipResult(
+          `eventMode=${preSwitchEventState.eventMode ?? 'unknown'}`
+          + `${preSwitchEventState.requestUrl ? '，已配置事件 HTTP 地址' : ''}`,
+        );
+      }
+    } catch (err: any) {
+      const message =
+        `后台自愈在切换事件接收方式前无法读取当前模式（${safeErrorMessage(err)}）。`
+        + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；请稍后重试。';
+      console.warn(`[${options.appId}] ${message}`);
+      return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+    }
+  }
   try {
     await postJson(`/developers/v1/robot/switch/${options.appId}`, { clientId: options.appId, enable: true });
     await postJson(`/developers/v1/event/switch/${options.appId}`, { clientId: options.appId, eventMode: 4 });

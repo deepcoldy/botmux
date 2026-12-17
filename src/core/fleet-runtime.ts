@@ -322,7 +322,11 @@ export function resolveFleetBots(): FleetBotSpec[] {
  *  and explicitly disabled rows are intentionally absent; the dashboard is
  *  appended separately by resolveFleetMembers(), so operators retain a
  *  recovery surface. Raw array indexes are always preserved: a middle entry
- *  being skipped must not shift later bots' BOTMUX_BOT_INDEX / process names. */
+ *  being skipped must not shift later bots' BOTMUX_BOT_INDEX / process names.
+ *
+ *  `includeDisabled` is the raw-slot projection for stop-bot cleanup: it keeps
+ *  EVERY slot (including cyclic/retired rows), because a stop must be able to
+ *  address a process left over from before the row was disabled or retired. */
 export function resolveFleetBotsFromEntries(
   list: readonly unknown[],
   options: { includeDisabled?: boolean } = {},
@@ -341,11 +345,10 @@ export function resolveFleetBotsFromEntries(
       appId: typeof bot.larkAppId === 'string' ? bot.larkAppId : '',
       botIndex: index,
     };
-  }).filter(spec =>
-    (options.includeDisabled || !isBotEntryDisabled(list[spec.botIndex]))
-    && !cyclicAppIds.has(spec.appId)
-    && !retiredIndexes.has(spec.botIndex),
-  );
+  }).filter(spec => options.includeDisabled
+    || (!isBotEntryDisabled(list[spec.botIndex])
+      && !cyclicAppIds.has(spec.appId)
+      && !retiredIndexes.has(spec.botIndex)));
 }
 
 const LOG_DIR = join(CONFIG_DIR, 'logs');

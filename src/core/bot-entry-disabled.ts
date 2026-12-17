@@ -15,3 +15,20 @@ export function isBotEntryDisabled(entry: unknown): boolean {
     && (entry as Record<string, unknown>).disabled === true,
   );
 }
+
+/**
+ * The `start-bot` activation gate verdict for a disabled slot, or `null` when
+ * the entry is not disabled. Kept as a pure seam so the CLI gate is testable
+ * without spawning the whole command.
+ */
+export function disabledBotStartRejection(
+  appId: string,
+  entry: unknown,
+): { ok: false; reason: 'not_ready'; message: string } | null {
+  if (!isBotEntryDisabled(entry)) return null;
+  return {
+    ok: false,
+    reason: 'not_ready',
+    message: `appId ${appId} is disabled in bots.json (disabled: true); set it to false or remove the field, then retry start-bot (or run botmux restart)`,
+  };
+}

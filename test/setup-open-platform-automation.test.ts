@@ -3727,6 +3727,72 @@ describe('automateOpenPlatformSetup', () => {
     expect(sub.state.callbackMode).toBe(4);
   });
 
+  it('event pre-switch recheck stops when delivery flips to HTTP after the top guard', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const flipFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 is the top-of-run guard; read 2 is the immediate pre-switch
+      // re-check. An external actor flips the mode in that narrow window.
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 2) sub.state.eventMode = 1;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-event-flip-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: flipFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+    expect(calls.some(url => url.includes('/event/switch/'))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+  });
+
+  it('callback late recheck stops when delivery flips to HTTP after the top guard', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const flipFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 is the top-of-run guard; read 2 is the pre-callback-switch
+      // readback. Flip in between to exercise the narrow-window recheck.
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 2) sub.state.callbackMode = 1;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-callback-flip-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: flipFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+    expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+  });
+
   it('is idempotent: already-subscribed apps get no event/callback update calls', async () => {
     const sub = openPlatformSubscriptionMock('cli_x', {
       initial: {

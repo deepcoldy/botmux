@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadBotConfigAtIndex, loadBotConfigs, parseBotConfigsFromText } from '../src/bot-registry.js';
 import { resolveFleetBotsFromEntries } from '../src/core/fleet-runtime.js';
+import { disabledBotStartRejection } from '../src/core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { findInvalidFleetCredentials } from '../src/setup/local-bot.js';
 import { findQuotaFallbackCycles } from '../src/services/quota-fallback.js';
@@ -68,6 +69,39 @@ describe('disabled bots.json entries', () => {
     expect(validateBotConfigEntries([{ ...ROWS[0], disabled: 'true' }])).toMatchObject({ ok: false });
     expect(() => parseBotConfigsFromText(JSON.stringify([{ ...ROWS[0], disabled: 1 }])))
       .toThrow(/disabled must be a boolean/);
+  });
+
+  it('exposes the start-bot rejection as a pure gate verdict', () => {
+    expect(disabledBotStartRejection('cli_x', { disabled: true })).toMatchObject({
+      ok: false,
+      reason: 'not_ready',
+    });
+    expect(disabledBotStartRejection('cli_x', { disabled: false })).toBeNull();
+    expect(disabledBotStartRejection('cli_x', undefined)).toBeNull();
+  });
+
+  it('raw-slot projection for stop-bot keeps cyclic/retired slots addressable', () => {
+    const handoff = (targetAppId: string) => ({
+      enabled: true as const,
+      targetAppId,
+      kinds: ['usage' as const],
+      message: 'continue',
+    });
+    const rows = [
+      { larkAppId: 'cli_a', quotaFallbackBot: handoff('cli_b') },
+      { larkAppId: 'cli_b', quotaFallbackBot: handoff('cli_a') },
+      { larkAppId: 'cli_retired', disabled: true, cliId: 'gemini' },
+    ];
+    // Normal fleet projection starts none of these: the pair is cyclic and the
+    // third row is both disabled and retired.
+    expect(resolveFleetBotsFromEntries(rows).map(spec => spec.botIndex)).toEqual([]);
+    // Stop cleanup must still resolve every raw slot by its stable index.
+    expect(resolveFleetBotsFromEntries(rows, { includeDisabled: true })
+      .map(spec => [spec.appId, spec.botIndex])).toEqual([
+      ['cli_a', 0],
+      ['cli_b', 1],
+      ['cli_retired', 2],
+    ]);
   });
 
   it('removes disabled bots from quota-fallback cycle detection', () => {

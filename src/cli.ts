@@ -146,7 +146,7 @@ import {
   writeBotsJsonAtomic as writeBotsAtomic,
 } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
-import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { disabledBotStartRejection, isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from './setup/bots-config-validation.js';
 import {
   formatStopIfEmptyCliOutcome,
@@ -4495,13 +4495,8 @@ async function ensureBotDaemonStopped(
  * deactivating) is orthogonal to how the daemon is launched and is preserved.
  */
 function validateBotActivationGate(appId: string, bot: any): StartBotLiveResult | null {
-  if (isBotEntryDisabled(bot)) {
-    return {
-      ok: false,
-      reason: 'not_ready',
-      message: `appId ${appId} is disabled in bots.json (disabled: true); set it to false or remove the field, then retry start-bot (or run botmux restart)`,
-    };
-  }
+  const disabledRejection = disabledBotStartRejection(appId, bot);
+  if (disabledRejection) return disabledRejection;
   if (bot?.activationPending === true) {
     return { ok: false, reason: 'not_ready', message: `appId ${appId} is still activation pending` };
   }
