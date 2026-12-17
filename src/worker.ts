@@ -11968,7 +11968,10 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     // composer evidence is the final fence.
     if (isPromptReady && !traexAutoModelSwitching && !traexQuotaPending
       && !traexAutoModelPreflightPending && controller.awaitingModelActivity()) {
-      controller.beginTurn(head.turnId, { retainCurrentModel: true });
+      // Retain-only: even if the current model vanished from the catalog,
+      // register the turn and clear the stale latch instead of bailing on a
+      // catalog_unavailable switch. The write-edge catalog guard fences write.
+      controller.beginRetainedTurn(head.turnId);
     }
     return false;
   }

@@ -87,6 +87,27 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.pendingMessages).toEqual([]);
   });
 
+  it('registers a noReplay turn and clears the latch via retain-only even when catalog removed the current model', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const controller = scope.traexAutoModelController;
+    // The write-edge catalog fence routes the removed model into switch recovery;
+    // isolate that separate path here (its executor is wired in integration).
+    scope.executeTraexAutoModelSwitch = vi.fn(() => true);
+    // Catalog now lists only backup; core (the predecessor's model) is gone.
+    controller.observeModelCatalog(new Set(['backup']));
+    scope.pendingMessages[0].noReplay = true;
+    controller.markInputSubmitted('previous');
+    expect(controller.awaitingModelActivity()).toBe(true);
+    await h.flush();
+    await Promise.resolve();
+    // The retain-only registration must commit the new turn and clear the
+    // predecessor latch instead of bailing on the catalog_unavailable switch.
+    expect(controller.currentTurnId()).toBe('next');
+    expect(controller.currentModelIndex()).toBe(0);
+    expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
   it('keeps the queued presentation stable across admission holds and enters the write cycle only on release', async () => {
     const h = idleAdmissionHarness();
     const { scope } = h;

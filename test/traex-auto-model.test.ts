@@ -749,6 +749,30 @@ describe('controller switch source consistency', () => {
     expect(controller.awaitingModelActivity()).toBe(true);
   });
 
+  it('beginRetainedTurn registers and clears the latch even when the current model left the catalog', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('previous');
+    controller.markInputSubmitted('previous');
+    // Catalog no longer offers core; ordinary beginTurn would bail on a switch.
+    controller.observeModelCatalog(new Set(['backup']));
+    expect(controller.catalogAdmissionDecision('next')?.kind).toBe('switch');
+
+    controller.beginRetainedTurn('next');
+    expect(controller.currentTurnId()).toBe('next');
+    expect(controller.currentModelIndex()).toBe(0);
+    expect(controller.currentModel()).toBe('core');
+    expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
+  it('beginRetainedTurn is a no-op for the same turn so a live latch is preserved', () => {
+    const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup'], queueTimeoutMs: 5_000 });
+    controller.beginTurn('turn');
+    controller.markInputSubmitted('turn');
+    controller.beginRetainedTurn('turn');
+    expect(controller.currentTurnId()).toBe('turn');
+    expect(controller.awaitingModelActivity()).toBe(true);
+  });
+
   it('rejects a proposal after the observed model changes without advancing the controller', () => {
     const controller = new TraexAutoModelController({ enabled: true, models: ['core', 'backup', 'last'], queueTimeoutMs: 5_000 });
     controller.beginTurn('turn');
