@@ -101,9 +101,10 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   };
 });
 
-import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, syncGatewayAbsorptions, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
-import { absorbedHostForTurn } from '../src/core/turn-absorption-state.js';
+import { absorbedHostForTurn, recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { EventEmitter } from 'node:events';
@@ -243,10 +244,31 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
     expect(ds.idempotentAsyncTurns!.get('turn-silent')).toBeUndefined();
   });
 
-  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered'] as const)(
-    'settles all merged Codex gateway members on the host receipt alone (%s)', async kind => {
+  it('does not retire a live request from a previous gateway receipt without opt-in', () => {
     vi.stubEnv('BOTMUX_CORE_ONLY', '1');
     vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    try {
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.chatId = ds.session.chatId = 'http_async_fixture';
+      ds.asyncTriggerResults = new Map([['trg_member', { status: 'pending', createdAt: 1 }]]);
+      recordTurnAbsorption(ds, 'trg_member', 'trg_host');
+      lookupMock.mockReturnValue({ ownerLarkAppId: ds.larkAppId,
+        result: { status: 'completed', completedAt: 2, absorbedTurnIds: ['trg_member'] } });
+      syncGatewayAbsorptions(ds, 'trg_host');
+      expect(ds.asyncTriggerResults.get('trg_member')?.status).toBe('pending');
+      expect(ds.settledHttpTerminalTurns?.has('trg_member')).toBeFalsy();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered', 'no opt-in'] as const)(
+    'only settles merged Codex members when the gateway opted in (%s)', async kind => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, kind === 'no opt-in' ? undefined : '1');
     const store = await vi.importActual<typeof import('../src/services/async-trigger-store.js')>('../src/services/async-trigger-store.js');
     const originalDir = config.session.dataDir;
     const dir = mkdtempSync(join(tmpdir(), 'gateway-absorption-'));
@@ -264,7 +286,7 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
       const final = () => (ds.worker as any).emit('message', {
         type: 'final_output', sessionId: ds.session.sessionId, turnId: 'trg_host', lastUuid: 'trg_host', content: 'only answer',
       });
-      if (kind === 'transcript') {
+      if (kind === 'transcript' || kind === 'no opt-in') {
         final();
         await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_host')?.status).toBe('completed'));
       }
@@ -272,6 +294,15 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
         absorbedTurnIds: ids.slice(0, 2),
         ...(kind === 'nothing_to_send' || kind === 'explicit_final_delivered' ? { outputDisposition: kind } : {}),
       }));
+      if (kind === 'no opt-in') {
+        // The normal live grouping still runs, even with a mixed-version
+        // worker. It must not close a different HTTP request on disk.
+        await vi.waitFor(() => expect(absorbedHostForTurn(ds, 'trg_member')?.hostTurnId).toBe('trg_host'));
+        expect(ds.asyncTriggerResults!.get('trg_member')?.status).toBe('pending');
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_member')?.result.status).toBe('pending');
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_host')?.result.absorbedTurnIds).toBeUndefined();
+        return;
+      }
       if (kind === 'late transcript') {
         await vi.waitFor(() => expect(store.lookupStrict(ds.session.sessionId, 'trg_host')?.result.absorbedTurnIds).toEqual(ids.slice(0, 2)));
         expect(store.lookupStrict(ds.session.sessionId, 'trg_member')?.result.status).toBe('pending');

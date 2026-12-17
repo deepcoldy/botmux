@@ -12,6 +12,7 @@ import { atomicWriteFileSync } from '../src/utils/atomic-write.js';
 import { isValidMarkerIdentityTurnId } from '../src/core/turn-id-shape.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { gatewayMergedTurnsEnabled, NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 import { advanceAncestorSessionTurn, readProcessStartIdentity, resolveSessionContext } from '../src/core/session-marker.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
 import { bridgeGateInputForTurn, bridgePostText, hasDeliveredFinalBridgeMarker, shouldSuppressStructuredFallback, structuredFallbackKind } from '../src/services/bridge-fallback-gate.js';
@@ -225,6 +226,9 @@ describe('structured turn send attribution retirement', () => {
 });
 
 describe('structured bridge terminal delivery', () => {
+  const gateway = { BOTMUX_CORE_ONLY: '1', BOTMUX_NATIVE_GATEWAY_CORE: '1' };
+  const optedIn = () => gatewayMergedTurnsEnabled({ ...gateway, [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1' });
+
   function emitOne(turn: CodexPendingTurn | CodexBridgeQueue, overrides: Record<string, unknown> = {}) {
     const scope: Record<string, any> = {
       sessionId: 'sid', universalOutputHandoff: false,
@@ -274,7 +278,7 @@ describe('structured bridge terminal delivery', () => {
     const send = vi.fn();
     const terminals = emitOne(queue, {
       lastInitConfig: { cliId: 'codex', apiOnly: true, chatId: 'http_async_fixture' },
-      isNativeGatewayCoreProcess: () => true, codexRpcEngine: undefined, send,
+      gatewayMergedTurnsEnabled: optedIn, codexRpcEngine: undefined, send,
       bridgeGateInputForTurn, bridgePostText, hasDeliveredFinalBridgeMarker,
       shouldSuppressStructuredFallback, structuredFallbackKind, deliveredFinalFailureNoticeSuppressed: () => false,
       ...overrides,
@@ -305,9 +309,14 @@ describe('structured bridge terminal delivery', () => {
       }]));
   });
 
-  it('keeps the original gateway behavior outside the managed core', () => {
-    const { terminals } = mergedGatewayTurn('one answer', { isNativeGatewayCoreProcess: () => false });
-    expect(terminals.map(args => args[0])).toEqual(['trg_4']);
+  it('keeps the single terminal for a gateway without opt-in and for a standalone core', () => {
+    for (const env of [gateway, { BOTMUX_CORE_ONLY: '1', [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1' }]) {
+      const { terminals, send } = mergedGatewayTurn('one answer', {
+        gatewayMergedTurnsEnabled: () => gatewayMergedTurnsEnabled(env),
+      });
+      expect(terminals.map(args => args[0])).toEqual(['trg_4']);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'trg_4', content: 'one answer' }));
+    }
   });
 
   it('propagates an unsuccessful native execution to all folded gateway triggers', () => {
@@ -318,7 +327,7 @@ describe('structured bridge terminal delivery', () => {
       finalText: '', markTimeMs: 200,
     }, {
       lastInitConfig: { cliId: 'codex', apiOnly: true, chatId: 'http_async_fixture' },
-      isNativeGatewayCoreProcess: () => true, codexRpcEngine: undefined, hasDeliveredFinalBridgeMarker,
+      gatewayMergedTurnsEnabled: optedIn, codexRpcEngine: undefined, hasDeliveredFinalBridgeMarker,
     });
     expect(terminals.map(args => [args[0], args[1], args[2], args[7]])).toEqual([
       ['trg_failed', 'failed', 'provider_error', 'provider failed'],

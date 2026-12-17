@@ -42,7 +42,7 @@ import { bytecloudExportBlocked, persistBytedcliStrictSession, bytedcliStrictMar
 import { markBytedcliStrictSession, acceptBytedcliWorkerContainment } from './bytedcli-broker-containment.js';
 import { bytedcliWorkerRetirementPending, deferBytedcliWorkerRetirement } from './bytedcli-worker-retirement.js';
 import { NATIVE_GATEWAY_CORE_CREDENTIAL_ENV } from './native-gateway-credential.js';
-import { isNativeGatewayCoreProcess } from './runtime-mode.js';
+import { gatewayMergedTurnsEnabled } from './runtime-mode.js';
 import { rememberCoreOnlyGoal, rememberCoreOnlyLimit } from './core-only-progress.js';
 import { ensureClaudeFolderTrust } from './claude-folder-trust.js';
 import { cascadeTiming } from './cli-idle-wait.js';
@@ -39886,7 +39886,7 @@ function setupWorkerHandlers(
         // execution recovery) finishes the group in the host's strict write.
         const gatewayGroup = confirmedHostMembers.size > 0 && msg.status === 'completed'
           && msg.outputDisposition !== 'boundary_unobserved' && msg.dispatchAttempt === undefined
-          && effectiveCliId === 'codex' && isNativeGatewayCoreProcess() && ds.chatId.startsWith('http_async_')
+          && effectiveCliId === 'codex' && gatewayMergedTurnsEnabled() && ds.chatId.startsWith('http_async_')
           && !ds.session.vcMeetingReceiver && msg.sessionId === ds.session.sessionId && msg.turnId.startsWith('trg_');
         if (gatewayGroup) {
           try {
@@ -44814,7 +44814,7 @@ function rememberHttpTerminal(ds: DaemonSession, turnId: string): void {
 /** Both final_output and the host terminal can be the second half of the
  * receipt. Retire live state only after their joint durable commit. */
 export function syncGatewayAbsorptions(ds: DaemonSession, hostId: string): void {
-  if (!isNativeGatewayCoreProcess() || !ds.chatId.startsWith('http_async_') || !absorbedMembersOfHost(ds, hostId).length) return;
+  if (!gatewayMergedTurnsEnabled() || !ds.chatId.startsWith('http_async_') || !absorbedMembersOfHost(ds, hostId).length) return;
   const host = asyncTriggerStore.lookup(ds.session.sessionId, hostId);
   if (!host || host.ownerLarkAppId !== ds.larkAppId || host.result.status === 'pending') return;
   for (const id of host.result.absorbedTurnIds ?? []) {

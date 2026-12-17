@@ -12,6 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 
 let tempDir: string;
 
@@ -83,6 +84,50 @@ describe('recordPending + lookup', () => {
 });
 
 describe('managed gateway shared native completions', () => {
+  beforeEach(() => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '1');
+  });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('leaves requests independent without opt-in, including an earlier incomplete group on disk', () => {
+    for (const id of ['trg_member', 'trg_host', 'trg_other']) recordPending('s', id, 1, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupStrict('s', 'trg_host')?.result.absorbedTurnIds).toEqual(['trg_member']);
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    repairPendingCompletion('s', 'trg_host', 'app', 1, 'host answer');
+    const host = lookupStrict('s', 'trg_host')?.result;
+    expect(host?.content).toBe('host answer');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_other']);
+    expect(lookupStrict('s', 'trg_host')?.result).toEqual(host);
+    for (const id of ['trg_member', 'trg_other']) {
+      expect(lookupStrict('s', id)?.result).toEqual({ status: 'pending', createdAt: 1 });
+    }
+  });
+
+  it('validates extension fields only when the core opted in', () => {
+    recordCompletedStrict('s', 'trg_host', 'answer', 2, 'app');
+    const path = join(tempDir, 'async-triggers', 's.json');
+    const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+    snapshot.results.trg_host.absorbedTurnIds = 'invalid';
+    writeFileSync(path, JSON.stringify(snapshot));
+    expect(() => lookupStrict('s', 'trg_host')).toThrow();
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    expect(lookupStrict('s', 'trg_host')?.result.content).toBe('answer');
+  });
+
+  it('does not follow old links or reject independent output on a core without opt-in', () => {
+    recordPending('s', 'trg_member', 1, 'app');
+    recordCompletedStrict('s', 'trg_host', 'host answer', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')?.output.content).toBe('host answer');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, '0');
+    expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toBeUndefined();
+    expect(recordCompletedStrict('s', 'trg_member', 'own answer', 3, 'app')).toBe('completed');
+    expect(lookupStrict('s', 'trg_member')?.result.content).toBe('own answer');
+  });
+
   it('recovers a deferred host after restart, preserving cancellation, unrelated triggers and an independent answer', () => {
     const ids = ['trg_member', 'trg_cancel', 'trg_own', 'trg_unrelated', 'trg_host', 'trg_next'];
     ids.forEach((id, i) => recordPending('s', id, i, 'app'));

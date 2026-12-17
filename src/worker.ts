@@ -1241,7 +1241,7 @@ import { parseDaemonIpcPort } from './utils/daemon-discovery.js';
 import { withCodexAppContext } from './utils/codex-app-context.js';
 import { resolveCodexAppFinalTurnIdentity } from './adapters/cli/codex-app-turn.js';
 import { appRunnerSilenceDisposition, runnerFinalOutcome } from './services/runner-final-outcome.js';
-import { isNativeGatewayCoreProcess } from './core/runtime-mode.js';
+import { gatewayMergedTurnsEnabled, isNativeGatewayCoreProcess } from './core/runtime-mode.js';
 import { MinimaxFinalReceiver } from './services/minimax-final-control.js';
 import { RunnerControlDecoder } from './adapters/cli/runner-control-channel.js';
 import {
@@ -29509,7 +29509,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
     if (turn.steeredMidTurn && turn.sourceTurnId && turn.supersededTurns?.length
       && lastInitConfig?.cliId === 'codex' && lastInitConfig.apiOnly === true
-      && lastInitConfig.chatId?.startsWith('http_async_') && isNativeGatewayCoreProcess()
+      && lastInitConfig.chatId?.startsWith('http_async_') && gatewayMergedTurnsEnabled()
       && !adoptMode && !codexRpcEngine && !turn.isLocal && !turn.isScheduled
       && turn.dispatchAttempt === undefined && turn.turnId.startsWith('trg_')) {
       const members = turn.supersededTurns.filter(member => member.dispatchAttempt === undefined

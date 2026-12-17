@@ -76,7 +76,7 @@ export function scrubWorkflowWorkerEnv(env: NodeJS.ProcessEnv): void {
  * gateway's managed-core launcher starts (core/runtime-mode.ts decides from it).
  *
  * The service's workers inherit the family, and on the PTY backend so do its
- * CLI sessions — except the bot profile and the native gateway mark, which stop
+ * CLI sessions — except the bot profile and the native gateway flags, which stop
  * at the CLI boundary (REDACTED_CHILD_ENV_KEYS). A `botmux start/restart` typed
  * in such a session must not hand it to the fleet: every supervised daemon would
  * boot the core's fake apiOnly bot instead of its own Feishu bot (see
@@ -86,6 +86,7 @@ export const CORE_ONLY_SERVICE_ENV_KEYS = [
   'BOTMUX_CORE_ONLY',
   'BOTMUX_CORE_ONLY_DATA_DIR',
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'BOTMUX_CORE_BOT_CONFIG',
   'BOTMUX_API_ONLY_BOT',
   'BOTMUX_API_PORT',
@@ -423,6 +424,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // from inside one of its CLI sessions (`botmux serve --api-only`) is a bare
   // core, with no gateway polling its asks.
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'LARK_APP_ID',
   'LARK_APP_SECRET',
   'GITHUB_TOKEN',

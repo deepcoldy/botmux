@@ -24,6 +24,7 @@
 import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
+import { gatewayMergedTurnsEnabled } from '../core/runtime-mode.js';
 import { logger } from '../utils/logger.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -152,6 +153,10 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   if (value.steerParkedBy !== undefined) {
     if (status !== 'pending' || typeof value.steerParkedBy !== 'string' || value.steerParkedBy.length === 0) return false;
   }
+  // Without the gateway opt-in these extension fields are opaque, even if a
+  // previous process wrote them in this directory.
+  if (value.absorbedTurnIds === undefined && value.absorbedIntoTurnId === undefined) return true;
+  if (!gatewayMergedTurnsEnabled()) return true;
   if (value.absorbedTurnIds !== undefined && (!Array.isArray(value.absorbedTurnIds)
     || !value.absorbedTurnIds.every(id => typeof id === 'string' && id.startsWith('trg_'))
     || value.steerParkedBy)) return false;
@@ -317,11 +322,15 @@ function settleAbsorbedMembers(
   file: AsyncTriggerFile, sessionId: string, hostId: string, memberIds: string[] | undefined,
 ): AsyncTriggerSettledTransition[] {
   const host = file.results[hostId];
-  if (!memberIds?.length || !file.ownerLarkAppId || host.status === 'pending') return [];
+  if (!memberIds?.length || !gatewayMergedTurnsEnabled() || !file.ownerLarkAppId || host.status === 'pending') return [];
   const transitions: AsyncTriggerSettledTransition[] = [];
+  const settled: string[] = [];
   for (const id of memberIds) {
     const member = file.results[id];
-    if (!isValidPersistedResult(member) || member.status !== 'pending' || member.steerParkedBy
+    // Boot may have visited a member before recovering the host's committed
+    // answer. Only that successful completion supersedes dispatch_unknown.
+    if (!isValidPersistedResult(member) || !canRecoverCompletion(member)
+      || (member.status !== 'pending' && host.status !== 'completed')
       || member.absorbedTurnIds || id === hostId) continue;
     const createdAt = member.createdAt;
     file.results[id] = host.status === 'completed'
@@ -329,11 +338,14 @@ function settleAbsorbedMembers(
       : host.status === 'interrupted' ? { status: 'interrupted', createdAt, interruptedAt: host.interruptedAt }
       : { status: 'failed', createdAt, failedAt: host.failedAt, errorCode: host.errorCode,
           reason: host.reason, terminalErrorCode: host.terminalErrorCode };
+    settled.push(id);
+    // As in repairPendingCompletion, a repaired terminal has already notified.
+    if (member.status !== 'pending') continue;
     transitions.push({ sessionId, ownerLarkAppId: file.ownerLarkAppId, triggerId: id,
       status: host.status, settledAtMs: (host.completedAt ?? host.interruptedAt ?? host.failedAt)!,
       ...(host.status === 'completed' ? { content: '' } : { errorCode: host.terminalErrorCode ?? host.reason ?? host.status }) });
   }
-  if (transitions.length) host.absorbedTurnIds = transitions.map(event => event.triggerId);
+  if (settled.length) host.absorbedTurnIds = settled;
   return transitions;
 }
 
@@ -344,6 +356,7 @@ export function bindGatewayAbsorptionsStrict(
   sessionId: string, owner: string, hostId: string, memberIds: readonly string[],
   live?: ReadonlyMap<string, { status: string; createdAt: number }>,
 ): void {
+  if (!gatewayMergedTurnsEnabled()) return;
   ensureDir();
   let transitions: AsyncTriggerSettledTransition[] = [];
   withFileLockSync(getFilePath(sessionId), () => {
@@ -397,7 +410,8 @@ export function recordCompletedStrict(
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('async_trigger_owner_mismatch');
     if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
     const prev = file.results[triggerId];
-    if (prev?.absorbedIntoTurnId || (prev?.status === 'completed' && prev.absorbedTurnIds)) return 'terminal' as const;
+    if ((prev?.absorbedIntoTurnId || (prev?.status === 'completed' && prev.absorbedTurnIds))
+      && gatewayMergedTurnsEnabled()) return 'terminal' as const;
     // An acknowledged explicit interrupt is the caller-selected terminal
     // boundary. A late transcript final may have been emitted concurrently
     // with Ctrl+C, but must not rewrite the externally observed cancellation.
@@ -632,6 +646,10 @@ export function recordFailedStrict(
       failedAt,
       errorCode: 'no_output',
       reason,
+      // A worker exit can precede recovery of a committed host answer.
+      // Preserve only the exact membership recorded before the crash.
+      ...(prev?.absorbedTurnIds && gatewayMergedTurnsEnabled() && isValidPersistedResult(prev)
+        ? { absorbedTurnIds: prev.absorbedTurnIds } : {}),
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
     saveStrict(sessionId, file); // durable + throws
@@ -808,6 +826,7 @@ export function lookup(sessionId: string, triggerId?: string): {
  * one-sided/stale pointer to another task. */
 export function lookupGatewayAbsorption(sessionId: string, owner: string, triggerId: string):
   { absorbedIntoTurnId: string; output: { content: string } } | undefined {
+  if (!gatewayMergedTurnsEnabled()) return;
   const file = load(sessionId);
   const member = file.results[triggerId];
   if (!owner || file.ownerLarkAppId !== owner || !isValidPersistedResult(member)
