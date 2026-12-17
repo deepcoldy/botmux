@@ -175,9 +175,16 @@ export interface FsPolicyContext {
   /** User-configured Compiled Wiki read-only roots. Gated against every covering
    *  or covered deny boundary (baseline, botmux home/data, authority roots,
    *  host-only roots, assistant-protected roots, lark-cli keystores, host
-   *  bytedcli masks, mandatory/user denies, and deny regexes) and emitted as
-   *  readOnly with source 'user' (never 'internal' / sessionOwnedReadonlyRoots). */
+   *  bytedcli masks, mandatory/user denies, extra effective wiki deny roots, and
+   *  deny regexes) and emitted as readOnly with source 'user' (never 'internal'
+   *  / sessionOwnedReadonlyRoots). */
   wikiReadonlyRoots?: readonly string[];
+  /** Additional host/session deny roots from the worker's single shared
+   *  effective wiki deny snapshot (botmux home/data, loaded bots config,
+   *  session denies, protected MCP files, and custom CLI/keystore env roots).
+   *  Merged into `wikiDenyRoots` alongside all built-in defense-in-depth roots
+   *  so host pointer loading and sandbox policy share identical deny gates. */
+  wikiExtraDenyRoots?: readonly string[];
   /** The botmux install/checkout root (dir containing dist/ + node_modules).
    *  Exposed readOnly so the agent's `botmux` CLI and the claude hooks (which
    *  exec `node <checkout>/dist/cli.js …`) can load — without this a sandboxed
@@ -531,6 +538,10 @@ function commonHomeBaseline(h: string): FsRule[] {
     deny(`${h}/.config/gcloud`), deny(`${h}/.config/op`), deny(`${h}/.config/1Password`),
     deny(`${h}/.1password`), deny(`${h}/.password-store`), deny(`${h}/.git-credentials`),
     deny(`${h}/.npmrc`), deny(`${h}/.pypirc`), deny(`${h}/.docker/config.json`), deny(`${h}/.kube`),
+    // Claude-fork credential roots are cross-CLI secrets: the owning adapter may
+    // re-open its exact auth/data paths at a deeper rule, but a Compiled Wiki or
+    // another CLI must never inherit the whole host root.
+    deny(`${h}/.relay`), deny(`${h}/.seed`), deny(`${h}/.claude-runtime`),
     deny(`${h}/.lark-cli`),
   ];
 }
@@ -543,6 +554,12 @@ function darwinBaseline(h: string): FsRule[] {
     ...commonHomeBaseline(h),
     // System: dyld/frameworks/toolchain — broad readOnly + surgical deny holes.
     ro('/System'), ro('/usr'), ro('/bin'), ro('/sbin'), ro('/Library'), ro('/opt'),
+    // Apple Xcode bundle: on Macs where xcode-select points at Xcode instead of
+    // CommandLineTools, /usr/bin/{git,python3,clang,xcrun} shims load libraries
+    // under Contents/Developer and Contents/SharedFrameworks (e.g. libxcrun.dylib).
+    // Existence-filtered by the worker when Xcode is absent; /Applications itself
+    // receives only literal traversal metadata so sibling apps stay hidden.
+    ro('/Applications/Xcode.app'),
     ro('/private/etc'),
     ro('/private/var/select'),   // /var/select/sh
     ro('/private/var/db/timezone'),
@@ -1621,6 +1638,54 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // as readOnly at source 'user' so a wiki root can never re-open or outrank
   // any deny rule.
   const normalizedHomeForWiki = normalizeFsPath(ctx.homeDir);
+  const normalizedWorkdirForWiki = normalizeFsPath(ctx.workingDir);
+  const resolveNearestWikiRealPath = (absPath: string): string | null => {
+    if (!ctx.resolveRealPath) return null;
+    const direct = ctx.resolveRealPath(absPath);
+    if (direct) return normalizeFsPath(direct);
+    // Non-existent leaf: walk up parent directories until the deepest existing
+    // ancestor resolves via resolveRealPath, then re-attach trailing segments.
+    const trailing: string[] = [];
+    let cursor = absPath;
+    while (cursor !== '/') {
+      const slash = cursor.lastIndexOf('/');
+      const parent = slash <= 0 ? '/' : cursor.slice(0, slash);
+      const seg = cursor.slice(slash + 1);
+      if (seg) trailing.unshift(seg);
+      if (parent === cursor) break;
+      cursor = parent;
+      const resolvedAncestor = ctx.resolveRealPath(cursor);
+      if (resolvedAncestor) {
+        const normAncestor = normalizeFsPath(resolvedAncestor);
+        if (!normAncestor) return null;
+        const base = normAncestor === '/' ? '' : normAncestor;
+        return normalizeFsPath(`${base}/${trailing.join('/')}`);
+      }
+    }
+    return null;
+  };
+  const expandWikiExtraDeny = (raw: string): string[] => {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    let expanded: string | null;
+    if (trimmed === '~') {
+      expanded = normalizedHomeForWiki;
+    } else if (trimmed.startsWith('~/')) {
+      expanded = normalizedHomeForWiki
+        ? cleanPosixAbsPath(`${normalizedHomeForWiki}/${trimmed.slice(2)}`)
+        : null;
+    } else if (trimmed.startsWith('/')) {
+      expanded = cleanPosixAbsPath(trimmed);
+    } else {
+      // Relative path: resolve lexically against ctx.workingDir instead of dropping.
+      expanded = normalizedWorkdirForWiki
+        ? cleanPosixAbsPath(`${normalizedWorkdirForWiki}/${trimmed}`)
+        : null;
+    }
+    if (!expanded) return [];
+    const normalizedReal = resolveNearestWikiRealPath(expanded);
+    return normalizedReal && normalizedReal !== expanded ? [expanded, normalizedReal] : [expanded];
+  };
   const wikiDenyRoots = [
     ...baseline.filter(r => r.access === 'deny').map(r => r.path),
     ...botmuxRoots,
@@ -1644,6 +1709,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(ctx.protectedDenyPaths ?? []),
     ...(ctx.loadedBotsConfigPath ? [ctx.loadedBotsConfigPath] : []),
     ...(ctx.botmuxInstallRootMaskPaths ?? []),
+    ...(ctx.wikiExtraDenyRoots ?? []).flatMap(expandWikiExtraDeny),
   ]
     .map(d => (d ? normalizeFsPath(d) : null))
     .filter((d): d is string => d !== null);
@@ -2146,6 +2212,9 @@ export interface CompileBwrapOpts {
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
   directoryProjections?: ReadonlyMap<string, readonly { name: string; symlinkTarget?: string }[]>;
+  /** Replace this exact readOnly rule's path source with an already-opened fd.
+   * The final launcher validates the fd identity before exec'ing bwrap. */
+  pinnedReadOnlyDirectory?: { path: string; fd: number };
   /** Top-level symlinks to replicate inside the tmpfs root (usrmerge /bin →
    *  usr/bin etc.). Resolved by the worker (impure readlink). */
   symlinks?: readonly { path: string; target: string }[];
@@ -2289,7 +2358,12 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       continue;
     }
     const projection = opts.directoryProjections?.get(r.path);
-    if (projection) {
+    const pinned = opts.pinnedReadOnlyDirectory?.path === r.path ? opts.pinnedReadOnlyDirectory : undefined;
+    if (pinned && projection) throw new Error('pinned read-only directory cannot use a directory projection');
+    if (pinned) {
+      if (r.access !== 'readOnly') throw new Error('pinned bwrap source requires a readOnly rule');
+      a.push('--ro-bind-fd', String(pinned.fd), r.path);
+    } else if (projection) {
       if (r.access !== 'readOnly') throw new Error('private deny projection requires a read-only parent');
       a.push('--tmpfs', r.path);
       for (const child of projection) {

@@ -28,7 +28,11 @@ import { bytecloudExportBlocked } from './bytedcli-strict-session.js';
 import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettledAnswers, type NativeGatewayAskOrigin } from './native-gateway-ask-control.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
+  NATIVE_GATEWAY_CORE_PROOF_HEADER,
+  signNativeGatewayCoreProof,
+  NATIVE_GATEWAY_CAPABILITIES,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
+  NATIVE_GATEWAY_PROTOCOL_VERSION,
   NATIVE_GATEWAY_ROUTE_PATTERNS,
   type NativeGatewayAskCallbackResponse,
   type NativeGatewayAsksResponse,
@@ -567,6 +571,7 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from './session-owner-reminder.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../services/long-task-reminder-policy.js';
 import { updateLongTaskReminderConfig } from '../services/long-task-reminder-config-store.js';
 import { updateSessionTagConfig } from '../services/session-tag-config-store.js';
+import { updateBotCompiledWikiConfig } from '../services/compiled-wiki-config-store.js';
 import {
   selectIdleSuspendCandidates,
   suspendSelectedIdleCandidatesAfterTurnDrain,
@@ -612,7 +617,7 @@ import {
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
 } from './trigger-session.js';
-import { validateTriggerRequest, type TriggerResponse } from '../services/trigger-types.js';
+import { validateTriggerRequest, WEBHOOK_WORKING_DIR_HEADER, type DeferredWebhookWorkingDir, type TriggerResponse } from '../services/trigger-types.js';
 import {
   listHeadlessSessions,
   readHeadlessSession,
@@ -1047,6 +1052,8 @@ const routes: Route[] = [];
  * the same one-shot nonce twice. */
 const trustedHostRequests = new WeakSet<IncomingMessage>();
 const trustedHostRequestSecrets = new WeakMap<IncomingMessage, string>();
+type NativeGatewayResponseProof = { ts: string; nonce: string; method: string; path: string; port: number };
+const nativeGatewayResponseProofs = new WeakMap<ServerResponse, NativeGatewayResponseProof>();
 export function isTrustedHostIpcRequest(req: IncomingMessage): boolean {
   return trustedHostRequests.has(req);
 }
@@ -1080,9 +1087,25 @@ function coreBootMismatch(
 
 const groupSendStorePath = (larkAppId: string): string => join(config.session.dataDir, `group-sends-${larkAppId}.json`);
 
+function armNativeGatewayResponseProof(req: IncomingMessage, res: ServerResponse, path: string): void {
+  const ts = req.headers['x-botmux-cli-ts'];
+  const nonce = req.headers['x-botmux-cli-nonce'];
+  const port = req.socket.localPort;
+  if (typeof ts !== 'string' || typeof nonce !== 'string' || port === undefined) return;
+  nativeGatewayResponseProofs.set(res, { ts, nonce, method: req.method ?? 'GET', path, port });
+}
+
 export function jsonRes(res: ServerResponse, status: number, body: unknown): void {
+  const raw = JSON.stringify(body);
+  const proof = nativeGatewayResponseProofs.get(res);
+  const credential = nativeGatewayCoreCredential();
+  if (proof && credential) {
+    res.setHeader(NATIVE_GATEWAY_CORE_PROOF_HEADER, signNativeGatewayCoreProof(credential, {
+      ts: proof.ts, nonce: proof.nonce, method: proof.method, path: proof.path, port: proof.port, body: raw,
+    }));
+  }
   res.writeHead(status, { 'content-type': 'application/json' });
-  res.end(JSON.stringify(body));
+  res.end(raw);
 }
 
 /** daemon 尚未绑定 larkAppId 时的 503 body。各路由历史上形状不一，按路由原样保留。 */
@@ -1920,7 +1943,8 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
   let apiOnly = false;
   try { apiOnly = getBot(cachedLarkAppId).config.apiOnly === true; } catch { /* fail closed */ }
   if (!isCoreOnlyProcess() || !apiOnly) return jsonRes(res, 404, { ok: false });
-  const sid = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId');
+  const sourceUrl = new URL(req.url ?? '/', 'http://localhost');
+  const sid = sourceUrl.searchParams.get('sessionId');
   const ds = sid ? findActiveBySessionId(sid) : undefined;
   const worker = ds?.worker;
   // Only a live worker of this bot's session has a terminal to prove.
@@ -1945,6 +1969,8 @@ ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity, (req, res) => {
     bootInstanceId: getDaemonBootId(),
     pid: process.pid,
     processStart: readDurableProcessIdentity(process.pid),
+    protocolVersion: NATIVE_GATEWAY_PROTOCOL_VERSION,
+    capabilities: [...NATIVE_GATEWAY_CAPABILITIES],
     ...(terminal ? { terminal } : {}),
   };
   return jsonRes(res, 200, identity);
@@ -13386,16 +13412,32 @@ ipcRoute('DELETE', '/api/schedules/:id', requireBoundBot((_req, res, p) => {
   }
 }, NOT_BOUND_BODY.okFalse));
 
-async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'webhook-agent' | 'webhook-user-agent'): Promise<void> {
+function parseDeferredWebhookWorkingDir(raw: unknown): DeferredWebhookWorkingDir | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid webhook working-directory authority');
+  const value = raw as Record<string, unknown>;
+  if (value.deferred !== true || (value.root !== undefined && (typeof value.root !== 'string' || !value.root.trim()))) {
+    throw new Error('invalid webhook working-directory authority');
+  }
+  return {
+    deferred: true,
+    ...(value.root !== undefined ? { root: value.root as string } : {}),
+    ...(Object.hasOwn(value, 'candidate') ? { candidate: value.candidate } : {}),
+  };
+}
+
+async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpoint: 'ordinary' | 'owner' | 'host' | 'owner-union' | 'webhook-user' | 'webhook-agent' | 'webhook-user-agent' | 'webhook-working-dir'): Promise<void> {
   const ownerActorEndpoint = endpoint === 'owner';
   // owner-union carries `actorUnionId`, plus any host field the request also needs.
   const ownerUnionEndpoint = endpoint === 'owner-union';
   const webhookUser = endpoint === 'webhook-user' || endpoint === 'webhook-user-agent';
-  const connectorAgentEndpoint = endpoint === 'webhook-agent' || endpoint === 'webhook-user-agent';
+  const connectorAgentRoute = endpoint === 'webhook-agent' || endpoint === 'webhook-user-agent';
+  const webhookWorkingDirEndpoint = endpoint === 'webhook-working-dir';
   const hostFieldsEndpoint = endpoint === 'host' || ownerUnionEndpoint || webhookUser;
-  if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentEndpoint) && !isTrustedHostIpcRequest(req)) {
+  if ((ownerActorEndpoint || hostFieldsEndpoint || connectorAgentRoute || webhookWorkingDirEndpoint) && !isTrustedHostIpcRequest(req)) {
     return jsonRes(res, 403, { ok: false, errorCode: 'actor_not_allowed' });
   }
+  const webhookWorkingDir = isTrustedHostIpcRequest(req) && req.headers[WEBHOOK_WORKING_DIR_HEADER] === '1';
   let webhookChatScope: string[] | undefined;
   if (webhookUser && req.headers[webhookChatScopeHeader] !== undefined) {
     try {
@@ -13416,16 +13458,40 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     return jsonRes(res, 400, { ok: false, errorCode: 'bad_json', error: 'invalid JSON body' });
   }
   let connectorAgent: ConnectorAgent | undefined;
-  if (connectorAgentEndpoint) {
+  let deferredWebhookWorkingDir: DeferredWebhookWorkingDir | undefined;
+  let agentInput: unknown;
+  let hasAgentInput = false;
+  if (webhookWorkingDirEndpoint) {
+    try {
+      if (!body || typeof body !== 'object' || !('trigger' in body)) throw new Error('webhook trigger required');
+      deferredWebhookWorkingDir = parseDeferredWebhookWorkingDir('webhookWorkingDir' in body ? body.webhookWorkingDir : undefined);
+      if ('agent' in body) {
+        hasAgentInput = true;
+        agentInput = body.agent;
+      }
+      body = body.trigger;
+    } catch (error) {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
+    }
+  } else if (connectorAgentRoute) {
     try {
       if (!body || typeof body !== 'object' || !('agent' in body) || !('trigger' in body)) throw new Error('configured webhook agent required');
-      const agent = body.agent;
-      const kind = agent && typeof agent === 'object' && 'kind' in agent ? agent.kind : undefined;
-      if (kind === 'template-replay-only') connectorAgent = { kind };
-      else if (kind === 'explicit-template') connectorAgent = { kind, ...parseAlias(agent) };
-      else connectorAgent = parseEntryAgent(agent);
-      if (!connectorAgent) throw new Error('configured webhook agent required');
+      deferredWebhookWorkingDir = parseDeferredWebhookWorkingDir('webhookWorkingDir' in body ? body.webhookWorkingDir : undefined);
+      hasAgentInput = true;
+      agentInput = body.agent;
       body = body.trigger;
+    } catch (error) {
+      return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
+    }
+  }
+  const connectorAgentEndpoint = connectorAgentRoute || hasAgentInput;
+  if (hasAgentInput) {
+    try {
+      const kind = agentInput && typeof agentInput === 'object' && 'kind' in agentInput ? agentInput.kind : undefined;
+      if (kind === 'template-replay-only') connectorAgent = { kind };
+      else if (kind === 'explicit-template') connectorAgent = { kind, ...parseAlias(agentInput) };
+      else connectorAgent = parseEntryAgent(agentInput);
+      if (!connectorAgent) throw new Error('configured webhook agent required');
     } catch (error) {
       return jsonRes(res, 400, { ok: false, errorCode: 'bad_request', error: String(error) });
     }
@@ -13447,7 +13513,13 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
   // Host-only fields live on a distinct route so mixed-version fleets fail
   // closed in BOTH directions: an old daemon returns 404 for /api/trigger/host,
   // while an old Dashboard forwarding to this ordinary route gets 403 here.
-  if (valid.request.options?.workingDir !== undefined && !hostFieldsEndpoint) {
+  // Verified-user routes already admit runAs, so a directory still requires
+  // the explicit webhook marker rather than inheriting that host authority.
+  if (deferredWebhookWorkingDir && !webhookWorkingDir) {
+    return jsonRes(res, 403, { ok: false, errorCode: 'working_dir_not_allowed' });
+  }
+  const workingDirAllowed = webhookWorkingDir || (hostFieldsEndpoint && !webhookUser);
+  if (valid.request.options?.workingDir !== undefined && !workingDirAllowed) {
     return jsonRes(res, 403, { ok: false, errorCode: 'working_dir_not_allowed' });
   }
   if (valid.request.runAs !== undefined && !hostFieldsEndpoint) {
@@ -13489,6 +13561,7 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
       verifiedUserWebhook: webhookUser,
       webhookChatScope,
       connectorAgent,
+      webhookWorkingDir: deferredWebhookWorkingDir ?? webhookWorkingDir,
       webhookCredentialProof: webhookUser && typeof req.headers[webhookCredentialProofHeader] === 'string'
         ? req.headers[webhookCredentialProofHeader] : undefined,
       resolveRunAs: (chatId: string, runAs: string) => webhookUser && webhookChatScope !== undefined
@@ -13529,6 +13602,7 @@ const unboundTriggerResponse = { ok: false, errorCode: 'bot_not_found', error: '
 ipcRoute('POST', '/api/trigger', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'ordinary'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/host', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'host'), unboundTriggerResponse));
+ipcRoute('POST', '/api/trigger/webhook-working-dir', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-working-dir'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/owner-union', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'owner-union'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-user', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-user'), unboundTriggerResponse));
 ipcRoute('POST', '/api/trigger/webhook-template', requireBoundBot((req, res) => handleTriggerIpc(req, res, 'webhook-agent'), unboundTriggerResponse));
@@ -16013,6 +16087,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sessionOwnerReminder,
     longTaskReminder,
     sessionTag: (() => { try { return getBot(cachedLarkAppId).config.sessionTag ?? null; } catch { return null; } })(),
+    compiledWiki: (() => { try { return getBot(cachedLarkAppId).config.compiledWiki ?? null; } catch { return null; } })(),
     logicalSessionCount,
     residentSessionCount,
     dormantSessionCount,
@@ -16165,6 +16240,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
     replyFooterRecipients?: unknown;
+    replyFooterSession?: unknown;
     replyFooterVoice?: unknown;
     showReplyTiming?: unknown;
     thinkingCardToolResult?: unknown;
@@ -18746,7 +18822,19 @@ ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res
   try { cfg = getBot(appId).config; } catch { return jsonRes(res, 404, { ok: false, error: 'bot_not_found' }); }
   if (!botUsesIsolatedCodexHome(cfg)) return jsonRes(res, 409, { ok: false, error: 'codex_home_not_isolated' });
   try {
-    const result = resyncIsolatedCodexConfig({ botHome: botHomeForSessionDataDir(config.session.dataDir, appId), expectedHostAgents });
+    let stripHostExtensions = true;
+    try {
+      stripHostExtensions = resolveSandboxMode({
+        configSandbox: cfg.sandbox,
+        readIsolation: cfg.readIsolation === true,
+        envValue: process.env.BOTMUX_SANDBOX,
+      }) === 'oncall';
+    } catch { /* Fail closed: keep stripping host extensions if BOTMUX_SANDBOX is malformed. */ }
+    const result = resyncIsolatedCodexConfig({
+      botHome: botHomeForSessionDataDir(config.session.dataDir, appId),
+      expectedHostAgents,
+      stripHostExtensions,
+    });
     if (!result.ok) {
       const status = result.error === 'host_config_missing' ? 404 : result.error === 'agents_resync_unconfirmed' ? 500 : 409;
       return jsonRes(res, status, result);
@@ -19213,6 +19301,14 @@ ipcRoute('PUT', '/api/bot-session-tag', requireBoundBot(async (req, res) => {
   const result = await updateSessionTagConfig(cachedLarkAppId, raw);
   if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
   return jsonRes(res, 200, { ok: true, sessionTag: result.config });
+}));
+
+ipcRoute('PUT', '/api/bot-compiled-wiki', requireBoundBot(async (req, res) => {
+  const raw = await readJsonBodyOrBadJson<unknown>(req, res);
+  if (raw === BAD_JSON) return;
+  const result = await updateBotCompiledWikiConfig(cachedLarkAppId, raw);
+  if (!result.ok) return jsonRes(res, 400, { ok: false, error: result.reason });
+  return jsonRes(res, 200, { ok: true, compiledWiki: result.compiledWiki });
 }));
 
 // Per-bot skill policy. Dashboard uses this for attach/detach; JSON policy
@@ -20059,6 +20155,7 @@ export function startIpcServer(opts: {
         if (auth.ok) {
           trustedHostRequests.add(req);
           trustedHostRequestSecrets.set(req, secret!);
+          if (gatewayAuth?.ok) armNativeGatewayResponseProof(req, res, url.pathname);
         } else if (!capabilityRoute) {
           return jsonRes(res, trustedHostDismissRoute ? 403 : 401, { ok: false, error: 'unauthorized', reason: auth.reason });
         }

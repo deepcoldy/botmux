@@ -375,6 +375,7 @@ describe('OnlyLoops ACP transport', () => {
       waitStarted,
       new Promise((_, reject) => setTimeout(() => reject(new Error('waitStarted timeout')), 10_000)),
     ]);
+    const beforeSteerMs = Date.now();
     child.stdin.write(`::botmux-onlyloops:${encodeRunnerInput('SECOND STEER', undefined, 'turn-2', undefined, undefined, 2)}\n`);
 
     await Promise.race([
@@ -386,7 +387,7 @@ describe('OnlyLoops ACP transport', () => {
 
     const steerAccepted = records.filter(r => r.kind === 'steer_accepted');
     expect(steerAccepted).toHaveLength(1);
-    expect(steerAccepted[0]!.payload).toEqual({
+    expect(steerAccepted[0]!.payload).toMatchObject({
       turnId: 'turn-2',
       dispatchAttempt: 2,
       hostTurnId: 'turn-1',
@@ -402,6 +403,10 @@ describe('OnlyLoops ACP transport', () => {
       dispatchAttempt: 1,
       steeredTurns: [{ turnId: 'turn-2', dispatchAttempt: 2 }],
     });
+    const acceptedAtMs = steerAccepted[0]!.payload.acceptedAtMs;
+    expect(typeof acceptedAtMs).toBe('number');
+    expect(acceptedAtMs as number).toBeGreaterThanOrEqual(beforeSteerMs);
+    expect(acceptedAtMs as number).toBeLessThanOrEqual(finals[0]!.payload.completedAtMs as number);
   });
 
   it('interrupts the active prompt across 18 frames without cancelling its successor', async () => {

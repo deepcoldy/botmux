@@ -81,6 +81,10 @@ For every event, the bot creates a new group to handle it and pulls the bot's **
 
 Groups are never closed automatically; close them yourself once the work is done.
 
+### Working directory of the new session
+
+Once an administrator sets a working directory root `target.workingDirRoot` on a Single turn webhook (see "Advanced settings" below), a request can name the new session's working directory with a `workingDir` body field, for example `{"prompt":"…","workingDir":"/data/worktrees/task-42"}`. It must be an absolute path to an existing directory that stays inside the root after symlinks are resolved; otherwise the request returns `400 bad_request`. The same rule applies with or without a caller identity (see "Delivering a webhook as a user" below). The directory applies only to a session the request opens: a request that lands in an existing session (through `rootMessageId` / `sessionId`, or by joining the group's existing session) whose working directory differs returns `400 bad_request`, and one with the same directory is delivered as usual. When the topic's earlier session has ended, the new session opened in that topic uses the named directory. When the webhook has no root, a `workingDir` in the body is only event data.
+
 ## Telling the bot what to do
 
 ### Instruction
@@ -345,6 +349,7 @@ These aren't in the Dashboard form; change them with the management API: `PUT /a
 | `verify.toleranceSeconds` | Allowed HMAC timestamp skew (seconds) | `300` |
 | `verify.signatureHeader` / `timestampHeader` / `nonceHeader` | Header names used for HMAC | `x-botmux-signature` etc. |
 | `rotateSecret: true` | Generate a new token / secret; the new value is in the response | — |
+| `target.workingDirRoot` | Working directory root of a Single turn webhook (absolute path to an existing directory). Requests can only place the new session's working directory inside it; see "Working directory of the new session". Pass `null` to clear | None (no directory can be named) |
 
 Example: at most 30 calls a minute, idempotency key from `event.id`:
 

@@ -11,6 +11,10 @@ import {
 } from './paths.js';
 import type { BotmuxPluginManifest, InstalledPluginRecord, PluginRuntime } from './types.js';
 import { externalEnvInheritance, type ExternalEnvInheritance } from '../external-member-env.js';
+import {
+  NATIVE_GATEWAY_PROTOCOL_VERSION,
+} from '../native-gateway-contract.js';
+import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 
 export interface PluginApplyContext {
   runtime: PluginRuntime;
@@ -174,13 +178,20 @@ function baseContext(record: InstalledPluginRecord, runtime: PluginRuntime): Plu
 
 function baseApi(record: InstalledPluginRecord, runtime: PluginRuntime): Record<string, unknown> {
   const pluginDir = pluginRuntimeDir(record.id);
-  return {
+  const api: Record<string, unknown> = {
     runtime,
     logger: console,
     resolve: (path: string) => resolvePluginPath(pluginDir, path),
     config: createConfigApi(record.id),
     settingsPath: pluginSettingsPath(record.id),
   };
+  if (record.manifest.service?.nativeGateway === 1) {
+    api.nativeGateway = {
+      protocolVersion: NATIVE_GATEWAY_PROTOCOL_VERSION,
+      coreLaunch: resolveNativeGatewayCoreLaunch(),
+    };
+  }
+  return api;
 }
 
 export async function collectPluginCliCommands(pluginIds?: readonly string[]): Promise<RegisteredPluginCommand[]> {

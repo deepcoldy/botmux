@@ -2662,6 +2662,14 @@ export interface CodexAppControlSideQuestion {
   question: string;
 }
 
+export interface CodexAppControlCompact extends Omit<CodexAppControlSideQuestion, 'type' | 'question'> {
+  type: 'compact';
+}
+
+export function encodeCodexAppControlCompact(input: Omit<CodexAppControlCompact, 'version' | 'type'>): string {
+  return JSON.stringify({ version: CONTROL_WIRE_VERSION, type: 'compact', ...input });
+}
+
 export interface CodexAppSignedControlMarker {
   version: typeof CONTROL_WIRE_VERSION;
   type: 'marker';
@@ -2682,6 +2690,7 @@ export type CodexAppControlWireRecord =
   | CodexAppControlInterrupt
   | CodexAppControlGuide
   | CodexAppControlSideQuestion
+  | CodexAppControlCompact
   | CodexAppSignedControlMarker;
 
 export function encodeCodexAppControlInterrupt(input: Omit<CodexAppControlInterrupt, 'version' | 'type'>): string {
@@ -2828,10 +2837,10 @@ export function parseCodexAppControlWireRecord(line: string): CodexAppControlWir
         && Number.isSafeInteger(value.turnEpoch) && Number(value.turnEpoch) > 0) {
       return value as unknown as CodexAppControlInterrupt | CodexAppControlGuide;
     }
-    if (value.type === 'side-question' && isValidGeneration(value.generation) && isValidChallenge(value.challenge)
+    if ((value.type === 'side-question' || value.type === 'compact') && isValidGeneration(value.generation) && isValidChallenge(value.challenge)
         && typeof value.requestId === 'string' && value.requestId.length > 0 && value.requestId.length <= 128
         && typeof value.threadId === 'string' && value.threadId.length > 0 && value.threadId.length <= 128
-        && validCodexAppSideQuestion(value.question)) return value as unknown as CodexAppControlSideQuestion;
+        && (value.type === 'compact' || validCodexAppSideQuestion(value.question))) return value as unknown as CodexAppControlSideQuestion | CodexAppControlCompact;
     if (value.type === 'marker' && isValidGeneration(value.generation)
         && isValidChallenge(value.challenge)
         && Number.isSafeInteger(value.seq) && Number(value.seq) > 0
@@ -2852,6 +2861,7 @@ export type CodexAppControlRunnerHandshakeAction =
   | { type: 'ack'; seq: number }
   | { type: 'interrupt'; requestId: string; turnEpoch: number }
   | { type: 'guide_queue'; requestId: string; turnEpoch: number; tailId: string }
+  | { type: 'compact'; requestId: string; threadId: string }
   | { type: 'side-question'; requestId: string; threadId: string; question: string }
   | { type: 'reject' };
 
@@ -2901,6 +2911,10 @@ export class CodexAppControlRunnerHandshake {
         && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
       if (record.type === 'guide_queue') return { type: record.type, requestId: record.requestId, turnEpoch: record.turnEpoch, tailId: record.tailId };
       return { type: 'interrupt', requestId: record.requestId, turnEpoch: record.turnEpoch };
+    }
+    if (this.phase === 'active' && record.type === 'compact'
+        && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {
+      return { type: 'compact', requestId: record.requestId, threadId: record.threadId };
     }
     if (this.phase === 'active' && record.type === 'side-question'
         && record.generation === this.expectedGeneration && record.challenge === this.challengeValue) {

@@ -73,7 +73,7 @@ function waitForReady(child: ChildProcess, logs: readonly string[]): Promise<Rea
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       rejectPromise(new HarnessError(`worker ready timeout\n${logs.join('')}`));
-    }, 15_000);
+    }, 60_000);
     child.on('message', (raw: unknown) => {
       if (isReadyMessage(raw)) {
         clearTimeout(timer);

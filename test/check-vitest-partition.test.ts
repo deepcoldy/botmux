@@ -7,6 +7,7 @@ import { diffDeferredAllowlist } from '../scripts/bun-test-shards.mjs';
 import { loadVitestOnlyAllowlist } from '../scripts/duration-shards.mjs';
 import {
   REGISTERED_CHILD_PROCESS_FIXTURES,
+  checkAllowlistRatchet,
   checkPartitionCompleteness,
   collectVitestUnitTestFiles,
   reconcileTestUniverse,
@@ -51,6 +52,23 @@ describe('check-vitest-partition checker', () => {
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );
+  });
+
+  it('ratchets the Vitest-only population: equal or smaller passes and growth fails', () => {
+    expect(checkAllowlistRatchet(['test/a.test.ts', 'test/b.test.ts'], 2)).toEqual([]);
+    expect(checkAllowlistRatchet(['test/a.test.ts'], 2)).toEqual([]);
+    const violations = checkAllowlistRatchet(['test/a.test.ts', 'test/b.test.ts', 'test/c.test.ts'], 2);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toContain('3 files exceeds the 2-file cap');
+    expect(violations[0]).toContain('migrate tests to Bun');
+    expect(() => checkAllowlistRatchet([], -1)).toThrow('non-negative integer');
+  });
+
+  it('enforces the ratchet through the full checker rather than only its pure helper', () => {
+    const currentSize = loadVitestOnlyAllowlist().length;
+    const result = checkPartitionCompleteness({ maxAllowlistFiles: currentSize - 1 });
+    expect(result.ok).toBe(false);
+    expect(result.violations.some(violation => violation.includes('Vitest-only allowlist ratchet'))).toBe(true);
   });
 
   it('flags a standalone failing test added under test/helpers that neither leg collects (review finding 1)', () => {

@@ -569,6 +569,18 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     return { settings, onSave, renderer };
   }
 
+  it('saves only the shared title preference, keeping read-only and pending controls disabled', () => {
+    const menu = (view: ReturnType<typeof renderBody>) =>
+      view.renderer.root.findByProps({ id: 'settings-sessions' }).findByType(DropdownMenu);
+    const view = renderBody({ sessionTitleMode: 'summary' });
+    expect(menu(view).props.value).toBe('summary');
+    act(() => menu(view).props.onChange('original'));
+    expect(view.onSave).toHaveBeenCalledWith('sessionTitleMode', { sessionTitleMode: 'original' }, expect.any(Function));
+    expect(menu(renderBody({}, false)).props.disabled).toBe(true);
+    expect(menu(renderBody({}, true, 'sessionTitleMode')).props.disabled).toBe(true);
+    expect(parseSettings({ sessionTitleMode: 'invalid' }).sessionTitleMode).toBe('task');
+  });
+
   function renderOverloadThresholds(enterMemUsedFrac: number) {
     const view = renderBody({ hostOverloadAlert: { enterMemUsedFrac, enterLoadRatio: 1.55 } });
     const [loadInput, memInput] = view.renderer.root.findByProps({ id: 'settings-overload' })
