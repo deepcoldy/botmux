@@ -23,7 +23,7 @@ import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-deliver
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -1081,7 +1081,7 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
     }
     const block = align ?? resolvedBlock;
-    // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
+    // 分类与筛选栏在宽屏下吸顶：定位区块时要让开它，资料概览随正文滚走。
     const chrome = document.querySelector<HTMLElement>('.bot-defaults-page .bd-profile-chrome');
     const sticky = block === 'start' && chrome && getComputedStyle(chrome).position === 'sticky';
     target.style.scrollMarginTop = target.closest?.('.oc-board') ? 'calc(var(--oc-inset, 110px) + 16px)'
@@ -1188,7 +1188,6 @@ export function BotDefaultsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
   const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
   const [pendingRevertDirectAppId, setPendingRevertDirectAppId] = useState<string | null>(() =>
@@ -1318,7 +1317,6 @@ export function BotDefaultsPage() {
       setChoosingDingtalk(false);
       setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
-      setQuery('');
       setSelectedWecomId(detail.connectionId);
       setSelectedAppId(null);
       setActiveTab('common');
@@ -1332,7 +1330,6 @@ export function BotDefaultsPage() {
         setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
         setSelectedAppId(null);
-        setQuery('');
         return;
       }
       if (provider === 'wecom') {
@@ -1355,72 +1352,57 @@ export function BotDefaultsPage() {
     return () => {window.removeEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);window.removeEventListener?.('hashchange', selectHash);};
   }, []);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return bots.filter(bot =>
-      !q ||
-      (bot.botName ?? '').toLowerCase().includes(q) ||
-      (bot.larkAppId ?? '').toLowerCase().includes(q),
-    );
-  }, [bots, query]);
-
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
   const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (holdLarkSelection) return;
     if (loadError || loading) return;
-    if (filtered.length === 0) {
+    if (bots.length === 0) {
       if (selectedAppId !== null) setSelectedAppId(null);
       return;
     }
-    if (!selectedAppId || !filtered.some(bot => bot.larkAppId === selectedAppId)) {
-      const firstBot = filtered[0];
+    if (!selectedAppId || !bots.some(bot => bot.larkAppId === selectedAppId)) {
+      const firstBot = bots[0];
       setSelectedAppId(firstBot.larkAppId);
       if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) setActiveTab('advanced');
     }
-  }, [filtered, loadError, loading, selectedAppId, holdLarkSelection]);
+  }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
 
-  const filteredWecom = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return wecom.connections.filter(bot => !q || `${bot.label} ${bot.botIdHint} ${tr('provider.wecom')} wecom`.toLowerCase().includes(q));
-  }, [wecom.connections, query, tr]);
+  const wecomConnections = wecom.connections;
   useEffect(() => {
     if (wecom.loading || choosingDingtalk || selectedDingtalkId) return;
     if (pendingWecomSelectionRef.current) {
-      if (!filteredWecom.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
+      if (!wecomConnections.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
     }
     if (choosingWecom) {
       // 带 provider=wecom 打开：名单到了，定下选哪个企业微信机器人（只定这一次）。
-      const target = wecomLinkSelection(filteredWecom.map(bot => bot.id), selectedWecomId, lastShownWecomId);
+      const target = wecomLinkSelection(wecomConnections.map(bot => bot.id), selectedWecomId, lastShownWecomId);
       wecomLinkTargetRef.current = target;
       setChoosingWecom(false);
       if (target !== selectedWecomId) setSelectedWecomId(target);
       return;
     }
-    if (selectedWecomId && !filteredWecom.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
-    if (!selectedWecomId && filtered.length === 0 && filteredWecom.length) setSelectedWecomId(filteredWecom[0].id);
-  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
-  const filteredDingtalk = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return dingtalk.connections.filter(bot => !q || `${dingtalkConnectionLabel(bot, tr)} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
-  }, [dingtalk.connections, query, tr]);
+    if (selectedWecomId && !wecomConnections.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
+    if (!selectedWecomId && bots.length === 0 && wecomConnections.length) setSelectedWecomId(wecomConnections[0].id);
+  }, [bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
+  const dingtalkConnections = dingtalk.connections;
   useEffect(() => {
     if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
     if (choosingDingtalk) {
       if (dingtalk.error) return;
       setChoosingDingtalk(false);
-      setSelectedDingtalkId(filteredDingtalk.find(row => row.id === selectedDingtalkId)?.id ?? filteredDingtalk[0]?.id ?? null);
+      setSelectedDingtalkId(dingtalkConnections.find(row => row.id === selectedDingtalkId)?.id ?? dingtalkConnections[0]?.id ?? null);
       return;
     }
-    if (selectedDingtalkId && !filteredDingtalk.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
-    if (!selectedDingtalkId && !selectedWecomId && filtered.length === 0 && filteredWecom.length === 0 && filteredDingtalk.length) {
-      setSelectedDingtalkId(filteredDingtalk[0].id);
+    if (selectedDingtalkId && !dingtalkConnections.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
+    if (!selectedDingtalkId && !selectedWecomId && bots.length === 0 && wecomConnections.length === 0 && dingtalkConnections.length) {
+      setSelectedDingtalkId(dingtalkConnections[0].id);
     }
-  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, filteredDingtalk, selectedDingtalkId, selectedWecomId, filtered.length, filteredWecom.length]);
-  const selectedDingtalk = filteredDingtalk.find(row => row.id === selectedDingtalkId);
-  const selectedWecom = selectedWecomId ? filteredWecom.find(bot => bot.id === selectedWecomId) : undefined;
-  const selectedBot = selectedAppId ? filtered.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
+  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, dingtalkConnections, selectedDingtalkId, selectedWecomId, bots.length, wecomConnections.length]);
+  const selectedDingtalk = dingtalkConnections.find(row => row.id === selectedDingtalkId);
+  const selectedWecom = selectedWecomId ? wecomConnections.find(bot => bot.id === selectedWecomId) : undefined;
+  const selectedBot = selectedAppId ? bots.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
 
   // 记下当前显示的企业微信机器人；换成显示飞书机器人就清掉（见 lastShownWecomId）。
   useEffect(() => {
@@ -1640,6 +1622,61 @@ export function BotDefaultsPage() {
     }
   };
 
+  const botChoices = [
+    ...dingtalkConnections.map(bot => {
+      const name = dingtalkConnectionLabel(bot, tr);
+      return {
+        value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
+        hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
+        searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
+        avatar: botAvatarHtml({ name, size: 'sm' }),
+        select() {
+          userTookOverWecomLink();
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(bot.id);
+          setSelectedWecomId(null);
+          setSelectedAppId(null);
+        },
+      };
+    }),
+    ...wecomConnections.map(bot => ({
+      value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
+      hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
+      searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
+      avatar: botAvatarHtml({ name: bot.label, size: 'sm' }),
+      select() {
+        if (bot.id !== selectedWecomId) userTookOverWecomLink();
+        setChoosingDingtalk(false);
+        setSelectedDingtalkId(null);
+        setSelectedWecomId(bot.id);
+        setSelectedAppId(null);
+      },
+    })),
+    ...(loadError ? [] : bots).map(bot => {
+      const name = bot.botName ?? bot.larkAppId;
+      const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
+      const platform = tr(bot.apiOnly ? 'botDefaults.localBot' : 'provider.lark');
+      const status = tr(bot.startupBlocked ? 'botDefaults.startupBlockedBadge' : bot.online === false ? 'botDefaults.offlineBadge' : 'botDefaults.metaOnline');
+      return {
+        value: `lark:${bot.larkAppId}`, label: name, detail: cli,
+        hint: `${platform} · ${cli} · ${status} · ${bot.larkAppId}`,
+        searchTerms: [bot.larkAppId, cli, platform, 'lark'],
+        avatar: botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' }),
+        select() {
+          userTookOverWecomLink();
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(null);
+          setSelectedWecomId(null);
+          setSummaryTarget(null);
+          setSelectedAppId(bot.larkAppId);
+          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
+        },
+      };
+    }),
+  ];
+  const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
+    ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+
   let detail: ReactNode;
   if (selectedDingtalk) {
     detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
@@ -1660,7 +1697,7 @@ export function BotDefaultsPage() {
         常见原因：dashboard / daemon 进程还在跑旧代码，执行 <code>botmux restart</code> 后刷新。
       </p>
     );
-  } else if (filtered.length === 0) {
+  } else if (bots.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
     detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
@@ -1679,7 +1716,7 @@ export function BotDefaultsPage() {
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         oncallTarget={summaryTarget ?? deepLinkRef.current}
-        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setQuery(''); setSelectedAppId(id); }}
+        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
@@ -1700,9 +1737,22 @@ export function BotDefaultsPage() {
   return (
     <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
       <div className="page-heading">
-        <div>
-          <p className="eyebrow">{tr('nav.botDefaults')}</p>
+        <div className="bd-heading-title">
           <h1>{tr('botDefaults.title')}</h1>
+          <DropdownMenu<string>
+            id="bd-bot-selector" className="bd-bot-selector"
+            ariaLabel={tr('botDefaults.selectBot')}
+            value={selectedChoice?.value ?? ''}
+            label={selectedChoice ? <span className="bd-bot-choice">
+              <Html html={selectedChoice.avatar} />
+              <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
+            </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
+            disabled={botChoices.length === 0}
+            options={botChoices}
+            searchable searchPlaceholder={tr('botDefaults.search')}
+            searchEmptyLabel={tr('botDefaults.empty')}
+            onChange={value => botChoices.find(choice => choice.value === value)?.select()}
+          />
         </div>
         <div className="page-heading-actions">
           <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />
@@ -1747,75 +1797,6 @@ export function BotDefaultsPage() {
         <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
       </div> : null}
       <div className="bd-layout">
-        <aside id="bd-roster" className="bd-roster">
-          <form id="bd-filters" className="filters dashboard-toolbar" onSubmit={event => event.preventDefault()}>
-            <input
-              type="search"
-              name="q"
-              placeholder={tr('botDefaults.search')}
-              value={query}
-              onChange={event => setQuery(event.currentTarget.value)}
-            />
-          </form>
-          <div className="bd-roster-meta">
-            <span>{dingtalk.error ? tr('dingtalk.rosterUnavailable') : tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length + filteredDingtalk.length })}</span>
-            {query.trim() && filtered.length + filteredWecom.length + filteredDingtalk.length !== bots.length + wecom.connections.length + dingtalk.connections.length ? (
-              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length + dingtalk.connections.length })}</span>
-            ) : null}
-          </div>
-          <div className="bd-roster-list">
-            {filteredDingtalk.map(bot => {
-              const label = dingtalkConnectionLabel(bot, tr);
-              return (
-              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={label}
-                subtitle={`${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))}`}
-                avatar={<Html html={botAvatarHtml({ name: label, size: 'sm' })} />}
-                selected={selectedDingtalkId === bot.id}
-                onSelect={() => {
-                  userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(bot.id);
-                  setSelectedWecomId(null);
-                  setSelectedAppId(null);
-                }} />
-              );
-            })}
-            {filteredWecom.map(bot => (
-              <BotRosterRow
-                key={`wecom:${bot.id}`}
-                name={bot.label}
-                subtitle={`${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)}`}
-                avatar={<Html html={botAvatarHtml({ name: bot.label, size: 'sm' })} />}
-                selected={selectedWecomId === bot.id}
-                onSelect={() => {
-                  if (bot.id !== selectedWecomId) userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(null);
-                  setSelectedWecomId(bot.id);
-                  setSelectedAppId(null);
-                }}
-                flag={bot.gateway === 'stopped' ? <span className="bd-roster-flag">{tr('botDefaults.offlineBadge')}</span> : undefined}
-              />
-            ))}
-            {!loadError && filtered.map(bot => (
-              <RosterItem
-                key={bot.larkAppId}
-                bot={bot}
-                showProvider={wecom.connections.length > 0 || dingtalk.connections.length > 0}
-                selected={!selectedDingtalkId && !selectedWecomId && bot.larkAppId === selectedAppId}
-                onSelect={() => {
-                  userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(null);
-                  setSelectedWecomId(null);
-                  setSummaryTarget(null);
-                  setSelectedAppId(bot.larkAppId);
-                  if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
-                }}
-              />
-            ))}
-          </div>
-        </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
       {revertDirectAppId && bots.some(bot => bot.larkAppId === revertDirectAppId) ? (
@@ -1835,30 +1816,6 @@ export function wecomRosterStateText(bot: { connection: string; gateway: string;
   if (bot.stateWriteFailure) return tr('botDefaults.wecomRosterStateWriteFailed');
   if (bot.connection === 'connected') return tr('botDefaults.wecomRosterConnected');
   return bot.gateway === 'running' ? tr('botDefaults.wecomRosterRunning') : tr('botDefaults.wecomRosterConfigured');
-}
-
-/** `showProvider`：名单里同时有企业微信机器人时才给飞书行加平台前缀；纯飞书部署与企微接入前一致。 */
-function RosterItem(props: { bot: BotDefaultsRow; showProvider: boolean; selected: boolean; onSelect(): void }) {
-  const tr = useT();
-  const { bot } = props;
-  const name = bot.botName ?? bot.larkAppId;
-  const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
-  const detail = cli || bot.larkAppId.slice(0, 14);
-  const flag = bot.startupBlocked
-    ? <span className="bd-roster-flag bd-roster-flag-blocked">{tr('botDefaults.startupBlockedBadge')}</span>
-    : bot.online === false ? <span className="bd-roster-flag">{tr('botDefaults.offlineBadge')}</span>
-    : bot.defaultOncall?.enabled ? <span className="bd-roster-flag">oncall</span> : undefined;
-  return (
-    <BotRosterRow
-      id={bot.larkAppId}
-      name={name}
-      subtitle={props.showProvider ? `${tr('provider.lark')} · ${detail}` : detail}
-      avatar={<Html html={botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' })} />}
-      selected={props.selected}
-      onSelect={props.onSelect}
-      flag={flag}
-    />
-  );
 }
 
 /**
@@ -2135,8 +2092,9 @@ export function BotDefaultsCard(props: {
                   <OncallChatCounts bot={bot} />
                 </>
               )}
-            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined} tabs={<>
-              <BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />
+            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
+            summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
+            tabs={<>
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>

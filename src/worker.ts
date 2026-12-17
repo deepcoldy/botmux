@@ -50718,8 +50718,9 @@ async function spawnCliBody(
   // argv). Report it to the daemon right after wrapper rendering setup so the
   // daemon publishes identity material per this single source — the daemon
   // never derives sandbox/network facts itself.
+  const childWorkflowBinding = workflowLarkBindingMode(cfg);
   const childIdentityBinding = !!process.env.SESSION_DATA_DIR
-    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
+    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, childWorkflowBinding);
   const attestedLoopback = !!cfg.bytedcliContainment && !!sessionProtectedHttpEgressHost
     && cfg.protectedLoopbackProxyAttestation?.workerGeneration === cfg.bytedcliContainment.workerGeneration
     && childIdentityBinding && boundLark
@@ -50730,6 +50731,10 @@ async function spawnCliBody(
   const childIdentityModel = resolveIdentityStorageModel({
     attestedLoopback,
     platform: process.platform,
+    // An engaged RPC engine and its terminal viewer share these wrappers.
+    // Keep both on the engine's model when the viewer starts on Darwin.
+    backendType: !childWorkflowBinding && boundLark && !cfg.headless && !codexRpcEngine
+      ? effectiveBackendType : undefined,
     binding: childIdentityBinding,
     sandboxEngaged: spawnNetworkShape.sandboxEngaged,
     loopbackShared: spawnNetworkShape.loopbackShared,

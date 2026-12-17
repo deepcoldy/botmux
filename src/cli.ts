@@ -15196,15 +15196,8 @@ async function cmdSend(
           process.exit(2);
         }
       }
-      const { resolvePluginCardActionRoute } = await import('./core/plugins/card-actions/gateway.js');
-      const { isBotmuxCardAction } = await import('./core/card-action-namespace.js');
-      callbackPolicy = {
-        allowsAction(action: string): boolean {
-          if (isBotmuxCardAction(action)) return false;
-          const route = resolvePluginCardActionRoute(enabledRecords, action);
-          return route.kind === 'matched' && route.record.id === pluginCardActionId;
-        },
-      };
+      const { createPluginCardCallbackPolicy } = await import('./core/plugins/card-actions/gateway.js');
+      callbackPolicy = createPluginCardCallbackPolicy(enabledRecords, pluginCardActionId);
     }
     const normalizedCard = normalizeInteractiveCardInput(rawCard, { callbackPolicy });
     if (!normalizedCard.ok) { console.error(`botmux send: ${normalizedCard.error}`); process.exit(2); }
