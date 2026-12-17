@@ -80,6 +80,36 @@ export function pushCurrentHash(nextHash: string): void {
   location.hash = nextHash;
 }
 
+/**
+ * 标记当前历史条目为「本页推入的 Oncall」。
+ *
+ * `location.hash=` 入栈的新条目 state 为 null，无法在推入时直接带 token；因此在
+ * hashchange 监听器里用 replaceState 给当前条目补一个命名空间 token。该 token 随条目
+ * 一起在 Back/Forward 间恢复，使 Forward 回到本页 Oncall 时仍能识别所有权，页内返回继续
+ * 走 history.back() 而不是再 push 一条配置（否则会增长 history 并截断前进栈）。
+ */
+export const ONCALL_OWN_ENTRY_STATE_KEY = '__botmuxOncallOwnEntry';
+
+export function tagCurrentEntryAsOncallOwn(): void {
+  if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
+  const prev = history.state && typeof history.state === 'object' ? history.state as Record<string, unknown> : {};
+  try {
+    history.replaceState(
+      { ...prev, [ONCALL_OWN_ENTRY_STATE_KEY]: true },
+      '',
+      `${location.pathname ?? ''}${location.search ?? ''}${location.hash ?? ''}`,
+    );
+  } catch {
+    // 某些测试桩 / 受限环境拒绝 replaceState；本次事件的所有权仍由调用方的 pending 标记保证。
+  }
+}
+
+/** 当前历史条目是否带「本页 Oncall」token（Back/Forward 恢复后同样成立）。 */
+export function currentEntryIsOncallOwn(): boolean {
+  if (typeof history === 'undefined' || !history.state || typeof history.state !== 'object') return false;
+  return (history.state as Record<string, unknown>)[ONCALL_OWN_ENTRY_STATE_KEY] === true;
+}
+
 /** 归一化分类：未知 / 空值回落到 common，保证写进 URL 的 tab 一定是登记表里的分类。 */
 export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): BotDefaultsTab {
   if (tab === 'oncall' || tab === 'sessions' || tab === 'security' || tab === 'cards' || tab === 'advanced' || tab === 'common') {

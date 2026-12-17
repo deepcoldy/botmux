@@ -134,6 +134,41 @@ describe('Oncall workbench browser history', () => {
     }
   });
 
+  it('keeps the second in-page crumb on history.back after Back then Forward (entry-token ownership)', async () => {
+    // 回归（第七轮 P2）：Forward 曾被一律当外部导航清掉所有权，导致第二次页内返回从
+    // history.back() 退化为 push 新配置条目，history.length +1 并截断前进栈。
+    // 所有权必须绑定到具体 history entry（state token），Forward 恢复同一 Oncall 条目。
+    const page = await newPage();
+    try {
+      await page.goto(`${origin}/#/bot-defaults?bot=cli_project`);
+      await page.locator('#bd-panel-common .bd-tile').first().waitFor({ state: 'visible' });
+      const lengthAtConfig = await page.evaluate(() => history.length);
+
+      await page.locator('#bd-tab-oncall').click();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+      await expect.poll(() => new URL(page.url()).hash).toContain('tab=oncall');
+      const lengthAtOncall = await page.evaluate(() => history.length);
+      expect(lengthAtOncall).toBe(lengthAtConfig + 1);
+
+      // First crumb: history.back to config.
+      await page.locator('.oc-crumb > button.oc-link').first().click();
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+
+      // Forward restores the SAME owned Oncall entry.
+      await page.goForward();
+      await page.locator('#bd-panel-oncall .oc-board').waitFor({ state: 'visible' });
+
+      // Second crumb must still be history.back(), not a fallback push.
+      await page.locator('.oc-crumb > button.oc-link').first().click();
+      await expect.poll(() => new URL(page.url()).hash).toBe('#/bot-defaults?bot=cli_project');
+      await expect.poll(() => page.locator('#bd-tab-common').getAttribute('aria-selected')).toBe('true');
+      const lengthAfterSecondBack = await page.evaluate(() => history.length);
+      expect(lengthAfterSecondBack).toBe(lengthAtOncall);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('still remounts (shell route) for a same-path deep link carrying section/field locate params', async () => {
     const page = await newPage();
     try {

@@ -233,9 +233,11 @@ import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import {
   botDefaultsConfigHash,
   canonicalTab,
+  currentEntryIsOncallOwn,
   parseBotDefaultsHash,
   pushCurrentHash,
   replaceCurrentHash,
+  tagCurrentEntryAsOncallOwn,
   withBotDefaultsQuery,
 } from './bot-defaults-route.js';
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
@@ -1381,10 +1383,14 @@ export function BotDefaultsPage() {
       setActiveTab(canonicalTab(tab));
     };
     const selectHash = () => {
-      // 区分这条 hashchange 是否为本页点击 Oncall 触发的自有 push；其余（浏览器 Back/Forward、
-      // ⌘K、外部深链）都视为外部条目——面包屑不能假定其前驱一定是当前 Bot 的配置页。
-      oncallOwnEntryRef.current = pendingOwnOncallPushRef.current;
+      // 所有权绑定到具体历史条目，而不是易失的布尔：本次本页 push 的 Oncall 给当前条目打
+      // history.state token；Back/Forward 恢复该条目时从 token 重新识别（Forward 回 Oncall
+      // 后仍为自有），外部深链 / 跨页导航的条目无 token。这样第二次页内返回仍走 history.back()，
+      // 不会退化成 push 新配置条目而增长 history、截断前进栈。
+      const isOwnPush = pendingOwnOncallPushRef.current;
       pendingOwnOncallPushRef.current = false;
+      if (isOwnPush) tagCurrentEntryAsOncallOwn();
+      oncallOwnEntryRef.current = isOwnPush || currentEntryIsOncallOwn();
       // 任何到「无一次性落点参数」URL 的真实 hashchange 都意味着导航已离开旧深链上下文：
       // 作废旧的 pending deepLinkRef，避免延迟名单/配置返回后旧 section 覆盖新分类
       // （locale 绕行、replaceState 漂移等壳层无法仅靠 routedHash 追踪的情形）。
