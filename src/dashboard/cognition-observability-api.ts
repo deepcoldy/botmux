@@ -268,7 +268,15 @@ export async function handleCognitionObservabilityApi(
         return makeDegraded(pluginId, displayName, 'invalid_cognition_telemetry_contribution');
       }
 
-      const target = resolveTarget(pluginId);
+      let target: PluginLoopbackTargetResult;
+      try {
+        target = resolveTarget(pluginId);
+      } catch {
+        // A resolver that throws on one plugin must degrade that plugin only;
+        // the aggregate fans out across plugins and must never fail the whole
+        // overview (the same isolation guarantee as fetch/parse failures).
+        return makeDegraded(pluginId, displayName, 'cognition_telemetry_service_unavailable');
+      }
       if (!target.ok) {
         return makeDegraded(
           pluginId,

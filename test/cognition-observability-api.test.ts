@@ -585,6 +585,35 @@ describe('cognition observability read-only HTTP API', () => {
     ]);
   });
 
+  it('degrades only the plugin whose target resolver throws and still returns the aggregate', async () => {
+    const registry: PluginRegistryFile = {
+      schemaVersion: 1,
+      plugins: {
+        'throwing-plugin': makePluginRecord('throwing-plugin', { endpoint: '/health' }),
+        'unavailable-plugin': makePluginRecord('unavailable-plugin', { endpoint: '/health' }),
+      },
+    };
+    const r = makeRes();
+    const req = makeReq('GET', '/api/cognition/overview');
+
+    await expect(handleCognitionObservabilityApi(req.req, r.res, req.url, {
+      isAuthorized: () => true,
+      readRegistry: () => registry,
+      resolveTarget: (pluginId: string) => {
+        if (pluginId === 'throwing-plugin') throw new Error('resolver exploded');
+        return { ok: false, status: 503, error: 'plugin_service_unavailable' };
+      },
+      jsonRes: r.jsonRes,
+    })).resolves.toBe(true);
+
+    expect(r.read().status).toBe(200);
+    expect(r.read().json.plugins).toEqual([]);
+    expect(r.read().json.degradedPlugins).toEqual([
+      { pluginId: 'throwing-plugin', error: 'cognition_telemetry_service_unavailable' },
+      { pluginId: 'unavailable-plugin', error: 'cognition_telemetry_service_unavailable' },
+    ]);
+  });
+
   it('strips displayName containing callback secrets, C0/C1 control sequences, C1-obfuscated secrets, or lone surrogates', async () => {
     const registry: PluginRegistryFile = {
       schemaVersion: 1,
