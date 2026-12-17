@@ -1,0 +1,158 @@
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, isAbsolute, join } from 'node:path';
+import type { BytedcliAuditRecord } from './bytedcli-broker-audit.js';
+
+export function bytedcliInvocationRoot(dataDir: string, sessionId: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId) || sessionId === '.' || sessionId === '..') throw new Error('invalid_audit_session');
+  return join(dataDir, 'bytedcli-audit', sessionId);
+}
+
+/** A sandbox grants only its own pre-created observation directory. */
+export function existingBytedcliInvocationRoot(dataDir: string, sessionId: string): string | undefined {
+  const root = bytedcliInvocationRoot(dataDir, sessionId);
+  try {
+    const stat = lstatSync(root);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0
+      || process.getuid && stat.uid !== process.getuid()) throw new Error('unsafe_audit_root');
+    return realpathSync(root);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
+export interface BytedcliInvocationRecord {
+  readonly schema: 'botmux.bytedcli-invocation.v1';
+  readonly phase: 'intent' | 'result'; readonly requestId: string; readonly botAppId: string;
+  readonly sessionId: string; readonly turnId?: string; readonly timestamp: string;
+  readonly command: readonly string[]; readonly executionMode: 'mixed' | 'user' | 'native';
+  readonly executionIdentity: 'machine' | 'actor' | 'none'; readonly actorOpenId?: string; readonly actorUnionId?: string;
+  readonly accountUsername?: string; readonly accountEmail?: string; readonly accountFingerprint?: string;
+  readonly source?: string; readonly outcome?: string; readonly success?: boolean | null;
+  readonly dispatched?: boolean; readonly exitCode?: number; readonly signal?: string; readonly durationMs?: number;
+  readonly errorCode?: string;
+}
+const invocationKeys = new Set(['schema', 'phase', 'requestId', 'botAppId', 'sessionId', 'turnId', 'timestamp', 'command',
+  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint',
+  'source', 'outcome', 'success', 'dispatched', 'exitCode', 'signal', 'durationMs', 'errorCode']);
+function validInvocation(record: BytedcliInvocationRecord): boolean {
+  return !!record && record.schema === 'botmux.bytedcli-invocation.v1'
+    && Object.keys(record).every(key => invocationKeys.has(key))
+    && ['intent', 'result'].includes(record.phase) && ['mixed', 'user', 'native'].includes(record.executionMode)
+    && ['machine', 'actor', 'none'].includes(record.executionIdentity)
+    && typeof record.sessionId === 'string' && typeof record.requestId === 'string' && typeof record.botAppId === 'string'
+    && typeof record.timestamp === 'string' && Number.isFinite(Date.parse(record.timestamp))
+    && Array.isArray(record.command) && record.command.length <= 32
+    && record.command.every(value => typeof value === 'string' && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value))
+    && Object.values(record).every(value => typeof value !== 'string' || value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value))
+    && (record.success === undefined || record.success === null || typeof record.success === 'boolean')
+    && (record.dispatched === undefined || typeof record.dispatched === 'boolean');
+}
+/** The launcher already creates and syncs the physical root before sandboxing.
+ * An in-session append only needs access to that private root and its records. */
+function ensureInvocationDirectory(path: string, syncParent = false): void {
+  if (!isAbsolute(path)) throw new Error('unsafe_audit_root');
+  let created = false;
+  try { mkdirSync(path, { mode: 0o700 }); created = true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  const stat = lstatSync(path);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0
+    || process.getuid && stat.uid !== process.getuid()) throw new Error('unsafe_audit_root');
+  if (created || syncParent) {
+    const parent = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(parent); } finally { closeSync(parent); }
+  }
+}
+
+/** Session-local observation, distinct from the broker's host-authority journal. */
+export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord): void {
+  if (!validInvocation(record)) throw new Error('unsafe_audit_record');
+  const bytes = JSON.stringify(record) + '\n';
+  if (Buffer.byteLength(bytes) > 16 * 1024) throw new Error('audit_record_limit');
+  ensureInvocationDirectory(root);
+  const records = join(root, 'records');
+  ensureInvocationDirectory(records, true);
+  const id = randomUUID(), pending = join(records, id + '.pending');
+  const fd = openSync(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { writeFileSync(fd, bytes); fsyncSync(fd); renameSync(pending, join(records, id + '.json')); }
+  finally { closeSync(fd); }
+  const directory = openSync(records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
+
+function readRecords(root: string): unknown[] {
+  let names: string[];
+  try { names = readdirSync(join(root, 'records')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') names = []; else throw error; }
+  const records: unknown[] = [];
+  for (const name of names) {
+    if (!/^[a-f0-9-]+\.json$/.test(name)) continue;
+    const fd = openSync(join(root, 'records', name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > 16 * 1024) continue;
+      try { records.push(JSON.parse(readFileSync(fd, 'utf8'))); } catch { /* A malformed record does not hide healthy history. */ }
+    } finally { closeSync(fd); }
+  }
+  // Pre-existing broker history is read only; new writes never touch its tail.
+  try {
+    for (const line of readFileSync(join(root, 'audit.jsonl'), 'utf8').split('\n')) {
+      try { records.push(JSON.parse(line)); } catch { /* ignore the uncommitted tail */ }
+    }
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  return records;
+}
+
+export interface BytedcliAuditQuery {
+  readonly sessionId?: string; readonly botAppId?: string; readonly identity?: 'machine' | 'actor' | 'none';
+  readonly success?: boolean | null; readonly limit?: number;
+}
+
+/** Fold intent/result and any later refusal into one row for each actual dispatch. */
+export function queryBytedcliInvocations(roots: readonly string[], query: BytedcliAuditQuery = {}): BytedcliInvocationRecord[] {
+  type Ranked = { row: BytedcliInvocationRecord; rank: number };
+  const folded = new Map<string, Ranked & { execution?: Ranked }>();
+  for (const root of roots) for (const raw of readRecords(root)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as BytedcliAuditRecord & Partial<BytedcliInvocationRecord>;
+    if (!['intent', 'result'].includes(record.phase) || typeof record.requestId !== 'string'
+      || typeof record.sessionId !== 'string' || typeof record.timestamp !== 'string') continue;
+    const native = record.schema === 'botmux.bytedcli-invocation.v1';
+    if (native && !validInvocation(record as BytedcliInvocationRecord)) continue;
+    const row: BytedcliInvocationRecord = native ? record as BytedcliInvocationRecord : {
+      schema: 'botmux.bytedcli-invocation.v1', phase: record.phase, requestId: record.requestId,
+      botAppId: record.botAppId, sessionId: record.sessionId, turnId: record.turnId, timestamp: record.timestamp,
+      command: record.command ?? [record.operationId], executionMode: 'mixed',
+      executionIdentity: record.executionIdentity ?? (record.source === 'machine' ? 'machine' : 'actor'),
+      actorOpenId: record.actorOpenId, actorUnionId: record.actorUnionId,
+      accountUsername: record.accountUsername, accountEmail: record.accountEmail, accountFingerprint: record.accountFingerprint,
+      source: record.source, outcome: record.outcome,
+      success: record.phase === 'intent' || record.outcome === 'write_outcome_unknown' ? null
+        : record.success ?? record.outcome === 'completed',
+      dispatched: record.dispatched, exitCode: record.exitCode, durationMs: record.durationMs, errorCode: record.errorCode,
+    };
+    const key = JSON.stringify(native ? ['session', record.botAppId, record.sessionId, record.requestId]
+      : [record.daemonBootId, record.botAppId, record.sessionId, record.workerGeneration, record.dispatchAttempt,
+        record.turnId, record.identityTurnId, record.requestId]);
+    const rank = record.phase === 'intent' ? 0 : record.resultRevision ?? 1;
+    const previous = folded.get(key);
+    const execution = !native && rank < 3 ? { row, rank } : undefined;
+    if (!previous) folded.set(key, { row, rank, execution });
+    else {
+      const winner = rank > previous.rank || rank === previous.rank && row.timestamp > previous.row.timestamp ? { row, rank } : previous;
+      const other = winner === previous ? row : previous.row;
+      const actual = execution && (!previous.execution || execution.rank >= previous.execution.rank) ? execution : previous.execution;
+      folded.set(key, { ...winner, execution: actual, row: { ...winner.row,
+        accountUsername: winner.row.accountUsername ?? other.accountUsername,
+        accountEmail: winner.row.accountEmail ?? other.accountEmail,
+        actorOpenId: winner.row.actorOpenId ?? other.actorOpenId, actorUnionId: winner.row.actorUnionId ?? other.actorUnionId,
+        ...(winner.rank === 3 && actual ? { source: actual.row.source, dispatched: actual.row.dispatched,
+          executionIdentity: actual.row.executionIdentity, accountFingerprint: actual.row.accountFingerprint } : {}) } });
+    }
+  }
+  return [...folded.values()].map(({ row }) => row.phase === 'intent' ? { ...row, outcome: 'unknown', success: null } : row)
+    .filter(row => (query.sessionId === undefined || row.sessionId === query.sessionId)
+      && (query.botAppId === undefined || row.botAppId === query.botAppId)
+      && (query.identity === undefined || row.executionIdentity === query.identity)
+      && (query.success === undefined || (query.success === null ? row.success == null : row.success === query.success)))
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.requestId.localeCompare(b.requestId))
+    .slice(0, query.limit ?? 100);
+}

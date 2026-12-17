@@ -194,7 +194,8 @@ it('worker generation replacement during a provider wait rejects the old write a
  activateActor(f,'ou_A','om_successor');const successor=await f.client(write);expect(successor.exitCode).toBe(0);
  expect(f.writes()).toEqual([{account:'a@example.test'}]);
  const records=readCommittedBytedcliAudit(f.auditRoot);
- expect(records.map(record=>[record.workerGeneration,record.phase]).sort()).toEqual([[2,'intent'],[2,'result']]);
+ expect(records.map(record=>[record.workerGeneration,record.phase]).sort()).toEqual([[1,'result'],[2,'intent'],[2,'result']]);
+ expect(records.find(record=>record.workerGeneration===1)).toMatchObject({outcome:'rejected',success:false,dispatched:false,executionIdentity:'none'});
 });
 
 it('global policy replacement during personal mint refuses dispatch without machine fallback',async()=>{

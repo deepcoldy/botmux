@@ -25469,6 +25469,9 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'bytedcli-exec-runner') {
     process.exit(await (await import('./cli/bytedcli-exec.js')).runBytedcliExecEntry(process.argv.slice(3)));
   }
+  else if (__entrySubcommand === 'bytedcli-audit-runner') {
+    process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
+  }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -26839,6 +26842,11 @@ switch (command) {
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
   case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
   case 'logs':    await cmdLogs(); break;
+  case 'bytedcli-audit': {
+    const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
+    process.exitCode = runBytedcliAuditCommand(process.argv.slice(3));
+    break;
+  }
   case 'status':  await cmdStatus(); break;
   case 'config-cas': {
     try {

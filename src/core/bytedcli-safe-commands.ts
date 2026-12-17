@@ -1,7 +1,7 @@
 import { BYTEDCLI_EXEC_SCHEMA, type BytedcliExecResponse } from '../cli/bytedcli-exec-protocol.js';
 import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_OPERATION_CATALOG_VERSION } from './bytedcli-operation-policy.js';
 import { BytedcliBrokerError } from './bytedcli-broker-process.js';
-import type { BytedcliLeaseResolver } from './bytedcli-broker-credentials.js';
+import type { BytedcliLeaseResolver, BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { BytedcliExecutionRequest } from './bytedcli-executor.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
 import { resolveBytedcliCustomCommandRule, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
@@ -35,6 +35,7 @@ export function projectBytedcliSafeCatalog(policy?: BytedcliFrozenOperationPolic
 export async function runBytedcliSafeCommand(
   request: BytedcliExecutionRequest,
   personalLeases?: () => Promise<BytedcliLeaseResolver>,
+  observeLease?: (lease: BytedcliCredentialLease) => void,
 ): Promise<BytedcliExecResponse> {
   const { operation, authority } = request;
   const signal = request.signal ?? new AbortController().signal;
@@ -89,6 +90,7 @@ export async function runBytedcliSafeCommand(
     if (stale) throw new BytedcliBrokerError(stale);
     await check();
     if (lease.kind !== 'actor' || !['local', 'platform'].includes(lease.source)) throw new BytedcliBrokerError('actor_identity_unverified');
+    observeLease?.(lease);
     return response({ state: 'authorized', identity: 'actor', source: lease.source,
       ...(action === 'userinfo' ? { email: actor.verifiedEmail } : {}) });
   } catch (error) {

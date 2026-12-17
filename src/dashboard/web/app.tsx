@@ -154,6 +154,7 @@ const MANAGE_ROUTES = [
   'plugins',
   'connectors',
   'insights',
+  'bytedcli-audit',
   'feedback',
   'whiteboards',
   'terminal',

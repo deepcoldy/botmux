@@ -196,6 +196,7 @@ import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
+import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
 import { handleFederationApi } from './dashboard/federation-api.js';
@@ -5715,6 +5716,10 @@ const server = createServer(async (req, res) => {
       if (!legacyAuthed || requestIdentity?.kind !== 'legacy-dashboard') return jsonRes(res, 403, { error: 'feedback_storage_admin_required' });
       if (req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity)) return;
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
+      handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
       return;
     }
     if (url.pathname.startsWith('/api/feedback/extensions')) {
