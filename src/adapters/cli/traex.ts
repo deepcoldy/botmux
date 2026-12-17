@@ -12,7 +12,7 @@ import {
   traexTerminalIdentityGeneration,
   traexTerminalInputBlocked,
 } from '../../services/traex-terminal-session.js';
-import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
+import { traeCliStatePath, traeConfigPath, traeHome, traeHomeFor, traeInstallationIdPath, traeSandboxPluginsPath, traeSessionsRoot, traeHistoryPath } from '../../services/traex-paths.js';
 import { watchNativeSessionIndex } from '../../services/native-session-index.js';
 import {
   resolveTraexResumeSessionId,
@@ -359,9 +359,12 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // Resolved at read time: TRAE_HOME may move it off ~/.trae (the worker pins
     // a sandboxed session's per-bot TRAE_HOME before building the policy).
     get authPaths(): string[] { return [traeCliStatePath()]; },
-    // The CLI must read the Gateway entry even when ~/.trae is not exposed.
-    // Keep the shared config read-only; hooks/plugins must not become writable.
+    // The CLI must read the Gateway entry, its 0.210+ plugin cache, and the
+    // migration markers even when ~/.trae is not exposed. Keep all three
+    // read-only; the cache uses the identity-pinned channel below, while
+    // plugins/hooks/skills must never enter authPaths or writable files.
     sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    sandboxPinnedReadonlyPath: env => traeSandboxPluginsPath(env),
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.

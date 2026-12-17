@@ -73,7 +73,6 @@ const INSTALL_OK = { stdout: 'installed', code: 0 };
 const ACTION_OK = { stdout: 'hooks written', code: 0 };
 
 async function loadSubject() {
-  vi.resetModules();
   return import('../src/setup/ensure-herdr-integrations.js');
 }
 

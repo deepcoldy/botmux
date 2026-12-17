@@ -845,6 +845,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_READ_ISOLATION',
   // Current hosted/direct transport verdict; tmux/zellij must not drop it.
   'BOTMUX_LARK_HOSTED',
+  // Optional non-secret loopback port range consumed by lark-tool-runner. This
+  // exact key is also the sole BOTMUX_* per-bot env exception (per-bot-env.ts):
+  // it carries no identity or routing authority and is strictly parsed before
+  // either listener starts. Listing it here delivers both daemon env and the
+  // bot overlay through tmux/zellij and removes stale shared-server values.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_API_ONLY',
   // Per-bot display preference for Context / Token usage
   // ('streaming' | 'footer' | 'off') and 5h/7d quota visibility ('true' | 'false').

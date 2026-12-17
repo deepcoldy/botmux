@@ -21,7 +21,7 @@
  *   - 展示：`CLI_SELECT_OPTIONS`（扁平，web 下拉 + 非 TTY 回退）/ `CLI_SELECT_TREE`（级联，终端 TUI）
  *   - 解析：`resolveCliSelection(key)` → `{ cliId, wrapperCli? }`（纯映射，无副作用）
  */
-import { TMATES_WRAPPER } from '../adapters/tmates/selection.js';
+import { isTMatesSelection, TMATES_WRAPPER } from '../adapters/tmates/selection.js';
 import { CLI_ID_CHOICES, CLI_OPTIONS } from './bot-config-editor.js';
 import type { CliId } from '../adapters/cli/types.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
@@ -569,6 +569,26 @@ export function rewriteCjadkCodexConfigArgs(args: ReadonlyArray<string>): string
 /** 该前缀是否为 ttadk 网关（`ttadk <子命令> …`）。 */
 export function isTtadkWrapper(wrapperCli: string | undefined): boolean {
   return wrapperIdentityTokens(wrapperCli)[0] === 'ttadk';
+}
+
+/**
+ * Whether `wrapperCli` names a built-in managed gateway launcher
+ * (`aiden`, `ttadk`, `cjadk`, `tmates`) rather than a user-supplied custom
+ * local wrapper (e.g. `codex-w -c model_provider=llmgw`). Managed gateways may
+ * replace child env or rewrite/strip CLI args, so per-bot home redirection
+ * cannot assume transparent env propagation through them.
+ */
+export function isManagedGatewayWrapper(
+  cliId: string | undefined,
+  wrapperCli: string | undefined,
+): boolean {
+  const trimmed = wrapperCli?.trim();
+  if (!trimmed) return false;
+  const identity = wrapperIdentityTokens(trimmed);
+  return isAidenWrapper(identity)
+    || isTtadkWrapper(trimmed)
+    || isCjadkWrapper(identity)
+    || (!!cliId && isTMatesSelection(cliId, trimmed));
 }
 
 /** ttadk 该子命令是否接受 `-m <model>`（CoCo 等 requiresManagedModel=false 的不接受）。非 ttadk 前缀返回 false。 */

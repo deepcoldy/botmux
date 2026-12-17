@@ -1201,6 +1201,9 @@ export function buildReplyCardFooter(opts: {
   if (hasDuration) {
     parts.push(t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration', { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale));
   }
+  const shortSessionId = policy.session && opts.presentation?.shortSessionId;
+  if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
+  // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
   const hasRecipient = recipientOpenIds.length > 0;
   if (hasRecipient) {
@@ -1223,7 +1226,7 @@ export function buildReplyCardFooter(opts: {
   // repo link as ordinary content, matching the long-standing "brand-only is
   // undecidable, keep it" contract). Any footer carrying usage, timing, or a recipient
   // is still signed.
-  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient;
+  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!shortSessionId;
   let signedContent: string;
   if (!signMarker) {
     signedContent = parts.join(' · '); // brand/console only — no marker
@@ -2130,11 +2133,9 @@ export function buildImageCardElements(
  *
  * `brand` is the sending bot's configured `brandLabel` (see
  * {@link brandFooterSegment}): unset → default botmux link, `''` → brand
- * suppressed, else custom. When brand, usage, and recipient are all absent the
- * whole footer (HR included) is omitted.
+ * suppressed, else custom.
+ * 报告卡和监听预检共用此构建器，所有页脚段都为空时省略分隔线。
  */
-// No production send path calls buildMarkdownCard today (tests only); the
-// budget pass is kept so a future caller cannot reopen the 30KB gap.
 export function buildMarkdownCard(
   md: string,
   recipientOpenId?: string,
@@ -2153,7 +2154,6 @@ export function buildMarkdownCard(
     locale,
     presentation,
   });
-  // No brand, usage, or recipient → no footer at all (skip the orphan HR too).
   elements.push(...footerElements);
   const card = createReplyCard(elements);
   fitBuiltCard(card, 'markdown_card');
@@ -2210,6 +2210,7 @@ export function buildCanonicalFinalReplyCard(opts: {
 }
 
 export function buildBtwReplyCard(opts: {
+  presentation?: ReplyCardPresentation;
   question: string;
   answer: string;
   recipientOpenId?: string;
@@ -2264,6 +2265,7 @@ export function buildBtwReplyCard(opts: {
     ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem'),
   ];
   elements.push(...buildReplyCardFooterElements({
+    presentation: opts.presentation,
     brand: opts.brand,
     recipientOpenIds: opts.recipientOpenId ? [opts.recipientOpenId] : [],
     locale: opts.locale,

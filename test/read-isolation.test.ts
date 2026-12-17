@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,6 +23,8 @@ import {
   isolationPaneMarkerContent,
   ISOLATION_PANE_MARKER_VERSION,
   isolationPanePolicyDigest,
+  isolationPanePolicyDigestSet,
+  isolationReattachPolicyDigestFields,
   botHomePath,
   buildCliExecutableReadCarveOuts,
   sendCredFilePath,
@@ -59,6 +62,16 @@ describe('CLI data redirect gate', () => {
     expect(shouldRedirectCliData({ ...base, sandboxRequested: true, wrapperCli: 'gateway codex' })).toBe(false);
     expect(shouldRedirectCliData({ ...base, sandboxRequested: false, forcePerBotHome: true, wrapperCli: 'gateway codex' })).toBe(false);
   });
+
+  it('allows custom local Codex wrappers to redirect under an OS sandbox, while keeping managed gateways, unsandboxed isolated auth, and other CLIs blocked', () => {
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, wrapperCli: 'codex-w -c model_provider=llmgw' })).toBe(true);
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, forcePerBotHome: true, wrapperCli: '/opt/bin/custom-codex-launcher' })).toBe(true);
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: false, forcePerBotHome: true, wrapperCli: 'codex-w -c model_provider=llmgw' })).toBe(false);
+    for (const gw of ['aiden x codex', '/opt/aiden/bin/aiden x codex', 'ttadk codex', 'cjadk codex']) {
+      expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, wrapperCli: gw }), gw).toBe(false);
+    }
+    expect(shouldRedirectCliData({ ...base, cliId: 'claude-code', sandboxRequested: true, wrapperCli: 'claude-w' })).toBe(false);
+  });
 });
 
 const G1 = '11'.repeat(32);
@@ -67,6 +80,29 @@ const POLICY1 = isolationPanePolicyDigest({
   writeSandbox: false,
   readDenyExtraPaths: ['/private/a'],
 });
+
+/** Frozen v27 wire digest, before the TRAE plugin-cache mount contract existed.
+ *  This deliberately does not call production code: a persisted old pane must
+ *  be compared against the digest its original worker actually wrote. */
+function legacyDarwinPolicyDigest(cliId: string, sandbox: boolean): string {
+  return createHash('sha256').update(JSON.stringify({
+    domain: 'botmux.darwin-seatbelt-policy.v7',
+    readIsolation: sandbox,
+    writeSandbox: sandbox,
+    readDenyExtraPaths: [],
+    writeAllowExtraPaths: [],
+    readOnlyExtraPaths: [],
+    readWriteExtraPaths: [],
+    workingDir: '',
+    homeDir: '',
+    osUserHomeDir: '',
+    botmuxHome: '',
+    sessionDataDir: '',
+    currentAppId: '',
+    cliId,
+    resolvedBin: '',
+  })).digest('hex');
+}
 
 describe('normalizeIsolationPath (path hardening)', () => {
   it('drops relative / traversal paths instead of silently keeping them', () => {
@@ -609,6 +645,171 @@ describe('evaluatePersistentPaneMigration — policy-on/off pane provenance stat
       ...base, appliedIsolationCapabilities: CAPS_ON,
       isolationMarkerPresent: true, isolationMarkerReattachSafe: false,
     })).toEqual({ action: 'kill-then-cold-spawn', clearAfterKill: true });
+  });
+
+  it('policy ON + the plugin-cache contract cold-spawns only old traex/coco oncall panes', () => {
+    for (const cliId of ['traex', 'coco', 'codex', 'claude-code', 'pi']) {
+      const currentDigest = isolationPanePolicyDigest({ readIsolation: true, writeSandbox: true, cliId });
+      const marker = JSON.stringify({
+        version: 27,
+        bootId: `pre-trae-plugin-cache-${cliId}`,
+        capabilities: [...CAPS_ON],
+        state: 'committed',
+        originChannelId: G1,
+        readIsolation: true,
+        writeSandbox: true,
+        policyDigest: legacyDarwinPolicyDigest(cliId, true),
+      });
+      const reattachSafe = isolatedPaneReattachSafe(marker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: currentDigest,
+      });
+      const needsPluginMount = cliId === 'traex' || cliId === 'coco';
+      expect(reattachSafe, cliId).toBe(!needsPluginMount);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: reattachSafe,
+      }), cliId).toEqual(needsPluginMount
+        ? { action: 'kill-then-cold-spawn', clearAfterKill: true }
+        : { action: 'reattach' });
+      if (needsPluginMount) {
+        const freshMarker = isolationPaneMarkerContent(`plugin-cache-fresh-${cliId}`, CAPS_ON, {
+          originChannelId: G1,
+          readIsolation: true,
+          writeSandbox: true,
+          policyDigest: currentDigest,
+        });
+        expect(isolatedPaneReattachSafe(freshMarker, {
+          requiredCapabilities: CAPS_ON,
+          exactCapabilities: true,
+          readIsolation: true,
+          writeSandbox: true,
+          requireOriginChannel: true,
+          policyDigest: currentDigest,
+        }), `${cliId} fresh marker`).toBe(true);
+      }
+    }
+    // Credential-only/non-oncall TRAE panes did not gain a mount and retain
+    // their historical digest; the new contract is not a global version bump.
+    for (const cliId of ['traex', 'coco']) {
+      expect(isolationPanePolicyDigest({ readIsolation: false, writeSandbox: false, cliId }))
+        .toBe(legacyDarwinPolicyDigest(cliId, false));
+    }
+    // Scratch already exposes the full filesystem through its COW view and never
+    // consumes sandboxReadonlyPaths. Its pre-change digest and live pane must
+    // remain valid instead of paying an oncall-only cold-spawn migration.
+    for (const cliId of ['traex', 'coco']) {
+      const scratchDigestSet = isolationPanePolicyDigestSet({
+        readIsolation: true, writeSandbox: true, scratchSandbox: true, cliId,
+      });
+      const scratchDigest = scratchDigestSet.current;
+      expect(scratchDigest, `${cliId} scratch digest`).toBe(legacyDarwinPolicyDigest(cliId, true));
+      const oldScratchMarker = JSON.stringify({
+        version: 27,
+        bootId: `pre-trae-plugin-cache-scratch-${cliId}`,
+        capabilities: [...CAPS_ON],
+        state: 'committed',
+        originChannelId: G1,
+        readIsolation: true,
+        writeSandbox: true,
+        policyDigest: legacyDarwinPolicyDigest(cliId, true),
+      });
+      const scratchReattachSafe = isolatedPaneReattachSafe(oldScratchMarker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: scratchDigest,
+      });
+      expect(scratchReattachSafe, `${cliId} scratch marker`).toBe(true);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: scratchReattachSafe,
+      }), `${cliId} scratch migration`).toEqual({ action: 'reattach' });
+
+      // #5410 itself briefly stamped scratch with the oncall contract. Those
+      // live panes must also survive this follow-up; only the oncall path is
+      // allowed to require the new mount contract exclusively.
+      const expectedReleased5410ScratchDigest = isolationPanePolicyDigest({
+        readIsolation: true, writeSandbox: true, cliId,
+      });
+      expect(scratchDigestSet.additional).toEqual([expectedReleased5410ScratchDigest]);
+      const released5410ScratchDigest = scratchDigestSet.additional[0]!;
+      const released5410ScratchMarker = JSON.stringify({
+        ...JSON.parse(oldScratchMarker),
+        policyDigest: released5410ScratchDigest,
+      });
+      const released5410ScratchSafe = isolatedPaneReattachSafe(released5410ScratchMarker, {
+        requiredCapabilities: CAPS_ON,
+        exactCapabilities: true,
+        readIsolation: true,
+        writeSandbox: true,
+        requireOriginChannel: true,
+        policyDigest: scratchDigest,
+        additionalPolicyDigests: [released5410ScratchDigest],
+      });
+      expect(released5410ScratchSafe, `${cliId} #5410 scratch marker`).toBe(true);
+      expect(evaluatePersistentPaneMigration({
+        ...base, appliedIsolationCapabilities: CAPS_ON,
+        isolationMarkerPresent: true, isolationMarkerReattachSafe: released5410ScratchSafe,
+      }), `${cliId} #5410 scratch migration`).toEqual({ action: 'reattach' });
+    }
+  });
+
+  it('hands the scratch #5410 alias through the reattach digest fields and omits it for oncall', () => {
+    for (const cliId of ['traex', 'coco']) {
+      const scratchSet = isolationPanePolicyDigestSet({
+        readIsolation: true, writeSandbox: true, scratchSandbox: true, cliId,
+      });
+      const scratchFields = isolationReattachPolicyDigestFields({
+        policyDigest: scratchSet.current, digestSet: scratchSet,
+      });
+      expect(scratchFields.policyDigest).toBe(scratchSet.current);
+      expect(scratchFields.additionalPolicyDigests).toEqual(scratchSet.additional);
+      expect(scratchFields.additionalPolicyDigests).toHaveLength(1);
+
+      // The fields the worker spreads are exactly what the real gate consumes.
+      const marker5410 = JSON.stringify({
+        version: 27, bootId: `alias-wiring-${cliId}`, capabilities: [...CAPS_ON],
+        state: 'committed', originChannelId: G1,
+        readIsolation: true, writeSandbox: true,
+        policyDigest: scratchSet.additional[0],
+      });
+      expect(isolatedPaneReattachSafe(marker5410, {
+        requiredCapabilities: CAPS_ON, exactCapabilities: true,
+        readIsolation: true, writeSandbox: true, requireOriginChannel: true,
+        ...scratchFields,
+      }), `${cliId} scratch alias reaches gate`).toBe(true);
+
+      // Oncall has no historical alias: the key must be absent so an old
+      // contract digest is never accepted on the oncall path.
+      const oncallSet = isolationPanePolicyDigestSet({
+        readIsolation: true, writeSandbox: true, scratchSandbox: false, cliId,
+      });
+      const oncallFields = isolationReattachPolicyDigestFields({
+        policyDigest: oncallSet.current, digestSet: oncallSet,
+      });
+      expect(oncallFields.additionalPolicyDigests).toBeUndefined();
+      expect('additionalPolicyDigests' in oncallFields).toBe(false);
+    }
+  });
+
+  it('keeps a committed v27 policy-off tombstone valid because its semantics did not change', () => {
+    const tombstone = JSON.stringify({
+      version: 27, policyOff: true, bootId: 'policy-off-v27', state: 'committed',
+    });
+    const valid = policyOffTombstoneValid(tombstone);
+    expect(valid).toBe(true);
+    expect(evaluatePersistentPaneMigration({
+      ...base, appliedIsolationCapabilities: CAPS_OFF,
+      isolationMarkerPresent: false, policyOffTombstonePresent: true,
+      policyOffTombstoneValid: valid,
+    })).toEqual({ action: 'reattach' });
   });
 
   it('policy ON credential-only on a NON-tmux backend + mismatched marker → kill (issue #2: not skipped)', () => {

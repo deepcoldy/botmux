@@ -2,8 +2,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
-const APP = 'cli_creator';
+let APP = '';
 const CHAT = 'oc_auto_group';
 const PLACEHOLDER = 'AI·新会话 10/17 14:30';
 
@@ -47,8 +48,11 @@ vi.mock('../src/core/worker-pool.js', () => ({
 }));
 
 type Mod = typeof import('../src/services/group-auto-title.js');
-async function freshModule(): Promise<Mod> {
-  vi.resetModules();
+let appSequence = 0;
+async function isolatedModule(): Promise<Mod> {
+  // The module caches registries by app id. A unique app isolates each test
+  // without pretending that a singleton reset is a second live module.
+  APP = `cli_creator_${++appSequence}`;
   return import('../src/services/group-auto-title.js');
 }
 
@@ -82,7 +86,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('titles a registered chat once, applies the prefix, syncs sessions and drops the entry', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER, namePrefix: 'AI·', nameAvatar: true });
     expect(mod.hasPendingGroupAutoTitle(APP, CHAT)).toBe(true);
     expect(registryFile()[CHAT]).toMatchObject({ placeholderName: PLACEHOLDER, namePrefix: 'AI·', nameAvatar: true });
@@ -106,7 +110,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('ignores chats that were never registered and dedupes concurrent schedules', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.scheduleGroupAutoTitle({ larkAppId: APP, chatId: 'oc_plain', userText: 'hello' });
     expect(mockGenerate).not.toHaveBeenCalled();
 
@@ -122,7 +126,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('keeps a name a member set before the title landed (compare-and-set inside the rename)', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER, nameAvatar: true });
     mockGenerate.mockResolvedValueOnce('AI 标题');
     liveName = '我自己起的名字';
@@ -134,7 +138,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('defers (does not overwrite or drop) when the live name cannot be read', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER });
     mockGenerate.mockResolvedValueOnce('AI 标题');
     mockRenameChat.mockResolvedValueOnce({ ok: false, error: 'lark_api_error', detail: 'timeout' });
@@ -145,7 +149,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('drops the entry without any CLI call once the bot may no longer run one-shot titles', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER });
     mockTitleAllowed.mockReturnValue(false);
     mod.scheduleGroupAutoTitle({ larkAppId: APP, chatId: CHAT, userText: 'hi there' });
@@ -155,7 +159,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('paints the live name, not the stale AI title, when an explicit rename lands before the avatar', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     let settle!: () => void;
     const decorationsSettled = new Promise<void>(resolve => { settle = resolve; });
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER, nameAvatar: true }, decorationsSettled);
@@ -169,7 +173,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('runs the rename inside the shared per-chat rename queue', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     const { chatRenameSerialQueue } = await import('../src/core/chat-rename.js');
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER });
     let releaseExplicit!: () => void;
@@ -190,7 +194,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('waits for the creation-time avatar before re-rendering the name avatar', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     let settle!: () => void;
     const decorationsSettled = new Promise<void>(resolve => { settle = resolve; });
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER, nameAvatar: true }, decorationsSettled);
@@ -207,7 +211,7 @@ describe('group-auto-title (/g --auto)', () => {
   it('backs off between failed rounds and gives up after the session-group cap', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      const mod = await freshModule();
+      const mod = await isolatedModule();
       mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER });
       mockGenerate.mockRejectedValue(new Error('cli down'));
 
@@ -232,7 +236,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('keeps retrying after bot_not_in_chat, which isInChat also reports on transient errors', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER });
     mockGenerate.mockResolvedValueOnce('标题');
     mockRenameChat.mockResolvedValueOnce({ ok: false, error: 'bot_not_in_chat' });
@@ -242,7 +246,7 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('stops retrying when the bot lacks the edit permission', async () => {
-    const mod = await freshModule();
+    const mod = await isolatedModule();
     mod.registerGroupAutoTitle(APP, CHAT, { placeholderName: PLACEHOLDER, nameAvatar: true });
     mockGenerate.mockResolvedValueOnce('标题');
     mockRenameChat.mockResolvedValueOnce({ ok: false, error: 'permission_denied', detail: 'only owner (code: 232014)' });
@@ -253,16 +257,34 @@ describe('group-auto-title (/g --auto)', () => {
   });
 
   it('survives a restart through the per-bot file and drops expired entries', async () => {
+    await isolatedModule();
     const now = Date.now();
     writeFileSync(join(tempDir, `group-auto-title-${APP}.json`), JSON.stringify({
       [CHAT]: { placeholderName: PLACEHOLDER, createdAt: now - 60_000 },
       oc_stale: { placeholderName: 'old', createdAt: now - 31 * 24 * 60 * 60 * 1000 },
       oc_corrupt: { createdAt: now },
     }));
-    const mod = await freshModule();
-    expect(mod.hasPendingGroupAutoTitle(APP, CHAT)).toBe(true);
-    expect(mod.hasPendingGroupAutoTitle(APP, 'oc_stale')).toBe(false);
-    expect(mod.hasPendingGroupAutoTitle(APP, 'oc_corrupt')).toBe(false);
-    expect(mod.hasPendingGroupAutoTitle('cli_other_bot', CHAT)).toBe(false);
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { hasPendingGroupAutoTitle } from './src/services/group-auto-title.js';
+      const app = process.env.GROUP_AUTO_TITLE_APP;
+      const chat = process.env.GROUP_AUTO_TITLE_CHAT;
+      process.stdout.write(JSON.stringify({
+        current: hasPendingGroupAutoTitle(app, chat),
+        stale: hasPendingGroupAutoTitle(app, 'oc_stale'),
+        corrupt: hasPendingGroupAutoTitle(app, 'oc_corrupt'),
+        other: hasPendingGroupAutoTitle('cli_other_bot', chat),
+      }));
+    `, {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        SESSION_DATA_DIR: tempDir,
+        GROUP_AUTO_TITLE_APP: APP,
+        GROUP_AUTO_TITLE_CHAT: CHAT,
+      },
+      encoding: 'utf8',
+    });
+    expect(child.status, String(child.stderr)).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({ current: true, stale: false, corrupt: false, other: false });
   });
 });

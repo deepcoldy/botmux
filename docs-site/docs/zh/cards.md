@@ -279,8 +279,13 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
+| `replyFooterSession` | 会话 ID 前 8 位，如 `sid: a1b2c3d4`。没有会话 ID 时省略 | 关 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |
 | `showReplyTiming` | 等待与执行耗时 | 关 |
+
+开启 `replyFooterSession` 后，短 ID 显示在收件人之前。旁问、进度和折叠回复也遵循页脚设置。报告直投原话题时显示原话题的会话 ID；公开发布和中继失败后回发的报告显示发卡会话的 ID。
+
+监听预检没有会话，不显示页脚。非最终回复的自定义卡只按需补充收件人提醒。动态单卡（`replyCardMode: "unified"`）在失败或空回复时，如果没有生成最终回复卡，也不会显示该页脚。
 
 ### 用量显示在哪
 

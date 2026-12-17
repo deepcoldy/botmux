@@ -1,10 +1,15 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
-vi.mock('../src/services/session-store.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../src/services/session-store.js')>()),
-  updateSession: vi.fn(),
-}));
+vi.mock('../src/services/session-store.js', function () {
+  type SessionStore = typeof import('../src/services/session-store.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/services/session-store.js') as SessionStore,
+    { updateSession: vi.fn() },
+  );
+});
 
 import {
   buildFollowUpCliInput,
