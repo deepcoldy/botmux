@@ -20578,6 +20578,22 @@ function vcMeetingLatestProfileMember(
     .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
 }
 
+/** Latest receiver-side projection for a profile. When `strict` is set an
+ *  unreadable/corrupt store throws instead of being reported as "no projection",
+ *  so retirement decisions never mistake an unknown authority for an absent one. */
+function vcMeetingLatestReceiverProfileProjection(
+  session: VcMeetingDaemonSession,
+  memberId: string,
+  strict = false,
+): ReturnType<typeof listVcMeetingMemberProjections>[number] | undefined {
+  return listVcMeetingMemberProjections(config.session.dataDir, {
+    listenerAppId: session.larkAppId,
+    meetingId: session.state.meeting.id,
+  }, strict ? { ioErrors: 'throw' } : {})
+    .filter(member => member.memberId === memberId)
+    .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+}
+
 function vcMeetingRuntimeAgentForProfile(
   profile: VcMeetingConsumerProfileConfig,
   status: VcMeetingRuntimeSelectedAgent['status'],
@@ -20586,6 +20602,7 @@ function vcMeetingRuntimeAgentForProfile(
     deliveryProfileHash?: string;
     removalPending?: boolean;
     retirementError?: string;
+    disabledFrozen?: boolean;
   } = {},
 ): VcMeetingRuntimeSelectedAgent {
   const filter = vcMeetingCanonicalProfileFilter(profile);
@@ -20600,6 +20617,7 @@ function vcMeetingRuntimeAgentForProfile(
     ...(opts.activationError ? { activationError: opts.activationError.slice(0, 500) } : {}),
     ...(opts.removalPending ? { removalPending: true } : {}),
     ...(opts.retirementError ? { retirementError: opts.retirementError.slice(0, 500) } : {}),
+    ...(opts.disabledFrozen ? { disabledFrozen: true } : {}),
     ...(filter ? { filter } : {}),
     responseMode: profile.responseMode,
     listenerPlacement: profile.listenerDelivery?.placement ?? 'auto',
@@ -22810,7 +22828,19 @@ async function removeVcMeetingProfileMember(
   selected: VcMeetingRuntimeSelectedAgent,
 ): Promise<void> {
   const prior = vcMeetingLatestProfileMember(session, selected.memberId);
-  if (!prior || prior.status === 'removed') return;
+  if (!prior || prior.status === 'removed') {
+    // The receiver registers before the hub projection, so an active
+    // receiver-only orphan can survive with no live hub member. The hub removal
+    // path cannot clear it. Never report success here: callers would otherwise
+    // wipe removalPending / clear the runtime row while the receiver stays active
+    // (#5477; full transactional compensation tracked in #5463). A strict read
+    // also makes an unreadable/corrupt receiver store fail rather than look empty.
+    const receiverLatest = vcMeetingLatestReceiverProfileProjection(session, selected.memberId, true);
+    if (receiverLatest && receiverLatest.status !== 'removed') {
+      throw new Error('receiver projection 仍为 active，缺少可退役的 hub member');
+    }
+    return;
+  }
   if (vcMeetingForceRemoveMemberFailureForTest?.memberId === selected.memberId) {
     throw new Error(vcMeetingForceRemoveMemberFailureForTest.message);
   }
@@ -22947,6 +22977,7 @@ function reconcileVcMeetingRestoredProfileMemberships(
         : {}),
       ...(selected.removalPending ? { removalPending: true } : {}),
       ...(selected.retirementError ? { retirementError: selected.retirementError } : {}),
+      ...(selected.disabledFrozen ? { disabledFrozen: true } : {}),
     });
     // A removal-pending entry had a failed durable retirement and its delivery
     // epoch may already be abandoned. Never resurrect it to active on restart
@@ -22955,11 +22986,19 @@ function reconcileVcMeetingRestoredProfileMemberships(
     if (selected.removalPending) return frozen;
     // The App is disabled-only in the current config. Even a plain active row
     // with a matching active durable member must not be restored to a delivery
-    // reader. Freeze it non-active and do not enqueue activation/pause; durable
-    // member retirement/compensation is tracked with #5463.
+    // reader. Freeze it non-active and do not enqueue activation/pause. The
+    // `disabledFrozen` marker keeps it visible to the close lifecycle (so a
+    // durable-close record is not discarded and its member can be settled /
+    // timeout-retired); injection still only takes `active`, so no fan-out.
+    // Durable member retirement/compensation is tracked with #5463.
     if (disabledOnlyAppIds.has(selected.agentAppId)) {
+      // Preserve persisted operator/backpressure pause intent: a paused row is
+      // already non-delivering and stays in the close member set; collapsing it
+      // to failed would lose the distinction needed on re-enable.
+      if (selected.status === 'paused') return frozen;
       return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
         activationError: '该 agent App 已停用，重启恢复时不恢复投递',
+        disabledFrozen: true,
         ...(selected.deliveryProfileHash
           ? { deliveryProfileHash: selected.deliveryProfileHash }
           : {}),
@@ -23261,38 +23300,29 @@ async function applyVcMeetingConsumerProfileSelection(
       const memberToRetire = result.status === 'fulfilled'
         ? result.value
         : existingByProfileId.get(profile.id);
-      if (!memberToRetire) {
-        // A rejected activation can still have committed a durable projection:
-        // ensureVcMeetingProfileMember posts the receiver/hub projection before
-        // a later step fails, and a brand-new profile has no existing runtime
-        // row. Never claim "retired" without checking the durable side, or an
-        // active orphan receiver projection is left behind (#5477).
-        const orphanHub = vcMeetingLatestProfileMember(session, profile.id);
-        const orphanReceiver = listVcMeetingMemberProjections(config.session.dataDir, {
-          listenerAppId: session.larkAppId,
-          meetingId: session.state.meeting.id,
-        })
-          .filter(member => member.memberId === profile.id)
-          .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
-        const hubActive = !!orphanHub && orphanHub.status !== 'removed';
-        const receiverActive = !!orphanReceiver && orphanReceiver.status !== 'removed';
-        if (!hubActive && !receiverActive) {
-          lateDisabled.set(profile.id, { retired: true });
-          continue;
-        }
-        if (!hubActive) {
-          // Receiver-only orphan: the hub removal path has no member to retire
-          // and cannot clear the receiver projection. Keep it removal-pending
-          // for the transaction-compensation work tracked in #5463.
-          const message = 'receiver projection 仍为 active，缺少可退役的 hub member';
-          removalErrors.push(`${profile.id}: ${message}`);
-          lateDisabled.set(profile.id, { retired: false, error: message });
-          continue;
-        }
+      // Classify the durable side for EVERY late-disabled settlement, not only
+      // the brand-new/no-runtime case: a rejected activation with an existing
+      // failed runtime row can equally leave a receiver-only active projection
+      // once the hub epoch is gone. The receiver read is strict so an
+      // unreadable/corrupt store fails closed instead of looking empty (#5477).
+      let hubLatest: VcMeetingHubMemberRecord | undefined;
+      let receiverLatest: ReturnType<typeof vcMeetingLatestReceiverProfileProjection>;
+      try {
+        hubLatest = vcMeetingLatestProfileMember(session, profile.id);
+        receiverLatest = vcMeetingLatestReceiverProfileProjection(session, profile.id, true);
+      } catch (err) {
+        const message = `durable projection 读取失败：${err instanceof Error ? err.message : String(err)}`;
+        removalErrors.push(`${profile.id}: ${message}`);
+        lateDisabled.set(profile.id, { retired: false, error: message });
+        continue;
+      }
+      const hubActive = !!hubLatest && hubLatest.status !== 'removed';
+      const receiverActive = !!receiverLatest && receiverLatest.status !== 'removed';
+      if (hubActive) {
         try {
           await removeVcMeetingProfileMember(
             session,
-            vcMeetingRuntimeAgentForProfile(profile, 'failed', {}),
+            memberToRetire ?? vcMeetingRuntimeAgentForProfile(profile, 'failed', {}),
           );
           lateDisabled.set(profile.id, { retired: true });
         } catch (err) {
@@ -23302,14 +23332,17 @@ async function applyVcMeetingConsumerProfileSelection(
         }
         continue;
       }
-      try {
-        await removeVcMeetingProfileMember(session, memberToRetire);
-        lateDisabled.set(profile.id, { retired: true });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+      if (receiverActive) {
+        // Receiver-only orphan: the hub removal path has no member to retire and
+        // cannot clear the receiver projection. Keep it removal-pending for the
+        // transaction-compensation work tracked in #5463; never claim retired.
+        const message = 'receiver projection 仍为 active，缺少可退役的 hub member';
         removalErrors.push(`${profile.id}: ${message}`);
         lateDisabled.set(profile.id, { retired: false, error: message });
+        continue;
       }
+      // Neither durable side has a live projection: safe to settle as retired.
+      lateDisabled.set(profile.id, { retired: true });
     }
     const activationErrors: string[] = [];
     const activated = settled.map((result, index) => {
@@ -24421,7 +24454,9 @@ function vcMeetingSessionHasConsumerMembers(
   cfg: VcMeetingAgentConfig,
 ): boolean {
   return vcMeetingSessionUsesProfileMembers(session, cfg)
-    ? session.selectedAgents.some(selected => selected.status === 'active' || selected.status === 'paused')
+    ? session.selectedAgents.some(selected => selected.status === 'active'
+      || selected.status === 'paused'
+      || (selected.status === 'failed' && selected.disabledFrozen === true))
     : !!session.selectedAgentAppId;
 }
 
@@ -24432,7 +24467,8 @@ function vcMeetingSelectedProfileCloseMembers(
   return session.selectedAgents
     .filter(selected => selected.status === 'active'
       || selected.status === 'paused'
-      || selected.status === 'activating')
+      || selected.status === 'activating'
+      || (selected.status === 'failed' && selected.disabledFrozen === true))
     .filter((selected) => {
       if (seen.has(selected.memberId)) return false;
       seen.add(selected.memberId);

@@ -344,10 +344,17 @@ function readStateFile(
   if (text === undefined) return undefined;
   try {
     const raw = JSON.parse(text) as VcMeetingDeliveryStateFile;
-    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') return undefined;
+    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') {
+      // Strict callers (retirement safety decisions) must distinguish
+      // "unreadable/corrupt" from "no projection": a malformed file must not be
+      // read as an empty member set and then claimed removed.
+      if (ioErrors === 'throw') throw new Error('vc meeting delivery state is malformed');
+      return undefined;
+    }
     normalizePersistedProjectionPolicies(raw);
     return raw;
   } catch (err) {
+    if (ioErrors === 'throw') throw err;
     logger.warn(
       `[vc-meeting-delivery-store] failed to read ${fp}: ${err instanceof Error ? err.message : String(err)}`,
     );
