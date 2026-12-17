@@ -946,6 +946,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { restoreUserAuthorizationCards } from './core/user-authorization-card.js';
 import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
@@ -7796,6 +7797,7 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
           retainKeys: [...new Set([...configured, ...(liveBot.config.blockedUsers ?? [])])],
         });
         republishResolvedAllowedUsers(larkAppId, applied.resolved);
+        restoreUserAuthorizationCards();
         if (!applied.failed) {
           logger.info(
             `[${larkAppId}] allowedUsers resolve retry succeeded: ${applied.resolved.join(', ') || '(empty — entries definitively gone)'}`,
@@ -40219,6 +40221,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   retainKeys: [...new Set([...(latest.allowedUsers ?? []), ...(latest.blockedUsers ?? [])])],
                 });
                 republishResolvedAllowedUsers(cfg.larkAppId, live.resolvedAllowedUsers);
+                restoreUserAuthorizationCards();
                 if (allowed.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved allowedUsers in degraded mode; scheduling retry`);
                   scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, allowed.applied.hasPermanentBatchError === true);
@@ -42527,6 +42530,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       desc.resolvedAllowedUsers = bot.resolvedAllowedUsers.filter(u => u.startsWith('ou_'));
       try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
     }
+    const restoredAuthorizationCards = restoreUserAuthorizationCards();
+    if (restoredAuthorizationCards > 0) logger.info(`[user-oauth-card] restored ${restoredAuthorizationCards} durable card watcher(s)`);
     if (!cfg.apiOnly) startAdminUnionsPublisher(cfg.larkAppId);
 
     // Resolve blockedUsers 黑名单（P1c）。复用 allowedUsers 同一套解析器与同一

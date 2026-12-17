@@ -235,6 +235,20 @@ describe('tagClosedSessionGroup', () => {
     expect((await tagClosedSessionGroup(APP, CHAT, SESSION)).status).toBe('updated');
   });
 
+  it('treats an exact-chat 230005 failed_item on remove as already removed (idempotent retry)', async () => {
+    mockApi(call => call.path.endsWith('batch_remove_item')
+      ? Response.json({ code: 0, data: { failed_items: [{ error_code: 230005, item: { feed_id: CHAT, feed_type: 'chat' } }] } })
+      : undefined);
+    expect((await tagClosedSessionGroup(APP, CHAT, SESSION)).status).toBe('updated');
+  });
+
+  it('still fails removal when 230005 names a different item or feed type', async () => {
+    mockApi(call => call.path.endsWith('batch_remove_item')
+      ? Response.json({ code: 0, data: { failed_items: [{ error_code: 230005, item: { feed_id: 'oc_other', feed_type: 'chat' } }] } })
+      : undefined);
+    expect((await tagClosedSessionGroup(APP, CHAT, SESSION)).status).toBe('failed');
+  });
+
   it('missing owner authorization does not mutate any tag', async () => {
     state.token.mockResolvedValue(null);
     const calls = mockApi();
