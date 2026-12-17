@@ -1343,6 +1343,77 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     const markdown = '\\' + '``' + '[not a link](missing.md)' + '`';
     expect(countCommonMarkLinks(markdown)).toBe(0);
     expect(extractMarkdownLinks(markdown)).toEqual([]);
+
+    // Triple backticks with escaped first backtick closed by a 2-backtick run
+    const tripleClosed = '\\' + '```' + '[not a link](missing.md)' + '``' + ' [Real](real.md)';
+    expect(extractMarkdownLinks(tripleClosed)).toEqual([
+      { rawTarget: 'real.md', line: 1, isImage: false },
+    ]);
+  });
+
+  it('handles unclosed escaped backtick runs without throwing when no matching run length exists (#5441)', () => {
+    const bareTwo = '\\`' + '`';
+    expect(extractMarkdownLinks(bareTwo)).toEqual([]);
+    expect(extractReferenceDefinitionLinks(bareTwo)).toEqual([]);
+    expect(countCommonMarkLinks(bareTwo)).toBe(0);
+
+    const bareThree = '\\`' + '``';
+    expect(extractMarkdownLinks(bareThree)).toEqual([]);
+    expect(extractReferenceDefinitionLinks(bareThree)).toEqual([]);
+
+    // Unclosed escaped run followed by real inline link, link label containing \``, and reference definition
+    const mixed = [
+      'Prose with \\`' + '` before [Inline](ok.md) and [Label \\`' + '` end](label.md).',
+      '',
+      'Another paragraph with \\`' + '`` only.',
+      '[ref]: ref-target.md',
+    ].join('\n');
+    expect(extractMarkdownLinks(mixed)).toEqual([
+      { rawTarget: 'ok.md', line: 1, isImage: false },
+      { rawTarget: 'label.md', line: 1, isImage: false },
+    ]);
+    expect(extractReferenceDefinitionLinks(mixed)).toEqual([
+      { rawTarget: 'ref-target.md', line: 4, isImage: false },
+    ]);
+
+    // End-to-end lintCompiledWiki must neither throw nor miss real broken links after \``
+    const root = join(createTempDir(), 'wiki-escaped-backticks');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'topics', 'current-focus.md'),
+      [
+        '---',
+        'title: "Current Focus"',
+        'type: topic',
+        'updated: 2026-12-17',
+        'summary: "Regression for escaped backticks."',
+        '---',
+        '',
+        'Prose with \\`' + '` here and \\`' + '`` there.',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cleanLint = lintCompiledWiki(root);
+    expect(cleanLint.ok).toBe(true);
+    expect(cleanLint.errors).toEqual([]);
+
+    writeFileSync(
+      join(root, 'topics', 'current-focus.md'),
+      [
+        '---',
+        'title: "Current Focus"',
+        'type: topic',
+        'updated: 2026-12-17',
+        'summary: "Regression for escaped backticks."',
+        '---',
+        '',
+        'Prose with \\`' + '` before [Broken](does-not-exist.md).',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const brokenLint = lintCompiledWiki(root);
+    expect(brokenLint.ok).toBe(false);
+    expect(brokenLint.errors.some((e) => e.includes('broken relative link "does-not-exist.md"'))).toBe(true);
   });
 
   it('CommonMark edge cases (P2-2, P3-2): stray backticks across paragraphs, shortcut ref before colon, multi-line ref titles, masked Gate 3 title inline text, and nested inline links', () => {

@@ -156,3 +156,29 @@ export interface PluginObservationBatchEnvelope {
   droppedSinceLastDelivery: number;
   events: PluginObservationEvent[];
 }
+
+/** Reserved host-owned card action prefix for structured plugin micro-feedback. */
+export const PLUGIN_MICRO_FEEDBACK_PREFIX = 'botmux.micro_feedback.' as const;
+
+/** Canonical 4-state human micro-feedback verdicts routed by card provenance. */
+export const PLUGIN_MICRO_FEEDBACK_VERDICTS = [
+  'accepted',
+  'snoozed',
+  'dismissed_noisy',
+  'corrected',
+] as const;
+export type PluginMicroFeedbackVerdict = (typeof PLUGIN_MICRO_FEEDBACK_VERDICTS)[number];
+
+/** Normalized, host-verified micro-feedback payload attached to card action requests. */
+export interface PluginMicroFeedbackPayload {
+  schemaVersion: typeof COGNITION_CONTRACT_SCHEMA_VERSION;
+  verdict: PluginMicroFeedbackVerdict;
+  /** Logical target object ID supplied by the card sender (`^[A-Za-z0-9._:/-]{1,128}$`). */
+  targetId: string;
+  /** Present only for `verdict === 'snoozed'`: integer minutes in `5..10080`. */
+  snoozeMinutes?: number;
+  /** Present only for `verdict === 'corrected'`: sanitized text, `<= 1000` Unicode code points. */
+  correctionText?: string;
+  /** Deterministic host-derived sha256 hex key for business-side idempotency. */
+  idempotencyKey: string;
+}

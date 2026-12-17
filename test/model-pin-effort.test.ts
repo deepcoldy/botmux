@@ -6,8 +6,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
-import { getDaemonStreamingCardUsageSnapshot, updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
-  requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
+import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { getDaemonReplyCardUsageSnapshot, getDaemonStreamingCardUsageSnapshot, updateOnlyLoopsEffort, sessionReasoningControl, setSessionReasoningEffort, setTopicReasoningEffort, updateCodexCliEffort, updateCodexAppEffort, writeSessionModelPin, supportsClaudeSessionSettings,
+  initWorkerPool, setActiveSessionsRegistry, requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, __testOnly_setupWorkerHandlers, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
+import { activeSessionKey } from '../src/core/types.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
 import { ModelPinBusyError } from '../src/core/model-pin.js';
 import { resolveSessionModelPinView } from '../src/core/session-model.js';
@@ -23,6 +26,7 @@ beforeEach(() => {
   vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: bot }) as any);
 });
 afterEach(() => {
+  setActiveSessionsRegistry(new Map());
   store.__testOnly_setBeforeRowPersist(undefined); __testOnly_resetRestartCoordinator(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   config.session.dataDir = previous; store.init(app); rmSync(dir, { recursive: true, force: true });
 });
@@ -74,6 +78,29 @@ function agyNoPinFixture(effort: string | undefined = 'medium') {
     initConfig: { cliId: 'antigravity', backendType: 'tmux', model: 'gemini-4-neon-medium', ...(effort === undefined ? {} : { reasoningEffort: effort }) },
     activeReasoningEffort: effort, larkAppId: app, chatId: 'chat', lastScreenStatus: 'idle', hasHistory: true };
   return { ds, worker };
+}
+
+function wireAgyRestart() {
+  const { ds, worker } = agyNoPinFixture();
+  Object.assign(worker, { connected: true, pid: 12345, stdout: new EventEmitter(), stderr: new EventEmitter() });
+  initWorkerPool({
+    sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => dir,
+    getActiveCount: () => 1, closeSession: vi.fn(),
+  } as any);
+  setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+  __testOnly_setupWorkerHandlers(ds, worker, { ready: true, failureNotified: false });
+  // Handler installation starts a fresh runtime observation window. The
+  // in-place restart regression below begins with the last known live effort.
+  ds.activeModel = 'gemini-4-neon-medium';
+  ds.activeReasoningEffort = 'medium';
+  return { ds, worker };
+}
+
+function requestAgyRestart(ds: any, worker: any): any {
+  requestSessionRestart(ds, { source: 'card', notify: async () => {} });
+  const msg = worker.send.mock.calls.map((call: any[]) => call[0]).find((value: any) => value?.type === 'restart');
+  expect(msg).toMatchObject({ type: 'restart' });
+  return msg;
 }
 
 it('#5289 clears stale Antigravity effort on restart when the effective model is -thinking', () => {
@@ -779,4 +806,158 @@ it('#5300 preserves antigravityEffortClearedForRespawn when restart IPC fails an
     reasoningEffort: 'medium',
   });
   expect(ds.antigravityEffortClearedForRespawn).toBe(false);
+});
+
+it('queues Antigravity effort without interrupting work and delivers it on restart and cold resume', () => {
+  const { ds, worker } = agyNoPinFixture();
+  bot.model = ds.activeModel;
+  ds.lastScreenStatus = 'working';
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  expect(worker.send).not.toHaveBeenCalled();
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+  ds.lastScreenStatus = 'idle';
+  requestSessionRestart(ds, { source: 'card', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', reasoningEffort: 'low' });
+  const row = store.getOwnedSession(ds.session.sessionId)!;
+  expect(__testOnly_sessionAgentConfig({ ...ds, worker: null, session: row }, bot).reasoningEffort).toBe('low');
+  bot.model = 'gemini-3.1-pro-low-thinking';
+  expect(sessionReasoningControl(ds)).toBeUndefined();
+});
+
+it('shows the Codex App receipt before the next execution without overriding current runtime facts', async () => {
+  const { ds, worker } = fixture('codex-app');
+  writeSessionModelPin(ds, undefined);
+  ds.activeModel = ds.initConfig.model = ds.session.model = undefined;
+  expect(getDaemonStreamingCardUsageSnapshot(ds, 'codex-app').reasoningControl?.inline?.cli).toBe('codex-app');
+  const update = updateCodexAppEffort(ds, 'low');
+  expect(sessionReasoningControl(ds)?.selected).toBe('high');
+  receipt(worker, 'codex_app_effort_result');
+  expect((await update).status).toBe('future_only');
+  expect(sessionReasoningControl(ds)?.selected).toBe('low');
+  expect(ds.activeReasoningEffort).toBe('high');
+});
+
+it('recovers an existing Codex App thread for both footers without borrowing another thread or overriding live data', () => {
+  const { ds } = fixture('codex-app');
+  writeSessionModelPin(ds, undefined);
+  ds.activeModel = ds.initConfig.model = ds.session.model = undefined;
+  ds.activeReasoningEffort = ds.initConfig.reasoningEffort = ds.session.reasoningEffort = undefined;
+  ds.session.cliSessionId = 'one';
+  vi.stubEnv('CODEX_HOME', dir);
+  try {
+    const db = openDatabaseSyncNow(join(dir, 'state_5.sqlite'))!;
+    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT, reasoning_effort TEXT); INSERT INTO threads VALUES('one','gpt-6.2-sol','high')");
+    db.close();
+    const card = () => getDaemonStreamingCardUsageSnapshot(ds, 'codex-app');
+    expect(card().reasoningControl).toMatchObject({ selected: 'high', inline: { model: 'gpt-6.2-sol' } });
+    expect(getDaemonReplyCardUsageSnapshot(ds, 'codex-app')).toMatchObject({ model: 'gpt-6.2-sol', reasoningEffort: 'high' });
+    ds.session.cliSessionId = 'two';
+    expect(card().model).toBeUndefined();
+    ds.session.cliSessionId = 'one';
+    ds.activeModel = 'different';
+    expect(card().reasoningEffort).toBeUndefined();
+    expect(card().model).toBe('different');
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('retires a future-only receipt once a live Codex App setting supersedes it', async () => {
+  const { ds, worker } = fixture('codex-app');
+  writeSessionModelPin(ds, undefined);
+  ds.session.workerGeneration = ds.workerGeneration;
+  const update = updateCodexAppEffort(ds, 'low');
+  receipt(worker, 'codex_app_effort_result');
+  expect((await update).status).toBe('future_only');
+  const onRuntime = loadWorkerPoolMessageHandlers(['active_runtime'], {
+    ds, worker, workerGeneration: ds.workerGeneration, effectiveCliId: 'codex-app',
+    scheduleActiveRuntimePatch: vi.fn(),
+  });
+  onRuntime({ type: 'active_runtime', model, reasoningEffort: 'high', seeded: true });
+  expect(sessionReasoningControl(ds)?.selected).toBe('low');
+  for (const effort of ['low', 'medium', 'high']) {
+    onRuntime({ type: 'active_runtime', model, reasoningEffort: effort });
+    expect(sessionReasoningControl(ds)?.selected).toBe(effort);
+  }
+});
+
+it('settles Antigravity pending effort on the correlated successful in-place restart', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+  const restart = requestAgyRestart(ds, worker);
+  expect(restart).toMatchObject({ reasoningEffort: 'low' });
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.initConfig.reasoningEffort).toBe('low');
+  expect(ds.activeReasoningEffort).toBe('low');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: false });
+});
+
+it('keeps Antigravity effort pending when the restart was rejected before effect', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'failed', untouched: true });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.initConfig.reasoningEffort).toBe('medium');
+  expect(ds.activeReasoningEffort).toBe('medium');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+});
+
+it('does not overwrite a newer Antigravity runtime observation with an older restart snapshot', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'high' });
+  await vi.waitFor(() => expect(ds.activeReasoningEffort).toBe('high'));
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.initConfig.reasoningEffort).toBe('low');
+  expect(ds.activeReasoningEffort).toBe('high');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+});
+
+it('preserves a same-value live Antigravity observation that arrives during restart', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'medium' });
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.initConfig.reasoningEffort).toBe('low');
+  expect(ds.activeReasoningEffort).toBe('medium');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+});
+
+it('does not mistake a historical Antigravity seed for a newer live observation', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'medium', seeded: true });
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.activeReasoningEffort).toBe('low');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: false });
+});
+
+it('aligns Antigravity effort after a different-value historical seed', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'high', seeded: true });
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.activeReasoningEffort).toBe('low');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: false });
+});
+
+it('preserves a live Antigravity observation that follows a different-value seed', async () => {
+  const { ds, worker } = wireAgyRestart();
+  expect(setSessionReasoningEffort(ds, 'low')).toBe('saved');
+  const restart = requestAgyRestart(ds, worker);
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'high', seeded: true });
+  worker.emit('message', { type: 'active_runtime', model: 'gemini-4-neon-medium', reasoningEffort: 'medium' });
+  worker.emit('message', { type: 'restart_result', attemptId: restart.attemptId, status: 'succeeded', category: 'prompt_ready' });
+  await vi.waitFor(() => expect(ds.workerReady).toBe(true));
+  expect(ds.activeReasoningEffort).toBe('medium');
+  expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
 });

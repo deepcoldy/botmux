@@ -5,8 +5,24 @@ import { delay } from '../utils/timing.js';
 import {
   TRAEX_EMPTY_COMPOSER_HINTS,
   TRAEX_PROGRESS_PATTERN,
+  TRAEX_CONTEXT_CELL_SOURCE,
   traexViewportFooterBusy,
 } from '../adapters/cli/traex-footer.js';
+
+/** Unanchored Context-cell probe for the cursor-geometry composer checks.
+ * The trailing guard keeps the old `\b` prefix protection for the percentage
+ * words ("leftish" must not match "left") while still admitting the dash
+ * marker at end-of-line or before a separator: a plain `\b` after a non-word
+ * dash glyph never sits at a dash→space/end boundary, which left the
+ * pre-usage "Context —" arm effectively dead here. The guard also rejects a
+ * second dash glyph: `Context --` / `Context ——foo` are malformed doubled
+ * markers, and because this probe is unanchored (unlike the `$`-anchored
+ * footer row) it would otherwise match the first dash and accept them. The
+ * surrounding cursor, hint-vocabulary and divider geometry remains the real
+ * anti-forgery boundary. */
+const TRAEX_CONTEXT_CELL_PROBE = new RegExp(
+  `\\b${TRAEX_CONTEXT_CELL_SOURCE}(?![A-Za-z0-9_—–-])`,
+);
 
 type Snapshot = ReturnType<NonNullable<PtyHandle['captureInputState']>>;
 type Resolution = { kind: 'legacy' | 'unavailable'; inputReleased?: boolean }
@@ -43,7 +59,7 @@ export function traexEmptyComposer(state: Snapshot): boolean {
   if (footerStart <= state.cursor.y || rows.slice(state.cursor.y + 1, footerStart).some(line => line.trim())) return false;
   const footer = rows.slice(footerStart + 1).filter(line => line.trim());
   return footer.length >= 1 && footer.length <= 3
-    && footer.some(line => /\bContext (?:\d+% (?:left|used)|[—–-])\b/.test(line))
+    && footer.some(line => TRAEX_CONTEXT_CELL_PROBE.test(line))
     && footer.every(line => /\bContext\b|\? for shortcuts|← for agents/.test(line));
 }
 
@@ -210,7 +226,7 @@ async function refresh(terminal: PtyHandle, isCurrent: () => boolean): Promise<R
       const footerStart = lastMatchingRow(rows, /^[▀▄█─]+\s*$/);
       if (prompt < 0 || beforeEnter.cursor.y < prompt || beforeEnter.cursor.y > prompt + 2
         || footerStart <= prompt || rows.slice(prompt + 1, footerStart).some(line => line.trim())
-        || !rows.slice(footerStart + 1).some(line => /\bContext (?:\d+% (?:left|used)|[—–-])\b/.test(line))) return { kind: 'unavailable' };
+        || !rows.slice(footerStart + 1).some(line => TRAEX_CONTEXT_CELL_PROBE.test(line))) return { kind: 'unavailable' };
       if (!key('Enter')) return { kind: 'unavailable' };
       for (let poll = 0; poll < 20 && current(); poll++) {
         await delay(50);

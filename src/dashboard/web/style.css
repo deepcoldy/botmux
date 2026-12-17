@@ -22503,7 +22503,35 @@ dialog select[multiple]:hover:not(:disabled) {
 }
 
 .bot-defaults-page .bd-layout {
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.bot-defaults-page .bd-heading-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  min-width: 0;
+}
+.bot-defaults-page .bd-bot-selector {
+  --dropdown-align: start;
+  width: 280px;
+  max-width: 100%;
+  min-width: 0;
+}
+.bd-bot-selector .sect-sort-trigger { width: 100%; min-height: 38px; }
+.bd-bot-selector .sect-sort-value { flex: 1; min-width: 0; max-width: none; }
+.bd-bot-choice { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bd-bot-choice .orb-avatar { width: 24px; height: 24px; flex: none; }
+.bd-bot-choice strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-bot-choice small { flex: none; margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.sect-sort-pop[data-menu~="bd-bot-selector"] {
+  width: min(420px, calc(100vw - 24px));
+  min-width: min(280px, calc(100vw - 24px));
+}
+@media (max-width: 600px) {
+  .bot-defaults-page .bd-heading-title { width: 100%; }
+  .bot-defaults-page .bd-bot-selector { flex: 1 1 200px; width: auto; }
 }
 
 .bot-defaults-page .bd-detail {
@@ -22518,13 +22546,27 @@ dialog select[multiple]:hover:not(:disabled) {
   background-image: none;
 }
 
+.bot-defaults-page .bd-profile-overview {
+  border: 1px solid var(--border-soft);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: var(--workspace-card-bg);
+}
+/* 没有分类/筛选导航时，概览自身就是完整卡片：补回底边与下圆角。 */
+.bot-defaults-page .bd-profile-no-nav .bd-profile-overview {
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 14px;
+  box-shadow: var(--sh-sm);
+}
+
+/* Keep only navigation sticky; the identity and summary must not cover the form. */
 .bot-defaults-page .bd-profile-chrome {
   position: sticky;
   top: 0;
   z-index: 40;
   overflow: hidden;
   border: 1px solid var(--border-soft);
-  border-radius: 14px;
+  border-radius: 0 0 14px 14px;
   background: var(--workspace-card-bg);
   box-shadow: var(--sh-sm);
 }
@@ -22639,7 +22681,7 @@ dialog select[multiple]:hover:not(:disabled) {
   justify-content: stretch;
   justify-items: start;
   min-width: 0;
-  min-height: 52px;
+  min-height: 46px;
   padding: 7px 10px;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
@@ -38908,7 +38950,10 @@ dialog.workspace-agents-dialog.is-fullscreen {
 .entry-stats th { color: var(--muted); white-space: nowrap; }
 .entry-stats td:nth-last-child(-n+2), .entry-stats th:nth-last-child(-n+2) { text-align: end; font-variant-numeric: tabular-nums; }
 /* Oncall workspace and the compact entry on the Common tab. */
-.bd-summary-strip { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+.bd-summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 700px) {
+  .bd-summary-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .bd-summary-strip > [data-bd-summary="oncall-self-improve"] {
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 27%, var(--border-soft));
@@ -39233,7 +39278,7 @@ dialog.workspace-agents-dialog.is-fullscreen {
 /* Only expand a mounted, active Feishu Oncall workspace. */
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) > :is(.page-heading,.bd-page-utilities),
 .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) .bd-layout > .bd-roster,
-.bd-profile:has(#bd-panel-oncall:not([hidden])) > .bd-profile-chrome { display: none; }
+.bd-profile:has(#bd-panel-oncall:not([hidden])) > :is(.bd-profile-overview, .bd-profile-chrome) { display: none; }
 main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:not([hidden])) {
   grid-template-rows: minmax(0,1fr); gap: 0;
 }

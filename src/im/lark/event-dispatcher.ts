@@ -30,6 +30,7 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
@@ -452,6 +453,8 @@ async function dmAdmin(
  *   • `'under_review'` = 应用正在飞书审核中、配置被写锁。调用方**不该**再让管理员去点
  *     权限链接（审核期间连 scope/update 都被拒，点了也写不进去），也不该说「等审批通过
  *     就好」——触发审批通常意味着有配置不合规，那一版不会自己通过，得人工修配置。
+ *   • `'external_http'` = 应用由外部 HTTP 托管接收事件/回调；已停止后台切换与发版，
+ *     调用方不得再落入可能改变接收方式的交互式自动配置。
  *   • `'failed'` = 落回人工深链 DM
  *
  * `inReviewVersionId`：仅 `under_review` 时可能有值 —— 当前那个待审版本的 id，用作
@@ -459,7 +462,7 @@ async function dmAdmin(
  * 节流**（那意味着模型与飞书实际状态不一致，每次都值得说；万一是我们判据有 bug，
  * 节流会掐掉唯一的信号）。
  */
-type AutoFixOutcome = { kind: 'fixed' | 'deferred' | 'under_review' | 'failed'; inReviewVersionId?: string };
+type AutoFixOutcome = { kind: 'fixed' | 'deferred' | 'under_review' | 'external_http' | 'failed'; inReviewVersionId?: string };
 
 /** Partial-manifest automation may only union discoveries; full configure owns clearing. */
 async function persistDiscoveredApprovalDeferrals(
@@ -523,6 +526,7 @@ async function tryWebAutoFixScopes(
         brand,
         maxWaitMs: 60_000,
         disableQrLogin: opts?.disableQrLogin,
+        preserveExternalEventMode: true,
         scopeManifest,
         ...approvalAutomationOptionsForBot(bot.config),
         grantedScopeNames: opts?.grantedScopeNames,
@@ -703,6 +707,7 @@ async function tryWebAutoFixScopes(
       missing_csrf: '开放平台页面未返回 CSRF token',
       scope_mapping_failed: '权限映射失败',
       api_error: '开放平台 API 错误',
+      external_http_delivery: '应用使用外部 HTTP 事件/回调托管，后台自愈已跳过切换与发版',
       app_under_review: '应用正在飞书审核中（配置被开放平台写锁，审批通过后自动恢复）',
     };
     // ⚠️ 泛化标签和具体消息**两个都要打**。这里曾写成
@@ -712,6 +717,14 @@ async function tryWebAutoFixScopes(
     // (`code=10043 版本已创建,请刷新`),排查只能靠重放整条链路才拿到。
     // 泛化标签帮人快速归类,具体消息才说得清到底哪儿坏——别再让前者盖掉后者。
     const reasonLabel = reasons[result.reason] ?? result.reason;
+    // External HTTP delivery is an intentional deployment topology, not a
+    // transient repair failure. Stop silently and do NOT fall through to the
+    // interactive scope-confirmation flow, whose setup automation could also
+    // switch event/callback mode.
+    if (result.reason === 'external_http_delivery') {
+      logger.warn(`[${larkAppId}] auto-fix skipped to preserve external HTTP delivery: ${result.message}`);
+      return { kind: 'external_http' };
+    }
     // 审核中不是「修不了」，是「现在不能改、审批通过就好」。日志级别降为 info 并显式
     // 说明不会落回深链 DM——把权限链接推给管理员是**错误的建议**：审核期间开放平台
     // 连 scope/update 都拒（实测 code=10046），点了也写不进去。
@@ -1216,7 +1229,7 @@ async function checkRequiredScopesOnce(
         if (!isCurrent()) return;
         const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, missingCritical, wholeMissingOptional,
           { disableQrLogin: true, grantedScopeNames: grantedScopeBuckets, isCurrent, signal });
-        if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || !isCurrent()) return;
+        if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || fixed.kind === 'external_http' || !isCurrent()) return;
         if (fixed.kind === 'under_review') {
           underReview = true;
           inReviewVersionId = fixed.inReviewVersionId;
@@ -1461,6 +1474,7 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
         brand,
         maxWaitMs: 60_000,
         disableQrLogin: true,
+        preserveExternalEventMode: true,
         scopeManifest: vcScopeManifest,
         ...approvalAutomationOptionsForBot(bot.config),
         grantedScopeNames: deferredGrantState.required && deferredGrantState.ok ? deferredGrantState.granted : undefined,
@@ -1499,13 +1513,19 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
     // （不是 session 问题），等审批通过重启即可。给错的操作建议比不给更糟——用户会
     // 反复 `botmux setup` 却始终不见好。
     const underReview = !result.ok && result.reason === 'app_under_review';
-    if (underReview) {
+    const externalProtected = !result.ok && result.reason === 'external_http_delivery';
+    if (externalProtected) {
+      // The automation already logged the actionable migration warning. This
+      // is an intentional external-hosting topology, so do not DM the admin
+      // with advice to rerun setup (which would intentionally switch modes).
+      logger.warn(`[${larkAppId}] VC event auto-subscribe skipped: external HTTP delivery is preserved`);
+    } else if (underReview) {
       logger.info(`[${larkAppId}] VC event auto-subscribe deferred (app under review): ${result.message}`);
     } else {
       logger.warn(`[${larkAppId}] VC event auto-subscribe failed (${result.reason}): ${result.message}`);
     }
     const adminOpenId = getAdminOpenId(bot);
-    if (adminOpenId) {
+    if (adminOpenId && !externalProtected) {
       await dmAdmin(
         larkAppId,
         adminOpenId,
@@ -2181,7 +2201,7 @@ export function isKnownPeerBot(dataDir: string, larkAppId: string, senderOpenId:
 
 /**
  * 同机兄弟 bot 的身份解析：飞书盖章的发送方 union_id 精确对上**此刻** bots.json 里
- * 唯一一个兄弟应用（非本 bot、非 apiOnly）自己学到的 union_id，返回那个兄弟的配置。
+ * 唯一一个兄弟应用（非本 bot、非 apiOnly、非 disabled）自己学到的 union_id，返回那个兄弟的配置。
  *
  * 与跨部署团队 peer（isTeamBot / isPlatformTeamBot）同一口径：只认租户稳定、发送方专属
  * 的 union_id，不看名字、不看 cross-ref。兄弟的 union_id 只从「它自己被 @ / 自己消息回声」
@@ -2202,7 +2222,7 @@ export function resolveLocalSiblingBotByUnionId(
   try {
     for (const cfg of loadBotConfigsCached()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId || cfg.apiOnly === true) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) !== unionId) continue;
       if (match) return undefined; // 两个兄弟学到同一个 union_id → 有歧义，不认
       match = cfg;
@@ -2350,7 +2370,7 @@ export function resolveSiblingBotNameByUnionId(
   try {
     for (const cfg of loadBotConfigs()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) === unionId) {
         if (siblingAppId) return undefined; // two siblings share a union_id → ambiguous
         siblingAppId = appId;

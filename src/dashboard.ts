@@ -432,6 +432,7 @@ import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
+  isQuotaFallbackTargetEligible,
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
@@ -2383,6 +2384,7 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
           appId: targetAppId,
           brand,
           maxWaitMs: 5_000,
+          preserveExternalEventMode: true,
           ...approvalAutomationOptionsForBot(bot),
           onStatus: (msg) => logger.info(`[vc-agent] scope auto-import: ${msg}`),
         });
@@ -2451,6 +2453,12 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
             ok: false,
             error: `vcMeetingBot_preflight_scope_auto_import_failed: ${reason}: ${hint}`,
             feishuLoginQr: qrDataUrl ?? undefined,
+          };
+        }
+        if (reason === 'external_http_delivery') {
+          return {
+            ok: false,
+            error: `vcMeetingBot_preflight_external_http_delivery: ${result.message}`,
           };
         }
         // 非登录类失败(网络、api_error 等)是 best-effort，不因此判死；但权限与事件
@@ -9712,7 +9720,7 @@ const server = createServer(async (req, res) => {
           }
           const target = all.find(candidate =>
             candidate?.larkAppId === normalized.config!.targetAppId
-            && candidate?.apiOnly !== true
+            && isQuotaFallbackTargetEligible(candidate)
             && candidate?.activationPending !== true
             && candidate?.activationDeactivating === undefined
             && candidate?.activationStarting === undefined

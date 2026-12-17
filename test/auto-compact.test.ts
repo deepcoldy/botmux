@@ -1823,7 +1823,9 @@ describe('auto-compact unattended worker write gate', () => {
     // the late receipt (activeAttemptId distinguishes the two).
     expect(workerPool).toContain('joinableUncertainTimeout');
     expect(workerPool).toContain('untouchedRestartReadiness');
-    expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, { workerReady: !!ds.workerReady, cliReady: !!ds.cliReady })');
+    expect(workerPool).toContain('untouchedRestartReadiness.set(attemptId, {');
+    expect(workerPool).toContain('workerReady: !!ds.workerReady, cliReady: !!ds.cliReady');
+    expect(workerPool).toContain("agyEffort: ds.session.cliId === 'antigravity' ? pinEffort.reasoningEffort : undefined");
     expect(daemon).toContain('reclassifyHoldForRecovery(');
     expect(workerPool).toContain('callbacks?.onSessionRestartAborted?.(');
     // The daemon implements the lifecycle hooks.

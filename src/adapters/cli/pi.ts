@@ -17,7 +17,7 @@ import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
 import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
-import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piBotmuxSessionTranscript } from '../../services/pi-transcript.js';
+import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piSessionUsesBotmuxDir } from '../../services/pi-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered, nativeGatewayAskHintBlock } from '../../skills/injection-mode.js';
 
@@ -104,6 +104,10 @@ export function materializePiTurnBoundaryExtension(): string | undefined {
  */
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function safeShellArg(value: string): string {
+  return /^[A-Za-z0-9._-]+$/.test(value) ? value : shellQuote(value);
 }
 
 export function piSandboxSessionDir(sessionId: string): string {
@@ -326,7 +330,8 @@ export function readPiInstallVersion(bin: string): string | undefined {
 export const piBridgeSpec: StructuredBridgeSpec = {
   drain: (path, offset) => drainPiTranscript(path, offset),
   locate: {
-    bySessionId: (sessionId, cwd, nativeDir) => findPiTranscriptBySessionId(sessionId, cwd, undefined, nativeDir),
+    bySessionId: (sessionId, cwd, nativeDir, adapterSessionId) =>
+      findPiTranscriptBySessionId(sessionId, cwd, undefined, nativeDir, adapterSessionId),
     byPid: pid => findPiTranscriptByPid(pid)?.path,
   },
   spawn: { sessionId: 'cli-or-adapter', baseline: 'resume-aware' },
@@ -354,6 +359,7 @@ export function createPiAdapter(
     buildArgs({
       sessionId,
       resume,
+      resumeSessionId,
       initialPrompt,
       nativeSessionTitle,
       model,
@@ -430,14 +436,22 @@ export function createPiAdapter(
         env.BOTMUX_PI_RESUME_FALLBACK_THINKING = thinking;
       }
 
+      // After an in-process `/new`, `/resume`, or `/fork`, the active Pi UUID
+      // diverges from the Botmux session id. Resume must pass the latest
+      // native id so restarts continue the post-switch conversation rather than
+      // resurrecting the pre-`/new` transcript.
+      const targetSessionId = resume && resumeSessionId?.trim() ? resumeSessionId.trim() : sessionId;
+
       return buildPiArgs({
-        sessionId,
+        sessionId: targetSessionId,
         resume,
         // A session that ran sandboxed keeps its history in its own dir; an
         // unsandboxed restart must keep using it (Pi only resumes inside
-        // --session-dir), or it silently starts over.
+        // --session-dir), or it silently starts over. Scratch sees the same
+        // history through its COW view: Linux overlays the full root, while the
+        // macOS launcher remaps this flag into the session's clone HOME.
         sessionDir: sandboxSessionDir
-          ?? (piBotmuxSessionTranscript(sessionId) ? piSandboxSessionDir(sessionId) : undefined),
+          ?? (piSessionUsesBotmuxDir(sessionId) ? piSandboxSessionDir(sessionId) : undefined),
         initialPrompt,
         nativeSessionTitle,
         model: resolvedModel,
@@ -452,12 +466,13 @@ export function createPiAdapter(
     pluginDir: PI_PLUGIN_DIR,
     skillDelivery: { nativeKind: 'skill-root', supportsScopedSession: true, supportsExclusive: false },
 
-    buildResumeCommand({ sessionId }) {
+    buildResumeCommand({ sessionId, cliSessionId }) {
+      const targetSessionId = cliSessionId?.trim() || sessionId;
       // A session that keeps its history in its own dir only resumes there.
-      if (piBotmuxSessionTranscript(sessionId)) {
-        return `pi --session-id ${shellQuote(sessionId)} --session-dir ${shellQuote(piSandboxSessionDir(sessionId))}`;
+      if (piSessionUsesBotmuxDir(sessionId)) {
+        return `pi --session-id ${shellQuote(targetSessionId)} --session-dir ${shellQuote(piSandboxSessionDir(sessionId))}`;
       }
-      return `pi --session-id ${sessionId}`;
+      return `pi --session-id ${safeShellArg(targetSessionId)}`;
     },
 
     prepareInitialPromptArg({ initialPrompt, sessionId, sessionDataDir }) {

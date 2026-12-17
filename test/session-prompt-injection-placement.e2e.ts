@@ -99,6 +99,7 @@ describe('existing-session updates inside prompt injection settings', () => {
       const layout = document.querySelector('.bd-layout')!;
       const heading = document.querySelector('.page-heading')!;
       return { top: chrome.getBoundingClientRect().top,
+        detailTop: detail.getBoundingClientRect().top,
         mainScroll: main.scrollTop, detailScroll: detail.scrollTop,
         mainOverflow: getComputedStyle(main).overflowY, detailOverflow: getComputedStyle(detail).overflowY,
         sticky: getComputedStyle(chrome).position, utilities: document.querySelectorAll('.bd-page-utilities').length,
@@ -113,7 +114,9 @@ describe('existing-session updates inside prompt injection settings', () => {
     const after = await measure();
     if (desktop) {
       expect(after.detailScroll).toBeGreaterThan(200); expect(after.mainScroll).toBe(0);
-      expect(after.top).toBeCloseTo(before.top, 0);
+      // 资料概览已拆到吸顶 chrome 之外随正文滚走：滚动后只剩分类/筛选栏钉在详情容器顶部，
+      // 不再要求 chrome 停在滚动前的初始位置（那是旧「头部整体吸顶」的几何）。
+      expect(Math.abs(after.top - after.detailTop)).toBeLessThan(2);
     } else {
       expect(after.mainScroll).toBeGreaterThan(200); expect(after.detailScroll).toBe(0);
       expect(after.top).toBeLessThan(before.top - 200);
@@ -130,6 +133,10 @@ describe('existing-session updates inside prompt injection settings', () => {
     await openBot(); await page.locator('#bd-tab-oncall').click();
     await page.locator('#bd-panel-oncall:not([hidden])').waitFor();
     expect(await page.locator('main').evaluate(node => getComputedStyle(node).overflowY)).toBe('hidden');
+    // Oncall 全屏态必须连同拆分出去的资料概览（身份头 + 摘要）一起隐藏，不能只藏导航 chrome。
+    expect(await page.locator('.bd-profile-overview').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-head').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-chrome').isVisible()).toBe(false);
   });
   it('places the Bot action in Advanced and submits only that Bot', async () => {
     await openBot();

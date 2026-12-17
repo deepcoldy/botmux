@@ -269,7 +269,8 @@ function buildCodeSpanIndex(text: string): CodeSpanIndex {
   const read = (start: number): CodeSpanRead => {
     const run = runLengthAt.get(start) ?? 0;
     if (run === 0) return { next: start + 1, newlines: 0, closed: false };
-    const positions = positionsByLength.get(run)!;
+    const positions = positionsByLength.get(run);
+    if (!positions) return { next: start + run, newlines: 0, closed: false };
     let lo = 0;
     let hi = positions.length;
     while (lo < hi) {
@@ -1287,10 +1288,17 @@ export function lintCompiledWiki(
     const content = contentByRel.get(relPath) ?? '';
     const absPath = absByRel.get(relPath)!;
     const baseDir = dirname(absPath);
-    const links: ExtractedMarkdownLink[] = [
-      ...extractMarkdownLinks(content),
-      ...extractReferenceDefinitionLinks(content),
-    ];
+    let links: ExtractedMarkdownLink[];
+    try {
+      links = [
+        ...extractMarkdownLinks(content),
+        ...extractReferenceDefinitionLinks(content),
+      ];
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      errors.push(`Gate 3: ${relPath}: failed to extract markdown links (${detail})`);
+      continue;
+    }
 
     for (const link of links) {
       const classified = classifyLinkTarget(link.rawTarget);

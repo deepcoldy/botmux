@@ -4,6 +4,7 @@ import {
   CodexAppCotCollector,
   normalizeCodexAppCotMarker,
   prepareCodexAppCotMarker,
+  prepareCodexCommentaryMarker,
 } from '../src/services/codex-app-cot.js';
 import {
   CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES,
@@ -236,4 +237,18 @@ describe('normalizeCodexAppCotMarker', () => {
       .toBeLessThanOrEqual(CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES);
     expect(normalizeCodexAppCotMarker(marker)).toEqual(marker);
   });
+});
+
+it('promotes only complete public commentary, independent of streamed fragments', () => {
+  const item = { type: 'agentMessage', phase: 'commentary', text: 'one. two.\nBOTMUX_NOTHING_TO_SEND' };
+  const marker = (patch = {}) => prepareCodexCommentaryMarker('om_turn', 'item/completed', { ...item, ...patch });
+  expect(normalizeCodexAppCotMarker(marker())).toEqual({ turnId: 'om_turn', entries: [{ kind: 'text', text: 'one. two.' }] });
+  expect(prepareCodexCommentaryMarker('om_turn', 'item/started', item)).toBeUndefined();
+  for (const patch of [{ type: 'reasoning' }, { type: 'commandExecution' }, { phase: 'final_answer' },
+    { phase: undefined }, { delivery: 'async' }, { questions: [] }, { text: '  ' }, { text: 'BOTMUX_NO_REPLY' }]) {
+    expect(marker(patch)).toBeUndefined();
+  }
+  const long = marker({ text: '进展'.repeat(2000) });
+  expect(long).toBeDefined();
+  expect(Buffer.byteLength(JSON.stringify(long))).toBeLessThanOrEqual(CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES);
 });

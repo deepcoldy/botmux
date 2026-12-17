@@ -341,9 +341,241 @@ function piTranscriptHeaderCwd(path: string): string | undefined {
   }
 }
 
-function piSessionIdFromPath(path: string): string | undefined {
+export function piSessionIdFromPath(path: string): string | undefined {
   const m = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(path);
   return m ? m[1] : undefined;
+}
+
+export const PI_SESSION_STATE_FILENAME = 'pi-active-session.json';
+
+export interface PiActiveSessionState {
+  sessionId: string;
+  sessionFile?: string;
+  /** Byte size captured by the extension at session_start, before its own
+   *  declaration marker and any subsequent turn. */
+  sessionFileOffset?: number;
+  reason?: string;
+  updatedAtMs?: number;
+}
+
+export function piSessionStateFilePath(sessionScratchDir: string): string {
+  // Canonicalize the existing parent directory so a symlinked alias (such as
+  // Linux `/tmp/bm<uid>/<hash>` -> `~/.cache/botmux/session-tmp/...` or macOS
+  // `/tmp` -> `/private/tmp`) maps to the exact same path on both the host and
+  // inside Linux scratch bwrap even before `pi-active-session.json` exists.
+  return join(canonicalPiPath(sessionScratchDir), PI_SESSION_STATE_FILENAME);
+}
+
+export function clearPiSessionStateFile(stateFile: string): void {
+  try { rmSync(stateFile, { force: true }); } catch { /* ignore */ }
+}
+
+/** Parse the active-session pointer written by `pi-turn-boundary-extension` on
+ *  every `session_start` (startup, /new, /resume, /fork, /clone, /import). */
+export function readPiSessionStateFile(stateFile: string): PiActiveSessionState | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(stateFile, 'utf8');
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, unknown>;
+  const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
+  if (!SESSION_UUID_RE.test(sessionId)) return undefined;
+  const sessionFile = typeof record.sessionFile === 'string' && isAbsolute(record.sessionFile)
+    ? record.sessionFile
+    : undefined;
+  const sessionFileOffset = typeof record.sessionFileOffset === 'number'
+    && Number.isSafeInteger(record.sessionFileOffset) && record.sessionFileOffset >= 0
+    ? record.sessionFileOffset
+    : undefined;
+  const reason = typeof record.reason === 'string' && record.reason.trim()
+    ? record.reason.trim()
+    : undefined;
+  const updatedAtMs = typeof record.updatedAtMs === 'number' && Number.isFinite(record.updatedAtMs)
+    ? record.updatedAtMs
+    : undefined;
+  return {
+    sessionId,
+    ...(sessionFile ? { sessionFile } : {}),
+    ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+    ...(reason ? { reason } : {}),
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+  };
+}
+
+function canonicalPiPath(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+function defaultSamePiFile(a: string, b: string): boolean {
+  return a === b || canonicalPiPath(a) === canonicalPiPath(b);
+}
+
+export interface PiSessionRotationInput {
+  observed: PiActiveSessionState | undefined;
+  boundPath: string | undefined;
+  pendingSessionId: string | undefined;
+  pendingSessionFile: string | undefined;
+  pendingAttachMode?: 'fresh-empty' | 'baseline-existing';
+  pendingSessionOffset?: number;
+  resumeTargetSessionId: string | undefined;
+  adopted: boolean;
+  /** On a cold spawn (including a predicted-reattach downgrade), ignore any
+   *  pre-spawn state file whose `updatedAtMs` predates this spawn. */
+  minUpdatedAtMs?: number;
+  /** True when the current Pi process was launched with `resume: true`, so an
+   *  unbound `reason: 'startup'` late attach baselines existing history rather
+   *  than replaying it from offset 0. */
+  isResumedSpawn?: boolean;
+  /** True when an unstarted live Lark turn is already waiting in the queue. */
+  hasPendingTurn?: boolean;
+  mapSessionFile?: (path: string) => string;
+  fileExists?: (path: string) => boolean;
+  sameFile?: (a: string, b: string) => boolean;
+  resolveBySessionId: (sessionId: string) => string | undefined;
+}
+
+export type PiSessionRotationAction =
+  | { kind: 'noop'; persistSessionId?: string }
+  | {
+      kind: 'attach-or-rotate';
+      sessionId: string;
+      path: string;
+      attachMode: 'fresh-empty' | 'baseline-existing';
+      /** Exact session_start byte boundary for fresh-empty; 0 is a new session. */
+      fromOffset?: number;
+      detachCurrent: boolean;
+      persistSessionId?: string;
+    }
+  | {
+      kind: 'wait-pending';
+      sessionId: string;
+      pendingSessionFile?: string;
+      /** Retain the decision while the file is absent so generic late attach
+       *  cannot degrade an existing-history resume to fresh-empty(0). */
+      attachMode: 'fresh-empty' | 'baseline-existing';
+      fromOffset?: number;
+      detachCurrent: boolean;
+      persistSessionId?: string;
+    };
+
+/** Pure decision for following Pi's in-process session switches (/new, /resume,
+ *  /fork, /clone, /import) reported through `pi-active-session.json`.
+ *
+ *  - `/new` starts an empty conversation whose JSONL is created lazily on the
+ *    first user message: detach the retired file immediately, hold the new
+ *    session id/path pending, and attach with `'fresh-empty'` once it lands so
+ *    even a message sent right after `/new` is captured from offset 0.
+ *  - `/resume` and `/fork` point at an existing conversation with history. When
+ *    the extension captured its byte size at `session_start`, attach from that
+ *    exact offset: old turns stay hidden while a pending post-start turn is not
+ *    swallowed by an EOF baseline. Older state without an offset keeps the
+ *    conservative `'baseline-existing'` fallback.
+ *  - The same mode/offset is retained through `wait-pending`, so a file that
+ *    appears before the generic late-attach branch cannot replay old history.
+ *  - `persistSessionId` is requested whenever a managed session's active UUID
+ *    differs from its current resume target, so restarts resume the latest
+ *    session (even across an empty `/new` or a `/resume` back to an older id). */
+export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessionRotationAction {
+  const { observed } = input;
+  if (!observed) return { kind: 'noop' };
+  if (input.minUpdatedAtMs !== undefined
+    && observed.updatedAtMs !== undefined
+    && observed.updatedAtMs < input.minUpdatedAtMs) {
+    return { kind: 'noop' };
+  }
+
+  const fileExists = input.fileExists ?? existsSync;
+  const sameFile = input.sameFile ?? defaultSamePiFile;
+  const observedId = observed.sessionId;
+  const mappedFile = observed.sessionFile
+    ? (input.mapSessionFile ? input.mapSessionFile(observed.sessionFile) : observed.sessionFile)
+    : undefined;
+  const persistSessionId = !input.adopted
+    && observedId.toLowerCase() !== input.resumeTargetSessionId?.toLowerCase()
+    ? observedId
+    : undefined;
+
+  if (input.boundPath) {
+    const boundSid = piSessionIdFromPath(input.boundPath);
+    const sameSid = !!boundSid && boundSid.toLowerCase() === observedId.toLowerCase();
+    if (mappedFile && sameFile(input.boundPath, mappedFile)) {
+      return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
+    }
+    if (!mappedFile && sameSid) {
+      return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
+    }
+    if (sameSid && mappedFile && !fileExists(mappedFile)
+      && (observed.reason === 'startup' || observed.reason === 'reload')) {
+      return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
+    }
+  }
+
+  const targetPath = (mappedFile && fileExists(mappedFile) ? mappedFile : undefined)
+    ?? input.resolveBySessionId(observedId);
+  if (targetPath && input.boundPath && sameFile(input.boundPath, targetPath)) {
+    return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
+  }
+
+  const isExistingTargetReason = observed.reason === 'resume'
+    || observed.reason === 'fork'
+    || observed.reason === 'clone'
+    || observed.reason === 'import';
+  const isResumedStartupLateAttach = (observed.reason === 'startup' || observed.reason === 'reload')
+    && input.isResumedSpawn === true
+    && !input.boundPath
+    && input.hasPendingTurn !== true;
+  const isResumedStartupWithOffset = (observed.reason === 'startup' || observed.reason === 'reload')
+    && input.isResumedSpawn === true
+    && !input.boundPath;
+  const useSessionStartOffset = observed.sessionFileOffset !== undefined
+    && (isExistingTargetReason || isResumedStartupWithOffset);
+  const attachMode: 'fresh-empty' | 'baseline-existing' = useSessionStartOffset
+    ? 'fresh-empty'
+    : isExistingTargetReason || isResumedStartupLateAttach
+      ? 'baseline-existing'
+      : 'fresh-empty';
+  const fromOffset = useSessionStartOffset ? observed.sessionFileOffset : undefined;
+
+  if (targetPath) {
+    return {
+      kind: 'attach-or-rotate',
+      sessionId: observedId,
+      path: targetPath,
+      attachMode,
+      ...(fromOffset !== undefined ? { fromOffset } : {}),
+      detachCurrent: !!input.boundPath,
+      ...(persistSessionId ? { persistSessionId } : {}),
+    };
+  }
+
+  const alreadyWaitingSame = !input.boundPath
+    && input.pendingSessionId?.toLowerCase() === observedId.toLowerCase()
+    && (mappedFile === input.pendingSessionFile
+      || (!!mappedFile && !!input.pendingSessionFile && sameFile(mappedFile, input.pendingSessionFile)))
+    && input.pendingAttachMode === attachMode
+    && input.pendingSessionOffset === fromOffset;
+  if (alreadyWaitingSame) {
+    return { kind: 'noop', ...(persistSessionId ? { persistSessionId } : {}) };
+  }
+
+  return {
+    kind: 'wait-pending',
+    sessionId: observedId,
+    ...(mappedFile ? { pendingSessionFile: mappedFile } : {}),
+    attachMode,
+    ...(fromOffset !== undefined ? { fromOffset } : {}),
+    detachCurrent: !!input.boundPath,
+    ...(persistSessionId ? { persistSessionId } : {}),
+  };
 }
 
 function matchPiTranscriptPath(target: string): { path: string; cliSessionId: string } | undefined {
@@ -431,6 +663,9 @@ export function findPiTranscriptBySessionId(
   cwd?: string,
   sessionsRoot: string = PI_SESSIONS_ROOT,
   nativeSessionDir?: string,
+  /** Botmux session id that keys `botmux/<adapterSessionId>` when `cliSessionId`
+   *  has rotated (e.g. after `/new`). Defaults to `cliSessionId`. */
+  adapterSessionId?: string,
 ): string | undefined {
   if (!cliSessionId || !SESSION_UUID_RE.test(cliSessionId)) return undefined;
   const cwds = cwd ? piCwdVariants(cwd) : [];
@@ -438,8 +673,11 @@ export function findPiTranscriptBySessionId(
   // (see piBotmuxSessionTranscript): look nowhere else, or a stale copy in a
   // native bucket pins the bridge to a file Pi will not write again. No match
   // for this cwd yet = Pi has not written this cwd's file; wait for it.
-  if (piSessionUsesBotmuxDir(cliSessionId, sessionsRoot)) {
-    return piBotmuxSessionTranscript(cliSessionId, sessionsRoot, cwds);
+  const botmuxDirKey = adapterSessionId && SESSION_UUID_RE.test(adapterSessionId)
+    ? adapterSessionId
+    : cliSessionId;
+  if (piSessionUsesBotmuxDir(botmuxDirKey, sessionsRoot)) {
+    return piBotmuxSessionTranscript(botmuxDirKey, sessionsRoot, cwds, cliSessionId);
   }
   if (nativeSessionDir) return piTranscriptInDir(nativeSessionDir, cliSessionId, cwds);
   return findPiNativeTranscript(cliSessionId, cwds, sessionsRoot);
@@ -485,10 +723,31 @@ export function piBotmuxSessionDirIn(sessionsRoot: string, sessionId: string): s
   return join(sessionsRoot, 'botmux', sessionId);
 }
 
-/** The session already keeps its transcripts in its own dir (any file there,
- *  whatever its cwd): from then on Pi is always given that `--session-dir`. */
-export function piSessionUsesBotmuxDir(sessionId: string, sessionsRoot: string = PI_SESSIONS_ROOT): boolean {
-  return piBotmuxSessionTranscript(sessionId, sessionsRoot) !== undefined;
+/** The session already keeps its transcripts in its own dir (any Pi session
+ *  JSONL there, whatever its cwd or post-`/new` session UUID): from then on Pi
+ *  is always given that `--session-dir`. */
+export function piSessionUsesBotmuxDir(
+  sessionId: string,
+  sessionsRoot: string = PI_SESSIONS_ROOT,
+): boolean {
+  if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return false;
+  const dir = piBotmuxSessionDirIn(sessionsRoot, sessionId);
+  let entries: { isFile(): boolean; isSymbolicLink(): boolean; name: string | Buffer }[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const name = String(entry.name);
+    if (!piSessionIdFromPath(name)) continue;
+    if (!entry.isSymbolicLink()) return true;
+    // A symlink must prove its target is a readable session file so a dangling
+    // link cannot make a session look managed by the own-dir layout.
+    if (piTranscriptHeaderCwd(join(dir, name)) !== undefined) return true;
+  }
+  return false;
 }
 
 /** The session's transcript in its own dir, if it has one. Once a session has
@@ -500,9 +759,12 @@ export function piBotmuxSessionTranscript(
   /** Resolved cwd variants. Pi keeps one file per cwd in the dir (a `/cd`
    *  starts a new one), so a file naming another cwd is not this run's. */
   cwds: readonly string[] = [],
+  /** Active native Pi session id when rotated away from `sessionId` (e.g. `/new`). */
+  cliSessionId?: string,
 ): string | undefined {
   if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return undefined;
-  return piTranscriptInDir(piBotmuxSessionDirIn(sessionsRoot, sessionId), sessionId, cwds);
+  const targetId = cliSessionId && SESSION_UUID_RE.test(cliSessionId) ? cliSessionId : sessionId;
+  return piTranscriptInDir(piBotmuxSessionDirIn(sessionsRoot, sessionId), targetId, cwds);
 }
 
 function piTranscriptInDir(dir: string, sessionId: string, cwds: readonly string[]): string | undefined {
@@ -547,19 +809,21 @@ export function adoptPiTranscriptIntoBotmuxDir(
   sessionsRoot: string = PI_SESSIONS_ROOT,
   nativeSessionDir?: string,
   previousSessionDir?: string,
+  cliSessionId?: string,
 ): { status: 'copied'; from: string; to: string } | { status: 'skipped'; reason: 'already-own' | 'not-found' } {
   const cwds = cwd ? piCwdVariants(cwd) : [];
+  const targetId = cliSessionId && SESSION_UUID_RE.test(cliSessionId) ? cliSessionId : sessionId;
   // Per cwd, as Pi resumes per cwd: a session that moved dirs may have history
   // for this cwd only in the native bucket even though its own dir has another.
-  if (piBotmuxSessionTranscript(sessionId, sessionsRoot, cwds)) return { status: 'skipped', reason: 'already-own' };
+  if (piBotmuxSessionTranscript(sessionId, sessionsRoot, cwds, targetId)) return { status: 'skipped', reason: 'already-own' };
   // Native buckets only: the own-dir lookup above already came up empty.
   // On a sandbox switch the old pane may have used a project sessionDir.
   // Recover its recorded launch directory without reading project settings
   // on behalf of the sandbox. A /cd can require the new cwd's native bucket.
-  const previous = previousSessionDir && piTranscriptInDir(previousSessionDir, sessionId, cwds);
+  const previous = previousSessionDir && piTranscriptInDir(previousSessionDir, targetId, cwds);
   const from = previous || (nativeSessionDir
-    ? piTranscriptInDir(nativeSessionDir, sessionId, cwds)
-    : findPiNativeTranscript(sessionId, cwds, sessionsRoot));
+    ? piTranscriptInDir(nativeSessionDir, targetId, cwds)
+    : findPiNativeTranscript(targetId, cwds, sessionsRoot));
   if (!from) return { status: 'skipped', reason: 'not-found' };
   const dir = piBotmuxSessionDirIn(sessionsRoot, sessionId);
   const to = join(dir, from.slice(from.lastIndexOf('/') + 1));

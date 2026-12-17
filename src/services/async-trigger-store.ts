@@ -24,6 +24,7 @@
 import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { config } from '../config.js';
+import { gatewayMergedTurnsEnabled } from '../core/runtime-mode.js';
 import { logger } from '../utils/logger.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -63,6 +64,11 @@ export interface PersistedAsyncTriggerResult {
    *  live daemon normally fans the real final out in-memory before any poll;
    *  this marker is solely the daemon-restart insurance. */
   steerParkedBy?: string;
+  /** A managed gateway's exact Codex PTY execution group. Only the host
+   * stores the answer. A pending host can have membership before its final
+   * arrives. The reciprocal pointer exists only after atomic settlement. */
+  absorbedTurnIds?: string[];
+  absorbedIntoTurnId?: string;
 }
 
 /** On-disk shape: { ownerLarkAppId, latestTriggerId, results }. ownerLarkAppId
@@ -147,6 +153,16 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   if (value.steerParkedBy !== undefined) {
     if (status !== 'pending' || typeof value.steerParkedBy !== 'string' || value.steerParkedBy.length === 0) return false;
   }
+  // Without the gateway opt-in these extension fields are opaque, even if a
+  // previous process wrote them in this directory.
+  if (value.absorbedTurnIds === undefined && value.absorbedIntoTurnId === undefined) return true;
+  if (!gatewayMergedTurnsEnabled()) return true;
+  if (value.absorbedTurnIds !== undefined && (!Array.isArray(value.absorbedTurnIds)
+    || !value.absorbedTurnIds.every(id => typeof id === 'string' && id.startsWith('trg_'))
+    || value.steerParkedBy)) return false;
+  if (value.absorbedIntoTurnId !== undefined && (status !== 'completed' || value.content !== ''
+    || typeof value.absorbedIntoTurnId !== 'string' || !value.absorbedIntoTurnId.startsWith('trg_')
+    || value.absorbedTurnIds)) return false;
   return true;
 }
 
@@ -300,6 +316,79 @@ export function recordCompleted(
   notifyAsyncTriggerSettlement(transition);
 }
 
+/** Settle only the worker-confirmed members, in the SAME write as the host
+ * receipt. A cancellation, an independent final or a parked steer wins. */
+function settleAbsorbedMembers(
+  file: AsyncTriggerFile, sessionId: string, hostId: string, memberIds: string[] | undefined,
+): AsyncTriggerSettledTransition[] {
+  const host = file.results[hostId];
+  if (!memberIds?.length || !gatewayMergedTurnsEnabled() || !file.ownerLarkAppId || host.status === 'pending') return [];
+  const transitions: AsyncTriggerSettledTransition[] = [];
+  const settled: string[] = [];
+  for (const id of memberIds) {
+    const member = file.results[id];
+    // Boot may have visited a member before recovering the host's committed
+    // answer. Only that successful completion supersedes dispatch_unknown.
+    if (!isValidPersistedResult(member) || !canRecoverCompletion(member)
+      || (member.status !== 'pending' && host.status !== 'completed')
+      || member.absorbedTurnIds || id === hostId) continue;
+    const createdAt = member.createdAt;
+    file.results[id] = host.status === 'completed'
+      ? { status: 'completed', createdAt, completedAt: host.completedAt, content: '', absorbedIntoTurnId: hostId }
+      : host.status === 'interrupted' ? { status: 'interrupted', createdAt, interruptedAt: host.interruptedAt }
+      : { status: 'failed', createdAt, failedAt: host.failedAt, errorCode: host.errorCode,
+          reason: host.reason, terminalErrorCode: host.terminalErrorCode };
+    settled.push(id);
+    // As in repairPendingCompletion, a repaired terminal has already notified.
+    if (member.status !== 'pending') continue;
+    transitions.push({ sessionId, ownerLarkAppId: file.ownerLarkAppId, triggerId: id,
+      status: host.status, settledAtMs: (host.completedAt ?? host.interruptedAt ?? host.failedAt)!,
+      ...(host.status === 'completed' ? { content: '' } : { errorCode: host.terminalErrorCode ?? host.reason ?? host.status }) });
+  }
+  if (settled.length) host.absorbedTurnIds = settled;
+  return transitions;
+}
+
+/** The worker sends the host terminal separately from final_output. Either
+ * can reach persistence first. Freeze membership once, never infer it from
+ * timestamps or from the presence of other pending requests. */
+export function bindGatewayAbsorptionsStrict(
+  sessionId: string, owner: string, hostId: string, memberIds: readonly string[],
+  live?: ReadonlyMap<string, { status: string; createdAt: number }>,
+): void {
+  if (!gatewayMergedTurnsEnabled()) return;
+  ensureDir();
+  let transitions: AsyncTriggerSettledTransition[] = [];
+  withFileLockSync(getFilePath(sessionId), () => {
+    const file = loadStrict(sessionId);
+    if (!owner || !hostId.startsWith('trg_')) return;
+    if (!file.ownerLarkAppId && !Object.keys(file.results).length) file.ownerLarkAppId = owner;
+    if (file.ownerLarkAppId !== owner) return;
+    // recordPending is best-effort. Repair a missing row only from the
+    // live session's exact trigger. Wall clocks can move backwards.
+    const receipt = (id: string) => {
+      const active = live?.get(id);
+      if (file.results[id] === undefined && active?.status === 'pending' && Number.isFinite(active.createdAt)) {
+        file.results[id] = { status: 'pending', createdAt: active.createdAt };
+      }
+      return file.results[id];
+    };
+    const host = receipt(hostId);
+    if (!isValidPersistedResult(host) || host.absorbedIntoTurnId || host.steerParkedBy || host.absorbedTurnIds) return;
+    const ids = [...new Set(memberIds)].filter(id => {
+      if (id === hostId || !id.startsWith('trg_') || (live?.has(id) && live.get(id)?.status !== 'pending')) return false;
+      const member = receipt(id);
+      return isValidPersistedResult(member) && member.status === 'pending' && !member.steerParkedBy && !member.absorbedTurnIds;
+    });
+    if (!ids.length) return;
+    if (!file.latestTriggerId) file.latestTriggerId = hostId;
+    host.absorbedTurnIds = ids;
+    transitions = settleAbsorbedMembers(file, sessionId, hostId, ids);
+    saveStrict(sessionId, file);
+  });
+  transitions.forEach(notifyAsyncTriggerSettlement);
+}
+
 export function recordCompletedStrict(
   sessionId: string,
   triggerId: string,
@@ -315,11 +404,14 @@ export function recordCompletedStrict(
   // late transcript/fallback must not promote either to a successful result.
   ensureDir();
   let transition: AsyncTriggerSettledTransition | undefined;
+  let members: AsyncTriggerSettledTransition[] = [];
   const outcome = withFileLockSync(getFilePath(sessionId), () => {
     const file = loadStrict(sessionId);
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('async_trigger_owner_mismatch');
     if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
     const prev = file.results[triggerId];
+    if ((prev?.absorbedIntoTurnId || (prev?.status === 'completed' && prev.absorbedTurnIds))
+      && gatewayMergedTurnsEnabled()) return 'terminal' as const;
     // An acknowledged explicit interrupt is the caller-selected terminal
     // boundary. A late transcript final may have been emitted concurrently
     // with Ctrl+C, but must not rewrite the externally observed cancellation.
@@ -334,6 +426,7 @@ export function recordCompletedStrict(
       ...(usage ? { usage } : {}),
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
+    members = settleAbsorbedMembers(file, sessionId, triggerId, prev?.absorbedTurnIds);
     saveStrict(sessionId, file);
     if (!wasTerminal && file.ownerLarkAppId) {
       transition = {
@@ -348,6 +441,7 @@ export function recordCompletedStrict(
     return 'completed' as const;
   });
   notifyAsyncTriggerSettlement(transition);
+  members.forEach(notifyAsyncTriggerSettlement);
   return outcome;
 }
 
@@ -363,6 +457,7 @@ export function repairPendingCompletion(
   sessionId: string, triggerId: string, owner: string, createdAt: number, content: string,
 ): ReturnType<typeof lookup> {
   let transition: AsyncTriggerSettledTransition | undefined;
+  let members: AsyncTriggerSettledTransition[] = [];
   const out = withFileLockSync(getFilePath(sessionId), () => {
     const file = loadStrict(sessionId);
     const result = file.results[triggerId];
@@ -371,6 +466,7 @@ export function repairPendingCompletion(
       const wasTerminal = isTerminalStatus(result.status);
       const completedAt = Date.now();
       file.results[triggerId] = { status: 'completed', createdAt, completedAt, content };
+      members = settleAbsorbedMembers(file, sessionId, triggerId, result.absorbedTurnIds);
       saveStrict(sessionId, file);
       if (!wasTerminal) {
         transition = {
@@ -386,6 +482,7 @@ export function repairPendingCompletion(
     return { triggerId, ownerLarkAppId: owner, result: file.results[triggerId] };
   });
   notifyAsyncTriggerSettlement(transition);
+  members.forEach(notifyAsyncTriggerSettlement);
   return out;
 }
 
@@ -549,6 +646,10 @@ export function recordFailedStrict(
       failedAt,
       errorCode: 'no_output',
       reason,
+      // A worker exit can precede recovery of a committed host answer.
+      // Preserve only the exact membership recorded before the crash.
+      ...(prev?.absorbedTurnIds && gatewayMergedTurnsEnabled() && isValidPersistedResult(prev)
+        ? { absorbedTurnIds: prev.absorbedTurnIds } : {}),
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
     saveStrict(sessionId, file); // durable + throws
@@ -583,6 +684,7 @@ export function recordTerminalFailureStrict(
   if (!terminalErrorCode) throw new Error('recordTerminalFailureStrict requires terminalErrorCode');
   ensureDir();
   let transition: AsyncTriggerSettledTransition | undefined;
+  let members: AsyncTriggerSettledTransition[] = [];
   const outcome = withFileLockSync(getFilePath(sessionId), () => {
     const file = loadStrict(sessionId);
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) {
@@ -602,6 +704,15 @@ export function recordTerminalFailureStrict(
       terminalErrorCode,
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
+    // A failure notice may already have settled the members. The ordered
+    // terminal can refine its code without losing the committed group that
+    // the live session still needs to retire.
+    if (alreadyFailed && prev.reason === 'turn_terminal' && prev.absorbedTurnIds?.length
+      && gatewayMergedTurnsEnabled()) {
+      file.results[triggerId].absorbedTurnIds = prev.absorbedTurnIds;
+    } else {
+      members = settleAbsorbedMembers(file, sessionId, triggerId, prev?.absorbedTurnIds);
+    }
     saveStrict(sessionId, file);
     if (!alreadyFailed) {
       transition = {
@@ -616,6 +727,7 @@ export function recordTerminalFailureStrict(
     return 'written_failed' as const;
   });
   notifyAsyncTriggerSettlement(transition);
+  members.forEach(notifyAsyncTriggerSettlement);
   return outcome;
 }
 
@@ -664,6 +776,7 @@ export function recordInterruptedStrict(
   if (!ownerLarkAppId) throw new Error('recordInterruptedStrict requires ownerLarkAppId');
   ensureDir();
   let transition: AsyncTriggerSettledTransition | undefined;
+  let members: AsyncTriggerSettledTransition[] = [];
   const outcome = withFileLockSync(getFilePath(sessionId), () => {
     const file = loadStrict(sessionId);
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) {
@@ -680,6 +793,7 @@ export function recordInterruptedStrict(
       interruptedAt,
     };
     if (!file.latestTriggerId) file.latestTriggerId = triggerId;
+    members = settleAbsorbedMembers(file, sessionId, triggerId, prev?.absorbedTurnIds);
     saveStrict(sessionId, file);
     if (!wasTerminal) {
       transition = {
@@ -694,6 +808,7 @@ export function recordInterruptedStrict(
     return 'written_failed' as const;
   });
   notifyAsyncTriggerSettlement(transition);
+  members.forEach(notifyAsyncTriggerSettlement);
   return outcome;
 }
 
@@ -712,6 +827,40 @@ export function lookup(sessionId: string, triggerId?: string): {
   const result = file.results[resolved];
   if (!result) return undefined;
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
+}
+
+/** Read the settled group from one owned snapshot. A later provider terminal
+ * may refine the host's failure code after members have already settled. */
+export function settledGatewayGroup(sessionId: string, owner: string, hostId: string): Array<[string, PersistedAsyncTriggerResult]> {
+  if (!owner || !gatewayMergedTurnsEnabled()) return [];
+  const file = load(sessionId);
+  const host = file.results[hostId];
+  if (file.ownerLarkAppId !== owner || !isValidPersistedResult(host) || !host.absorbedTurnIds?.length
+    || host.status === 'pending' || host.reason === 'dispatch_unknown') return [];
+  const group: Array<[string, PersistedAsyncTriggerResult]> = [[hostId, host]];
+  for (const id of host.absorbedTurnIds) {
+    const member = file.results[id];
+    if (!isValidPersistedResult(member) || member.status !== host.status || member.reason === 'dispatch_unknown') continue;
+    if (member.status === 'completed' && (member.absorbedIntoTurnId !== hostId || member.completedAt !== host.completedAt)) continue;
+    group.push([id, member]);
+  }
+  return group;
+}
+
+/** The gateway may need the answer if the host loses delivery permission.
+ * Read both receipts from one owned snapshot. Never follow a chain or a
+ * one-sided/stale pointer to another task. */
+export function lookupGatewayAbsorption(sessionId: string, owner: string, triggerId: string):
+  { absorbedIntoTurnId: string; output: { content: string } } | undefined {
+  if (!gatewayMergedTurnsEnabled()) return;
+  const file = load(sessionId);
+  const member = file.results[triggerId];
+  if (!owner || file.ownerLarkAppId !== owner || !isValidPersistedResult(member)
+    || !member.absorbedIntoTurnId || member.absorbedIntoTurnId === triggerId) return;
+  const host = file.results[member.absorbedIntoTurnId];
+  if (!isValidPersistedResult(host) || host.status !== 'completed' || !host.absorbedTurnIds?.includes(triggerId)
+    || host.completedAt !== member.completedAt || typeof host.content !== 'string') return;
+  return { absorbedIntoTurnId: member.absorbedIntoTurnId, output: { content: host.content } };
 }
 
 /** True when the session's async-trigger file owned by `ownerLarkAppId`
@@ -761,6 +910,24 @@ export function lookupStrict(sessionId: string, triggerId?: string): {
     throw new Error(`corrupt async-trigger result (invalid shape) for ${sessionId}/${resolved}`);
   }
   return { triggerId: resolved, result, ownerLarkAppId: file.ownerLarkAppId };
+}
+
+/** The latest result of an owned session whose async turns are all terminal.
+ *  Check the full file because a daemon restart drops the in-memory queue, and
+ *  an older pending turn can coexist with a newer failed one. */
+export function lookupLatestSettledResultStrict(sessionId: string, ownerLarkAppId: string): {
+  triggerId: string;
+  result: PersistedAsyncTriggerResult;
+} | undefined {
+  const file = loadStrict(sessionId);
+  const triggerId = file.latestTriggerId;
+  if (!ownerLarkAppId || file.ownerLarkAppId !== ownerLarkAppId || !triggerId) return undefined;
+  const result = file.results[triggerId];
+  if (!isValidPersistedResult(result)
+    || !Object.values(file.results).every(value => isValidPersistedResult(value) && value.status !== 'pending')) {
+    return undefined;
+  }
+  return { triggerId, result };
 }
 
 /** Walk a durable steer-park chain (T1→T2→…→Tn) from `firstSuccessorTurnId`

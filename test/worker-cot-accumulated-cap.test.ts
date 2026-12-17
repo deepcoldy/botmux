@@ -42,6 +42,17 @@ function worker(realFlush = false) {
 
 const ellipsis: CotEntry = { kind: 'thinking', text: '…' };
 
+it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for %s', cliId => {
+  const w = worker();
+  w.lastInitConfig = { cliId };
+  const turn = { turnId: 'om_live', dispatchAttempt: 2 };
+  w.observeCotEntries([{ kind: 'tool_call', id: 'id', name: 'test', args: 'secret' }], turn);
+  w.observeCotEntries([{ kind: 'tool_result', id: 'id', result: 'secret' }], turn);
+  w.observeCotEntries([{ kind: 'thinking', text: 'secret' }], turn);
+  expect(w.send.mock.calls).toEqual(['tool_started', 'tool_returned', 'model_output'].map(stage =>
+    [{ type: 'turn_progress', ...turn, stage }]));
+});
+
 describe('worker CoT accumulated cap', () => {
   it('cuts one entry longer than the cap to what fits and ends with the ellipsis at once', () => {
     const w = worker();
