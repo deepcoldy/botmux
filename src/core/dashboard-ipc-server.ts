@@ -16287,6 +16287,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
     replyFooterVoice?: unknown;
+    replyFooterCompact?: unknown;
     showReplyTiming?: unknown;
     thinkingCardToolResult?: unknown;
     cotShowThinking?: unknown;
