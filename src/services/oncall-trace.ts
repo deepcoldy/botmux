@@ -372,11 +372,26 @@ function traceLockTarget(bot: BotConfig, session: TraceSession): string {
   return join(dir, key);
 }
 
+// A cross-process trace critical section performs transcript/skill reads plus
+// a meta + events.jsonl append/fsync commit. Under heavy CI oversubscription a
+// live holder can be descheduled for far longer than the old fixed 5s give-up.
+// Giving up used to throw FileLockTimeoutError that recordOncallTraceTurn then
+// swallowed, so the settlement was permanently lost while the spawned record
+// process still exited 0 (observed as 79/80 missing settlements). Wait
+// generously; the underlying file lock reclaims dead holders via its stale-break
+// protocol, so a live holder is the only thing we wait on. Tests can shrink it.
+const DEFAULT_TRACE_LOCK_WAIT_MS = 60_000;
+function traceLockWaitMs(): number {
+  const raw = Number(process.env.BOTMUX_ONCALL_TRACE_LOCK_WAIT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TRACE_LOCK_WAIT_MS;
+}
+
 async function withQueuedTraceLock<T>(target: string, operation: () => T): Promise<T> {
   const previous = pendingTraceWrites.get(target);
+  const waitMs = traceLockWaitMs();
   const pending = (async () => {
     await previous?.catch(() => {});
-    const deadline = performance.now() + 5_000;
+    const deadline = performance.now() + waitMs;
     for (;;) {
       try {
         return withFileLockSync(target, operation, { maxWaitMs: 0 });
@@ -1274,7 +1289,15 @@ export async function recordOncallTraceTurn({
         });
       });
     });
-  } catch (error) { warn('record settled turn', error); }
+  } catch (error) {
+    warn('record settled turn', error);
+    // A settled turn could not be committed within the lock-wait budget.
+    // Swallowing this used to make direct record subprocesses exit 0 while
+    // permanently dropping the settlement (CI 79/80). Propagate so direct
+    // recorders fail non-zero and worker callers can observe/log it; the
+    // business turn itself must not depend on trace recording.
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
   finally {
     capturedInputs.delete(captureKey);
     deleteBytedcliCapture(captureKey);
@@ -1404,7 +1427,40 @@ export async function recordOncallTraceClosed({
     });
     // The durable cursor is committed before any network request or callback.
     if (due && onFollowupDue) void onFollowupDue().catch(() => warn('start thread followup', undefined));
-  } catch (error) { warn('record session close', error); }
+  } catch (error) {
+    warn('record session close', error);
+    // Same durability contract as the turn path: a lock exhaustion must not
+    // look like a successful close (the audit session_closed line would be
+    // permanently missing and a direct recorder would exit 0).
+    if (error instanceof FileLockTimeoutError) throw error;
+  }
+}
+
+/**
+ * Worker/daemon policy seam: trace is best-effort telemetry and must never
+ * reject into the business turn. The strict `recordOncallTraceTurn` /
+ * `recordOncallTraceClosed` propagate durable lock/commit failures so direct
+ * recorders exit non-zero; these wrappers contain and observe them. Keeping the
+ * catch here (rather than inline in worker-pool) makes the contract unit-testable.
+ */
+export async function recordOncallTraceTurnBestEffort(
+  args: Parameters<typeof recordOncallTraceTurn>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceTurn(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record settled turn', error);
+  }
+}
+
+export async function recordOncallTraceClosedBestEffort(
+  args: Parameters<typeof recordOncallTraceClosed>[0],
+): Promise<void> {
+  try {
+    await recordOncallTraceClosed(args);
+  } catch (error) {
+    logger.error('[oncall-trace] failed to durably record session close', error);
+  }
 }
 
 /** Only use session-store paths. Never resolve a path supplied by the browser. */
