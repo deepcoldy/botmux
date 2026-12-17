@@ -227,6 +227,7 @@ import {
   xtermVendorDocumentWriteSource,
 } from './core/xterm-vendor-assets.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
+import { WEB_TERMINAL_APPEARANCE } from './core/web-terminal-appearance.js';
 import { WEB_TERMINAL_BOOT_ERROR_HANDLER_SOURCE } from './core/web-terminal-boot-error.js';
 import { terminalBufferTextSource } from './core/web-terminal-text.js';
 import {
@@ -59274,17 +59275,9 @@ function _wbTerminalWidth(){
 }
 document.getElementById('status').textContent='初始化…';
 var term=new Terminal({
-  theme:{background:'#1a1b26',foreground:'#a9b1d6',cursor:'#c0caf5',
-    selectionBackground:'#33467c',black:'#15161e',red:'#f7768e',
-    green:'#9ece6a',yellow:'#e0af68',blue:'#7aa2f7',magenta:'#bb9af7',
-    cyan:'#7dcfff',white:'#a9b1d6'},
+  ...${JSON.stringify(WEB_TERMINAL_APPEARANCE)},
   fontSize:_wbAutoFontSize(_wbTerminalWidth()),fontFamily:"'JetBrains Mono','Fira Code',monospace",
-  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true,
-  // CLIs paint hints and status text in ANSI black or near-black truecolor,
-  // unreadable on every dark canvas here (#4534). xterm raises text colors
-  // that fall below WCAG AA against the current background; the theme's
-  // red/yellow already pass, so status colors keep their hue.
-  minimumContrastRatio:4.5
+  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true
 });
 var fit=new FitAddon.FitAddon();
 term.loadAddon(fit);
