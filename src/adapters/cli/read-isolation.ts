@@ -25,6 +25,7 @@ import { openSync, closeSync, ftruncateSync, writeSync, fsyncSync, fchmodSync, r
 import { basename, dirname, join, resolve } from 'node:path';
 import { withFileLockSync } from '../../utils/file-lock.js';
 import type { SessionProbe } from '../backend/types.js';
+import { isManagedGatewayWrapper } from '../../setup/cli-selection.js';
 import {
   DEVICE_AUTHORITY_DIRECTORY,
   DEVICE_CREDENTIAL_FILE,
@@ -268,18 +269,31 @@ export function botHomePath(botmuxHome: string, appId: string): string {
  * A forced per-bot home (Codex `codexAuthSync=isolated`, or a Claude bot's
  * `credentialsSourceDir`) is separate
  * from the OS sandbox: it changes CLI state ownership without implying file
- * read/write confinement. */
+ * read/write confinement.
+ *
+ * Under an OS sandbox (`sandboxRequested`), a custom local Codex wrapper
+ * (e.g. `codex-w -c model_provider=llmgw`, not a built-in managed gateway such
+ * as `aiden`/`ttadk`/`cjadk`/`tmates`) redirects `CODEX_HOME` into
+ * `<BOT_HOME>/codex`: custom wrappers receive CLI args verbatim and inherit
+ * `CODEX_HOME`, while Seatbelt/bwrap denies host `~/.codex` fail-closed if a
+ * wrapper drops the variable. Without an OS sandbox, wrappers remain
+ * non-redirected so `codexAuthSync=isolated` cannot silently fall back to the
+ * host `~/.codex`. */
 export function shouldRedirectCliData(input: {
+  cliId?: string;
   sandboxRequested: boolean;
   forcePerBotHome?: boolean;
   supportsReadIsolation: boolean;
   wrapperCli?: string;
   sessionDataDir?: string;
 }): boolean {
-  return (input.sandboxRequested || input.forcePerBotHome === true)
-    && input.supportsReadIsolation
-    && !input.wrapperCli
-    && !!input.sessionDataDir;
+  if (!(input.sandboxRequested || input.forcePerBotHome === true)) return false;
+  if (!input.supportsReadIsolation || !input.sessionDataDir) return false;
+  const trimmedWrapper = input.wrapperCli?.trim();
+  if (!trimmedWrapper) return true;
+  return input.cliId === 'codex'
+    && input.sandboxRequested
+    && !isManagedGatewayWrapper(input.cliId, trimmedWrapper);
 }
 
 /**

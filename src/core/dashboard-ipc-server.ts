@@ -18822,7 +18822,19 @@ ipcRoute('POST', '/api/bot-codex-config/resync', requireBoundBot(async (req, res
   try { cfg = getBot(appId).config; } catch { return jsonRes(res, 404, { ok: false, error: 'bot_not_found' }); }
   if (!botUsesIsolatedCodexHome(cfg)) return jsonRes(res, 409, { ok: false, error: 'codex_home_not_isolated' });
   try {
-    const result = resyncIsolatedCodexConfig({ botHome: botHomeForSessionDataDir(config.session.dataDir, appId), expectedHostAgents });
+    let stripHostExtensions = true;
+    try {
+      stripHostExtensions = resolveSandboxMode({
+        configSandbox: cfg.sandbox,
+        readIsolation: cfg.readIsolation === true,
+        envValue: process.env.BOTMUX_SANDBOX,
+      }) === 'oncall';
+    } catch { /* Fail closed: keep stripping host extensions if BOTMUX_SANDBOX is malformed. */ }
+    const result = resyncIsolatedCodexConfig({
+      botHome: botHomeForSessionDataDir(config.session.dataDir, appId),
+      expectedHostAgents,
+      stripHostExtensions,
+    });
     if (!result.ok) {
       const status = result.error === 'host_config_missing' ? 404 : result.error === 'agents_resync_unconfirmed' ? 500 : 409;
       return jsonRes(res, status, result);

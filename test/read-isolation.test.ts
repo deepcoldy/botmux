@@ -60,6 +60,16 @@ describe('CLI data redirect gate', () => {
     expect(shouldRedirectCliData({ ...base, sandboxRequested: true, wrapperCli: 'gateway codex' })).toBe(false);
     expect(shouldRedirectCliData({ ...base, sandboxRequested: false, forcePerBotHome: true, wrapperCli: 'gateway codex' })).toBe(false);
   });
+
+  it('allows custom local Codex wrappers to redirect under an OS sandbox, while keeping managed gateways, unsandboxed isolated auth, and other CLIs blocked', () => {
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, wrapperCli: 'codex-w -c model_provider=llmgw' })).toBe(true);
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, forcePerBotHome: true, wrapperCli: '/opt/bin/custom-codex-launcher' })).toBe(true);
+    expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: false, forcePerBotHome: true, wrapperCli: 'codex-w -c model_provider=llmgw' })).toBe(false);
+    for (const gw of ['aiden x codex', '/opt/aiden/bin/aiden x codex', 'ttadk codex', 'cjadk codex']) {
+      expect(shouldRedirectCliData({ ...base, cliId: 'codex', sandboxRequested: true, wrapperCli: gw }), gw).toBe(false);
+    }
+    expect(shouldRedirectCliData({ ...base, cliId: 'claude-code', sandboxRequested: true, wrapperCli: 'claude-w' })).toBe(false);
+  });
 });
 
 const G1 = '11'.repeat(32);

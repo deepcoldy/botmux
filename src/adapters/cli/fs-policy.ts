@@ -554,6 +554,12 @@ function darwinBaseline(h: string): FsRule[] {
     ...commonHomeBaseline(h),
     // System: dyld/frameworks/toolchain — broad readOnly + surgical deny holes.
     ro('/System'), ro('/usr'), ro('/bin'), ro('/sbin'), ro('/Library'), ro('/opt'),
+    // Apple Xcode bundle: on Macs where xcode-select points at Xcode instead of
+    // CommandLineTools, /usr/bin/{git,python3,clang,xcrun} shims load libraries
+    // under Contents/Developer and Contents/SharedFrameworks (e.g. libxcrun.dylib).
+    // Existence-filtered by the worker when Xcode is absent; /Applications itself
+    // receives only literal traversal metadata so sibling apps stay hidden.
+    ro('/Applications/Xcode.app'),
     ro('/private/etc'),
     ro('/private/var/select'),   // /var/select/sh
     ro('/private/var/db/timezone'),
