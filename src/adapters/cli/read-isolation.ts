@@ -1161,6 +1161,10 @@ function normalizeIsolationCapabilities(
 export interface IsolationPanePolicyInput {
   readIsolation: boolean;
   writeSandbox: boolean;
+  /** Darwin scratch uses a full-root COW view, not the oncall fs-policy mounts.
+   *  Adapter mount contracts must stay off this input so scratch digests retain
+   *  their historical bytes and live panes can reattach. */
+  scratchSandbox?: boolean;
   readDenyExtraPaths?: readonly string[];
   writeAllowExtraPaths?: readonly string[];
   readOnlyExtraPaths?: readonly string[];
@@ -1216,10 +1220,46 @@ export function isolationPanePolicyDigest(input: IsolationPanePolicyInput): stri
     // marker/tombstone version bump that would cold-spawn unrelated CLIs and
     // policy-off panes whose contracts did not change. Omit the key entirely
     // for every other input so their historical digests stay byte-identical.
-    ...(input.writeSandbox && (input.cliId === 'traex' || input.cliId === 'coco')
+    ...(input.writeSandbox && !input.scratchSandbox && (input.cliId === 'traex' || input.cliId === 'coco')
       ? { adapterMountContract: 'trae-plugin-cache-readonly-v1' }
       : {}),
   })).digest('hex');
+}
+
+/** Current digest plus exact historical values safe to accept for this input.
+ * #5410 briefly stamped scratch with the oncall plugin contract even though
+ * scratch never consumed that mount. Keep new scratch markers on the original
+ * digest while accepting that one released generation; oncall gets no alias. */
+export function isolationPanePolicyDigestSet(input: IsolationPanePolicyInput): {
+  current: string;
+  additional: readonly string[];
+} {
+  const current = isolationPanePolicyDigest(input);
+  if (input.writeSandbox && input.scratchSandbox && (input.cliId === 'traex' || input.cliId === 'coco')) {
+    return {
+      current,
+      additional: [isolationPanePolicyDigest({ ...input, scratchSandbox: false })],
+    };
+  }
+  return { current, additional: [] };
+}
+
+/** Build the digest fields passed to `isolatedPaneReattachSafe` for a policy-ON
+ * origin channel. `policyDigest` is this generation's current digest;
+ * `additionalPolicyDigests` carries exact historical values accepted only for
+ * the one compatible scratch generation (#5410). Keeping this as one pure seam
+ * makes the worker handoff testable without spawning spawnCliBody. */
+export function isolationReattachPolicyDigestFields(input: {
+  policyDigest: string | undefined;
+  digestSet?: { current: string; additional: readonly string[] };
+}): { policyDigest?: string; additionalPolicyDigests?: readonly string[] } {
+  if (input.policyDigest === undefined) return {};
+  return {
+    policyDigest: input.policyDigest,
+    ...(input.digestSet && input.digestSet.additional.length > 0
+      ? { additionalPolicyDigests: input.digestSet.additional }
+      : {}),
+  };
 }
 
 export function isolationPaneMarkerContent(
@@ -1389,6 +1429,9 @@ export function isolatedPaneReattachSafe(
     requireOriginChannel?: boolean;
     larkHosted?: boolean;
     policyDigest?: string;
+    /** Exact historical digests accepted only for this explicitly supplied
+     * compatibility case (currently #5410-era traex/coco scratch). */
+    additionalPolicyDigests?: readonly string[];
   } = [],
 ): boolean {
   try {
@@ -1429,6 +1472,7 @@ export function isolatedPaneReattachSafe(
           requireOriginChannel?: boolean;
           larkHosted?: boolean;
           policyDigest?: string;
+          additionalPolicyDigests?: readonly string[];
         };
     const requiredCapabilities: readonly IsolationCapability[] = expectedPolicy
       ? expectedPolicy.requiredCapabilities
@@ -1443,7 +1487,9 @@ export function isolatedPaneReattachSafe(
     if (expectedPolicy.writeSandbox !== undefined
       && parsed.writeSandbox !== expectedPolicy.writeSandbox) return false;
     if (expectedPolicy.policyDigest !== undefined
-      && parsed.policyDigest !== expectedPolicy.policyDigest) return false;
+      && parsed.policyDigest !== expectedPolicy.policyDigest
+      && !(typeof parsed.policyDigest === 'string'
+        && expectedPolicy.additionalPolicyDigests?.includes(parsed.policyDigest))) return false;
     if (expectedPolicy.larkHosted !== undefined
       && parsed.larkHosted !== expectedPolicy.larkHosted) return false;
     return !expectedPolicy.requireOriginChannel

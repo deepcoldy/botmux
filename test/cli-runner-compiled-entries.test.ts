@@ -42,6 +42,7 @@ import {
   entryForSubcommand,
   RUNNER_ENTRIES,
   runnerArgv0,
+  resolveEntrySpawn,
   type BotmuxEntry,
 } from '../src/core/self-spawn.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
@@ -105,6 +106,21 @@ describe('CLI-adapter runners — compiled binary form', () => {
       const escaped = entry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       expect(cliSource).toMatch(new RegExp(`'${escaped}'\\)\\s*\\{?\\s*await import\\('\\./${escaped}\\.js'\\)`));
     }
+  });
+
+  // 源码结构护栏(K1)：非阻塞 pin helper 在编译态只能 re-exec 自身；缺少字面量
+  // static import 时 Bun 不会嵌入 helper，隐藏 token 会落入普通 help 而不是启动 bwrap。
+  it('wires the sandbox mount launcher through the standalone hidden entry', () => {
+    const token = '__sandbox-mount-launcher';
+    expect(ENTRY_SUBCOMMANDS.has(token)).toBe(true);
+    expect(entryForSubcommand(token)).toBe('sandbox-mount-launcher');
+    const cliSource = readFileSync(resolve(REPO_ROOT, 'src', 'cli.ts'), 'utf-8');
+    expect(cliSource).toMatch(/'sandbox-mount-launcher'\)\s*await import\('\.\/sandbox-mount-launcher\.js'\)/);
+    asCompiledBinary();
+    expect(resolveEntrySpawn('sandbox-mount-launcher', '/ignored')).toEqual({
+      command: process.execPath,
+      args: [token],
+    });
   });
 
   it('does not mint tokens for non-runner entries', () => {

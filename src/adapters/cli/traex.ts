@@ -361,8 +361,10 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     get authPaths(): string[] { return [traeCliStatePath()]; },
     // The CLI must read the Gateway entry, its 0.210+ plugin cache, and the
     // migration markers even when ~/.trae is not exposed. Keep all three
-    // read-only; plugins/hooks/skills must never enter authPaths or writable files.
-    sandboxReadonlyPaths: env => [traeConfigPath(env), traeSandboxPluginsPath(env), ...traeMigrationDoneMarkers(env)],
+    // read-only; the cache uses the identity-pinned channel below, while
+    // plugins/hooks/skills must never enter authPaths or writable files.
+    sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    sandboxPinnedReadonlyPath: env => traeSandboxPluginsPath(env),
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.

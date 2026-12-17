@@ -381,8 +381,35 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
 // Serial-after files affect shard planning as well as execution. Weigh their
 // measured duration by the actual file parallelism so the planner balances
 // critical-path wall time instead of treating the final serial tail as free.
+//
+// These heavy real-worker/tmux recovery suites already run in their own Bun
+// process (the `.integration.test.ts` filename rule isolates them), but the
+// shard worker pool still runs up to `concurrency` of them at once. On a
+// saturated self-hosted slot the concurrent real-worker/fake-CLI/tmux process
+// trees starve their fixed readiness windows and the failures migrate between
+// files/shards across runs (CI run 49944584328 shards 6/10, run 49950388433
+// shard 11; each file passes one-at-a-time). Pin the evidence-backed heaviest
+// suites to the post-parallel serial phase so they do not overlap sibling
+// process-spawning files. Do NOT add them to BUN_ISOLATED_FILES: that list only
+// changes scheduling for files the AST does not already isolate, and is a
+// no-op for `.integration.test.ts`. The broader pool-capacity fix is #5056;
+// keep this set minimal and add a file only with a real contention failure.
+const DEFAULT_SERIAL_AFTER_FILES = [
+  // Existing serial tail: real antigravity scheduled-turn recovery.
+  'test/worker-antigravity-scheduled-turn.integration.test.ts',
+  // ~172s measured; CI shard 6 missed the compact-capability user_notify
+  // window under 4-way heavy contention, 45/45 alone (run 49944584328).
+  'test/worker-codex-app-turn-routing.integration.test.ts',
+  // ~126s measured; the first-prompt-timeout notice hit its 40s bound in two
+  // attempts on shard 10, 8/8 alone (runs 49944584328 a1/a2).
+  'test/worker-restart-interruption-claude-notice.integration.test.ts',
+  // ~33s but a multi-step resume/recovery readiness suite; shard 11 never saw
+  // the "Startup command skipped (empty-hold-cap)" log in its window under load
+  // (run 49950388433). Same readiness-sensitive tier as the antigravity entry.
+  'test/worker-claude-resume-startup-recovery.integration.test.ts',
+];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
-  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
+  ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
   .split(',').map(file => file.trim()).filter(Boolean));
 const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
 const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
