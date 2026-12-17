@@ -1,0 +1,91 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { scheduleListErrorJson, scheduleListJson } from '../src/cli/schedule-list.js';
+import type { ScheduledTask } from '../src/types.js';
+import { describeBatched, setupScheduleCliUpdateTests } from './helpers/schedule-cli-update-fixture.js';
+
+const { withFixture } = setupScheduleCliUpdateTests();
+
+describeBatched('schedule list JSON CLI', 2, test => {
+  test.each(['list', 'ls'])('%s emits parseable metadata and preserves the store', command => withFixture(async f => {
+    const tasks = f.read();
+    Object.assign(tasks[f.task.id], {
+      name: 'private-name', prompt: 'private-body', model: 'private-model',
+      lastError: 'private-error', lastDeliveryError: 'private-delivery',
+      runStats: { dispatched: 4, skipped: 1, failed: 3, missed: 2, consecutiveFailures: 3 },
+    });
+    writeFileSync(f.path, JSON.stringify(tasks));
+    const before = readFileSync(f.path, 'utf8');
+    const result = await f.run([command, '--json']);
+    expect(result.code, result.output).toBe(0);
+    const output = JSON.parse(result.output);
+    expect(output).toMatchObject({ schemaVersion: 1, status: 'ok', tasks: [{
+      id: f.task.id, larkAppId: f.task.larkAppId, enabled: false, scheduleKind: 'cron', lastStatus: 'ok',
+      nextRunAt: f.task.nextRunAt,
+      runStats: { dispatched: 4, skipped: 1, failed: 3, missed: 2, consecutiveFailures: 3 },
+    }] });
+    expect(output.tasks).toHaveLength(1);
+    expect(result.output).not.toContain('private-');
+    for (const key of ['name', 'prompt', 'model', 'workingDir', 'chatId', 'ownerOpenId', 'lastError']) {
+      expect(output.tasks[0]).not.toHaveProperty(key);
+    }
+    expect(readFileSync(f.path, 'utf8')).toBe(before);
+  }));
+
+  test('applies the existing chat filter before JSON serialization', () => withFixture(async f => {
+    const tasks = f.read();
+    tasks['11223344'] = { ...f.task, id: '11223344', chatId: 'oc_other' };
+    writeFileSync(f.path, JSON.stringify(tasks));
+    const matched = await f.run(['list', '--json', '--chat-id', 'oc_other']);
+    expect(matched.code, matched.output).toBe(0);
+    expect(JSON.parse(matched.output).tasks.map((t: { id: string }) => t.id)).toEqual(['11223344']);
+    const unmatched = await f.run(['list', '--json', '--chat-id', 'oc_missing']);
+    expect(unmatched.code, unmatched.output).toBe(0);
+    expect(JSON.parse(unmatched.output).tasks).toEqual([]);
+  }));
+
+  test('returns an empty array for an empty store', () => withFixture(async f => {
+    writeFileSync(f.path, '{}');
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(0);
+    expect(JSON.parse(result.output)).toMatchObject({ status: 'ok', tasks: [] });
+  }));
+
+  test('reports an unreadable store without exposing the parser input', () => withFixture(async f => {
+    writeFileSync(f.path, '{private-invalid-json');
+    const result = await f.run(['list', '--json']);
+    expect(result.code, result.output).toBe(1);
+    expect(JSON.parse(result.output)).toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code: 'unknown' });
+    expect(readFileSync(f.path, 'utf8')).toBe('{private-invalid-json');
+  }));
+
+  test('keeps the human-readable listing available', () => withFixture(async f => {
+    const result = await f.run(['list']);
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).toContain(f.task.id);
+    expect(result.output).toContain(f.task.prompt);
+  }));
+});
+
+describe('schedule metadata projection', () => {
+  it('does not copy nested free text or unknown enum values', () => {
+    const task = {
+      id: 'aabbccdd', enabled: true, parsed: { kind: 'private-kind' },
+      createdAt: 'private-date', lastStatus: 'private-status', disabledReason: 'private-reason',
+      repeat: { times: null, completed: 2, note: 'private-repeat' },
+      runStats: { dispatched: NaN, skipped: -1, failed: 0, missed: 1, consecutiveFailures: 0, note: 'private-stats' },
+      untilDone: { status: 'open', attempts: 3, deadline: '2030-01-01T00:00:00Z', doneNote: 'private-note' },
+    } as unknown as ScheduledTask;
+    const output = scheduleListJson([task], 'Australia/Sydney');
+    expect(output.tasks[0]).toMatchObject({ scheduleKind: 'unknown', createdAt: null, lastStatus: null, disabledReason: null,
+      repeat: { times: null, completed: 2 }, runStats: { dispatched: null, skipped: null, failed: 0 },
+      untilDone: { status: 'open', deadline: '2030-01-01T00:00:00.000Z', attempts: 3 } });
+    expect(JSON.stringify(output)).not.toContain('private-');
+  });
+
+  it.each(['EPERM', 'EACCES'])('keeps %s actionable while discarding error text and paths', code => {
+    expect(scheduleListErrorJson(Object.assign(new Error('private-error'), { code, path: 'private-path' })))
+      .toEqual({ schemaVersion: 1, status: 'error', error: 'schedule_store_unreadable', code });
+    expect(scheduleListErrorJson({ code: 'private-code' }).code).toBe('unknown');
+  });
+});
