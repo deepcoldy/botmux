@@ -395,6 +395,27 @@ export function isFeishuLoginUrl(url: string | undefined | null): boolean {
 }
 
 /**
+ * Whether `currentUrl` is already the same Messenger document as `targetUrl`
+ * (same origin + path). A failed first goto can leave the page on the previous
+ * chat URL, where reloading would reload the OLD chat instead of the target.
+ * Trailing-slash differences are ignored.
+ */
+export function isOnMessengerTarget(
+  currentUrl: string | undefined | null,
+  targetUrl: string,
+): boolean {
+  if (!currentUrl) return false;
+  try {
+    const current = new URL(currentUrl);
+    const target = new URL(targetUrl);
+    const normalize = (pathname: string) => pathname.replace(/\/+$/, '') || '/';
+    return current.origin === target.origin && normalize(current.pathname) === normalize(target.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Hard white/error screen: no visible controls, no text and no loading chrome.
  * A skeleton/shimmer still counts as active loading and must NOT be treated as
  * a dead context — that is the slow cold-sync case the unread cleanup targets.
@@ -402,9 +423,24 @@ export function isFeishuLoginUrl(url: string | undefined | null): boolean {
  */
 export function messengerWhiteScreen(): boolean {
   const bodyText = (document.body?.innerText ?? '').replace(/\s+/g, '');
-  const hasLoadingChrome = !!document.querySelector(
+  // Only VISIBLE loading chrome counts as "still syncing". A skeleton node left
+  // in the DOM but hidden (display:none / zero box / visibility:hidden) must
+  // not keep a genuinely blank page classified as alive. Inline arrows only:
+  // this function is serialized into the page and tsx keepNames would inject
+  // __name for named nested functions.
+  const hasLoadingChrome = [...document.querySelectorAll(
     '[class*="skeleton" i],[class*="shimmer" i],[class*="loading" i],[data-loading="true"]',
-  );
+  )].some((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+    }
+    return true;
+  });
   const hasVisibleControl = [...document.querySelectorAll(
     'input,textarea,button,a,[role="button"],[contenteditable="true"]',
   )].some((el) => {
@@ -527,8 +563,12 @@ async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Pro
   if (page.isClosed?.()) {
     throw new MessengerNavigationError('Feishu page closed while reloading Messenger', { contextDiscarded: true });
   }
-  const currentUrl = page.url?.() ?? url;
-  if (/^https?:/i.test(currentUrl) && !isFeishuLoginUrl(currentUrl)) {
+  const currentUrl = page.url?.() ?? '';
+  // Reload only when the first navigation actually committed the target
+  // Messenger document. If it failed before commit the page is still on the
+  // previous chat URL; reloading there would refresh the old chat, so navigate
+  // to the requested target instead.
+  if (isOnMessengerTarget(currentUrl, url) && !isFeishuLoginUrl(currentUrl)) {
     await page.reload({
       waitUntil: 'domcontentloaded',
       timeout: MESSENGER_RELOAD_TIMEOUT_MS,

@@ -369,10 +369,11 @@ jobs:
           FEISHU_E2E_CONCURRENCY: ${{ inputs.feishu_concurrency || '2' }}
           # The 16 GiB runner already hosts Chromium + the mock LLM + a dozen
           # test daemons; the production reserve (3.9 GiB here) false-blocked
-          # single mock-LLM workers (run 50034833484). Test daemons are
-          # lightweight, so the harness turns the gate off. Production defaults
-          # are unchanged; override with BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB.
-          BOTMUX_WORKER_MEMORY_ADMISSION_ENABLED: "false"
+          # single mock-LLM workers (run 50034833484). scripts/run-e2e.ts turns
+          # the gate off for the spawned test daemons by default
+          # (e2eWorkerAdmissionEnv). Set BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB
+          # here to keep admission on with a custom reserve; set
+          # BOTMUX_WORKER_MEMORY_ADMISSION_ENABLED explicitly to force a value.
         run: bun run test:midscene:feishu
 
       - name: Upload Feishu Midscene data

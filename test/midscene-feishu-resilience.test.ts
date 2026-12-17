@@ -5,7 +5,9 @@ import {
   closePageContextBounded,
   ensureMessengerVisionReady,
   isFeishuLoginUrl,
+  isOnMessengerTarget,
   messengerShellReady,
+  messengerWhiteScreen,
   MessengerNavigationError,
   navigateToMessenger,
   openThreadForMessage,
@@ -297,6 +299,73 @@ describe('bounded Messenger loading', () => {
     const page = { evaluate } as any;
     await expect(ensureMessengerVisionReady(page)).resolves.toBeUndefined();
     expect(evaluate).toHaveBeenCalledOnce();
+  });
+
+  it('navigates to the target again instead of reloading the old chat when the first goto did not commit', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const timeout = new Error('page.waitForFunction: Timeout 45000ms exceeded');
+    const goto = vi.fn(async () => {});
+    const reload = vi.fn(async () => {});
+    const close = vi.fn(async () => {});
+    const page = {
+      goto,
+      reload,
+      // The page is still on a previously open chat because the first goto
+      // failed before committing the Messenger document.
+      url: () => 'https://tenant.feishu.cn/next/messenger/oc_old',
+      isClosed: () => false,
+      waitForFunction: vi.fn(async () => { throw timeout; }),
+      evaluate: vi.fn(async () => false),
+      title: vi.fn(async () => 'Messenger'),
+      context: () => ({ close }),
+    } as any;
+    const error = await navigateToMessenger(page).then(
+      () => { throw new Error('expected navigateToMessenger to reject'); },
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(MessengerNavigationError);
+    // First attempt goto + recovery goto(target): no reload of the old chat.
+    expect(goto).toHaveBeenCalledTimes(2);
+    expect(reload).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('reloads when the current URL is already the target Messenger document', () => {
+    expect(isOnMessengerTarget('https://tenant.feishu.cn/next/messenger', 'https://tenant.feishu.cn/next/messenger')).toBe(true);
+    expect(isOnMessengerTarget('https://tenant.feishu.cn/next/messenger/', 'https://tenant.feishu.cn/next/messenger')).toBe(true);
+    expect(isOnMessengerTarget('https://tenant.feishu.cn/next/messenger/oc_old', 'https://tenant.feishu.cn/next/messenger')).toBe(false);
+    expect(isOnMessengerTarget('https://accounts.feishu.cn/login', 'https://tenant.feishu.cn/next/messenger')).toBe(false);
+    expect(isOnMessengerTarget(undefined, 'https://tenant.feishu.cn/next/messenger')).toBe(false);
+  });
+});
+
+describe('messengerWhiteScreen visibility', () => {
+  function stubWhiteScreenDom(loadingEl: any) {
+    const doc: any = {
+      body: { innerText: '' },
+      querySelector: () => null,
+      querySelectorAll: (selector: string) =>
+        selector.includes('skeleton') || selector.includes('loading') ? [loadingEl] : [],
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('getComputedStyle', () => ({ display: loadingEl?._display ?? 'block', visibility: 'visible', opacity: '1' }));
+  }
+
+  it('treats a hidden loading node as no loading chrome (blank page is white)', () => {
+    // Non-zero box but display:none: the geometry check alone would still see
+    // it, so the computed-style visibility check must reject it.
+    const hiddenLoading = {
+      getBoundingClientRect: () => ({ width: 200, height: 40 }),
+      _display: 'none',
+    };
+    stubWhiteScreenDom(hiddenLoading);
+    expect(messengerWhiteScreen()).toBe(true);
+  });
+
+  it('treats a visible skeleton as active loading (not a white screen)', () => {
+    const visibleSkeleton = { getBoundingClientRect: () => ({ width: 200, height: 40 }) };
+    stubWhiteScreenDom(visibleSkeleton);
+    expect(messengerWhiteScreen()).toBe(false);
   });
 });
 

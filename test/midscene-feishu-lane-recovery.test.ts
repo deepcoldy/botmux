@@ -19,6 +19,9 @@ const fake = vi.hoisted(() => ({
   // First navigation fails (as after the bounded context-close recovery); the
   // second succeeds so the test can inspect which lane it reused.
   navigate: vi.fn(async () => {}),
+  // When true the lane context reports closed even though the mock close event
+  // never fires, exercising the isClosed() race conjunct.
+  contextClosed: false,
 }));
 
 vi.mock('./e2e-browser/e2e-video.js', () => ({
@@ -36,7 +39,7 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
       // 'close' event, so the lane cannot be retired by the event listener.
       once: () => {},
       close: async () => {},
-      isClosed: () => false,
+      isClosed: () => fake.contextClosed,
     };
     fake.contexts.push(context);
     return context;
@@ -69,6 +72,7 @@ afterEach(async () => {
   fake.contexts.length = 0;
   fake.pages.length = 0;
   fake.navigate.mockReset();
+  fake.contextClosed = false;
 });
 
 describe('Feishu lane recovery after a failed navigation', () => {
@@ -114,6 +118,24 @@ describe('Feishu lane recovery after a failed navigation', () => {
       .rejects.toMatchObject({ contextDiscarded: true });
 
     const second = await openFeishuSession(undefined, { laneKey: 'lane-discarded' });
+    expect(fake.browsers).toHaveLength(2);
+    expect(fake.contexts).toHaveLength(2);
+    expect(second.context).not.toBe(fake.contexts[0]);
+  });
+
+  it('retires a lane whose context is already closed even on a non-discarded error', async () => {
+    // Race: the navigation classified the load as slow-but-alive
+    // (contextDiscarded=false), but the context itself reports closed. The
+    // isClosed() conjunct must still force retirement/rebuild.
+    fake.contextClosed = true;
+    fake.navigate.mockImplementationOnce(async () => {
+      throw new MessengerNavigationError('still syncing', { contextDiscarded: false });
+    });
+
+    await expect(openFeishuSession(undefined, { laneKey: 'lane-closed-race' }))
+      .rejects.toMatchObject({ contextDiscarded: false });
+
+    const second = await openFeishuSession(undefined, { laneKey: 'lane-closed-race' });
     expect(fake.browsers).toHaveLength(2);
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);

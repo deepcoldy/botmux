@@ -5,13 +5,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
   cleanupFeishuUnreads,
+  collectDialogButtonCandidatesInPage,
+  collectMenuCandidatesInPage,
   collectUnreadBadgesInPage,
+  findCandidateForLabel,
   messengerUrlFromGroupUrl,
   normalizeLabel,
   pickConfirmLabel,
   pickDismissLabel,
   pickRightClickTarget,
   parseBadgeCount,
+  PlaywrightUnreadDriver,
   runFeishuUnreadCleanup,
   runUnreadCleanup,
   sumBadgeCounts,
@@ -309,14 +313,19 @@ describe('runFeishuUnreadCleanup fail-soft entry', () => {
     let pageClosed = false;
     const fakePage: any = {
       setDefaultTimeout: () => {},
+      viewportSize: () => ({ width: 1920, height: 1080 }),
       goto: async () => {},
       waitForFunction: async () => {},
       waitForTimeout: async () => {},
       evaluate: async (fn: any) => {
         const source = String(fn?.toString?.() ?? '');
         if (source.includes('unreadControlVisible')) return { badges: [1], total: 1, unreadControlVisible: true };
-        if (source.includes('role="menu"')) return ['清除未读'];
-        if (source.includes('role="button"')) return ['确定'];
+        if (source.includes('collectDialogButtonCandidatesInPage') || source.includes('[role="dialog"]')) {
+          return [{ text: '确定', left: 800, top: 500, width: 80, height: 32 }];
+        }
+        if (source.includes('collectMenuCandidatesInPage') || source.includes('[role="menu"]')) {
+          return [{ text: '清除未读', left: 100, top: 100, width: 120, height: 28 }];
+        }
         return [{ text: '未读', left: 100, top: 100, width: 40, height: 24 }];
       },
       mouse: { click: async () => {} },
@@ -341,4 +350,146 @@ describe('runFeishuUnreadCleanup fail-soft entry', () => {
     expect(browserClosed).toBe(true);
     expect(pageClosed).toBe(true);
   });
+
+  it('returns promptly when page/browser close never settles (bounded close)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'unread-cleanup-hang-'));
+    const statePath = join(dir, 'storageState.json');
+    writeFileSync(statePath, '{}');
+    const pending = () => new Promise<void>(() => {});
+    const fakePage: any = {
+      setDefaultTimeout: () => {},
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      goto: async () => {},
+      waitForFunction: async () => {},
+      waitForTimeout: async () => {},
+      evaluate: async () => [],
+      mouse: { click: async () => {} },
+      keyboard: { press: async () => {} },
+      close: pending,
+    };
+    const fakeContext: any = { newPage: async () => fakePage };
+    const fakeBrowser: any = { newContext: async () => fakeContext, close: pending };
+    const started = Date.now();
+    const report = await cleanupFeishuUnreads({
+      messengerUrl: 'https://tenant.feishu.cn/next/messenger',
+      storageStatePath: statePath,
+      timeoutMs: 1_000,
+      closeTimeoutMs: 30,
+      launch: (async () => fakeBrowser) as any,
+    });
+    // The hung closes must each be bounded by closeTimeoutMs, not awaited forever.
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(report.ran).toBe(true);
+  });
+});
+
+describe('cleanup container scoping and target column', () => {
+  function stubDom(elements: Record<string, any[]>, globals: Record<string, any> = {}) {
+    const doc = {
+      documentElement: { clientWidth: 1920 },
+      body: { innerText: '' },
+      querySelectorAll: (selector: string) => elements[selector] ?? [],
+      ...globals,
+    };
+    vi.stubGlobal('document', doc);
+  }
+
+  function fakeEl(overrides: Record<string, unknown>): any {
+    return {
+      innerText: '',
+      textContent: '',
+      children: [],
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 30, ...(overrides.rect ?? {}) }),
+      ...overrides,
+    };
+  }
+
+  it('collects confirm buttons only from a visible dialog, not the whole page', () => {
+    const dialogBtn = fakeEl({ innerText: '确定', textContent: '确定', rect: { left: 800, top: 500, width: 80, height: 32 } });
+    const outsideBtn = fakeEl({ innerText: 'Clear chat history', textContent: 'Clear chat history', rect: { left: 1200, top: 200, width: 160, height: 32 } });
+    const dialog = fakeEl({
+      rect: { left: 700, top: 400, width: 400, height: 200 },
+      querySelectorAll: (sel: string) => (sel.includes('button') ? [dialogBtn] : []),
+    });
+    stubDom({
+      '[role="dialog"],[class*="modal" i],[class*="dialog" i]': [dialog],
+    });
+    const candidates = collectDialogButtonCandidatesInPage();
+    expect(candidates.map((c) => c.text)).toEqual(['确定']);
+    // The global-page danger button must not be offered as a confirm target.
+    const label = pickConfirmLabel(candidates.map((c) => c.text));
+    expect(label).toBe('确定');
+    expect(findCandidateForLabel(candidates, 'Clear')).toBeNull();
+    void outsideBtn;
+  });
+
+  it('returns no confirm candidates when there is no dialog', () => {
+    const pageBtn = fakeEl({ innerText: 'Clear chat history', rect: { left: 1200, width: 160, height: 32 } });
+    stubDom({
+      '[role="dialog"],[class*="modal" i],[class*="dialog" i]': [],
+    });
+    // A global button existing on the page is irrelevant without a dialog.
+    expect(collectDialogButtonCandidatesInPage()).toEqual([]);
+    void pageBtn;
+  });
+
+  it('collects menu items only from a visible menu container', () => {
+    const item = fakeEl({ innerText: '清除未读', textContent: '清除未读', rect: { left: 120, top: 120, width: 140, height: 28 } });
+    const menu = fakeEl({
+      rect: { left: 100, top: 100, width: 180, height: 160 },
+      querySelectorAll: () => [item],
+    });
+    stubDom({
+      '[role="menu"],[class*="menu-container" i],[class*="dropdown-menu" i],[class*="context-menu" i],[class*="popover" i]': [menu],
+    });
+    const candidates = collectMenuCandidatesInPage();
+    expect(candidates.map((c) => c.text)).toContain('清除未读');
+  });
+
+  it('prefers a left-column target over a smaller same-label right-pane chip', () => {
+    const left = { text: 'Unread', left: 120, top: 120, width: 80, height: 30 };
+    const right = { text: 'Unread', left: 1500, top: 200, width: 30, height: 20 };
+    const picked = pickRightClickTarget([left, right], 1920);
+    expect(picked?.left).toBe(120);
+  });
+
+  it('falls back to the default viewport width when omitted', () => {
+    const left = { text: '未读', left: 120, top: 120, width: 80, height: 30 };
+    expect(pickRightClickTarget([left])?.text).toBe('未读');
+  });
+
+  it('dedupes a badge node seen by both scans', () => {
+    const badge = fakeEl({ textContent: '5', rect: { left: 260, width: 22, height: 18 } });
+    const doc: any = {
+      documentElement: { clientWidth: 1920 },
+      querySelectorAll: (selector: string) => {
+        if (selector.includes('badge') || selector.includes('unread') || selector.includes('count') || selector.includes('aria-label')) {
+          return [badge];
+        }
+        if (selector === 'body *') return [badge];
+        return [];
+      },
+    };
+    vi.stubGlobal('document', doc);
+    const snapshot = collectUnreadBadgesInPage();
+    expect(snapshot.badges).toEqual([5]);
+    expect(snapshot.total).toBe(5);
+  });
+
+  it('clicks nothing when no confirmation dialog is present, even with a dangerous global button', async () => {
+    // Simulates Kimi's probe: the page has a "Clear chat history" button but no
+    // dialog. The dialog-scoped collector returns []; confirmDialog must not
+    // click the global button or report confirmed.
+    let clicks = 0;
+    const fakePage: any = {
+      waitForTimeout: async () => {},
+      evaluate: async () => [],
+      mouse: { click: async () => { clicks += 1; } },
+    };
+    const driver = new PlaywrightUnreadDriver(fakePage, 1_000);
+    const confirmed = await driver.confirmDialog();
+    expect(confirmed).toBe(false);
+    expect(clicks).toBe(0);
+  }, 15_000);
 });

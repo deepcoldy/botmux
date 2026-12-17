@@ -757,7 +757,16 @@ export function parseWorkerAdmissionEnv(
         + 'expected a positive integer number of MiB',
       );
     }
-    overrides.minAvailableMemoryBytes = mib * 1024 * 1024;
+    const bytes = mib * 1024 * 1024;
+    // The MiB integer itself may be safe while its byte product is not
+    // (e.g. 8589934592 MiB === 2^53 bytes), which would silently lose precision.
+    if (!Number.isSafeInteger(bytes)) {
+      throw new Error(
+        `Invalid ${WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV}=${env[WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]}: `
+        + 'value is too large when converted to bytes',
+      );
+    }
+    overrides.minAvailableMemoryBytes = bytes;
   }
   return overrides;
 }

@@ -111,4 +111,13 @@ describe('worker admission env overrides', () => {
     expect(() => parseWorkerAdmissionEnv({ [WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]: '1.5' }))
       .toThrow(/BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB/);
   });
+
+  it('rejects a MiB value whose byte product exceeds the safe-integer range', () => {
+    // 8589934592 MiB * 1024^2 === 2^53, which is not a safe integer.
+    expect(() => parseWorkerAdmissionEnv({ [WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]: '8589934592' }))
+      .toThrow(/too large|safe integer/i);
+    // A normal large-but-safe value still converts exactly.
+    const parsed = parseWorkerAdmissionEnv({ [WORKER_MIN_AVAILABLE_MEMORY_MIB_ENV]: '1024' });
+    expect(parsed.minAvailableMemoryBytes).toBe(1024 * 1024 * 1024);
+  });
 });
