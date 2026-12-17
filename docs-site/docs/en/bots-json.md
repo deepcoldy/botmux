@@ -766,6 +766,8 @@ There are two entry points for existing sessions; the target mode is listed in a
 
 For the one-bot and agent entries, the server re-derives the scope from the latest saved configuration and compares it with the confirmed snapshot, asking for re-confirmation if the mode or linked bots changed. Running sessions cold-update after their tasks and replies settle, then resume the same native conversation. Dormant and closed sessions save the new mode; manually paused sessions stay paused. Results are shown per bot and session; one offline bot or a bot removed during the update is reported as a per-bot failure without blocking the others. Pending updates are persisted and survive daemon restarts. The change applies to future input and keeps native conversation history. New sessions use the bot's defaults.
 
+> **Upgrade migration**: the former global/multi-bot batch entry at the top of the Bot Config page (which allowed choosing a one-off mode without changing the default for new sessions), together with the `{mode}` / `{mode,botIds}` request shapes, has been removed. Old Dashboard tabs or custom callers sending those requests now receive HTTP 400. To update existing sessions in bulk, first save the target mode on each Bot (or on the Agent that manages zero injection), then use the per-Bot / Agent entry above to apply it to existing sessions. That mode also becomes the default for new sessions of those Bots; the one-off mode that applied only to existing sessions is no longer supported.
+
 What happens:
 
 - **Only the task and attachments are passed**: no botmux system prompt, per-turn reminders, identity info, role, whiteboard, memory or skill catalog. The CLI's own system prompt and the project's `AGENTS.md` are still handled by the CLI.
