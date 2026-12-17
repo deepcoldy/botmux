@@ -139,12 +139,12 @@ Content-Type: application/json
    - `schemaVersion`: `1`
    - `verdict`: `'accepted' | 'snoozed' | 'dismissed_noisy' | 'corrected'`
    - `targetId`: 来自 `action.value.targetId` / `action.value.target_id`，严格校验 `^[A-Za-z0-9._:/-]{1,128}$`
-   - `snoozeMinutes`: 仅 `verdict === 'snoozed'` 时有效，严格整数分钟 `5..10080`；逐一校验全部存在通道（任一通道非法即 fail-closed），并按交互优先于静态默认值的顺序取值：`form_value` → `action.option` → `action.value`（交互字段中 `null`/空白视作未填，静态 `action.value` 显式传入 `null`/空串仍 fail-closed）
-   - `correctionText`: 仅 `verdict === 'corrected'` 时提取自 `form_value` → `action.value` → `input_value`，剥离 C0/C1 控制字符并按 Unicode 码点硬截断至 `<= 1000`
+   - `snoozeMinutes`: 仅 `verdict === 'snoozed'` 时有效，严格整数分钟 `5..10080`；逐一校验全部存在通道（任一通道非法即 fail-closed），并按交互优先于静态默认值的顺序取值：`form_value` → `action.option`（单选）→ `action.options`（多选，恰一个选中生效，空选视作未填，多个/畸形 fail-closed）→ `action.value`（交互字段中 `null`/空白视作未填，静态 `action.value` 显式传入 `null`/空串仍 fail-closed）
+   - `correctionText`: 仅 `verdict === 'corrected'` 时提取，交互文本优先于静态默认值：`form_value` → 独立 Card 2.0 `input` 的 `input_value` → 静态 `action.value`；剥离 C0/C1 控制字符并按 Unicode 码点硬截断至 `<= 1000`（扫描整个字段，请求体已有 256 KiB 上限）
    - `idempotencyKey`: 宿主基于 `(larkAppId, openMessageId, verified operator, eventId)` 无歧义编码派生的确定性 SHA-256 十六进制串（缺少稳定 `eventId` 或已验证操作者身份时 fail-closed）
-4. 仍复用既有 `127.0.0.1` 回环、`BOTMUX_PLUGIN_CARD_ACTION_TOKEN` 与 `resolvePrivileges`；返回可渲染替换卡时只刷新同属主 provenance，不跨插件 rebind；仅声明 `microFeedback: true`（无 `actions`/`actionPrefixes`）的插件不接入旧 `action.name` 通道。
+4. 仍复用既有 `127.0.0.1` 回环、`BOTMUX_PLUGIN_CARD_ACTION_TOKEN` 与 `resolvePrivileges`；返回可渲染替换卡时与显式动作一致地走两阶段 rebind：在卡片信封上挂 `provenanceRebindToken`，飞书更新成功后才把 provenance 提交到响应插件、失败则回滚，避免慢响应与并发 takeover 交叠后可见卡属主和路由属主分离；仅声明 `microFeedback: true`（无 `actions`/`actionPrefixes`）的插件不接入旧 `action.name` 通道。
 
-发卡期策略（`botmux send --plugin-card-action`、插件斜杠命令回复卡、卡片动作替换卡）与能力快照同步识别 `microFeedback: true`，仅对启用了该能力的插件放行 4 个精确微反馈动作（含按钮、表单提交及携带 `behaviors` 回调的独立 Card 2.0 `input`/`select_static` 控件），仍严格封禁 `key`/`root_id`、未授权顶层 `value` 与未知子动作。
+发卡期策略（`botmux send --plugin-card-action`、插件斜杠命令回复卡、卡片动作替换卡）与能力快照同步识别 `microFeedback: true`，仅对启用了该能力的插件放行 4 个精确微反馈动作（含按钮、表单提交及携带 `behaviors` 回调的独立 Card 2.0 `input`/`select_static`/`multi_select_static` 控件），仍严格封禁 `key`/`root_id`、未知子动作；独立控件携带未授权顶层 `value` 时拒绝，已授权表单内控件的非 action `value` 元数据保持基线放行，但任何未授权的 `value.action` 仍由通用检查拦截。
 
 ## ACK、慢响应与幂等
 
