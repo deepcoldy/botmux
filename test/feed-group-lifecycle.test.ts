@@ -397,6 +397,20 @@ describe('feed-group tagger default name & auto-rename', () => {
     expect(readCache()).toMatchObject({ name: legacyName, configuredName: legacyName });
   });
 
+  it('显示名暂缺（探测未回填）时已有旧分组沿用缓存目标名，不退化成通用名 PUT', async () => {
+    // 升级后的极早期窗口：botName 尚未探测到、也没有 displayName。
+    // 此时不能把健康的旧 12 码点绑定改名为通用名「Botmux群会话」。
+    state.botState.botName = undefined;
+    const legacyName = `${'机'.repeat(12)}会话`;
+    seedCache({ groupId: 'ofg_legacy_noname', name: legacyName, configuredName: legacyName });
+    const calls = stubTaggerFetch();
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(renames(calls)).toHaveLength(0);
+    expect(readCache()).toMatchObject({ name: legacyName, configuredName: legacyName });
+  });
+
   it('旧版冲突退避分组保留实际名与 configuredName，不多发 rename', async () => {
     state.botState.botName = '机'.repeat(20);
     const legacyName = `${'机'.repeat(12)}会话`;
@@ -523,6 +537,19 @@ describe('feed-group tagger default name & auto-rename', () => {
     expect(state.tenantRequest.mock.calls.filter(([req]: any[]) => req.url === '/open-apis/im/v2/tags')).toHaveLength(0);
     expect(state.tenantRequest.mock.calls.some(([req]: any[]) => req.url === '/open-apis/im/v2/biz_entity_tag_relation')).toBe(true);
     expect(readCache()).toMatchObject({ chatTagId: 'tag_legacy', chatTagName: legacyName });
+  });
+
+  it('chat-tag 显示名暂缺时已有旧标签沿用缓存名，不 PATCH 成通用名', async () => {
+    state.botState.botName = undefined;
+    state.botState.config.sessionGroup = { tag: { mode: 'chat-tag' } };
+    const legacyName = `${'🤖'.repeat(12)}会话`;
+    seedCache({ chatTagId: 'tag_legacy_noname', chatTagName: legacyName });
+    state.tenantRequest.mockResolvedValue({ code: 0, data: {} });
+
+    await tagSessionGroup(APP, CHAT, OWNER);
+
+    expect(state.tenantRequest.mock.calls.filter(([req]: any[]) => req.method === 'PATCH')).toHaveLength(0);
+    expect(readCache()).toMatchObject({ chatTagId: 'tag_legacy_noname', chatTagName: legacyName });
   });
 
   it('chat-tag 模式老标签名「Botmux群会话」在下次打标时被 PATCH 成新默认名，且只改一次', async () => {

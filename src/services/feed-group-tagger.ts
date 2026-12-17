@@ -198,10 +198,25 @@ function preserveLegacyBoundDefaultName(input: {
   resolvedName: string;
 }): string {
   if (clampSessionTagName(input.configuredName ?? '')) return input.resolvedName;
-  const label = input.botDisplayName?.trim();
-  if (!label) return input.resolvedName;
-  const legacyName = legacyBotScopedTagName(label, input.locale);
   const cache = loadCache(input.larkAppId);
+  const label = input.botDisplayName?.trim();
+  if (!label) {
+    // 显示名暂缺（启动极早期探测尚未回填，或探测长期失败）时算不出新默认名。
+    // 已有绑定必须沿用缓存里的当前目标名，而不是退化成通用名「Botmux群会话」
+    // 去 PUT/PATCH 一个健康的旧自动名绑定——否则升级会先改名一次，等探测名回来
+    // 再改第二次。返回值与下方 ensureFeedGroup / tagViaChatTag 的改名判据
+    // （feed: configuredName ?? name；chat-tag: chatTagName）一致即零写入。
+    // 全新分组（缓存里还没有 id）没有可沿用的名字，仍用 resolvedName 兜底创建；
+    // 等显示名可用后的下一次打标，再走下面的正常收敛/迁移逻辑。
+    if (input.mode === 'feed-group' && cache.groupId) {
+      return cache.configuredName ?? cache.name ?? input.resolvedName;
+    }
+    if (input.mode === 'chat-tag' && cache.chatTagId) {
+      return cache.chatTagName ?? input.resolvedName;
+    }
+    return input.resolvedName;
+  }
+  const legacyName = legacyBotScopedTagName(label, input.locale);
   if (input.mode === 'feed-group' && cache.groupId
     && (cache.configuredName ?? cache.name) === legacyName) {
     // An external/previous rename may already have reached the new target. Only
