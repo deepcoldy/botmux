@@ -628,6 +628,32 @@ export function deferExecutionCapacityStart(botId: string, sessionId: string,
     return true;
   });
 }
+/** Roll back only a same-boot, synchronous spawn-call failure for which the
+ * caller can prove no ChildProcess was ever returned. This is deliberately not
+ * driven by missing PID alone: cross-boot/unbound intent stays UNKNOWN/fenced. */
+export function rollbackExecutionCapacityUnspawnedStart(args: {
+  botId: string;
+  sessionId: string;
+  token: string;
+  ownerEpoch?: string;
+  bootId: string;
+  reason: string;
+}): boolean {
+  return mutateExecutionCapacity(args.botId, (state, rows) => {
+    const record = state.records[args.sessionId];
+    if (!record?.token || record.subject?.kind === 'v3_attempt' || record.recoveryFence
+      || record.token !== args.token || !capacityEpochMatches(record, args.ownerEpoch)
+      || record.bootId !== args.bootId || !record.spawnAttempted
+      || record.workerPid !== undefined || record.workerProcStart !== undefined
+      || record.inFlight.length === 0 || record.inFlight.some(input => input.state !== 'prepared')) return false;
+    record.pending.unshift(...record.inFlight);
+    record.inFlight = [];
+    releaseForegroundSlot(record, args.reason, { phase: 'waiting_for_capacity' });
+    publish(rows, record);
+    return true;
+  });
+}
+
 export function failExecutionCapacityStart(botId: string, sessionId: string, token: string, reason: string, ownerEpoch?: string): void {
   mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
@@ -1032,7 +1058,8 @@ export function reconcileExecutionCapacityStaleSlots(args: {
       const workingConflictsCompletedTurn = completedTurn !== undefined && screenIsWorking
         && info.screenTurnId !== undefined
         && (info.screenTurnId !== completedTurn.turnId
-          || (info.screenTurnGeneration !== undefined && info.screenTurnGeneration !== completedTurn.generation));
+          || (info.screenTurnGeneration !== undefined && completedTurn.generation !== undefined
+            && info.screenTurnGeneration !== completedTurn.generation));
       const hasPostTerminalEvidence = !info.hasPostTerminalLiveWork && !workingConflictsCompletedTurn
         && (completedTurn !== undefined
           || info.screenStatus === 'idle' || info.screenStatus === 'limited');
@@ -1135,6 +1162,26 @@ export function reconcileExecutionCapacityStaleSlots(args: {
             released.push({ sessionId: record.sessionId, reason: 'execution_stale_timeout' });
             continue;
           }
+        }
+      }
+      // Seeded/adopted live executions can have no reconstructed inFlight or
+      // completed turn. They still have an execution to quarantine on silence,
+      // but no input that could ever be replayed by this opt-in release.
+      if (record.inFlight.length === 0 && record.pending.length === 0
+        && record.phase === 'executing' && record.sawWorking === true
+        && !record.lastCompletedTurn && !info.inputsPending
+        && info.hasLiveWorker && (info.screenStatus === 'working' || info.screenStatus === 'analyzing')
+        && Number.isFinite(policy.executionStaleMs) && baseActivity > 0
+        && now - baseActivity >= policy.executionStaleMs) {
+        staleObserved.push({ sessionId: record.sessionId, silentMs: now - baseActivity });
+        if (policy.staleExecutionRelease) {
+          releaseForegroundSlot(record, 'execution_stale_timeout', {
+            preserveBackground: true,
+            phase: 'reconciliation_required',
+          });
+          publish(rows, record);
+          released.push({ sessionId: record.sessionId, reason: 'execution_stale_timeout' });
+          continue;
         }
       }
     }

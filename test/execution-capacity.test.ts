@@ -48,7 +48,7 @@ import {
   queryExecutionCapacity, summarizeExecutionCapacity, admitExecutionCapacity,
   markExecutionCapacitySpawn,
   reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
-  dequeueExecutionCapacity, bindExecutionCapacityWorker,
+  dequeueExecutionCapacity, bindExecutionCapacityWorker, rollbackExecutionCapacityUnspawnedStart,
 } from '../src/services/execution-capacity.js';
 import {
   resolveExecutionConcurrencyPolicy,
@@ -1406,5 +1406,104 @@ describe('execution capacity redesign E2E', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     drainExecutionCapacityQueue();
     expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('requeues a same-boot synchronous spawn failure that never produced a child', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const ds = makeRedesignSession('spawn-eagain', 'ou_spawn_eagain', 'pty');
+    spawnWorkerMock.mockImplementationOnce(() => { throw new Error('EAGAIN: spawn failed before child creation'); });
+    expect(() => forkWorker(ds, 'must retry after EAGAIN', { resume: false, turnId: 'om_spawn_eagain' }))
+      .toThrow(/EAGAIN/);
+    expect(recordFor(ds)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(ds)?.token).toBeUndefined();
+    expect(recordFor(ds)?.pending.map(input => input.turnId)).toEqual(['om_spawn_eagain']);
+
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+    expect(recordFor(ds)?.token).toBeDefined();
+    expect(recordFor(ds)?.phase).not.toBe('reconciliation_required');
+  });
+
+  it('limits unspawned rollback to the same boot and prepared-only inputs', () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const ds = makeRedesignSession('spawn-rollback-guard', 'ou_spawn_rollback_guard', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1 });
+    const admission = admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, policy, bootId: getDaemonBootId(),
+      request: { id: 'spawn-rollback-request', kind: 'fork', turnId: 'om_spawn_rollback',
+        payload: { content: 'prepared only' }, state: 'prepared', admittedAt: Date.now() } });
+    expect(admission.kind).toBe('dispatch');
+    if (admission.kind !== 'dispatch') return;
+    markExecutionCapacitySpawn(APP, ds.session.sessionId, admission.token, 0, admission.ownerEpoch);
+    expect(rollbackExecutionCapacityUnspawnedStart({ botId: APP, sessionId: ds.session.sessionId,
+      token: admission.token, ownerEpoch: admission.ownerEpoch, bootId: 'another-boot', reason: 'cross_boot_unknown' })).toBe(false);
+    expect(recordFor(ds)?.phase).toBe('reserved');
+
+    sessionStore.mutateExecutionCapacity(APP, state => { state.records[ds.session.sessionId].inFlight[0].state = 'attempted'; });
+    expect(rollbackExecutionCapacityUnspawnedStart({ botId: APP, sessionId: ds.session.sessionId,
+      token: admission.token, ownerEpoch: admission.ownerEpoch, bootId: getDaemonBootId(), reason: 'attempted_unknown' })).toBe(false);
+    expect(recordFor(ds)?.phase).toBe('reserved');
+
+    sessionStore.mutateExecutionCapacity(APP, state => { state.records[ds.session.sessionId].inFlight[0].state = 'prepared'; });
+    expect(rollbackExecutionCapacityUnspawnedStart({ botId: APP, sessionId: ds.session.sessionId,
+      token: admission.token, ownerEpoch: admission.ownerEpoch, bootId: getDaemonBootId(), reason: 'spawn_eagain' })).toBe(true);
+    expect(recordFor(ds)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(ds)?.token).toBeUndefined();
+  });
+
+  it('does not compare generation when the completed turn has no generation identity', () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, postTerminalStaleMs: 60_000 });
+    const ds = makeRedesignSession('undefined-completed-generation', 'ou_generation_unknown', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, postTerminalStaleMs: 60_000 });
+    const admission = admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, policy, bootId: getDaemonBootId(),
+      request: { id: 'generation-unknown-request', kind: 'fork', turnId: 'om_generation_unknown',
+        payload: { content: 'same turn' }, state: 'prepared', admittedAt: Date.now() } });
+    expect(admission.kind).toBe('dispatch');
+    const old = Date.now() - 61_000;
+    sessionStore.mutateExecutionCapacity(APP, state => {
+      const record = state.records[ds.session.sessionId];
+      record.inFlight = [];
+      record.backgroundTasks = 1;
+      record.lastCompletedTurn = { turnId: 'om_generation_unknown', completedAt: old, status: 'completed' };
+      record.lastProgressAt = old;
+      record.reservedAt = old;
+    });
+    const result = reconcileExecutionCapacityStaleSlots({ botId: APP, policy, bootId: getDaemonBootId(), now: Date.now(),
+      inspect: () => ({ hasLiveWorker: true, workerGeneration: 0, screenStatus: 'working',
+        screenTurnId: 'om_generation_unknown', screenTurnGeneration: 1, hasPostTerminalLiveWork: false }) });
+    expect(result.released.some(item => item.reason === 'post_terminal_stale_timeout')).toBe(true);
+    expect(recordFor(ds)?.token).toBeUndefined();
+  });
+
+  it('applies execution-stale observation and opt-in quarantine to seeded empty-inFlight workers', () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      executionStaleMs: 60_000, staleExecutionRelease: false });
+    const ds = makeRedesignSession('seeded-stale-execution', 'ou_seeded_stale', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      executionStaleMs: 60_000, staleExecutionRelease: false });
+    const admission = admitExecutionCapacity({ botId: APP, sessionId: ds.session.sessionId, policy, bootId: getDaemonBootId(),
+      request: { id: 'seeded-stale-request', kind: 'fork', turnId: 'om_seeded_stale',
+        payload: { content: 'legacy work' }, state: 'prepared', admittedAt: Date.now() } });
+    expect(admission.kind).toBe('dispatch');
+    const old = Date.now() - 61_000;
+    sessionStore.mutateExecutionCapacity(APP, state => {
+      const record = state.records[ds.session.sessionId];
+      record.inFlight = [];
+      record.lastCompletedTurn = undefined;
+      record.phase = 'executing';
+      record.sawWorking = true;
+      record.lastProgressAt = old;
+      record.reservedAt = old;
+    });
+    const inspect = () => ({ hasLiveWorker: true, workerGeneration: 0, screenStatus: 'working',
+      screenTurnId: 'om_seeded_stale', screenTurnGeneration: 0, hasPostTerminalLiveWork: false });
+    const observed = reconcileExecutionCapacityStaleSlots({ botId: APP, policy, bootId: getDaemonBootId(), now: Date.now(), inspect });
+    expect(observed.staleObserved).toHaveLength(1);
+    expect(recordFor(ds)?.token).toBeDefined();
+
+    const quarantined = reconcileExecutionCapacityStaleSlots({ botId: APP,
+      policy: { ...policy, staleExecutionRelease: true }, bootId: getDaemonBootId(), now: Date.now(), inspect });
+    expect(quarantined.released.some(item => item.reason === 'execution_stale_timeout')).toBe(true);
+    expect(recordFor(ds)?.token).toBeUndefined();
+    expect(recordFor(ds)?.phase).toBe('reconciliation_required');
   });
 });

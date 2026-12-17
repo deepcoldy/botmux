@@ -22,6 +22,7 @@ import {
   markExecutionCapacitySpawn, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput,
   settleExecutionCapacityTurnWithOutcome, observeExecutionCapacityFinalDelivery,
   rollbackExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
+  rollbackExecutionCapacityUnspawnedStart,
   observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
@@ -30208,7 +30209,8 @@ function forkWorkerPrepared(
   }
   if (opts.executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     opts.executionCapacityReceipt.token, ds.workerGeneration ?? ds.session.workerGeneration ?? 0, opts.executionCapacityReceipt.ownerEpoch);
-  worker = (workerSpawnerImpl ?? spawnWorker)({
+  try {
+    worker = (workerSpawnerImpl ?? spawnWorker)({
     distDir: join(__dirname, '..'),
     cwd,
     execArgv: workerForkExecArgv(),
@@ -30229,6 +30231,19 @@ function forkWorkerPrepared(
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
+  } catch (error) {
+    if (opts.executionCapacityReceipt) {
+      rollbackExecutionCapacityUnspawnedStart({
+        botId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        token: opts.executionCapacityReceipt.token,
+        ownerEpoch: opts.executionCapacityReceipt.ownerEpoch,
+        bootId: DAEMON_BOOT_ID,
+        reason: `worker_spawn_failed: ${String(error)}`,
+      });
+    }
+    throw error;
+  }
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   spawnedWorker = worker;
   if (opts.executionCapacityReceipt) bindExecutionCapacityWorker(ds.larkAppId, ds.session.sessionId,
@@ -46959,7 +46974,9 @@ function forkAdoptWorkerUnmetered(
   // hidden `__worker` subcommand over the same IPC channel (see self-spawn.ts).
   if (executionCapacityReceipt) markExecutionCapacitySpawn(ds.larkAppId, ds.session.sessionId,
     executionCapacityReceipt.token, workerGeneration, executionCapacityReceipt.ownerEpoch);
-  const worker = spawnWorker({
+  let worker: ChildProcess;
+  try {
+    worker = spawnWorker({
     distDir: join(__dirname, '..'),
     cwd: adoptCwd,
     execArgv: workerForkExecArgv(),
@@ -46975,6 +46992,19 @@ function forkAdoptWorkerUnmetered(
       ...((botCfg.larkTransport?.mode === 'hosted' || botCfg.clientAssertion) ? { BOTMUX_LARK_APP_SECRET: undefined } : {}),
     } as NodeJS.ProcessEnv,
   });
+  } catch (error) {
+    if (executionCapacityReceipt) {
+      rollbackExecutionCapacityUnspawnedStart({
+        botId: ds.larkAppId,
+        sessionId: ds.session.sessionId,
+        token: executionCapacityReceipt.token,
+        ownerEpoch: executionCapacityReceipt.ownerEpoch,
+        bootId: DAEMON_BOOT_ID,
+        reason: `adopt_spawn_failed: ${String(error)}`,
+      });
+    }
+    throw error;
+  }
   serveProtectedMcpSecrets(worker, protectedMcpProvisioning.secrets);
   const startupState: WorkerStartupState = {
     ready: false, failureNotified: false,

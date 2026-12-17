@@ -166,35 +166,6 @@ export function ExecutionConcurrencyEditor(props: {
   const limitText = (value: number) => Number.isFinite(value) ? String(value) : tr('executionConcurrency.unlimited');
   const inheritedOr = (fallback: string) => props.scope === 'bot' ? tr('executionConcurrency.inherit') : fallback;
 
-  const limitField = (key: 'postTerminalStaleMs' | 'idleUnsettledStaleMs' | 'reservedStaleMs'
-    | 'usageLimitReleaseMs' | 'reconciliationStaleMs' | 'executionStaleMs'
-    | 'maxColdStartsPerDrain' | 'warmContinuationWindowMs', fallback: string) => (
-    <div className="settings-field-row" key={key}>
-      <FieldTitle>{tr(`executionConcurrency.${key}`)}</FieldTitle>
-      <input type="text" inputMode="numeric" data-input={`executionConcurrency.${key}`}
-        placeholder={inheritedOr(fallback)} value={draft[key]} disabled={props.disabled}
-        onChange={event => set({ [key]: event.currentTarget.value })} />
-    </div>
-  );
-  const numberField = (key: 'postTerminalIdleGraceMs' | 'coldStartSpacingMs', fallback: string) => (
-    <div className="settings-field-row" key={key}>
-      <FieldTitle>{tr(`executionConcurrency.${key}`)}</FieldTitle>
-      <input type="number" min={1} step={1} data-input={`executionConcurrency.${key}`}
-        placeholder={inheritedOr(fallback)} value={draft[key]} disabled={props.disabled}
-        onChange={event => set({ [key]: event.currentTarget.value })} />
-    </div>
-  );
-  const booleanField = (key: 'releaseOnDeliveredFinal' | 'staleExecutionRelease', defaultValue: boolean, help?: string) => {
-    const options = booleanOptions(defaultValue);
-    return (
-      <div className="settings-field-row" key={key}>
-        <FieldTitle help={help}>{tr(`executionConcurrency.${key}`)}</FieldTitle>
-        <DropdownMenu className="settings-field-menu" ariaLabel={tr(`executionConcurrency.${key}`)}
-          disabled={props.disabled} value={draft[key]} label={dropdownLabel(options, draft[key])}
-          options={options} onChange={value => set({ [key]: value })} />
-      </div>
-    );
-  };
 
   return (
     <div className="execution-concurrency-editor" data-execution-concurrency-scope={props.scope}>
@@ -258,18 +229,80 @@ export function ExecutionConcurrencyEditor(props: {
           disabled={props.disabled} value={draft.queueStrategy} label={dropdownLabel(queueOptions, draft.queueStrategy)}
           options={queueOptions} onChange={value => set({ queueStrategy: value })} />
       </div>
-      {limitField('warmContinuationWindowMs', '1200000')}
-      {booleanField('releaseOnDeliveredFinal', true, tr('executionConcurrency.releaseOnDeliveredFinalHelp'))}
-      {booleanField('staleExecutionRelease', false, tr('executionConcurrency.staleExecutionReleaseHelp'))}
-      {limitField('maxColdStartsPerDrain', tr('executionConcurrency.unlimited'))}
-      {numberField('coldStartSpacingMs', '1000')}
-      {numberField('postTerminalIdleGraceMs', '5000')}
-      {limitField('postTerminalStaleMs', '600000')}
-      {limitField('idleUnsettledStaleMs', '120000')}
-      {limitField('reservedStaleMs', '180000')}
-      {limitField('usageLimitReleaseMs', '120000')}
-      {limitField('reconciliationStaleMs', '300000')}
-      {limitField('executionStaleMs', '1800000')}
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.warmContinuationWindowMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.warmContinuationWindowMs"
+          placeholder={inheritedOr('1200000')} value={draft.warmContinuationWindowMs} disabled={props.disabled}
+          onChange={event => set({ warmContinuationWindowMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('executionConcurrency.releaseOnDeliveredFinalHelp')}>{tr('executionConcurrency.releaseOnDeliveredFinal')}</FieldTitle>
+        <DropdownMenu className="settings-field-menu" ariaLabel={tr('executionConcurrency.releaseOnDeliveredFinal')}
+          disabled={props.disabled} value={draft.releaseOnDeliveredFinal}
+          label={dropdownLabel(booleanOptions(true), draft.releaseOnDeliveredFinal)} options={booleanOptions(true)}
+          onChange={value => set({ releaseOnDeliveredFinal: value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('executionConcurrency.staleExecutionReleaseHelp')}>{tr('executionConcurrency.staleExecutionRelease')}</FieldTitle>
+        <DropdownMenu className="settings-field-menu" ariaLabel={tr('executionConcurrency.staleExecutionRelease')}
+          disabled={props.disabled} value={draft.staleExecutionRelease}
+          label={dropdownLabel(booleanOptions(false), draft.staleExecutionRelease)} options={booleanOptions(false)}
+          onChange={value => set({ staleExecutionRelease: value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.maxColdStartsPerDrain')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.maxColdStartsPerDrain"
+          placeholder={inheritedOr(tr('executionConcurrency.unlimited'))} value={draft.maxColdStartsPerDrain} disabled={props.disabled}
+          onChange={event => set({ maxColdStartsPerDrain: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.coldStartSpacingMs')}</FieldTitle>
+        <input type="number" min={1} step={1} data-input="executionConcurrency.coldStartSpacingMs"
+          placeholder={inheritedOr('1000')} value={draft.coldStartSpacingMs} disabled={props.disabled}
+          onChange={event => set({ coldStartSpacingMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.postTerminalIdleGraceMs')}</FieldTitle>
+        <input type="number" min={1} step={1} data-input="executionConcurrency.postTerminalIdleGraceMs"
+          placeholder={inheritedOr('5000')} value={draft.postTerminalIdleGraceMs} disabled={props.disabled}
+          onChange={event => set({ postTerminalIdleGraceMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.postTerminalStaleMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.postTerminalStaleMs"
+          placeholder={inheritedOr('600000')} value={draft.postTerminalStaleMs} disabled={props.disabled}
+          onChange={event => set({ postTerminalStaleMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.idleUnsettledStaleMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.idleUnsettledStaleMs"
+          placeholder={inheritedOr('120000')} value={draft.idleUnsettledStaleMs} disabled={props.disabled}
+          onChange={event => set({ idleUnsettledStaleMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.reservedStaleMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.reservedStaleMs"
+          placeholder={inheritedOr('180000')} value={draft.reservedStaleMs} disabled={props.disabled}
+          onChange={event => set({ reservedStaleMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.usageLimitReleaseMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.usageLimitReleaseMs"
+          placeholder={inheritedOr('120000')} value={draft.usageLimitReleaseMs} disabled={props.disabled}
+          onChange={event => set({ usageLimitReleaseMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.reconciliationStaleMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.reconciliationStaleMs"
+          placeholder={inheritedOr('300000')} value={draft.reconciliationStaleMs} disabled={props.disabled}
+          onChange={event => set({ reconciliationStaleMs: event.currentTarget.value })} />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle>{tr('executionConcurrency.executionStaleMs')}</FieldTitle>
+        <input type="text" inputMode="numeric" data-input="executionConcurrency.executionStaleMs"
+          placeholder={inheritedOr('1800000')} value={draft.executionStaleMs} disabled={props.disabled}
+          onChange={event => set({ executionStaleMs: event.currentTarget.value })} />
+      </div>
       {!previewError ? <small data-execution-concurrency-effective>{effective.enabled
         ? tr('executionConcurrency.effectiveOn', { perCreator: limitText(effective.defaultPerInitiator),
           total: limitText(effective.totalPerBot), queued: effective.maxQueuedSessions })
