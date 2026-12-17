@@ -315,6 +315,7 @@ import { getDashboardAdminOpenIds, effectiveBotDisplayName } from '../bot-regist
 import {
   attestCurrentExecutionLoopbackPeer,
   attestPreDispatchGitPeer,
+  attestSessionProcessLoopbackPeer,
   currentTurnPeerAttestationStable,
   resolveDaemonCurrentActor,
   resolveLoopbackPeerProcesses,
@@ -2642,11 +2643,30 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
   const requestedAs = record?.as as string | undefined;
   const strictExport = () => tool !== 'lark-cli' && strictBytecloudExportRefused(sessionId);
   if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
-  // A call that cannot be tied to a live turn runs as the session's principal.
-  const sessionFallback = async (reason: string, detail?: string, notFound = false) => {
+  // A call that cannot be tied to a live turn runs as the session's principal,
+  // but only after its independent session-process or registered-job proof.
+  const sessionFallback = async (reason: string, detail?: string, options: {
+    notFound?: boolean; attestedSpeaker?: string | undefined;
+  } = {}) => {
+    const sessionProcess = () => peer.ok && peer.current?.() !== false
+      ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
+    // An earlier live-turn proof does not exempt a later fallback. Every such
+    // response must still belong to the current session process, before and
+    // after any provider/contact wait.
+    if (!sessionProcess()) {
+      logIdentityRouteRefusal(sessionId, tool, reason, detail);
+      return jsonRes(res, 403, blocked(reason));
+    }
     const fallback = await resolveSessionPrincipalIdentity({
-      sessionDataDir: config.session.dataDir, sessionId, tool, ...(requestedAs !== undefined ? { as: requestedAs } : {}),
+      sessionDataDir: config.session.dataDir, sessionId, tool,
+      ...(options.attestedSpeaker !== undefined ? { as: options.attestedSpeaker } : {}),
     });
+    // Provider/contact waits must not turn a revoked or replaced session root
+    // into a late credential response.
+    if (fallback && !sessionProcess()) {
+      logIdentityRouteRefusal(sessionId, tool, reason, 'session process changed during fallback');
+      return jsonRes(res, 403, blocked(reason));
+    }
     if (fallback) {
       logger.info(`[trigger-user-auth] ${tool} identity for ${sessionId.slice(0, 8)} from ${fallback.identityTurnId} (${reason}${detail ? `: ${detail}` : ''})`);
       return jsonRes(res, 200, {
@@ -2655,7 +2675,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       });
     }
     logIdentityRouteRefusal(sessionId, tool, reason, detail);
-    return notFound
+    return options.notFound
       ? jsonRes(res, 404, { schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'blocked', error: 'identity_material_unavailable' })
       : jsonRes(res, 403, blocked(reason));
   };
@@ -2669,18 +2689,19 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       : peerResolveDetail && peerResolveDetail !== peer.reason
         ? `${peer.reason}: ${peerResolveDetail}`
         : peer.reason;
-    return sessionFallback('peer_unresolved', detail);
+    logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
+    return jsonRes(res, 403, blocked('peer_unresolved'));
   }
   let proofRefusal: string | undefined;
   const document = resolveDaemonCurrentExecution({
     sessionId, peer: peer.peer, findSession: findActiveBySessionId,
     onRefusal: reason => { proofRefusal = reason; },
   });
-  // A detached background job runs for the person who registered it: nobody else can be named.
-  if (!document && requestedAs !== undefined) return sessionFallback('as_unavailable');
+  // Without a live-turn speaker proof, `as` cannot select another principal.
+  if (!document && requestedAs !== undefined) return jsonRes(res, 403, blocked('as_unavailable'));
   if (document) {
     const ds = findActiveBySessionId(sessionId);
-    if (!ds) return sessionFallback('lineage_unproven', 'no active session');
+    if (!ds) return jsonRes(res, 403, blocked('lineage_unproven'));
     if (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true || document.turnId.startsWith('trg_runas_internal_')) {
       const executor = { appId: ds.larkAppId, sessionId, turnId: document.turnId, workerGeneration: document.workerGeneration };
       const authority = resolveRegisteredInternalTaskAuthority(executor);
@@ -2735,8 +2756,9 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
         ? { openId: initialOrigin.callerOpenId, turnId: identityTurnId } : undefined;
     const choice = chooseTurnSpeaker(principal, governed, requestedAs);
     // No speakers here (capability off, unattended or delegated turn): nobody can be named; otherwise the name is not among them.
-    if (!choice.ok) return sessionFallback(governed ? 'as_not_speaker' : 'as_unavailable');
+    if (!choice.ok) return jsonRes(res, 403, blocked(governed ? 'as_not_speaker' : 'as_unavailable'));
     const speakerTurnId = choice.speaker?.turnId ?? identityTurnId;
+    const attestedSpeaker = requestedAs !== undefined ? choice.speaker?.openId : undefined;
     // A workflow handoff's delegation is re-checked on every use: once its
     // attempt ended or it was withdrawn, this turn's tool refuses from now on
     // (even if the stop never reached this daemon).
@@ -2843,7 +2865,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       }
       if (!executionStillCurrent() || renewals.includes('superseded')) {
         if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
-        return sessionFallback('lineage_unproven', 'turn ended during renewal');
+        return sessionFallback('lineage_unproven', 'turn ended during renewal', { attestedSpeaker });
       }
       if (renewals.includes('denied')) return jsonRes(res, 403, blocked('bytecloud_grant_denied'));
       // The registry can drop a bot on reload paths; mirror the guarded read at
@@ -2878,7 +2900,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       });
       if (renewed === 'superseded' || (renewed !== 'untracked' && !executionStillCurrent())) {
         if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
-        return sessionFallback('lineage_unproven', 'turn ended during renewal');
+        return sessionFallback('lineage_unproven', 'turn ended during renewal', { attestedSpeaker });
       }
       if (renewed === 'unavailable') return jsonRes(res, 503, blocked('lark_grant_unavailable'));
       if (renewed === 'denied') return jsonRes(res, 403, blocked('lark_grant_denied'));
@@ -2895,7 +2917,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
     if (!executionStillCurrent()) {
       if (botActorOwnerRequired) clearConfiguredBotOwnerTurnIdentity(sessionId, identityTurnId);
-      return sessionFallback(botActorOwnerRequired ? 'lineage_unproven' : 'broker_export_disabled', 'turn ended');
+      return sessionFallback(botActorOwnerRequired ? 'lineage_unproven' : 'broker_export_disabled', 'turn ended', { attestedSpeaker });
     }
     if (env) {
       return jsonRes(res, 200, {
@@ -2918,7 +2940,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     // Lineage is proven, but no identity material exists for this turn (never
     // prepared, collected at a terminal boundary, daemon restart). Distinct
     // from a proof failure so the wrapper denies without confusing the two.
-    return sessionFallback('identity_material_unavailable', `turn ${speakerTurnId}`, true);
+    return sessionFallback('identity_material_unavailable', `turn ${speakerTurnId}`, { notFound: true, attestedSpeaker });
   }
   const detached = await resolveDetachedScheduledExecutionIdentity({
     sessionDataDir: config.session.dataDir, sessionId, tool, peer: peer.peer,
@@ -3028,14 +3050,22 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
       ...(expectedScheduledTurnId ? { expectedScheduledTurnId } : {}),
     });
   if (result.ok) return jsonRes(res, 200, result.document);
-  const principal = await resolveSessionPrincipalActor(config.session.dataDir, sessionId);
-  if ('email' in principal) {
+  // Exact scheduled-control queries cannot be answered by a different session
+  // principal. Other actor fallbacks still require a live session-process proof.
+  const sessionProcess = !expectedScheduledTurnId && peer.ok && peer.current?.() !== false
+    ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
+  const principal = sessionProcess
+    ? await resolveSessionPrincipalActor(config.session.dataDir, sessionId)
+    : { error: 'session process unverified' };
+  if ('email' in principal && peer.ok && peer.current?.() !== false
+    && attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) === sessionProcess) {
     return jsonRes(res, 200, {
       schema: CURRENT_ACTOR_SCHEMA, status: 'verified', actor: { email: principal.email },
       chatId: principal.chatId, turnId: principal.turnId,
     });
   }
-  logger.warn(`[current-actor] refused for ${sessionId.slice(0, 8)}: ${result.error}; ${principal.error}`);
+  const principalError = 'error' in principal ? principal.error : 'session process changed during fallback';
+  logger.warn(`[current-actor] refused for ${sessionId.slice(0, 8)}: ${result.error}; ${principalError}`);
   return jsonRes(res, 403, {
     schema: 'botmux.current-actor.v2',
     status: 'blocked',
@@ -7062,13 +7092,29 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (ds && identityDecisionConflict(ds, bot)) {
     return jsonRes(res, 409, { ok: false, error: 'identity_decision_conflict' });
   }
-  // A call that cannot be tied to a live turn runs as the session's principal.
+  // A call that cannot be tied to a live turn runs as the session's principal,
+  // but never from an unresolved peer or an unrelated process. The bound-session
+  // access key remains necessary on every platform; on Darwin's key-only model it
+  // is the capability, while a required kernel proof must reach the session root.
   const sessionPrincipalLarkUser = async (): Promise<[number, Record<string, unknown>] | null> => {
+    if (body.as !== undefined) return null;
+    const sessionProcess = () => peer?.ok
+      ? attestSessionProcessLoopbackPeer({ sessionId: params.sessionId, peer: peer.peer, findSession }) : null;
+    const fallbackStillAllowed = () => {
+      // A registered detached executor may use its own still-valid authority.
+      // Once revoked, only a fresh current session-process proof can switch the
+      // call to the ordinary session principal. An earlier live-turn proof is
+      // never an exemption from this re-check.
+      const detachedValid = !!(detachedForUser && backgroundInput
+        && backgroundContextStillValid(backgroundInput, detachedForUser));
+      return detachedValid || !requirePeerProof || !!sessionProcess();
+    };
+    if (!fallbackStillAllowed()) return null;
     const resolved = await resolveSessionPrincipalLarkUser({
-      sessionDataDir: config.session.dataDir, sessionId: params.sessionId, ...(typeof body.as === 'string' ? { as: body.as } : {}),
+      sessionDataDir: config.session.dataDir, sessionId: params.sessionId,
       botAppToken: openId => resolveUserToken(bot.larkAppId, bot.larkAppSecret, normalizeBrand(bot.brand), openId, undefined, bot.openApiBaseUrl),
     });
-    if (!resolved) return null;
+    if (!resolved || !fallbackStillAllowed()) return null;
     if (resolved.ok) {
       return [200, { ok: true, appId: resolved.appId, mode: 'user', credentialType: 'user_access_token', credential: resolved.credential,
         ...(resolved.issuer ? { issuer: resolved.issuer } : {}) }];
@@ -7159,8 +7205,6 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   });
   const choice = chooseTurnSpeaker(turnCaller ? { openId: turnCaller, turnId: identityTurnId ?? turnId } : undefined, governedForAs, body.as);
   if (!choice.ok) {
-    const fallback = await sessionPrincipalLarkUser();
-    if (fallback) return jsonRes(res, ...fallback);
     return jsonRes(res, 403, { ok: false, error: governedForAs
       ? 'BOTMUX_AS names nobody who spoke in this turn; run the command without it to act as the person who started the turn'
       : 'BOTMUX_AS cannot name anyone in this turn (this bot does not allow running a command for another speaker, or the turn is unattended or delegated); run the command without BOTMUX_AS' });
@@ -7230,7 +7274,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     : cached?.type === 'user' && ['sender', 'message_api', 'contact_api'].includes(cached.source)
       ? cached : await resolveVerifiedUserIdentity(bot.larkAppId, sender);
   if (!user || user.type !== 'user' || user.openId !== sender) {
-    const fallback = delegated ? null : await sessionPrincipalLarkUser();
+    const fallback = delegated || body.as !== undefined ? null : await sessionPrincipalLarkUser();
     return fallback ? jsonRes(res, ...fallback) : jsonRes(res, 403, { ok: false, error: 'The current requesting user could not be verified' });
   }
   // runAs was admitted at trigger time, possibly long before this call. Bound

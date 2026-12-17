@@ -2,7 +2,8 @@
  * The person a session's tools run as when a call cannot be tied to a live
  * turn: a background job, a detached script, a notification turn nobody sent,
  * a scheduled run without a registered executor. It is the latest person a
- * turn of this session ran as, else the bot owner; `BOTMUX_AS` names anyone.
+ * turn of this session ran as, else the bot owner. Every use re-checks the
+ * person's live operate admission. `BOTMUX_AS` still requires a live-turn speaker proof.
  *
  * Credentials are published under the pseudo turn `session:<open_id>` in the
  * proven store, the same way a registered background job publishes its own.
@@ -12,6 +13,7 @@ import { getBot, getOwnerOpenId, type BotConfig } from '../bot-registry.js';
 import { normalizeActorEmail } from '../cli/current-actor.js';
 import { localeForBot } from '../i18n/index.js';
 import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
+import { canOperate } from '../im/lark/event-dispatcher.js';
 import * as sessionStore from '../services/session-store.js';
 import { credentialSourceOf, type IdentityRouteTool } from '../services/trigger-user-auth.js';
 import type { Session } from '../types.js';
@@ -26,20 +28,31 @@ import { resolveBoundLarkUserCredential, type BoundLarkUserCredential, type Reso
 import { askPlatformToAuthorize } from './platform-authorization-request.js';
 import { activePlatformCredentialBindingKey, platformEmailFor } from './platform-credential-source.js';
 import { publishTurnCliIdentity } from './turn-cli-identity.js';
+import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import type { DaemonSession } from './types.js';
 import { findActiveBySessionId, identityStorageModelForDaemonSession } from './worker-pool.js';
 
+export { noteSessionPrincipal } from './session-principal-write.js';
+
 export const sessionPrincipalTurnId = (openId: string): string => `session:${openId}`;
 
-export function sessionPrincipalOpenId(session: Pick<Session, 'identityPrincipalOpenId'>, larkAppId: string): string | undefined {
+function configuredSessionPrincipalOpenId(
+  session: Pick<Session, 'identityPrincipalOpenId'>, larkAppId: string,
+): string | undefined {
   return session.identityPrincipalOpenId ?? getOwnerOpenId(larkAppId);
 }
 
-/** Records the person a turn of this session runs as. */
-export function noteSessionPrincipal(ds: DaemonSession, openId: string | undefined): void {
-  if (!openId?.startsWith('ou_') || ds.session.identityPrincipalOpenId === openId) return;
-  ds.session.identityPrincipalOpenId = openId;
-  sessionStore.updateSession(ds.session);
+function sessionPrincipalAdmission(larkAppId: string, chatId: string | undefined, openId: string): boolean {
+  try { return canOperate(larkAppId, chatId, openId); }
+  catch { return false; }
+}
+
+/** The latest session principal only while that person still passes the bot's live operate gate. */
+export function sessionPrincipalOpenId(
+  session: Pick<Session, 'identityPrincipalOpenId' | 'chatId'>, larkAppId: string, chatId = session.chatId,
+): string | undefined {
+  const openId = configuredSessionPrincipalOpenId(session, larkAppId);
+  return openId && sessionPrincipalAdmission(larkAppId, chatId, openId) ? openId : undefined;
 }
 
 interface SessionPrincipalContext {
@@ -56,15 +69,27 @@ function sessionPrincipalContext(sessionDataDir: string, sessionId: string, as?:
   let botConfig: BotConfig;
   try { botConfig = getBot(larkAppId).config; } catch { return null; }
   if (!botConfig.triggerUserAuth?.enabled) return null;
-  // A person named with BOTMUX_AS gets credentials only from the platform, which checks that person's own authorization.
+  // A named person needs both a platform credential source and a current live-turn
+  // speaker proof. A session-principal fallback can never mint an arbitrary `as`.
   if (as !== undefined) {
     const source = tool ? credentialSourceOf(botConfig.triggerUserAuth, capabilityOfTool(tool)) : 'local';
-    if (source === 'local' || (source === 'auto' && !activePlatformCredentialBindingKey())) return null;
+    if (!ds || !tool || source === 'local' || (source === 'auto' && !activePlatformCredentialBindingKey())
+      || !chooseTurnSpeaker(undefined, governedSpeakers({
+        policy: botConfig.triggerUserAuth, tool, sessionDataDir, sessionId, origin: ds.managedTurnOrigin,
+      }), as).ok) return null;
   }
   if ((ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) : readIdentityLayout(sessionDataDir, sessionId)) !== 'proven') return null;
-  const openId = as ?? sessionPrincipalOpenId(session, larkAppId);
-  if (!openId?.startsWith('ou_')) return null;
+  const chatId = ds?.chatId ?? session.chatId;
+  const openId = as ?? configuredSessionPrincipalOpenId(session, larkAppId);
+  if (!openId?.startsWith('ou_') || !sessionPrincipalAdmission(larkAppId, chatId, openId)) return null;
   return { ds, session, larkAppId, botConfig, openId, turnId: sessionPrincipalTurnId(openId) };
+}
+
+function sessionPrincipalContextStillCurrent(input: {
+  sessionDataDir: string; sessionId: string; tool?: IdentityRouteTool; as?: string;
+}, ctx: SessionPrincipalContext): boolean {
+  const current = sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, input.tool);
+  return current?.openId === ctx.openId && current.ds === ctx.ds;
 }
 
 function strictBytecloud(sessionDataDir: string, sessionId: string, larkAppId: string): boolean {
@@ -115,7 +140,7 @@ export async function resolveSessionPrincipalIdentity(input: {
     recallProvenIdentityContent(input.sessionDataDir, input.sessionId, ctx.turnId, referenceTool), ctx.openId)) {
     await publishSessionPrincipal(input.sessionDataDir, input.sessionId, ctx);
   }
-  if (strict()) return null;
+  if (strict() || !sessionPrincipalContextStillCurrent(input, ctx)) return null;
   const env = current();
   return env ? { larkAppId: ctx.larkAppId, identityTurnId: ctx.turnId, env } : null;
 }
@@ -137,20 +162,22 @@ export async function resolveSessionPrincipalActor(sessionDataDir: string, sessi
     if (identity?.openId === ctx.openId) email = identity.email;
   }
   if (!email) return { error: `principal ${ctx.openId} has no email from the platform or the contact directory` };
+  if (!sessionPrincipalContextStillCurrent({ sessionDataDir, sessionId }, ctx)) return { error: 'session principal admission changed' };
   try { return { email: normalizeActorEmail(email), chatId, turnId: ctx.turnId }; }
   catch { return { error: `principal ${ctx.openId} has an unusable email` }; }
 }
 
 /** The session principal's Lark user token for a session bound to the lark tool; null when this session has no principal. */
 export async function resolveSessionPrincipalLarkUser(input: {
-  sessionDataDir: string; sessionId: string; as?: string; botAppToken: ResolveBoundLarkUserCredentialInput['botAppToken'];
+  sessionDataDir: string; sessionId: string; botAppToken: ResolveBoundLarkUserCredentialInput['botAppToken'];
 }): Promise<BoundLarkUserCredential | null> {
-  const ctx = sessionPrincipalContext(input.sessionDataDir, input.sessionId, input.as, 'lark-cli');
+  const ctx = sessionPrincipalContext(input.sessionDataDir, input.sessionId, undefined, 'lark-cli');
   if (!ctx) return null;
   const resolved = await resolveBoundLarkUserCredential({
     bot: ctx.botConfig, openId: ctx.openId, sessionId: input.sessionId, turnId: ctx.turnId, delegated: false,
     botAppToken: input.botAppToken,
   });
+  if (!sessionPrincipalContextStillCurrent(input, ctx)) return null;
   if (!resolved.ok && resolved.reason === 'platform' && definitelyNotAuthorized(resolved.error)) {
     await askPlatformToAuthorize({ botConfig: ctx.botConfig, openId: ctx.openId, sessionId: input.sessionId, turnId: ctx.turnId });
   }

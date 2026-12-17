@@ -49,7 +49,7 @@ async function startProvenPlatformTurn() {
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
   const attestation = await import('../src/core/current-actor-attestation.js');
   vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-    ok: true, peer: { pid: process.pid, procStart: '1' },
+    ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
   });
   const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
     ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -245,7 +245,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const proven = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
@@ -311,10 +311,9 @@ describe('POST /api/current-execution', () => {
       expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
       expect(allow).not.toHaveBeenCalled();
-      // A named person runs under their own session identity, never this turn's credential.
-      const named = await (await fetchIdentity({ as: 'ou_else' })).json();
-      expect(named.identityTurnId).toBe('session:ou_else');
-      expect(JSON.stringify(named)).not.toMatch(/current\.code\.token|signature/);
+      const named = await fetchIdentity({ as: 'ou_else' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toMatch(/current\.code\.token|signature/);
       allow.mockReturnValue(false);
       expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
       expect(allow).not.toHaveBeenCalled();
@@ -487,7 +486,7 @@ describe('POST /api/current-execution', () => {
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 
-  it('uses the promoted owner for platform renewal', async () => {
+  it('uses the promoted owner for platform renewal without enabling explicit speaker switching', async () => {
     const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
     promoteBotOwner(ds, botConfig);
     const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
@@ -505,8 +504,8 @@ describe('POST /api/current-execution', () => {
       await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
         senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
       const named = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
-      expect(named.status).toBe(200);
-      expect(await named.json()).toMatchObject({ identityTurnId: 'session:ou_boundowner' });
+      expect(named.status).toBe(403);
+      expect(JSON.stringify(await named.json())).not.toContain(cloudJwt);
       const response = await requestExecutionIdentity(ds, { region: 'cn' });
       expect(response.status).toBe(200);
       expect(JSON.stringify(await response.json())).toContain(cloudJwt);
@@ -647,7 +646,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     let twoRegionalCallersReady!: () => void;
     const twoRegionalCallers = new Promise<void>(resolve => { twoRegionalCallersReady = resolve; });
@@ -807,7 +806,7 @@ describe('POST /api/current-execution', () => {
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
     const attestation = await import('../src/core/current-actor-attestation.js');
     vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
-      ok: true, peer: { pid: process.pid, procStart: '1' },
+      ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
     });
     const attest = vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
       ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,

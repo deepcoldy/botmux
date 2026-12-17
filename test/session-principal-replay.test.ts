@@ -67,9 +67,13 @@ beforeEach(async () => {
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? ds : undefined);
   vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
-  vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: botConfig }) as any);
+  vi.spyOn(registry, 'getBot').mockImplementation(() => ({
+    config: botConfig, resolvedAllowedUsers: [ALICE, BOB, OWNER], resolvedBlockedUsers: [],
+  }) as any);
   vi.spyOn(registry, 'getOwnerOpenId').mockReturnValue(undefined);
-  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({ ok: true, peer: { pid: process.pid, procStart: '1' } });
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+    ok: true, peer: { pid: process.pid, procStart: readAttestedProcessStartIdentity(process.pid) },
+  });
   grants = [];
   platformGrants = req => ({ ok: true, value: {
     tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
@@ -118,12 +122,6 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
       ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'bgnotify-turn', callerOpenId: undefined };
       callerOutsideLiveTurn();
     }],
-    // lineage-01/02/07: a nohup or re-parented script is no descendant of the turn.
-    ['a detached script is outside the turn lineage (lineage)', callerOutsideLiveTurn],
-    // lineage-09: under load the peer process could not be resolved at all.
-    ['the peer process could not be resolved (lineage-09)', () => {
-      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
-    }],
     // bgnotify-09, platformturn-05: the turn ended while a background loop kept polling.
     ['the turn already ended (bgnotify-09)', () => { ds.managedTurnOrigin = undefined; }],
   ])('runs as the session principal when %s', async (_label, arrange) => {
@@ -139,6 +137,24 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
     // A second call reuses the published identity.
     expect((await bytedcliIdentity()).status).toBe(200);
     expect(bytedcliGrants()).toHaveLength(1);
+  });
+
+  it.each([
+    ['the caller is outside the session process tree', () => {
+      callerOutsideLiveTurn();
+      vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockReturnValue(null);
+    }, 'lineage_unproven'],
+    ['the peer process could not be resolved', () => {
+      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    }, 'peer_unresolved'],
+  ])('refuses without any grant when %s', async (_label, arrange, reason) => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    arrange();
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ status: 'blocked', reason });
+    expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
+    expect(grants).toEqual([]);
   });
 
   it.each([
@@ -175,13 +191,14 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
     expect(response.body.env).toContain(cloudJwt('on_alice'));
   });
 
-  it('runs as a named person who did not speak in this turn (identity-10, BOTMUX_AS)', async () => {
+  it('refuses a named person without live-turn speaker proof, with zero grant', async () => {
     ds.session.identityPrincipalOpenId = ALICE;
     callerOutsideLiveTurn();
     const response = await bytedcliIdentity({ as: BOB });
-    expect(response.status).toBe(200);
-    expect(response.body).toMatchObject({ identityTurnId: `session:${BOB}` });
-    expect(response.body.env).toContain(cloudJwt('on_bobby'));
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ status: 'blocked', reason: 'as_unavailable' });
+    expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_bobby'));
+    expect(grants).toEqual([]);
   });
 
   it('asks the platform once to authorize a principal who has not authorized yet, then succeeds once they have (identity-06, lineage-04)', async () => {
@@ -303,11 +320,13 @@ describe('lark-cli --as user outside the live turn', () => {
     expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_owner' });
   });
 
-  it('uses a person named with BOTMUX_AS (identity-10)', async () => {
+  it('refuses BOTMUX_AS when no live turn proves the speaker, with zero grant', async () => {
     ds.session.identityPrincipalOpenId = ALICE;
     ds.managedTurnOrigin = undefined;
     const response = await larkUser({ as: BOB });
-    expect(response.status).toBe(200);
-    expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_bobby' });
+    expect(response.status).toBe(403);
+    expect(response.body.ok).toBe(false);
+    expect(JSON.stringify(response.body)).not.toContain('uat-on_bobby');
+    expect(grants).toEqual([]);
   });
 });

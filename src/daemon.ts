@@ -5894,6 +5894,7 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
 }
 
 async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string, reauthorizeTalkerOnly = false): Promise<void> {
+  const principalWorkerGeneration = ds.workerGeneration;
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
   if (!reauthorizeTalkerOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) return;
   const taskId = parseScheduledTurnId(turnId);
@@ -5917,8 +5918,9 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. Ownerless/legacy tasks and people whose access was
-  // removed run as the session principal.
+  // open_id is app-scoped. An ownerless/legacy task may use the session principal
+  // only while that person passes the live operate gate. A revoked creator or
+  // claimant receives a denial; their access loss never promotes another person.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -5941,12 +5943,19 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const senderOpenId = identity.ok ? identity.openId : sessionPrincipalOpenId(ds.session, ds.larkAppId);
+  const senderOpenId = identity.ok ? identity.openId
+    : identity.reason === 'no_creator' ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId) : undefined;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
-    noteSessionPrincipal(ds, identity.openId);
+    noteSessionPrincipal(ds, identity.openId, () => {
+      if (ds.workerGeneration !== principalWorkerGeneration) return false;
+      if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+      if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+      const origin = ds.managedTurnOrigin;
+      return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
+    });
     noteScheduledIdentityRestored(ds, task, turnId, identity);
   }
   const outcomes = await publishTurnCliIdentity({
@@ -6141,6 +6150,7 @@ async function prepareDelegatedScheduledTurnIdentity(
 }
 
 async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  const principalWorkerGeneration = ds.workerGeneration;
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -6332,13 +6342,20 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
-  noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId);
+  noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
+    if (ds.workerGeneration !== principalWorkerGeneration) return false;
+    if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+    if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+    const origin = ds.managedTurnOrigin;
+    // A notification turn without a caller does not erase the latest human principal.
+    return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
+  });
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId)),
+    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId)),
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,
