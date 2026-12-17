@@ -1019,6 +1019,42 @@ function runtimeEffortLabel(
   return effort;
 }
 
+/** Bold a compacted runtime label so the strong span closes no matter what
+ * the caller puts right after it. A closing `**` preceded by punctuation only
+ * closes when whitespace or punctuation follows; the signed footer appends an
+ * invisible signature marker (U+2063, neither) directly after a model-only
+ * segment, so a native label such as `Gemini 4 Hydrogen (Medium)` or a label
+ * truncated to `…` rendered its asterisks literally. A trailing parenthesized
+ * qualifier (ASCII or full-width) stays outside the bold, matching the mapped
+ * `**Name** (Effort)` form; any other trailing punctuation run is moved past
+ * the closer together with the whitespace before it. An all-punctuation
+ * label is left unbolded rather than emitting an unpairable delimiter. */
+function strongRuntimeLabel(label: string): string {
+  const { isMdAsciiPunct, isPunctChar } = md.utils;
+  const punct = (char: string | undefined) => char !== undefined
+    && (isMdAsciiPunct(char.codePointAt(0)!) || isPunctChar(char));
+  let head = label;
+  let tail = '';
+  for (let qualifier; (qualifier = /^(.*[^\s])(\u00a0\([^()]*\)|\u00a0?（[^（）]*）)$/su.exec(head));) {
+    head = qualifier[1];
+    tail = qualifier[2] + tail;
+  }
+  const chars = Array.from(head);
+  let cut = chars.length;
+  // An escape pair (`\]`) moves as one unit so no dangling backslash stays
+  // inside the bold; whitespace (NBSP) left in front of the moved run would
+  // stop the closer from closing, so it moves with it.
+  for (;;) {
+    if (cut >= 2 && chars[cut - 2] === '\\' && punct(chars[cut - 1])) cut -= 2;
+    else if (cut > 0 && (punct(chars[cut - 1]) || /\s/u.test(chars[cut - 1]))) cut--;
+    else break;
+  }
+  tail = chars.slice(cut).join('') + tail;
+  head = chars.slice(0, cut).join('');
+  if (!head) return label;
+  return `**${head}**${tail}`;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -1039,7 +1075,7 @@ export function cardUsageRuntimeSegment(
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
     const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
-    return `**${model}**${label ? ` (${label})` : ''}`;
+    return `${strongRuntimeLabel(model)}${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
@@ -1048,7 +1084,7 @@ export function cardUsageRuntimeSegment(
       : '';
   const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
   const tail = [variant, effortLabel].filter(Boolean);
-  return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
+  return `${strongRuntimeLabel(model)}${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
 
 /** Friendly Claude model name for card copy: `claude-fable-5-1[1m]` → `Fable 5.1`,
