@@ -862,6 +862,8 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     { name: 'multiline blockquote', definition: '> [x]:\n>   <../../outside.md>\n>   "Title"', use: '> [x]' },
     { name: 'multiline list', definition: '- [x]:\n    <../../outside.md>\n    "Title"', use: '  [x]' },
     { name: 'blockquote before thematic break', definition: '> [x]: ../../outside.md\n> ---', use: '> [x]' },
+    { name: 'blockquote tab after marker', definition: '>\t[x]: ../../outside.md', use: '> [x]' },
+    { name: 'blockquote space-tab after marker', definition: '> \t[x]: ../../outside.md', use: '> [x]' },
   ])('Gate 3 checks reference targets in $name containers, including unused definitions', ({ definition, use }) => {
     const root = join(createTempDir(), 'wiki-container-reference');
     initCompiledWiki(root, { template: 'personal' });

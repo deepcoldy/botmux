@@ -586,7 +586,13 @@ function prepareMarkdownLinkScan(markdown: string): {
       || (token.type === 'inline' && tokens[idx - 1]?.type === 'paragraph_open')) {
       // Paragraph content has quote/list prefixes removed. Parse each paragraph
       // separately so a destination/title cannot leak into a sibling list item.
-      const parsed = parseReferenceDefinitionParagraph(token.content);
+      // A tab right after a blockquote marker is accounted for via tShift by
+      // markdown-it's reference rule but left in getLines() output, so the
+      // captured first line can still begin with a tab. Remove that leading
+      // horizontal whitespace; this never changes the number of lines and thus
+      // keeps the source-line offset below valid.
+      const content = token.content.replace(/^[ \t]+/, '');
+      const parsed = parseReferenceDefinitionParagraph(content);
       for (const definition of parsed.definitions) {
         const located = { ...definition, line: definition.line + start };
         definitions.push(located);
