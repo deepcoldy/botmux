@@ -3,6 +3,7 @@
  * 管家配置校验、规则拼接与批次消息。
  */
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   cleanChatName,
   applyBoardStepUpdates,
@@ -34,6 +35,64 @@ import {
   stewardJoinsNewGroups,
   stewardReady,
 } from '../src/core/decision-board/model.js';
+
+describe('private entry guide compatibility', () => {
+  const cases = [
+    { enabled: true },
+    { enabled: true, chatId: 'oc_x', closeHints: true, taskHints: true },
+    { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}' },
+    { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}', guideMode: 'replace' as const },
+  ];
+  // SHA-256 snapshots captured from upstream master f9c75159 before changes.
+  const hashes = {
+    zh: ['37ef4d77cf67c000824a6970cab6d5e3efaaf562ab8f84d6d1d71abc115a3470', '9c0fb0e7976b4d5908d727fac1431dcafbb32733367c60064430fe7d861d426e', '737fdae9144e7bff8d2f62858b23a44335d6ca5c81b7736892e73f2f86e83302', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['92d0fc60522c98a7bc8d21aa953d60bbacf6d322b57843d724e334c1ab8c5b4a', 'b56097f430e04c7cabcadbfa6a23ee87de262ccb39717c9007d3c8dba30b4149', '29111848de1da99a17dc8dc8e64f55c21c5616488f10520070ecc4ff0f6729ae', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+  };
+  it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
+    for (const [i, cfg] of cases.entries()) {
+      expect(createHash('sha256').update(composeStewardGuide(cfg, locale, 'ou_owner')).digest('hex')).toBe(hashes[locale][i]);
+    }
+  });
+  it.each(['zh', 'en'] as const)('replaces conflicting %s sections and preserves both hint insertions', locale => {
+    const guide = composeStewardGuide({ enabled: true, chatId: 'oc_x', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', closeHints: true, taskHints: true }, locale, 'ou_owner');
+    const expected = locale === 'zh'
+      ? ['## 私聊入口规则', '## 开工', '## 要 owner 拍板', '## 附图文说明', '## 执行一批决定', '## 推进标准', '## 收到提示', '## 子任务结果', '--close-when', '（owner 没有写。不做不可逆操作。）']
+      : ['## Private-chat entry rules', '## Starting work', '## Asking the owner to decide', '## Attaching an explainer', '## Executing a batch', '## Standard', '## Board hints', '## Subtask results', '--close-when'];
+    for (const item of expected) expect(guide).toContain(item);
+    for (const value of ['oc_dispatch', 'cli_worker', 'ou_owner']) expect(guide).toContain(value);
+    for (const removed of locale === 'zh' ? ['## 接任务（', '## 推进\n', '## 定时巡检（'] : ['## Taking a task (', '## Pushing work forward', '## Scheduled patrol (']) expect(guide).not.toContain(removed);
+  });
+  it.each(['zh', 'en'] as const)('requires explicit scheduling consent and supports legacy thread ids (%s)', locale => {
+    const guide = composeStewardGuide({ enabled: true, chatId: 'oc_x', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker' }, locale, 'ou_owner');
+    expect(guide).toContain(locale === 'zh' ? '只有 owner 明确要求定时巡检或日报时' : 'only when the owner explicitly asks for that cadence');
+    expect(guide).not.toContain(locale === 'zh' ? '缺「入口巡检」或「入口日报」' : 'create missing entry patrol');
+    expect(guide).toContain('thread:omt_');
+    expect(guide).toContain('topic.lastActiveAt');
+    expect(guide).toContain('botmux send --response-kind final --mention ou_owner');
+    expect(guide).toContain(locale === 'zh' ? '日报只有「昨天完成」时不 @' : 'A completed-only daily report is not a mention case');
+    expect(guide).not.toContain(locale === 'zh' ? '历史里找「根消息' : 'history for older');
+  });
+  it.each(['zh', 'en'] as const)('keeps close-when guidance inside the board-hints section (%s)', locale => {
+    const guide = composeStewardGuide({ enabled: true, chatId: 'oc_x', dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', closeHints: true }, locale, 'ou_owner');
+    const section = guide.indexOf(locale === 'zh' ? '## 收到提示' : '## Board hints');
+    const closeWhen = guide.indexOf('--close-when');
+    const originalBullet = guide.indexOf(locale === 'zh' ? '- 这是后台巡检' : '- These come from a background check', section);
+    expect(section).toBeGreaterThanOrEqual(0);
+    expect(closeWhen).toBeGreaterThan(section);
+    expect(closeWhen).toBeLessThan(originalBullet);
+  });
+  it('requires reading the guide for all stewards and includes the triage core only when entry is active', () => {
+    for (const cfg of [undefined, { enabled: true }, { enabled: true, dispatchChatId: 'oc_x', guideText: 'custom' }]) {
+      const hint = renderStewardHintBlock('oc_x', cfg);
+      expect(hint).toContain('Read all output');
+      expect(hint).not.toContain('Triage:');
+    }
+    const hint = renderStewardHintBlock('oc_x', { enabled: true, vars: { 派活群: 'oc_x' } });
+    for (const text of ['Triage:', 'dispatch → mention the owner']) expect(hint).toContain(text);
+    expect(hint).not.toContain('botmux schedule list');
+    expect(hint).not.toContain('create missing patrol');
+  });
+});
 
 describe('CLI 参数解析', () => {
   it('事项引用：数字、#数字、key', () => {

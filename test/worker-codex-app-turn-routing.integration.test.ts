@@ -602,6 +602,7 @@ describe('Codex App worker queued-turn attribution', () => {
         FAKE_CODEX_VERSION: '0.136.0',
         FAKE_CODEX_BEHAVIOR: 'success',
         FAKE_TOKEN_USAGE: '1',
+        FAKE_COMMENTARY: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -636,6 +637,11 @@ describe('Codex App worker queued-turn attribution', () => {
       const final = messages.find(
         (message): message is Extract<WorkerToDaemon, { type: 'final_output' }> => message.type === 'final_output',
       );
+      expect(messages.filter(m => m.type === 'codex_commentary')).toMatchObject([
+        { turnId: init.turnId, text: 'First finding.' },
+      ]);
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'turn_progress', turnId: init.turnId, stage: 'model_output' }));
+      expect(messages.some(m => m.type === 'turn_execution_started' && m.turnId === init.turnId)).toBe(true);
       // fixture total inputTokens=100, cachedInputTokens=40, outputTokens=30,
       // cacheWriteInputTokens=0 → runner four buckets: fresh input 60, output 30,
       // cacheRead 40, cacheCreate 0. The worker MUST forward this verbatim.

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
 
 import { getBot, registerBot } from '../src/bot-registry.js';
-import { getLatestThreadPosition, replyMessage, sendMessage, sendUserMessageReceipt } from '../src/im/lark/client.js';
+import { getLatestThreadPosition, getThreadRootMessageId, replyMessage, sendMessage, sendUserMessageReceipt } from '../src/im/lark/client.js';
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -88,5 +88,34 @@ describe('latest native topic position lookup', () => {
     await threadPositionCache.refresh(app, ['omt_tracked'], load)?.wait;
     expect(load).toHaveBeenCalledTimes(3);
     expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe('native topic root lookup', () => {
+  it('uses only the first ascending thread message and forwards the transport deadline', async () => {
+    const { request } = setup('root_http', { code: 0, data: { items: [{ message_id: 'om_root', thread_id: 'omt_native', root_id: null }] } });
+    const controller = new AbortController();
+    await expect(getThreadRootMessageId('root_http', 'omt_native', { timeoutMs: 1_200, signal: controller.signal })).resolves.toBe('om_root');
+    expect(request).toHaveBeenCalledExactlyOnceWith({
+      method: 'GET', url: '/open-apis/im/v1/messages',
+      params: { container_id_type: 'thread', container_id: 'omt_native', sort_type: 'ByCreateTimeAsc', page_size: 1 },
+      timeout: 1_200, signal: controller.signal,
+    });
+    expect(request.mock.calls[0]![0]).not.toHaveProperty('data');
+  });
+  it.each([
+    { code: 0, data: { items: [] } },
+    { code: 0, data: { items: [{ message_id: 'om_reply', thread_id: 'omt_native', root_id: 'om_root' }] } },
+    { code: 0, data: { items: [{ message_id: 'om_root', thread_id: 'omt_other' }] } },
+    { code: 0, data: { items: [{ message_id: 'not_a_message', thread_id: 'omt_native' }] } },
+  ])('does not invent a root from an incomplete or contradictory response %j', async response => {
+    setup('root_incomplete', response);
+    await expect(getThreadRootMessageId('root_incomplete', 'omt_native')).resolves.toBeUndefined();
+  });
+  it('preserves API failures and refuses malformed thread ids without a request', async () => {
+    const { request } = setup('root_error', { code: 99991672, msg: 'denied' });
+    await expect(getThreadRootMessageId('root_error', 'omt_native')).rejects.toMatchObject({ code: 99991672 });
+    await expect(getThreadRootMessageId('root_error', 'om_root')).resolves.toBeUndefined();
+    expect(request).toHaveBeenCalledOnce();
   });
 });

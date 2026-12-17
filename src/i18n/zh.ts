@@ -2177,6 +2177,8 @@ export const messages: Record<string, string> = {
   'card.action.stop_sent': '⏹ 已发送停止信号（^C），会话保留',
   'card.action.stop_unsupported': '⚠️ 当前 CLI 模式不支持卡片停止（实验性 RPC 输入），请用 /close 关闭会话',
   'card.action.stop_no_worker': '⚠️ CLI 未运行，无法停止',
+  'card.effort.restart_pending': '待重启',
+  'card.effort.app_updating': '正在向 Codex App 确认思考强度。',
   'card.effort.select': '思考强度',
   'card.effort.low': '低',
   'card.effort.medium': '中',
@@ -3031,6 +3033,7 @@ export const messages: Record<string, string> = {
   'card.ask.async_not_delivered': '卡片答案未送达：会话已变更。请在当前会话重新发送答案。',
   'card.ask.async_ended': '异步提问已超时或失效，请重新发起提问。',
   'card.ask.async_ambiguous': '当前有多张待答卡片，请引用对应卡片回复文字答案，或点击其按钮。本条消息按普通输入继续处理。',
+  'card.ask.async_ambiguous_reply_only': '当前有多张待答卡片，请引用对应卡片回复文字答案，或点击其按钮。本条消息没有 @ 我，不会作为新消息处理。',
   'card.ask.async_reply_hint': '💬 请引用本卡片回复文字答案（多题请逐题注明答案）；只有一张待答卡时也可直接回复。',
   'card.ask.text_reply_hint': '💬 请直接在当前会话回复你的答案。',
   'card.ask.document_origin': '文档任务：{document} · 评论：{comment}',
@@ -3462,6 +3465,7 @@ export const messages: Record<string, string> = {
   // 回跳地址按本次链接实际用的 redirect_uri 填（{redirect}），不写死 127.0.0.1：
   // 配了 oauthRedirectBase / 平台绑定 / 反代的机器压根不会跳 loopback。
   'sg.tag_auth_nudge': '🏷️ 会话群已创建，但侧边栏分组还挂不上（{reason}）：消息分组是你的个人数据，需要你授权一次。点此授权：\n{url}\n\n⚠️ 授权完成后浏览器会跳到回调地址（{redirect}）；如果那个页面打不开是正常的，请把浏览器地址栏的完整链接复制发给我即可完成授权。也可以在 Dashboard 改用「群标签」模式（无需任何授权）。',
+  'sg.tag_auth_notice': '🏷️ 会话群已创建，但侧边栏分组还挂不上（{reason}）。消息分组是你的个人数据，需要本人授权一次；完成后会自动补挂本次会话群。也可以在 Dashboard 改用「群标签」模式（无需用户授权）。',
   'sg.tag_scope_nudge': '🏷️ 会话群已创建，但群标签还打不上：应用缺少「{scope}」租户权限。\n\n⚠️ 飞书目前尚未开放企业自定义群标签能力，该权限不在权限目录中，多半开通不了。建议直接在 Dashboard 会话设置中把标签模式改为 feed-group（用户消息分组，授权一次即可）或 off。\n\n若你的租户已能搜到该权限，可在此开通（管理员，无需授权流程，即时生效）：\n{url}',
   'cmd.login.tags_title': '🏷️ 会话群标签授权（消息分组）',
   // 分组名不再写死：默认是「<bot 名>会话」，也可以在 Dashboard 里自定义，所以这里

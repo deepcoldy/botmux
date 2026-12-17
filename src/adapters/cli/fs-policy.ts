@@ -2208,6 +2208,9 @@ export function canonicalizeUserAllowRules(
 export interface CompileBwrapOpts {
   /** 仅在启动器通过 seccomp 封堵嵌套 userns 时关闭原生选项。 */
   disableUserns?: boolean;
+  /** Whether to emit `--unshare-user`. Defaults to true. Set false for
+   * setuid-root bwrap, where forcing a user namespace can fail uid-map setup. */
+  unshareUser?: boolean;
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
@@ -2391,7 +2394,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   // fine WITHOUT a new pid ns. skipPidNamespace is gated (sandbox.coreOnly
   // PidNamespaceDegrade) to core-only, where no sibling worker holds a secret
   // in env → dropping pid isolation exposes no /proc/<pid>/environ secret.
-  const unshares = ['--unshare-user'];
+  const unshares: string[] = [];
+  if (opts.unshareUser !== false) unshares.push('--unshare-user');
   if (!opts.skipPidNamespace) unshares.push('--unshare-pid');
   unshares.push('--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try');
   a.push(...unshares);

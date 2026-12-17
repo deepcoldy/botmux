@@ -114,6 +114,43 @@ export interface LinuxIsolationLaunchOptions {
  * POSIX shell adapter works with both PTY and persistent terminal backends.
  * bwrap must install the filter before exec; failure never runs the CLI bare.
  */
+export interface LinuxIsolationSeccompLaunch {
+  /** The bwrap executable itself (never an intermediate shell). */
+  bin: string;
+  /** bwrap argv, with `--seccomp 3` prepended. */
+  args: string[];
+  /** BPF program to write to the child's fd 3; the spawner writes it and ends
+   * the stream so bwrap reaches EOF after reading the filter. */
+  seccompFilter: Buffer;
+}
+
+/**
+ * Direct bwrap launch for one-shot, pipe-driven callers. Unlike
+ * {@link linuxIsolationLaunch} (which keeps a `/bin/sh` adapter alive to feed
+ * the filter through a printf pipe), this keeps bwrap a DIRECT child of the
+ * spawning process and hands the filter over fd 3 from the parent.
+ *
+ * The intermediate shell broke two guarantees on the oncall review paths:
+ * bwrap's `--die-with-parent` watched the shell instead of the botmux process
+ * (so a SIGKILL of the daemon left `shell → bwrap → CLI` orphaned), and a
+ * missing bwrap surfaced as shell exit 127 (`isolated_cli_failed`) instead of
+ * a spawn ENOENT (`isolated_cli_unavailable`).
+ *
+ * The caller MUST spawn with fd 3 as a pipe and write+end `seccompFilter` on
+ * `child.stdio[3]`.
+ */
+export function linuxIsolationSeccompLaunch(
+  bin: string,
+  args: readonly string[],
+  opts?: { blockUserns?: boolean },
+): LinuxIsolationSeccompLaunch {
+  return {
+    bin,
+    args: ['--seccomp', '3', ...args],
+    seccompFilter: isolationFilter(opts?.blockUserns === true),
+  };
+}
+
 export function linuxIsolationLaunch(bin: string, args: string[], opts?: LinuxIsolationLaunchOptions): { bin: string; args: string[] } {
   const pin = opts?.pinnedDirectory;
   if (pin) {

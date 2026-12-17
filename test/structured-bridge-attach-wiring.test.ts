@@ -60,7 +60,12 @@ describe('fresh TRAE RPC bridge attachment', () => {
   it('binds the app-server thread when no persisted CLI session id exists yet', () => {
     // Admission now wraps spawning; the actual bridge attachment lives in the body.
     const spawn = topLevelFunction('spawnCliBody');
-    expect(spawn).toContain('cliSessionId: effectiveCliSessionId ?? remoteThreadId');
+    // Pi in-process rotation may prepend the reattached native id, but the
+    // persisted-id → app-server-thread fallback chain must remain intact so a
+    // fresh RPC turn still binds remoteThreadId from byte zero.
+    expect(spawn).toMatch(
+      /cliSessionId:\s*(?:observedPiState\?\.sessionId \?\? )?effectiveCliSessionId \?\? remoteThreadId/,
+    );
   });
 
   it('drains after releasing a fast terminal', () => {

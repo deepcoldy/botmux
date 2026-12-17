@@ -308,6 +308,18 @@ describe('warm superseded final recovery after completed activity was already AC
 });
 
 describe('authenticated native proof recovery across a bare intermediate observation', () => {
+  it('carries signed timing for display after replacement without inventing a settlement duration', async () => {
+    vi.useFakeTimers();
+    const h = harness('native-recovery');
+    h.restoreNative(); await h.drainBindings();
+    const pending = h.final({ content: '', startedAtMs: 4900, completedAtMs: 139300 });
+    await vi.advanceTimersByTimeAsync(0); await pending;
+    const final = h.wire.find(m => m.type === 'final_output');
+    expect(final.executionStartedAtMs).toBe(4900);
+    expect(final.codexAppSettlement.completedAtMs).toBe(139300);
+    expect(final.codexAppSettlement.durationMs).toBeUndefined();
+  });
+
   it('keeps the bare runtime selected and observes the historical attempt before the signed final', async () => {
     vi.useFakeTimers(); const h = harness('native-recovery');
     expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('reconciling');
