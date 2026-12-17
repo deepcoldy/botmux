@@ -3599,10 +3599,13 @@ function vcMeetingLocalBotConfig(larkAppId: string): BotConfig | undefined {
   return getAllBots().find(bot => bot.config.larkAppId === larkAppId)?.config;
 }
 
-/** One successful read of bots.json summarized for VC consumer selection. */
+/** One read of bots.json summarized for VC consumer selection. */
 interface VcBotConfigSnapshot {
-  /** False when bots.json could not be read/parsed; direct selection then fails closed. */
-  ok: boolean;
+  /**
+   * ok: readable & parsed; absent: no config file (registry-driven deployment /
+   * unit tests); invalid: file exists but is malformed or fails validation.
+   */
+  status: 'ok' | 'absent' | 'invalid';
   rows: BotConfig[];
   /** App IDs whose EVERY row is disabled (duplicate enabled rows keep the app selectable). */
   disabledOnlyAppIds: Set<string>;
@@ -3621,10 +3624,17 @@ function readVcBotConfigSnapshot(): VcBotConfigSnapshot {
     }
     const disabledOnlyAppIds = new Set<string>();
     for (const id of seen) if (!enabled.has(id)) disabledOnlyAppIds.add(id);
-    return { ok: true, rows, disabledOnlyAppIds };
-  } catch (err) {
+    return { status: 'ok', rows, disabledOnlyAppIds };
+  } catch (err: any) {
+    // A missing file is the normal registry-driven case (env-registered bots,
+    // isolated tests): there is no on-disk disabled fact, so selection falls back
+    // to the in-memory registry rather than failing closed. A present-but-broken
+    // config is a real fault and direct selection paths reject it.
+    if (err?.code === 'ENOENT' || err?.name === 'BotConfigNotFoundError') {
+      return { status: 'absent', rows: [], disabledOnlyAppIds: new Set() };
+    }
     logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
-    return { ok: false, rows: [], disabledOnlyAppIds: new Set() };
+    return { status: 'invalid', rows: [], disabledOnlyAppIds: new Set() };
   }
 }
 
@@ -3634,14 +3644,15 @@ function vcMeetingConfiguredBotConfigs(): BotConfig[] {
   for (const bot of getAllBots()) {
     configs.set(bot.config.larkAppId, bot.config);
   }
-  if (snapshot.ok) {
+  if (snapshot.status === 'ok') {
     for (const cfg of snapshot.rows) {
       if (cfg.larkAppId && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
     }
+    // Exclude disabled-only apps even when an in-memory registry copy is stale
+    // (registered while enabled, then the row was flipped to disabled on disk).
+    for (const id of snapshot.disabledOnlyAppIds) configs.delete(id);
   }
-  // Exclude disabled-only apps even when an in-memory registry copy is stale
-  // (registered while enabled, then the row was flipped to disabled on disk).
-  for (const id of snapshot.disabledOnlyAppIds) configs.delete(id);
+  // absent/invalid: keep the in-memory registry seed (best-effort legacy path).
   return [...configs.values()];
 }
 
@@ -3651,11 +3662,12 @@ function vcMeetingConfiguredBotConfig(larkAppId: string): BotConfig | undefined 
 
 /**
  * Gate for DIRECT selection paths (explicit `agentCandidates`, profile
- * activation). Rejects when the config is unreadable (fail closed) or the app
- * is disabled-only. An app with at least one enabled duplicate row is allowed.
+ * activation). Rejects when the config is malformed (fail closed) or the app is
+ * disabled-only. An absent config defers to the registry/online gates, and an
+ * app with at least one enabled duplicate row is allowed.
  */
 function vcMeetingSelectionRejected(larkAppId: string, snapshot: VcBotConfigSnapshot = readVcBotConfigSnapshot()): boolean {
-  if (!snapshot.ok) return true;
+  if (snapshot.status === 'invalid') return true;
   return snapshot.disabledOnlyAppIds.has(larkAppId);
 }
 
