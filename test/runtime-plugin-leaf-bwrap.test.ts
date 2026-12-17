@@ -21,17 +21,19 @@ import { CODEX_LEAF_SEARCH_DEPTH, findLaunchedCliPid } from '../src/core/session
 import { hostBwrap, hostBwrapLaunch } from './helpers/host-bwrap.js';
 
 function bwrapUsable(): boolean {
-  if (process.platform !== 'linux') return false;
+  if (process.platform !== 'linux' || !existsSync(PYTHON_BIN)) return false;
   try {
     const probe = spawnSync(...hostBwrapLaunch([
       '--unshare-pid', '--proc', '/proc', '--dev-bind', '/', '/', '--die-with-parent',
-      '--', '/bin/true',
+      '--', PYTHON_BIN, '-c', 'import ctypes, subprocess',
     ]), { timeout: 10_000 });
     return probe.status === 0;
   } catch {
     return false;
   }
 }
+
+const PYTHON_BIN = '/usr/bin/python3';
 
 const PYTHON = [
   'import ctypes, os, subprocess, sys, time',
@@ -131,7 +133,7 @@ describe.skipIf(!bwrapUsable())('runtime-plugin bwrap CLI leaf attestation', () 
       bwrap = spawn(...hostBwrapLaunch([
         '--dev-bind', '/', '/',
         '--unshare-pid', '--proc', '/proc', '--die-with-parent',
-        '--', '/usr/bin/python3', '-c', PYTHON, root, comm,
+        '--', PYTHON_BIN, '-c', PYTHON, root, comm,
       ]), {
         detached: true,
         stdio: ['ignore', 'ignore', 'pipe'],
