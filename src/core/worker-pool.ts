@@ -388,7 +388,7 @@ import { ProtectedResultStore } from '../services/protected-result-store.js';
 import { flushOncallOrigin } from '../im/lark/oncall-trace-origin.js';
 import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
-  recordOncallTraceClosed, recordOncallTraceTurn,
+  recordOncallTraceClosedBestEffort, recordOncallTraceTurnBestEffort,
 } from '../services/oncall-trace.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
@@ -1895,7 +1895,9 @@ function queueOncallTraceTurn(
       const bot = getBot(larkAppId).config;
       const settled = captured ?? (workerlessSessionId ? sessionStore.getOwnedSession(workerlessSessionId) : undefined);
       if (!settled?.oncallTraceDir) return;
-      void recordOncallTraceTurn({
+      // Best-effort seam contains/logs durable lock failures so trace
+      // recording can never reject into the business turn.
+      void recordOncallTraceTurnBestEffort({
         bot, session: settled, now,
         isSessionProtected: () => session?.protectedResults === true
           || sessionStore.getSessionFresh(settled.sessionId)?.protectedResults === true,
@@ -1913,7 +1915,7 @@ function queueOncallTraceClose(larkAppId: string | undefined, session?: Session)
   const now = new Date();
   setImmediate(() => {
     try {
-      void recordOncallTraceClosed({
+      void recordOncallTraceClosedBestEffort({
         bot: getBot(larkAppId).config, session, reason: 'closed', now,
         onFollowupDue: async () => {
           const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');

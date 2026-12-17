@@ -44,6 +44,7 @@ import {
   createSession,
   getSession,
   getSessionFresh,
+  peekLoadedSessions,
   listSessions,
   closeSession,
   updateSession,
@@ -58,6 +59,7 @@ import {
   listSessionsStrict,
   readSessionsByRoots,
   findActiveSessionIdByCliSessionId,
+  SessionStoreUnavailableError,
   SessionStoreSqliteUnavailableError,
   SessionStoreUnmigratedError,
 } from '../src/services/session-store.js';
@@ -256,6 +258,7 @@ describe('first-start JSON import', () => {
     seedJson('sessions-appA.json', { s1: row('s1') });
 
     init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
     expect(() => listSessionsStrict()).toThrow(/尚未迁移到 SQLite|unmigrated|unavailable/i);
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(false);
     expect(JSON.parse(readFileSync(join(tempDir, 'sessions-appA.json'), 'utf-8')).s1.title).toBe('s1');
@@ -263,6 +266,96 @@ describe('first-start JSON import', () => {
     init('appA');
     expect(getSession('s1')?.title).toBe('s1');
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(true);
+  });
+});
+
+describe('non-owning session store access', () => {
+  it('reads committed rows while another connection holds the WAL write transaction', () => {
+    seedJson('sessions-appA.json', { s1: row('s1', { title: 'committed' }) });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    init('appA', { owner: false });
+
+    const writer = new DatabaseSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'));
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      writer.prepare('UPDATE sessions SET row = ? WHERE session_id = ?')
+        .run(JSON.stringify(row('s1', { title: 'next' })), 's1');
+
+      expect(getSessionFresh('s1')?.title).toBe('committed');
+      expect(getSession('s1')?.title).toBe('committed');
+      expect(peekLoadedSessions()).toBeUndefined();
+      expect(listSessionsStrict().map(session => session.title)).toEqual(['committed']);
+
+      writer.exec('COMMIT');
+      expect(getSessionFresh('s1')?.title).toBe('next');
+      expect(getSession('s1')?.title).toBe('next');
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('rejects writes from a worker even after reading an existing session', () => {
+    seedJson('sessions-appA.json', { s1: row('s1') });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    init('appA', { owner: false });
+
+    const session = getSessionFresh('s1')!;
+    expect(() => updateSession({ ...session, title: 'worker change' })).toThrow(SessionStoreUnavailableError);
+    expect(() => createSession('oc_chat', 'om_new', 'worker session')).toThrow(SessionStoreUnavailableError);
+    expect(getSessionFresh('s1')?.title).toBe('s1');
+  });
+
+  it('reads a contract-only db as empty instead of fataling when the sessions table is absent', () => {
+    // SessionContractStore opens the SAME sessions.db and creates only contract
+    // tables. A controller-first startup can land that file before the owning
+    // daemon creates the `sessions` table; a read-only worker must treat that
+    // as an empty store rather than crash with "no such table: sessions".
+    new SessionContractStore(tempDir, 'appA').close();
+    init('appA', { owner: false });
+
+    expect(getSessionFresh('s1')).toBeUndefined();
+    expect(getSession('s1')).toBeUndefined();
+    expect(listSessionsStrict()).toEqual([]);
+  });
+
+  it('fails closed when the missing sessions table is a half-finished rename migration', () => {
+    // A migration that renamed sessions -> sessions_backup keeps the rows. The
+    // missing table must NOT be read as an empty contract-only store.
+    seedJson('sessions-appA.json', { s1: row('s1', { title: 'kept' }) });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    // Re-init closes the attached owner connection before the raw rename.
+    init('appA');
+    const dbPath = join(tempDir, 'session-stores', 'appA', 'sessions.db');
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec('PRAGMA wal_checkpoint(FULL)');
+      raw.exec('ALTER TABLE sessions RENAME TO sessions_backup');
+      expect((raw.prepare('SELECT count(*) AS c FROM sessions_backup').get() as { c: number }).c).toBe(1);
+    } finally {
+      raw.close();
+    }
+
+    init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => getSession('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => listSessionsStrict()).toThrow(SessionStoreUnavailableError);
+  });
+
+  it('fails closed when a sessions-less db has an unrelated schema', () => {
+    mkdirSync(join(tempDir, 'session-stores', 'appA'), { recursive: true });
+    const raw = new DatabaseSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'));
+    try {
+      raw.exec('CREATE TABLE unrelated_something(id INTEGER PRIMARY KEY)');
+    } finally {
+      raw.close();
+    }
+
+    init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
+    expect(() => listSessionsStrict()).toThrow(SessionStoreUnavailableError);
   });
 });
 
