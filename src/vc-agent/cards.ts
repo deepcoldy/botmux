@@ -54,6 +54,10 @@ export type VcMeetingConsumerProfileActivationStatus = 'activating' | 'active' |
 export interface VcMeetingConsumerProfileCardItem extends VcMeetingConsumerProfileConfig {
   activationStatus?: VcMeetingConsumerProfileActivationStatus;
   activationError?: string;
+  /** Late-disabled retirement failed; entry stays non-deliverable until retried. */
+  removalPending?: boolean;
+  /** Separate member-retirement failure reason, kept apart from activationError. */
+  retirementError?: string;
   /** 绑定 agent 的展示名（bot 真名），缺省回退 agentAppId。 */
   agentLabel?: string;
 }
@@ -393,8 +397,16 @@ function consumerProfileActivationLabel(profile: VcMeetingConsumerProfileCardIte
   if (profile.activationStatus === 'activating') return '启用中';
   if (profile.activationStatus === 'active') return '已启用';
   if (profile.activationStatus === 'failed') {
-    return profile.activationError?.trim()
-      ? `启用失败：${profile.activationError.trim()}`
+    const activation = profile.activationError?.trim();
+    if (profile.removalPending) {
+      // The retirement failure is why the entry stays non-deliverable; keep the
+      // original activation cause in the same line so neither is truncated away.
+      const retirement = profile.retirementError?.trim();
+      const head = retirement ? `停用退役未完成：${retirement}` : '停用退役未完成';
+      return activation ? `${head}；原启用原因：${activation}` : head;
+    }
+    return activation
+      ? `启用失败：${activation}`
       : '启用失败';
   }
   return undefined;

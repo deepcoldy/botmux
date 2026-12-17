@@ -17742,6 +17742,8 @@ function vcMeetingConsumerCardForSession(
           agentLabel: vcMeetingConsumerBotDisplayLabel(profile.agentAppId),
           ...(selected ? { activationStatus: selected.status === 'paused' ? 'failed' : selected.status } : {}),
           ...(selected?.activationError ? { activationError: selected.activationError } : {}),
+          ...(selected?.removalPending ? { removalPending: true } : {}),
+          ...(selected?.retirementError ? { retirementError: selected.retirementError } : {}),
         };
       }),
       defaultMode: cfg.meetingConsumer?.defaultMode === 'agents' ? 'agents' : 'listenOnly',
@@ -20559,7 +20561,12 @@ function vcMeetingLatestProfileMember(
 function vcMeetingRuntimeAgentForProfile(
   profile: VcMeetingConsumerProfileConfig,
   status: VcMeetingRuntimeSelectedAgent['status'],
-  opts: { activationError?: string; deliveryProfileHash?: string } = {},
+  opts: {
+    activationError?: string;
+    deliveryProfileHash?: string;
+    removalPending?: boolean;
+    retirementError?: string;
+  } = {},
 ): VcMeetingRuntimeSelectedAgent {
   const filter = vcMeetingCanonicalProfileFilter(profile);
   return {
@@ -20571,6 +20578,8 @@ function vcMeetingRuntimeAgentForProfile(
     ...(profile.instructions ? { instructions: profile.instructions } : {}),
     status,
     ...(opts.activationError ? { activationError: opts.activationError.slice(0, 500) } : {}),
+    ...(opts.removalPending ? { removalPending: true } : {}),
+    ...(opts.retirementError ? { retirementError: opts.retirementError.slice(0, 500) } : {}),
     ...(filter ? { filter } : {}),
     responseMode: profile.responseMode,
     listenerPlacement: profile.listenerDelivery?.placement ?? 'auto',
@@ -22904,7 +22913,14 @@ function reconcileVcMeetingRestoredProfileMemberships(
       ...(selected.deliveryProfileHash
         ? { deliveryProfileHash: selected.deliveryProfileHash }
         : {}),
+      ...(selected.removalPending ? { removalPending: true } : {}),
+      ...(selected.retirementError ? { retirementError: selected.retirementError } : {}),
     });
+    // A removal-pending entry had a failed durable retirement and its delivery
+    // epoch may already be abandoned. Never resurrect it to active on restart
+    // (which would fan out to stream_abandoned); keep it non-deliverable until
+    // retirement is retried/succeeds (#5463).
+    if (selected.removalPending) return frozen;
     const member = vcMeetingLatestProfileMember(session, selected.memberId);
     if (member && vcMeetingProfileMemberSemanticsMatchRuntime(member, frozen, listenerChatId)) {
       // Runtime paused is the durable operator/backpressure intent. It is
@@ -23199,16 +23215,17 @@ async function applyVcMeetingConsumerProfileSelection(
         // Retirement failed: removeVcMeetingProfileMember already abandoned the
         // delivery stream before its receiver/hub actions, so restoring an active
         // runtime would fan out to stream_abandoned. Do NOT recover active and do
-        // NOT fan out. Settle as a non-deliverable failed/removal-pending entry
-        // with an explicit retryable error; durable-member cleanup/new-epoch is
-        // tracked separately (#5463).
-        const baseReason = result.status === 'rejected'
+        // NOT fan out. Persist a removal-pending marker (distinct from a ordinary
+        // recoverable activation failure) so restart reconciliation never
+        // resurrects it to active until retirement is retried/succeeds (#5463).
+        const activationMessage = result.status === 'rejected'
           ? (result.reason instanceof Error ? result.reason.message : String(result.reason))
           : 'profile 的 App 在激活后被停用';
-        const reason = `停用退役未完成：${late.error ?? 'unknown'}；${baseReason}`.slice(0, 500);
-        activationErrors.push(`${profile.id}: ${reason}`);
+        activationErrors.push(`${profile.id}: 停用退役未完成（${late.error ?? 'unknown'}）；${activationMessage}`);
         return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
-          activationError: reason,
+          activationError: activationMessage,
+          removalPending: true,
+          retirementError: late.error ?? 'unknown',
           ...(existing?.deliveryProfileHash
             ? { deliveryProfileHash: existing.deliveryProfileHash }
             : {}),
