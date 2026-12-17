@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadBotConfigAtIndex, loadBotConfigs, parseBotConfigsFromText, registerBotConfigs, getBot } from '../src/bot-registry.js';
 import { resolveFleetBotsFromEntries } from '../src/core/fleet-runtime.js';
-import { disabledBotStartRejection, isDisabledBotSlot } from '../src/core/bot-entry-disabled.js';
+import { disabledBotStartRejection, isDisabledBotSlot, resolveBotStartSlot } from '../src/core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { findInvalidFleetCredentials } from '../src/setup/local-bot.js';
 import { findQuotaFallbackCycles, isQuotaFallbackTargetEligible } from '../src/services/quota-fallback.js';
-import { resolveTmuxRequired, selectStartupBotBackends, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
+import { resolveTmuxRequired, selectActiveSessionBackendsForEnabledBots, selectEnabledBotEntries, selectStartupBotBackends, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
 import { loadAllBotClientConfigs } from '../src/im/lark/client.js';
 
 // The middle row deliberately omits its secret and CLI: once disabled, stale
@@ -135,6 +135,46 @@ describe('disabled bots.json entries', () => {
     expect(isDisabledBotSlot(entries, { appId: 'cli_missing' })).toBe(false);
   });
 
+  it('relocates a drifted start by unique appId instead of spawning the stale index', () => {
+    const entries = [
+      { larkAppId: 'cli_a' },
+      { larkAppId: 'cli_off', disabled: true },
+      { larkAppId: 'cli_c', name: 'c-custom' },
+    ];
+    expect(resolveBotStartSlot(entries, { appId: 'cli_c', botIndex: 1 })).toMatchObject({
+      action: 'start',
+      botIndex: 2,
+      entry: { larkAppId: 'cli_c', name: 'c-custom' },
+    });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_off', botIndex: 0 })).toEqual({
+      action: 'discard',
+      reason: 'disabled',
+    });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_gone', botIndex: 0 })).toEqual({
+      action: 'discard',
+      reason: 'missing',
+    });
+  });
+
+  it('keeps the exact indexed row authoritative for duplicate appIds and defers ambiguous drift', () => {
+    const entries = [
+      { larkAppId: 'cli_a' },
+      { larkAppId: 'cli_a', disabled: true },
+    ];
+    expect(resolveBotStartSlot(entries, { appId: 'cli_a', botIndex: 0 })).toMatchObject({
+      action: 'start',
+      botIndex: 0,
+    });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_a', botIndex: 1 })).toEqual({
+      action: 'discard',
+      reason: 'disabled',
+    });
+    expect(resolveBotStartSlot(entries, { appId: 'cli_a', botIndex: 9 })).toEqual({
+      action: 'defer',
+      reason: 'ambiguous_app_id',
+    });
+  });
+
   it('registerBotConfigs skips disabled slots and isolates one row failure', () => {
     const calls: string[] = [];
     const fakeRegister = (cfg: { larkAppId?: string }) => {
@@ -195,5 +235,40 @@ describe('disabled bots.json entries', () => {
       anyBotWantsTmux: resolveTmuxRequired(backends, []),
       ptyOptIn: false,
     })).toBe(false);
+  });
+
+  it('herdr/hc row selection ignores disabled entries while retaining enabled duplicates', () => {
+    const entries = [
+      { larkAppId: 'healthy', backendType: 'hc' },
+      { larkAppId: 'off_herdr', disabled: true, backendType: 'herdr', cliId: 'codex' },
+      { larkAppId: 'off_hc', disabled: true, backendType: 'hc' },
+    ];
+    expect(selectEnabledBotEntries(entries).map(bot => bot.larkAppId)).toEqual(['healthy']);
+  });
+
+  it('active sessions owned by disabled-only apps cannot revive tmux/hc startup demand', () => {
+    const entries = [
+      { larkAppId: 'healthy', backendType: 'hc' },
+      { larkAppId: 'off', disabled: true, backendType: 'tmux' },
+    ];
+    const sessions = [
+      { status: 'active', larkAppId: 'off', backendType: 'tmux' },
+      { status: 'active', larkAppId: 'healthy', backendType: 'hc' },
+      { status: 'closed', larkAppId: 'off', backendType: 'tmux' },
+    ];
+    const backends = selectActiveSessionBackendsForEnabledBots(sessions, entries);
+    expect(backends).toEqual(['hc']);
+    expect(resolveTmuxRequired(['hc'], backends)).toBe(false);
+
+    // A duplicate enabled row for the same App keeps its active sessions
+    // eligible: appId alone must not make the disabled duplicate authoritative.
+    const duplicateEntries = [
+      { larkAppId: 'dup' },
+      { larkAppId: 'dup', disabled: true },
+    ];
+    expect(selectActiveSessionBackendsForEnabledBots(
+      [{ status: 'active', larkAppId: 'dup', backendType: 'tmux' }],
+      duplicateEntries,
+    )).toEqual(['tmux']);
   });
 });

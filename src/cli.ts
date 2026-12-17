@@ -4777,6 +4777,7 @@ async function ensureSystemDependencies(): Promise<void> {
     ensureDependencies,
     reportHcDependency,
     resolveTmuxRequired,
+    selectActiveSessionBackendsForEnabledBots,
     selectStartupBotBackends,
     shouldHardFailStartupForMissingHc,
     shouldHardFailStartupForMissingTmux,
@@ -4786,18 +4787,22 @@ async function ensureSystemDependencies(): Promise<void> {
   // Disabled slots keep their raw position but own no daemon, so their stale
   // backend must not demand tmux/hc (or hard-fail a host that lacks it); active
   // session recovery needs are scanned independently below.
+  const botEntries = loadBotsJson();
   const botBackends: Array<string | undefined> = selectStartupBotBackends(
-    loadBotsJson(),
+    botEntries,
     config.daemon.backendType,
   );
   // Restart recovery also needs tmux for active sessions stamped with the tmux
   // backend at spawn (session.backendType outranks the bot's current config —
   // see getSessionPersistentBackendType); mirror the hc gate's store read.
+  // Sessions owned by disabled-only Apps are excluded: no daemon will restore
+  // them, so their stale backend stamp must not block the rest of the fleet.
   let activeSessionBackends: Array<string | undefined> | null;
   try {
-    activeSessionBackends = [...loadSessions().values()]
-      .filter(s => s.status === 'active')
-      .map(s => s.backendType);
+    activeSessionBackends = selectActiveSessionBackendsForEnabledBots(
+      [...loadSessions().values()],
+      botEntries,
+    );
   } catch {
     activeSessionBackends = null;
   }
@@ -11792,7 +11797,7 @@ async function resolveSessionAppId(
     process.exit(1);
   }
   // Ensure bot is registered so getBotClient works.
-  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  const { registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
   // The history/quoted no-relay bypass already registered the exact lookup it
   // validated as hosted. Do not let this bulk re-read overwrite that app: a
   // duplicate app row (hosted then direct) or a concurrent transport switch in
@@ -11804,10 +11809,8 @@ async function resolveSessionAppId(
     ? options.protectedLookup.live?.larkAppId
     : undefined;
   try {
-    for (const cfg of loadBotConfigs()) {
-      if (protectedAppId && cfg.larkAppId === protectedAppId) continue;
-      registerBot(cfg);
-    }
+    registerBotConfigs(loadBotConfigs().filter(cfg =>
+      !(protectedAppId && cfg.larkAppId === protectedAppId)));
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
 }
@@ -20461,11 +20464,11 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const targetChatId = overrideChatId ?? s.chatId;
   if (!targetChatId) { console.error(`session ${sid} 缺少 chatId，且未提供 --chat-id`); process.exit(1); }
 
-  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
   let botConfigs;
   try {
     botConfigs = loadBotConfigs();
-    for (const cfg of botConfigs) registerBot(cfg);
+    registerBotConfigs(botConfigs);
     if (envPinnedRiffBot) registerBot(envPinnedRiffBot);
   } catch (err: any) {
     console.error(`加载 bot 配置失败: ${err?.message ?? err}`);

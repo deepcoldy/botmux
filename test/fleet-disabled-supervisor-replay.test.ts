@@ -66,6 +66,39 @@ describe('FleetSupervisor disabled-slot start replay', () => {
     expect(startSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('reindexes a drifted start by appId before spawning', async () => {
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([
+      { larkAppId: 'cli_on' },
+      { larkAppId: 'cli_off', disabled: true },
+      { larkAppId: 'cli_c', name: 'c-custom' },
+    ]));
+    const sup = makeSupervisor();
+    const startSpy = vi.spyOn(sup as any, 'startOneBot').mockImplementation(() => {});
+
+    await sup.drainCommands([startCommand({ appId: 'cli_c', botIndex: 1, name: 'botmux-1' })]);
+
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy.mock.calls[0][0]).toMatchObject({
+      appId: 'cli_c',
+      botIndex: 2,
+      name: 'botmux-c-custom',
+    });
+  });
+
+  it('trusts the exact indexed row when duplicate appIds also have a disabled row', async () => {
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([
+      { larkAppId: 'cli_a' },
+      { larkAppId: 'cli_a', disabled: true },
+    ]));
+    const sup = makeSupervisor();
+    const startSpy = vi.spyOn(sup as any, 'startOneBot').mockImplementation(() => {});
+
+    await sup.drainCommands([startCommand({ appId: 'cli_a', botIndex: 0, name: 'botmux-0' })]);
+
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy.mock.calls[0][0]).toMatchObject({ appId: 'cli_a', botIndex: 0 });
+  });
+
   it('fails open when bots.json is unreadable so healthy starts are not blocked', async () => {
     // No bots.json written.
     const sup = makeSupervisor();

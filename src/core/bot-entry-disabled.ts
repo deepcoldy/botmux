@@ -17,40 +17,74 @@ export function isBotEntryDisabled(entry: unknown): boolean {
 }
 
 /**
- * Match a queued start-bot command to a raw `bots.json` slot that is disabled.
+ * Result of reconciling a durable start-bot command with the current raw
+ * bots.json slots.
  *
- * The command carries the stable raw `botIndex` from when it was enqueued and
- * an `appId` identity. AppId is the strong identity; the index is only trusted
- * when the indexed slot carries no conflicting appId (rows inserted/removed
- * above it can shift indexes). Used by the supervisor to discard a stale
- * persistent start replay for a bot that was disabled after the command was
- * enqueued.
+ * - `start`: the exact slot (or a unique App-ID relocation) is enabled.
+ * - `discard`: the App is disabled or no longer configured; the stale command
+ *   can be acknowledged safely.
+ * - `defer`: the old index drifted and the App ID matches multiple rows, so a
+ *   safe replacement index cannot be determined. Leave the command queued.
  */
+export type BotStartSlotResolution =
+  | { action: 'start'; botIndex: number; entry: Record<string, unknown> }
+  | { action: 'discard'; reason: 'disabled' | 'missing' }
+  | { action: 'defer'; reason: 'ambiguous_app_id' };
+
+function entryAppId(entry: unknown): string {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return '';
+  const appId = (entry as Record<string, unknown>).larkAppId;
+  return typeof appId === 'string' ? appId : '';
+}
+
+export function resolveBotStartSlot(
+  entries: readonly unknown[],
+  ref: { appId?: string; botIndex?: number },
+): BotStartSlotResolution {
+  const appId = typeof ref.appId === 'string' ? ref.appId : '';
+  const requestedIndex = Number.isInteger(ref.botIndex) && (ref.botIndex as number) >= 0
+    ? ref.botIndex as number
+    : -1;
+  const indexed = requestedIndex >= 0 ? entries[requestedIndex] : undefined;
+
+  // An exact slot match wins, even when another row has the same App ID.
+  // Duplicate hosted/direct rows are legitimate, and the command explicitly
+  // addressed this index; checking "any disabled row with this App ID" first
+  // would incorrectly discard a healthy duplicate.
+  if (indexed && typeof indexed === 'object' && !Array.isArray(indexed)) {
+    const indexedAppId = entryAppId(indexed);
+    if (!appId || !indexedAppId || indexedAppId === appId) {
+      return isBotEntryDisabled(indexed)
+        ? { action: 'discard', reason: 'disabled' }
+        : { action: 'start', botIndex: requestedIndex, entry: indexed as Record<string, unknown> };
+    }
+  }
+
+  if (!appId) return { action: 'defer', reason: 'ambiguous_app_id' };
+
+  const matches: Array<{ index: number; entry: unknown }> = [];
+  entries.forEach((entry, index) => {
+    if (entryAppId(entry) === appId) matches.push({ index, entry });
+  });
+  if (matches.length === 0) return { action: 'discard', reason: 'missing' };
+  if (matches.length > 1) return { action: 'defer', reason: 'ambiguous_app_id' };
+
+  const only = matches[0]!;
+  if (isBotEntryDisabled(only.entry)) return { action: 'discard', reason: 'disabled' };
+  return {
+    action: 'start',
+    botIndex: only.index,
+    entry: only.entry as Record<string, unknown>,
+  };
+}
+
+/** Backwards-compatible boolean view of the disabled-slot decision. */
 export function isDisabledBotSlot(
   entries: readonly unknown[],
   ref: { appId?: string; botIndex?: number },
 ): boolean {
-  if (typeof ref.appId === 'string' && ref.appId) {
-    if (entries.some(entry => isBotEntryDisabled(entry)
-      && (entry as { larkAppId?: unknown } | null)?.larkAppId === ref.appId)) {
-      return true;
-    }
-  }
-  if (Number.isInteger(ref.botIndex) && (ref.botIndex as number) >= 0) {
-    const indexed = entries[ref.botIndex as number];
-    if (isBotEntryDisabled(indexed)) {
-      const indexedAppId = (indexed as { larkAppId?: unknown } | null)?.larkAppId;
-      // Index drift: the slot now holds a different app than the command. Let
-      // the appId check above decide rather than spawning by a stale index.
-      if (typeof ref.appId === 'string' && ref.appId
-        && typeof indexedAppId === 'string' && indexedAppId
-        && indexedAppId !== ref.appId) {
-        return false;
-      }
-      return true;
-    }
-  }
-  return false;
+  const resolution = resolveBotStartSlot(entries, ref);
+  return resolution.action === 'discard' && resolution.reason === 'disabled';
 }
 
 /**
