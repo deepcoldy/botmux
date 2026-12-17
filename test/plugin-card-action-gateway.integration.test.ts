@@ -191,8 +191,6 @@ describe('plugin card action gateway loopback integration', () => {
           name: 'submit',
           value: { action: 'example.review.submit', record_id: 'rec-1' },
           option: 'approve',
-          options: null,
-          inputValue: null,
           formValue: { choice: 'approve', note: 'looks good' },
         },
       },

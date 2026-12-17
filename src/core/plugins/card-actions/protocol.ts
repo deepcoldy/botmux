@@ -54,9 +54,11 @@ export interface PluginCardActionRequest {
     name: string | null;
     value: Record<string, unknown>;
     option: unknown;
-    options: unknown;
-    inputValue: unknown;
     formValue: Record<string, unknown>;
+    /** Present only for micro-feedback requests whose event actually carries
+     *  the channel; ordinary plugin requests keep the legacy envelope. */
+    options?: unknown;
+    inputValue?: unknown;
   };
   /** Host-computed authority of `operator` in the callback's chat. Optional for
    * schema v1 compatibility; absent identity yields all-false (fail closed). */
@@ -141,6 +143,26 @@ export const buildPluginCardActionRequest = (
   if (messageId && !optionalNonEmptyString(context.open_message_id)) {
     context.open_message_id = messageId;
   }
+  // The legacy envelope carries only name/value/option/formValue for every
+  // plugin action. The raw multi-select / standalone-input channels are added
+  // solely for micro-feedback requests (whose normalized payload needs them as
+  // a recovery path) and only when the channel is actually present; attaching
+  // them unconditionally could inflate an ordinary request past the byte cap
+  // (a large action.options was previously dropped, not forwarded).
+  const action: PluginCardActionRequest['action'] = {
+    name: typeof data.action?.name === 'string' ? data.action.name : null,
+    value: data.action?.value ?? {},
+    option: data.action?.option ?? null,
+    formValue: data.action?.form_value ?? {},
+  };
+  if (microFeedback) {
+    if (data.action?.options !== undefined && data.action?.options !== null) {
+      action.options = data.action.options;
+    }
+    if (data.action?.input_value !== undefined && data.action?.input_value !== null) {
+      action.inputValue = data.action.input_value;
+    }
+  }
   return {
     schemaVersion: PLUGIN_CARD_ACTION_SCHEMA_VERSION,
     eventId: pluginCardActionEventId(data) ?? null,
@@ -148,14 +170,7 @@ export const buildPluginCardActionRequest = (
     operator,
     context,
     actionName,
-    action: {
-      name: typeof data.action?.name === 'string' ? data.action.name : null,
-      value: data.action?.value ?? {},
-      option: data.action?.option ?? null,
-      options: data.action?.options ?? null,
-      inputValue: data.action?.input_value ?? null,
-      formValue: data.action?.form_value ?? {},
-    },
+    action,
     ...(privileges ? { privileges: { ...privileges } } : {}),
     ...(microFeedback ? { microFeedback: { ...microFeedback } } : {}),
   };
@@ -396,16 +411,18 @@ const parseCorrectionTextScalar = (
 
 /**
  * Multi-select correction channel (`action.options`). A correction is one text
- * value, so exactly one selected option is accepted; zero is an interactive
- * blank (absent), and more than one or any malformed entry fails closed rather
- * than silently dropping the user's choice.
+ * value, so exactly one selected option is accepted. An explicit empty array
+ * is an authoritative interactive blank: it wins over a static card default
+ * (matching an empty standalone input) and yields no correction text. Zero
+ * selections encoded as `null`/absent is treated as no channel; more than one
+ * or any malformed entry fails closed rather than silently dropping the choice.
  */
 const parseCorrectionOptions = (
   raw: unknown,
 ): { present: false } | { present: true; ok: true; value: string } | { present: true; ok: false } => {
   if (raw === undefined || raw === null) return { present: false };
   if (!Array.isArray(raw)) return { present: true, ok: false };
-  if (raw.length === 0) return { present: false };
+  if (raw.length === 0) return { present: true, ok: true, value: '' };
   const texts = raw.map(entry => {
     const scalar = isRecord(entry) && Object.hasOwn(entry, 'value') ? entry.value : entry;
     return typeof scalar === 'string' ? scalar : undefined;

@@ -40,6 +40,7 @@ import {
   derivePluginMicroFeedbackIdempotencyKey,
   parsePluginMicroFeedbackPayload,
   PLUGIN_CARD_ACTION_ENDPOINT_ENV,
+  PLUGIN_CARD_ACTION_REQUEST_MAX_BYTES,
   PLUGIN_CARD_ACTION_TOKEN_ENV,
   sanitizeMicroFeedbackCorrectionText,
 } from '../src/core/plugins/card-actions/protocol.js';
@@ -378,6 +379,66 @@ describe('micro-feedback payload parsing and idempotency', () => {
       makeMicroFeedbackEvent('snoozed', { options: ['bad'], formValue: { snooze_minutes: '1440' } }),
       'cli_app', snoozeAction,
     )).toEqual({ ok: false, error: 'invalid_plugin_micro_feedback_snooze_minutes' });
+  });
+
+  it('treats an empty multi-select correction as an explicit blank that clears a static default', () => {
+    const correctionAction = `${PLUGIN_MICRO_FEEDBACK_PREFIX}corrected`;
+    // Empty options is authoritative blank like an empty standalone input:
+    // it must suppress the static action.value correctionText placeholder.
+    const cleared = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', {
+        value: { correctionText: 'use default' },
+        options: [],
+      }),
+      'cli_app', correctionAction,
+    );
+    expect(cleared.ok).toBe(true);
+    if (cleared.ok) expect(cleared.payload).not.toHaveProperty('correctionText');
+
+    // Without a static default the outcome is the same omission.
+    const bare = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', { options: [] }),
+      'cli_app', correctionAction,
+    );
+    expect(bare.ok).toBe(true);
+    if (bare.ok) expect(bare.payload).not.toHaveProperty('correctionText');
+
+    // null/absent options remain "no channel" and still fall back to static.
+    const fallback = parsePluginMicroFeedbackPayload(
+      makeMicroFeedbackEvent('corrected', { value: { correctionText: 'use default' } }),
+      'cli_app', correctionAction,
+    );
+    expect(fallback.ok).toBe(true);
+    if (fallback.ok) expect(fallback.payload.correctionText).toBe('use default');
+  });
+
+  it('keeps the legacy action envelope for ordinary requests and attaches raw channels only for micro-feedback', () => {
+    // A large action.options was previously dropped from the forwarded envelope.
+    // Unconditionally forwarding it could inflate an ordinary request past the
+    // 256 KiB budget and make the gateway drop the POST entirely.
+    const hugeOptions = Array.from({ length: 20_000 }, (_, i) => `opt-${i}-${'x'.repeat(8)}`);
+    const ordinary = {
+      event_id: 'evt_ordinary', operator: { open_id: 'ou_1' }, context: { open_message_id: 'om_1' },
+      action: {
+        name: 'submit', value: { action: 'plugin.do', record_id: 'r1' },
+        option: 'a', options: hugeOptions, input_value: 'typed', form_value: {},
+      },
+    } as unknown as CardActionData;
+    const req = buildPluginCardActionRequest(ordinary, 'cli_app', 'plugin.do');
+    expect(Object.hasOwn(req.action, 'options')).toBe(false);
+    expect(Object.hasOwn(req.action, 'inputValue')).toBe(false);
+    expect(req.action.option).toBe('a');
+    expect(Buffer.byteLength(JSON.stringify(req))).toBeLessThan(PLUGIN_CARD_ACTION_REQUEST_MAX_BYTES);
+
+    // A micro-feedback request with a present channel keeps it as a recovery
+    // path; an absent channel is not emitted as null.
+    const microInput = makeMicroFeedbackEvent('snoozed', { inputValue: '60' });
+    const parsed = parsePluginMicroFeedbackPayload(microInput, 'cli_app', `${PLUGIN_MICRO_FEEDBACK_PREFIX}snoozed`);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error('parse failed');
+    const microReq = buildPluginCardActionRequest(microInput, 'cli_app', `${PLUGIN_MICRO_FEEDBACK_PREFIX}snoozed`, undefined, parsed.payload);
+    expect(microReq.action.inputValue).toBe('60');
+    expect(Object.hasOwn(microReq.action, 'options')).toBe(false);
   });
 
   it('covers the full standalone control x verdict matrix without dropping interaction values', () => {
@@ -1551,6 +1612,34 @@ describe('provenance-bound micro-feedback gateway routing', () => {
     const bodyB = JSON.parse(String(request.mock.calls[0]![1].body));
     expect(bodyB.microFeedback.correctionText).toBe('Reassign to payments');
     expect(bodyB.action.options).toEqual(['Reassign to payments']);
+  });
+
+  it('still POSTs an ordinary plugin action whose event carries a large unforwarded options channel', async () => {
+    const plugin = makeRecord('ordinary-plugin', { actions: ['plugin.do'] });
+    const provenance = new MemoryCardActionProvenanceStore();
+    provenance.record({ messageId: 'om_budget', larkAppId: 'cli_a', pluginId: 'ordinary-plugin', source: 'cli-send' });
+    const request = vi.fn(async () => successResponse());
+    const gateway = createPluginCardActionGateway({
+      resolvePluginIds: () => ['ordinary-plugin'],
+      readRegistry: () => registryOf(plugin),
+      readServiceState: id => onlineState(id, 43121),
+      readToken: () => 'tok',
+      readProvenance: id => provenance.get(id),
+      recordProvenance: input => provenance.record(input),
+      request,
+      log: testLog(),
+    });
+    // Large action.options that the legacy envelope does not forward must not
+    // inflate the request past the byte budget or suppress the POST.
+    const hugeOptions = Array.from({ length: 20_000 }, (_, i) => `opt-${i}-${'x'.repeat(8)}`);
+    const ack = await gateway.dispatch({
+      event_id: 'evt_budget', operator: { open_id: 'ou_1' }, context: { open_message_id: 'om_budget' },
+      action: { value: { action: 'plugin.do' }, options: hugeOptions },
+    } as unknown as CardActionData, 'cli_a');
+    expect(ack).toBeDefined();
+    expect(request).toHaveBeenCalledOnce();
+    const body = JSON.parse(String(request.mock.calls[0]![1].body));
+    expect(Object.hasOwn(body.action, 'options')).toBe(false);
   });
 
   it('degrades throwing resolvePrivileges to no authority and tolerates recordProvenance errors on replacement card ACK', async () => {
