@@ -4,32 +4,32 @@
  * Run: pnpm vitest run test/audio-transcribe.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { resolveInboundAudio, AUDIO_TRANSCRIPTION_PREFIX } from '../src/im/lark/audio-transcribe.js';
 import type { ResolvedAsrConfig } from '../src/services/voice/asr.js';
 
-const mocks = vi.hoisted(() => ({
+vi.mock('../src/services/voice/index.js', () => ({
   resolveAsrConfig: vi.fn(),
+}));
+
+vi.mock('../src/services/voice/asr.js', () => ({
   transcribeAudioFile: vi.fn(),
+}));
+
+vi.mock('../src/im/lark/client.js', () => ({
   downloadMessageResource: vi.fn(),
   deleteMessage: vi.fn(),
 }));
 
-vi.mock('../src/services/voice/index.js', () => ({
-  resolveAsrConfig: mocks.resolveAsrConfig,
-}));
+import { resolveInboundAudio, AUDIO_TRANSCRIPTION_PREFIX } from '../src/im/lark/audio-transcribe.js';
+import { resolveAsrConfig } from '../src/services/voice/index.js';
+import { transcribeAudioFile } from '../src/services/voice/asr.js';
+import { deleteMessage, downloadMessageResource } from '../src/im/lark/client.js';
 
-vi.mock('../src/services/voice/asr.js', () => ({
-  transcribeAudioFile: mocks.transcribeAudioFile,
-}));
-
-vi.mock('../src/im/lark/client.js', async () => {
-  const actual = await vi.importActual<any>('../src/im/lark/client.js');
-  return {
-    ...actual,
-    downloadMessageResource: mocks.downloadMessageResource,
-    deleteMessage: mocks.deleteMessage,
-  };
-});
+const mocks = {
+  resolveAsrConfig: vi.mocked(resolveAsrConfig),
+  transcribeAudioFile: vi.mocked(transcribeAudioFile),
+  downloadMessageResource: vi.mocked(downloadMessageResource),
+  deleteMessage: vi.mocked(deleteMessage),
+} as any;
 
 const APP = 'cli_test';
 const MSG = 'om_test_msg';
