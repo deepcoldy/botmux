@@ -8,7 +8,7 @@
  *  - otherwise every message is one of its own (an auxiliary one always is).
  *
  * Messages of their own are rate limited — never the final answer: at most
- * WECOM_MODEL_SEND_SEPARATE_MAX per turn, at least
+ * the connection's progressMessageLimit per turn (default WECOM_MODEL_SEND_SEPARATE_MAX), at least
  * WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS apart. Card frames are written at most
  * every WECOM_MODEL_SEND_CARD_INTERVAL_MS; what arrives in between goes into
  * the next frame.
@@ -31,7 +31,7 @@ import type { NativeGatewaySendOutcome, NativeGatewaySendSnapshot } from '../../
 import type { WecomBridge } from '../bridge.js';
 import type { ModelSends, Task } from './types.js';
 
-/** Messages of their own (progress, auxiliary) one turn may send. */
+/** Default budget for standalone progress and auxiliary messages in one turn. */
 export const WECOM_MODEL_SEND_SEPARATE_MAX = 20;
 /** The least time between two of them. */
 export const WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS = 10_000;
@@ -194,7 +194,8 @@ async function deliverSeparate(bridge: WecomBridge, task: Task, send: NativeGate
   const now = Date.now();
   if (send.kind !== 'final') {
     const last = sends.separate.at(-1);
-    if (sends.separate.length >= WECOM_MODEL_SEND_SEPARATE_MAX
+    const limit = bridge.policy().progressMessageLimit ?? WECOM_MODEL_SEND_SEPARATE_MAX;
+    if (sends.separate.length >= limit
       || (last !== undefined && now - last < WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS)) {
       await refuse(bridge, task, send, 'rate_limited');
       return;

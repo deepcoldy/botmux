@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { FileLockTimeoutError, withFileLock } from '../../../utils/file-lock.js';
-import { WecomBridge, type WecomSessionActionResult, type WecomSessionOperation } from './bridge.js';
+import { WecomBridge, type WecomBridgePolicy, type WecomSessionActionResult, type WecomSessionOperation } from './bridge.js';
 import { removeStaleWecomStateTemps } from './bridge/state-store.js';
 import { WecomHttpCore } from './core-client.js';
 import { wecomCoreAttachmentsDir } from './media.js';
@@ -58,6 +58,45 @@ import {
   type WecomConfig,
 } from '../config/config.js';
 export { parseWecomConfig } from '../config/config.js';
+
+/** Resolve the gateway policy from the latest file while keeping the active core identity. */
+export function readWecomBridgePolicy(
+  configFile: string,
+  config: WecomConfig,
+  profileSync?: ReturnType<typeof createWecomCoreProfileSync>,
+): WecomBridgePolicy {
+  const latest = parseWecomConfig(JSON.parse(readFileSync(configFile, 'utf8')));
+  if (latest.botId !== config.botId
+    || latest.coreUrl !== config.coreUrl
+    || latest.managedCore?.botId !== config.managedCore?.botId
+    || latest.managedCore?.stateDir !== config.managedCore?.stateDir) {
+    throw new Error('wecom_configuration_changed');
+  }
+  // What the core runs (the start configuration for an external core).
+  const core = profileSync?.effective() ?? config.managedCore;
+  return {
+    ...latest.message,
+    ...latest.native,
+    progressMessageLimit: latest.progressMessageLimit,
+    commandTriggers: latest.commandTriggers,
+    sessionMode: latest.sessionMode,
+    sessionModeEpoch: latest.sessionModeEpoch,
+    topicAgent: latest.topicAgent,
+    model: core?.model,
+    cli: core?.cli,
+    allowedUsers: latest.allowedUsers,
+    blockedUsers: latest.blockedUsers,
+    role: latest.role,
+    // Gateway-side only (the prompt prefix, outbound address
+    // sanitizing): the file's value applies at once.
+    senderTag: latest.managedCore?.botConfig?.senderTag as boolean | undefined,
+    hideLocalAddresses: latest.managedCore?.botConfig?.hideLocalAddresses as boolean | undefined,
+    // The core checks both: a repository picked outside its root, or a
+    // command it does not pass through, would be refused there.
+    workingDirectory: core?.workingDirectory,
+    customPassthroughCommands: core?.botConfig?.customPassthroughCommands as string[] | undefined,
+  };
+}
 
 export const WECOM_HELP = `用法: botmux wecom start|stop|restart <configId|成员名> [--json]（也可用 --config <JSON文件> 代替 configId）
       botmux wecom logs <configId|成员名> [--core] [--lines N] [--no-follow]
@@ -396,37 +435,9 @@ export async function runWecomCommand(args: string[], deps: WecomCommandDeps = {
         connectionId: wecomConfigId(configFile),
         allowedUsers: config.allowedUsers,
         policy: () => {
-          const latest = parseWecomConfig(JSON.parse(readFileSync(configFile, 'utf8')));
-          if (latest.botId !== config.botId
-            || latest.coreUrl !== config.coreUrl
-            || latest.managedCore?.botId !== config.managedCore?.botId
-            || latest.managedCore?.stateDir !== config.managedCore?.stateDir) {
-            throw new Error('wecom_configuration_changed');
-          }
-          // What the core runs (the start configuration for an external core).
-          const core = profileSync?.effective() ?? config.managedCore;
-          publishGroups = latest.native?.botToBotMention === true;
-          return {
-            ...latest.message,
-            ...latest.native,
-            commandTriggers: latest.commandTriggers,
-            sessionMode: latest.sessionMode,
-            sessionModeEpoch: latest.sessionModeEpoch,
-            topicAgent: latest.topicAgent,
-            model: core?.model,
-            cli: core?.cli,
-            allowedUsers: latest.allowedUsers,
-            blockedUsers: latest.blockedUsers,
-            role: latest.role,
-            // Gateway-side only (the prompt prefix, outbound address
-            // sanitizing): the file's value applies at once.
-            senderTag: latest.managedCore?.botConfig?.senderTag as boolean | undefined,
-            hideLocalAddresses: latest.managedCore?.botConfig?.hideLocalAddresses as boolean | undefined,
-            // The core checks both: a repository picked outside its root, or a
-            // command it does not pass through, would be refused there.
-            workingDirectory: core?.workingDirectory,
-            customPassthroughCommands: core?.botConfig?.customPassthroughCommands as string[] | undefined,
-          };
+          const policy = readWecomBridgePolicy(configFile, config, profileSync);
+          publishGroups = policy.botToBotMention === true;
+          return policy;
         },
         onGroupInput: () => { if (publishGroups) runtime.refreshGroups(); },
         onAdmission: event => {

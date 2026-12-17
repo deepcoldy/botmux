@@ -326,6 +326,7 @@ export interface State  extends WecomReminderState, WecomPlatformState, NativeFe
 
 export interface WecomBridgePolicy  extends WecomMessageConfig, WecomNativeCoreConfig, WecomNativePlatformConfig {
   allowedUsers: string[];
+  progressMessageLimit?: number;
   blockedUsers?: string[];
   role?: { content: string; injectMode: 'every' | 'once' };
   commandTriggers?: CommandTriggerConfig;

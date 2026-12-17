@@ -25,6 +25,8 @@ export interface WecomConfig {
   allowedUsers: string[];
   stateDir?: string;
   message?: WecomMessageConfig;
+  /** Per-turn budget shared by standalone progress and auxiliary messages on this connection. */
+  progressMessageLimit?: number;
   commandTriggers?: CommandTriggerConfig;
   sessionMode?: WecomSessionMode;
   sessionModeEpoch?: string;
@@ -128,6 +130,11 @@ export function parseWecomConfig(raw: unknown): WecomConfig {
   }
   if (value.message !== undefined) {
     validateWecomMessageConfig(value.message);
+  }
+  if (value.progressMessageLimit !== undefined
+    && (typeof value.progressMessageLimit !== 'number'
+      || !Number.isSafeInteger(value.progressMessageLimit) || value.progressMessageLimit < 1)) {
+    throw new Error('progressMessageLimit 必须为正整数');
   }
   if (value.blockedUsers !== undefined
     && (!Array.isArray(value.blockedUsers)

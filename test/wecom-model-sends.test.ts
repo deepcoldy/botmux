@@ -5,10 +5,11 @@
  * real one (core/native-gateway-sends.ts), the platform a recording fake.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
+import { parseWecomConfig, readWecomBridgePolicy } from '../src/im/wecom/gateway/command.js';
 import { WecomDeliveryUncertainError, type WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import {
   __resetNativeGatewaySendsForTest,
@@ -195,6 +196,65 @@ describe('without a stream card', () => {
     await h.bridge.tick();
     await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
     expect(h.sends()).toHaveLength(WECOM_MODEL_SEND_SEPARATE_MAX + 1);
+  });
+
+  it('accepts a per-connection budget, rejects invalid overrides and never counts the final answer', async () => {
+    const config = { botId: 'bot', allowedUsers: ['alice'], secretEnv: 'FAKE_SECRET', coreUrl: 'http://127.0.0.1:19000' };
+    for (const progressMessageLimit of [0, -1, 1.5, null, '100', true, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => parseWecomConfig({ ...config, progressMessageLimit })).toThrow();
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'wecom-limit-'));
+    dirs.push(dir);
+    const file = join(dir, 'config.json');
+    writeFileSync(file, JSON.stringify({ ...config, message: NO_CARD, progressMessageLimit: 100 }));
+    const h = harness(readWecomBridgePolicy(file, config));
+    await h.start();
+    for (let index = 0; index < 100; index++) {
+      const item = h.model(index % 2 ? 'progress' : 'auxiliary', 'update ' + index);
+      await h.bridge.tick();
+      await expect(item.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+      h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
+    }
+    const over = h.model('progress', 'over budget');
+    await h.bridge.tick();
+    await expect(over.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    const final = h.model('final', 'complete');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    expect(h.sends()).toHaveLength(101);
+  });
+
+  it('does not count the final answer against subsequent auxiliary messages', async () => {
+    const h = harness({ ...NO_CARD, progressMessageLimit: 1 });
+    await h.start();
+    const final = h.model('final', 'done');
+    await h.bridge.tick();
+    await expect(final.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const extra = h.model('auxiliary', 'detail');
+    await h.bridge.tick();
+    await expect(extra.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+  });
+
+  it('preserves sent count and spacing across policy changes and a gateway restart', async () => {
+    const policy = { ...NO_CARD, progressMessageLimit: 1 };
+    const h = harness(policy);
+    await h.start();
+    h.model('progress', 'first');
+    await h.bridge.tick();
+    policy.progressMessageLimit = 2;
+    const soon = h.model('progress', 'too soon');
+    await h.bridge.tick();
+    await expect(soon.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    h.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
+    const next = h.model('progress', 'second');
+    await h.bridge.tick();
+    await expect(next.outcome()).resolves.toEqual({ status: 'delivered', via: 'message' });
+    const resumed = harness(policy, h.file);
+    resumed.later(WECOM_MODEL_SEND_SEPARATE_INTERVAL_MS);
+    const over = resumed.model('auxiliary', 'after restart');
+    await resumed.bridge.tick();
+    await expect(over.outcome()).resolves.toEqual({ status: 'rejected', reason: 'rate_limited' });
+    expect(resumed.sends()).toEqual([]);
   });
 
   it('reports a send the platform did not confirm as uncertain', async () => {

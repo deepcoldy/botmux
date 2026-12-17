@@ -183,7 +183,7 @@ export async function runNativeGatewaySend(args: string[], deps: NativeGatewaySe
     }
     case 'rejected':
       deps.err(outcome.reason === 'rate_limited'
-        ? 'botmux send: 发送过于频繁，这条没有发出。单独发送的进度每轮最多 20 条、相邻至少间隔 10 秒；请合并进度稍后再发，完成时用 --response-kind final 一次交付。'
+        ? 'botmux send: 这条没有发出。单独发送的进度和补充共用本连接的每轮上限，相邻至少间隔 10 秒。达到条数上限后本轮不能再发进度，最终答复仍可用 --response-kind final 发送。'
         : outcome.reason === 'not_allowed'
           ? 'botmux send: 这一轮已不能再发送（已停止或已无权限），消息没有发出。'
           : 'botmux send: 企业微信没有接收这条消息，消息没有发出。可以稍后再试；最终答复也可以直接写在最终输出里，由网关兜底发送。');
