@@ -149,6 +149,7 @@ import { deserializeTraexModelLoadSnapshot } from '../../src/services/traex-mode
 import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../src/services/traex-auto-model.js';
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
+import { TraexRetiredOwnerIdleGate } from '../../src/core/traex-retired-owner-idle.js';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
   decideFirstPromptTimeoutProgramStatus,
@@ -454,6 +455,12 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // Module-level native-turn completion tracker used by codexBridgeIngest.
   if (key === 'traexTurnCompletion') {
     return (scope.traexTurnCompletion ??= new TraexTurnCompletionTracker());
+  }
+  // Retired-owner completion-evidence gate referenced by codexBridgeIngest.
+  // Older isolated bridge fixtures hand-build a scope without it; a per-scope
+  // real gate keeps those functions executable (explicit scope gates win).
+  if (key === 'traexRetiredOwnerIdleGate') {
+    return (scope.traexRetiredOwnerIdleGate ??= new TraexRetiredOwnerIdleGate());
   }
   // Pure TRAE stale-recovery helper/constant referenced by checkStaleProgramStatus.
   if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
