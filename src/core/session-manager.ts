@@ -1434,6 +1434,8 @@ function buildCodexRpcStructuredInput<K extends string>(
   opts: {
     text: string;
     attachments?: LarkAttachment[];
+    locale?: Locale;
+    cliId?: CliId;
     substituteTrigger?: SubstituteTrigger;
     applicationContextBlock?: string;
     messageContextBlock?: string;
@@ -1451,6 +1453,14 @@ function buildCodexRpcStructuredInput<K extends string>(
       existing.texts.push(block.text);
       if (kind === 'untrusted') existing.kind = 'untrusted';
     } else grouped.set(key, { kind, texts: [block.text] });
+  }
+  // Zero-injection builders fold the attachment lines into the userMessage
+  // block, which this structured sidecar skips (the wire text is the raw user
+  // text). Without this entry a non-image file/video hint would be lost on the
+  // structured happy path; keep the same attachment exception as Codex App.
+  if (!grouped.has('botmux_attachments') && opts.attachments?.length) {
+    const attachmentHint = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
+    if (attachmentHint) grouped.set('botmux_attachments', { kind: 'untrusted', texts: [attachmentHint] });
   }
   for (const [key, group] of grouped) {
     addCodexAppContext(additionalContext, key, group.texts.join('\n\n'), group.kind);
@@ -2387,6 +2397,8 @@ export function buildNewTopicCliInput(
       {
         text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
         attachments,
+        locale,
+        cliId,
         substituteTrigger: opts?.substituteTrigger,
         applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
         messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
@@ -3451,6 +3463,8 @@ function buildFollowUpCliInputUnmarked(
     ? buildCodexRpcStructuredInput(buildFollowUpBlocks(content, sessionId, opts, true), {
       text: opts.codexAppText ?? content,
       attachments: opts.attachments,
+      locale: opts.locale,
+      cliId: opts.cliId,
       substituteTrigger: opts.substituteTrigger,
       applicationContextBlock: zeroInjection ? undefined : opts.codexAppApplicationContext,
       messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
