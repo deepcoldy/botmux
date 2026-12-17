@@ -1,7 +1,8 @@
 /** Attribution expiry is not native completion. A retired Auto owner can be
  * released only by a later native terminal or accepted root OSC idle/done.
- * A new input, native start, working/blocked report or generation invalidates
- * that proof; repeating the same retirement must not erase a valid terminal. */
+ * A new input, native start or root working/blocked report invalidates proof.
+ * Child progress holds completion while retaining the root terminal candidate;
+ * a different generation or owner can never borrow that evidence. */
 export class TraexRetiredOwnerIdleGate {
   private owner: { turnId: string; generation: number; completed: boolean; rootCompleted: boolean } | undefined;
 
@@ -20,6 +21,10 @@ export class TraexRetiredOwnerIdleGate {
 
   noteAggregateIdle(generation: number): void {
     if (this.owner?.generation === generation && this.owner.rootCompleted) this.owner.completed = true;
+  }
+
+  holdForChild(generation: number): void {
+    if (this.owner?.generation === generation) this.owner.completed = false;
   }
 
   invalidate(generation: number): void {

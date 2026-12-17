@@ -38,6 +38,7 @@ describe('retired TraeX Auto owner completion evidence', () => {
     gate.noteAggregateIdle(1);
     expect(gate.canRelease('first', 1)).toBe(false);
     gate.noteRootCompleted(1);
+    gate.holdForChild(1);
     expect(gate.canRelease('first', 1)).toBe(false);
     gate.noteAggregateIdle(1);
     expect(gate.canRelease('first', 1)).toBe(true);

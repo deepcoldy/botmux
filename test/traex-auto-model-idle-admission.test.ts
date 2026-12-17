@@ -94,6 +94,7 @@ describe('idle auto-model input after a transient admission refusal', () => {
       status('done', order === 'child first');
       expect(idle.programStatusHeldBusy()).toBe(true);
       expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      if (order === 'root first') status('working', true);
       status('done', order === 'root first');
       await vi.advanceTimersByTimeAsync(500);
       await Promise.all(flushes);

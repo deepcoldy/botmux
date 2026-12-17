@@ -38432,7 +38432,8 @@ function onPtyData(data: string, isLiveStream = true): void {
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
       idleDetector?.observeProgramStatus(statusEvent);
       if (lastInitConfig?.cliId === 'traex' && (statusEvent.state === 'working' || statusEvent.state === 'blocked')) {
-        traexRetiredOwnerIdleGate.invalidate(cliSpawnGeneration);
+        if (statusEvent.id === undefined) traexRetiredOwnerIdleGate.invalidate(cliSpawnGeneration);
+        else traexRetiredOwnerIdleGate.holdForChild(cliSpawnGeneration);
       }
       if (lastInitConfig?.cliId === 'traex' && idleDetector?.programStatusActive()
         && (statusEvent.state === 'idle' || statusEvent.state === 'done')) {
