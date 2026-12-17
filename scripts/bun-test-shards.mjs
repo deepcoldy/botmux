@@ -246,6 +246,27 @@ export const BUN_ISOLATED_FILES = new Set([
   // BOTMUX_PROTECTED_LOOPBACK_INTEGRATION=1 and collects no real scan in the
   // regular bun shard, so it intentionally stays out of this list.
   'test/protected-provider-loopback.test.ts',
+  // Mutates the process-global `config.session.dataDir`, whose setter maps the
+  // write onto `process.env.SESSION_DATA_DIR` (src/config.ts). In a shared
+  // Bun batch the mkdtemp `duty-turn-lifecycle-*` value is visible to sibling
+  // fs-mocking files' import-time data-dir fence check, so a later file throws
+  // "refusing to run: data-dir fence not active". CI run 49920053283 shard
+  // 9/12 failed this way on both attempt 1 (job 153855943015) and the #339
+  // rerun (job 153866683498), naming the leaked duty-turn dir in
+  // SESSION_DATA_DIR; the file passes one-file-per-process. Keep its process
+  // boundary like the other global-config singleton suites.
+  'test/duty-turn-lifecycle.test.ts',
+  // Writes the process-global platform binding at `~/.botmux/platform.json`
+  // (src/platform/binding.ts PLATFORM_BINDING_PATH, HOME-shared within a Bun
+  // batch fence) via setPrimaryPlatformBinding/upsertPlatformBinding. In the
+  // shared 50-file batch its bind/clear window races sibling
+  // platform-team-store tests, whose listPlatformTeams defaults the owner to
+  // currentPrimaryOwner() and filters the ownerless snapshot out (rev still
+  // reads with an explicit undefined owner, so the failure is teams length 0).
+  // CI run 49920053283 shard 2/12 failed batch-only on both attempt 1 (job
+  // 153855943012) and the #339 rerun (job 153866683432); the file passes
+  // one-file-per-process. It is the only binding writer in that batch.
+  'test/platform-team-owner.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

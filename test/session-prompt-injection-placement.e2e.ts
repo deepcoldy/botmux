@@ -32,7 +32,8 @@ beforeEach(async () => {
     const { pathname } = new URL(route.request().url());
     const state = scopedInjectionFixture(scenario);
     const fulfill = (body: unknown) => route.fulfill({ json: body });
-    if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html lang="zh" data-theme="light"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="botmux-csrf" content="fixture-csrf"><style>${css}</style><div id="root"></div><script src="/fixture.js"></script></html>` });
+    if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html lang="zh" data-theme="light"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="botmux-csrf" content="fixture-csrf"><style>${css}
+#root { height: 100dvh; display: flex; flex-direction: column; min-height: 0; }</style><div id="root"></div><script src="/fixture.js"></script></html>` });
     if (pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: bundle });
     if (pathname === '/api/bots') return fulfill({ bots: state.bots });
     if (pathname === '/api/agents') return fulfill(state.agents);
@@ -88,6 +89,55 @@ async function confirmUpdate(name: string) {
 
 
 describe('existing-session updates inside prompt injection settings', () => {
+  it.each([{ width: 1360, height: 900 }, { width: 1360, height: 650 }, { width: 390, height: 844 }])('preserves pre-fleet scrolling without reserving a utility row: %j', async viewport => {
+    await page.setViewportSize(viewport); await openBot();
+    const desktop = viewport.width > 980;
+    const measure = () => page.evaluate(() => {
+      const main = document.querySelector('main')!;
+      const chrome = document.querySelector('.bd-profile-chrome')!;
+      const detail = document.querySelector('.bd-detail')!;
+      const layout = document.querySelector('.bd-layout')!;
+      const heading = document.querySelector('.page-heading')!;
+      return { top: chrome.getBoundingClientRect().top,
+        detailTop: detail.getBoundingClientRect().top,
+        mainScroll: main.scrollTop, detailScroll: detail.scrollTop,
+        mainOverflow: getComputedStyle(main).overflowY, detailOverflow: getComputedStyle(detail).overflowY,
+        sticky: getComputedStyle(chrome).position, utilities: document.querySelectorAll('.bd-page-utilities').length,
+        headingBottom: heading.getBoundingClientRect().bottom, layoutTop: layout.getBoundingClientRect().top };
+    });
+    await page.evaluate(() => { document.querySelector('main')!.scrollTop = 0; document.querySelector('.bd-detail')!.scrollTop = 0; });
+    const before = await measure();
+    expect(before.utilities).toBe(0); expect(before.sticky).toBe(desktop ? 'sticky' : 'static');
+    expect(before.layoutTop - before.headingBottom).toBeLessThan(40);
+    expect(before.mainOverflow).toBe(desktop ? 'hidden' : 'auto');
+    await page.evaluate(desktop => { document.querySelector(desktop ? '.bd-detail' : 'main')!.scrollTop = 450; }, desktop);
+    const after = await measure();
+    if (desktop) {
+      expect(after.detailScroll).toBeGreaterThan(200); expect(after.mainScroll).toBe(0);
+      // 资料概览已拆到吸顶 chrome 之外随正文滚走：滚动后只剩分类/筛选栏钉在详情容器顶部，
+      // 不再要求 chrome 停在滚动前的初始位置（那是旧「头部整体吸顶」的几何）。
+      expect(Math.abs(after.top - after.detailTop)).toBeLessThan(2);
+    } else {
+      expect(after.mainScroll).toBeGreaterThan(200); expect(after.detailScroll).toBe(0);
+      expect(after.top).toBeLessThan(before.top - 200);
+    }
+    await screenshot(`pre-fleet-scroll-${viewport.width}-${viewport.height}`);
+  });
+  it('removes the global temporary-mode panel from Bot configuration', async () => {
+    await openBot();
+    expect(await page.locator('[data-session-prompt-injection-fleet]').count()).toBe(0);
+    expect(await page.locator('.bd-page-utilities [data-session-prompt-injection-bulk]').count()).toBe(0);
+    await screenshot('bot-no-global-panel');
+  });
+  it('retains the bounded fullscreen layout in the Oncall tab', async () => {
+    await openBot(); await page.locator('#bd-tab-oncall').click();
+    await page.locator('#bd-panel-oncall:not([hidden])').waitFor();
+    expect(await page.locator('main').evaluate(node => getComputedStyle(node).overflowY)).toBe('hidden');
+    // Oncall 全屏态必须连同拆分出去的资料概览（身份头 + 摘要）一起隐藏，不能只藏导航 chrome。
+    expect(await page.locator('.bd-profile-overview').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-head').isVisible()).toBe(false);
+    expect(await page.locator('.bd-profile-chrome').isVisible()).toBe(false);
+  });
   it('places the Bot action in Advanced and submits only that Bot', async () => {
     await openBot();
     expect(await page.locator('[data-session-prompt-injection-bulk]').count()).toBe(1);
@@ -170,33 +220,4 @@ describe('existing-session updates inside prompt injection settings', () => {
     await screenshot('agent-readonly'); expect(calls).toHaveLength(0);
   });
 
-  const fleet = () => page.locator('[data-session-prompt-injection-fleet]');
-  async function openFleet() {
-    await page.goto(`${origin}/?scenario=${scenario}#/bot-defaults?bot=bot-alpha`);
-    await fleet().waitFor();
-  }
-  it('restores the fleet entry: all bots with the temporary mode and confirmation', async () => {
-    await openFleet();
-    expect(await fleet().locator('input[type="checkbox"]').first().isChecked()).toBe(true);
-    await fleet().getByRole('button').click();
-    const dialog = page.locator('dialog[open]'); await dialog.waitFor();
-    expect(await dialog.innerText()).toContain('所有 3 个 Bot');
-    expect(await dialog.innerText()).toContain('临时模式');
-    await screenshot('fleet-confirmation');
-    await dialog.locator('.btn-primary').click();
-    await expect.poll(() => calls).toEqual([{ mode: 'none', botIds: ['bot-alpha', 'bot-beta', 'bot-gamma'] }]);
-    await expect.poll(() => fleet().locator('.session-injection-result').count()).toBe(3);
-    await screenshot('fleet-all-updated');
-  });
-  it('submits a fleet subset with the chosen mode', async () => {
-    await openFleet();
-    await fleet().locator('input[type="checkbox"]').first().uncheck();
-    await fleet().locator('.session-injection-fleet-bots input[type="checkbox"]').first().check();
-    await fleet().locator('select').selectOption('default');
-    await fleet().getByRole('button').click();
-    const dialog = page.locator('dialog[open]'); await dialog.waitFor();
-    expect(await dialog.innerText()).toContain('选中的 1 个 Bot');
-    await dialog.locator('.btn-primary').click();
-    await expect.poll(() => calls).toEqual([{ mode: 'default', botIds: ['bot-alpha'] }]);
-  });
 });

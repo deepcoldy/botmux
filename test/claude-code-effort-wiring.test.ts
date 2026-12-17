@@ -5,12 +5,17 @@
  * so the adapter must filter rather than forward the shared type blindly.
  */
 import { describe, it, expect, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
 // buildArgs resolves the binary via resolveCommand; return it as-is so the
 // emitted flags can be asserted without shelling out.
-vi.mock('../src/adapters/cli/registry.js', async (orig) => {
-  const actual = await orig<typeof import('../src/adapters/cli/registry.js')>();
-  return { ...actual, resolveCommand: (bin: string) => bin };
+vi.mock('../src/adapters/cli/registry.js', function () {
+  type Registry = typeof import('../src/adapters/cli/registry.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/adapters/cli/registry.js') as Registry,
+    { resolveCommand: (bin: string) => bin },
+  );
 });
 
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';

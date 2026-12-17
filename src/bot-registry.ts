@@ -2590,6 +2590,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterRecipients?: boolean;
+  /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
+  replyFooterSession?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */

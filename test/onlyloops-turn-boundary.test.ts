@@ -138,3 +138,24 @@ it('holds the 17th pending OnlyLoops turn in the worker until the runner drains'
   expect(s.cliAdapter.writeInput).toHaveBeenCalledOnce();
   expect(s.pendingMessages).toEqual([]);
 });
+
+it('steers interactive follow-ups after mid-turn IM final delivery without rotating host capture', async () => {
+  const { s, flush } = liveTurn();
+  s.currentBotmuxDispatchAttempt = undefined;
+  s.shouldStopPendingBatch = () => false;
+  s.pendingMessages.length = 0;
+  s.pendingMessages.push(
+    { turnId: 'follow-b', content: 'second question' },
+    { turnId: 'follow-c', content: 'third question' },
+  );
+  await flush();
+  expect(s.currentBotmuxTurnId).toBe('host');
+  expect(s.markTurnRetired).not.toHaveBeenCalled();
+  expect(s.pendingMessages).toEqual([]);
+  expect(s.cliAdapter.writeInput).toHaveBeenCalledTimes(2);
+  expect(s.queuedTypeAheadTurns.map((q: { turnId: string }) => q.turnId)).toEqual(['follow-b', 'follow-c']);
+  const deliver = vi.fn();
+  new MinimaxFinalReceiver(deliver).accept('final', { turnId: 'host', content: 'done' },
+    { turnId: s.currentBotmuxTurnId, dispatchAttempt: s.currentBotmuxDispatchAttempt });
+  expect(deliver).toHaveBeenCalledOnce();
+});

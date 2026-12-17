@@ -1,4 +1,6 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
+import { normalizeReplyFooter } from '../../src/services/reply-footer.js';
+import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 /** Execute a production closure with explicit host dependencies, matching the
@@ -151,6 +153,9 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
   if (key === 'sessionPromptInjection') return sessionPromptInjection;
   if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
+  if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
+  if (key === 'replyFooterPresentation') return replyFooterPresentation;
+  if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
@@ -162,6 +167,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text is delivered standalone. Source-sliced delivery harnesses use
+  // minimal ds fixtures without commentary state; no-op the helper here (the
+  // real removal is covered through the full handler in recall-frozen-cards).
+  if (key === 'discardPublicCommentaryText') return () => false;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;

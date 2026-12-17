@@ -180,7 +180,8 @@ import {
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
-  isolationPanePolicyDigest,
+  isolationPanePolicyDigestSet,
+  isolationReattachPolicyDigestFields,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
 import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
@@ -541,6 +542,11 @@ import {
 } from './core/plugins/mcp/session-runtime.js';
 import { prepareCliPluginGeneration } from './core/plugins/cli-generation.js';
 import { prepareSessionWikiPointer } from './core/wiki/index.js';
+import {
+  collectCompiledWikiCliCredentialRoots,
+  COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS,
+  type CompiledWikiCliCredentialSource,
+} from './core/wiki/cli-credential-roots.js';
 import { sessionSkillManifestPath } from './core/skills/manifest-store.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import {
@@ -975,6 +981,7 @@ import { builtinSkillBlockForInjectsSessionContext } from './skills/injection-mo
 import { whiteboardEnabled } from './services/whiteboard-store.js';
 import {
   prepareDirectSandbox,
+  resolveSandboxPinnedReadonlyDirectory,
   prepareCredentialOnlySandbox,
   credentialOnlySandboxAvailable,
   prepareCredentialOnlyRelayOutbox,
@@ -3844,56 +3851,94 @@ function stopSessionMcpGatewayHost(): void {
   });
 }
 
-function resolveWorkerWikiExtraDenyRoots(
+function resolveWorkerEffectiveWikiDenySnapshot(
   dataDir: string | undefined,
   loadedBotsConfigPath?: string,
   homeDir: string = homedir(),
   sessionCfg?: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
     'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
   >,
-): string[] {
-  const norm = (p: string): string => {
-    try { return realpathSync(p); } catch { return resolve(p); }
+  env: NodeJS.ProcessEnv = process.env,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
+): { readonly extraDenyRoots: readonly string[] } {
+  const canonicalizeNearest = (p: string): string => {
+    const abs = resolve(p);
+    try { return realpathSync(abs); } catch { /* walk up to nearest existing ancestor */ }
+    const trailing: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      trailing.unshift(cursor.slice(parent.length).replace(/^[\\/]+/, ''));
+      cursor = parent;
+      try {
+        return join(realpathSync(cursor), ...trailing);
+      } catch {
+        // Keep walking up.
+      }
+    }
   };
   const resolvedHome = resolve(homeDir);
-  const canonicalHome = norm(resolvedHome);
+  const canonicalHome = canonicalizeNearest(resolvedHome);
+  const homeRoots = [...new Set([resolvedHome, canonicalHome])];
   const isHomeOrRootOrAncestor = (candidate: string): boolean => {
     const abs = resolve(candidate);
-    const canon = norm(abs);
+    const canon = canonicalizeNearest(abs);
     for (const target of [abs, canon]) {
       if (target === '/' || target === resolvedHome || target === canonicalHome) return true;
-      for (const h of [resolvedHome, canonicalHome]) {
+      for (const h of homeRoots) {
         if (h.startsWith(target === '/' ? '/' : `${target}/`)) return true;
       }
     }
     return false;
   };
-  const roots = new Set<string>([join(resolvedHome, '.botmux')]);
+  const roots = new Set<string>();
+  const addRoot = (rawPath: string): void => {
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0) return;
+    if (trimmed === '~') {
+      for (const h of homeRoots) roots.add(h);
+      return;
+    }
+    if (trimmed.startsWith('~/')) {
+      const sub = trimmed.slice(2);
+      for (const h of homeRoots) {
+        const joined = join(h, sub);
+        roots.add(resolve(joined));
+        roots.add(canonicalizeNearest(joined));
+      }
+      return;
+    }
+    const absolute = resolve(sessionCfg?.workingDir ?? process.cwd(), trimmed);
+    roots.add(absolute);
+    roots.add(canonicalizeNearest(absolute));
+  };
+
+  for (const h of homeRoots) {
+    addRoot(join(h, '.botmux'));
+  }
   if (dataDir) {
-    roots.add(dataDir);
+    addRoot(dataDir);
     const botmuxHomeDir = dirname(dataDir);
     if (!isHomeOrRootOrAncestor(botmuxHomeDir)) {
-      roots.add(botmuxHomeDir);
+      addRoot(botmuxHomeDir);
     } else {
-      roots.add(join(botmuxHomeDir, 'bots'));
+      addRoot(join(botmuxHomeDir, 'bots'));
     }
   }
   if (loadedBotsConfigPath) {
-    roots.add(loadedBotsConfigPath);
+    addRoot(loadedBotsConfigPath);
     const cfgDir = dirname(loadedBotsConfigPath);
     if (!isHomeOrRootOrAncestor(cfgDir)) {
-      roots.add(cfgDir);
+      addRoot(cfgDir);
     }
   }
   // Session-scoped deny boundaries (user sandbox denies, extra read-deny paths,
-  // bytedcli credential roots) must gate the pointer exactly as they gate
-  // buildFsPolicy; otherwise a wiki root overlapping one could still inject its
-  // index.md even though the sandbox mount fails closed.
-  // Protected MCP file-backed secret paths (each capability secret.path is
-  // normalized into protectedHomePaths). A secret file may legally live under a
-  // wiki root; the pointer must not host-read it into the prompt even though the
-  // sandbox denies the same file.
+  // bytedcli credential roots, protected MCP file-backed secret paths, and
+  // custom CLI/keystore env roots) feed ONE shared snapshot reused identically
+  // by the host pointer loader, Darwin digest resolution, and buildFsPolicy.
   const protectedMcpRoots = sessionCfg?.protectedMcpPolicy
     ? protectedMcpHomePaths(homeDir, sessionCfg.protectedMcpPolicy)
     : [];
@@ -3903,9 +3948,48 @@ function resolveWorkerWikiExtraDenyRoots(
     ...(sessionCfg?.bytedcliContainment?.credentialRoots ?? []),
     ...protectedMcpRoots,
   ]) {
-    if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) roots.add(denyRoot.trim());
+    if (typeof denyRoot === 'string' && denyRoot.trim().length > 0) addRoot(denyRoot);
   }
-  return [...roots];
+  const rawLarkDataDir = env.LARKSUITE_CLI_DATA_DIR?.trim();
+  for (const h of homeRoots) {
+    const larkStore = typeof resolveLarkCliLinuxStoreDir === 'function'
+      ? resolveLarkCliLinuxStoreDir(rawLarkDataDir, h)
+      : (rawLarkDataDir && rawLarkDataDir.startsWith('/')
+          ? join(resolve(rawLarkDataDir), 'lark-cli')
+          : join(h, '.local', 'share', 'lark-cli'));
+    if (larkStore && !isHomeOrRootOrAncestor(larkStore)) {
+      addRoot(larkStore);
+    }
+  }
+  for (const envKey of COMPILED_WIKI_CLI_CREDENTIAL_ENV_KEYS) {
+    const envRoot = env[envKey]?.trim();
+    if (envRoot) addRoot(envRoot);
+  }
+  for (const credentialRoot of collectCompiledWikiCliCredentialRoots({
+    cliConfigDir: sessionCfg?.cliConfigDir,
+    env: sessionCfg?.env,
+    claudeDataDir: cliCredentialSource?.claudeDataDir,
+    authPaths: cliCredentialSource?.authPaths,
+    spawnEnv: cliCredentialSource?.spawnEnv,
+  })) {
+    addRoot(credentialRoot);
+  }
+  return { extraDenyRoots: [...roots] };
+}
+
+function resolveWorkerWikiExtraDenyRoots(
+  dataDir: string | undefined,
+  loadedBotsConfigPath?: string,
+  homeDir: string = homedir(),
+  sessionCfg?: Pick<
+    Extract<DaemonToWorker, { type: 'init' }>,
+    'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
+  >,
+  env: NodeJS.ProcessEnv = process.env,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
+): string[] {
+  return [...resolveWorkerEffectiveWikiDenySnapshot(dataDir, loadedBotsConfigPath, homeDir, sessionCfg, env, cliCredentialSource).extraDenyRoots];
 }
 
 function applyWorkerWikiChildEnv(
@@ -3924,11 +4008,13 @@ function applyWorkerWikiChildEnv(
 function resolveWorkerDarwinWikiReadonlyRoots(
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots' | 'loadedBotsConfigPath'
       | 'sandboxPaths' | 'readDenyExtraPaths' | 'bytedcliContainment' | 'protectedMcpPolicy'
+      | 'cliConfigDir' | 'env' | 'workingDir'
   >,
   dataDir: string | undefined,
   pluginGenerationPrepared = false,
+  cliCredentialSource?: CompiledWikiCliCredentialSource,
 ): string[] {
   if (cfg.promptInjection === 'none') return [];
   if (pluginGenerationPrepared && cfg.wikiReadonlyRoots?.length) {
@@ -3940,14 +4026,27 @@ function resolveWorkerDarwinWikiReadonlyRoots(
   const globalCfg = typeof readGlobalConfig === 'function' ? readGlobalConfig() : undefined;
   const effectiveConfig = bot.compiledWiki ?? globalCfg?.compiledWiki;
   if (!effectiveConfig) return [];
-  const extraDenyRoots = typeof resolveWorkerWikiExtraDenyRoots === 'function'
-    ? resolveWorkerWikiExtraDenyRoots(
-        dataDir,
-        cfg.loadedBotsConfigPath,
-        homedir(),
-        cfg,
-      )
-    : undefined;
+  const extraDenyRoots = pluginGenerationPrepared && cfg.wikiEffectiveDenyRoots
+    ? cfg.wikiEffectiveDenyRoots
+    : typeof resolveWorkerEffectiveWikiDenySnapshot === 'function'
+      ? resolveWorkerEffectiveWikiDenySnapshot(
+          dataDir,
+          cfg.loadedBotsConfigPath,
+          homedir(),
+          cfg,
+          process.env,
+          cliCredentialSource,
+        ).extraDenyRoots
+      : typeof resolveWorkerWikiExtraDenyRoots === 'function'
+        ? resolveWorkerWikiExtraDenyRoots(
+            dataDir,
+            cfg.loadedBotsConfigPath,
+            homedir(),
+            cfg,
+            process.env,
+            cliCredentialSource,
+          )
+        : undefined;
   const pointer = prepareSessionWikiPointer({
     config: effectiveConfig,
     promptInjection: cfg.promptInjection,
@@ -3959,12 +4058,13 @@ function resolveWorkerDarwinWikiReadonlyRoots(
 function buildWorkerDarwinIsolationPolicyDigest(opts: {
   cfg: Pick<
     Extract<DaemonToWorker, { type: 'init' }>,
-    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'protectedMcpPolicy' | 'workingDir' | 'cliId'
+    'larkAppId' | 'pluginBindings' | 'skillPolicy' | 'compiledWiki' | 'promptInjection' | 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots' | 'loadedBotsConfigPath' | 'readDenyExtraPaths' | 'sandboxPaths' | 'bytedcliContainment' | 'protectedMcpPolicy' | 'workingDir' | 'cliId' | 'cliConfigDir' | 'env'
   >;
   dataDir: string | undefined;
   pluginGenerationPrepared?: boolean;
   readIsolation: boolean;
   writeSandbox: boolean;
+  scratchSandbox: boolean;
   writeAllowExtraPaths: string[];
   homeDir: string;
   osUserHomeDir: string;
@@ -3972,17 +4072,20 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   sessionDataDir: string;
   resolvedBin: string;
   canonicalPolicyPath: (p: string | undefined) => string;
-}): string {
+  cliCredentialSource?: CompiledWikiCliCredentialSource;
+}): { current: string; additional: readonly string[] } {
   const wikiReadonlyRoots = typeof resolveWorkerDarwinWikiReadonlyRoots === 'function'
     ? resolveWorkerDarwinWikiReadonlyRoots(
         opts.cfg,
         opts.dataDir,
         opts.pluginGenerationPrepared === true,
+        opts.cliCredentialSource,
       )
     : (opts.pluginGenerationPrepared === true ? (opts.cfg.wikiReadonlyRoots ?? []) : []);
-  return isolationPanePolicyDigest({
+  return isolationPanePolicyDigestSet({
     readIsolation: opts.readIsolation,
     writeSandbox: opts.writeSandbox,
+    scratchSandbox: opts.scratchSandbox,
     readDenyExtraPaths: [
       ...(opts.cfg.readDenyExtraPaths ?? []),
       ...(opts.cfg.sandboxPaths?.deny ?? []),
@@ -4005,13 +4108,14 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
 }
 
 function buildWorkerSandboxFsPolicy(
-  baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots'>,
-  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'wikiReadonlyRoots'>,
+  baseCtx: Omit<FsPolicyContext, 'wikiReadonlyRoots' | 'wikiExtraDenyRoots'>,
+  cfg: Pick<Extract<DaemonToWorker, { type: 'init' }>, 'wikiReadonlyRoots' | 'wikiEffectiveDenyRoots'>,
   keepExistingFn: (paths: (string | undefined)[]) => string[],
 ): FsPolicy {
   return buildFsPolicy({
     ...baseCtx,
     wikiReadonlyRoots: keepExistingFn(cfg.wikiReadonlyRoots ?? []),
+    ...(cfg.wikiEffectiveDenyRoots?.length ? { wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots } : {}),
   });
 }
 
@@ -4062,6 +4166,28 @@ function refreshCliPluginGeneration(
           envUnset: cfg.envUnset,
         })
       : adapter.skillsDir;
+  const wikiDenySnapshot = typeof resolveWorkerEffectiveWikiDenySnapshot === 'function'
+    ? resolveWorkerEffectiveWikiDenySnapshot(
+        config.session.dataDir,
+        cfg.loadedBotsConfigPath,
+        homedir(),
+        cfg,
+        process.env,
+        adapter,
+      )
+    : typeof resolveWorkerWikiExtraDenyRoots === 'function'
+      ? {
+          extraDenyRoots: resolveWorkerWikiExtraDenyRoots(
+            config.session.dataDir,
+            cfg.loadedBotsConfigPath,
+            homedir(),
+            cfg,
+            process.env,
+            adapter,
+          ),
+        }
+      : undefined;
+  cfg.wikiEffectiveDenyRoots = wikiDenySnapshot ? [...wikiDenySnapshot.extraDenyRoots] : undefined;
   const generation = prepareCliPluginGeneration({
     sessionId: cfg.sessionId,
     bot,
@@ -4086,14 +4212,7 @@ function refreshCliPluginGeneration(
       ? deliveredPluginSkillCatalogFingerprint : undefined,
     previousWikiIndexFingerprint: preserveUnchangedCatalog || sameAutoSession
       ? deliveredWikiIndexFingerprint : undefined,
-    wikiExtraDenyRoots: typeof resolveWorkerWikiExtraDenyRoots === 'function'
-      ? resolveWorkerWikiExtraDenyRoots(
-          config.session.dataDir,
-          cfg.loadedBotsConfigPath,
-          homedir(),
-          cfg,
-        )
-      : undefined,
+    wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots,
     locale: cfg.locale,
   });
   for (const diagnostic of generation.diagnostics) log(`Plugin generation: ${diagnostic}`);
@@ -4196,7 +4315,10 @@ function prepareIsolatedCodexRpcHome(
   const dataDir = process.env.SESSION_DATA_DIR;
   if (!dataDir) throw new Error('[codex-auth] isolated RPC requires SESSION_DATA_DIR');
   const botHome = botHomePath(dirname(dataDir), cfg.larkAppId);
-  const home = seedIsolatedCodexHome({ botHome, mode: 'isolated', log });
+  const envSbx = process.env.BOTMUX_SANDBOX;
+  const stripHostExtensions = envSbx === '1' || envSbx === 'oncall'
+    || (envSbx !== 'scratch' && (cfg.readIsolation === true || cfg.sandbox === true || cfg.sandbox === 'oncall'));
+  const home = seedIsolatedCodexHome({ botHome, mode: 'isolated', log, ...(stripHostExtensions ? { stripHostExtensions: true } : {}) });
   if (cfg.cliInstanceBinding && realpathSync(cfg.cliInstanceBinding.codexHome) !== home) {
     throw new Error('[codex-auth] isolated RPC home does not match the saved binding');
   }
@@ -4435,6 +4557,8 @@ function provisionIsolatedBotHome(
   qoderEnv?: Readonly<Record<string, string | undefined>>,
   /** Validated host Qoder root captured before redirect and outside managed BOT_HOMEs. */
   qoderSourceDir?: string,
+  /** Strip host personal MCP/plugin/hook/project/skill sections from Codex config.toml (oncall sandbox). */
+  stripHostCodexExtensions = false,
 ): void {
   try {
     if (isClaude) {
@@ -4525,7 +4649,7 @@ function provisionIsolatedBotHome(
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
       // refresh them later.
-      seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log });
+      seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log, stripHostExtensions: stripHostCodexExtensions });
     }
   } catch (e) {
     if (cliId === 'atomcode') throw e;
@@ -10433,7 +10557,20 @@ let currentTurnSteerPromoted = false;
 let currentPromotedAbsorbedTurn = false;
 let currentPromotedFromTurnId: string | undefined;
 let currentPromotedFromDispatchAttempt: number | undefined;
-const onlyloopsRunnerState: { activeTurn?: { turnId: string; dispatchAttempt?: number; nativeSessionId?: string; consumed?: boolean } } = {};
+const onlyloopsRunnerState: {
+  activeTurn?: {
+    turnId: string;
+    dispatchAttempt?: number;
+    nativeSessionId?: string;
+    consumed?: boolean;
+    steeredTurns?: Array<{
+      turnId: string;
+      dispatchAttempt?: number;
+      acceptedAtMs?: number;
+      linkRefMode?: 'observe' | 'enabled';
+    }>;
+  };
+} = {};
 interface AntigravityReconcileHint {
   textSha256: string;
   sampledTranscriptPath?: string;
@@ -13238,17 +13375,20 @@ type FinalDeliverySettlementAuthorization =
 /** Distinguish an immutable final decision from a legacy marker and from an
  * actually unreadable/incomplete ledger. Unknown state authorizes neither a
  * settlement nor a promotion: the incoming write must retain its queue head. */
-function finalDeliverySettlementAuthorization(hostTurnId: string): FinalDeliverySettlementAuthorization {
+function finalDeliverySettlementAuthorization(
+  hostTurnId: string,
+  hostDispatchAttempt: number | undefined = currentBotmuxDispatchAttempt,
+): FinalDeliverySettlementAuthorization {
   const dataDir = process.env.SESSION_DATA_DIR;
   const larkAppId = lastInitConfig?.larkAppId;
   if (!dataDir || !sessionId || !larkAppId) return { kind: 'unknown' };
   try {
     const record = new TurnSendLedger(dataDir).read({
       larkAppId, sessionId, turnId: hostTurnId,
-      ...(currentBotmuxDispatchAttempt !== undefined ? { dispatchAttempt: currentBotmuxDispatchAttempt } : {}),
+      ...(hostDispatchAttempt !== undefined ? { dispatchAttempt: hostDispatchAttempt } : {}),
     });
     if (!record) return { kind: 'legacy' };
-    if (record.dispatchAttempt !== currentBotmuxDispatchAttempt || !record.final) return { kind: 'unknown' };
+    if (record.dispatchAttempt !== hostDispatchAttempt || !record.final) return { kind: 'unknown' };
     return { kind: 'ledger', turnIds: new Set(record.final.settledAbsorbedTurnIds ?? []) };
   } catch (error: any) {
     log(`Could not read absorbed-turn settlement authorization: ${error?.message ?? error}`);
@@ -35812,6 +35952,9 @@ async function handleTrustedCodexAppMarker(
       ? payload.hostDispatchAttempt : undefined;
     const steeredNativeSessionId = typeof payload.nativeSessionId === 'string' && payload.nativeSessionId
       ? payload.nativeSessionId : undefined;
+    const runnerAcceptedAtMs = typeof payload.acceptedAtMs === 'number'
+      && Number.isFinite(payload.acceptedAtMs) && payload.acceptedAtMs >= 0
+      ? payload.acceptedAtMs : undefined;
     if (!steeredTurnId || !hostTurnId || steeredTurnId === hostTurnId) return false;
     const matchesCurrentHost = hostTurnId === currentBotmuxTurnId
       && (hostAttempt === undefined || hostAttempt === currentBotmuxDispatchAttempt);
@@ -35828,12 +35971,38 @@ async function handleTrustedCodexAppMarker(
       && steeredTurnId === currentBotmuxTurnId
       && (steeredAttempt === undefined || steeredAttempt === currentBotmuxDispatchAttempt);
     if (!matchedQueued && !matchesCurrentSteered) return false;
+    const resolvedSteeredAttempt = matchedQueued ? matchedQueued.dispatchAttempt : currentBotmuxDispatchAttempt;
+    if (typeof onlyloopsRunnerState !== 'undefined') {
+      if (!onlyloopsRunnerState.activeTurn && matchesCurrentHost) {
+        onlyloopsRunnerState.activeTurn = {
+          turnId: hostTurnId,
+          ...(resolvedHostAttempt !== undefined ? { dispatchAttempt: resolvedHostAttempt } : {}),
+          ...(steeredNativeSessionId ? { nativeSessionId: steeredNativeSessionId } : {}),
+        };
+      }
+      const activeHost = onlyloopsRunnerState.activeTurn;
+      if (activeHost && activeHost.turnId === hostTurnId && activeHost.dispatchAttempt === resolvedHostAttempt) {
+        activeHost.steeredTurns ??= [];
+        const existingSteered = activeHost.steeredTurns.find(entry =>
+          entry.turnId === steeredTurnId && entry.dispatchAttempt === resolvedSteeredAttempt);
+        if (!existingSteered) {
+          activeHost.steeredTurns.push({
+            turnId: steeredTurnId,
+            ...(resolvedSteeredAttempt !== undefined ? { dispatchAttempt: resolvedSteeredAttempt } : {}),
+            // Older runners omit this edge. Never substitute worker receipt
+            // time: OSC delay can otherwise invert acceptance vs host final.
+            ...(runnerAcceptedAtMs !== undefined ? { acceptedAtMs: runnerAcceptedAtMs } : {}),
+            ...(matchedQueued?.linkRefMode ? { linkRefMode: matchedQueued.linkRefMode } : {}),
+          });
+        }
+      }
+    }
     acknowledgeNativeInputConsumed(
       steeredTurnId,
       'onlyloops_acp_steer',
       steeredNativeSessionId,
       undefined,
-      matchedQueued ? matchedQueued.dispatchAttempt : currentBotmuxDispatchAttempt,
+      resolvedSteeredAttempt,
       {
         hostTurnId,
         ...(resolvedHostAttempt !== undefined ? { hostDispatchAttempt: resolvedHostAttempt } : {}),
@@ -35844,6 +36013,15 @@ async function handleTrustedCodexAppMarker(
       appTurnId: hostTurnId,
       turnId: steeredTurnId,
     });
+    return true;
+  }
+
+  if (kind === 'commentary' && control && isCodexAppCliId(lastInitConfig?.cliId)) {
+    const marker = normalizeCodexAppCotMarker(payload);
+    const entry = marker?.entries[0];
+    if (!marker || marker.entries.length !== 1 || entry?.kind !== 'text') return false;
+    const turn = codexAppTurnDispatchQueue.findByTurnId(marker.turnId);
+    if (turn) send({ type: 'codex_commentary', turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt, text: entry.text });
     return true;
   }
 
@@ -36381,6 +36559,92 @@ async function handleTrustedCodexAppMarker(
     if (deliverableContent.trim().length === 0 && finalContent.trim().length > 0) {
       suppressDelivery = true;
     }
+    let onlyloopsSteeredAttributionStartMs: number | undefined;
+    if (lastInitConfig?.cliId === 'onlyloops'
+      && deliverableContent
+      && !suppressDelivery
+      && outcome.status === 'completed'
+      && Array.isArray(payload.steeredTurns)
+      && payload.steeredTurns.length > 0) {
+      const priorSteered = typeof onlyloopsRunnerState !== 'undefined'
+        ? onlyloopsRunnerState.activeTurn?.steeredTurns
+        : undefined;
+      let lastSteered: {
+        turnId: string;
+        dispatchAttempt?: number;
+        acceptedAtMs?: number;
+        linkRefMode?: 'observe' | 'enabled';
+      } | undefined;
+      for (const raw of payload.steeredTurns) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const rec = raw as Record<string, unknown>;
+        const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
+        const memberAttempt = typeof rec.dispatchAttempt === 'number' && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
+          ? rec.dispatchAttempt : undefined;
+        if (!memberTurnId) continue;
+        const matchedQueued = queuedTypeAheadTurns.find(q =>
+          q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
+        const matchedTracked = priorSteered?.find(q =>
+          q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
+        const matched = matchedQueued ?? matchedTracked;
+        // Select the newest still-live member. Checking only after the loop lets
+        // one cancelled tail suppress an earlier member that still needs output.
+        if (!matched || turnTerminalEmitted(matched.turnId, matched.dispatchAttempt)) continue;
+        lastSteered = {
+          turnId: matched.turnId,
+          ...(matched.dispatchAttempt !== undefined ? { dispatchAttempt: matched.dispatchAttempt } : {}),
+          ...(matchedTracked?.acceptedAtMs !== undefined ? { acceptedAtMs: matchedTracked.acceptedAtMs } : {}),
+          ...(matched.linkRefMode ? { linkRefMode: matched.linkRefMode } : {}),
+        };
+      }
+      if (lastSteered
+        && (lastSteered.turnId !== turnId || lastSteered.dispatchAttempt !== dispatchAttempt)
+        && !turnTerminalEmitted(lastSteered.turnId, lastSteered.dispatchAttempt)) {
+        // Case 2 may have reconciled native host A to promoted current B.
+        // Closure evidence belongs to A's explicit final, not B's independent
+        // ledger/markers. The reconciled host identity was already authenticated
+        // above, including its native dispatch attempt.
+        const evidenceTurnId = onlyloopsReconciledHostTurn?.turnId ?? turnId;
+        const evidenceDispatchAttempt = onlyloopsReconciledHostTurn
+          ? onlyloopsReconciledHostTurn.dispatchAttempt
+          : dispatchAttempt;
+        const evidenceIsCurrent = turnId === currentBotmuxTurnId
+          && dispatchAttempt === currentBotmuxDispatchAttempt;
+        const auth = typeof finalDeliverySettlementAuthorization === 'function'
+          && (onlyloopsReconciledHostTurn !== undefined || evidenceIsCurrent)
+          ? finalDeliverySettlementAuthorization(evidenceTurnId, evidenceDispatchAttempt)
+          : undefined;
+        let closedWithoutLastSteered = false;
+        if (auth?.kind === 'ledger') {
+          closedWithoutLastSteered = !auth.turnIds.has(lastSteered.turnId);
+        } else if (lastSteered.acceptedAtMs !== undefined) {
+          const hostFinalMarkers = readSendMarkers().filter(marker =>
+            marker.turnId === evidenceTurnId
+            && marker.dispatchAttempt === evidenceDispatchAttempt
+            && marker.responseKind === 'final');
+          closedWithoutLastSteered = hostFinalMarkers.length > 0
+            && hostFinalMarkers.every(marker => marker.sentAtMs < lastSteered!.acceptedAtMs!);
+        }
+        if (closedWithoutLastSteered) {
+          if (!onlyloopsReconciledHostTurn) {
+            onlyloopsReconciledHostTurn = {
+              turnId,
+              ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+            };
+          }
+          nativeTurnId = onlyloopsReconciledHostTurn.turnId;
+          turnId = lastSteered.turnId;
+          dispatchAttempt = lastSteered.dispatchAttempt;
+          if (lastSteered.linkRefMode) linkRefMode = lastSteered.linkRefMode;
+          onlyloopsSteeredAttributionStartMs = lastSteered.acceptedAtMs;
+          log(
+            `${cliName()} attributed post-final steered ACP output from host `
+            + `${onlyloopsReconciledHostTurn.turnId.substring(0, 12)} to steered turn `
+            + `${turnId.substring(0, 12)}`,
+          );
+        }
+      }
+    }
     // A native failure is a separate diagnostic, not a duplicate model reply.
     // Earlier explicit output must not hide the budget/execution failure.
     if (deliverableContent && startedAtMs !== undefined && outcome.status === 'completed') {
@@ -36394,7 +36658,7 @@ async function handleTrustedCodexAppMarker(
       // be invisible and a longer-than-send narration would leak (same class as
       // the transcript-path bug this fixes).
       const gateInput = bridgeGateInputForTurn(sessionId, { turnId, dispatchAttempt }, {
-        markTimeMs: startedAtMs,
+        markTimeMs: onlyloopsSteeredAttributionStartMs ?? startedAtMs,
         isLocal: false,
         finalText: finalContent,
       }, lastInitConfig?.chatId, lastInitConfig?.rootMessageId);
@@ -36603,6 +36867,9 @@ async function handleTrustedCodexAppMarker(
     });
     const onlyloopsSteeredMembers: Array<{ turnId: string; dispatchAttempt?: number }> = [];
     if (lastInitConfig?.cliId === 'onlyloops') {
+      const priorOnlyloopsSteered = typeof onlyloopsRunnerState !== 'undefined'
+        ? onlyloopsRunnerState.activeTurn?.steeredTurns
+        : undefined;
       if (typeof onlyloopsRunnerState !== 'undefined') {
         onlyloopsRunnerState.activeTurn = undefined;
       }
@@ -36614,10 +36881,13 @@ async function handleTrustedCodexAppMarker(
           const memberTurnId = typeof rec.turnId === 'string' && rec.turnId ? rec.turnId : undefined;
           const memberAttempt = typeof rec.dispatchAttempt === 'number' && Number.isInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0
             ? rec.dispatchAttempt : undefined;
-          if (!memberTurnId || memberTurnId === turnId) continue;
+          if (!memberTurnId || memberTurnId === turnId || memberTurnId === onlyloopsReconciledHostTurn?.turnId) continue;
           const matched = queuedTypeAheadTurns.find(q =>
-            q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
+            q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt))
+            ?? priorOnlyloopsSteered?.find(q =>
+              q.turnId === memberTurnId && (memberAttempt === undefined || q.dispatchAttempt === memberAttempt));
           if (!matched) continue;
+          if (turnTerminalEmitted(matched.turnId, matched.dispatchAttempt)) continue;
           const dedupKey = `${matched.turnId}\0${matched.dispatchAttempt ?? ''}`;
           if (seen.has(dedupKey)) continue;
           seen.add(dedupKey);
@@ -42430,23 +42700,36 @@ async function flushPending(): Promise<void> {
         syncQueuedTurnsFromMarkerDisk();
 
         let currentTurnFinalDelivered = currentTurnHasFinalEvidence();
-        // A tool can publish the IM final while OnlyLoops is still running the
-        // host prompt. Rotating capture now would reject that prompt's eventual
-        // ACP final, and steering into it could consume an already-closed reply.
-        // Check at the write edge because delivery can race the submission lock.
-        if (lastInitConfig?.cliId === 'onlyloops' && currentTurnFinalDelivered
+        // A tool (e.g. `botmux send --response-kind final`) can publish an IM
+        // final while OnlyLoops is still executing the host ACP prompt.
+        // - Ordinary steerable follow-ups stay on the type-ahead / steer path
+        //   without rotating capture: onlyloops-runner either steers them into
+        //   the active prompt (`steer_accepted`) or drains them right after the
+        //   host `final` (`turn_started`).
+        // - Durable / serial turns must not steer into an active host or rotate
+        //   capture over its eventual ACP `final`; wait for native completion.
+        const onlyloopsHostPromptBusy = lastInitConfig?.cliId === 'onlyloops'
+          && !!currentBotmuxTurnId
+          && !!item.turnId
+          && item.turnId !== currentBotmuxTurnId
           && (!promptReadyAtFlushStart || itemsWrittenInThisFlush > 0)
-          && currentBotmuxTurnId && item.turnId && item.turnId !== currentBotmuxTurnId
-          && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt)) {
+          && !(typeof retiredTurnIds !== 'undefined' && retiredTurnIds.has(currentBotmuxTurnId))
+          && !turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt);
+        const onlyloopsSteerableFollowUp = !durableWrite
+          && !durableTurnInFlight
+          && !item.vcMeetingImTurnOrigin
+          && !inputForcesSerialTurn(item, activeTurnAuthority.snapshot()?.caller);
+        const onlyloopsActiveTurnTypeAhead = onlyloopsHostPromptBusy && onlyloopsSteerableFollowUp;
+        if (onlyloopsHostPromptBusy && currentTurnFinalDelivered && !onlyloopsSteerableFollowUp) {
           waitForOnlyLoopsReady = true;
           throw new SubmissionWriteError('Waiting for OnlyLoops native completion', undefined, false);
         }
-        if (currentTurnFinalDelivered && queuedTypeAheadTurns.length > 0) {
+        if (!onlyloopsActiveTurnTypeAhead && currentTurnFinalDelivered && queuedTypeAheadTurns.length > 0) {
           advanceQueuedTypeAheadTurnAfterFinal();
           currentTurnFinalDelivered = currentTurnHasFinalEvidence();
         }
 
-        if (currentTurnFinalDelivered && queuedTypeAheadTurns.some(q =>
+        if (!onlyloopsActiveTurnTypeAhead && currentTurnFinalDelivered && queuedTypeAheadTurns.some(q =>
           q.inputConsumed === true
           && q.absorbedIntoTurnId === currentBotmuxTurnId
           && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt)) {
@@ -42468,13 +42751,14 @@ async function flushPending(): Promise<void> {
             && !!currentBotmuxTurnId
             && q.absorbedIntoTurnId === currentBotmuxTurnId
             && q.absorbedIntoDispatchAttempt === currentBotmuxDispatchAttempt));
-        const isTypeAhead = !!currentBotmuxTurnId
-          && !currentTurnFinalDelivered
-          && !!item.turnId
-          && item.turnId !== currentBotmuxTurnId
-          && (itemsWrittenInThisFlush > 0
-            || hasUnabsorbedQueuedTurn
-            || (!promptReadyAtFlushStart && !currentTurnAlreadyTerminated));
+        const isTypeAhead = onlyloopsActiveTurnTypeAhead
+          || (!!currentBotmuxTurnId
+            && !currentTurnFinalDelivered
+            && !!item.turnId
+            && item.turnId !== currentBotmuxTurnId
+            && (itemsWrittenInThisFlush > 0
+              || hasUnabsorbedQueuedTurn
+              || (!promptReadyAtFlushStart && !currentTurnAlreadyTerminated)));
         if (lastInitConfig?.cliId === 'traex') {
           lastTraexPromptCheckpoint = undefined;
           if (item.turnId && promptReadyAtFlushStart && itemsWrittenInThisFlush === 0
@@ -48040,7 +48324,7 @@ async function spawnCliBody(
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
-  const darwinIsolationPolicyDigest = process.platform === 'darwin'
+  const darwinIsolationPolicyDigestSet = process.platform === 'darwin'
     ? (typeof buildWorkerDarwinIsolationPolicyDigest === 'function'
       ? buildWorkerDarwinIsolationPolicyDigest({
           cfg,
@@ -48048,6 +48332,7 @@ async function spawnCliBody(
           pluginGenerationPrepared: opts.pluginGenerationPrepared === true,
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
           homeDir: homedir(),
           osUserHomeDir: userInfo().homedir,
@@ -48057,10 +48342,12 @@ async function spawnCliBody(
             ? (cliAdapter.sandboxExtraExecPaths?.()[0] ?? cliAdapter.resolvedBin)
             : cliAdapter.resolvedBin,
           canonicalPolicyPath,
+          cliCredentialSource: cliAdapter,
         })
-      : isolationPanePolicyDigest({
+      : isolationPanePolicyDigestSet({
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           readDenyExtraPaths: [
             ...(cfg.readDenyExtraPaths ?? []),
             ...(cfg.sandboxPaths?.deny ?? []),
@@ -48085,6 +48372,7 @@ async function spawnCliBody(
           ),
         }))
     : undefined;
+  const darwinIsolationPolicyDigest = darwinIsolationPolicyDigestSet?.current;
   const managedOriginChannelRequired = willReadIsolate
     || credentialOnlySeatbelt
     || credentialOnlyBwrap
@@ -48257,6 +48545,7 @@ async function spawnCliBody(
     sandboxRequested,
   });
   const willRedirectCliData = !scratchRequested && legacyHomePolicy && shouldRedirectCliData({
+    cliId: cfg.cliId,
     sandboxRequested,
     forcePerBotHome: isolatedCodexHomeRequested || credentialSourceHomeRequested,
     supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
@@ -48510,6 +48799,7 @@ async function spawnCliBody(
         atomcodeHostSourceDir,
         qoderEffectiveEnv,
         qoderHostConfigDir,
+        sandboxRequested && !scratchRequested,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Refuse malformed source/state and every auth override BEFORE any
@@ -48719,7 +49009,10 @@ async function spawnCliBody(
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
           requireOriginChannel: true,
-          policyDigest: managedOriginChannelPolicyDigest,
+          ...isolationReattachPolicyDigestFields({
+            policyDigest: managedOriginChannelPolicyDigest,
+            digestSet: darwinIsolationPolicyDigestSet,
+          }),
         } : {}),
       });
     // Every Linux bwrap pane (oncall / scratch file sandbox, credential-only)
@@ -50425,8 +50718,9 @@ async function spawnCliBody(
   // argv). Report it to the daemon right after wrapper rendering setup so the
   // daemon publishes identity material per this single source — the daemon
   // never derives sandbox/network facts itself.
+  const childWorkflowBinding = workflowLarkBindingMode(cfg);
   const childIdentityBinding = !!process.env.SESSION_DATA_DIR
-    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, workflowLarkBindingMode(cfg));
+    && usesLarkToolBinding({ ...cfg, larkToolBinding: true }, process.env.SESSION_DATA_DIR, childWorkflowBinding);
   const attestedLoopback = !!cfg.bytedcliContainment && !!sessionProtectedHttpEgressHost
     && cfg.protectedLoopbackProxyAttestation?.workerGeneration === cfg.bytedcliContainment.workerGeneration
     && childIdentityBinding && boundLark
@@ -50437,6 +50731,10 @@ async function spawnCliBody(
   const childIdentityModel = resolveIdentityStorageModel({
     attestedLoopback,
     platform: process.platform,
+    // An engaged RPC engine and its terminal viewer share these wrappers.
+    // Keep both on the engine's model when the viewer starts on Darwin.
+    backendType: !childWorkflowBinding && boundLark && !cfg.headless && !codexRpcEngine
+      ? effectiveBackendType : undefined,
     binding: childIdentityBinding,
     sandboxEngaged: spawnNetworkShape.sandboxEngaged,
     loopbackShared: spawnNetworkShape.loopbackShared,
@@ -50628,6 +50926,11 @@ async function spawnCliBody(
   // value explicitly: 'false' makes resolveBrandLabel() in the child return ''
   // for this bot; anything else is 'true' (absent config = default ON).
   childEnv.BOTMUX_CARD_BRAND_ENABLED = readGlobalConfig().dashboard?.cardBrandLabel === false ? 'false' : 'true';
+  if (cfg.cliId === 'antigravity' && cfg.followUpReply && cfg.publicProgressCard && !cfg.adoptMode) {
+    childEnv.BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED = '1';
+  } else {
+    delete childEnv.BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED;
+  }
   childEnv.BOTMUX_USAGE_DISPLAY = resolveUsageDisplay(cfg.larkAppId);
   childEnv.BOTMUX_SHOW_USAGE_QUOTA = resolveShowUsageQuota(cfg.larkAppId) ? 'true' : 'false';
   childEnv.BOTMUX_COST_DISPLAY = resolveCostDisplay(cfg.larkAppId);
@@ -51049,6 +51352,151 @@ async function spawnCliBody(
   // rewrites spawnBin/spawnArgs; the sandbox builders below take it as their
   // command. Only the local pty/tmux/hc backends run a sandbox around a local
   // command; other backends keep ignoring the wrapper under a sandbox.
+  // Builds the wrapperCli launch from the current spawnBin/spawnArgs. Runs at
+  // this spot for an unsandboxed spawn; for a file / scratch sandbox it runs
+  // BEFORE the sandbox wrapping (see wrapperInsideSandbox) so the wrapper is
+  // the program executed INSIDE the sandbox, never outside it.
+  // `insideSandbox`: the launch is handed to a sandbox whose fresh root binds
+  // canonical paths only, so every handoff path the wrapper launch carries
+  // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
+  // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
+  if (spawnGeneration !== cliSpawnGeneration || closeRequested) throw new CliSpawnSupersededError();
+  const applyWrapperCliLaunch = (opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } => {
+    if (!cfg.wrapperCli) return { applied: false };
+    // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
+    // the child will really run with — not the daemon's own. `locateOnPath`
+    // reads this process's env, so an ambient install shadowed a per-bot one.
+    // The layering MUST come from the shared buildEffectiveChildEnv: this site
+    // previously merged only childEnv + bot env and omitted the
+    // highest-precedence `mojo.env`, so a wrapper pinned via `mojo.env.PATH`
+    // lost to a same-named binary on the bot-level PATH.
+    const effectiveChildEnv = buildEffectiveChildEnv({
+      base: childEnv,
+      botEnv: perBotInjectEnv,
+      mojoEnv: effectiveBackendType === 'mojo'
+        ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+        : undefined,
+    });
+    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+      // Only the matching, bundled runner should ever receive a TMates profile.
+      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
+      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
+      spawnBin = launch.command;
+      spawnArgs = launch.args;
+      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
+      return { applied: true };
+    }
+    let aidenCodexShimDir: string | undefined;
+    // Session identity has NO channel other than the shim: when trigger-user
+    // auth / Lark tool binding injects the non-prefixed identity keys
+    // (SESSION_DATA_DIR / ZDOTDIR / BASH_ENV / GIT_ASKPASS,
+    // BOTMUX_LARK_TOOL_BINDING), aiden replaces Aiden's env but Codex does not
+    // forward its process env to the shells it spawns. Losing the shim would
+    // silently run tool shells as the machine owner, so fail the launch
+    // explicitly instead of degrading. Plain aiden-codex sessions (BOTMUX_*
+    // collaboration vars only) keep the old best-effort WARN behavior.
+    const aidenCodexIdentityShellEnv = cfg.triggerUserAuth?.enabled || boundLark;
+    const wiring = wrapperLaunchWiring({
+      insideSandbox: !!opts.insideSandbox,
+      sessionDataDir: process.env.SESSION_DATA_DIR,
+      identityDataDir,
+      resolveBin: (b: string) => locateOnEffectiveChildPath(b, effectiveChildEnv) ?? b,
+      realCliBin: cliAdapter!.resolvedBin,
+    });
+    if (wrapperIdentityTokens(cfg.wrapperCli).slice(0, 3).join(' ') === 'aiden x codex') {
+      try {
+        accessSync(cliAdapter!.resolvedBin, fsConstants.X_OK);
+        if (!wiring.shimDataDir) throw new Error('SESSION_DATA_DIR is unavailable');
+        aidenCodexShimDir = installAidenCodexShim(
+          join(sessionIdentityBinDir(wiring.shimDataDir, cfg.sessionId), 'aiden-codex'),
+        );
+      } catch (e) {
+        if (aidenCodexIdentityShellEnv) {
+          throw new Error(
+            'aiden x codex launch refused: session identity (trigger-user auth / Lark tool '
+            + `binding) requires the PATH shim, but it could not be installed: ${(e as Error).message}`,
+          );
+        }
+        log(`[aiden-codex] WARN reasoning/shell-env shim unavailable; `
+          + `Aiden default effort and machine-owner shell identity: ${(e as Error).message}`);
+      }
+    }
+    const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
+      ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
+      childPath: effectiveChildEnv.PATH,
+      aidenCodexRealBin: wiring.aidenCodexRealBin,
+      aidenCodexShimDir,
+      // Gate the fail-closed behavior on the SAME condition that adds the
+      // non-prefixed identity keys (see identityShellEnv above): only then is
+      // the shim the sole channel for a credential-boundary value.
+      requireAidenCodexShim: aidenCodexIdentityShellEnv,
+      // Persist the Codex config overrides Aiden rejects from argv
+      // (shell_environment_policy.*, service_tier, tui.auto_recap, cwd trust); the PATH
+      // shim reads them back when Aiden execs the real codex. trigger-user
+      // identity / lark tool binding depend on these reaching codex's tool
+      // shells — stripping silently would run tools under the machine owner's
+      // identity.
+      writeAidenShellConfigs: (configs) => {
+        if (!aidenCodexShimDir) throw new Error('aiden codex shim dir is unavailable');
+        return writeAidenCodexShellConfigs(aidenCodexShimDir, configs);
+      },
+      pathDelimiter: delimiter,
+    });
+    if (launch.bin) {
+      configuredWrapperLaunch = { bin: launch.bin, args: [...launch.args] };
+      spawnBin = launch.bin;
+      spawnArgs = launch.args;
+      if (launch.env) Object.assign(childEnv as Record<string, string>, launch.env);
+      log(`Launch prefix: spawning ${spawnBin} ${spawnArgs.slice(0, 2).join(' ')} … (cliId=${cfg.cliId})`);
+      // ttadk runs its launched agent through a gateway that pops an interactive
+      // model-picker unless `-m <model>` is given. buildWrappedLaunch injects
+      // `-m <bot.model || glm-5.1> --skip-check` into the ttadk prefix above
+      // (CoCo excluded — it takes no -m). The model is sourced from the bot's
+      // `model` config (editable in the dashboard), NOT baked into wrapperCli.
+      if (ttadkGateway) {
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
+      }
+      // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
+      // a model/session selector at startup plus terminal quirks that fight
+      // botmux's automated input (the selector eats the first prompt; the
+      // pre-render lag fragments multi-line messages; follow-ups can stick in
+      // the input box). cjadk's own botmux integration (`cjadk feishu`, see its
+      // botmux-wrapper-writer) sets CJADK_INTERACTIVE=0 to disable all of that.
+      // We mirror it here so a `cjadk <agent>` wrapperCli is driven the way
+      // cjadk intends — no selector, clean soft-newline input. The env set
+      // comes from wrapperLaunchEnv — the shared single source of truth also
+      // used by one-shot children (session-group AI titling).
+      const wrapperEnv = wrapperLaunchEnv(cfg.wrapperCli);
+      if (wrapperEnv) {
+        Object.assign(childEnv as Record<string, string>, wrapperEnv);
+        log(`wrapper launcher env applied: ${Object.keys(wrapperEnv).join(', ')} (mirrors the wrapper's own non-interactive integration)`);
+      }
+    }
+    return { applied: !!launch.bin, aidenCodexShimDir };
+  };
   const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
   const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
     && (effectiveBackendType === 'pty' || effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
@@ -51744,6 +52192,18 @@ async function spawnCliBody(
     const canonicalSelectedLarkStore = selectedLarkStore === defaultLarkStore
       ? canonicalDefaultLarkStore
       : canonicalNearestAncestor(selectedLarkStore);
+    // This declaration bypasses keepExisting deliberately: realpath must not
+    // re-resolve a replacement after identity validation. Linux reopens the
+    // returned dev/inode in the final non-blocking launch helper and mounts that fd; Darwin
+    // uses the canonical path directly (Seatbelt's residual path-race boundary
+    // is documented on CliAdapter.sandboxPinnedReadonlyPath).
+    const declaredPinnedReadonlyPath = cliAdapter.sandboxPinnedReadonlyPath?.({
+      ...childEnv,
+      ...perBotInjectEnv,
+    });
+    const pinnedReadOnlyDirectory = declaredPinnedReadonlyPath
+      ? resolveSandboxPinnedReadonlyDirectory(expandTildeLexical(declaredPinnedReadonlyPath))
+      : undefined;
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -51863,17 +52323,22 @@ async function spawnCliBody(
         ...execCarve,
         ...(sandboxWrapperLaunch ? wrapperAutoAllowPaths(sandboxWrapperLaunch, defaultWrapperFsIo(() => undefined)) : []),
       ]),
-      readonlyRoots: keepExisting([
-        botmuxDependencyRoot,
-        // Adapter-declared read-only host paths (e.g. traex/coco first-run
-        // migration done-markers at ~/.trae root). Exposed read-only so the CLI
-        // sees them without widening the read-WRITE authPaths surface. `~`-expanded
-        // here; keepExisting drops any absent on this host.
-        ...[...(cliAdapter.sandboxReadonlyPaths?.({
-          ...childEnv,
-          ...perBotInjectEnv,
-        }) ?? [])].map(expandTildeLexical),
-      ]),
+      readonlyRoots: [
+        ...keepExisting([
+          botmuxDependencyRoot,
+          // Adapter-declared read-only host paths (e.g. traex/coco first-run
+          // migration done-markers at ~/.trae root). Exposed read-only so the CLI
+          // sees them without widening the read-WRITE authPaths surface. `~`-expanded
+          // here; keepExisting drops any absent on this host.
+          ...[...(cliAdapter.sandboxReadonlyPaths?.({
+            ...childEnv,
+            ...perBotInjectEnv,
+          }) ?? [])].map(expandTildeLexical),
+        ]),
+        // Already canonical and identity-checked above. Do NOT pass this back
+        // through keepExisting/realpath, which would reopen the replacement race.
+        ...(pinnedReadOnlyDirectory ? [pinnedReadOnlyDirectory.path] : []),
+      ],
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -52069,6 +52534,7 @@ async function spawnCliBody(
         sessionId: cfg.sessionId,
         dataDir,
         policy,
+        ...(pinnedReadOnlyDirectory ? { pinnedReadOnlyDirectory } : {}),
         chdir: canonical(cfg.workingDir),
         home: sandboxHome,
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
@@ -52581,150 +53047,6 @@ async function spawnCliBody(
     (riffBackendConfig as EffectiveMojoConfig).extraCliArgs = [...spawnArgs];
     log(`mojo extra CLI args deferred to per-turn append: ${spawnArgs.join(' ')}`);
     spawnArgs = [];
-  }
-  // Builds the wrapperCli launch from the current spawnBin/spawnArgs. Runs at
-  // this spot for an unsandboxed spawn; for a file / scratch sandbox it runs
-  // BEFORE the sandbox wrapping (see wrapperInsideSandbox) so the wrapper is
-  // the program executed INSIDE the sandbox, never outside it.
-  // `insideSandbox`: the launch is handed to a sandbox whose fresh root binds
-  // canonical paths only, so every handoff path the wrapper launch carries
-  // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
-  // be canonical. Unsandboxed launches keep their exact lexical form.
-  // Probe once per ttadk binary whether `--default-model` is supported when
-  // bot.model is unset, so newer ttadk uses its live catalog default instead of
-  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
-  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
-    ? await (() => {
-        const effectiveEnv = buildEffectiveChildEnv({
-          base: childEnv,
-          botEnv: perBotInjectEnv,
-          mojoEnv: effectiveBackendType === 'mojo'
-            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
-            : undefined,
-        });
-        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
-        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
-        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
-      })()
-    : false;
-  function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
-    if (!cfg.wrapperCli) return { applied: false };
-    // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
-    // the child will really run with — not the daemon's own. `locateOnPath`
-    // reads this process's env, so an ambient install shadowed a per-bot one.
-    // The layering MUST come from the shared buildEffectiveChildEnv: this site
-    // previously merged only childEnv + bot env and omitted the
-    // highest-precedence `mojo.env`, so a wrapper pinned via `mojo.env.PATH`
-    // lost to a same-named binary on the bot-level PATH.
-    const effectiveChildEnv = buildEffectiveChildEnv({
-      base: childEnv,
-      botEnv: perBotInjectEnv,
-      mojoEnv: effectiveBackendType === 'mojo'
-        ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
-        : undefined,
-    });
-    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-      // Only the matching, bundled runner should ever receive a TMates profile.
-      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
-      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
-      spawnBin = launch.command;
-      spawnArgs = launch.args;
-      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
-      return { applied: true };
-    }
-    let aidenCodexShimDir: string | undefined;
-    // Session identity has NO channel other than the shim: when trigger-user
-    // auth / Lark tool binding injects the non-prefixed identity keys
-    // (SESSION_DATA_DIR / ZDOTDIR / BASH_ENV / GIT_ASKPASS,
-    // BOTMUX_LARK_TOOL_BINDING), aiden replaces Aiden's env but Codex does not
-    // forward its process env to the shells it spawns. Losing the shim would
-    // silently run tool shells as the machine owner, so fail the launch
-    // explicitly instead of degrading. Plain aiden-codex sessions (BOTMUX_*
-    // collaboration vars only) keep the old best-effort WARN behavior.
-    const aidenCodexIdentityShellEnv = cfg.triggerUserAuth?.enabled || boundLark;
-    const wiring = wrapperLaunchWiring({
-      insideSandbox: !!opts.insideSandbox,
-      sessionDataDir: process.env.SESSION_DATA_DIR,
-      identityDataDir,
-      resolveBin: (b: string) => locateOnEffectiveChildPath(b, effectiveChildEnv) ?? b,
-      realCliBin: cliAdapter!.resolvedBin,
-    });
-    if (wrapperIdentityTokens(cfg.wrapperCli).slice(0, 3).join(' ') === 'aiden x codex') {
-      try {
-        accessSync(cliAdapter!.resolvedBin, fsConstants.X_OK);
-        if (!wiring.shimDataDir) throw new Error('SESSION_DATA_DIR is unavailable');
-        aidenCodexShimDir = installAidenCodexShim(
-          join(sessionIdentityBinDir(wiring.shimDataDir, cfg.sessionId), 'aiden-codex'),
-        );
-      } catch (e) {
-        if (aidenCodexIdentityShellEnv) {
-          throw new Error(
-            'aiden x codex launch refused: session identity (trigger-user auth / Lark tool '
-            + `binding) requires the PATH shim, but it could not be installed: ${(e as Error).message}`,
-          );
-        }
-        log(`[aiden-codex] WARN reasoning/shell-env shim unavailable; `
-          + `Aiden default effort and machine-owner shell identity: ${(e as Error).message}`);
-      }
-    }
-    const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
-      ttadkModel: cfg.model,
-      ttadkUseDefaultModelFlag,
-      childPath: effectiveChildEnv.PATH,
-      aidenCodexRealBin: wiring.aidenCodexRealBin,
-      aidenCodexShimDir,
-      // Gate the fail-closed behavior on the SAME condition that adds the
-      // non-prefixed identity keys (see identityShellEnv above): only then is
-      // the shim the sole channel for a credential-boundary value.
-      requireAidenCodexShim: aidenCodexIdentityShellEnv,
-      // Persist the Codex config overrides Aiden rejects from argv
-      // (shell_environment_policy.*, service_tier, tui.auto_recap, cwd trust); the PATH
-      // shim reads them back when Aiden execs the real codex. trigger-user
-      // identity / lark tool binding depend on these reaching codex's tool
-      // shells — stripping silently would run tools under the machine owner's
-      // identity.
-      writeAidenShellConfigs: (configs) => {
-        if (!aidenCodexShimDir) throw new Error('aiden codex shim dir is unavailable');
-        return writeAidenCodexShellConfigs(aidenCodexShimDir, configs);
-      },
-      pathDelimiter: delimiter,
-    });
-    if (launch.bin) {
-      configuredWrapperLaunch = { bin: launch.bin, args: [...launch.args] };
-      spawnBin = launch.bin;
-      spawnArgs = launch.args;
-      if (launch.env) Object.assign(childEnv as Record<string, string>, launch.env);
-      log(`Launch prefix: spawning ${spawnBin} ${spawnArgs.slice(0, 2).join(' ')} … (cliId=${cfg.cliId})`);
-      // ttadk runs its launched agent through a gateway that pops an interactive
-      // model-picker unless `-m <model>` is given. buildWrappedLaunch injects
-      // `-m <bot.model || glm-5.1> --skip-check` into the ttadk prefix above
-      // (CoCo excluded — it takes no -m). The model is sourced from the bot's
-      // `model` config (editable in the dashboard), NOT baked into wrapperCli.
-      if (ttadkGateway) {
-        const explicitModel = (cfg.model ?? '').trim();
-        log(explicitModel
-          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
-          : ttadkUseDefaultModelFlag
-            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
-            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
-      }
-      // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
-      // a model/session selector at startup plus terminal quirks that fight
-      // botmux's automated input (the selector eats the first prompt; the
-      // pre-render lag fragments multi-line messages; follow-ups can stick in
-      // the input box). cjadk's own botmux integration (`cjadk feishu`, see its
-      // botmux-wrapper-writer) sets CJADK_INTERACTIVE=0 to disable all of that.
-      // We mirror it here so a `cjadk <agent>` wrapperCli is driven the way
-      // cjadk intends — no selector, clean soft-newline input. The env set
-      // comes from wrapperLaunchEnv — the shared single source of truth also
-      // used by one-shot children (session-group AI titling).
-      const wrapperEnv = wrapperLaunchEnv(cfg.wrapperCli);
-      if (wrapperEnv) {
-        Object.assign(childEnv as Record<string, string>, wrapperEnv);
-        log(`wrapper launcher env applied: ${Object.keys(wrapperEnv).join(', ')} (mirrors the wrapper's own non-interactive integration)`);
-      }
-    }
-    return { applied: !!launch.bin, aidenCodexShimDir };
   }
   if (wrapperCliConfigured && !wrapperInsideSandbox) {
     if (sandboxRequested) {

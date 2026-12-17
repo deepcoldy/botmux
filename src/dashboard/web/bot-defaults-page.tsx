@@ -23,7 +23,7 @@ import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-deliver
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
 import { WecomBotDefaultsCard } from './wecom-bot-defaults-card.js';
-import { botCliDisplayOptions, BotProfileLayout, BotRosterRow, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
+import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCliField, BotModelField, BotSettingActions, BotSettingSection } from './bot-profile-ui.js';
 import {
   botProfileCapabilities,
   botProfileSectionProps,
@@ -59,6 +59,12 @@ import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
 import { DEFAULT_LONG_TASK_REMINDER, normalizeLongTaskReminderConfig } from '../../services/long-task-reminder-policy.js';
 import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
+import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
   type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
@@ -73,7 +79,7 @@ import {
 import { CodexProfilePicker } from './codex-profile-picker.js';
 import { afterNextPaint } from './deferred-task.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
@@ -114,6 +120,7 @@ import {
   fetchGlobalPromptCache,
   fetchGlobalProviderRecovery,
   fetchGlobalExecutionConcurrency,
+  fetchGlobalCompiledWiki,
   fetchDetectedModels,
   modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
@@ -201,7 +208,7 @@ import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabe
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { SessionPromptInjectionBulk, SessionPromptInjectionFleet } from './session-prompt-injection.js';
+import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 import {
   DEFAULT_GRANT_DURATION_MS,
   DEFAULT_GRANT_QUOTA,
@@ -866,10 +873,15 @@ function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): 
 }
 
 export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
+  const footer = normalizeReplyFooter(body);
+  // 旧响应只能回填本次提交的键；完整刷新才恢复所有省略的默认值。
+  for (const key of REPLY_FOOTER_KEYS) {
+    if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
+    else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
+  }
   return {
     ...bot,
-    // The server omits default-true keys; overwrite old false values as well.
-    ...Object.fromEntries(REPLY_FOOTER_KEYS.map(key => [key, body[key] !== false])),
+    ...footer,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
@@ -1069,7 +1081,7 @@ function focusBotDefaultsTarget(link: BotDefaultsDeepLink, tr: ReturnType<typeof
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
     }
     const block = align ?? resolvedBlock;
-    // 资料头（含分类栏）在宽屏下是吸顶的：区块从顶部露出时要让开它，否则标题和闪烁框被挡住。
+    // 分类与筛选栏在宽屏下吸顶：定位区块时要让开它，资料概览随正文滚走。
     const chrome = document.querySelector<HTMLElement>('.bot-defaults-page .bd-profile-chrome');
     const sticky = block === 'start' && chrome && getComputedStyle(chrome).position === 'sticky';
     target.style.scrollMarginTop = target.closest?.('.oc-board') ? 'calc(var(--oc-inset, 110px) + 16px)'
@@ -1176,7 +1188,6 @@ export function BotDefaultsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [query, setQuery] = useState('');
   // `#/bot-defaults?bot=<appId>` 深链（Agent 页「Bot 配置」入口）直接选中该 Bot。
   const [selectedAppId, setSelectedAppId] = useState<string | null>(() => ['wecom', 'dingtalk'].includes(hashQueryParam('provider') ?? '') ? null : hashQueryParam('bot'));
   const [pendingRevertDirectAppId, setPendingRevertDirectAppId] = useState<string | null>(() =>
@@ -1306,7 +1317,6 @@ export function BotDefaultsPage() {
       setChoosingDingtalk(false);
       setSelectedDingtalkId(null);
       pendingWecomSelectionRef.current = detail.connectionId;
-      setQuery('');
       setSelectedWecomId(detail.connectionId);
       setSelectedAppId(null);
       setActiveTab('common');
@@ -1320,7 +1330,6 @@ export function BotDefaultsPage() {
         setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
         setSelectedAppId(null);
-        setQuery('');
         return;
       }
       if (provider === 'wecom') {
@@ -1343,72 +1352,57 @@ export function BotDefaultsPage() {
     return () => {window.removeEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);window.removeEventListener?.('hashchange', selectHash);};
   }, []);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return bots.filter(bot =>
-      !q ||
-      (bot.botName ?? '').toLowerCase().includes(q) ||
-      (bot.larkAppId ?? '').toLowerCase().includes(q),
-    );
-  }, [bots, query]);
-
   // 带 provider=wecom 打开时，定下企业微信机器人之前、以及选中着企业微信机器人时，飞书名单不自动选中。
   const holdLarkSelection = choosingDingtalk || selectedDingtalkId !== null || (wecomLink && (choosingWecom || selectedWecomId !== null));
   useEffect(() => {
     if (holdLarkSelection) return;
     if (loadError || loading) return;
-    if (filtered.length === 0) {
+    if (bots.length === 0) {
       if (selectedAppId !== null) setSelectedAppId(null);
       return;
     }
-    if (!selectedAppId || !filtered.some(bot => bot.larkAppId === selectedAppId)) {
-      const firstBot = filtered[0];
+    if (!selectedAppId || !bots.some(bot => bot.larkAppId === selectedAppId)) {
+      const firstBot = bots[0];
       setSelectedAppId(firstBot.larkAppId);
       if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) setActiveTab('advanced');
     }
-  }, [filtered, loadError, loading, selectedAppId, holdLarkSelection]);
+  }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
 
-  const filteredWecom = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return wecom.connections.filter(bot => !q || `${bot.label} ${bot.botIdHint} ${tr('provider.wecom')} wecom`.toLowerCase().includes(q));
-  }, [wecom.connections, query, tr]);
+  const wecomConnections = wecom.connections;
   useEffect(() => {
     if (wecom.loading || choosingDingtalk || selectedDingtalkId) return;
     if (pendingWecomSelectionRef.current) {
-      if (!filteredWecom.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
+      if (!wecomConnections.some(bot => bot.id === pendingWecomSelectionRef.current)) return;
       pendingWecomSelectionRef.current = null;
     }
     if (choosingWecom) {
       // 带 provider=wecom 打开：名单到了，定下选哪个企业微信机器人（只定这一次）。
-      const target = wecomLinkSelection(filteredWecom.map(bot => bot.id), selectedWecomId, lastShownWecomId);
+      const target = wecomLinkSelection(wecomConnections.map(bot => bot.id), selectedWecomId, lastShownWecomId);
       wecomLinkTargetRef.current = target;
       setChoosingWecom(false);
       if (target !== selectedWecomId) setSelectedWecomId(target);
       return;
     }
-    if (selectedWecomId && !filteredWecom.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
-    if (!selectedWecomId && filtered.length === 0 && filteredWecom.length) setSelectedWecomId(filteredWecom[0].id);
-  }, [filtered.length, filteredWecom, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
-  const filteredDingtalk = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return dingtalk.connections.filter(bot => !q || `${dingtalkConnectionLabel(bot, tr)} ${bot.clientIdHint} ${tr('provider.dingtalk')} dingtalk`.toLowerCase().includes(q));
-  }, [dingtalk.connections, query, tr]);
+    if (selectedWecomId && !wecomConnections.some(bot => bot.id === selectedWecomId)) setSelectedWecomId(null);
+    if (!selectedWecomId && bots.length === 0 && wecomConnections.length) setSelectedWecomId(wecomConnections[0].id);
+  }, [bots.length, wecomConnections, selectedWecomId, wecom.loading, choosingWecom, choosingDingtalk, selectedDingtalkId]);
+  const dingtalkConnections = dingtalk.connections;
   useEffect(() => {
     if (dingtalk.loading || (choosingDingtalk && !providerRoster.dingtalkKnown)) return;
     if (choosingDingtalk) {
       if (dingtalk.error) return;
       setChoosingDingtalk(false);
-      setSelectedDingtalkId(filteredDingtalk.find(row => row.id === selectedDingtalkId)?.id ?? filteredDingtalk[0]?.id ?? null);
+      setSelectedDingtalkId(dingtalkConnections.find(row => row.id === selectedDingtalkId)?.id ?? dingtalkConnections[0]?.id ?? null);
       return;
     }
-    if (selectedDingtalkId && !filteredDingtalk.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
-    if (!selectedDingtalkId && !selectedWecomId && filtered.length === 0 && filteredWecom.length === 0 && filteredDingtalk.length) {
-      setSelectedDingtalkId(filteredDingtalk[0].id);
+    if (selectedDingtalkId && !dingtalkConnections.some(row => row.id === selectedDingtalkId)) setSelectedDingtalkId(null);
+    if (!selectedDingtalkId && !selectedWecomId && bots.length === 0 && wecomConnections.length === 0 && dingtalkConnections.length) {
+      setSelectedDingtalkId(dingtalkConnections[0].id);
     }
-  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, filteredDingtalk, selectedDingtalkId, selectedWecomId, filtered.length, filteredWecom.length]);
-  const selectedDingtalk = filteredDingtalk.find(row => row.id === selectedDingtalkId);
-  const selectedWecom = selectedWecomId ? filteredWecom.find(bot => bot.id === selectedWecomId) : undefined;
-  const selectedBot = selectedAppId ? filtered.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
+  }, [dingtalk.loading, dingtalk.error, providerRoster.dingtalkKnown, choosingDingtalk, dingtalkConnections, selectedDingtalkId, selectedWecomId, bots.length, wecomConnections.length]);
+  const selectedDingtalk = dingtalkConnections.find(row => row.id === selectedDingtalkId);
+  const selectedWecom = selectedWecomId ? wecomConnections.find(bot => bot.id === selectedWecomId) : undefined;
+  const selectedBot = selectedAppId ? bots.find(bot => bot.larkAppId === selectedAppId) ?? null : null;
 
   // 记下当前显示的企业微信机器人；换成显示飞书机器人就清掉（见 lastShownWecomId）。
   useEffect(() => {
@@ -1628,6 +1622,61 @@ export function BotDefaultsPage() {
     }
   };
 
+  const botChoices = [
+    ...dingtalkConnections.map(bot => {
+      const name = dingtalkConnectionLabel(bot, tr);
+      return {
+        value: `dingtalk:${bot.id}`, label: name, detail: tr('provider.dingtalk'),
+        hint: `${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))} · ${bot.clientIdHint ?? bot.id}`,
+        searchTerms: [bot.id, bot.clientIdHint ?? '', tr('provider.dingtalk'), 'dingtalk'],
+        avatar: botAvatarHtml({ name, size: 'sm' }),
+        select() {
+          userTookOverWecomLink();
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(bot.id);
+          setSelectedWecomId(null);
+          setSelectedAppId(null);
+        },
+      };
+    }),
+    ...wecomConnections.map(bot => ({
+      value: `wecom:${bot.id}`, label: bot.label, detail: tr('provider.wecom'),
+      hint: `${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)} · ${bot.botIdHint ?? bot.id}`,
+      searchTerms: [bot.id, bot.botIdHint ?? '', tr('provider.wecom'), 'wecom'],
+      avatar: botAvatarHtml({ name: bot.label, size: 'sm' }),
+      select() {
+        if (bot.id !== selectedWecomId) userTookOverWecomLink();
+        setChoosingDingtalk(false);
+        setSelectedDingtalkId(null);
+        setSelectedWecomId(bot.id);
+        setSelectedAppId(null);
+      },
+    })),
+    ...(loadError ? [] : bots).map(bot => {
+      const name = bot.botName ?? bot.larkAppId;
+      const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
+      const platform = tr(bot.apiOnly ? 'botDefaults.localBot' : 'provider.lark');
+      const status = tr(bot.startupBlocked ? 'botDefaults.startupBlockedBadge' : bot.online === false ? 'botDefaults.offlineBadge' : 'botDefaults.metaOnline');
+      return {
+        value: `lark:${bot.larkAppId}`, label: name, detail: cli,
+        hint: `${platform} · ${cli} · ${status} · ${bot.larkAppId}`,
+        searchTerms: [bot.larkAppId, cli, platform, 'lark'],
+        avatar: botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' }),
+        select() {
+          userTookOverWecomLink();
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(null);
+          setSelectedWecomId(null);
+          setSummaryTarget(null);
+          setSelectedAppId(bot.larkAppId);
+          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
+        },
+      };
+    }),
+  ];
+  const selectedChoice = botChoices.find(choice => choice.value === (selectedDingtalkId
+    ? `dingtalk:${selectedDingtalkId}` : selectedWecomId ? `wecom:${selectedWecomId}` : `lark:${selectedAppId}`));
+
   let detail: ReactNode;
   if (selectedDingtalk) {
     detail = <DingtalkBotDefaultsCard key={`${selectedDingtalk.id}:${dingtalk.epoch}`} connection={selectedDingtalk} />;
@@ -1648,7 +1697,7 @@ export function BotDefaultsPage() {
         常见原因：dashboard / daemon 进程还在跑旧代码，执行 <code>botmux restart</code> 后刷新。
       </p>
     );
-  } else if (filtered.length === 0) {
+  } else if (bots.length === 0) {
     // 没有飞书机器人时，企业微信名单还在路上就先等它（选中逻辑会在它回来后接管），别闪空状态。
     detail = dingtalk.error ? <p role="alert">{dingtalkErrorText(dingtalk.error, tr)}</p> : wecom.loading || dingtalk.loading ? <LoadingState label={tr('common.loading')} /> : <p className="empty">{tr('botDefaults.empty')}</p>;
   } else if (selectedBot) {
@@ -1667,7 +1716,7 @@ export function BotDefaultsPage() {
           : retainedVisibilitySaves.get(selectedBot.larkAppId) ?? visibilitySaves.get(selectedBot.larkAppId)}
         refreshBot={() => { void refresh(); }}
         oncallTarget={summaryTarget ?? deepLinkRef.current}
-        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setQuery(''); setSelectedAppId(id); }}
+        selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
         onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
@@ -1688,9 +1737,22 @@ export function BotDefaultsPage() {
   return (
     <WorkspaceAgentsDialogHost><section className="page bot-defaults-page">
       <div className="page-heading">
-        <div>
-          <p className="eyebrow">{tr('nav.botDefaults')}</p>
+        <div className="bd-heading-title">
           <h1>{tr('botDefaults.title')}</h1>
+          <DropdownMenu<string>
+            id="bd-bot-selector" className="bd-bot-selector"
+            ariaLabel={tr('botDefaults.selectBot')}
+            value={selectedChoice?.value ?? ''}
+            label={selectedChoice ? <span className="bd-bot-choice">
+              <Html html={selectedChoice.avatar} />
+              <strong>{selectedChoice.label}</strong><small>{selectedChoice.detail}</small>
+            </span> : tr(loading || choosingWecom || choosingDingtalk ? 'common.loading' : 'botDefaults.selectBot')}
+            disabled={botChoices.length === 0}
+            options={botChoices}
+            searchable searchPlaceholder={tr('botDefaults.search')}
+            searchEmptyLabel={tr('botDefaults.empty')}
+            onChange={value => botChoices.find(choice => choice.value === value)?.select()}
+          />
         </div>
         <div className="page-heading-actions">
           <RefreshIconButton id="bd-refresh" label={tr('botDefaults.refresh')} busy={refreshing} disabled={refreshing} onClick={() => void reload()} />
@@ -1731,80 +1793,10 @@ export function BotDefaultsPage() {
           ) : null}
         </div>
       </div>
-      <div className="bd-page-utilities">
-        {dingtalk.error ? <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p> : null}
-        {ui.authed ? <SessionPromptInjectionFleet bots={bots.filter(bot => Boolean(bot.larkAppId))} /> : null}
-      </div>
+      {dingtalk.error ? <div className="bd-page-utilities">
+        <p role="alert" className="hint-warn">{dingtalkErrorText(dingtalk.error, tr)}</p>
+      </div> : null}
       <div className="bd-layout">
-        <aside id="bd-roster" className="bd-roster">
-          <form id="bd-filters" className="filters dashboard-toolbar" onSubmit={event => event.preventDefault()}>
-            <input
-              type="search"
-              name="q"
-              placeholder={tr('botDefaults.search')}
-              value={query}
-              onChange={event => setQuery(event.currentTarget.value)}
-            />
-          </form>
-          <div className="bd-roster-meta">
-            <span>{dingtalk.error ? tr('dingtalk.rosterUnavailable') : tr('botDefaults.rosterCount', { count: filtered.length + filteredWecom.length + filteredDingtalk.length })}</span>
-            {query.trim() && filtered.length + filteredWecom.length + filteredDingtalk.length !== bots.length + wecom.connections.length + dingtalk.connections.length ? (
-              <span>{tr('botDefaults.rosterFiltered', { total: bots.length + wecom.connections.length + dingtalk.connections.length })}</span>
-            ) : null}
-          </div>
-          <div className="bd-roster-list">
-            {filteredDingtalk.map(bot => {
-              const label = dingtalkConnectionLabel(bot, tr);
-              return (
-              <BotRosterRow key={`dingtalk:${bot.id}`} id={`dingtalk:${bot.id}`} name={label}
-                subtitle={`${tr('provider.dingtalk')} · ${tr(dingtalkStatusKey(bot))}`}
-                avatar={<Html html={botAvatarHtml({ name: label, size: 'sm' })} />}
-                selected={selectedDingtalkId === bot.id}
-                onSelect={() => {
-                  userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(bot.id);
-                  setSelectedWecomId(null);
-                  setSelectedAppId(null);
-                }} />
-              );
-            })}
-            {filteredWecom.map(bot => (
-              <BotRosterRow
-                key={`wecom:${bot.id}`}
-                name={bot.label}
-                subtitle={`${tr('provider.wecom')} · ${wecomRosterStateText(bot, tr)}`}
-                avatar={<Html html={botAvatarHtml({ name: bot.label, size: 'sm' })} />}
-                selected={selectedWecomId === bot.id}
-                onSelect={() => {
-                  if (bot.id !== selectedWecomId) userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(null);
-                  setSelectedWecomId(bot.id);
-                  setSelectedAppId(null);
-                }}
-                flag={bot.gateway === 'stopped' ? <span className="bd-roster-flag">{tr('botDefaults.offlineBadge')}</span> : undefined}
-              />
-            ))}
-            {!loadError && filtered.map(bot => (
-              <RosterItem
-                key={bot.larkAppId}
-                bot={bot}
-                showProvider={wecom.connections.length > 0 || dingtalk.connections.length > 0}
-                selected={!selectedDingtalkId && !selectedWecomId && bot.larkAppId === selectedAppId}
-                onSelect={() => {
-                  userTookOverWecomLink();
-                  setChoosingDingtalk(false);
-                  setSelectedDingtalkId(null);
-                  setSelectedWecomId(null);
-                  setSummaryTarget(null);
-                  setSelectedAppId(bot.larkAppId);
-                  if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
-                }}
-              />
-            ))}
-          </div>
-        </aside>
         <div id="bd-list" className="bd-detail">{detail}</div>
       </div>
       {revertDirectAppId && bots.some(bot => bot.larkAppId === revertDirectAppId) ? (
@@ -1824,30 +1816,6 @@ export function wecomRosterStateText(bot: { connection: string; gateway: string;
   if (bot.stateWriteFailure) return tr('botDefaults.wecomRosterStateWriteFailed');
   if (bot.connection === 'connected') return tr('botDefaults.wecomRosterConnected');
   return bot.gateway === 'running' ? tr('botDefaults.wecomRosterRunning') : tr('botDefaults.wecomRosterConfigured');
-}
-
-/** `showProvider`：名单里同时有企业微信机器人时才给飞书行加平台前缀；纯飞书部署与企微接入前一致。 */
-function RosterItem(props: { bot: BotDefaultsRow; showProvider: boolean; selected: boolean; onSelect(): void }) {
-  const tr = useT();
-  const { bot } = props;
-  const name = bot.botName ?? bot.larkAppId;
-  const cli = displayCliId(bot, cliIdOf(bot.larkAppId));
-  const detail = cli || bot.larkAppId.slice(0, 14);
-  const flag = bot.startupBlocked
-    ? <span className="bd-roster-flag bd-roster-flag-blocked">{tr('botDefaults.startupBlockedBadge')}</span>
-    : bot.online === false ? <span className="bd-roster-flag">{tr('botDefaults.offlineBadge')}</span>
-    : bot.defaultOncall?.enabled ? <span className="bd-roster-flag">oncall</span> : undefined;
-  return (
-    <BotRosterRow
-      id={bot.larkAppId}
-      name={name}
-      subtitle={props.showProvider ? `${tr('provider.lark')} · ${detail}` : detail}
-      avatar={<Html html={botAvatarHtml({ name, larkAppId: bot.larkAppId, size: 'sm' })} />}
-      selected={props.selected}
-      onSelect={props.onSelect}
-      flag={flag}
-    />
-  );
 }
 
 /**
@@ -2124,8 +2092,9 @@ export function BotDefaultsCard(props: {
                   <OncallChatCounts bot={bot} />
                 </>
               )}
-            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined} tabs={<>
-              <BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />
+            />} description={caps.description?<BotDescriptionControl bot={bot}/>:undefined}
+            summary={<BotDefaultsSummary bot={bot} cli={cli} supportsOncall={supportsOncall} oncallStatus={oncallStatus} onLocate={props.onLocate} />}
+            tabs={<>
               <BotDefaultsTabs active={activeTab??'common'} tabs={tabs} oncallStatus={oncallStatus} onChange={props.onTabChange}/>
               {activeTab !== 'oncall' && filterBar}
             </>}>
@@ -2306,6 +2275,9 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('prompt-injection')}>
               <PromptInjectionSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} />
               <ReplyDeliverySection bot={bot} patchBot={patchBot} />
+            </section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('compiled-wiki')}>
+              <CompiledWikiSection bot={bot} patchBot={patchBot} />
             </section>
             {/* <sender> 注入对所有 CLI 都生效（每种 CLI 的 prompt 都会带这个块），不按 cliId 收窄。 */}
             <section className="bd-tile" id={botDefaultsSectionDomId('sender-tag')}><SenderTagSection {...sectionProps.senderTag} bot={bot} patchBot={patchBot} putCardPref={putCardPref} /></section>
@@ -10680,7 +10652,7 @@ export function CardBehaviorSection(props: {
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterVoice, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.showReplyTiming]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
   const [costDisplay, setCostDisplay] = useState<'off' | 'usd' | 'cny'>(bot.costDisplay ?? 'off');
@@ -11218,7 +11190,7 @@ export function CardBehaviorSection(props: {
           <div className="bd-card-control-list">
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
-                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] !== false}
+                title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
                 help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
@@ -11729,6 +11701,187 @@ export function PromptInjectionSection(props: { bot: BotDefaultsRow; patchBot: P
       </AgentManagedLock>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-prompt-injection-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Per-bot Compiled Wiki L1 index override (Dashboard-only; never editable via
+ * chat `/config set`). Clearing the override inherits the machine default in
+ * global settings.
+ */
+export function CompiledWikiSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const sendJson = useContext(BotProfileRequestContext);
+  const tr = useT();
+  const savedRoot = props.bot.compiledWiki?.root ?? '';
+  const savedMaxLines = props.bot.compiledWiki?.maxIndexLines != null ? String(props.bot.compiledWiki.maxIndexLines) : '';
+  const savedMaxBytes = props.bot.compiledWiki?.maxIndexBytes != null ? String(props.bot.compiledWiki.maxIndexBytes) : '';
+  const [globalValue, setGlobalValue] = useState<CompiledWikiConfig | null>(null);
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void fetchGlobalCompiledWiki().then(value => { if (alive) setGlobalValue(value); });
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+  }, [props.bot.larkAppId, savedRoot, savedMaxLines, savedMaxBytes]);
+
+  useEffect(() => {
+    setStatus(null);
+  }, [props.bot.larkAppId]);
+
+  async function save(): Promise<void> {
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+        return;
+      }
+      parsedBytes = n;
+    }
+    const payload: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(payload, { strictBounds: true })) {
+      setStatus({ text: `✗ ${tr('botDefaults.compiledWikiInvalid')}` });
+      return;
+    }
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: payload }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: body => {
+        const next = normalizeCompiledWikiConfig(body.compiledWiki) ?? null;
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: next });
+      },
+    });
+  }
+
+  async function clearOverride(): Promise<void> {
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(props.bot))}/compiled-wiki`, { compiledWiki: null }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+      errorText: res => configErrorText(res, tr),
+      onSaved: () => {
+        setRoot('');
+        setMaxLines('');
+        setMaxBytes('');
+        props.patchBot(providerBotKey(props.bot), { compiledWiki: null });
+      },
+    });
+  }
+
+  const effectiveText = props.bot.compiledWiki
+    ? tr('botDefaults.compiledWikiStatusBot', { root: props.bot.compiledWiki.root })
+    : globalValue
+      ? tr('botDefaults.compiledWikiStatusGlobal', { root: globalValue.root })
+      : tr('botDefaults.compiledWikiStatusOff');
+
+  return (
+    <section className="bd-section" data-compiled-wiki>
+      <h3 className="bd-section-title">{tr('botDefaults.compiledWiki')}</h3>
+      <small className="bd-section-note">{tr('botDefaults.compiledWikiNote')}</small>
+      <small className="bd-section-note" data-compiled-wiki-effective>{effectiveText}</small>
+      {props.bot.promptInjection === 'none' ? (
+        <small className="bd-section-note" data-compiled-wiki-zero-injection-note>
+          {tr('botDefaults.compiledWikiZeroInjectionNote')}
+        </small>
+      ) : null}
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiRootHelp')}>{tr('botDefaults.compiledWikiRoot')}</FieldTitle></span>
+          <input
+            type="text"
+            data-input="compiledWikiRoot"
+            value={root}
+            placeholder={globalValue?.root ?? tr('botDefaults.compiledWikiRootPlaceholder')}
+            disabled={busy}
+            onChange={event => { setRoot(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="bd-row">
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxLinesHelp')}>{tr('botDefaults.compiledWikiMaxLines')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1}
+            max={WIKI_L1_HARD_MAX_LINES}
+            step={1}
+            data-input="compiledWikiMaxLines"
+            value={maxLines}
+            placeholder={String(globalValue?.maxIndexLines ?? WIKI_L1_HARD_MAX_LINES)}
+            disabled={busy}
+            onChange={event => { setMaxLines(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+        <label>
+          <span><FieldTitle help={tr('botDefaults.compiledWikiMaxBytesHelp')}>{tr('botDefaults.compiledWikiMaxBytes')}</FieldTitle></span>
+          <input
+            type="number"
+            min={1024}
+            max={WIKI_L1_HARD_MAX_BYTES}
+            step={1}
+            data-input="compiledWikiMaxBytes"
+            value={maxBytes}
+            placeholder={String(globalValue?.maxIndexBytes ?? WIKI_L1_HARD_MAX_BYTES)}
+            disabled={busy}
+            onChange={event => { setMaxBytes(event.currentTarget.value); setStatus(null); }}
+          />
+        </label>
+      </div>
+      <div className="actions">
+        <button
+          type="button"
+          className="primary"
+          data-action="save-compiled-wiki"
+          disabled={busy || !root.trim()}
+          onClick={() => void save()}
+        >
+          {tr('botDefaults.compiledWikiSave')}
+        </button>
+        {props.bot.compiledWiki ? (
+          <button
+            type="button"
+            data-action="clear-compiled-wiki"
+            disabled={busy}
+            onClick={() => void clearOverride()}
+          >
+            {tr('botDefaults.compiledWikiClear')}
+          </button>
+        ) : null}
+        <StatusSpan status={status} attr={{ 'data-compiled-wiki-status': '' }} />
       </div>
     </section>
   );

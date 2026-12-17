@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScheduledTask } from '../src/types.js';
 
-const mocks = vi.hoisted(() => ({
-  listTasks: vi.fn<() => ScheduledTask[]>(),
-  getTask: vi.fn<(id: string) => ScheduledTask | undefined>(),
+vi.mock('../src/services/schedule-store.js', () => ({
+  listTasks: vi.fn(),
+  getTask: vi.fn(),
   updateTask: vi.fn(),
   claimRun: vi.fn(),
   requestRunNow: vi.fn(),
@@ -12,35 +12,17 @@ const mocks = vi.hoisted(() => ({
   removeTask: vi.fn(),
   createTask: vi.fn(),
   getScheduleScope: vi.fn(() => 'cli_app'),
-  removePrecondition: vi.fn(),
-  removeRunLogs: vi.fn(),
-  publish: vi.fn(),
-  emitHook: vi.fn(),
-  warn: vi.fn(),
-}));
-
-vi.mock('../src/services/schedule-store.js', () => ({
-  listTasks: mocks.listTasks,
-  getTask: mocks.getTask,
-  updateTask: mocks.updateTask,
-  claimRun: mocks.claimRun,
-  requestRunNow: mocks.requestRunNow,
-  markRun: mocks.markRun,
-  markSkipped: mocks.markSkipped,
-  removeTask: mocks.removeTask,
-  createTask: mocks.createTask,
-  getScheduleScope: mocks.getScheduleScope,
   effectiveScheduleChatIds: (scheduled: ScheduledTask) => scheduled.chatIds ?? [scheduled.chatId],
 }));
 vi.mock('../src/services/schedule-precondition-store.js', () => ({
-  removeSchedulePrecondition: mocks.removePrecondition,
+  removeSchedulePrecondition: vi.fn(),
 }));
 vi.mock('../src/services/schedule-run-log-store.js', () => ({
-  removeScheduleRunLogs: mocks.removeRunLogs,
+  removeScheduleRunLogs: vi.fn(),
 }));
-vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: mocks.emitHook }));
+vi.mock('../src/services/hook-runner.js', () => ({ emitHookEvent: vi.fn() }));
 vi.mock('../src/core/dashboard-events.js', () => ({
-  dashboardEventBus: { publish: mocks.publish },
+  dashboardEventBus: { publish: vi.fn() },
 }));
 vi.mock('../src/utils/timezone.js', () => ({
   scheduleTimeZone: () => 'UTC',
@@ -50,10 +32,16 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: {
     info: vi.fn(),
     error: vi.fn(),
-    warn: mocks.warn,
+    warn: vi.fn(),
   },
 }));
 
+import * as scheduleStore from '../src/services/schedule-store.js';
+import { removeSchedulePrecondition } from '../src/services/schedule-precondition-store.js';
+import { removeScheduleRunLogs } from '../src/services/schedule-run-log-store.js';
+import { emitHookEvent } from '../src/services/hook-runner.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { logger } from '../src/utils/logger.js';
 import {
   disableTask,
   enableTask,
@@ -66,6 +54,24 @@ import {
   stopScheduler,
   type ScheduleExecutionContext,
 } from '../src/core/scheduler.js';
+
+const mocks = {
+  listTasks: vi.mocked(scheduleStore.listTasks),
+  getTask: vi.mocked(scheduleStore.getTask),
+  updateTask: vi.mocked(scheduleStore.updateTask),
+  claimRun: vi.mocked(scheduleStore.claimRun),
+  requestRunNow: vi.mocked(scheduleStore.requestRunNow),
+  markRun: vi.mocked(scheduleStore.markRun),
+  markSkipped: vi.mocked(scheduleStore.markSkipped),
+  removeTask: vi.mocked(scheduleStore.removeTask),
+  createTask: vi.mocked(scheduleStore.createTask),
+  getScheduleScope: vi.mocked(scheduleStore.getScheduleScope),
+  removePrecondition: vi.mocked(removeSchedulePrecondition),
+  removeRunLogs: vi.mocked(removeScheduleRunLogs),
+  publish: vi.mocked(dashboardEventBus.publish),
+  emitHook: vi.mocked(emitHookEvent),
+  warn: vi.mocked(logger.warn),
+} as any;
 
 const task: ScheduledTask = {
   id: 'task-context-1',
@@ -134,7 +140,7 @@ describe('scheduler execution context', () => {
     setExecuteCallback(async (_task, context) => { received = context; });
 
     expect(runNow(task.id)).toEqual({ ok: true });
-    await vi.runAllTicks();
+    await vi.advanceTimersByTimeAsync(0);
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
 
     expect(received).toEqual({
@@ -211,7 +217,7 @@ describe('scheduler execution context', () => {
 
     expect(runNow(task.id)).toEqual({ ok: true });
     expect(runNow(task.id)).toEqual({ ok: false, error: 'already_running' });
-    await vi.runAllTicks();
+    await vi.advanceTimersByTimeAsync(0);
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
 
     expect(execute).toHaveBeenCalledTimes(1);
@@ -256,7 +262,7 @@ describe('scheduler execution context', () => {
     setExecuteCallback(async () => undefined);
 
     expect(runNow(multiChatTask.id)).toEqual({ ok: true });
-    await vi.runAllTicks();
+    await vi.advanceTimersByTimeAsync(0);
     for (let i = 0; i < 5; i += 1) await Promise.resolve();
 
     expect(mocks.emitHook).toHaveBeenCalledWith('schedule.fired', expect.objectContaining({

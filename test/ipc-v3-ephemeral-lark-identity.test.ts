@@ -536,8 +536,16 @@ describe('v3 ephemeral lark-tool IPC identity', () => {
     expect(bot.status).toBe(200);
     expect(await bot.json()).toMatchObject({ appId: 'cli_target', credential: 'detached-target-token' });
     expect(bots.createDetachedLarkClient).toHaveBeenCalledWith(targetConfig);
+    // A real worker decision carrying cliExecution must not make the conflict
+    // helper call the throwing registry getBot and turn the controlled 403 into 500.
+    const ephemeral = findV3EphemeralLarkIdentity(sessionId)!;
+    ephemeral.reportedIdentityModel = {
+      model: 'single', workerGeneration: 1,
+      cliExecution: { mode: 'managed', executor: { kind: 'os-user', username: 'operator', uid: 1000 } },
+    } as any;
     const user = await request('user');
     expect(user.status).toBe(403);
+    expect(user.status).not.toBe(500);
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
 

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   initCompiledWiki,
@@ -23,12 +25,19 @@ import {
   normalizeCompiledWikiConfig,
   prepareSessionWikiPointer,
   renderWikiL1Index,
+  validateCompiledWikiHostRoot,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_TEMPLATES,
   writeWikiInboxNote,
   type WikiTemplateId,
 } from '../src/core/wiki/index.js';
+import {
+  extractMarkdownLinks,
+  extractReferenceDefinitionLinks,
+  extractResolvedMarkdownLinks,
+} from '../src/core/wiki/linter.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   WIKI_INBOX_MAX_LINES,
   WIKI_PAGE_DIRS,
@@ -40,6 +49,14 @@ function createTempDir(prefix = 'botmux-wiki-core-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function countCommonMarkLinks(markdown: string): number {
+  const parser = new MarkdownIt({ html: false, linkify: false });
+  const count = (tokens: ReturnType<MarkdownIt['parse']>): number => tokens.reduce((total, token) => (
+    total + (token.type === 'link_open' ? 1 : 0) + (token.children ? count(token.children) : 0)
+  ), 0);
+  return count(parser.parse(markdown, {}));
 }
 
 afterEach(() => {
@@ -341,6 +358,114 @@ describe('writeWikiInboxNote', () => {
       }),
     ).toThrow();
   });
+
+  it('retries with randomized suffix on EEXIST without overwriting existing note and cleans up staging file', () => {
+    const root = join(createTempDir(), 'wiki-inbox-eexist-retry');
+    const inboxDir = join(root, 'inbox');
+    mkdirSync(inboxDir, { recursive: true });
+    const deterministicFile = join(inboxDir, '2026-12-15-probe-collision.md');
+    const sentinel = 'ORIGINAL-DETERMINISTIC-NOTE\n';
+    writeFileSync(deterministicFile, sentinel, 'utf8');
+
+    const attemptedCandidates: string[] = [];
+    const result = writeWikiInboxNote(
+      root,
+      {
+        source: 'probe',
+        entity: 'collision',
+        title: 'Collision retry note',
+        body: 'Should publish under randomized suffix.',
+        createdAt: '2026-12-15',
+      },
+      {
+        publishLink: (tmpPath, candidatePath) => {
+          attemptedCandidates.push(candidatePath);
+          if (attemptedCandidates.length === 1) {
+            throw Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' });
+          }
+          linkSync(tmpPath, candidatePath);
+        },
+      },
+    );
+
+    expect(attemptedCandidates.length).toBe(2);
+    expect(attemptedCandidates[0]).toBe(realpathSync(deterministicFile));
+    expect(result.filename).toMatch(/^2026-12-15-probe-collision-[0-9a-f]{6}\.md$/);
+    expect(readFileSync(deterministicFile, 'utf8')).toBe(sentinel);
+    expect(readFileSync(result.path, 'utf8')).toContain('Should publish under randomized suffix.');
+    expect(readdirSync(inboxDir).some((name) => name.startsWith('.tmp-inbox-'))).toBe(false);
+  });
+
+  it('throws cleanly when EEXIST persists across all collision attempts and cleans up staging file', () => {
+    const root = join(createTempDir(), 'wiki-inbox-eexist-exhaust');
+    const inboxDir = join(root, 'inbox');
+    mkdirSync(inboxDir, { recursive: true });
+    const deterministicFile = join(inboxDir, '2026-12-15-probe-exhaust.md');
+    const sentinel = 'KEEP-EXISTING-NOTE\n';
+    writeFileSync(deterministicFile, sentinel, 'utf8');
+
+    let attempts = 0;
+    expect(() =>
+      writeWikiInboxNote(
+        root,
+        {
+          source: 'probe',
+          entity: 'exhaust',
+          title: 'Exhausted retries',
+          body: 'Should fail after exhausting attempts.',
+          createdAt: '2026-12-15',
+        },
+        {
+          publishLink: () => {
+            attempts += 1;
+            throw Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' });
+          },
+        },
+      ),
+    ).toThrow(/Unable to allocate unique inbox note filename/);
+
+    expect(attempts).toBeGreaterThan(1);
+    expect(readFileSync(deterministicFile, 'utf8')).toBe(sentinel);
+    expect(readdirSync(inboxDir)).toEqual(['2026-12-15-probe-exhaust.md']);
+  });
+
+  it.each(['EPERM', 'EXDEV', 'ENOSYS'] as const)(
+    'fails closed immediately on hard-link %s without overwriting existing note and removes staging file',
+    (errnoCode) => {
+      const root = join(createTempDir(), `wiki-inbox-${errnoCode.toLowerCase()}`);
+      const inboxDir = join(root, 'inbox');
+      mkdirSync(inboxDir, { recursive: true });
+      const deterministicFile = join(inboxDir, '2026-12-15-probe-hardlink.md');
+      const sentinel = 'UNTOUCHED-EXISTING-NOTE\n';
+      writeFileSync(deterministicFile, sentinel, 'utf8');
+
+      let attempts = 0;
+      expect(() =>
+        writeWikiInboxNote(
+          root,
+          {
+            source: 'probe',
+            entity: 'hardlink',
+            title: `Hard-link ${errnoCode} failure`,
+            body: 'Must fail closed immediately.',
+            createdAt: '2026-12-15',
+          },
+          {
+            publishLink: () => {
+              attempts += 1;
+              throw Object.assign(new Error(`${errnoCode}: operation not permitted`), {
+                code: errnoCode,
+              });
+            },
+          },
+        ),
+      ).toThrow(new RegExp(`hard link \\(${errnoCode}\\)`));
+
+      expect(attempts).toBe(1);
+      expect(readFileSync(deterministicFile, 'utf8')).toBe(sentinel);
+      expect(readdirSync(inboxDir)).toEqual(['2026-12-15-probe-hardlink.md']);
+    },
+  );
 });
 
 describe('lintCompiledWiki (5-gate deterministic linter)', () => {
@@ -727,6 +852,810 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     });
     expect(tilde.pointer).toBeNull();
     expect(tilde.diagnostics).toContain('wiki_root_denied');
+  });
+
+  it.each([
+    { name: 'blockquote', definition: '> [x]: ../../outside.md', use: '> [x]' },
+    { name: 'bullet list', definition: '- [x]: ../../outside.md', use: '- [x]' },
+    { name: 'ordered list', definition: '1. [x]: ../../outside.md', use: '2. [x]' },
+    { name: 'nested containers', definition: '> - > [x]: ../../outside.md', use: '> - > [x]' },
+    { name: 'multiline blockquote', definition: '> [x]:\n>   <../../outside.md>\n>   "Title"', use: '> [x]' },
+    { name: 'multiline list', definition: '- [x]:\n    <../../outside.md>\n    "Title"', use: '  [x]' },
+    { name: 'blockquote before thematic break', definition: '> [x]: ../../outside.md\n> ---', use: '> [x]' },
+    { name: 'blockquote tab after marker', definition: '>\t[x]: ../../outside.md', use: '> [x]' },
+    { name: 'blockquote space-tab after marker', definition: '> \t[x]: ../../outside.md', use: '> [x]' },
+  ])('Gate 3 checks reference targets in $name containers, including unused definitions', ({ definition, use }) => {
+    const root = join(createTempDir(), 'wiki-container-reference');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const base = `${readFileSync(focusPath, 'utf8')}\n\n`;
+    const line = base.split('\n').length;
+
+    expect(countCommonMarkLinks(`${definition}\n\n${use}`)).toBe(1);
+    expect(extractReferenceDefinitionLinks(`${definition}\n\n${use}`)).toEqual([
+      { rawTarget: '../../outside.md', line: 1, isImage: false },
+    ]);
+    expect(extractResolvedMarkdownLinks(`${definition}\n\n${use}`)).toEqual([
+      { rawTarget: '../../outside.md', line: definition.split('\n').length + 2, isImage: false },
+    ]);
+    for (const body of [definition, `${definition}\n\n${use}`]) {
+      writeFileSync(focusPath, `${base}${body}\n`, 'utf8');
+      const report = lintCompiledWiki(root);
+      expect(report.ok).toBe(false);
+      expect(report.errors).toContain(
+        `Gate 3: topics/current-focus.md:${line}: relative link escapes wiki root "../../outside.md"`,
+      );
+    }
+  });
+
+  it('Gate 2 resolves container references while Gate 3 ignores container code examples', () => {
+    const root = join(createTempDir(), 'wiki-container-valid');
+    initCompiledWiki(root, { template: 'personal' });
+    const indexPath = join(root, 'index.md');
+    const index = [
+      '> [focus]: topics/current-focus.md',
+      '> [focus]',
+      '',
+      '- [style]: preferences/working-style.md',
+      '  [style]',
+      '',
+      '> ```md',
+      '> [bad]: ../../outside.md',
+      '> [inline](missing.md)',
+      '> ```',
+      '',
+      '- ~~~md',
+      '  [bad]: ../../outside.md',
+      '  [inline](missing.md)',
+      '  ~~~',
+      '',
+      '>     [bad]: ../../outside.md',
+      '>     [inline](missing.md)',
+      '',
+      '- Item',
+      '',
+      '      [bad]: ../../outside.md',
+      '      [inline](missing.md)',
+    ].join('\n');
+    expect(countCommonMarkLinks(index)).toBe(2);
+    expect(extractReferenceDefinitionLinks(index).map(link => link.rawTarget)).toEqual([
+      'topics/current-focus.md', 'preferences/working-style.md',
+    ]);
+    expect(extractMarkdownLinks(index)).toEqual([]);
+    writeFileSync(indexPath, `${index}\n`, 'utf8');
+    const report = lintCompiledWiki(root);
+    expect(report.ok, report.errors.join(' | ')).toBe(true);
+    expect(report.stats.indexedLinks).toBe(2);
+  });
+
+  it('does not join reference definitions across sibling container blocks', () => {
+    for (const markdown of [
+      '- [x]:\n- ../../outside.md\n\n[x]',
+      '> [x]:\n\n../../outside.md\n\n[x]',
+      '> ```\n> [x]: ../../outside.md\n> ```\n\n[x]',
+    ]) {
+      expect(countCommonMarkLinks(markdown)).toBe(0);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+  });
+
+  it('does not treat blockquote/list paragraph continuation lines as reference definitions', () => {
+    // CommonMark: a link reference definition cannot interrupt a paragraph.
+    // The markdown-it oracle must agree these continuation inputs register no
+    // references, and the linter must not manufacture a definition from them.
+    const oracle = new MarkdownIt({ html: false });
+    const oracleLabels = (markdown: string): string[] => {
+      const env: Record<string, unknown> = {};
+      oracle.parse(markdown, env);
+      return Object.keys((env.references ?? {}) as Record<string, unknown>);
+    };
+
+    const continuations = [
+      '> prose\n> [x]: ../../outside.md\n\n> [x]\n',
+      '> - prose\n>   [x]: ../../outside.md\n\n[x]\n',
+      '- prose\n  [x]: ../../outside.md\n',
+      '> prose\n> [x]: ../../outside.md\n> [x]\n',
+    ];
+    for (const markdown of continuations) {
+      expect(oracleLabels(markdown)).toEqual([]);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+
+    // A blank line separates a genuine new container block; that real definition
+    // must still be discovered at its exact line.
+    const realAfterBlank = '> prose\n\n> [x]: ../../outside.md\n\n> [x]\n';
+    expect(oracleLabels(realAfterBlank).map(label => label.toLowerCase())).toContain('x');
+    expect(extractReferenceDefinitionLinks(realAfterBlank)).toEqual([
+      { rawTarget: '../../outside.md', line: 3, isImage: false },
+    ]);
+
+    // End-to-end Gate 3: quoted continuation prose passes, while the real
+    // escaping definition after a blank line is reported.
+    const root = join(createTempDir(), 'wiki-container-continuation');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const base = `${readFileSync(focusPath, 'utf8')}\n\n`;
+    const firstBodyLine = base.split('\n').length;
+
+    writeFileSync(focusPath, `${base}${continuations[0]}`, 'utf8');
+    const okReport = lintCompiledWiki(root);
+    expect(okReport.ok, okReport.errors.join(' | ')).toBe(true);
+
+    writeFileSync(focusPath, `${base}${realAfterBlank}`, 'utf8');
+    const badReport = lintCompiledWiki(root);
+    expect(badReport.ok).toBe(false);
+    expect(badReport.errors).toContain(
+      `Gate 3: topics/current-focus.md:${firstBodyLine + 2}: relative link escapes wiki root "../../outside.md"`,
+    );
+  });
+
+  it('Gate 3: ignores reference definitions inside fenced code blocks while preserving exact line numbers and multi-line definitions', () => {
+    const sample = [
+      '# Doc',
+      '```markdown',
+      '[fenced-bt]: ./broken-backtick.md',
+      '[fenced-bt-multi]:',
+      '  ./broken-backtick-multi.md',
+      '```',
+      '',
+      '~~~md',
+      '[fenced-tilde]: ./broken-tilde.md',
+      '~~~',
+      '',
+      '[Not-A-Def]:',
+      '',
+      'Regular paragraph text after blank line',
+      '[Empty-Header]:',
+      '[Multi   Label]:',
+      '  <../preferences/working-style.md>',
+      '  "Working Style Title"',
+      '[multi label]: ./shadowed-duplicate.md',
+      '[Single-Angle]: <../preferences/working-style.md> "Inline Title"',
+    ].join('\n');
+
+    const defLinks = extractReferenceDefinitionLinks(sample);
+    expect(defLinks).toEqual([
+      { rawTarget: '../preferences/working-style.md', line: 16, isImage: false },
+      { rawTarget: './shadowed-duplicate.md', line: 19, isImage: false },
+      { rawTarget: '../preferences/working-style.md', line: 20, isImage: false },
+    ]);
+
+    // First definition wins under CommonMark normalized label lookup; fenced and
+    // malformed definitions never become references through the production resolver.
+    expect(extractResolvedMarkdownLinks(`${sample}\n[multi label]`)).toEqual([
+      { rawTarget: '../preferences/working-style.md', line: 21, isImage: false },
+    ]);
+    for (const unresolved of ['fenced-bt', 'fenced-tilde', 'not-a-def', 'empty-header']) {
+      expect(extractResolvedMarkdownLinks(`${sample}\n[${unresolved}]`)).toEqual([]);
+    }
+
+    // End-to-end lint: fenced broken definitions pass, while real multi-line valid passes and multi-line broken fails.
+    const root = join(createTempDir(), 'wiki-ref-fence-multiline');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const baseFocus = readFileSync(focusPath, 'utf8');
+
+    writeFileSync(
+      focusPath,
+      [
+        baseFocus,
+        '',
+        '```markdown',
+        '[broken-in-fence]: ./does-not-exist.md',
+        '```',
+        '',
+        '~~~markdown',
+        '[broken-in-tilde]:',
+        '  ../../outside.md',
+        '~~~',
+        '',
+        'See [Style][style-multi].',
+        '',
+        '[style-multi]:',
+        '  <../preferences/working-style.md>',
+        '  "Style guide"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const okReport = lintCompiledWiki(root);
+    expect(okReport.ok, okReport.errors.join(' | ')).toBe(true);
+
+    writeFileSync(
+      focusPath,
+      [
+        baseFocus,
+        '',
+        'See [Broken][broken-multi].',
+        '',
+        '[broken-multi]:',
+        '  ./missing-multiline.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const badReport = lintCompiledWiki(root);
+    expect(badReport.ok).toBe(false);
+    expect(
+      badReport.errors.some((e) => e.includes('Gate 3') && e.includes('missing-multiline.md')),
+    ).toBe(true);
+  });
+
+  it('Gate 2: resolves full, collapsed, and shortcut reference links in index.md with CommonMark normalization and rejects unused defs, images, and duplicates', () => {
+    const root = join(createTempDir(), 'wiki-gate2-ref-links');
+    initCompiledWiki(root, { template: 'personal' });
+
+    // Add a third formal page so we can test full, collapsed, and shortcut reference forms together.
+    writeFileSync(
+      join(root, 'decisions', 'link-format.md'),
+      [
+        '---',
+        'title: "Link Format Decision"',
+        'type: decision',
+        'updated: 2026-12-15',
+        'summary: "Reference links are first-class in index.md."',
+        '---',
+        '',
+        '# Link Format Decision',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const indexPath = join(root, 'index.md');
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Current Focus Areas][Focus   Page] — full ref with whitespace/case normalization',
+        '- [Working Style][] — collapsed ref',
+        '- [Link Format] — shortcut ref',
+        '- Ignored inline code `[Link Format]` and escaped \\[Working Style\\]',
+        '',
+        '[focus page]: topics/current-focus.md',
+        '[working   style]:',
+        '  <preferences/working-style.md>',
+        '  "Working Style"',
+        '[LINK FORMAT]: decisions/link-format.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const validReport = lintCompiledWiki(root);
+    expect(validReport.ok, validReport.errors.join(' | ')).toBe(true);
+    expect(validReport.stats.formalPages).toBe(3);
+    expect(validReport.stats.indexedLinks).toBe(3);
+
+    // Unused reference definition in index.md does NOT satisfy Gate 2, and image ref does NOT count as indexing.
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Focus][focus]',
+        '- ![Not a page link][style]',
+        '- \\[link format\\]',
+        '- `[link format]`',
+        '',
+        '[focus]: topics/current-focus.md',
+        '[style]: preferences/working-style.md',
+        '[link format]: decisions/link-format.md',
+        '[unused-broken]: topics/never-created.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const unusedReport = lintCompiledWiki(root);
+    expect(unusedReport.ok).toBe(false);
+    expect(
+      unusedReport.errors.some(
+        (e) => e.includes('Gate 2') && e.includes('preferences/working-style.md'),
+      ),
+    ).toBe(true);
+    expect(
+      unusedReport.errors.some(
+        (e) => e.includes('Gate 2') && e.includes('decisions/link-format.md'),
+      ),
+    ).toBe(true);
+    expect(
+      unusedReport.errors.some((e) => e.includes('Gate 3') && e.includes('never-created.md')),
+    ).toBe(true);
+
+    // First definition wins when duplicate labels exist in index.md.
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Focus][dup]',
+        '- [Link Format](decisions/link-format.md)',
+        '',
+        '[dup]: topics/current-focus.md',
+        '[dup]: preferences/working-style.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const firstWinsReport = lintCompiledWiki(root);
+    expect(firstWinsReport.ok).toBe(false);
+    expect(
+      firstWinsReport.errors.some(
+        (e) => e.includes('Gate 2') && e.includes('orphan') && e.includes('preferences/working-style.md'),
+      ),
+    ).toBe(true);
+
+    // Stale/non-formal reference link in index.md is rejected by Gate 2.
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Focus][focus]',
+        '- [Style][style]',
+        '- [Decision][dec]',
+        '- [Schema][schema]',
+        '',
+        '[focus]: topics/current-focus.md',
+        '[style]: preferences/working-style.md',
+        '[dec]: decisions/link-format.md',
+        '[schema]: SCHEMA.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const nonFormalRefReport = lintCompiledWiki(root);
+    expect(nonFormalRefReport.ok).toBe(false);
+    expect(
+      nonFormalRefReport.errors.some((e) => e.includes('Gate 2') && e.includes('SCHEMA.md')),
+    ).toBe(true);
+
+    // Strict Gate 2 duplicate entries: inline+inline, ref+ref, and inline+ref ALL fail with error (ok: false).
+    const duplicateCases: Array<{ name: string; content: string }> = [
+      {
+        name: 'inline+inline',
+        content: [
+          '# Index',
+          '- [Focus](topics/current-focus.md)',
+          '- [Focus 2](topics/current-focus.md)',
+          '- [Style](preferences/working-style.md)',
+          '- [Decision](decisions/link-format.md)',
+        ].join('\n'),
+      },
+      {
+        name: 'ref+ref',
+        content: [
+          '# Index',
+          '- [Focus][focus]',
+          '- [focus][]',
+          '- [Style](preferences/working-style.md)',
+          '- [Decision](decisions/link-format.md)',
+          '',
+          '[focus]: topics/current-focus.md',
+        ].join('\n'),
+      },
+      {
+        name: 'inline+ref',
+        content: [
+          '# Index',
+          '- [Focus](topics/current-focus.md)',
+          '- [focus]',
+          '- [Style](preferences/working-style.md)',
+          '- [Decision](decisions/link-format.md)',
+          '',
+          '[focus]: topics/current-focus.md',
+        ].join('\n'),
+      },
+    ];
+    for (const dupCase of duplicateCases) {
+      writeFileSync(indexPath, `${dupCase.content}\n`, 'utf8');
+      const dupReport = lintCompiledWiki(root);
+      expect(dupReport.ok, `Expected duplicate error for ${dupCase.name}`).toBe(false);
+      expect(
+        dupReport.errors.some(
+          (e) => e.includes('Gate 2') && e.includes('duplicate index link') && e.includes('topics/current-focus.md'),
+        ),
+        `Expected Gate 2 duplicate error for ${dupCase.name}, got: ${dupReport.errors.join(' | ')}`,
+      ).toBe(true);
+      expect(dupReport.warnings).toEqual([]);
+    }
+
+    // Verify extractResolvedMarkdownLinks ignores reference definition title text.
+    const titleProbe = [
+      '- [Focus][focus]',
+      '',
+      '[focus]: topics/current-focus.md "See [style]"',
+      '[style]: preferences/working-style.md',
+    ].join('\n');
+    expect(extractResolvedMarkdownLinks(titleProbe)).toEqual([
+      { rawTarget: 'topics/current-focus.md', line: 1, isImage: false },
+    ]);
+  });
+
+  it('Gate 2 rejects reference definitions whose lines belong to a multiline inline code span', () => {
+    const root = join(createTempDir(), 'wiki-gate2-inline-code-defs');
+    initCompiledWiki(root, { template: 'personal' });
+    const index = [
+      '`start',
+      '[one]: topics/current-focus.md',
+      '[two]: preferences/working-style.md',
+      'end`',
+      '',
+      '[one] [two]',
+      '',
+    ].join('\n');
+    expect(countCommonMarkLinks(index)).toBe(0);
+    writeFileSync(join(root, 'index.md'), index);
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('topics/current-focus.md'))).toBe(true);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('preferences/working-style.md'))).toBe(true);
+  });
+
+  it.each([
+    {
+      name: 'shortcut',
+      uses: '[one\n \n]\n\n[two\n\t\n]',
+    },
+    {
+      name: 'collapsed',
+      uses: '[one\n \n][]\n\n[two\n\t\n][]',
+    },
+    {
+      name: 'full-reference second label',
+      uses: '[focus][one\n \n]\n\n[style][two\n\t\n]',
+    },
+  ])('Gate 2 rejects $name labels across whitespace-only blank lines', ({ uses }) => {
+    const root = join(createTempDir(), 'wiki-gate2-blank-label');
+    initCompiledWiki(root, { template: 'personal' });
+    const index = `[one]: topics/current-focus.md\n[two]: preferences/working-style.md\n\n${uses}\n`;
+    expect(countCommonMarkLinks(index)).toBe(0);
+    writeFileSync(join(root, 'index.md'), index);
+    const report = lintCompiledWiki(root);
+    expect(report.ok).toBe(false);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('topics/current-focus.md'))).toBe(true);
+    expect(report.errors.some(e => e.includes('orphan') && e.includes('preferences/working-style.md'))).toBe(true);
+  });
+
+  it('nested link scanning completes under a child-process hard timeout without deep recursion', () => {
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { extractResolvedMarkdownLinks } from './src/core/wiki/linter.js';
+      const nested = '['.repeat(25) + 'x' + '](t)'.repeat(25);
+      const links = extractResolvedMarkdownLinks(nested);
+      if (links.length !== 1 || links[0]?.rawTarget !== 't' || links[0]?.isImage !== false) {
+        throw new Error('innermost non-image link was not preserved: ' + JSON.stringify(links));
+      }
+      const deepImages = '!['.repeat(20000) + 'x' + '](t)'.repeat(20000);
+      const deepResult = extractResolvedMarkdownLinks(deepImages);
+      if (!Array.isArray(deepResult)) throw new Error('deep image input did not return a report array');
+      const malformedRuns = Array.from({ length: 2500 }, (_, n) => String.fromCharCode(96).repeat(n + 1) + 'x').join('');
+      const malformedResult = extractResolvedMarkdownLinks(malformedRuns);
+      if (!Array.isArray(malformedResult)) throw new Error('malformed backtick runs did not return a report array');
+      console.log('nested-link-scan-ok');
+    `, { encoding: 'utf8', timeout: 5_000 });
+    expect(child.status, child.stderr || child.stdout).toBe(0);
+    expect(child.stdout).toContain('nested-link-scan-ok');
+  });
+
+  it('recognizes a code span opened at the unconsumed suffix of an escaped backtick run', () => {
+    const markdown = '\\' + '``' + '[not a link](missing.md)' + '`';
+    expect(countCommonMarkLinks(markdown)).toBe(0);
+    expect(extractMarkdownLinks(markdown)).toEqual([]);
+  });
+
+  it('CommonMark edge cases (P2-2, P3-2): stray backticks across paragraphs, shortcut ref before colon, multi-line ref titles, masked Gate 3 title inline text, and nested inline links', () => {
+    // 1. Cross-paragraph lone backticks cannot swallow inline or reference links between them.
+    const backtickDoc = [
+      'Paragraph one has a lone ` backtick.',
+      '',
+      'Paragraph two has [Broken](missing-mid.md) and [Focus][focus].',
+      '',
+      'Paragraph three has another lone ` backtick.',
+      '',
+      '[focus]: topics/current-focus.md',
+    ].join('\n');
+    expect(extractMarkdownLinks(backtickDoc)).toEqual([
+      { rawTarget: 'missing-mid.md', line: 3, isImage: false },
+    ]);
+    expect(extractResolvedMarkdownLinks(backtickDoc)).toEqual([
+      { rawTarget: 'missing-mid.md', line: 3, isImage: false },
+      { rawTarget: 'topics/current-focus.md', line: 3, isImage: false },
+    ]);
+
+    // 2. Shortcut reference followed by `:` in prose (`- [Link Format]: summary`) resolves cleanly in Gate 2.
+    const root = join(createTempDir(), 'wiki-cm-edges');
+    initCompiledWiki(root, { template: 'personal' });
+    writeFileSync(
+      join(root, 'decisions', 'link-format.md'),
+      [
+        '---',
+        'title: "Link Format"',
+        'type: decision',
+        'updated: 2026-12-15',
+        'summary: "Reference format conventions."',
+        '---',
+        '',
+        '# Link Format',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const indexPath = join(root, 'index.md');
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Current Focus](topics/current-focus.md)',
+        '- [Working Style](preferences/working-style.md)',
+        '- [Link Format]: summary after colon in prose',
+        '',
+        '[link format]: decisions/link-format.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const colonReport = lintCompiledWiki(root);
+    expect(colonReport.ok, colonReport.errors.join(' | ')).toBe(true);
+    expect(colonReport.stats.indexedLinks).toBe(3);
+
+    // 3. Inline-link-looking text inside a reference definition title (single-line & multi-line)
+    // is masked during Gate 3 inline scanning (zero false positives).
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const baseFocus = readFileSync(focusPath, 'utf8');
+    writeFileSync(
+      focusPath,
+      [
+        baseFocus,
+        '',
+        'See [Style][s] and [Multi][m].',
+        '',
+        '[s]: ../preferences/working-style.md "Example [foo](nonexistent.md) in title"',
+        '[m]: ../preferences/working-style.md',
+        '  "Line 1 [bar](also-nonexistent.md)',
+        '  Line 2"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(
+      extractMarkdownLinks(
+        '[s]: ../preferences/working-style.md "Example [foo](nonexistent.md) in title"\n',
+      ),
+    ).toEqual([]);
+    const maskedTitleReport = lintCompiledWiki(root);
+    expect(maskedTitleReport.ok, maskedTitleReport.errors.join(' | ')).toBe(true);
+
+    // 4. Multi-line titles on reference definitions (`"..."`, `'...'`, `(...)`) are parsed
+    // as reference definitions and caught by Gate 3 when broken or escaping.
+    const multiTitleCases = [
+      '[evil]: ../../etc/passwd "Line 1\nLine 2"',
+      "[evil]: ../../etc/passwd 'Line 1\nLine 2'",
+      '[evil]: ../../etc/passwd (Line 1\nLine 2)',
+    ];
+    for (const defBlock of multiTitleCases) {
+      expect(extractReferenceDefinitionLinks(defBlock)).toEqual([
+        { rawTarget: '../../etc/passwd', line: 1, isImage: false },
+      ]);
+      writeFileSync(focusPath, `${baseFocus}\n${defBlock}\n`, 'utf8');
+      const evilReport = lintCompiledWiki(root);
+      expect(evilReport.ok, defBlock).toBe(false);
+      expect(
+        evilReport.errors.some((e) => e.includes('Gate 3') && e.includes('../../etc/passwd')),
+        `${defBlock} -> ${evilReport.errors.join(' | ')}`,
+      ).toBe(true);
+    }
+
+    // 5. P3-2: Nested inline link inside a full reference (`[outer [inner](target)][focus]`)
+    // lets the inner inline link win rather than swallowing it, while image-in-link still works.
+    const nestedRefSample = [
+      '[outer [inner](missing-inner.md)][focus]',
+      '[![Logo](logo.png)][focus]',
+      '',
+      '[focus]: topics/current-focus.md',
+    ].join('\n');
+    const nestedLinks = extractResolvedMarkdownLinks(nestedRefSample);
+    expect(nestedLinks).toContainEqual({
+      rawTarget: 'missing-inner.md',
+      line: 1,
+      isImage: false,
+    });
+    expect(nestedLinks).toContainEqual({
+      rawTarget: 'topics/current-focus.md',
+      line: 2,
+      isImage: false,
+    });
+
+    // End-to-end Gate 2/3 check: nested broken inline link inside `[...][focus]` is caught!
+    writeFileSync(focusPath, baseFocus, 'utf8');
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [outer [inner](missing-inner.md)][focus]',
+        '- [Working Style](preferences/working-style.md)',
+        '- [Link Format](decisions/link-format.md)',
+        '',
+        '[focus]: topics/current-focus.md',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const nestedReport = lintCompiledWiki(root);
+    expect(nestedReport.ok).toBe(false);
+    expect(
+      nestedReport.errors.some((e) => e.includes('Gate 2') && e.includes('missing-inner.md')),
+    ).toBe(true);
+    expect(
+      nestedReport.errors.some((e) => e.includes('Gate 3') && e.includes('missing-inner.md')),
+    ).toBe(true);
+
+    // 6. Escaping/broken images nested inside inline links, full ref links,
+    // or outer images (`[![alt](../../etc/passwd)](ok.md)` / `![outer ![inner](../../etc/passwd)](ok.md)`)
+    // MUST still be emitted for Gate 3 while remaining ignored as images by Gate 2.
+    expect(
+      extractMarkdownLinks('[![EvilBadge](../../etc/passwd)](../preferences/working-style.md)'),
+    ).toEqual([
+      { rawTarget: '../preferences/working-style.md', line: 1, isImage: false },
+      { rawTarget: '../../etc/passwd', line: 1, isImage: true },
+    ]);
+    expect(
+      extractMarkdownLinks('![outer ![inner](../../etc/passwd)](../preferences/working-style.md)'),
+    ).toEqual([
+      { rawTarget: '../preferences/working-style.md', line: 1, isImage: true },
+      { rawTarget: '../../etc/passwd', line: 1, isImage: true },
+    ]);
+    writeFileSync(
+      indexPath,
+      [
+        '# Index',
+        '',
+        '- [Current Focus](topics/current-focus.md)',
+        '- [Working Style](preferences/working-style.md)',
+        '- [Link Format](decisions/link-format.md)',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      focusPath,
+      `${baseFocus}\n[![EvilBadge](../../etc/passwd)](../preferences/working-style.md)\n`,
+      'utf8',
+    );
+    const badgeEscapeReport = lintCompiledWiki(root);
+    expect(badgeEscapeReport.ok).toBe(false);
+    expect(
+      badgeEscapeReport.errors.some((e) => e.includes('Gate 3') && e.includes('../../etc/passwd')),
+    ).toBe(true);
+
+    writeFileSync(
+      focusPath,
+      `${baseFocus}\n![outer ![inner](../../etc/passwd)](../preferences/working-style.md)\n`,
+      'utf8',
+    );
+    const nestedImgEscapeReport = lintCompiledWiki(root);
+    expect(nestedImgEscapeReport.ok).toBe(false);
+    expect(
+      nestedImgEscapeReport.errors.some((e) => e.includes('Gate 3') && e.includes('../../etc/passwd')),
+    ).toBe(true);
+  });
+
+  it('walkMarkdownFiles handles unreadable subdirectories cleanly without throwing uncaught errors', () => {
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      return;
+    }
+    const root = join(createTempDir(), 'wiki-eacces');
+    initCompiledWiki(root, { template: 'personal' });
+    const lockedDir = join(root, 'topics', 'locked');
+    mkdirSync(lockedDir, { recursive: true });
+    chmodSync(lockedDir, 0o000);
+    try {
+      const report = lintCompiledWiki(root);
+      expect(report.ok).toBe(false);
+      expect(report.errors.some((e) => e.includes('topics/locked'))).toBe(true);
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
+  });
+});
+
+describe('validateCompiledWikiHostRoot', () => {
+  it('validates syntax, canonicalizes non-existent targets via nearest ancestor, and blocks denied roots and symlinks', () => {
+    const outer = createTempDir('wiki-validate-host-root-');
+    const fakeHome = join(outer, 'home-user');
+    const sshDir = join(fakeHome, '.ssh');
+    const extraVault = join(fakeHome, 'private-vault');
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(extraVault, { recursive: true });
+
+    const symlinkToSsh = join(outer, 'link-to-ssh');
+    symlinkSync(sshDir, symlinkToSsh);
+
+    // Invalid syntax
+    expect(validateCompiledWikiHostRoot('relative/wiki', { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+    expect(validateCompiledWikiHostRoot('~/../escape', { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+    expect(validateCompiledWikiHostRoot('', { homeDir: fakeHome })).toEqual({
+      ok: false,
+      reason: 'wiki_root_invalid',
+    });
+
+    // Denied roots (existing, non-existent descendants, ancestors, symlinks, extraDenyRoots)
+    for (const denied of [
+      '/',
+      outer,
+      fakeHome,
+      '~/.ssh',
+      '~/.ssh/not-yet-created',
+      '~/.botmux',
+      '~/.botmux/custom-wiki',
+      '~/.relay',
+      '~/.seed',
+      '~/.claude-runtime',
+      '/etc/wiki',
+      symlinkToSsh,
+      join(symlinkToSsh, 'child-wiki'),
+      extraVault,
+      join(extraVault, 'sub-wiki'),
+    ]) {
+      expect(
+        validateCompiledWikiHostRoot(denied, {
+          homeDir: fakeHome,
+          extraDenyRoots: [extraVault],
+        }),
+        `Expected ${denied} to be denied`,
+      ).toEqual({
+        ok: false,
+        reason: 'wiki_root_denied',
+      });
+    }
+
+    // RELAY_CONFIG_DIR moves the credential root even when no Relay bot is registered.
+    const relayEnvRoot = join(outer, 'relay-from-env');
+    const previousRelayConfig = process.env.RELAY_CONFIG_DIR;
+    process.env.RELAY_CONFIG_DIR = relayEnvRoot;
+    try {
+      expect(validateCompiledWikiHostRoot(relayEnvRoot, { homeDir: fakeHome })).toEqual({
+        ok: false,
+        reason: 'wiki_root_denied',
+      });
+    } finally {
+      if (previousRelayConfig === undefined) delete process.env.RELAY_CONFIG_DIR;
+      else process.env.RELAY_CONFIG_DIR = previousRelayConfig;
+    }
+
+    // Valid non-existent root under home succeeds and resolves canonical parent
+    const valid = validateCompiledWikiHostRoot('~/team-wiki/nested', {
+      homeDir: fakeHome,
+      extraDenyRoots: [extraVault],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.expandedRoot).toBe(join(fakeHome, 'team-wiki', 'nested'));
+      expect(valid.canonicalRoot).toBe(join(realpathSync(fakeHome), 'team-wiki', 'nested'));
+    }
+
+    // P1-3: Windows drive paths must be rejected on POSIX hosts instead of resolving relative to cwd.
+    if (process.platform !== 'win32') {
+      for (const winPath of ['C:\\', 'C:\\Windows', 'C:/Users/alice/wiki']) {
+        expect(
+          validateCompiledWikiHostRoot(winPath, { homeDir: fakeHome }),
+          `validateCompiledWikiHostRoot(${winPath})`,
+        ).toEqual({ ok: false, reason: 'wiki_root_invalid' });
+        expect(
+          prepareSessionWikiPointer({ config: { root: winPath }, homeDir: fakeHome }),
+          `prepareSessionWikiPointer(${winPath})`,
+        ).toEqual({ pointer: null, diagnostics: ['wiki_root_invalid'] });
+      }
+    }
   });
 });
 

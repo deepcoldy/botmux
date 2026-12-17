@@ -48,6 +48,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
@@ -184,6 +185,14 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   }
   if (!('internalTaskWorkerInitFlags' in scope)) {
     scope.internalTaskWorkerInitFlags = () => ({});
+  }
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text has its own standalone delivery. Extracted-clause fixtures focus
+  // on delivery identity/ordering and use minimal ds objects without a
+  // replyExecutionStarts map; the real discard is covered through the full
+  // worker-pool handler in recall-frozen-cards.
+  if (!('discardPublicCommentaryText' in scope)) {
+    scope.discardPublicCommentaryText = () => false;
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

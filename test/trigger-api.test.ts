@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 vi.mock('../src/services/trigger-log-store.js', () => ({ appendTriggerLog: vi.fn() }));
 
 import { buildUntrustedEventPrompt } from '../src/core/trigger-session.js';
-import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, type TriggerRequest } from '../src/services/trigger-types.js';
+import { validateTriggerRequest, TRIGGER_SOURCE_TYPES, WEBHOOK_WORKING_DIR_HEADER, type TriggerRequest } from '../src/services/trigger-types.js';
 import { dispatchTriggerRequest, handleDashboardTriggerApi, queryTriggerResult, rejectActorOnDeniedTrigger } from '../src/dashboard/trigger-api.js';
 import { resolveDashboardRequestGate } from '../src/dashboard/request-identity.js';
 import { appendTriggerLog } from '../src/services/trigger-log-store.js';
@@ -807,6 +807,47 @@ describe('dispatchTriggerRequest', () => {
     const res = await dispatchTriggerRequest(body, { proxyToDaemon });
     expect(res.status).toBe(200);
     expect(proxyToDaemon).toHaveBeenCalledWith(body.target.botId, '/api/trigger/host', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('uses the versioned webhook directory route and carries deferred authority outside the trigger', async () => {
+    const body = { ...request(), options: { workingDir: '/srv/root/link' } } as TriggerRequest;
+    const proxyToDaemon = vi.fn(async () => Response.json({ ok: true }));
+    await dispatchTriggerRequest(body, { proxyToDaemon }, undefined, undefined, undefined, { deferred: true, root: '/srv/root' });
+    const [, path, init] = proxyToDaemon.mock.calls[0] as unknown as [string, string, RequestInit];
+    expect(path).toBe('/api/trigger/webhook-working-dir');
+    expect(new Headers(init.headers).get(WEBHOOK_WORKING_DIR_HEADER)).toBe('1');
+    expect(JSON.parse(String(init.body))).toEqual({
+      trigger: body,
+      webhookWorkingDir: { deferred: true, root: '/srv/root' },
+    });
+  });
+
+  it('uses the same versioned route for deferred Agent authority and fails closed on an old daemon', async () => {
+    const body = { ...request(), options: { asyncReturnSessionId: true as const, idempotencyKey: 'k' } } as TriggerRequest;
+    const agent = { kind: 'cli' as const, selectionKey: 'codex' };
+    const proxyToDaemon = vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 }));
+    const result = await dispatchTriggerRequest(body, { proxyToDaemon }, undefined, undefined, agent, {
+      deferred: true, root: '/srv/root', candidate: 42,
+    });
+    expect(result.status).toBe(503);
+    expect(result.body.errorCode).toBe('daemon_upgrade_required');
+    const [, path, init] = proxyToDaemon.mock.calls[0] as unknown as [string, string, RequestInit];
+    expect(path).toBe('/api/trigger/webhook-working-dir');
+    expect(JSON.parse(String(init.body))).toEqual({
+      trigger: body,
+      agent,
+      webhookWorkingDir: { deferred: true, root: '/srv/root', candidate: 42 },
+    });
+  });
+
+  it('fails closed with daemon_upgrade_required when an old daemon lacks the webhook directory route', async () => {
+    const body = { ...request(), options: { workingDir: '/srv/root/wt' } } as TriggerRequest;
+    const proxyToDaemon = vi.fn(async () => Response.json({ error: 'not_found' }, { status: 404 }));
+    const result = await dispatchTriggerRequest(body, { proxyToDaemon }, undefined, undefined, undefined, true);
+    expect(result.status).toBe(503);
+    expect(result.body.errorCode).toBe('daemon_upgrade_required');
+    expect(proxyToDaemon).toHaveBeenCalledTimes(1);
+    expect(proxyToDaemon).toHaveBeenCalledWith('app1', '/api/trigger/webhook-working-dir', expect.anything());
   });
 
   it('routes owner actorUnionId with workingDir through the owner-union endpoint', async () => {
