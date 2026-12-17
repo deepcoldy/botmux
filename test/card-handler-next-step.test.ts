@@ -8,14 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  dataDir: '',
-  botConfig: { larkAppId: 'cli_app_next', cliId: 'claude-code', replyCardNextStep: true } as Record<string, unknown>,
-  canOperate: vi.fn(() => true),
-  sendWorkerInput: vi.fn(() => true),
-  sendMessage: vi.fn(async () => 'om_chat_notice'),
-}));
+import { mocks } from './helpers/card-handler-next-step-mocks.js';
 
 vi.mock('../src/config.js', () => ({
   config: {

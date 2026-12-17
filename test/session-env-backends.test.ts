@@ -53,6 +53,21 @@ describe('buildBotmuxEnvAssignments', () => {
     expect(buildBotmuxEnvAssignments(env, inject, [])).toEqual(buildBotmuxEnvAssignments(env, inject));
   });
 
+  it('delivers the hosted-proxy port range from worker env and the bot overlay to shell-backend panes', () => {
+    const key = 'BOTMUX_LARK_TOOL_PROXY_PORTS';
+    const argv = buildBotmuxEnvAssignments(
+      { [key]: '30000-30019' },
+      { [key]: '31000-31019', BOTMUX_SESSION_ID: 'not-configurable' },
+    );
+    // /usr/bin/env applies duplicate assignments from left to right: the bot
+    // layer must survive sanitization and remain the final, authoritative value.
+    expect(argv.filter(arg => arg.startsWith(`${key}=`))).toEqual([
+      `${key}=30000-30019`,
+      `${key}=31000-31019`,
+    ]);
+    expect(argv).not.toContain('BOTMUX_SESSION_ID=not-configurable');
+  });
+
   it('honors host-authorized protected removals even for reserved keys', () => {
     const argv = buildBotmuxEnvAssignments(
       { BOTMUX_PROTECTED_SECRET_FD: '3', KEEP: 'base' },
@@ -95,7 +110,7 @@ describe('real tmux pane', () => {
     const work = tempDir('se-tmux-');
     const rcfile = join(work, 'rc.sh');
     const dump = join(work, 'env.out');
-    writeFileSync(rcfile, 'export RC_TOKEN=from-rcfile\nexport RC_CONTROL=ran\n');
+    writeFileSync(rcfile, 'export RC_TOKEN=from-rcfile\nexport RC_CONTROL=ran\nexport BOTMUX_LARK_TOOL_PROXY_PORTS=29900-29919\n');
     // The first client freezes the server's global env — exactly how a shared
     // server ends up carrying whatever its starter had.
     execFileSync('tmux', ['new-session', '-d', '-s', 'seed', 'sleep', '30'], {
@@ -105,7 +120,11 @@ describe('real tmux pane', () => {
       const argv = shellCommandArgv(
         { shell: '/bin/bash', flags: [] },
         shellWrapperScript(join(work, 'bin'), 'sh'),
-        [work, ...buildBotmuxEnvAssignments({}, { SET_BY_BOT: 'v' }, ['LEAKED_TOKEN', 'RC_TOKEN']), '/bin/sh', '-c', `env > ${dump}`],
+        [work, ...buildBotmuxEnvAssignments(
+          { BOTMUX_LARK_TOOL_PROXY_PORTS: '30000-30019' },
+          { SET_BY_BOT: 'v', BOTMUX_LARK_TOOL_PROXY_PORTS: '31000-31019' },
+          ['LEAKED_TOKEN', 'RC_TOKEN'],
+        ), '/bin/sh', '-c', `env > ${dump}`],
       );
       execFileSync('tmux', ['new-session', '-d', '-s', 'pane', '--', ...argv]);
       const deadline = Date.now() + 10_000;
@@ -118,6 +137,9 @@ describe('real tmux pane', () => {
       expect(env.CONTROL_VAR).toBe('server-ok');
       expect(env.RC_CONTROL).toBe('ran');
       expect(env.SET_BY_BOT).toBe('v');
+      // The per-bot range is emitted after the login shell's rcfile, so neither
+      // that file nor a shared server can silently restore another port range.
+      expect(env.BOTMUX_LARK_TOOL_PROXY_PORTS).toBe('31000-31019');
       expect(env.LEAKED_TOKEN).toBeUndefined();
       expect(env.RC_TOKEN).toBeUndefined();
     } finally {

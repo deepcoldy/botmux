@@ -7,6 +7,7 @@ import { codexRpcEligible } from '../src/codex-rpc-lifecycle.js';
 import { larkUserNative } from '../src/services/trigger-user-auth.js';
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
+import { WEBHOOK_WORKING_DIR_HEADER } from '../src/services/trigger-types.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/codex-service-tier-catalog.js')>(),
@@ -15596,6 +15597,169 @@ describe('core-only public routes + readiness barrier (behavioral)', () => {
       // registered bot, so routing itself fails there.
       expect(response.status).not.toBe(403);
       expect(await response.json()).not.toMatchObject({ errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the connector-agent route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger/webhook-agent`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', '/api/trigger/webhook-agent', handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: { ...JSON.parse(workingDirTriggerBody), source: { type: 'webhook', connectorId: 'conn_workdir' } },
+          agent: { kind: 'cli', selectionKey: 'codex' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits the versioned webhook working-directory route only with its trusted marker ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger: JSON.parse(workingDirTriggerBody),
+          webhookWorkingDir: { deferred: true, root: '/tmp' },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', expected: 400 },
+    { header: undefined, expected: 403 },
+  ])('requires the trusted marker and never treats an explicit null deferred candidate as absent ($header)', async ({ header, expected }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    registerBot({ larkAppId: 'local_smoke', larkAppSecret: 'fixture', cliId: 'codex', workingDir: process.cwd() });
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-working-dir';
+    const trigger = JSON.parse(workingDirTriggerBody);
+    delete trigger.options.workingDir;
+    trigger.source = { type: 'webhook', connectorId: 'conn_workdir' };
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          trigger,
+          agent: { kind: 'cli', selectionKey: 'codex' },
+          webhookWorkingDir: { deferred: true, root: '/tmp', candidate: null },
+        }),
+      });
+      expect(response.status).toBe(expected);
+      expect(await response.json()).toMatchObject(expected === 400
+        ? { errorCode: 'bad_request', error: 'workingDir must be an absolute path' }
+        : { errorCode: 'working_dir_not_allowed' });
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it.each([
+    { header: '1', admitted: true },
+    { header: undefined, admitted: false },
+  ])('admits options.workingDir on the verified-user route only with the webhook working-directory header ($header)', async ({ header, admitted }) => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    const path = '/api/trigger/webhook-user';
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}${path}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...trustedHostHeaders('POST', path, handle.port),
+          ...(header ? { [WEBHOOK_WORKING_DIR_HEADER]: header } : {}),
+        },
+        body: JSON.stringify({
+          ...JSON.parse(workingDirTriggerBody),
+          runAs: 'person@example.com',
+          source: { type: 'webhook', connectorId: 'conn_workdir' },
+          envelope: { format: 'botmux.webhook.v1', sourceName: 'fixture', trusted: false },
+        }),
+      });
+      if (admitted) {
+        expect(response.status).toBe(500);
+        expect(await response.json()).toMatchObject({ errorCode: 'trigger_failed', error: 'Bot not registered: local_smoke' });
+      } else {
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
+      }
+    } finally {
+      workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
+    }
+  });
+
+  it('ignores the webhook working-directory header on the unauthenticated core-only trigger route', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    setLarkAppId('local_smoke');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
+    setCoreOnlyReady();
+    const previousSessions = workerPool.getActiveSessionsRegistry();
+    workerPool.setActiveSessionsRegistry(new Map());
+    try {
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/trigger`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', [WEBHOOK_WORKING_DIR_HEADER]: '1' },
+        body: workingDirTriggerBody,
+      });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ errorCode: 'working_dir_not_allowed' });
     } finally {
       workerPool.setActiveSessionsRegistry(previousSessions ?? new Map());
     }

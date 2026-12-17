@@ -554,6 +554,12 @@ function darwinBaseline(h: string): FsRule[] {
     ...commonHomeBaseline(h),
     // System: dyld/frameworks/toolchain — broad readOnly + surgical deny holes.
     ro('/System'), ro('/usr'), ro('/bin'), ro('/sbin'), ro('/Library'), ro('/opt'),
+    // Apple Xcode bundle: on Macs where xcode-select points at Xcode instead of
+    // CommandLineTools, /usr/bin/{git,python3,clang,xcrun} shims load libraries
+    // under Contents/Developer and Contents/SharedFrameworks (e.g. libxcrun.dylib).
+    // Existence-filtered by the worker when Xcode is absent; /Applications itself
+    // receives only literal traversal metadata so sibling apps stay hidden.
+    ro('/Applications/Xcode.app'),
     ro('/private/etc'),
     ro('/private/var/select'),   // /var/select/sh
     ro('/private/var/db/timezone'),
@@ -2206,6 +2212,9 @@ export interface CompileBwrapOpts {
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
   directoryProjections?: ReadonlyMap<string, readonly { name: string; symlinkTarget?: string }[]>;
+  /** Replace this exact readOnly rule's path source with an already-opened fd.
+   * The final launcher validates the fd identity before exec'ing bwrap. */
+  pinnedReadOnlyDirectory?: { path: string; fd: number };
   /** Top-level symlinks to replicate inside the tmpfs root (usrmerge /bin →
    *  usr/bin etc.). Resolved by the worker (impure readlink). */
   symlinks?: readonly { path: string; target: string }[];
@@ -2349,7 +2358,12 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       continue;
     }
     const projection = opts.directoryProjections?.get(r.path);
-    if (projection) {
+    const pinned = opts.pinnedReadOnlyDirectory?.path === r.path ? opts.pinnedReadOnlyDirectory : undefined;
+    if (pinned && projection) throw new Error('pinned read-only directory cannot use a directory projection');
+    if (pinned) {
+      if (r.access !== 'readOnly') throw new Error('pinned bwrap source requires a readOnly rule');
+      a.push('--ro-bind-fd', String(pinned.fd), r.path);
+    } else if (projection) {
       if (r.access !== 'readOnly') throw new Error('private deny projection requires a read-only parent');
       a.push('--tmpfs', r.path);
       for (const child of projection) {

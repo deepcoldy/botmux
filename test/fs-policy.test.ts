@@ -724,6 +724,10 @@ describe('buildFsPolicy', () => {
     const p = buildFsPolicy(ctx());
     expect(accessForPath(p.rules, '/System/Library/Frameworks/x').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/usr/bin/env').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Applications/OtherApp.app/Contents/MacOS/OtherApp').access).toBe('none');
+    expect(accessForPath(p.rules, '/Applications').access).toBe('none');
     expect(accessForPath(p.rules, '/private/var/folders/ab/T/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.ssh/id_rsa').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/Library/Application Support/lark-cli/appsecret.enc').access).toBe('deny');
@@ -1389,6 +1393,19 @@ describe('buildFsPolicy (baseline + net)', () => {
     expect(accessForPath(p.rules, '/usr/lib/x.so').access).toBe('readOnly');
     expect(accessForPath(p.rules, '/etc/ssl/certs/ca.pem').access).toBe('readOnly');
     expect(p.rules.some(r => r.path.startsWith('/System'))).toBe(false);
+    expect(p.rules.some(r => r.path.startsWith('/Applications'))).toBe(false);
+  });
+
+  it('darwin Seatbelt exposes /Applications/Xcode.app read-only without exposing /Applications, and honors user deny override', () => {
+    const p = buildFsPolicy(ctx());
+    const sb = compileToSeatbelt(p);
+    expect(sb).toContain('(allow file-read* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(deny file-write* (subpath "/Applications/Xcode.app"))');
+    expect(sb).toContain('(allow file-read-metadata (literal "/Applications"))');
+    expect(sb).not.toContain('(allow file-read* (subpath "/Applications"))');
+
+    const denied = buildFsPolicy(ctx({ userPaths: { deny: ['/Applications/Xcode.app'] } }));
+    expect(accessForPath(denied.rules, '/Applications/Xcode.app/Contents/Developer/usr/lib/libxcrun.dylib').access).toBe('deny');
   });
 
   it('net defaults true; false only when explicitly disabled', () => {

@@ -177,6 +177,8 @@ bot 读取失败后，agent 可根据任务与错误尝试 user。包装器不�
 
 bot 调用从当前应用的 SDK 获取 tenant access token，复用其缓存和到期刷新，再通过 `LARKSUITE_CLI_TENANT_ACCESS_TOKEN` 交给工具；不向工具传递 App Secret，也不在会话启动时固定 token。凭证获取失败时拒绝执行。
 
+平台托管的机器人执行 bot 调用时，包装器在本次调用内起两个只监听 `127.0.0.1` 的本机端口（一个给 lark-cli 的 CONNECT 代理，一个内部 TLS 端点），请求经 daemon 转给托管通道，调用结束即关闭。默认用随机端口；会话外层套了按端口放行本机连接的沙箱（如自定义 macOS `sandbox-exec` 配置）时，可在 bot 的 `env` 配置或会话启动环境里设 `BOTMUX_LARK_TOOL_PROXY_PORTS=30000-30019` 这样的端口段（避开系统自动分配的临时端口区间，也不要分给别的服务：macOS 上别的服务监听 `0.0.0.0` 的同号端口时不会被识别为占用），两个端口都从段内按顺序取第一个空闲的，再在沙箱里只放行这一段。每次调用占两个端口，段的大小按「同时跑的 lark-cli 调用数 × 2」留；段内没有空闲端口时报 `lark_tool_hosted_proxy_ports_exhausted`，格式不对时调用前直接报错，不会退回随机端口。bot `env`、全局 `sessionEnv` 与 Dashboard 会话环境变量走同一条 per-pane 传递链，默认 tmux 后端也会送达；写入 `~/.botmux/.env` 的机器级值在会话内触发的 restart 中也会重新读取。`envPolicy.mode=strict` 时 bot/global 配置层照常生效，只放在 daemon 进程环境里的值则须把这一精确键名加入该 bot 的 `envPolicy.inherit`。
+
 工具路径按合并后的 bot `env.PATH` 解析。参数取值类型和 `--as` 支持情况取自该 lark-cli 二进制的本地 `--help`，包括快捷命令和原生 API 命令；无法识别的参数在执行前报错，不能靠猜测删除业务参数。若显式指定 `--profile <profile>` 且 profile 不等于当前 Bot 的 App ID，则直接透传宿主原生环境和对应 profile 执行（使用宿主环境，不受当前 bot 凭证及按触发人鉴权约束）；若等于当前 Bot 的 App ID，则归一化为托管 Bot 身份。`event list/schema`、`doctor --offline` 等本地命令不取凭证，也不追加 `--as`。
 
 绑定入口、配置和 shell 启动路径使用真实目录路径。Linux 文件沙箱同时保留会话入口和 bot PATH，直接执行、sh、bash 以及通过符号链接配置的数据根使用同一绑定。

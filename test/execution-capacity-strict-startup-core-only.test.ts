@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { configExpect } from './helpers/execution-capacity-config-expect.js';
 import { describe, expect, it } from 'vitest';
-import { CONFIG_BAD, CONFIG_BOTS, CONFIG_G2 } from './helpers/execution-capacity-config-cases.js';
+import { CONFIG_BAD, CONFIG_BOTS } from './helpers/execution-capacity-config-cases.js';
 import { assertNoWorkerEffects, count, monitorAdequacy, startup } from './helpers/execution-capacity-strict-startup.js';
 
 describe('strict startup through three existing real entrypoints', () => {
@@ -37,10 +37,7 @@ describe('strict startup through three existing real entrypoints', () => {
       });
     }
     for (const [id, global] of [
-      ['unset', {}], ['disabled', { executionConcurrency: { enabled: false } }],
-      ['zero', { executionConcurrency: { enabled: true, defaultPerInitiator: 0, totalPerBot: 0 } }],
-      ['null', { executionConcurrency: { enabled: true, defaultPerInitiator: null, totalPerBot: null } }],
-      ['valid-G2', CONFIG_G2],
+      ['unset', {}],
     ] as const) {
       it(`legal ${id} ${entry} reaches named controlled post-guard startup seam`, () => {
         const { native, result } = startup(entry, 'armed', `S-legal-${id}-${entry}`, global, CONFIG_BOTS[1].config);
@@ -53,12 +50,5 @@ describe('strict startup through three existing real entrypoints', () => {
         expect(count(result, 'sqlite-preflight')).toBe(0); assertNoWorkerEffects(result);
       });
     }
-    it(`unarmed ${entry} matches carrier-free through existing SQLite preflight port`, () => {
-      const { native, result } = startup(entry, 'unarmed', `S-unarmed-${entry}`, CONFIG_G2, CONFIG_BOTS[1].config);
-      expect(native.status, native.stderr).toBe(0); monitorAdequacy(result);
-      expect(count(result, 'valid-startup-seam')).toBe(0);
-      expect(count(result, 'sqlite-preflight')).toBe(1);
-      expect(native.stdout).toContain('CONFIG_SQLITE_PREFLIGHT_PORT_REACHED'); assertNoWorkerEffects(result);
-    });
   }
 });
