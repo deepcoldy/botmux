@@ -401,6 +401,21 @@ describe('群聊闸只为作答放行的不 @ 话题回复（askTextReplyOnly）
     expect(workerStrings(send)).not.toContain('晚到的一句');
   });
 
+  it('多张待答卡无法判定时：提示引用对应卡片，且不说「按普通输入继续处理」，文字不进会话', async () => {
+    const { send } = seedThread();
+    void registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'native-user-input-async', requestId: 'native-one' });
+    void registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit', requestId: 'explicit-two' });
+    await vi.waitFor(() => expect(cards).toHaveLength(2));
+
+    await handleThreadReply(threadEvent('om_unat_ambiguous', '选第一个'), threadCtx('om_unat_ambiguous'));
+
+    const replied = JSON.stringify(mocks.replyMessage.mock.calls);
+    expect(replied).toContain('多张待答卡片');
+    expect(replied).not.toContain('按普通输入继续处理');
+    expect(settled).toHaveLength(0);
+    expect(workerStrings(send)).not.toContain('选第一个');
+  });
+
   it('对照：没有作答专用标记的同一条消息照常进会话', async () => {
     const { send } = seedThread();
 

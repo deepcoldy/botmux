@@ -35354,7 +35354,9 @@ async function handleThreadReplyAdmittedInner(
     const notifyAmbiguous = async () => {
       if (ambiguityNotified) return;
       ambiguityNotified = true;
-      await sessionReply(anchor, tr('card.ask.async_ambiguous', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      // 只为作答放行的不 @ 回复没被收下会被丢弃（见下方 askTextReplyOnly），提示不能说「按普通输入继续处理」。
+      const ambiguousKey = ctx.askTextReplyOnly ? 'card.ask.async_ambiguous_reply_only' : 'card.ask.async_ambiguous';
+      await sessionReply(anchor, tr(ambiguousKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     };
     if ((nativeAmbiguous || (!ordinaryPending && initialHostChoices.length > 1)) && !quoted) {
       blockCrossPrincipalBusinessFallback = true;

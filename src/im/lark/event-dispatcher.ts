@@ -9981,7 +9981,9 @@ export function createLarkEventDispatcherRuntime(
             `sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
           );
         }
-        if (relax && topicLeaseMessageClaimEligible && message.root_id) {
+        // 话题租约认领只看原有放行条件：问题卡作答放行（askTextReplyOnly）在卡不收时会被
+        // daemon 丢弃，若也参与认领，会把别的 bot 按租约本该接的消息抢走后丢掉。
+        if (mentionPolicyRelax && topicLeaseMessageClaimEligible && message.root_id) {
           // Re-check root participation late as well: a peer grant/revoke may
           // race the earlier handoff, but every potential responder must either
           // join the same claim or preserve the no-lease legacy behavior.

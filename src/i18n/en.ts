@@ -3030,6 +3030,7 @@ export const messages: Record<string, string> = {
   'card.ask.async_not_delivered': 'The card answer was not delivered because the session changed. Please resend in the current session.',
   'card.ask.async_ended': 'The async question expired or was invalidated. Please ask again.',
   'card.ask.async_ambiguous': 'Several question cards are pending. Reply to the intended card or use its buttons. This message continues as normal input.',
+  'card.ask.async_ambiguous_reply_only': 'Several question cards are pending. Reply to the intended card or use its buttons. This message did not mention me, so it is not handled as a new message.',
   'card.ask.async_reply_hint': '💬 Reply to this card to answer in text (label each answer for a batch). With one pending card, a direct reply also works.',
   'card.ask.text_reply_hint': '💬 Reply with your answer in this conversation.',
   'card.ask.document_origin': 'Document task: {document} · Comment: {comment}',

@@ -124,6 +124,17 @@ vi.mock('../src/services/hook-runner.js', () => ({
 const pendingAskLookup = vi.hoisted(() => ({
   fn: undefined as undefined | ((args: { larkAppId: string; chatId: string; anchor: string; messageRootId?: string | null }) => unknown[]),
 }));
+// 话题租约根活跃度：默认走真实实现（无 store → inactive），个别用例模拟「别的 bot
+// 在该话题持有免@ 租约」。
+const topicLeaseRootActivity = vi.hoisted(() => ({ value: undefined as undefined | 'active' | 'inactive' | 'unknown' }));
+vi.mock('../src/services/topic-lease-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/topic-lease-store.js')>();
+  return {
+    ...actual,
+    readTopicLeaseRootActivity: (...args: Parameters<typeof actual.readTopicLeaseRootActivity>) =>
+      topicLeaseRootActivity.value ?? actual.readTopicLeaseRootActivity(...args),
+  };
+});
 vi.mock('../src/core/ask-broker.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/ask-broker.js')>();
   return {
@@ -12767,6 +12778,7 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
 
   afterEach(() => {
     pendingAskLookup.fn = undefined;
+    topicLeaseRootActivity.value = undefined;
   });
 
   function topicReply(opts: { text: string; messageId: string; rootId?: string; mentions?: TestMention[]; messageType?: string; content?: string }) {
@@ -12795,6 +12807,75 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
       askTextReplyOnly: true,
     }));
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('查卡锚点用话题根而不是 chatId（chatId 锚点会命中旧版群内通配记录）', async () => {
+    const seen: Array<{ anchor: string; messageRootId?: string | null }> = [];
+    pendingAskLookup.fn = (args) => {
+      seen.push({ anchor: args.anchor, messageRootId: args.messageRootId });
+      // 模拟旧版无位置记录：只要 anchor 是 chatId 就命中。
+      return args.anchor === ASK_CHAT ? [{ askId: 'legacy-chat-wide' }] : [];
+    };
+    const event = topicReply({ text: '不是在回答旧卡', messageId: 'om_unat_legacy' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(seen).toContainEqual({ anchor: ASK_ROOT, messageRootId: ASK_ROOT });
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('发送人没有对话权限时不放行', async () => {
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_not_allowed_member',
+      content: JSON.stringify({ text: '我也来选一个' }),
+      rootId: ASK_ROOT,
+      messageId: 'om_unat_not_allowed',
+      chatId: ASK_CHAT,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('本 bot 不拥有该话题时不放行（即使查得到待答卡）', async () => {
+    handlers.isSessionOwner.mockReturnValue(false);
+    const event = topicReply({ text: '两个都不要', messageId: 'om_unat_not_owner' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('作答放行不参与话题租约认领（别的 bot 持有该话题免@ 租约时不抢消息）', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupReplyMode: 'new-topic', soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '两个都不要', messageId: 'om_unat_lease' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({ askTextReplyOnly: true }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+  });
+
+  it('机器人发送的不 @ 话题回复不走作答放行', async () => {
+    // 发送人真人判断（sender_type === 'user'）：机器人消息在群聊闸之前的 bot 分支
+    // 已按「没 @ 本 bot 就忽略」处理，到不了这条放行，此用例只钉住最终行为。
+    const event = topicReply({ text: '两个都不要', messageId: 'om_unat_bot_sender' }) as any;
+    event.sender = { sender_type: 'app', sender_id: { open_id: OTHER_BOT_OPEN_ID } };
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
   it('话题里没有待答卡时，不 @ 的回复照旧被丢', async () => {
