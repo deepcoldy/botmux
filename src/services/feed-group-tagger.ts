@@ -61,11 +61,10 @@ import { feedItemAlreadyAbsent } from './feed-group-idempotency.js';
 
 /** 连 bot 显示名都拿不到时的最后兜底（多 bot 下毫无区分度，仅作保底）。 */
 const DEFAULT_TAG_NAME = 'Botmux群会话';
-/** 自定义标签名的保守长度上限（按码点算，中文/emoji 各算 1）。飞书未公开分组名
- *  的精确上限，取 60 足够放下正常命名，又不至于被服务端以超长拒绝。 */
+/** 飞书消息分组名的真实上限（按 Unicode 码点，中文/emoji 各算 1）。 */
 export const MAX_SESSION_TAG_NAME_CODEPOINTS = 60;
-/** 默认名里 bot 名的最长码点数：侧边栏宽度只显示前几个字，超出部分看不见。 */
-const MAX_BOT_LABEL_CODEPOINTS = 12;
+/** 旧版自动名的 bot 名预算。仅用于识别已有绑定，避免升级后因算法变化自动改名。 */
+const LEGACY_MAX_BOT_LABEL_CODEPOINTS = 12;
 /** Re-nudge the owner about missing scope/auth at most once per this window. */
 const NUDGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -78,10 +77,17 @@ export function clampSessionTagName(raw: string): string {
   return truncateCodepoints(raw.trim(), MAX_SESSION_TAG_NAME_CODEPOINTS);
 }
 
-/** 「<bot 名>会话」/「<bot name> chats」——默认名与建群冲突退避名共用这一套构词，
- *  两条路径必须产出同一个字符串，否则默认名一变就会触发一次无意义的改名。 */
-function botScopedTagName(botLabel: string, locale: 'zh' | 'en'): string {
-  const label = truncateCodepoints(botLabel.trim(), MAX_BOT_LABEL_CODEPOINTS);
+/** 「<bot 名>会话」/「<bot name> chats」——默认名与建群冲突退避名共用这一套构词。
+ *  为语言后缀和可选的 app 消歧后缀预留码点，保证完整名字始终不超过飞书上限。 */
+function botScopedTagName(botLabel: string, locale: 'zh' | 'en', disambiguator = ''): string {
+  const localeSuffix = locale === 'en' ? ' chats' : '会话';
+  const suffixLength = Array.from(`${localeSuffix}${disambiguator}`).length;
+  const label = truncateCodepoints(botLabel.trim(), MAX_SESSION_TAG_NAME_CODEPOINTS - suffixLength);
+  return `${label}${localeSuffix}${disambiguator}`;
+}
+
+function legacyBotScopedTagName(botLabel: string, locale: 'zh' | 'en'): string {
+  const label = truncateCodepoints(botLabel.trim(), LEGACY_MAX_BOT_LABEL_CODEPOINTS);
   return locale === 'en' ? `${label} chats` : `${label}会话`;
 }
 
@@ -178,6 +184,47 @@ function loadCache(appId: string): TagCache {
     if (existsSync(fp)) return JSON.parse(readFileSync(fp, 'utf-8')) as TagCache;
   } catch { /* corrupted cache → start fresh */ }
   return {};
+}
+
+/** 默认名算法放宽只影响新标签。已有绑定若仍是旧版 12 码点自动名，继续以旧名作为
+ *  目标名；否则每次打标都会仅因升级而 PUT/PATCH 改名。显式配置名与旧通用兜底的
+ *  既有迁移行为不受影响。 */
+function preserveLegacyBoundDefaultName(input: {
+  larkAppId: string;
+  mode: 'chat-tag' | 'feed-group';
+  configuredName?: string;
+  botDisplayName?: string;
+  locale: 'zh' | 'en';
+  resolvedName: string;
+}): string {
+  if (clampSessionTagName(input.configuredName ?? '')) return input.resolvedName;
+  const cache = loadCache(input.larkAppId);
+  const label = input.botDisplayName?.trim();
+  if (!label) {
+    // 显示名暂缺（启动极早期探测尚未回填，或探测长期失败）时算不出新默认名。
+    // 已有绑定必须沿用缓存里的当前目标名，而不是退化成通用名「Botmux群会话」
+    // 去 PUT/PATCH 一个健康的旧自动名绑定——否则升级会先改名一次，等探测名回来
+    // 再改第二次。返回值与下方 ensureFeedGroup / tagViaChatTag 的改名判据
+    // （feed: configuredName ?? name；chat-tag: chatTagName）一致即零写入。
+    // 全新分组（缓存里还没有 id）没有可沿用的名字，仍用 resolvedName 兜底创建；
+    // 等显示名可用后的下一次打标，再走下面的正常收敛/迁移逻辑。
+    if (input.mode === 'feed-group' && cache.groupId) {
+      return cache.configuredName ?? cache.name ?? input.resolvedName;
+    }
+    if (input.mode === 'chat-tag' && cache.chatTagId) {
+      return cache.chatTagName ?? input.resolvedName;
+    }
+    return input.resolvedName;
+  }
+  const legacyName = legacyBotScopedTagName(label, input.locale);
+  if (input.mode === 'feed-group' && cache.groupId
+    && (cache.configuredName ?? cache.name) === legacyName) {
+    // An external/previous rename may already have reached the new target. Only
+    // align configuredName in that case; never rename the group back to legacy.
+    return cache.name === input.resolvedName ? input.resolvedName : legacyName;
+  }
+  if (input.mode === 'chat-tag' && cache.chatTagId && cache.chatTagName === legacyName) return legacyName;
+  return input.resolvedName;
 }
 
 function saveCache(appId: string, cache: TagCache): void {
@@ -752,7 +799,11 @@ async function createOrReuseFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGr
     const scoped = botScopedTagName(fallbackBotLabel(larkAppId), localeForBot(larkAppId));
     // 第二档带 app 尾号消歧：默认名本来就是「<bot 名>会话」时第一档是同名空转，
     // 只有「两个应用的 bot 显示名也撞了」才会走到这里——难看总好过建不出分组。
-    const candidates = [scoped, `${scoped}·${cfg.larkAppId.slice(-4)}`].filter(c => c !== name);
+    const disambiguator = `·${cfg.larkAppId.slice(-4)}`;
+    const candidates = [
+      scoped,
+      botScopedTagName(fallbackBotLabel(larkAppId), localeForBot(larkAppId), disambiguator),
+    ].filter(c => c !== name);
     for (const candidate of candidates) {
       logger.warn(
         `[session-tag] feed group name "${actualName}" is taken by another app's group (per-user unique, `
@@ -988,10 +1039,15 @@ async function applySessionGroupTag(
     const mode = resolveTagMode(tag);
     if (mode === 'off') return true;
     // 两种模式共用同一条回落链：配置名 → 「<bot 显示名>会话」→ 旧默认名。
-    const name = resolveSessionTagName({
+    const locale = localeForBot(larkAppId);
+    const botDisplayName = botDisplayLabel(state);
+    const resolvedName = resolveSessionTagName({
       configuredName: tag.name,
-      botDisplayName: botDisplayLabel(state),
-      locale: localeForBot(larkAppId),
+      botDisplayName,
+      locale,
+    });
+    const name = preserveLegacyBoundDefaultName({
+      larkAppId, mode, configuredName: tag.name, botDisplayName, locale, resolvedName,
     });
     if (mode === 'feed-group') return tagViaFeedGroup(larkAppId, chatId, ownerOpenId, name, options);
     await tagViaChatTag(larkAppId, chatId, ownerOpenId, name);

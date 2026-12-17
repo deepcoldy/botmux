@@ -216,6 +216,7 @@ import { removePromptContextForTurn, rekeyPromptContextWithFallback, writePrompt
 import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../../src/core/local-passthrough-turn.js';
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
+import { createLiveOwnerSendSignatureProvider } from '../../src/core/plugins/owner-send.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -765,6 +766,11 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // cannot see worker.ts's module import, so wire the real setter (Bun shard
     // worker-absorbed-reply / queued-activation-reattach exercise init).
     if (key === 'setWorkerSessionTempRoot') return setWorkerSessionTempRoot;
+    // startAndRecordSessionMcpGatewayHost builds the live owner-send signature
+    // provider (PR #5510); the AST-extracted function cannot see worker.ts's
+    // import, so wire the real factory. Its loadBot/loadGlobal closures resolve
+    // loadBotConfigs/readGlobalConfig from the fixture scope.
+    if (key === 'createLiveOwnerSendSignatureProvider') return createLiveOwnerSendSignatureProvider;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();

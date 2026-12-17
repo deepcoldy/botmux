@@ -235,7 +235,7 @@ import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
 import { snapshotTaskContinuationSourceRegistry } from './task-continuation-caller.js';
 import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
-import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
+import { checkWorkerAdmission, resolveWorkerAdmissionConfig, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
 import { createWorkerStderrRing, WORKER_ERROR_MARKER, type WorkerStderrRing } from './worker-stderr-ring.js';
@@ -29357,7 +29357,7 @@ function forkWorkerPrepared(
     reportAdmission('rejected');
     return false;
   }
-  const admission = checkWorkerAdmission(readGlobalConfig().worker);
+  const admission = checkWorkerAdmission(resolveWorkerAdmissionConfig(readGlobalConfig().worker));
   if (admission.allowed) {
     let recoveringMemoryWait = false;
     try { recoveringMemoryWait = sessionWaiting(ds)?.reason === 'host_memory'; }
@@ -29464,7 +29464,7 @@ function forkWorkerPrepared(
             shouldAbort: () => !hasCurrentWaiter(),
           });
         },
-        readAdmission: () => checkWorkerAdmission(readGlobalConfig().worker),
+        readAdmission: () => checkWorkerAdmission(resolveWorkerAdmissionConfig(readGlobalConfig().worker)),
       }).then(outcome => {
         // The session may have been closed, moved, or replaced while waiting.
         if (!isCurrent()) return;
