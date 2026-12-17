@@ -148,6 +148,7 @@ import {
 import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-policy.js';
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
+import { normalizeTurnInactivityTimeoutMs } from './services/turn-inactivity-watchdog.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
@@ -1789,6 +1790,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   turnTimeoutMs?: number;
   /**
+   * Opt-in quiet-time watchdog for CLIs without a native turn timeout (for
+   * example Claude Code). The worker warns at half the threshold and settles
+   * an inactive turn as ambiguous at the threshold. Tool/transcript/output
+   * activity resets the window, so a continuously active long task is not
+   * killed. Absent disables the watchdog. Next worker fork picks it up.
+   */
+  turnInactivityTimeoutMs?: number;
+  /**
    * Per-bot dsh profile name. Only meaningful when `cliId === 'dsh'`:
    * the profile lives under ~/.dsh/profiles/<name>/ and contains the plugin
    * composition (cordis.yml + cordis.patch.yml). Defaults to 'botmux'.
@@ -2289,6 +2298,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * createRepoWorktree。见 services/default-worktree.ts。
    */
   defaultWorkingDirAutoWorktree?: boolean;
+  /**
+   * Opt-in safety policy for automatic worktree creation. When true, ANY
+   * auto-worktree failure (non-git default dir, fetch/branch/worktree/add
+   * errors, checkout hook failure, permissions, etc.) refuses to start the
+   * session in `defaultWorkingDir`. Default false preserves the historical
+   * notice-and-fallback behavior. Explicit `/tw` failures already fail closed
+   * independently of this flag.
+   */
+  defaultWorkingDirAutoWorktreeFailClosed?: boolean;
   /** 自动 worktree 的创建中/成功提示，默认开启；false 时静默，异常仍提示。 */
   defaultWorkingDirAutoWorktreeNotify?: boolean;
   /** Per-bot default: auto-bind every new group chat to oncall on first new-topic. */
@@ -4908,6 +4926,15 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       } as BotConfig);
       continue;
     }
+    // This is a safety switch: a typo must not silently degrade to fail-open.
+    if (entry.defaultWorkingDirAutoWorktreeFailClosed !== undefined
+      && typeof entry.defaultWorkingDirAutoWorktreeFailClosed !== 'boolean') {
+      throw new Error(`Bot config [${i}]: defaultWorkingDirAutoWorktreeFailClosed must be a boolean`);
+    }
+    if (entry.turnInactivityTimeoutMs !== undefined && entry.turnInactivityTimeoutMs !== null
+      && normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs) === undefined) {
+      throw new Error(`Bot config [${i}]: turnInactivityTimeoutMs must be a positive integer no greater than 2147483647`);
+    }
     const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
     // Validate the `mojo` block through the SHARED normalizer, so a hand-edited
     // bots.json is held to exactly the same rules as `/config set mojo`.
@@ -5676,6 +5703,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Positive integer within the arm-able bound only; anything else → undefined
       // (= dsh runner watchdog stays disabled). See normalizeTurnTimeoutMs / MAX_TURN_TIMEOUT_MS.
       turnTimeoutMs: normalizeTurnTimeoutMs(entry.turnTimeoutMs),
+      turnInactivityTimeoutMs: normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs),
       // dsh-only runtime variant; non-dsh CLIs drop it (same pattern as turnTimeoutMs).
       dshRuntime: entryCliId === 'dsh' ? normalizeDshRuntime(entry.dshRuntime) : undefined,
       // Qoder-only startup permission mode; non-qodercli bots drop it and disableCliBypass caps 'yolo'.
@@ -5832,6 +5860,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Only meaningful alongside defaultWorkingDir (仅默认目录 mode); only explicit
       // true is persisted (undefined = off) so bots.json stays clean.
       defaultWorkingDirAutoWorktree: entry.defaultWorkingDirAutoWorktree === true || undefined,
+      defaultWorkingDirAutoWorktreeFailClosed: entry.defaultWorkingDirAutoWorktreeFailClosed === true || undefined,
       defaultWorkingDirAutoWorktreeNotify: entry.defaultWorkingDirAutoWorktreeNotify === false ? false : undefined,
       chatReplyModes,
       chatMentionModes,

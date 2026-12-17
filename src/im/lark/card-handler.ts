@@ -1354,6 +1354,16 @@ export async function runAutoWorktreeCommit(deps: {
     redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir, undefined, literalPaths) : message;
   const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
     notify(scrubForAudience(message, ...literalPaths));
+  const preparationTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  const publishPreparationStage = async (stage: 'worktree_preparing' | 'session_starting'): Promise<boolean> => {
+    if (!preparationTurnId) return false;
+    try {
+      const { updateTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+      return await updateTurnReplyPreparationStage(ds, preparationTurnId, stage, anchor);
+    } catch {
+      return false; // preparation visuals never block session startup
+    }
+  };
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1376,6 +1386,7 @@ export async function runAutoWorktreeCommit(deps: {
   announcePendingRepoSession(ds);
   try {
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
+    const worktreeStageVisible = await publishPreparationStage('worktree_preparing');
     let committedUnderTargetLock = false;
     const commitCreated = async (creation: { path: string }) => {
       if (!ds.pendingRepo) return;
@@ -1396,6 +1407,7 @@ export async function runAutoWorktreeCommit(deps: {
     const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
       isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
       redactPaths,
+      suppressCreatingNotice: worktreeStageVisible,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.
@@ -1418,6 +1430,7 @@ export async function runAutoWorktreeCommit(deps: {
       logger.info(`[${tag(ds)}] auto-worktree completion ignored — pendingRepo already consumed (session taken over)`);
       return;
     }
+    await publishPreparationStage('session_starting');
     // Commit even on fallback (wt.dir === baseDir) — the session must still start.
     // commitRepoSelection has its own /close + generation guards and, for a
     // pendingRepo session, folds any messages buffered during creation (pendingPrompt
@@ -1468,12 +1481,20 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed ignored — pendingRepo already consumed (session taken over): ${e.reason}`);
         return;
       }
-      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (oncall sandbox, session refused): ${e.reason}`);
+      logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
       try {
-        await notifyForAudience(redactPaths
-          ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
-          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e));
+        const locale = localeForBot(larkAppId);
+        const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
+        const cause = e.cause ?? 'sandbox';
+        const errorSummary = e.stderrSummary || e.reason;
+        const message = cause === 'bot_config'
+          ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
+          : cause === 'unknown'
+            ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
+            : redactPaths
+              ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
+              : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
+        await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)

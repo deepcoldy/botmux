@@ -20,6 +20,7 @@ import { normalizeFeedbackPresentation } from '../services/feedback-presentation
 import { parseGroupCreationDefaults } from '../services/group-creation-options.js';
 import { parseInviteConfig } from '../services/invite-config.js';
 import { normalizeNoProgressNotifyPolicy } from '../services/no-progress-notify-policy.js';
+import { normalizeTurnInactivityTimeoutMs } from '../services/turn-inactivity-watchdog.js';
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
@@ -296,6 +297,14 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.noProgressNotify !== undefined) {
         normalizeNoProgressNotifyPolicy(entry.noProgressNotify);
+      }
+      if (entry.defaultWorkingDirAutoWorktreeFailClosed !== undefined
+        && typeof entry.defaultWorkingDirAutoWorktreeFailClosed !== 'boolean') {
+        throw new Error(`Bot config [${i}]: defaultWorkingDirAutoWorktreeFailClosed must be a boolean`);
+      }
+      if (entry.turnInactivityTimeoutMs !== undefined && entry.turnInactivityTimeoutMs !== null
+        && normalizeTurnInactivityTimeoutMs(entry.turnInactivityTimeoutMs) === undefined) {
+        throw new Error(`Bot config [${i}]: turnInactivityTimeoutMs must be a positive integer no greater than 2147483647`);
       }
       if (entry.feedback !== undefined) {
         normalizeFeedbackPolicyLayer(entry.feedback);

@@ -40,7 +40,7 @@ import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, repl
 import { readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
-  type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
+  type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
 import {
@@ -48,6 +48,9 @@ import {
   type SettledReplyCardProcessAction,
 } from '../services/settled-reply-card-process.js';
 import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
+import { hasProgressBridgeReplyMarker } from '../services/bridge-reply-marker.js';
+import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
@@ -482,6 +485,35 @@ export async function updateTurnReplyCard(
   }
 }
 
+/** Publish a preparation sub-stage (worktree / CLI startup) to the exact
+ * turn's unified card. Cosmetic and best-effort: a missing/legacy card or a
+ * Lark error must never block the actual spawn. Returns whether a card update
+ * was visibly delivered, so callers can suppress a redundant text notice. */
+export async function updateTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  stage: ReplyCardStage,
+  anchor: string,
+): Promise<boolean> {
+  if (!turnId) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, { kind: 'stage', stage }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage ${stage} skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
 type ToolsUpdate = { turnId: string; dispatchAttempt?: number; entries: import('../types.js').CotEntry[] };
 type PendingTools = {
   msg: ToolsUpdate;
@@ -673,13 +705,35 @@ export function cardTerminalForHistoricalReply<
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
     outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
-    unprocessedQueuedCount?: number },
+    unprocessedQueuedCount?: number;
+    inactivity?: { idleMs: number; lastStage?: string } },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
   if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
   await flushTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt).catch(error => {
     logger.warn(`[reply-card] terminal tool flush: ${error.message}`);
   });
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt))
+    ?? (msg.dispatchAttempt !== undefined ? store.read(replyCardKey(ds, msg.turnId)) : undefined);
+  let progressDelivered = prior?.progress.some(text => text.trim().length > 0) === true;
+  if (!progressDelivered) {
+    try {
+      progressDelivered = hasProgressBridgeReplyMarker({
+        dataDir: config.session.dataDir,
+        sessionId: ds.session.sessionId,
+        turnId: msg.turnId,
+        ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+      });
+    } catch { /* unreadable journal = no positive progress evidence */ }
+  }
+  const locale = localeForBot(ds.larkAppId);
+  const inactivityNotice = msg.errorCode === 'turn_inactivity_timeout'
+    ? tr('worker.turn_inactivity.terminal_notice', {
+        secs: String(Math.max(1, Math.round((msg.inactivity?.idleMs ?? 0) / 1000))),
+        stage: turnInactivityStageLabel(msg.inactivity?.lastStage, locale),
+      }, locale)
+    : undefined;
   // Display-only mapping: an ambiguous terminal superseded by newer input
   // renders as superseded instead of an unconfirmed interruption, while
   // native/durable turn state keeps its original `ambiguous` status.
@@ -689,6 +743,8 @@ export async function settleTurnReplyCardTerminal(
   }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
     kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
+    progressDelivered,
+    ...(inactivityNotice && phase !== 'superseded' ? { notice: inactivityNotice } : {}),
     ...(msg.outputDisposition === 'nothing_to_send' ? { silent: true } : {}),
     ...(phase !== 'superseded' && msg.unprocessedQueuedCount && msg.unprocessedQueuedCount > 0
       ? { unprocessedQueuedCount: msg.unprocessedQueuedCount } : {}),
@@ -788,8 +844,18 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
   };
   // The record keeps the agent's raw text; a re-render is model output entering again.
   const localContext = localAddressContextForBot(record.larkAppId, workingDir);
+  let finalDelivery: 'card' | 'external' | undefined;
+  try {
+    const final = new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: record.turnId,
+      ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
+    });
+    if (final) finalDelivery = record.finalCard ? 'card' : 'external';
+  } catch { /* unreadable ledger leaves the interrupted state unchanged */ }
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
-  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs }, {
+  await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, ...(finalDelivery ? { finalDelivery } : {}) }, {
     beforeEffect,
     getLiveAsk: getAskSnapshot,
     getDurableAskResult: (ask, messageId) => readExplicitAskCardResult(join(config.session.dataDir, 'explicit-ask-receipts'), ask, messageId),

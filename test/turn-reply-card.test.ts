@@ -343,13 +343,35 @@ describe('one reply card per turn', () => {
     expect(io.send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['failed', 'cancelled', 'superseded', 'ambiguous'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
+  it.each(['failed', 'cancelled', 'superseded'] as const)('preserves a real %s terminal after final publication and display retirement', async phase => {
     await store.update(key, { kind: 'start' }, io);
     await store.update(key, { kind: 'terminal', phase }, io);
     await store.update(key, finalEvent('Partial answer'), io);
     await store.update(key, { kind: 'display_retired', notice: 'Capture unavailable' }, io);
     expect(store.read(key)?.phase).toBe(phase);
     expect(store.read(key)?.displayRetired).not.toBe(true);
+  });
+
+  it.each(['ambiguous', 'queued'] as const)('converges an interrupted %s card when an explicit final arrives later', async phase => {
+    const lateKey = { ...key, turnId: `om_late_final_${phase}` };
+    await store.prepare(lateKey, input);
+    if (phase === 'ambiguous') {
+      await store.update(lateKey, { kind: 'start' }, io);
+      await store.update(lateKey, { kind: 'terminal', phase, disconnected: true }, io);
+    }
+    await store.update(lateKey, finalEvent('Late recovered answer'), io);
+    expect(store.read(lateKey)).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'Late recovered answer' });
+    expect(store.read(lateKey)?.disconnected).toBeUndefined();
+  });
+
+  it('reconciles an already-delivered final on an ambiguous card during recovery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, finalEvent('Answer already acknowledged'), io);
+    await store.update(key, { kind: 'terminal', phase: 'ambiguous' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)).toMatchObject({ phase: 'completed', finalDelivered: true });
+    expect(store.read(key)?.disconnected).toBeUndefined();
   });
 
   it('replays the same PATCH after its remote acceptance was not acknowledged', async () => {
@@ -982,6 +1004,36 @@ describe('one reply card per turn', () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0].content.trim().length).toBeGreaterThan(0);
     expect(buildTurnReplyCard(saved, presentation)).not.toContain(silentReceipt());
+  });
+
+  it('shows the worktree preparation stage instead of a generic waiting label', async () => {
+    const stageKey = { ...key, turnId: 'om_worktree_stage' };
+    await store.prepare(stageKey, input);
+    await store.update(stageKey, { kind: 'stage', stage: 'worktree_preparing' }, io);
+    const saved = store.read(stageKey)!;
+    expect(saved).toMatchObject({ phase: 'working', stage: 'worktree_preparing' });
+    const bodies = progressElements(saved);
+    expect(bodies.some(element => String(element.content).includes(
+      t('worker.turn_reply_stage.worktree_preparing', undefined, 'zh'),
+    ))).toBe(true);
+  });
+
+  it('distinguishes delivered partial progress from a turn that produced no reply', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, { kind: 'progress', text: '已完成截图，正在上传' }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    const withProgress = progressElements(store.read(key)!);
+    expect(withProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+
+    const emptyKey = { ...key, turnId: 'om_no_progress_at_all' };
+    await store.prepare(emptyKey, input);
+    await store.update(emptyKey, { kind: 'terminal', phase: 'completed', progressDelivered: false }, io);
+    const withoutProgress = progressElements(store.read(emptyKey)!);
+    expect(withoutProgress.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_no_output', undefined, 'zh'),
+    ))).toBe(true);
   });
 
   it('renders no reply-status body when the final was delivered as a separate message, even with a silent terminal', async () => {

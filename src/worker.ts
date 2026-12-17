@@ -296,6 +296,8 @@ import { stageBridgeFinalOutput, acknowledgeBridgeFinalOutput, stageBridgeTurnNo
 import { RECOVERY_NOTICE_MAX_AGE_MS } from './services/ordinary-recovery-notice.js';
 import { isWorkerScopedNoticeProtocolMessage as isStructuredNoticeProtocolMessage } from './services/structured-notice-protocol.js';
 import { TurnSendLedger } from './services/turn-send-ledger.js';
+import { TurnInactivityWatchdog, normalizeTurnInactivityTimeoutMs, type TurnInactivityStage, type TurnInactivityTimeoutEvent } from './services/turn-inactivity-watchdog.js';
+import { turnInactivityStageLabel } from './i18n/turn-inactivity.js';
 import { restartSpendsFreshBudget, exitMarksServerReplaced } from './core/restart-fresh-budget.js';
 import { createTranscriptTerminalSettle, type TranscriptTerminalSettle } from './services/transcript-terminal-settle.js';
 import {
@@ -17860,6 +17862,14 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // well-formed entry is no observed activity.
   const wellFormed = entries.filter(cotEntryWellFormed);
   if (wellFormed.length === 0) return;
+  const lastActivity = wellFormed[wellFormed.length - 1]!;
+  if (typeof noteTurnInactivityActivity === 'function') {
+    noteTurnInactivityActivity(
+      turn.turnId,
+      turn.dispatchAttempt,
+      lastActivity.kind === 'tool_call' || lastActivity.kind === 'tool_result' ? 'tool' : 'model',
+    );
+  }
   // Independent of the capped/display-only CoT buffer. No text, args or results
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
@@ -61895,6 +61905,124 @@ let lastTurnFailureSurfacedAtMs: number | undefined;
 /** Opens at each turn's literal CLI write, closes at its terminal. See
  *  turn-execution-clock.ts for why queueing time is deliberately excluded. */
 const turnExecutionClock = new TurnExecutionClock();
+
+// ─── Opt-in turn inactivity watchdog ────────────────────────────────────────
+// Separate from StuckDetector's AI-page matching: this is a generic quiet-time
+// budget for CLIs without a native turnTimeoutMs. Every transcript/tool batch
+// and PTY output generation resets the window; only the exact current
+// turn/attempt can be settled. Disabled unless the bot explicitly configures
+// turnInactivityTimeoutMs.
+let turnInactivityWatchdog: TurnInactivityWatchdog | undefined;
+let turnInactivityConfiguredMs = 0;
+let turnInactivityPollTimer: ReturnType<typeof setInterval> | undefined;
+let lastObservedPtyForInactivity = 0;
+let turnInactivityTerminalEvidence: {
+  turnId: string;
+  dispatchAttempt?: number;
+  idleMs: number;
+  lastStage: TurnInactivityStage;
+} | undefined;
+
+function turnInactivityWatchdogForConfig(): TurnInactivityWatchdog | undefined {
+  const timeoutMs = normalizeTurnInactivityTimeoutMs(lastInitConfig?.turnInactivityTimeoutMs);
+  // These adapters own a native turnTimeoutMs / runner watchdog. Remote backends
+  // have no local PTY heartbeat here; applying the local quiet clock to either
+  // would double-settle or falsely kill a healthy remote task.
+  const nativeTimeoutCli = ['dsh', 'minimax', 'atomcode', 'qodercli', 'onlyloops']
+    .includes(lastInitConfig?.cliId ?? '');
+  if (!timeoutMs || nativeTimeoutCli
+    || (lastInitConfig && isRemoteBackendType(lastInitConfig.backendType))) {
+    turnInactivityWatchdog?.clear();
+    return undefined;
+  }
+  if (!turnInactivityWatchdog || turnInactivityConfiguredMs !== timeoutMs) {
+    turnInactivityWatchdog = new TurnInactivityWatchdog(timeoutMs);
+    turnInactivityConfiguredMs = timeoutMs;
+  }
+  return turnInactivityWatchdog;
+}
+
+function noteTurnInactivityActivity(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+  stage: TurnInactivityStage,
+  atMs: number = Date.now(),
+): void {
+  if (typeof turnInactivityWatchdogForConfig !== 'function') return;
+  turnInactivityWatchdogForConfig()?.noteActivity(turnId, dispatchAttempt, atMs, stage);
+}
+
+function ensureTurnInactivityPollTimer(): void {
+  if (turnInactivityPollTimer) return;
+  turnInactivityPollTimer = setInterval(() => {
+    try { pollTurnInactivityWatchdog(); }
+    catch (error) { log(`turn-inactivity poll failed: ${error instanceof Error ? error.message : String(error)}`); }
+  }, 1_000);
+  turnInactivityPollTimer.unref?.();
+}
+
+function pollTurnInactivityWatchdog(): void {
+  const watchdog = turnInactivityWatchdogForConfig();
+  if (!watchdog?.enabled) return;
+  const turnId = currentBotmuxTurnId;
+  const dispatchAttempt = currentBotmuxDispatchAttempt;
+  if (!turnId) return;
+  // Prompt-ready is the ordinary end-of-turn signal for interactive CLIs even
+  // when an adapter does not emit turn_terminal. Never converge a finished turn.
+  if (isPromptReady) {
+    watchdog.settle(turnId, dispatchAttempt);
+    return;
+  }
+  const ptyAt = lastPtyProgressAtMs;
+  if (ptyAt > 0 && ptyAt !== lastObservedPtyForInactivity) {
+    lastObservedPtyForInactivity = ptyAt;
+    watchdog.noteActivity(turnId, dispatchAttempt, ptyAt, 'terminal');
+  }
+  const locale = lastInitConfig?.locale;
+  for (const event of watchdog.poll(Date.now())) {
+    if (event.turnId !== turnId || event.dispatchAttempt !== dispatchAttempt) {
+      watchdog.settle(event.turnId, event.dispatchAttempt);
+      continue;
+    }
+    if (event.action === 'soft_warning' || event.softWarningDue) {
+      send({
+        type: 'user_notify', turnId, dispatchAttempt,
+        message: t('worker.turn_inactivity.soft_notice', {
+          secs: String(Math.max(1, Math.round(event.idleMs / 1000))),
+          stage: turnInactivityStageLabel(event.lastStage, locale),
+        }, locale),
+      });
+    }
+    if (event.action !== 'hard_timeout') continue;
+    settleInactiveTurn(event);
+  }
+}
+
+function settleInactiveTurn(event: TurnInactivityTimeoutEvent): void {
+  log(`Turn inactivity timeout: turn=${event.turnId.slice(0, 12)} idle=${Math.round(event.idleMs / 1000)}s stage=${event.lastStage}`);
+  turnInactivityTerminalEvidence = {
+    turnId: event.turnId,
+    ...(event.dispatchAttempt !== undefined ? { dispatchAttempt: event.dispatchAttempt } : {}),
+    idleMs: event.idleMs,
+    lastStage: event.lastStage,
+  };
+  emitTurnTerminal(
+    event.turnId,
+    'ambiguous',
+    'turn_inactivity_timeout',
+    event.dispatchAttempt,
+    'boundary_unobserved',
+    true,
+  );
+  // Best-effort: release the CLI from a genuinely wedged model/tool wait. The
+  // exact terminal is already claimed, so a later native cancelled terminal is
+  // deduped and cannot rewrite the structured timeout reason.
+  if (typeof handleTermAction === 'function') {
+    void handleTermAction('ctrlc').catch(error => {
+      log(`Turn inactivity interrupt failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+}
 /** Init precedes the opening runtime binding. Retain that start locally instead
  *  of sending an event the contract gateway must reject; argv-baked turns have
  *  no later literal write that could publish it again. */
@@ -61911,6 +62039,14 @@ function markTurnExecutionStart(
   workerSessionEventScope?.recordSubmission(turnId, dispatchAttempt);
   const startedAtMs = Date.now();
   turnExecutionClock.start(turnId, dispatchAttempt, startedAtMs);
+  if (typeof turnInactivityWatchdogForConfig === 'function') {
+    const inactivity = turnInactivityWatchdogForConfig();
+    inactivity?.start(turnId, dispatchAttempt, startedAtMs);
+    if (inactivity?.enabled) {
+      lastObservedPtyForInactivity = lastPtyProgressAtMs;
+      ensureTurnInactivityPollTimer();
+    }
+  }
   if (!opts?.evidenceAlreadyStarted) {
     inputDeliveryEvidence.start({
       turnId, dispatchAttempt, cliGeneration: cliSpawnGeneration,
@@ -62218,6 +62354,7 @@ function emitTurnTerminal(
   releaseClaimOnSendFailure = true,
 ): void {
   if (!sessionId || !turnId) return;
+  if (typeof turnInactivityWatchdog !== 'undefined') turnInactivityWatchdog?.settle(turnId, dispatchAttempt);
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
   if (typeof protectedMcpTurnLifetime !== 'undefined') {
     const resume = () => emitTurnTerminal(
@@ -62311,6 +62448,15 @@ function emitTurnTerminal(
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(directSubmitId ? { directSubmitId } : {}),
     ...(errorCode ? { errorCode } : {}),
+    ...(errorCode === 'turn_inactivity_timeout'
+      && typeof turnInactivityTerminalEvidence !== 'undefined'
+      && turnInactivityTerminalEvidence?.turnId === turnId
+      && turnInactivityTerminalEvidence.dispatchAttempt === dispatchAttempt
+      ? { inactivity: {
+          idleMs: turnInactivityTerminalEvidence.idleMs,
+          lastStage: turnInactivityTerminalEvidence.lastStage,
+        } }
+      : {}),
     ...(continuationFailure ? { continuationFailure } : {}),
     ...(outputDisposition ? { outputDisposition } : {}),
     ...(retryable !== undefined ? { retryable } : {}),
@@ -62544,6 +62690,13 @@ function frozenImReplyTurn(turnId: string): boolean {
 }
 
 function send(msg: WorkerToDaemon, origin?: CapturedSessionOrigin): void {
+  if (msg.type === 'turn_progress' && typeof noteTurnInactivityActivity === 'function') {
+    noteTurnInactivityActivity(
+      msg.turnId,
+      msg.dispatchAttempt,
+      msg.stage === 'tool_started' || msg.stage === 'tool_returned' ? 'tool' : 'model',
+    );
+  }
   // A native conversation ID is read from the live CLI when the callback runs.
   // Pollers and timers keep the binding they were created under, and an
   // in-process rebind (the relay or session scope resolving the real CLI
