@@ -163,6 +163,14 @@ function discardUnsentMentions(task: Task): void {
   }
 }
 
+/** Every already-sent chunk (the first `count`) must still equal the new
+ * rendering in order. One diverged chunk invalidates the resume point even if
+ * a later chunk happens to match; resuming past it would skip a re-send. */
+export function sentPrefixMatches(sent: readonly string[], current: readonly string[], count: number): boolean {
+  if (count <= 0) return false;
+  return sent.length >= count && sent.slice(0, count).every((part, index) => part === current[index]);
+}
+
 /** Compare the body parts already sent, excluding their per-requester heads.
  * The cached rendering precedes redaction, so use the sender's privacy setting
  * for its copy. The unsent tail may have a different recipient footer. */
@@ -176,7 +184,7 @@ function sameSentPrefix(bridge: WecomBridge, previous: Task, current: string, po
   }
   const sent = splitWecomText(bridge.sanitize(previous.renderedResult, prior));
   const parts = splitWecomText(current);
-  return sent.length >= count && sent.slice(0, count).every((part, index) => part === parts[index]);
+  return sentPrefixMatches(sent, parts, count);
 }
 
 /** Deliver a settled task's answer (or close its silent turn), then its auxiliary cards. */

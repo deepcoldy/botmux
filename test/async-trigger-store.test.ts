@@ -180,6 +180,23 @@ describe('managed gateway shared native completions', () => {
     writeFileSync(filePath, JSON.stringify(file));
     expect(lookupGatewayAbsorption('s', 'app', 'trg_member')).toBeUndefined();
   });
+
+  // 变异复验：把 canRecoverCompletion 放宽成任意 failed 会把明确失败的成员
+  // 改写成宿主的合并成功；只有 dispatch_unknown（结果未知）允许被宿主答复覆盖。
+  it('keeps a definitively failed member terminal when its host later completes', () => {
+    recordPending('s', 'trg_host', 1, 'app');
+    recordPending('s', 'trg_member', 2, 'app');
+    bindGatewayAbsorptionsStrict('s', 'app', 'trg_host', ['trg_member']);
+    recordTerminalFailureStrict('s', 'trg_member', 5, 'app', 'worker_failed');
+    const failedReason = lookupStrict('s', 'trg_member')?.result.reason;
+    expect(failedReason).toBeTruthy();
+    expect(failedReason).not.toBe('dispatch_unknown');
+    recordCompletedStrict('s', 'trg_host', 'the answer', 9, 'app');
+    const member = lookupStrict('s', 'trg_member')?.result;
+    expect(member?.status).toBe('failed');
+    expect(member?.reason).toBe(failedReason);
+    expect(member?.absorbedIntoTurnId).toBeUndefined();
+  });
 });
 
 describe('recordCompleted', () => {
