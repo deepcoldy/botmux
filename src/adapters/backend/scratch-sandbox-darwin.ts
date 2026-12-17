@@ -74,6 +74,9 @@ export const CORE_CLONE_HOME_DIRS: ReadonlySet<string> = new Set([
   '.trae',
   '.trae-cn',
   '.claude-runtime',
+  // Pi stores transcripts, settings and trust state here; scratch resume needs
+  // the exact own-dir history inside the clone, not a write-sealed host symlink.
+  '.pi',
 ]);
 
 /** User-config dirs cloned BEST-EFFORT (bounded; degrade to a write-sealed
@@ -435,13 +438,16 @@ export function buildMacScratchEnv(input: BuildMacScratchEnvInput): Record<strin
 const REMAPPED_CLI_DIR_FLAGS = new Set([
   '--data-dir',
   '--config-dir',
+  // Pi's exact per-session transcript directory. It lives under host HOME and
+  // must resolve to the same clone as the rewritten HOME, not the sealed host.
+  '--session-dir',
 ]);
 
 /**
- * Remap runner `--data-dir` (AtomCode) and `--config-dir` (Qoder CLI)
- * arguments pointing under host HOME into the COW clone so scratch sessions
- * write state/config inside the clone rather than hitting Seatbelt denies on
- * real host `$HOME/.atomcode` or `$HOME/.qoder`.
+ * Remap runner `--data-dir` (AtomCode), `--config-dir` (Qoder CLI) and Pi's
+ * `--session-dir` arguments pointing under host HOME into the COW clone so
+ * scratch sessions write state/config/history inside the clone rather than
+ * hitting Seatbelt denies on real host paths.
  */
 export function remapMacScratchCliArgs(
   cliArgs: readonly string[],
@@ -460,12 +466,20 @@ export function remapMacScratchCliArgs(
     return rawPath;
   };
 
+  const remapDirFlagValue = (flag: string, rawPath: string): string => {
+    // --session-dir is Pi-specific only for this carve. Do NOT redirect other
+    // CLIs' session stores (notably oh-my-pi's ~/.omp) into a clone that may not
+    // contain them. Pi's exact own-dir is the only path this flag must rewrite.
+    if (flag === '--session-dir' && !rawPath.includes('/.pi/agent/sessions/')) return rawPath;
+    return remapPath(rawPath);
+  };
+
   const remapped = [...cliArgs];
   for (let i = 0; i < remapped.length; i++) {
     const arg = remapped[i]!;
     if (REMAPPED_CLI_DIR_FLAGS.has(arg)) {
       if (i + 1 < remapped.length) {
-        remapped[i + 1] = remapPath(remapped[i + 1]!);
+        remapped[i + 1] = remapDirFlagValue(arg, remapped[i + 1]!);
         i++;
       }
       continue;
@@ -473,7 +487,7 @@ export function remapMacScratchCliArgs(
     for (const flag of REMAPPED_CLI_DIR_FLAGS) {
       const prefix = `${flag}=`;
       if (arg.startsWith(prefix)) {
-        remapped[i] = `${prefix}${remapPath(arg.slice(prefix.length))}`;
+        remapped[i] = `${prefix}${remapDirFlagValue(flag, arg.slice(prefix.length))}`;
         break;
       }
     }

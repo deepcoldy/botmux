@@ -29,6 +29,10 @@ export const CORE_ONLY_ENV = 'BOTMUX_CORE_ONLY';
  */
 export const NATIVE_GATEWAY_CORE_ENV = 'BOTMUX_NATIVE_GATEWAY_CORE';
 
+/** Opt in to settling all async requests confirmed to share one Codex PTY turn.
+ * Only a gateway that handles the merged reply may set this on its own core. */
+export const NATIVE_GATEWAY_MERGED_TURNS_ENV = 'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS';
+
 /**
  * Optional transport-neutral bot profile (JSON) for the single synthetic
  * apiOnly bot of a core-only service (core/core-only-bot-profile.ts). It is
@@ -50,6 +54,11 @@ export function isCoreOnlyEnv(env: NodeJS.ProcessEnv): boolean {
  */
 export function isNativeGatewayCoreEnv(env: NodeJS.ProcessEnv): boolean {
   return isCoreOnlyEnv(env) && env[NATIVE_GATEWAY_CORE_ENV] === '1';
+}
+
+/** A native gateway alone does not opt in. Its launcher must request this. */
+export function gatewayMergedTurnsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isNativeGatewayCoreEnv(env) && env[NATIVE_GATEWAY_MERGED_TURNS_ENV] === '1';
 }
 
 /**

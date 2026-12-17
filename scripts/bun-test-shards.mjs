@@ -267,6 +267,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // 153855943012) and the #339 rerun (job 153866683432); the file passes
   // one-file-per-process. It is the only binding writer in that batch.
   'test/platform-team-owner.test.ts',
+  // clearPlatformBinding leaves a revision tombstone in the shared HOME.
+  // Repro on master: bun test --randomize --seed 3 test/platform-multi-binding.test.ts
+  // test/team-bot-directory.test.ts (3 missing-roster failures, seed 1 passes).
+  // Isolate the writer, as above. CI 49999402406 shard 6 and 50003044393 shard 3.
+  'test/platform-multi-binding.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
