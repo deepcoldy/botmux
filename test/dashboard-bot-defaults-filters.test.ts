@@ -259,6 +259,14 @@ describe('BotDefaultsPage summary and filters', () => {
     });
   }
 
+  it('defers oncall reads until the first tab visit', async () => {
+    await mount();
+    const request = vi.mocked(globalThis.fetch);
+    expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(false);
+    await click({ id: 'bd-tab-oncall' });
+    expect(request.mock.calls.some(([url]) => String(url).includes('/oncall-self-improvement'))).toBe(true);
+  });
+
   it('shows automation, feedback and traces only on their respective Oncall pages', async () => {
     await mount();
     await click({ id: 'bd-tab-oncall' });
@@ -329,10 +337,12 @@ describe('BotDefaultsPage summary and filters', () => {
 
   it('keeps mounted drafts and reapplies the modified filter to the selected Bot', async () => {
     await mount();
+    await click({ id: 'bd-tab-oncall' });
     const titleInput = { 'data-input': 'ownerGroupFollowRulePattern' };
     const pattern = () => renderer.root.findAllByProps(titleInput)[0]!;
     expect(pattern().props.value).toBe('Studio');
     await act(async () => { pattern().props.onChange({ currentTarget: { value: 'Studio Draft' } }); });
+    await click({ id: 'bd-tab-common' });
     await input('missing query');
     expect(tile('working-dir').props.hidden).toBe(true);
     await click({ 'data-action': 'bot-defaults-clear-filter' });

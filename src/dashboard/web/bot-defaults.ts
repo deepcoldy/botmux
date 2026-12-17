@@ -1,4 +1,5 @@
 import {publishProviderRoster} from './provider-roster.js';
+import { acceptDashboardSettingsSnapshot, cachedCardBrandLabelEnabled } from './settings-snapshot.js';
 import { store } from './store.js';
 import type { CliRuntimeConfig as SharedCliRuntimeConfig } from '../../adapters/cli/runtime.js';
 import type { FeedbackPolicyLayer } from '../../services/feedback-policy-resolver.js';
@@ -1521,12 +1522,16 @@ export async function fetchGlobalCompiledWiki(): Promise<import('../../core/wiki
  *  rather than wrongly greying the field — the server is the enforcement point
  *  anyway, this flag only drives the disabled UI state. */
 export async function fetchCardBrandLabelEnabled(): Promise<boolean> {
+  const cached = cachedCardBrandLabelEnabled();
+  if (cached !== undefined) return cached;
   try {
     const r = await fetch('/api/settings');
     if (!r.ok) return true;
     const body = await r.json().catch(() => ({}));
     // Present even for tokenless public-readOnly visitors (not redacted).
-    return body?.settings?.cardBrandLabel !== false;
+    const enabled = body?.settings?.cardBrandLabel !== false;
+    acceptDashboardSettingsSnapshot({ cardBrandLabel: enabled });
+    return enabled;
   } catch {
     return true;
   }

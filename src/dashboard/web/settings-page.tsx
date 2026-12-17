@@ -18,6 +18,7 @@ import {
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
+import { acceptDashboardSettingsSnapshot } from './settings-snapshot.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
@@ -141,6 +142,7 @@ interface DashboardSettings {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   repoPickerMode: 'all' | 'repos';
@@ -368,6 +370,7 @@ export function parseSettings(s: any): DashboardSettings {
       enabled: s?.vcMeetingAgent?.enabled !== false,
       larkCliVersion: s?.vcMeetingAgent?.larkCliVersion === undefined ? undefined : (s.vcMeetingAgent.larkCliVersion ?? null),
       larkCliMeetsRequirement: s?.vcMeetingAgent?.larkCliMeetsRequirement === true,
+      larkCliProbePending: s?.vcMeetingAgent?.larkCliProbePending === true,
       larkCliMinVersion: typeof s?.vcMeetingAgent?.larkCliMinVersion === 'string' ? s.vcMeetingAgent.larkCliMinVersion : undefined,
     },
     repoPickerMode: s?.repoPickerMode === 'repos' ? 'repos' : 'all',
@@ -451,6 +454,7 @@ export function SettingsPage() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
+  const larkProbeDeadlineRef = useRef<number | undefined>(undefined);
 
   const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
   const upStatus = versionSnapshot.status as UpdateStatus | null;
@@ -534,6 +538,7 @@ export function SettingsPage() {
         return;
       }
       setSettings(parseSettings(body.settings));
+      acceptDashboardSettingsSnapshot(body.settings);
       store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setCanWrite(body.authed === true);
       setBound(body.bound === true);
@@ -557,6 +562,21 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
   }, [clearTimers, loadSettings]);
+
+  // A cold settings response deliberately does not wait for lark-cli. Follow up
+  // only while the server reports pending; the deadline covers delay + child
+  // timeout without leaving an open page polling forever if a server wedges.
+  useEffect(() => {
+    if (settings?.vcMeetingAgent.larkCliProbePending !== true) {
+      larkProbeDeadlineRef.current = undefined;
+      return;
+    }
+    larkProbeDeadlineRef.current ??= Date.now() + 8_000;
+    const remaining = larkProbeDeadlineRef.current - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => { void loadSettings(); }, Math.min(250, remaining));
+    return () => window.clearTimeout(timer);
+  }, [settings, loadSettings]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -623,6 +643,7 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      acceptDashboardSettingsSnapshot(body.settings);
       if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
@@ -650,6 +671,7 @@ export function SettingsPage() {
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
           const confirmed = parseSettings(confirmedBody.settings);
+          acceptDashboardSettingsSnapshot(confirmedBody.settings);
           store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
           setSettings(confirmed);
           ui.publicReadOnly = confirmed.publicReadOnly;
@@ -1845,17 +1867,20 @@ function LarkCliStatus(props: { settings: DashboardSettings['vcMeetingAgent'] })
   const tr = useT();
   const version = props.settings.larkCliVersion;
   const ready = typeof version === 'string' && props.settings.larkCliMeetsRequirement === true;
-  const text = ready
+  const pending = props.settings.larkCliProbePending === true;
+  const text = pending
+    ? tr('settings.larkCliChecking')
+    : ready
     ? tr('settings.larkCliReady', { version })
     : typeof version === 'string'
       ? tr('settings.larkCliOutdated', { version, minimum: props.settings.larkCliMinVersion ?? '-' })
       : tr('settings.larkCliMissing');
 
   return (
-    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}>
+    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`} role="status">
       <span aria-hidden="true" />
       <strong>{text}</strong>
-      {ready ? null : <code>npm i -g @larksuite/cli@latest</code>}
+      {ready || pending ? null : <code>npm i -g @larksuite/cli@latest</code>}
     </div>
   );
 }

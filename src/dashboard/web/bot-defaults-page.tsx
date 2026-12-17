@@ -221,7 +221,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
-import { fetchAgents } from './agents-api.js';
+import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
 import {
@@ -1195,6 +1195,7 @@ export function BotDefaultsPage() {
   const [revertDirectAppId, setRevertDirectAppId] = useState<string | null>(null);
   // larkAppId → 关联的 Agent 名称；只用于提示条，加载失败时静默为空。
   const [linkedAgentNames, setLinkedAgentNames] = useState<Record<string, AgentLockInfo>>({});
+  const [agentsSnapshot, setAgentsSnapshot] = useState<AgentsSnapshot | null | undefined>(undefined);
   const [profileRoleVersion, setProfileRoleVersion] = useState(0);
   const [, setAvatarVersion] = useState(0);
   const [onboardingBusy, setOnboardingBusy] = useState(false);
@@ -1259,6 +1260,7 @@ export function BotDefaultsPage() {
         for (const appId of confirmedVisibilityIds) next.delete(appId);
         return next;
       });
+      setAgentsSnapshot(nextAgents);
       if (nextAgents) {
         const byId = new Map(nextAgents.agents.map(agent => [agent.id, agent]));
         setLinkedAgentNames(Object.fromEntries(Object.entries(nextAgents.links)
@@ -1727,6 +1729,7 @@ export function BotDefaultsPage() {
         onModifiedOnly={setModifiedOnly}
         onClearFilter={clearFilter}
         linkedAgent={linkedAgentNames[selectedBot.larkAppId] ?? null}
+        agentsSnapshot={agentsSnapshot}
         onRevertDirect={ui.hostTerminal ? () => setRevertDirectAppId(selectedBot.larkAppId) : undefined}
       />
     );
@@ -2062,6 +2065,9 @@ export function BotDefaultsCard(props: {
   onModifiedOnly(modified: boolean): void;
   onClearFilter(): void;
   linkedAgent?: AgentLockInfo | null;
+  /** Shared page read; null means the shared read failed, undefined lets a
+   * standalone card retain its own legacy fetch behavior. */
+  agentsSnapshot?: AgentsSnapshot | null;
   onRevertDirect?(): void;
 }) {
   const tr = useT();
@@ -2182,7 +2188,7 @@ export function BotDefaultsCard(props: {
             {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
               <BotAgentSection {...sectionProps.agent} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
               {(!bot.provider || bot.provider === 'lark') && !bot.apiOnly ?
-                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} /> : null}
+                <FeishuMentionAgentRow key={bot.larkAppId} appId={bot.larkAppId} cliOptions={cliState.options} agentsSnapshot={props.agentsSnapshot} /> : null}
               {(!bot.provider || bot.provider === 'lark') && <EntryAgentStats key={'stats-' + bot.larkAppId} appId={bot.larkAppId} />}
             </section>:null}
             {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
@@ -2192,7 +2198,7 @@ export function BotDefaultsCard(props: {
           </BdTabGrid>
         </LazyTabPanel>
         </>:null}
-        {supportsOncall && <div ref={oncallPanel} id="bd-panel-oncall" role="tabpanel" aria-labelledby="bd-tab-oncall" className="bd-tab-panel" hidden={activeTab !== 'oncall'}>
+        {supportsOncall && <LazyTabPanel id="oncall" active={activeTab === 'oncall'} panelRef={oncallPanel}>
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
@@ -2230,7 +2236,7 @@ export function BotDefaultsCard(props: {
                 </section>
               </BdTabGrid>}
             </OncallWorkbench>} />
-        </div>}
+        </LazyTabPanel>}
         {caps.sessions?<>
         <LazyTabPanel id="sessions" active={activeTab === 'sessions'}>
           <BdTabGrid filter={filterForTab('sessions')}>
@@ -10600,7 +10606,7 @@ function ProfileRoles(props: { appId: string }) {
     setState({ loaded: false, loading: true, items: [] });
     void (async () => {
       try {
-        const r = await fetch('/api/role-profiles');
+        const r = await fetch(`/api/role-profiles?bot=${encodeURIComponent(props.appId)}`);
         const body = await r.json().catch(() => ({}));
         if (!active) return;
         if (!r.ok) throw new Error(body?.error ?? String(r.status));

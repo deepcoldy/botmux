@@ -101,6 +101,8 @@ import { parseWorkflowSidebarHash } from '../../core/workflow-sidebar-link.js';
 import { deriveSessionTaskStatus } from '../../core/session-task-status.js';
 import type { PalettePageEntry, PaletteShellContext } from './command-palette-sources.js';
 import { TopbarStatusMenu, type TopbarStatusSummary } from './topbar-status-menu.js';
+import { acceptDashboardSettingsSnapshot } from './settings-snapshot.js';
+
 
 type OwnerAvatar = { avatarUrl: string; name?: string };
 type BotmuxUpdateStatus = {
@@ -1756,6 +1758,7 @@ async function loadAuthState(): Promise<void> {
     const r = await origFetch('/api/settings');
     if (r.ok) {
       const j = await r.json();
+      acceptDashboardSettingsSnapshot(j.settings);
       isAuthed = !!j.authed;
       ui.authed = isAuthed;
       ui.workbenchAuthed = isAuthed;

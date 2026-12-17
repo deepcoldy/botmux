@@ -168,6 +168,7 @@ export interface ResolvedDashboardSettingsView {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   maintenance: MaintenanceConfig;

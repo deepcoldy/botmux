@@ -44,6 +44,7 @@ afterEach(() => {
   for (const r of activeRenderers.splice(0)) act(() => r.unmount());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('UpdateCard & UpdateBadge controls', () => {
@@ -881,5 +882,48 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
       .map(([event]) => event as unknown as { type?: string; detail?: unknown })
       .filter(event => event.type === TASK_ROUTING_CHANGED_EVENT);
     expect(navEvents).toEqual([expect.objectContaining({ detail: { enabled: false } })]);
+  });
+
+  it('SettingsPage follows a pending lark-cli probe without a remount', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: { vcMeetingAgent: {
+              larkCliVersion: pending ? null : '1.2.3',
+              larkCliMeetsRequirement: !pending,
+              larkCliProbePending: pending,
+            } },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(JSON.stringify(view.toJSON())).toContain('正在后台检测 lark-cli 版本');
+    expect(settingsReads).toBe(1);
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2);
+    expect(JSON.stringify(view.toJSON())).toContain('lark-cli 1.2.3 · 版本符合要求');
+    expect(JSON.stringify(view.toJSON())).not.toContain('正在后台检测 lark-cli 版本');
   });
 });
