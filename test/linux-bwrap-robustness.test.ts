@@ -28,6 +28,7 @@ import {
   __testOnly_resetBwrapWarnings,
   __testOnly_resetBwrapCapabilityCache,
   bwrapSupportsDisableUserns,
+  bwrapSupportsRoBindFd,
   bwrapExecutable,
   bwrapNamespaceDocUrl,
   classifyBwrapNamespaceFailure,
@@ -92,6 +93,41 @@ describe('bwrap --disable-userns 能力探测', () => {
     const path = join(process.execPath, 'missing');
     expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(false);
     expect(bwrapSupportsDisableUserns(path, { readHelp })).toBe(true);
+  });
+});
+
+describe('bwrap --ro-bind-fd 能力探测', () => {
+  const ok = { status: 0, signal: null };
+  afterEach(__testOnly_resetBwrapCapabilityCache);
+
+  it('识别 0.10+/Debian 安全回填的选项，旧帮助文本判为不支持', () => {
+    const newHelp = '    --bind-fd FD DEST            Bind open directory or path fd on DEST\n'
+      + '    --ro-bind-fd FD DEST         Bind open directory or path fd read-only on DEST\n';
+    const oldHelp = 'usage: bwrap [OPTIONS...]\n  --ro-bind SRC DEST\n';
+    const probe = (stdout: string) => bwrapSupportsRoBindFd('/usr/bin/bwrap', { readHelp: () => ({ ...ok, stdout }) });
+    expect(probe(newHelp)).toBe(true);
+    __testOnly_resetBwrapCapabilityCache();
+    expect(probe(oldHelp)).toBe(false);
+    __testOnly_resetBwrapCapabilityCache();
+    // 不能把 --ro-bind 前缀误判成 --ro-bind-fd。
+    expect(probe('  --ro-bind SRC DEST\n')).toBe(false);
+  });
+
+  it('空帮助视为明确不支持并缓存，不会误判前缀', () => {
+    const readHelp = vi.fn().mockReturnValue({ ...ok, stdout: '' });
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(readHelp).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 1, signal: null }, { ...ok, error: new Error('ENOENT') },
+    { status: null, signal: 'SIGTERM' },
+  ])('探测失败时保守降级为普通 path bind，且不缓存、下次重新探测 %j', failure => {
+    const readHelp = vi.fn().mockReturnValueOnce(failure).mockReturnValue({ ...ok, stdout: '  --ro-bind-fd FD DEST\n' });
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(false);
+    expect(bwrapSupportsRoBindFd(process.execPath, { readHelp })).toBe(true);
+    expect(readHelp).toHaveBeenCalledTimes(2);
   });
 });
 
