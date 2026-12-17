@@ -3799,6 +3799,136 @@ describe('automateOpenPlatformSetup', () => {
     expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
   });
 
+  it('preserve mode fails closed when the post-switch event read fails (no mode-4 event/update)', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 = top guard, read 2 = pre-switch recheck (both healthy). The
+      // subscription-block read (3rd) fails transiently; the run must abort
+      // before emitting a mode-bearing event/update with an assumed mode.
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads >= 3) {
+          return Response.json({ code: 500, msg: 'event read transiently unavailable' });
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-event-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'api_error' });
+    // No mode-bearing subscription write may follow the failed read. The
+    // authoritative event/switch may already have happened after the two good
+    // guard reads, but event/update (the echoed-mode write) must not be sent.
+    expect(sub.updateBodies.some(body => Array.isArray(body.appEvents))).toBe(false);
+    expect(calls.some(url => url.includes('/event/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+    expect(calls.some(url => url.includes('/publish/commit/'))).toBe(false);
+  });
+
+  it('preserve mode fails closed when the late callback read fails (no mode-4 callback/update)', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 = top guard (healthy). The callback-block late read (2nd) fails;
+      // the run must not default the callback mode to 4 in callback/update.
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads >= 2) {
+          return Response.json({ code: 500, msg: 'callback read transiently unavailable' });
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-callback-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'api_error' });
+    expect(sub.updateBodies.some(body => Array.isArray(body.callbacks))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+  });
+
+  it('preserve mode keeps the normal long-connection positive path and echoes mode 4', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const result = await runSetupWithMock('botmux-sub-preserve-positive-', sub, calls, {
+      preserveExternalEventMode: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(calls.some(url => url.includes('/event/switch/'))).toBe(true);
+    const eventUpdate = sub.updateBodies.find(body => Array.isArray(body.appEvents));
+    expect(eventUpdate).toMatchObject({ operation: 'add', eventMode: 4 });
+    const callbackUpdate = sub.updateBodies.find(body => Array.isArray(body.callbacks));
+    expect(callbackUpdate).toMatchObject({ operation: 'add', callbackMode: 4 });
+  });
+
+  it('non-preserve interactive setup still defaults to long-connection when a read fails', async () => {
+    // Legacy behavior must be unchanged outside preserve mode: a failed
+    // subscription read warns and falls back to mode 4 rather than aborting.
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads >= 1) return Response.json({ code: 500, msg: 'read unavailable' });
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-legacy-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+    });
+
+    // Interactive/legacy path tolerates the read failure and proceeds; the
+    // fallback mode-4 subscription write is still attempted.
+    expect(calls.some(url => url.includes('/event/update/'))).toBe(true);
+    expect(sub.updateBodies.some(body => Array.isArray(body.appEvents) && body.eventMode === 4)).toBe(true);
+    expect(result).toBeTruthy();
+  });
+
   it('is idempotent: already-subscribed apps get no event/callback update calls', async () => {
     const sub = openPlatformSubscriptionMock('cli_x', {
       initial: {

@@ -2380,11 +2380,26 @@ export async function automateOpenPlatformSetup(
     );
   };
 
+  // In preserve mode a later read failure must never be papered over with the
+  // long-connection default: the mode-bearing subscription update echoes the
+  // current mode, and assuming 4 could write back into an external-HTTP delivery
+  // that an intervening actor set. Fail closed and let the next self-heal retry.
+  const preservedReadFailureResult = (channel: string, err: unknown): OpenPlatformAutomationResult => {
+    const message =
+      `后台自愈在${channel}订阅补全前无法读取当前接收方式（${safeErrorMessage(err)}）。`
+      + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；请稍后重试。';
+    console.warn(`[${options.appId}] ${message}`);
+    return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+  };
+
   let eventState: OpenPlatformEventState | undefined;
   try {
     eventState = await readEventState();
   } catch (err: any) {
     eventWarnings.push(`读取当前事件订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('事件', err);
+    }
   }
   const hasEvent = (name: string) => Boolean(eventState?.events.includes(name));
   const wantedAppEvents = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS, ...VC_MEETING_APP_EVENTS];
@@ -2441,6 +2456,9 @@ export async function automateOpenPlatformSetup(
     callbackState = await readCallbackState();
   } catch (err: any) {
     eventWarnings.push(`读取当前回调订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('卡片回调', err);
+    }
   }
   if (callbackState && callbackState.callbackMode !== LONG_CONNECTION_EVENT_MODE) {
     if (options.preserveExternalEventMode === true && isExternalHttpDeliveryState({
