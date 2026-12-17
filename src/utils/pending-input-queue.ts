@@ -92,6 +92,12 @@ export interface PendingCliInput {
    * the original turn id for reply attribution but is never merged with a
    * later user input. */
   traexAutoModelRecovery?: true;
+  /** The exact unwritten at-most-once head is committed to survive the planned
+   * in-worker TraeX catalog model-switch restart (preservePending) so it is
+   * submitted once on the replacement process. A crash/non-intentional backend
+   * exit still drops it; the marker only relaxes the drop under intentional
+   * restart. Set on the specific item, never on the whole queue. */
+  traexSwitchPreserveUnwritten?: true;
   /** Captured before teardown; only the host can authorize its new runtime. */
   traexAutoModelContinuation?: import('../services/session-contract.js').RuntimeExecutionContinuation;
   traexAutoModelContinuationDeadlineAt?: number;
@@ -192,9 +198,12 @@ export function handoffQueuedDurableInputsOnBackendExit(
 }
 
 /** Remove only at-most-once inputs whose backend generation ended. Ordinary
- * inputs and an intentional TraeX recovery restart keep their existing queue
- * ownership. Returning the exact removed items lets probes prove that a
- * deferred precheck cannot recreate them after the daemon terminalizes them. */
+ * inputs keep their existing queue ownership. Under an intentional restart,
+ * TraeX recovery items and the exact unwritten head of a planned catalog model
+ * switch (`traexSwitchPreserveUnwritten`) are preserved; a crash exit drops
+ * every at-most-once item. Returning the exact removed items lets probes prove
+ * that a deferred precheck cannot recreate them after the daemon terminalizes
+ * them. */
 export function dropNoReplayPendingInputsOnBackendExit(
   pending: PendingCliInput[],
   opts: { intentionalRestart: boolean },
@@ -202,7 +211,9 @@ export function dropNoReplayPendingInputsOnBackendExit(
   const dropped: PendingCliInput[] = [];
   for (let index = pending.length - 1; index >= 0; index -= 1) {
     const item = pending[index]!;
-    if (item.noReplay !== true || (opts.intentionalRestart && item.traexAutoModelRecovery)) continue;
+    if (item.noReplay !== true) continue;
+    if (opts.intentionalRestart
+      && (item.traexAutoModelRecovery || item.traexSwitchPreserveUnwritten)) continue;
     dropped.unshift(item);
     pending.splice(index, 1);
   }

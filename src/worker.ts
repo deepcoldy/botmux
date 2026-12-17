@@ -11579,6 +11579,16 @@ function executeTraexAutoModelSwitch(
     `TraeX auto-model ${action.reason}: ${action.fromModel} -> ${action.toModel} `
     + `(turn=${action.turnId.slice(0, 12)})`,
   );
+  // A catalog-admission switch is a planned exact-resume restart that preserves
+  // the queue. The unwritten at-most-once head must survive the backend-exit
+  // cleanup (which otherwise drops ordinary noReplay items) and be submitted
+  // once on the replacement process. Crash exits still drop it: the marker is
+  // only honored when the exit is the intentional restart below.
+  if (action.reason === 'catalog_unavailable' && !opts.resumeCurrentTurn) {
+    const catalogHead = pendingMessages.find(item =>
+      item.turnId === action.turnId && item.noReplay === true && item.dispatchAttempt === undefined);
+    if (catalogHead) catalogHead.traexSwitchPreserveUnwritten = true;
+  }
   void restartCliProcess(
     `TraeX auto-model ${action.reason}: ${action.fromModel} -> ${action.toModel}`,
     {

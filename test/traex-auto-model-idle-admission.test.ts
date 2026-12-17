@@ -12,6 +12,7 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { beginRuntimeWriteCycle } from '../src/utils/runtime-screen-status.js';
 import { finalizeRawCommandDelivery } from '../src/core/raw-command-writer.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
+import { dropNoReplayPendingInputsOnBackendExit } from '../src/utils/pending-input-queue.js';
 
 // This file exercises the real retry timer with fake clocks and precise
 // 200ms-window expectations (including #5482's terminal retry sequence); keep
@@ -216,6 +217,54 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(controller.currentTurnId()).toBe('next');
     expect(controller.currentModelIndex()).toBe(0);
     expect(controller.awaitingModelActivity()).toBe(false);
+  });
+
+  it('keeps the catalog-switch noReplay head across the real intentional exit and writes it once on replacement', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const controller = scope.traexAutoModelController;
+    scope.pendingMessages[0].noReplay = true;
+    scope.lastInitConfig.cliSessionId = 'native-old';
+    controller.observeModelCatalog(new Set(['backup']));
+    controller.markInputSubmitted('previous');
+
+    // Use the REAL switch executor (only the OS process restart is a stub),
+    // not a stubbed executeTraexAutoModelSwitch.
+    const restartCliProcess = vi.fn();
+    scope.restartCliProcess = restartCliProcess;
+    scope.applyTraexAutoModelSettings = vi.fn();
+    scope.inflightInputs = { ...scope.inflightInputs, retireTurn: vi.fn() };
+    scope.executeTraexAutoModelSwitch = loadWorkerFunction('executeTraexAutoModelSwitch', scope);
+
+    const action = controller.catalogAdmissionDecision('next');
+    expect(action.kind).toBe('switch');
+    if (action.kind !== 'switch') throw new Error('expected catalog switch');
+    expect(scope.executeTraexAutoModelSwitch(action, { resumeCurrentTurn: false })).toBe(true);
+    expect(restartCliProcess).toHaveBeenCalledOnce();
+    expect(restartCliProcess.mock.calls[0]?.[1]).toMatchObject({ preservePending: true });
+    expect(scope.pendingMessages[0].traexSwitchPreserveUnwritten).toBe(true);
+
+    // The exact backend-exit cleanup the worker invokes at the generation boundary.
+    expect(dropNoReplayPendingInputsOnBackendExit(scope.pendingMessages, { intentionalRestart: true })).toEqual([]);
+    expect(scope.pendingMessages).toHaveLength(1);
+    // A crash exit would still remove it.
+    const crashH = idleAdmissionHarness();
+    const crashController = crashH.scope.traexAutoModelController;
+    crashController.observeModelCatalog(new Set(['backup']));
+    const crashHead: any = { content: 'follow-up', turnId: 'next', noReplay: true, traexSwitchPreserveUnwritten: true };
+    crashH.scope.pendingMessages.splice(0, crashH.scope.pendingMessages.length, crashHead);
+    expect(dropNoReplayPendingInputsOnBackendExit(crashH.scope.pendingMessages, { intentionalRestart: false })).toEqual([crashHead]);
+    expect(crashH.scope.pendingMessages).toEqual([]);
+
+    // Replacement runtime comes up: init clears switching and reconciles the
+    // new-model fence. The preserved head drains through the real flush once.
+    scope.traexAutoModelSwitching = false;
+    controller.clearStaleActivityLatch();
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
   });
 
   it('keeps the queued presentation stable across admission holds and enters the write cycle only on release', async () => {
