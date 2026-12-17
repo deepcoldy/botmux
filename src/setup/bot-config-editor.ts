@@ -465,6 +465,7 @@ export function parseBotSelection(
  */
 export const CLONE_EXCLUDED_KEYS = [
   'apiOnly',
+  'disabled',
   'localIdentity',
   'name',
   'displayName',

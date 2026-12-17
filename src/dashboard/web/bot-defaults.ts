@@ -306,7 +306,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionCard',
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
-      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming',
+      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
@@ -779,6 +779,7 @@ export type BotDefaultsRow = {
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
   replyFooterVoice?: boolean;
+  replyFooterCompact?: boolean;
   showReplyTiming?: boolean;
 
   usageSupported?: boolean;

@@ -569,6 +569,14 @@ export interface DaemonSession {
    *  not the current-turn sender. Absent for ownerless/foreign-bot sessions. */
   ownerOpenId?: string;          // receives owner-only links and controls write-enabled access
   streamCardId?: string;         // message_id of the streaming card in group (PATCHed with live output)
+  replyEffortTarget?: {
+    messageId: string;
+    nonce: string;
+    workerGeneration?: number;
+    nativeId?: string;
+    /** First-attempt delivery order; retries inherit it via the message object. */
+    sequence?: number;
+  };
   streamCardNonce?: string;       // unique nonce for the current streaming card — embedded in button values to distinguish old vs current card
   /** Whether the streaming card's terminal-key grid is expanded. Daemon-owned
    *  and carried through every card PATCH so streaming refreshes keep it open. */
@@ -1110,6 +1118,12 @@ export interface DaemonSession {
   };
   /** Latest reasoning effort reported by the live executor. */
   activeReasoningEffort?: string;
+  /** Antigravity non-seeded runtime observations, including same-value edges.
+   * Used to fence an in-place restart's older active-effort snapshot. */
+  activeRuntimeObservationRevision?: number;
+  /** Whether the current Antigravity effort came from a historical seed.
+   * A same-value live event clears this marker even when nothing else changes. */
+  activeReasoningEffortFromSeed?: boolean;
   /** Latest runtime permission/execution mode reported by the live executor (e.g. Qoder ACP `currentModeId`). */
   activeRuntimeMode?: string;
   /** Latest live usage observation pushed by Qoder ACP `usage_update` notifications. */
@@ -1118,6 +1132,8 @@ export interface DaemonSession {
   qoderAvailableCommands?: import('../services/qoder-live-notifications.js').QoderAvailableCommandSummary[];
   /** Native current selection, separate from the last executed turn_context. */
   nativeReasoningObservation?: import('../services/native-reasoning-observation.js').NativeReasoningObservation & { workerGeneration: number };
+  /** Accepted thread settings can differ from the currently executing step. */
+  codexAppEffortConfirmed?: { effort: string; workerGeneration?: number; nativeId?: string; model?: string };
   /** A confirmed native-menu preference awaiting its first new turn. */
   codexCliEffortConfirmed?: { effort: string; workerGeneration?: number };
   /** Undefined means no observation; null means native/default context. */

@@ -50,7 +50,7 @@ import {
   screenshotUsageLimitDedupSuffix,
   usageLimitEvidenceKey,
 } from '../../src/utils/cli-usage-limit.js';
-import { supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
+import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
 import { findAttestedAntigravityConversationId, inspectAntigravityConversationIdByPid } from '../../src/services/antigravity-discovery.js';
@@ -92,6 +92,7 @@ import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
 import { traexQuestionFlowVisible } from '../../src/utils/traex-question-page.js';
 import { TraexTurnCompletionTracker } from '../../src/services/traex-turn-completion.js';
 import {
+  STALE_PROGRAM_STATUS_QUIET_MS,
   TRAEX_STALE_RECOVERY_MAX_MS,
   traexStaleRecoveryWithinQuietWindow,
 } from '../../src/utils/stale-program-status.js';
@@ -148,7 +149,14 @@ import { deserializeTraexModelLoadSnapshot } from '../../src/services/traex-mode
 import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../src/services/traex-auto-model.js';
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
-import { ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS, decideFirstPromptTimeoutProgramStatus } from '../../src/core/program-status-gate.js';
+import {
+  ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
+  decideFirstPromptTimeoutProgramStatus,
+  programStatusHoldReasonForBusyProbe,
+  shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseHeldWorkingAfterAntigravityInterrupted,
+  shouldReleaseStaleAntigravityWorkingForBusyProbe,
+} from '../../src/core/program-status-gate.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs } from '../../src/core/argv-first-turn-gate.js';
 import {
   isArgvFirstTurnTypeAheadBooted,
@@ -450,6 +458,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // Pure TRAE stale-recovery helper/constant referenced by checkStaleProgramStatus.
   if (key === 'traexStaleRecoveryWithinQuietWindow') return traexStaleRecoveryWithinQuietWindow;
   if (key === 'TRAEX_STALE_RECOVERY_MAX_MS') return TRAEX_STALE_RECOVERY_MAX_MS;
+  if (key === 'STALE_PROGRAM_STATUS_QUIET_MS') return STALE_PROGRAM_STATUS_QUIET_MS;
   if (key === 'traexNativeViewportEvidence') {
     return (scope.traexNativeViewportEvidence ??= new TraexNativeViewportEvidenceStore());
   }
@@ -778,6 +787,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'trackAcceptedPtyWrites') return trackAcceptedPtyWrites;
     if (key === 'hasAcceptedFrozenWriteEvidence') return hasAcceptedFrozenWriteEvidence;
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
+    if (key === 'programStatusHoldReasonForBusyProbe') return programStatusHoldReasonForBusyProbe;
+    if (key === 'shouldFireIdleAfterAntigravityQuietFlush') return shouldFireIdleAfterAntigravityQuietFlush;
+    if (key === 'shouldReleaseHeldWorkingAfterAntigravityInterrupted') return shouldReleaseHeldWorkingAfterAntigravityInterrupted;
+    if (key === 'shouldReleaseStaleAntigravityWorkingForBusyProbe') return shouldReleaseStaleAntigravityWorkingForBusyProbe;
     // Argv first-turn start gate: the extracted worker function delegates to
     // these pure state-machine helpers; wire the real implementations.
     if (key === 'decideArgvFirstTurnGate') return decideArgvFirstTurnGate;
@@ -882,6 +895,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'AntigravityNativeQuotaLog') return AntigravityNativeQuotaLog;
     if (key === 'currentAntigravityNativeQuota') return currentAntigravityNativeQuota;
     if (key === 'supportsAntigravityReadyFooterQuota') return supportsAntigravityReadyFooterQuota;
+    if (key === 'isAntigravityIdleComposerScreen') return isAntigravityIdleComposerScreen;
     if (key === 'isAntigravityNativeLimit') return isAntigravityNativeLimit;
     if (key === 'isTransientRateLimit') return isTransientRateLimit;
     if (key === 'reconcileUsageLimitState') return reconcileUsageLimitState;
