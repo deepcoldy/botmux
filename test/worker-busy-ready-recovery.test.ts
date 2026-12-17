@@ -1146,8 +1146,51 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.currentBotmuxTurnId).toBe('turn-clear-2');
     expect(detector.programStatusHeldWorking()).toBe(true);
     expect(h.scope.busyPatternIdleProbeTimer).not.toBeNull();
+    // The accepted raw write anchors the new cycle's quiet window.
+    expect(typeof h.scope.lastRawInputWriteAtMs).toBe('number');
 
     await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not release on the first raw-cycle tick when the inherited OSC/PTY silence is already past 60s', async () => {
+    // P2 regression: an old working report + old PTY output can be >60s stale
+    // when `/clear` is accepted, but the new cycle's own write must restart the
+    // dual-quiet lower bound so the first 500ms tick cannot clear the hold.
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => h.scope.markPromptReady());
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now() - (STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS + 1_000);
+    expect(detector.programStatusHeldWorking()).toBe(true);
+
+    // Raw `/clear` accepted: reset + turn switch + write anchor + re-arm.
+    detector.reset({ inputCycle: true });
+    h.scope.currentBotmuxTurnId = 'turn-clear-2';
+    h.scope.lastRawInputWriteAtMs = Date.now();
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity raw-input');
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(detector.programStatusHeldWorking()).toBe(true);
+    expect(h.scope.markPromptReady).not.toHaveBeenCalled();
+
+    // Once the new cycle itself ages past the bound with no output, recovery runs.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
     expect(detector.programStatusActive()).toBe(false);
     expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
   });

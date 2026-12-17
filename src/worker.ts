@@ -7036,6 +7036,12 @@ let lastPtyOutputAtMs = 0;
  *  backend. Such input bypasses the queue and in-flight tracking, so fallbacks
  *  that trust a quiet screen must also treat it as activity. */
 let lastWebTerminalInputAtMs = 0;
+/** Epoch ms of the most recently accepted botmux raw-input write (e.g. a
+ *  passthrough `/clear`). Such a write starts a new input cycle but may produce
+ *  no immediate PTY output/OSC report, so the stale-working backstop must use
+ *  it as a lower bound for the quiet window instead of inheriting the previous
+ *  cycle's age. */
+let lastRawInputWriteAtMs = 0;
 /** Monotonic count of those forwards (timestamps can collide within a millisecond). */
 let webTerminalInputGeneration = 0;
 /** Native screen revision before the latest direct Web input. */
@@ -10346,6 +10352,9 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       hasFollowUp: !!onFollowUp,
       onAccepted: () => {
         revokePromptReadiness();
+        // Anchor the new input cycle so the stale-working backstop cannot reuse
+        // the previous cycle's already-aged OSC/PTY silence on its first tick.
+        lastRawInputWriteAtMs = Date.now();
         idleDetector?.reset({ inputCycle: true });
         if (typeof armLocalPassthroughTurn === 'function') {
           armLocalPassthroughTurn(msg, writeGeneration, targetBackend, claudePreStart);
@@ -28281,14 +28290,31 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
     // unstarted (the same early-OSC window this PR targets). Dropping the
     // global hold then would release that successor's turn identity. Such a
     // successor recovers via its own terminal or the bounded 60s probe.
-    const hasUnresolvedSuccessorTurn = codexBridgeQueue.peek().some(
+    const hasUnresolvedBridgeTurn = codexBridgeQueue.peek().some(
       turn => turn.finalText === undefined && !turn.passedBySuccessor,
     );
+    // Raw passthrough successors (`/clear`, …) are not in the bridge queue;
+    // they are armed in the local tracker and would be settled early by the
+    // markPromptReady → settlePendingLocalPassthroughTurns chain.
+    const currentCliGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+    const hasPendingLocalPassthrough = typeof localPassthroughTurnTracker?.peek === 'function'
+      && localPassthroughTurnTracker.peek().some(entry => entry.cliSpawnGeneration === currentCliGeneration);
+    // A newer botmux/capture turn identity (or active authority) means a later
+    // input cycle owns the global OSC hold. Compare against the settled owner.
+    const ownerTurnId = typeof owner?.turnId === 'string' ? owner.turnId : undefined;
+    const hasSuccessorIdentity = (!!ownerTurnId
+      && ((typeof currentBotmuxTurnId === 'string' && currentBotmuxTurnId !== ownerTurnId)
+        || (typeof activeTurnAuthority?.snapshot === 'function'
+          && activeTurnAuthority.snapshot()?.turnId !== undefined
+          && activeTurnAuthority.snapshot()?.turnId !== ownerTurnId)))
+      || false;
     if (shouldReleaseHeldWorkingAfterAntigravityInterrupted({
       ownerSettled: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
       hasPendingBackgroundWork: interruptedHasLiveFooterTasks,
-      hasUnresolvedTurn: hasUnresolvedSuccessorTurn,
+      hasUnresolvedBridgeTurn,
+      hasPendingLocalPassthrough,
+      hasSuccessorIdentity,
     })) {
       idleDetector?.fireIdle();
     }
@@ -46729,6 +46755,7 @@ function probeBusyPatternIdle(
         const lastActivityAtMs = Math.max(
           typeof lastPtyOutputAtMs === 'number' ? lastPtyOutputAtMs : 0,
           typeof lastWebTerminalInputAtMs === 'number' ? lastWebTerminalInputAtMs : 0,
+          typeof lastRawInputWriteAtMs === 'number' ? lastRawInputWriteAtMs : 0,
         );
         const ptyQuietMs = lastActivityAtMs > 0 ? Math.max(0, now - lastActivityAtMs) : 0;
         if (programStatusQuietMs < staleQuietMs || ptyQuietMs < staleQuietMs

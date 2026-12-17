@@ -217,27 +217,38 @@ export interface AntigravityInterruptedSettleIdleInput {
   heldWorking: boolean;
   /** Live footer/transcript background tasks or subagents still running. */
   hasPendingBackgroundWork: boolean;
-  /** Any queue turn other than the settled owner is still unresolved: started
-   *  or not, type-ahead queued or merely admitted, unless passed by a
+  /** Any bridge queue turn other than the settled owner is still unresolved:
+   *  started or not, type-ahead queued or merely admitted, unless passed by a
    *  successor. The OSC 7501 stream is global and unattributed, so while such
    *  a turn exists the held `working` may belong to the successor's fresh
    *  report (the early-OSC window this PR fixes) rather than the cancelled
    *  owner. Releasing it would drop the successor's turn identity. */
-  hasUnresolvedTurn: boolean;
+  hasUnresolvedBridgeTurn: boolean;
+  /** A current-generation raw passthrough command (e.g. `/clear`) is still
+   *  armed in `LocalPassthroughTurnTracker` and is not represented in the
+   *  bridge queue. It is a live successor that `markPromptReady` would settle
+   *  early as `nothing_to_send`. */
+  hasPendingLocalPassthrough: boolean;
+  /** The current botmux/capture/authority turn identity has advanced past the
+   *  settled owner to a different turn, i.e. a newer input cycle owns the
+   *  global OSC hold. */
+  hasSuccessorIdentity: boolean;
 }
 
 /** Decide whether the explicit `antigravity_interrupted` settle may release a
  *  lingering OSC 7501 `working` hold via `fireIdle()`. The interrupted screen
  *  is authoritative terminal evidence for the owner, but the release stays
- *  fail-closed against live background work and a successor that is not yet
- *  `started` in the transcript (type-ahead / early OSC window). */
+ *  fail-closed against live background work and any successor that owns a
+ *  newer cycle (bridge queue, raw passthrough tracker, or turn identity). */
 export function shouldReleaseHeldWorkingAfterAntigravityInterrupted(
   input: AntigravityInterruptedSettleIdleInput,
 ): boolean {
   return input.ownerSettled
     && input.heldWorking
     && !input.hasPendingBackgroundWork
-    && !input.hasUnresolvedTurn;
+    && !input.hasUnresolvedBridgeTurn
+    && !input.hasPendingLocalPassthrough
+    && !input.hasSuccessorIdentity;
 }
 
 export interface ProgramStatusLeaseRefreshInput {

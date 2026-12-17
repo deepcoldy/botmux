@@ -13,6 +13,7 @@ import {
 } from '../src/services/antigravity-background-reply.js';
 import { drainAntigravityTranscript, hasAntigravityPendingTasks } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { LocalPassthroughTurnTracker } from '../src/core/local-passthrough-turn.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
 import {
   shouldDeferAntigravityQuietFinalForProgramStatus,
@@ -1720,6 +1721,54 @@ describe('Antigravity replies while background work is still running', () => {
       expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
       expect(fireIdle).not.toHaveBeenCalled();
     } finally { h.close(); }
+  });
+
+  it('does not release the OSC working hold when a raw /clear successor is armed in the local passthrough tracker', () => {
+    // P1 regression: raw `/clear` successors are absent from codexBridgeQueue
+    // but held by LocalPassthroughTurnTracker / the current capture identity.
+    // Releasing the global working hold would let markPromptReady settle them
+    // early as completed/nothing_to_send while they are still running.
+    const queue = new CodexBridgeQueue();
+    const now = Date.now();
+    queue.mark('om_cancel', 'Cancel me', now);
+    queue.ingest([{ uuid: 'old-user', timestampMs: now, kind: 'user', text: 'Cancel me', sourceTurnId: 'native-old' }]);
+    const owner = (queue as any).queue[0];
+    owner.started = true;
+    owner.sourceTurnId = 'native-old';
+    owner.sourceSessionId = 'sess-1';
+
+    const tracker = new LocalPassthroughTurnTracker();
+    tracker.arm({ turnId: 'raw-clear-successor', cliSpawnGeneration: 1, command: '/clear' });
+    const fireIdle = vi.fn();
+    const interruptedScreen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+
+    const scope: Record<string, any> = {
+      structuredBridgeIs: () => true,
+      antigravityPendingRebind: false,
+      antigravityBridgeState: () => ({ sourceTurnId: 'native-old' }),
+      structuredBridgeDriverState: {},
+      codexBridgeQueue: queue,
+      localPassthroughTurnTracker: tracker,
+      cliSpawnGeneration: 1,
+      // Intentionally leave currentBotmuxTurnId/authority at the owner so this
+      // case isolates the local-tracker signal itself.
+      backend: {},
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      cliAdapter: createAntigravityAdapter('/bin/agy'),
+      captureAntigravityFooterScreen: () => interruptedScreen,
+      busyProbeRegion: (text: string) => text,
+      isAntigravityInterruptedScreen,
+      antigravityInterruptedFallbackWatchdog: { observe: vi.fn() },
+      antigravityObservedWorkingOwner: owner,
+      antigravityFooterSubagents: 0,
+      antigravityHeldForFooterSubagents: false,
+      idleDetector: { programStatusBlock: () => null, programStatusHeldWorking: () => true, fireIdle },
+      emitReadyCodexTurns: vi.fn(),
+      log: vi.fn(),
+    };
+    const tick = loadWorkerFunction<() => void>('maybeFlushAntigravityTrailingFinalOnQuietTick', scope);
+    tick();
+    expect(fireIdle).not.toHaveBeenCalled();
   });
 
   it('emits an Antigravity predecessor confirmed by a successor USER_INPUT without waiting for prompt_ready', () => {
