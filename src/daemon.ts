@@ -3599,20 +3599,49 @@ function vcMeetingLocalBotConfig(larkAppId: string): BotConfig | undefined {
   return getAllBots().find(bot => bot.config.larkAppId === larkAppId)?.config;
 }
 
+/** One successful read of bots.json summarized for VC consumer selection. */
+interface VcBotConfigSnapshot {
+  /** False when bots.json could not be read/parsed; direct selection then fails closed. */
+  ok: boolean;
+  rows: BotConfig[];
+  /** App IDs whose EVERY row is disabled (duplicate enabled rows keep the app selectable). */
+  disabledOnlyAppIds: Set<string>;
+}
+
+function readVcBotConfigSnapshot(): VcBotConfigSnapshot {
+  try {
+    const rows = loadBotConfigs();
+    const seen = new Set<string>();
+    const enabled = new Set<string>();
+    for (const cfg of rows) {
+      const id = cfg?.larkAppId;
+      if (!id) continue;
+      seen.add(id);
+      if (!isBotEntryDisabled(cfg)) enabled.add(id);
+    }
+    const disabledOnlyAppIds = new Set<string>();
+    for (const id of seen) if (!enabled.has(id)) disabledOnlyAppIds.add(id);
+    return { ok: true, rows, disabledOnlyAppIds };
+  } catch (err) {
+    logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, rows: [], disabledOnlyAppIds: new Set() };
+  }
+}
+
 function vcMeetingConfiguredBotConfigs(): BotConfig[] {
+  const snapshot = readVcBotConfigSnapshot();
   const configs = new Map<string, BotConfig>();
   for (const bot of getAllBots()) {
     configs.set(bot.config.larkAppId, bot.config);
   }
-  try {
-    for (const cfg of loadBotConfigs()) {
-      // Disabled slots own no daemon and must not become VC meeting consumers,
-      // even while a stale online-daemon heartbeat is still fresh.
-      if (cfg.larkAppId && !isBotEntryDisabled(cfg) && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
+  if (snapshot.ok) {
+    for (const cfg of snapshot.rows) {
+      if (cfg.larkAppId && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
     }
-  } catch (err) {
-    logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // Exclude disabled-only apps even when an in-memory registry copy is stale
+  // (registered while enabled, then the row was flipped to disabled on disk).
+  for (const id of snapshot.disabledOnlyAppIds) configs.delete(id);
   return [...configs.values()];
 }
 
@@ -3620,19 +3649,14 @@ function vcMeetingConfiguredBotConfig(larkAppId: string): BotConfig | undefined 
   return vcMeetingConfiguredBotConfigs().find(cfg => cfg.larkAppId === larkAppId);
 }
 
-/** A persistently disabled-only app must never be selected as a VC consumer,
- *  even while its last online-daemon heartbeat is still within the freshness
- *  window. Duplicate App-ID rows are legitimate (hosted/direct, or an enabled
- *  copy alongside a disabled one): the app stays selectable as long as at least
- *  one row is enabled, and only an app whose every row is disabled is rejected. */
-function vcMeetingBotIsDisabled(larkAppId: string): boolean {
-  try {
-    const rows = loadBotConfigs().filter(cfg => cfg.larkAppId === larkAppId);
-    if (rows.length === 0) return false;
-    return rows.every(cfg => isBotEntryDisabled(cfg));
-  } catch {
-    return false;
-  }
+/**
+ * Gate for DIRECT selection paths (explicit `agentCandidates`, profile
+ * activation). Rejects when the config is unreadable (fail closed) or the app
+ * is disabled-only. An app with at least one enabled duplicate row is allowed.
+ */
+function vcMeetingSelectionRejected(larkAppId: string, snapshot: VcBotConfigSnapshot = readVcBotConfigSnapshot()): boolean {
+  if (!snapshot.ok) return true;
+  return snapshot.disabledOnlyAppIds.has(larkAppId);
 }
 
 export type VcMeetingJoinProfileResult =
@@ -3789,11 +3813,12 @@ function vcMeetingConsumerCandidateFromConfig(cfg: BotConfig): VcMeetingConsumer
 }
 
 function vcMeetingConsumerCandidates(cfg: VcMeetingAgentConfig): VcMeetingConsumerAgentConfig[] {
+  const snapshot = readVcBotConfigSnapshot();
   const configuredCandidates = cfg.meetingConsumer?.agentCandidates;
   if (configuredCandidates && configuredCandidates.length > 0) {
     const candidates = configuredCandidates.filter(candidate =>
       candidate.larkAppId
-      && !vcMeetingBotIsDisabled(candidate.larkAppId)
+      && !vcMeetingSelectionRejected(candidate.larkAppId, snapshot)
       && vcMeetingConsumerBotOnline(candidate.larkAppId),
     );
     if (candidates.length === 0) {
@@ -22810,6 +22835,11 @@ async function activateVcMeetingConsumerProfile(
   listenerChatId: string,
   opts: { deliveryProfileHash?: string } = {},
 ): Promise<VcMeetingRuntimeSelectedAgent> {
+  // Direct profile activation bypasses candidate filtering; enforce the same
+  // disabled-only / unreadable-config gate before any membership or pin call.
+  if (vcMeetingSelectionRejected(profile.agentAppId)) {
+    throw new Error(`VC meeting consumer agent ${profile.agentAppId} is disabled or its configuration is unreadable`);
+  }
   const candidate: VcMeetingConsumerAgentConfig = {
     larkAppId: profile.agentAppId,
     ...(profile.label ? { label: profile.label } : {}),

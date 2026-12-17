@@ -4845,9 +4845,17 @@ async function ensureSystemDependencies(): Promise<void> {
       hcAvailable: hc.availability.ok,
       hcBinaryPresent: hc.binaryPresent,
       botBackends,
-      // Reuse the same disabled-aware session filter as the tmux gate so the hc
-      // hard-fail cannot be forced by a disabled-only bot's stale session stamp.
-      activeSessionBackends: () => activeSessionBackends,
+      // Lazy fresh read: this callback runs after the slow dependency probes, so
+      // re-read sessions then (a session may have switched hc→tmux meanwhile)
+      // and apply the same disabled-only filter. A precomputed snapshot here
+      // could hard-fail on a stale hc stamp.
+      activeSessionBackends: () => {
+        try {
+          return selectActiveSessionBackendsForEnabledBots([...loadSessions().values()], botEntries);
+        } catch {
+          return null;
+        }
+      },
     })) {
       console.error('');
       console.error('❌ herdr-core 未安装，且所有 bot 与活跃会话都使用 hc 后端，已中止 daemon 启动。');
@@ -11793,7 +11801,7 @@ async function resolveSessionAppId(
     process.exit(1);
   }
   // Ensure bot is registered so getBotClient works.
-  const { registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
+  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
   // The history/quoted no-relay bypass already registered the exact lookup it
   // validated as hosted. Do not let this bulk re-read overwrite that app: a
   // duplicate app row (hosted then direct) or a concurrent transport switch in
@@ -11805,8 +11813,13 @@ async function resolveSessionAppId(
     ? options.protectedLookup.live?.larkAppId
     : undefined;
   try {
-    registerBotConfigs(loadBotConfigs().filter(cfg =>
-      !(protectedAppId && cfg.larkAppId === protectedAppId)));
+    for (const cfg of loadBotConfigs()) {
+      if (protectedAppId && cfg.larkAppId === protectedAppId) continue;
+      // Disabled slots own no daemon and may carry an empty secret; skip them.
+      if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+      // One bad row must not truncate registration of the healthy rows after it.
+      try { registerBot(cfg); } catch { /* isolate per row */ }
+    }
   } catch { /* ignore */ }
   return { sid, larkAppId: s.larkAppId, session: s };
 }
@@ -16262,8 +16275,13 @@ async function cmdSend(
   // idempotent, so all send paths reuse these same clients.
   // envPinnedRiffBot is re-registered LAST so a remote env credential is never
   // clobbered by a stale bots.json entry for the same app.
-  const { registerBot, registerBotConfigs, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
-  try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
+  const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
+  try {
+    for (const cfg of loadBotConfigs()) {
+      if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+      try { registerBot(cfg); } catch { /* isolate per row */ }
+    }
+  } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
 
   if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
@@ -16643,8 +16661,13 @@ async function cmdSend(
   if (isOriginDocCommentTurn) {
     const exactDocTarget = docTarget!;
     const exactDocSession = originSession!;
-    const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
-    try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
+    const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+    try {
+      for (const cfg of loadBotConfigs()) {
+        if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+        try { registerBot(cfg); } catch { /* isolate per row */ }
+      }
+    } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
     const { replyToDocComment, chunkCommentText, removeCommentReaction } = await import('./im/lark/doc-comment.js');
     const appId = exactDocSession.larkAppId!;
@@ -20460,16 +20483,19 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   const targetChatId = overrideChatId ?? s.chatId;
   if (!targetChatId) { console.error(`session ${sid} 缺少 chatId，且未提供 --chat-id`); process.exit(1); }
 
-  const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
+  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
   let botConfigs;
   try {
     botConfigs = loadBotConfigs();
-    registerBotConfigs(botConfigs);
-    if (envPinnedRiffBot) registerBot(envPinnedRiffBot);
   } catch (err: any) {
     console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
     process.exit(1);
   }
+  for (const cfg of botConfigs) {
+    if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+    try { registerBot(cfg); } catch { /* one bad row must not abort dispatch */ }
+  }
+  if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
   const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;
 
@@ -21714,9 +21740,14 @@ async function cmdReport(rest: string[]): Promise<void> {
         let delivered = false;
         let reportMessageId: string | undefined;
         try {
-          const { registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
+          const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
           await registerSelfFromCredFile();
-          try { registerBotConfigs(loadBotConfigs()); } catch { /* 已注册/读不到 */ }
+          try {
+            for (const cfg of loadBotConfigs()) {
+              if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+              try { registerBot(cfg); } catch { /* isolate per row */ }
+            }
+          } catch { /* 已注册/读不到 */ }
           const { buildIssueDeliveryCard } = await import('./im/lark/issue-card.js');
           const { issueDetailUrl } = await import('./services/issue-claim-flow.js');
           const { sendMessage: larkSend } = await import('./im/lark/client.js');
@@ -21995,8 +22026,13 @@ async function cmdReport(rest: string[]): Promise<void> {
     currentTurnId,
   });
 
-  const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
-  try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
+  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+  try {
+    for (const cfg of loadBotConfigs()) {
+      if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+      try { registerBot(cfg); } catch { /* isolate per row */ }
+    }
+  } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
   const { sendMessage, replyMessage } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;

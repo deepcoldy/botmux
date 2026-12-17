@@ -9,6 +9,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 });
 
 import { __vcMeetingAgentTest } from '../src/daemon.js';
+import { registerBot } from '../src/bot-registry.js';
 
 describe('VC meeting consumer candidates exclude disabled bots', () => {
   let dir: string;
@@ -81,5 +82,26 @@ describe('VC meeting consumer candidates exclude disabled bots', () => {
       meetingConsumer: { agentCandidates: [{ larkAppId: 'cli_only_off' }] },
     } as any);
     expect(candidates.map(c => c.larkAppId)).not.toContain('cli_only_off');
+  });
+
+  it('fails closed for explicit candidates when bots.json is malformed', () => {
+    writeFileSync(process.env.BOTS_CONFIG!, '{ not json', 'utf-8');
+    const candidates = __vcMeetingAgentTest.vcMeetingConsumerCandidates({
+      meetingConsumer: { agentCandidates: [{ larkAppId: 'cli_on' }] },
+    } as any);
+    expect(candidates).toEqual([]);
+  });
+
+  it('excludes a stale in-memory registered bot after its row is disabled (default chain)', () => {
+    // Registered while enabled in this process, then the on-disk row flips disabled.
+    registerBot({ larkAppId: 'cli_stale_r6', larkAppSecret: 's', cliId: 'claude-code', workingDir: dir } as any);
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([
+      { larkAppId: 'cli_stale_r6', disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: dir },
+    ]));
+    writeFileSync(join(dir, 'dashboard-daemons', 'cli_stale_r6.json'), JSON.stringify({
+      larkAppId: 'cli_stale_r6', ipcPort: 19995, lastHeartbeat: Date.now(),
+    }));
+    const candidates = __vcMeetingAgentTest.vcMeetingConsumerCandidates({} as any);
+    expect(candidates.map(c => c.larkAppId)).not.toContain('cli_stale_r6');
   });
 });
