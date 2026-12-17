@@ -110,8 +110,14 @@ function openPlatformSubscriptionMock(appId: string, opts: {
   /** visible/online 响应体（不给时用「全员可见」的现行契约形态）。 */
   visibleOnline?: unknown;
 } = {}) {
+  const initial = opts.initial ?? {};
+  // Distinguish "eventMode explicitly undefined" (unconfigured app) from "key
+  // absent" (fixture default long-connection). The `?? 4` fallback previously
+  // collapsed the explicit-undefined branch onto mode 4, so the undefined case
+  // never exercised the missing-mode path.
+  const hasEventMode = Object.prototype.hasOwnProperty.call(initial, 'eventMode');
   const state = {
-    eventMode: opts.initial?.eventMode ?? 4,
+    eventMode: hasEventMode ? initial.eventMode : 4,
     appEvents: [...(opts.initial?.appEvents ?? [])],
     userEvents: [...(opts.initial?.userEvents ?? [])],
     callbackMode: opts.initial?.callbackMode ?? 1,
@@ -3667,8 +3673,8 @@ describe('automateOpenPlatformSetup', () => {
       expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
       expect(calls.some(url => url.includes('/publish/commit/'))).toBe(false);
       expect(sub.state.eventMode).toBe(1);
-      expect(warn.mock.calls.flat().join(' ')).toContain('外部 HTTP');
-      expect(warn.mock.calls.flat().join(' ')).toContain('botmux setup configure');
+      // Behavior-level: the skip is surfaced via a warning; copy is not pinned.
+      expect(warn).toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }

@@ -14,8 +14,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { feedbackMaintenanceActive } from '../services/feedback-maintenance.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
-import { closeSync, mkdirSync } from 'node:fs';
+import { closeSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isDisabledBotSlot } from './bot-entry-disabled.js';
 import { openRotatedAppendLog } from '../utils/log-rotate.js';
 import { isStandaloneBinary, resolveEntrySpawn, type BotmuxEntry } from './self-spawn.js';
 import { scrubExternalMemberEnv } from '../utils/child-env.js';
@@ -1033,6 +1034,26 @@ export class FleetSupervisor {
     await this.stopOne(name, child);
   }
 
+  /**
+   * Re-read the raw `bots.json` next to fleet-state.json and decide whether a
+   * queued start-bot targets a slot that is currently `disabled: true`. A
+   * durable command can outlive the disabling edit. An unreadable/absent config
+   * fails open here so a transient read issue never blocks a healthy start; the
+   * exact-index daemon loader remains fail-closed for a genuinely disabled slot.
+   */
+  private startCommandTargetsDisabledSlot(spec: FleetBotSpec, cmd: FleetCommand): boolean {
+    const botsPath = join(dirname(this.opts.statePath), 'bots.json');
+    let entries: unknown;
+    try {
+      entries = JSON.parse(readFileSync(botsPath, 'utf-8'));
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(entries)) return false;
+    const botIndex = Number.isInteger(spec.botIndex) ? spec.botIndex : cmd.botIndex;
+    return isDisabledBotSlot(entries, { appId: spec.appId || cmd.appId, botIndex });
+  }
+
   /** Drain + execute queued single-bot commands (SIGHUP handler). Each command is
    *  resolved to a spec (queue carries name/appId/botIndex, so no config re-read
    *  is required) and applied via startOneBot/stopOneBot.
@@ -1074,6 +1095,14 @@ export class FleetSupervisor {
       const known = this.knownSpecs.get(cmd.name);
       const spec: FleetBotSpec = known?.appId === cmd.appId ? known : { name: cmd.name, appId: cmd.appId, botIndex: cmd.botIndex };
       if (cmd.op === 'start-bot') {
+        if (this.startCommandTargetsDisabledSlot(spec, cmd)) {
+          // The start intent was enqueued before the slot was disabled. Discard
+          // the stale replay: spawning it would only make the exact-slot
+          // daemon loader refuse the disabled index and crash-restart forever.
+          this.log(`start-bot ${spec.name}: target slot is disabled in bots.json; discarding queued start`);
+          this.acknowledgeCommandSafely(cmd.id);
+          continue;
+        }
         try {
           this.startOneBot(spec, cmd.startCommandId);
         } catch (error) {

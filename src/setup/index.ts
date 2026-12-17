@@ -26,6 +26,7 @@ import { ensureFonts, type FontResult } from './ensure-fonts.js';
 import { ensureHerdr, type HerdrResult } from './ensure-herdr.js';
 import { ensureHerdrIntegrations, type HerdrIntegrationResult } from './ensure-herdr-integrations.js';
 import { HC_MIN_VERSION, hcBinaryCandidates, hcBotmuxRoot, probeHcAvailability, type HcAvailability } from './ensure-hc.js';
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
 import type { CliId } from '../adapters/cli/types.js';
 
 export interface HcDependencyResult {
@@ -96,6 +97,22 @@ export function resolveTmuxRequired(
   if (botBackends.some(backend => backend === 'tmux')) return true;
   if (activeSessionBackends === null) return true;
   return activeSessionBackends.some(backend => backend === 'tmux');
+}
+
+/**
+ * Resolve the backend demanded by ENABLED bot rows for startup dependency
+ * probes. Disabled slots keep their array position but own no daemon, so a
+ * stale `backendType: 'tmux'/'hc'` on one must not force installation or
+ * hard-fail a host that lacks the binary while every real bot uses another
+ * backend. Active-session recovery demand is computed separately.
+ */
+export function selectStartupBotBackends(
+  entries: readonly unknown[] | null | undefined,
+  defaultBackend: string | undefined,
+): Array<string | undefined> {
+  return (entries ?? [])
+    .filter(entry => !isBotEntryDisabled(entry))
+    .map(entry => (entry as { backendType?: string } | null | undefined)?.backendType ?? defaultBackend);
 }
 
 /**

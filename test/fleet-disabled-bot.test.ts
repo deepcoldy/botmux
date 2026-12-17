@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadBotConfigAtIndex, loadBotConfigs, parseBotConfigsFromText } from '../src/bot-registry.js';
+import { loadBotConfigAtIndex, loadBotConfigs, parseBotConfigsFromText, registerBotConfigs, getBot } from '../src/bot-registry.js';
 import { resolveFleetBotsFromEntries } from '../src/core/fleet-runtime.js';
-import { disabledBotStartRejection } from '../src/core/bot-entry-disabled.js';
+import { disabledBotStartRejection, isDisabledBotSlot } from '../src/core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { findInvalidFleetCredentials } from '../src/setup/local-bot.js';
-import { findQuotaFallbackCycles } from '../src/services/quota-fallback.js';
+import { findQuotaFallbackCycles, isQuotaFallbackTargetEligible } from '../src/services/quota-fallback.js';
+import { resolveTmuxRequired, selectStartupBotBackends, shouldHardFailStartupForMissingTmux } from '../src/setup/index.js';
+import { loadAllBotClientConfigs } from '../src/im/lark/client.js';
 
 // The middle row deliberately omits its secret and CLI: once disabled, stale
 // credentials must not block its neighbours, and its slot must still be 1.
@@ -116,5 +118,82 @@ describe('disabled bots.json entries', () => {
       { larkAppId: 'cli_b', disabled: true, quotaFallbackBot: handoff('cli_a') },
     ]);
     expect(cycles).toEqual([]);
+  });
+
+  it('matches a queued start to a disabled slot by appId or stable index', () => {
+    const entries = [
+      { larkAppId: 'cli_a' },
+      { larkAppId: 'cli_off', disabled: true },
+      { larkAppId: 'cli_c' },
+    ];
+    expect(isDisabledBotSlot(entries, { appId: 'cli_off', botIndex: 1 })).toBe(true);
+    expect(isDisabledBotSlot(entries, { appId: 'cli_off' })).toBe(true);
+    expect(isDisabledBotSlot(entries, { botIndex: 1 })).toBe(true);
+    expect(isDisabledBotSlot(entries, { appId: 'cli_a', botIndex: 0 })).toBe(false);
+    // Index drift: index 1 now holds cli_off but the command is for cli_c.
+    expect(isDisabledBotSlot(entries, { appId: 'cli_c', botIndex: 1 })).toBe(false);
+    expect(isDisabledBotSlot(entries, { appId: 'cli_missing' })).toBe(false);
+  });
+
+  it('registerBotConfigs skips disabled slots and isolates one row failure', () => {
+    const calls: string[] = [];
+    const fakeRegister = (cfg: { larkAppId?: string }) => {
+      calls.push(String(cfg.larkAppId));
+      if (cfg.larkAppId === 'cli_bad') throw new Error('boom');
+    };
+    registerBotConfigs([
+      { larkAppId: 'cli_ok_1' },
+      { larkAppId: 'cli_off', disabled: true },
+      { larkAppId: 'cli_bad' },
+      { larkAppId: 'cli_ok_2' },
+    ] as any, fakeRegister as any);
+    // Disabled row never reaches the registrar; a throwing enabled row does not
+    // truncate the healthy rows that follow.
+    expect(calls).toEqual(['cli_ok_1', 'cli_bad', 'cli_ok_2']);
+  });
+
+  it('real registration does not let an empty-secret disabled stub truncate healthy bots', () => {
+    const rows = [
+      { larkAppId: 'p1_healthy_a', larkAppSecret: 's-a', cliId: 'claude-code' },
+      { larkAppId: 'p1_disabled', disabled: true },
+      { larkAppId: 'p1_healthy_b', larkAppSecret: 's-b', cliId: 'claude-code' },
+    ];
+    const configs = parseBotConfigsFromText(JSON.stringify(rows));
+    expect(() => registerBotConfigs(configs)).not.toThrow();
+    expect(getBot('p1_healthy_a').config.larkAppId).toBe('p1_healthy_a');
+    expect(getBot('p1_healthy_b').config.larkAppId).toBe('p1_healthy_b');
+    expect(() => getBot('p1_disabled')).toThrow(/Bot not registered/);
+  });
+
+  it('client discovery excludes disabled slots so strict handoff/roster cannot use them', () => {
+    const ids = loadAllBotClientConfigs().map(c => c.larkAppId);
+    expect(ids).toContain('cli_before');
+    expect(ids).toContain('cli_after');
+    expect(ids).not.toContain('cli_disabled');
+  });
+
+  it('quota handoff eligibility rejects disabled and apiOnly targets', () => {
+    expect(isQuotaFallbackTargetEligible({ larkAppId: 'a', disabled: true })).toBe(false);
+    expect(isQuotaFallbackTargetEligible({ larkAppId: 'a', apiOnly: true })).toBe(false);
+    expect(isQuotaFallbackTargetEligible({ larkAppId: 'a' })).toBe(true);
+    expect(isQuotaFallbackTargetEligible(null)).toBe(false);
+  });
+
+  it('startup backend demand ignores a disabled row stale tmux backend (tmux gate)', () => {
+    const entries = [
+      { larkAppId: 'healthy_hc', backendType: 'hc' },
+      { larkAppId: 'healthy_default' },
+      { larkAppId: 'off_tmux', disabled: true, backendType: 'tmux' },
+    ];
+    const backends = selectStartupBotBackends(entries, 'pty');
+    expect(backends).toEqual(['hc', 'pty']);
+    // No active session stamped tmux → tmux is not required.
+    expect(resolveTmuxRequired(backends, [])).toBe(false);
+    expect(shouldHardFailStartupForMissingTmux({
+      tmuxInstalled: false,
+      tmuxBinaryPresent: false,
+      anyBotWantsTmux: resolveTmuxRequired(backends, []),
+      ptyOptIn: false,
+    })).toBe(false);
   });
 });

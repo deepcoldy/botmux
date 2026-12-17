@@ -3403,6 +3403,35 @@ export function registerBot(cfg: BotConfig): BotState {
   return state;
 }
 
+/**
+ * Register every configured bot, skipping reserved `disabled` slots and
+ * isolating a single row's failure.
+ *
+ * A disabled row keeps its raw array position (so later bots keep their stable
+ * BOTMUX_BOT_INDEX) but must never build a Lark client: its stub may carry an
+ * empty secret, and `registerBot` → client construction throws
+ * `ClientAssertionError`. Callers used to run one `try { for … registerBot }`
+ * whose single catch aborted the loop, so that throw truncated registration of
+ * every healthy bot after the disabled row. Skipping disabled rows and catching
+ * per row keeps one bad entry from taking down the rest of the fleet.
+ */
+export function registerBotConfigs(
+  configs: readonly BotConfig[],
+  register: (cfg: BotConfig) => unknown = registerBot,
+): void {
+  for (const cfg of configs) {
+    if (isBotEntryDisabled(cfg)) continue;
+    try {
+      register(cfg);
+    } catch (error) {
+      logger.warn(
+        `[bot-registry] skip bot ${String(cfg?.larkAppId ?? '(unknown)')} during registration: `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+}
+
 /** The registry's view of `cfg.nativeSubagentRuntime`: normalizes the field in
  * place and records the parser outcome (registerBot and
  * replaceCoreOnlyBotConfig share it). */

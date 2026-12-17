@@ -4777,12 +4777,19 @@ async function ensureSystemDependencies(): Promise<void> {
     ensureDependencies,
     reportHcDependency,
     resolveTmuxRequired,
+    selectStartupBotBackends,
     shouldHardFailStartupForMissingHc,
     shouldHardFailStartupForMissingTmux,
   } = await import('./setup/index.js');
   // loadBotsJson() returns [] when bots.json is absent (→ no bot wants tmux) and
   // hard-exits on a malformed file (existing fast-fail) — it never throws here.
-  const botBackends: Array<string | undefined> = loadBotsJson().map(b => b?.backendType ?? config.daemon.backendType);
+  // Disabled slots keep their raw position but own no daemon, so their stale
+  // backend must not demand tmux/hc (or hard-fail a host that lacks it); active
+  // session recovery needs are scanned independently below.
+  const botBackends: Array<string | undefined> = selectStartupBotBackends(
+    loadBotsJson(),
+    config.daemon.backendType,
+  );
   // Restart recovery also needs tmux for active sessions stamped with the tmux
   // backend at spawn (session.backendType outranks the bot's current config —
   // see getSessionPersistentBackendType); mirror the hc gate's store read.
@@ -16256,8 +16263,8 @@ async function cmdSend(
   // idempotent, so all send paths reuse these same clients.
   // envPinnedRiffBot is re-registered LAST so a remote env credential is never
   // clobbered by a stale bots.json entry for the same app.
-  const { registerBot, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
-  try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
+  const { registerBot, registerBotConfigs, loadBotConfigs, findOncallChatForAnyBot, getBot } = await import('./bot-registry.js');
+  try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
 
   if ([originSession, s].some(session => session?.larkAppId && session.chatType !== 'p2p'
@@ -16637,8 +16644,8 @@ async function cmdSend(
   if (isOriginDocCommentTurn) {
     const exactDocTarget = docTarget!;
     const exactDocSession = originSession!;
-    const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
-    try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
+    const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
+    try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
     const { replyToDocComment, chunkCommentText, removeCommentReaction } = await import('./im/lark/doc-comment.js');
     const appId = exactDocSession.larkAppId!;
@@ -21708,9 +21715,9 @@ async function cmdReport(rest: string[]): Promise<void> {
         let delivered = false;
         let reportMessageId: string | undefined;
         try {
-          const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
+          const { registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
           await registerSelfFromCredFile();
-          try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* 已注册/读不到 */ }
+          try { registerBotConfigs(loadBotConfigs()); } catch { /* 已注册/读不到 */ }
           const { buildIssueDeliveryCard } = await import('./im/lark/issue-card.js');
           const { issueDetailUrl } = await import('./services/issue-claim-flow.js');
           const { sendMessage: larkSend } = await import('./im/lark/client.js');
@@ -21989,8 +21996,8 @@ async function cmdReport(rest: string[]): Promise<void> {
     currentTurnId,
   });
 
-  const { registerBot, loadBotConfigs } = await import('./bot-registry.js');
-  try { for (const cfg of loadBotConfigs()) registerBot(cfg); } catch { /* */ }
+  const { registerBot, registerBotConfigs, loadBotConfigs } = await import('./bot-registry.js');
+  try { registerBotConfigs(loadBotConfigs()); } catch { /* */ }
   if (envPinnedRiffBot) { try { registerBot(envPinnedRiffBot); } catch { /* */ } }
   const { sendMessage, replyMessage } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;

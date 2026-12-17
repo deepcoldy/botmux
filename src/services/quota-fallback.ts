@@ -153,6 +153,22 @@ export function normalizeQuotaFallbackBotConfig(
 }
 
 /**
+ * Whether a configured local bot may receive a quota handoff. apiOnly bots run
+ * core-only with no Feishu transport, and `disabled` rows own no daemon at all
+ * (even though they keep their stable array slot), so handing work to either
+ * would leave the session with nobody to continue it.
+ */
+export function isQuotaFallbackTargetEligible(entry: unknown): boolean {
+  return Boolean(
+    entry
+    && typeof entry === 'object'
+    && !Array.isArray(entry)
+    && (entry as QuotaFallbackGraphEntry).apiOnly !== true
+    && !isBotEntryDisabled(entry),
+  );
+}
+
+/**
  * Return every executable cycle in the local quota-fallback graph.
  *
  * The input is intentionally the raw, impending bots.json array: save/clone

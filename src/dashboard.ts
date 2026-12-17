@@ -432,6 +432,7 @@ import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
+  isQuotaFallbackTargetEligible,
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
@@ -9719,7 +9720,7 @@ const server = createServer(async (req, res) => {
           }
           const target = all.find(candidate =>
             candidate?.larkAppId === normalized.config!.targetAppId
-            && candidate?.apiOnly !== true
+            && isQuotaFallbackTargetEligible(candidate)
             && candidate?.activationPending !== true
             && candidate?.activationDeactivating === undefined
             && candidate?.activationStarting === undefined

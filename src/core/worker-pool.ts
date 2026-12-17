@@ -1577,6 +1577,7 @@ import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
 import {
   claimQuotaFallbackEvent,
+  isQuotaFallbackTargetEligible,
   resolveQuotaFallbackTarget,
 } from '../services/quota-fallback.js';
 import type {
@@ -6827,9 +6828,9 @@ function failureNoticeFallbackMentionOpenId(ds: DaemonSession): string | undefin
 
 function isConfiguredLarkBot(appId: string): boolean {
   try {
-    return loadBotConfigs().some(bot => bot.larkAppId === appId && bot.apiOnly !== true);
+    return loadBotConfigs().some(bot => bot.larkAppId === appId && isQuotaFallbackTargetEligible(bot));
   } catch {
-    return getAllBots().some(bot => bot.config.larkAppId === appId && bot.config.apiOnly !== true);
+    return getAllBots().some(bot => bot.config.larkAppId === appId && isQuotaFallbackTargetEligible(bot.config));
   }
 }
 
