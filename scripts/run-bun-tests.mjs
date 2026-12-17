@@ -417,6 +417,18 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the "Startup command skipped (empty-hold-cap)" log in its window under load
   // (run 49950388433). Same readiness-sensitive tier as the antigravity entry.
   'test/worker-claude-resume-startup-recovery.integration.test.ts',
+  // worker-pi-cot's first case (pty, singleBatch=false) waits on the exact
+  // "Codex bridge fresh-empty:" attach event with a 15s boot budget. It times out
+  // only as the FIRST case of the file under the shard's cold-start herd: the
+  // same case passes 8/8 alone and in a full run with healthy capacity, and the
+  // identical assertion recurred on runs 50004238762 (shard 10, job
+  // 154139210235 and rerun 154176128557) and 50044654231 (shard 1, job
+  // 154276787955), while other heavy files were the victim on intervening runs.
+  // Controlled same-SHA probe (isolated, --cpus 2): one cold worker boot is
+  // 0.86-0.91s serially but 6.14-6.79s for eight simultaneous cold boots
+  // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
+  // Keep the 15s deadline intact and remove sibling overlap instead.
+  'test/worker-pi-cot.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
