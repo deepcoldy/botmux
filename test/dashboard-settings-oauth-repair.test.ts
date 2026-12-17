@@ -4,8 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The production modal portals to document.body; react-test-renderer has no DOM
 // host, so render that portal inline while keeping the real modal state machine.
-vi.mock('react-dom', async importActual => {
-  const actual = await importActual<typeof import('react-dom')>();
+// Zero-arg factory + require inside: the vitest-only importActual callback is
+// unavailable on the Bun leg (which also runs this file), and a top-level import
+// would be hoisted above vi.mock. Same pattern as
+// dashboard-bot-defaults-refresh-race.test.ts.
+vi.mock('react-dom', () => {
+  const actual = require('react-dom') as typeof import('react-dom');
   return { ...actual, createPortal: (children: React.ReactNode) => children };
 });
 
