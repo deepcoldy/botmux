@@ -35459,12 +35459,22 @@ function setupWorkerHandlers(
         if (msg.sharedThreadAttached && opening?.pendingDefaults
           && opening.threadId === msg.sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
           const id = ds.session.sessionId;
-          sessionStore.mutateOwnedSessionsAtomically([id], rows => {
-            const current = rows.get(id)?.sharedThreadOpening;
-            if (current && current.threadId === msg.sharedThreadAttached) delete current.pendingDefaults;
-          }, { sharedThreadOpeningWrite: true });
-          delete opening.pendingDefaults;
-          if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
+          // The clear is best-effort bookkeeping, not the readiness commit. It
+          // runs before ds.cliReady is set below; a store failure (busy timeout,
+          // unavailable store, invariant throw) must not abort this ready edge or
+          // skip turn settlement. On failure the transaction rolls back and the
+          // snapshot stays: the next re-fork re-applies it and a later confirmed
+          // marker clears it, which is the safe fail-closed direction.
+          try {
+            sessionStore.mutateOwnedSessionsAtomically([id], rows => {
+              const current = rows.get(id)?.sharedThreadOpening;
+              if (current && current.threadId === msg.sharedThreadAttached) delete current.pendingDefaults;
+            }, { sharedThreadOpeningWrite: true });
+            delete opening.pendingDefaults;
+            if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
+          } catch (clearError) {
+            logger.warn(`[${t}] shared-thread defaults cleanup failed; keeping snapshot for retry: ${clearError instanceof Error ? clearError.message : String(clearError)}`);
+          }
         }
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);

@@ -519,6 +519,38 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
   });
 
+  it('still commits the ready latch when the durable defaults cleanup throws', async () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'retry-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    vi.mocked(sessionStore.mutateOwnedSessionsAtomically).mockImplementationOnce(() => {
+      throw new Error('shared-store busy');
+    });
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId });
+    // A cleanup persistence failure must not abort the authoritative ready edge.
+    await vi.waitFor(() => expect(ds.cliReady).toBe(true));
+    // The snapshot is retained for the next re-fork's fail-closed retry.
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    expect(ds.initConfig?.sharedThreadDefaults).toEqual(pendingDefaults);
+  });
+
+  it('does not attach pending defaults when the opening and bound thread ids differ', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    ds.session.cliSessionId = 'bound-thread';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, {
+      threadId: 'opening-thread', phase: 'created', pendingDefaults,
+    });
+    forkWorker(ds, 'retry', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+  });
+
   it('passes effective group effort and a one-turn model override before worker launch', async () => {
     const ds = setup();
     vi.mocked(getBot).mockImplementation(() => defaultBot({
