@@ -8,6 +8,7 @@ import {
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
+import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -1618,6 +1619,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   feishuMentionAgent?: EntryAgent;
   /** Per-Bot LinkRef rollout override. Missing inherits the global setting. */
   linkRefs?: LinkRefConfig;
+  /**
+   * 持久化停用：该条目保留在 bots.json 原位置（不挪动后续 bot 的数组下标、
+   * 进程名与日志文件名），但 supervisor 的启动、重启和 watchdog 都不会拉起它，
+   * `botmux start-bot` 也不能覆盖该状态。与 {@link apiOnly} 不同：apiOnly 仍会
+   * 启动一个不连接飞书的 core-only daemon，disabled 不启动任何 bot daemon。
+   * 缺省 / false 保持原有行为。
+   */
+  disabled?: boolean;
   /**
    * Core-only / headless 模式：该 bot 纯 HTTP 控制 API 驱动（trigger →
    * spawn → CLI → trigger-result），**不连接任何飞书**——boot 时跳过
@@ -4639,6 +4648,12 @@ export function loadBotConfigAtIndex(index: number): BotConfig {
     throw new Error(`Bot config [${index}] does not exist (file: ${filePath})`);
   }
   const selectedAppId = String((entry as Record<string, unknown>).larkAppId ?? '');
+  if (isBotEntryDisabled(entry)) {
+    throw new Error(
+      `Bot config [${index}] is disabled (disabled: true). Remove "disabled" or set it to false, `
+      + 'then run `botmux restart` before starting this daemon.',
+    );
+  }
   const cyclicQuotaFallbackIds = warnAndCollectCyclicQuotaFallbackIds(parsed, selectedAppId);
   const entryCliId = (entry as Record<string, unknown>).cliId;
   if (retiredCli(entryCliId)) {
@@ -4842,10 +4857,26 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   const configs: BotConfig[] = [];
   for (let i = 0; i < parsed.length; i++) {
     const entry = parsed[i];
-    const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
     if (!entry.larkAppId || typeof entry.larkAppId !== 'string') {
       throw new Error(`Bot config [${i}]: larkAppId is required and must be a string`);
     }
+    if (entry.disabled !== undefined && typeof entry.disabled !== 'boolean') {
+      throw new Error(`Bot config [${i}]: disabled must be a boolean`);
+    }
+    if (isBotEntryDisabled(entry)) {
+      // Keep one output entry per raw array slot: Dashboard and other control
+      // surfaces use this array position as the stable BOTMUX_BOT_INDEX. A
+      // disabled row is never launched, so its stale secret/CLI/transport
+      // details must not make the rest of the registry fail to parse.
+      configs.push({
+        ...entry,
+        larkAppSecret: typeof entry.larkAppSecret === 'string' ? entry.larkAppSecret : '',
+        cliId: typeof entry.cliId === 'string' && entry.cliId ? entry.cliId : LEGACY_DEFAULT_CLI_ID,
+        disabled: true,
+      } as BotConfig);
+      continue;
+    }
+    const codexInstancePool = normalizeCodexInstancePool(entry.codexInstancePool, entry);
     // Validate the `mojo` block through the SHARED normalizer, so a hand-edited
     // bots.json is held to exactly the same rules as `/config set mojo`.
     //

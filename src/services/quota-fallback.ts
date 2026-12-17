@@ -6,6 +6,8 @@
  * chat membership; config must never persist or copy an app-scoped open_id.
  */
 
+import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
+
 export type QuotaFallbackKind = 'usage' | 'rate';
 
 export const DEFAULT_QUOTA_FALLBACK_MESSAGE =
@@ -46,6 +48,7 @@ export interface QuotaFallbackBotConfig {
 export type QuotaFallbackGraphEntry = {
   larkAppId?: unknown;
   apiOnly?: unknown;
+  disabled?: unknown;
   activationPending?: unknown;
   activationDeactivating?: unknown;
   activationStarting?: unknown;
@@ -167,6 +170,7 @@ export function findQuotaFallbackCycles(
     && typeof entry === 'object'
     && typeof entry.larkAppId === 'string'
     && entry.apiOnly !== true
+    && !isBotEntryDisabled(entry)
     && entry.activationPending !== true
     && entry.activationDeactivating === undefined
     && entry.activationStarting === undefined

@@ -146,6 +146,7 @@ import {
   writeBotsJsonAtomic as writeBotsAtomic,
 } from './setup/bots-store.js';
 import { resolveBotsConfigFile } from './core/config-dir.js';
+import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { validateBotConfigEntries } from './setup/bots-config-validation.js';
 import {
   formatStopIfEmptyCliOutcome,
@@ -3920,14 +3921,17 @@ async function startConfiguredFleet(
     autoOnly: true,
   });
   const bots = loadBotsJson();
+  const enabledBots = bots.filter(bot => !isBotEntryDisabled(bot));
+  const disabledCount = bots.length - enabledBots.length;
   const blockedCount = new Set(findQuotaFallbackCycles(bots).flat()).size;
   const retiredCount = findRetiredCliBots(bots).length;
-  const count = Math.max(0, bots.length - blockedCount - retiredCount);
+  const count = Math.max(0, enabledBots.length - blockedCount - retiredCount);
   console.log(count === 0
     ? '\n✅ Dashboard 已启动 (0 个 Bot daemon)'
     : `\n✅ daemon 已启动${count > 1 ? ` (${count} 个机器人, 每个独立进程)` : ''}`);
   if (blockedCount > 0) console.log(`   已跳过 ${blockedCount} 个额度交接环路 Bot，请在 Dashboard 修复后重启`);
   if (retiredCount > 0) console.log(`   已跳过 ${retiredCount} 个使用已移除 CLI 的 Bot，改好 cliId 后重启`);
+  if (disabledCount > 0) console.log(`   已跳过 ${disabledCount} 个 disabled:true 的 Bot（保留原数组位置；改为 false 后重启恢复）`);
   console.log(`   日志: botmux logs`);
   console.log(`   状态: botmux status`);
   // If the user previously enabled autostart, sync the unit file in case the
@@ -4491,6 +4495,13 @@ async function ensureBotDaemonStopped(
  * deactivating) is orthogonal to how the daemon is launched and is preserved.
  */
 function validateBotActivationGate(appId: string, bot: any): StartBotLiveResult | null {
+  if (isBotEntryDisabled(bot)) {
+    return {
+      ok: false,
+      reason: 'not_ready',
+      message: `appId ${appId} is disabled in bots.json (disabled: true); set it to false or remove the field, then retry start-bot (or run botmux restart)`,
+    };
+  }
   if (bot?.activationPending === true) {
     return { ok: false, reason: 'not_ready', message: `appId ${appId} is still activation pending` };
   }
