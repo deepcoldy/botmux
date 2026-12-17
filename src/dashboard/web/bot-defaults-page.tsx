@@ -239,6 +239,7 @@ import {
   resolveBoardCardConfig,
   type BoardCardConfig,
 } from '../../core/decision-board/task-board-config.js';
+import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
 import {
   BOARD_STATE_LABEL_KEYS,
   DECISION_BOARD_CHANGED_EVENT,
@@ -13340,11 +13341,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const [boardSyncHook, setBoardSyncHook] = useState(savedForm.boardSyncHook);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
+  const [ownerSendSignature, setOwnerSendSignature] = useState(savedForm.ownerSendSignature ?? '');
   const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
   const savedVarsKey = JSON.stringify(savedForm.vars ?? {});
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [guideStatus, setGuideStatus] = useState<StatusMessage>(null);
+  const [ownerSendStatus, setOwnerSendStatus] = useState<StatusMessage>(null);
   const [boardCardStatus, setBoardCardStatus] = useState<StatusMessage>(null);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const [guide, setGuide] = useState<{ preset: string; effective: string } | 'offline' | null>(null);
@@ -13374,8 +13377,9 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
   }, [appId, savedForm.guideMode, savedForm.guideText]);
+  useEffect(() => { setOwnerSendSignature(savedForm.ownerSendSignature ?? ''); }, [appId, savedForm.ownerSendSignature]);
   useEffect(() => { setVarRows(Object.entries(JSON.parse(savedVarsKey) as Record<string, string>)); }, [appId, savedVarsKey]);
-  useEffect(() => { setStatus(null); setGuideStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
+  useEffect(() => { setStatus(null); setGuideStatus(null); setOwnerSendStatus(null); setBoardCardStatus(null); setBoardCardOpen(false); }, [appId]);
   useEffect(() => { if (!props.active || !enabled || !taskBoardCard) setBoardCardOpen(false); }, [props.active, enabled, taskBoardCard]);
 
   useEffect(() => {
@@ -13496,6 +13500,10 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     void save({ ...savedForm, workerBot: next }, setStatus, () => setWorkerBot(previous));
   }
 
+  function saveOwnerSendSignature(): void {
+    void save({ ...savedForm, ownerSendSignature }, setOwnerSendStatus);
+  }
+
   function saveGuide(): void {
     if (new Set(varRows.map(([key]) => key)).size !== varRows.length) {
       setGuideStatus({ text: `✗ ${tr('botDefaults.stewardVarsDuplicate')}` });
@@ -13511,6 +13519,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
 
   const guideDirty = guideMode !== savedForm.guideMode || guideText.trim() !== savedForm.guideText.trim()
     || JSON.stringify(varRows) !== JSON.stringify(Object.entries(savedForm.vars ?? {}));
+  const ownerSendDirty = normalizeOwnerSendSignature(ownerSendSignature) !== normalizeOwnerSendSignature(savedForm.ownerSendSignature ?? '');
   const card = resolveBoardCardConfig(boardCard);
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
@@ -13746,6 +13755,25 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          <div className="bd-row bd-steward-owner-send">
+            <div className="bd-field">
+              <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>
+              <textarea
+                className="bd-steward-guide-input"
+                data-input="steward-owner-send-signature"
+                aria-label={tr('botDefaults.stewardOwnerSendSignature')}
+                value={ownerSendSignature}
+                rows={2}
+                maxLength={OWNER_SEND_SIGNATURE_MAX}
+                disabled={busy}
+                onChange={event => setOwnerSendSignature(event.currentTarget.value)}
+              />
+              <div className="actions bd-steward-guide-actions">
+                <button type="button" className="primary" data-action="save-owner-send-signature" disabled={busy || !ownerSendDirty} onClick={saveOwnerSendSignature}>{tr('botDefaults.stewardOwnerSendSignatureSave')}</button>
+                <StatusSpan status={ownerSendStatus} attr={{ 'data-steward-owner-send-status': '' }} />
+              </div>
+            </div>
+          </div>
           <div className="bd-row bd-steward-guide">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardGuideHelp')}>{tr('botDefaults.stewardGuide')}</FieldTitle>
