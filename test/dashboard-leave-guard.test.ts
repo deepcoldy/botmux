@@ -229,3 +229,80 @@ describe('shouldForceSameRouteRemount', () => {
     expect(shouldForceSameRouteRemount({ ...base, ...patch })).toBe(false);
   });
 });
+
+describe('createHashChangeHandler same-route query sync', () => {
+  const route = vi.fn();
+  const syncSameRoute = vi.fn();
+  const replaceState = vi.fn();
+  const location = { hash: '#/bot-defaults?bot=A' };
+  let release: (() => void) | undefined;
+
+  beforeEach(() => {
+    route.mockReset();
+    syncSameRoute.mockReset();
+    replaceState.mockReset();
+    confirmMock.mockReset().mockResolvedValue(true);
+    location.hash = '#/bot-defaults?bot=A';
+    vi.stubGlobal('location', location);
+    vi.stubGlobal('history', { state: null, replaceState });
+  });
+  afterEach(() => {
+    release?.();
+    release = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps the mounted page for a query-only change when the route opts in', () => {
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({
+      applyLocale: () => false,
+      route,
+      canSyncSameRoute: canSync,
+      syncSameRoute,
+    });
+    location.hash = '#/bot-defaults?bot=A&tab=oncall';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=A' } as HashChangeEvent);
+    expect(route).not.toHaveBeenCalled();
+    expect(canSync).toHaveBeenCalledWith('#/bot-defaults?bot=A', '#/bot-defaults?bot=A&tab=oncall');
+    expect(syncSameRoute).toHaveBeenCalledWith('#/bot-defaults?bot=A', '#/bot-defaults?bot=A&tab=oncall');
+  });
+
+  it('falls back to a full route when the route does not opt in', () => {
+    const canSync = vi.fn(() => false);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route, canSyncSameRoute: canSync });
+    location.hash = '#/settings?tab=ai';
+    onHashChange({ oldURL: 'http://x/#/settings' } as HashChangeEvent);
+    expect(route).toHaveBeenCalledTimes(1);
+  });
+
+  it('still remounts for an identical hash replay even when sync is allowed', () => {
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route, canSyncSameRoute: canSync });
+    // Same hash as the tracked one (⌘K same-target replay dispatches hashchange).
+    onHashChange();
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(canSync).not.toHaveBeenCalled();
+  });
+
+  it('routes when the path itself changes', () => {
+    const canSync = vi.fn(() => true);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route, canSyncSameRoute: canSync });
+    location.hash = '#/overview';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=A' } as HashChangeEvent);
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(canSync).not.toHaveBeenCalled();
+  });
+
+  it('uses event.oldURL as the guard source so replaceState-normalized queries revert correctly', () => {
+    release = setLeaveGuard(() => PROMPT);
+    confirmMock.mockResolvedValue(false);
+    const onHashChange = createHashChangeHandler({ applyLocale: () => false, route });
+    // Tracked routedHash is stale (page replaceState'd ?bot=B); oldURL carries the truth.
+    location.hash = '#/bot-defaults?bot=B&tab=oncall';
+    onHashChange({ oldURL: 'http://x/#/bot-defaults?bot=B' } as HashChangeEvent);
+    expect(route).not.toHaveBeenCalled();
+    // The guard reverts to the oldURL hash, not the stale tracked hash.
+    expect(replaceState.mock.calls[0]?.[2]).toBe('#/bot-defaults?bot=B');
+    release?.();
+  });
+});

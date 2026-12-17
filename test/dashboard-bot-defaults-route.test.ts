@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import {
+  botDefaultsConfigHash,
+  botDefaultsQuerySyncsInPlace,
+  canonicalTab,
+  parseBotDefaultsHash,
+  withBotDefaultsQuery,
+} from '../src/dashboard/web/bot-defaults-route.js';
+import { hashFromFullUrl } from '../src/dashboard/web/dashboard-routes.js';
+
+describe('bot-defaults hash route helpers', () => {
+  it('parses the selection and tab query', () => {
+    expect(parseBotDefaultsHash('#/bot-defaults?bot=cli_a&tab=oncall')).toMatchObject({
+      bot: 'cli_a', tab: 'oncall', provider: null, section: null, field: null,
+    });
+    expect(parseBotDefaultsHash('#/bot-defaults?provider=wecom&bot=w1&tab=security')).toMatchObject({
+      provider: 'wecom', bot: 'w1', tab: 'security',
+    });
+  });
+
+  it('merges patches while preserving unknown params and deleting nulls', () => {
+    const merged = withBotDefaultsQuery('#/bot-defaults?bot=A&action=revert-direct&tab=common', {
+      tab: 'oncall',
+      section: null,
+    });
+    expect(merged).toBe('#/bot-defaults?bot=A&action=revert-direct&tab=oncall');
+
+    const cleared = withBotDefaultsQuery('#/bot-defaults?bot=A&provider=wecom&tab=security', {
+      provider: null,
+    });
+    expect(cleared).toBe('#/bot-defaults?bot=A&tab=security');
+
+    // undefined leaves the parameter untouched.
+    expect(withBotDefaultsQuery('#/bot-defaults?bot=A', { bot: undefined })).toBe('#/bot-defaults?bot=A');
+  });
+
+  it('builds canonical config hash', () => {
+    expect(botDefaultsConfigHash({ bot: 'cli_a' })).toBe('#/bot-defaults?bot=cli_a');
+    expect(botDefaultsConfigHash({ provider: 'wecom', bot: 'w1' }))
+      .toBe('#/bot-defaults?provider=wecom&bot=w1');
+    expect(botDefaultsConfigHash()).toBe('#/bot-defaults');
+  });
+
+  it('canonicalizes unknown tabs to common', () => {
+    expect(canonicalTab('oncall')).toBe('oncall');
+    expect(canonicalTab('cards')).toBe('cards');
+    expect(canonicalTab('nonsense')).toBe('common');
+    expect(canonicalTab(null)).toBe('common');
+    expect(canonicalTab(undefined)).toBe('common');
+  });
+
+  it('extracts the hash from a full oldURL', () => {
+    expect(hashFromFullUrl('http://127.0.0.1:8080/#/bot-defaults?bot=A')).toBe('#/bot-defaults?bot=A');
+    expect(hashFromFullUrl('about:blank#/bot-defaults')).toBe('#/bot-defaults');
+    expect(hashFromFullUrl('http://x/')).toBeNull();
+    expect(hashFromFullUrl(undefined)).toBeNull();
+  });
+
+  it('allows in-place sync only for bot/tab/provider-only query changes', () => {
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults')).toBe(true);
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A')).toBe(true);
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&tab=oncall')).toBe(true);
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?provider=wecom&bot=w1')).toBe(true);
+    // One-shot locate params must still force a full route/remount to consume.
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?bot=A&section=agent')).toBe(false);
+    expect(botDefaultsQuerySyncsInPlace('#/bot-defaults?tab=oncall&field=foo')).toBe(false);
+  });
+});

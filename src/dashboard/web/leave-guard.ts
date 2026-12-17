@@ -1,4 +1,5 @@
 import { confirm } from './confirm-modal.js';
+import { hashFromFullUrl } from './dashboard-routes.js';
 
 // A page holding unsaved edits registers a guard; the shell asks it before a
 // hash navigation tears the page down. With no guard registered (every page
@@ -120,11 +121,22 @@ function pagePath(hash: string): string {
  * The shell's hashchange handler. `applyLocale` handles the desktop shell's
  * locale rewrite (an in-place re-render, no routing); `route` mounts the page
  * for the new hash.
+ *
+ * Routes that opt into `syncQueryInPlace` (currently `#/bot-defaults`) keep the
+ * mounted page when only the query changed on the same path: the page's own
+ * hashchange listener syncs its state, so the shell must not dispose / remount
+ * it (that would flash and lose drafts). The leave guard still runs first, so
+ * unsaved edits are unaffected.
  */
-export function createHashChangeHandler(deps: { applyLocale(): boolean; route(): void }): () => void {
+export function createHashChangeHandler(deps: {
+  applyLocale(): boolean;
+  route(): void;
+  canSyncSameRoute?(fromHash: string, toHash: string): boolean;
+  syncSameRoute?(fromHash: string, toHash: string): void;
+}): (event?: HashChangeEvent) => void {
   // The hash the mounted page belongs to.
   let routedHash = location.hash || '#/';
-  return () => {
+  return (event?: HashChangeEvent) => {
     const target = location.hash || '#/';
     // A locale flag rewritten onto the same page keeps that page mounted, so it
     // now owns this hash too; leaving it later must still go through the guard.
@@ -134,8 +146,20 @@ export function createHashChangeHandler(deps: { applyLocale(): boolean; route():
       if (pagePath(target) === pagePath(routedHash)) routedHash = target;
       return;
     }
-    if (target !== routedHash && holdHashNavigation(routedHash, target)) return;
+    // event.oldURL is the exact previous entry URL and stays accurate when the
+    // page replaceState'd its query (which fires no hashchange). Manual dispatches
+    // / unit calls without an event fall back to the tracked routed hash.
+    const from = hashFromFullUrl(event?.oldURL) ?? routedHash;
+    if (target !== routedHash && holdHashNavigation(from, target)) return;
+    const samePath = pagePath(target) === pagePath(routedHash);
+    const sameHash = target === routedHash;
     routedHash = target;
+    // Identical hash (same-hash replay from ⌘K / navigateToHash) deliberately
+    // falls through to route(): the page must re-read its deep-link params.
+    if (samePath && !sameHash && deps.canSyncSameRoute?.(from, target)) {
+      deps.syncSameRoute?.(from, target);
+      return;
+    }
     deps.route();
   };
 }

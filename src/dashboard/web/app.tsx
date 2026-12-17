@@ -24,6 +24,7 @@ import {
 import { initThemeMenu, paintThemeMenu } from './theme-menu.js';
 import { normalizeDashboardLocale, type DashboardLocale } from './i18n.js';
 import { findDashboardRoute, loadOverviewPage } from './dashboard-routes.js';
+import { botDefaultsQuerySyncsInPlace } from './bot-defaults-route.js';
 import {
   beginDashboardRoute,
   createDashboardRouteState,
@@ -2064,6 +2065,14 @@ void (async () => {
   window.addEventListener('hashchange', createHashChangeHandler({
     applyLocale: applyShellLocaleFromHash,
     route: () => { void route(); },
+    // `#/bot-defaults` 的 bot/tab query 变化由已挂载页面自行同步，避免整页 dispose/重挂；
+    // 带 section/field 一次性落点的深链仍走完整 route() 以重新消费 / 定位。
+    canSyncSameRoute: (_from, to) =>
+      findDashboardRoute(to)?.syncQueryInPlace === true && botDefaultsQuerySyncsInPlace(to),
+    syncSameRoute: (_from, to) => {
+      activeHash = to;
+      renderShell();
+    },
   }));
   // 企业微信名册跟着看板快照走：快照说有企业微信连接才拉企业微信名单（见 wecom-roster-sync.ts）。
   const roster = startWecomRosterSync({ canRead: () => ui.authed, onUpdate: renderShell });

@@ -1,0 +1,103 @@
+import type { BotDefaultsTab } from './bot-defaults.js';
+
+/**
+ * `#/bot-defaults` 路由的 hash 读写助手。
+ *
+ * 历史栈约定（修复 Oncall 值班页后退跳出问题）：
+ * - 选中 / 切换 Bot 只做 replaceState，不新增历史条目（`?bot=<appId>` 始终准确记录当前 Bot）；
+ * - 切入 `tab=oncall` 是一条明确的新历史条目（push），浏览器 Back 因此回到进入前的 Bot 配置页；
+ * - 其余分类切换只 replace 当前条目上的 `tab`；
+ * - `section` / `field` 是一次性落点参数，消费后清除；`tab` 是持久路由，保留并与实际分类对齐。
+ *
+ * 所有纯函数都不碰 DOM，方便单测；带 `CurrentHash` 的写函数做了无浏览器环境守卫。
+ */
+
+export const BOT_DEFAULTS_HASH_PATH = '#/bot-defaults';
+
+export interface BotDefaultsHashQuery {
+  provider: string | null;
+  bot: string | null;
+  tab: string | null;
+  section: string | null;
+  field: string | null;
+  action: string | null;
+}
+
+export function parseBotDefaultsHash(hash: string): BotDefaultsHashQuery {
+  const queryIndex = hash.indexOf('?');
+  const params = new URLSearchParams(queryIndex < 0 ? '' : hash.slice(queryIndex + 1));
+  return {
+    provider: params.get('provider'),
+    bot: params.get('bot'),
+    tab: params.get('tab'),
+    section: params.get('section'),
+    field: params.get('field'),
+    action: params.get('action'),
+  };
+}
+
+export type BotDefaultsQueryPatch = Record<string, string | null | undefined>;
+
+/**
+ * 合并参数到一个 bot-defaults hash：`null` 删除参数，`undefined` 保持不变，
+ * 其它值覆盖。未知参数（如 `action`）原样保留，参数顺序按 URLSearchParams 规则重排。
+ */
+export function withBotDefaultsQuery(hash: string, patch: BotDefaultsQueryPatch): string {
+  const queryIndex = hash.indexOf('?');
+  const path = queryIndex < 0 ? hash : hash.slice(0, queryIndex);
+  const params = new URLSearchParams(queryIndex < 0 ? '' : hash.slice(queryIndex + 1));
+  for (const [name, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (value === null || value === '') params.delete(name);
+    else params.set(name, value);
+  }
+  const query = params.toString();
+  return `${path}${query ? `?${query}` : ''}`;
+}
+
+/** 不带 tab 的 Bot 配置页 hash：`#/bot-defaults?bot=<appId>`（企微 / 钉钉带 provider）。 */
+export function botDefaultsConfigHash(input: { bot?: string | null; provider?: string | null } = {}): string {
+  const params = new URLSearchParams();
+  if (input.provider) params.set('provider', input.provider);
+  if (input.bot) params.set('bot', input.bot);
+  const query = params.toString();
+  return `${BOT_DEFAULTS_HASH_PATH}${query ? `?${query}` : ''}`;
+}
+
+/** 用 replaceState 改写当前 hash，不产生新历史条目、不触发 hashchange。 */
+export function replaceCurrentHash(nextHash: string): void {
+  if (typeof window === 'undefined' || typeof location === 'undefined' || typeof history === 'undefined') return;
+  if (typeof history.replaceState !== 'function') return;
+  history.replaceState(history.state, '', `${location.pathname}${location.search}${nextHash}`);
+}
+
+/**
+ * 推入一条 hash 历史条目。走 `location.hash` 赋值而不是 pushState：浏览器会真正入栈并
+ * 触发 hashchange（及 popstate），壳层与页面各自的监听器据此同步，行为与用户点链接一致。
+ */
+export function pushCurrentHash(nextHash: string): void {
+  if (typeof window === 'undefined' || typeof location === 'undefined') return;
+  location.hash = nextHash;
+}
+
+/** 归一化分类：未知 / 空值回落到 common，保证写进 URL 的 tab 一定是登记表里的分类。 */
+export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): BotDefaultsTab {
+  if (tab === 'oncall' || tab === 'sessions' || tab === 'security' || tab === 'cards' || tab === 'advanced' || tab === 'common') {
+    return tab;
+  }
+  return 'common';
+}
+
+/**
+ * 同一路由下的 query 变化是否可以只做原地状态同步。
+ *
+ * 只含 bot/provider/tab 的变化由页面自己的 hashchange 监听同步；一旦带了 `section` /
+ * `field` 这类一次性落点参数（典型来源：在本页打开 ⌘K 选区块），仍需壳层整页重挂来
+ * 重新消费深链、滚动定位，否则落点不会生效。这也与需求「仅 query（bot/tab）变化时原地同步」一致。
+ */
+export function botDefaultsQuerySyncsInPlace(hash: string): boolean {
+  const queryIndex = hash.indexOf('?');
+  if (queryIndex < 0) return true;
+  const params = new URLSearchParams(hash.slice(queryIndex + 1));
+  return !params.has('section') && !params.has('field');
+}
