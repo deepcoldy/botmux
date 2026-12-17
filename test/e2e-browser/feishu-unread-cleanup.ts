@@ -42,6 +42,12 @@ export interface UnreadScope {
   labels: string[];
   /** Labels for the unread filter entry within the scope. */
   unreadLabels: string[];
+  /**
+   * Substrings that identify the OTHER scope's exclusive controls. Candidates
+   * containing them are never selected for this scope, so the generic "Unread"
+   * label cannot make the Messages pass click "Unread topics" and vice versa.
+   */
+  excludeSubstrings?: readonly string[];
 }
 
 /**
@@ -53,6 +59,9 @@ export const UNREAD_SCOPES: readonly UnreadScope[] = [
     id: 'messages',
     labels: ['消息', 'Messages', 'All messages', 'Chats'],
     unreadLabels: ['未读', 'Unread', 'Unreads'],
+    // "Unread topics" / "未读话题" are the Topics scope's own control and must
+    // not be chosen by the Messages pass even though they contain "Unread".
+    excludeSubstrings: ['topic', '话题'],
   },
   {
     id: 'topics',
@@ -417,6 +426,10 @@ interface LabelCandidate {
   top: number;
   width: number;
   height: number;
+  /** The element text exactly equals one of the wanted labels. */
+  exact?: boolean;
+  /** Priority index of the best matching wanted label (lower = preferred). */
+  matchOrder?: number;
 }
 
 /**
@@ -439,9 +452,25 @@ export function pickRightClickTarget(
     return centerX <= columnBound;
   });
   if (usable.length === 0) return null;
-  // Prefer the smallest (most specific) element, then the one highest/leftmost
-  // in the filter column.
-  return [...usable].sort((a, b) => (a.width * a.height - b.width * b.height) || (a.top - b.top))[0];
+  // Specificity first: an exact label match beats a substring match (so the
+  // generic "Unread" exact control beats "Unread topics" matched by substring),
+  // then the earlier/higher-priority label, then the smallest element and the
+  // highest/leftmost position. Fixture candidates without match metadata keep
+  // the historical size-only ordering.
+  const specificityRank = (c: LabelCandidate): number => {
+    if (c.exact === true) return 0;
+    if (c.exact === false) return 2;
+    return 1;
+  };
+  return [...usable].sort((a, b) => {
+    const rankDiff = specificityRank(a) - specificityRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    const orderDiff = (a.matchOrder ?? Number.MAX_SAFE_INTEGER) - (b.matchOrder ?? Number.MAX_SAFE_INTEGER);
+    if (orderDiff !== 0) return orderDiff;
+    const areaDiff = a.width * a.height - b.width * b.height;
+    if (areaDiff !== 0) return areaDiff;
+    return a.top - b.top;
+  })[0];
 }
 
 /**
@@ -465,7 +494,7 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     let target: LabelCandidate | null = null;
     let targetLabel = '';
     for (const labels of targetLabelSets) {
-      const candidate = await this.findCandidate(labels);
+      const candidate = await this.findCandidate(labels, scope.excludeSubstrings);
       if (candidate) {
         target = candidate;
         targetLabel = candidate.text;
@@ -543,13 +572,20 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     if (!label) return false;
     const button = findCandidateForLabel(dialogCandidates, label);
     if (!button) return false;
-    await this.page.mouse.click(
-      button.left + button.width / 2,
-      button.top + button.height / 2,
-    ).catch(() => {
-      // The click is best-effort; a later state/snapshot check reveals whether
-      // the action actually took effect.
-    });
+    let clicked = false;
+    try {
+      await this.page.mouse.click(
+        button.left + button.width / 2,
+        button.top + button.height / 2,
+      );
+      clicked = true;
+    } catch {
+      // A detached/failed click means the confirmation was not accepted; report
+      // false rather than a misleading confirmed=true. The round's badge
+      // verification still decides whether the dismiss actually took effect.
+      clicked = false;
+    }
+    if (!clicked) return false;
     await this.page.waitForTimeout(400);
     return true;
   }
@@ -570,22 +606,36 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
     await this.page.waitForTimeout(ms);
   }
 
-  private async findCandidate(labels: readonly string[]): Promise<LabelCandidate | null> {
+  private async findCandidate(
+    labels: readonly string[],
+    excludeSubstrings?: readonly string[],
+  ): Promise<LabelCandidate | null> {
     const viewportWidth = this.page.viewportSize?.()?.width ?? DEFAULT_VIEWPORT_WIDTH;
-    const candidates = await this.page.evaluate((wanted: string[]) => {
-      // No named nested functions here either (tsx keepNames/__name).
-      const wantedNorm = wanted.map((w) => (w ?? '').replace(/\s+/g, ' ').trim().toLowerCase());
-      const out: Array<{ text: string; left: number; top: number; width: number; height: number }> = [];
+    const candidates = await this.page.evaluate((arg: { wanted: string[]; exclude: string[] }) => {
+      // No named nested functions here either (tsx keepNames/__name): inline
+      // the whitespace/lowercase normalization.
+      const wantedNorm = arg.wanted.map((w) => (w ?? '').replace(/\s+/g, ' ').trim().toLowerCase());
+      const excludeNorm = arg.exclude.map((m) => (m ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean);
+      const out: Array<LabelCandidate> = [];
       const all = Array.from(document.querySelectorAll<HTMLElement>('body *'));
       for (const el of all) {
         const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
         if (!text || text.length > 40) continue;
         const lower = text.toLowerCase();
-        let matched = false;
-        for (const w of wantedNorm) {
-          if (lower === w || lower.includes(w)) { matched = true; break; }
+        // Drop controls that belong to the other scope (e.g. "Unread topics"
+        // while selecting Messages), even though they contain a wanted word.
+        if (excludeNorm.some((marker) => lower.includes(marker))) continue;
+        let exactOrder = -1;
+        let subOrder = -1;
+        for (let i = 0; i < wantedNorm.length; i += 1) {
+          const w = wantedNorm[i];
+          if (lower === w) {
+            if (exactOrder < 0) exactOrder = i;
+          } else if (lower.includes(w) && subOrder < 0) {
+            subOrder = i;
+          }
         }
-        if (!matched) continue;
+        if (exactOrder < 0 && subOrder < 0) continue;
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
         // Require the click point to actually land on this element (or a
@@ -596,10 +646,18 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
         const hitIsTarget = !!hit && (hit === el || el.contains(hit)
           || (typeof hit.contains === 'function' && hit.contains(el)));
         if (!hitIsTarget) continue;
-        out.push({ text, left: rect.left, top: rect.top, width: rect.width, height: rect.height });
+        out.push({
+          text,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          exact: exactOrder >= 0,
+          matchOrder: exactOrder >= 0 ? exactOrder : subOrder,
+        });
       }
       return out;
-    }, [...labels]);
+    }, { wanted: [...labels], exclude: [...(excludeSubstrings ?? [])] });
     return pickRightClickTarget(candidates, viewportWidth);
   }
 
@@ -669,44 +727,70 @@ export async function cleanupFeishuUnreads(
   let browser: Browser | undefined;
   let page: Page | undefined;
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
+  // Set when the overall deadline fires. The background `work` checks this
+  // after every setup await so a launch that resolves AFTER the timeout stops
+  // before any UI operation and its late browser is reaped by its own finally.
+  let expired = false;
+  const timeoutError = () => new Error(`unread cleanup exceeded ${timeoutMs}ms`);
   // The overall deadline starts BEFORE launch/setup: a never-settling
   // launch/newContext/newPage must not leave the high-level entry pending and
   // block run-e2e before the daemon fleet starts.
   const deadline = new Promise<never>((_, reject) => {
-    overallTimer = setTimeout(
-      () => reject(new Error(`unread cleanup exceeded ${timeoutMs}ms`)),
-      timeoutMs,
-    );
+    overallTimer = setTimeout(() => {
+      expired = true;
+      reject(timeoutError());
+    }, timeoutMs);
   });
+  const closeResources = async (): Promise<void> => {
+    // A hung page/browser close must not extend the bounded wait. Bound each
+    // close and detach the pending promise (with a rejection handler) so a
+    // stuck close cannot block run-e2e before the daemon fleet starts.
+    await boundedClose(() => page?.close(), closeTimeoutMs);
+    await boundedClose(() => browser?.close(), closeTimeoutMs);
+  };
   const work = (async () => {
-    browser = await launch.call(chromium, { headless: true });
-    const context = await browser.newContext({
-      storageState: storageStatePath,
-      viewport: { width: DEFAULT_VIEWPORT_WIDTH, height: 1080 },
-      locale: 'zh-CN',
-    });
-    page = await context.newPage();
-    page.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS);
+    try {
+      browser = await launch.call(chromium, { headless: true });
+      // Launch may have resolved after the deadline; never touch the account
+      // with a late browser and still close it in this finally.
+      if (expired) throw timeoutError();
+      const context = await browser.newContext({
+        storageState: storageStatePath,
+        viewport: { width: DEFAULT_VIEWPORT_WIDTH, height: 1080 },
+        locale: 'zh-CN',
+      });
+      if (expired) throw timeoutError();
+      page = await context.newPage();
+      if (expired) throw timeoutError();
+      page.setDefaultTimeout(DEFAULT_ACTION_TIMEOUT_MS);
 
-    await page.goto(messengerUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch((error: Error) => {
-      warnings.push(`messenger goto failed: ${error.message.split('\n')[0]}`);
-    });
-    // Give the shell a bounded window to boot; the driver tolerates a slow
-    // shell because its snapshots/right-click simply find no target.
-    await page.waitForFunction(
-      () => /messenger|飞书|lark/i.test(`${document.title}\n${document.body?.innerText ?? ''}`),
-      undefined,
-      { timeout: 30_000, polling: 1_000 },
-    ).catch(() => warnings.push('messenger shell did not become ready within 30s'));
+      await page.goto(messengerUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch((error: Error) => {
+        warnings.push(`messenger goto failed: ${error.message.split('\n')[0]}`);
+      });
+      if (expired) throw timeoutError();
+      // Give the shell a bounded window to boot; the driver tolerates a slow
+      // shell because its snapshots/right-click simply find no target.
+      await page.waitForFunction(
+        () => /messenger|飞书|lark/i.test(`${document.title}\n${document.body?.innerText ?? ''}`),
+        undefined,
+        { timeout: 30_000, polling: 1_000 },
+      ).catch(() => warnings.push('messenger shell did not become ready within 30s'));
+      if (expired) throw timeoutError();
 
-    const driver = new PlaywrightUnreadDriver(page);
-    const result = await runUnreadCleanup(driver, { warnings });
-    return {
-      ran: true as const,
-      ...result,
-      durationMs: Date.now() - startedAt,
-      warnings,
-    };
+      const driver = new PlaywrightUnreadDriver(page);
+      const result = await runUnreadCleanup(driver, { warnings });
+      return {
+        ran: true as const,
+        ...result,
+        durationMs: Date.now() - startedAt,
+        warnings,
+      };
+    } finally {
+      // Work owns reaping its resources: this also closes a browser whose
+      // launch resolved after the outer deadline already ran its cleanup with
+      // browser === undefined. Double close is safe (boundedClose swallows).
+      await closeResources();
+    }
   })();
   // If the deadline wins, the orphaned setup/cleanup promise must not become an
   // unhandled rejection once it later settles.
@@ -715,11 +799,9 @@ export async function cleanupFeishuUnreads(
     return await Promise.race([work, deadline]);
   } finally {
     if (overallTimer) clearTimeout(overallTimer);
-    // A hung page/browser close must not extend the bounded wait. Bound each
-    // close and detach the pending promise (with a rejection handler) so a
-    // stuck close cannot block run-e2e before the daemon fleet starts.
-    await boundedClose(() => page?.close(), closeTimeoutMs);
-    await boundedClose(() => browser?.close(), closeTimeoutMs);
+    // Promptly reap resources that already exist at settlement (e.g. timeout
+    // while stuck in newContext). The work's own finally covers late launches.
+    await closeResources();
   }
 }
 

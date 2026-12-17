@@ -384,6 +384,53 @@ describe('runFeishuUnreadCleanup fail-soft entry', () => {
     // The timeout surfaces as a fail-soft skip, never a thrown/hanging promise.
     expect(report.ran).toBe(false);
   });
+
+  it('reaps a browser whose launch resolves only after the deadline and never uses it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'unread-cleanup-latelaunch-'));
+    const statePath = join(dir, 'storageState.json');
+    writeFileSync(statePath, '{}');
+    const events: string[] = [];
+    let browserClosed = false;
+    let resolveLaunch: (browser: any) => void = () => {};
+    const launchPromise = new Promise<any>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const fakeBrowser: any = {
+      newContext: async () => {
+        events.push('new-context');
+        return {
+          newPage: async () => {
+            events.push('new-page');
+            return {};
+          },
+        };
+      },
+      close: async () => {
+        events.push('browser-close');
+        browserClosed = true;
+      },
+    };
+    const launch = () => {
+      events.push('launch');
+      return launchPromise;
+    };
+
+    const entry = runFeishuUnreadCleanup({
+      messengerUrl: 'https://tenant.feishu.cn/next/messenger',
+      storageStatePath: statePath,
+      timeoutMs: 20,
+      closeTimeoutMs: 30,
+      launch: launch as any,
+    });
+    const report = await entry;
+    expect(report.ran).toBe(false);
+    // The deadline won while launch was still pending. Resolve it late; the
+    // background work must notice expiry, skip every UI step and close it.
+    resolveLaunch(fakeBrowser);
+    await vi.waitFor(() => expect(browserClosed).toBe(true), { timeout: 2_000 });
+    expect(events).not.toContain('new-context');
+    expect(events).not.toContain('new-page');
+  });
 });
 
 describe('cleanup container scoping and target column', () => {
@@ -456,6 +503,29 @@ describe('cleanup container scoping and target column', () => {
     const right = { text: 'Unread', left: 1500, top: 200, width: 30, height: 20 };
     const picked = pickRightClickTarget([left, right], 1920);
     expect(picked?.left).toBe(120);
+  });
+
+  it('prefers an exact generic Unread over a smaller substring Unread topics', () => {
+    // Kimi's cross-scope probe: the Topics chip is smaller, but the Messages
+    // pass must choose the exact "Unread" control, not "Unread topics".
+    const exactUnread = { text: 'Unread', left: 120, top: 120, width: 80, height: 30, exact: true, matchOrder: 1 };
+    const topicsChip = { text: 'Unread topics', left: 320, top: 160, width: 40, height: 20, exact: false, matchOrder: 1 };
+    const picked = pickRightClickTarget([exactUnread, topicsChip], 1920);
+    expect(picked?.text).toBe('Unread');
+  });
+
+  it('prefers the higher-priority exact label for Topics (Unread topics over generic Unread)', () => {
+    const topicsSpecific = { text: 'Unread topics', left: 300, top: 160, width: 110, height: 28, exact: true, matchOrder: 2 };
+    const genericUnread = { text: 'Unread', left: 120, top: 120, width: 80, height: 30, exact: true, matchOrder: 3 };
+    const picked = pickRightClickTarget([genericUnread, topicsSpecific], 1920);
+    expect(picked?.text).toBe('Unread topics');
+  });
+
+  it('marks the Messages scope to exclude Topics-exclusive markers', () => {
+    const messages = UNREAD_SCOPES.find((s) => s.id === 'messages');
+    const topics = UNREAD_SCOPES.find((s) => s.id === 'topics');
+    expect(messages?.excludeSubstrings).toEqual(expect.arrayContaining(['topic', '话题']));
+    expect(topics?.excludeSubstrings ?? []).toHaveLength(0);
   });
 
   it('falls back to the default viewport width when omitted', () => {
@@ -537,4 +607,67 @@ describe('cleanup container scoping and target column', () => {
     expect(clicks).toBe(0);
     expect(Date.now() - started).toBeLessThan(3_000);
   }, 15_000);
+});
+
+describe('PlaywrightUnreadDriver scope selection wiring', () => {
+  function domEl(text: string, rect: { left: number; top: number; width: number; height: number }): any {
+    return {
+      innerText: text,
+      textContent: text,
+      children: [],
+      getBoundingClientRect: () => rect,
+      contains: () => false,
+    };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('findCandidate for Messages excludes the smaller Unread topics control and keeps exact Unread', async () => {
+    const unread = domEl('Unread', { left: 120, top: 120, width: 80, height: 30 });
+    const topics = domEl('Unread topics', { left: 300, top: 160, width: 40, height: 20 });
+    const els = [unread, topics];
+    const doc: any = {
+      querySelectorAll: (selector: string) => (selector === 'body *' ? els : []),
+      elementFromPoint: (x: number, y: number) => els.find((el) => {
+        const r = el.getBoundingClientRect();
+        return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+      }) ?? null,
+    };
+    vi.stubGlobal('document', doc);
+    const page: any = {
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) => fn(arg),
+    };
+    const driver = new PlaywrightUnreadDriver(page, 1_000);
+    const candidate = await (driver as any).findCandidate(
+      ['未读', 'Unread', 'Unreads'],
+      ['topic', '话题'],
+    );
+    expect(candidate?.text).toBe('Unread');
+    expect(candidate?.exact).toBe(true);
+  });
+
+  it('confirmDialog returns false when the confirm click fails (detached element)', async () => {
+    const page: any = {
+      waitForTimeout: async () => {},
+      evaluate: async () => [{ text: 'OK', left: 800, top: 500, width: 80, height: 32 }],
+      mouse: { click: async () => { throw new Error('button detached'); } },
+    };
+    const driver = new PlaywrightUnreadDriver(page, 1_000);
+    await expect(driver.confirmDialog()).resolves.toBe(false);
+  });
+
+  it('confirmDialog returns true when the confirm click resolves', async () => {
+    let clicked = false;
+    const page: any = {
+      waitForTimeout: async () => {},
+      evaluate: async () => [{ text: '确定', left: 800, top: 500, width: 80, height: 32 }],
+      mouse: { click: async () => { clicked = true; } },
+    };
+    const driver = new PlaywrightUnreadDriver(page, 1_000);
+    await expect(driver.confirmDialog()).resolves.toBe(true);
+    expect(clicked).toBe(true);
+  });
 });
