@@ -736,6 +736,10 @@ export class TraexAutoModelController {
     const preferredIndex = this.config.models.findIndex((_, i) => this.catalogEligible(i));
     if (options.retainCurrentModel || !this.config.reselectPerTurn || this.currentIndex === preferredIndex) {
       this.turnId = turnId;
+      // A different admitted turn no longer waits for its predecessor's first
+      // activity. Same-turn planned switches return above and keep their latch;
+      // an actual preferred-model switch is committed through commitSwitch.
+      this.awaitingActivity = false;
       this.queueSinceMs = undefined;
       this.liveCapacityQueued = false;
       if (this.config.reselectPerTurn) this.exhausted = false;

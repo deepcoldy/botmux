@@ -33,7 +33,7 @@ function idleAdmissionHarness() {
     currentPostTerminalInputFence: () => null, retryTraexAutoModelAdmission: vi.fn(),
     traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible,
     traexAutoModelInputHold: () => false,
-    promptReadinessRevision: 0, webTerminalInputGeneration: 0,
+    promptReadinessRevision: 0, webTerminalInputGeneration: 0, promptReadyEdges: 0,
     beginRuntimeWriteCycle, backgroundTaskTracker: { noteMainTurn: vi.fn() },
     publishActiveRuntime: vi.fn(), markTurnRetired: vi.fn(),
     acknowledgeTurnInputCommitted: vi.fn(),
@@ -51,6 +51,67 @@ function idleAdmissionHarness() {
 }
 
 describe('idle auto-model input after a transient admission refusal', () => {
+  it('registers an idle capacity turn before admission so a predecessor latch cannot block its composer', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(true);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.traexAutoModelController.currentTurnId()).toBe('next');
+    expect(scope.pendingMessages).toEqual([]);
+  });
+
+  it('registers an idle durable capacity turn before admission so a predecessor latch cannot block it', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.pendingMessages[0].dispatchAttempt = 2;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.traexAutoModelController.currentTurnId()).toBe('next');
+    expect(scope.traexAutoModelController.awaitingModelActivity()).toBe(false);
+    expect(scope.pendingMessages).toEqual([]);
+  });
+
+  it('keeps the queued presentation stable across admission holds and enters the write cycle only on release', async () => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const head = scope.pendingMessages[0];
+    head.enqueuedAt = 1_234;
+    const runCapture = async (screen: string) => {
+      let release!: (value: string) => void;
+      let started!: () => void;
+      const captureStarted = new Promise<void>(resolve => { started = resolve; });
+      scope.backend.captureViewportAsync.mockImplementationOnce(() => {
+        started();
+        return new Promise<string>(resolve => { release = resolve; });
+      });
+      const flushing = h.flush();
+      await captureStarted;
+      expect(scope.isPromptReady).toBe(true);
+      expect(scope.projectedRuntimeScreenStatus()).toBe('idle');
+      expect(head.enqueuedAt).toBe(1_234);
+      release(screen);
+      await flushing;
+    };
+
+    await runCapture('');
+    await runCapture('unknown frame');
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.idleDetector.reset).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toEqual([head]);
+
+    scope.cliAdapter.writeInput.mockImplementation(async () => {
+      // The concurrency invariant still applies before the first literal write.
+      expect(scope.isPromptReady).toBe(false);
+      return { submitted: true };
+    });
+    await runCapture('❯ Use /skills to list available skills');
+    expect(scope.idleDetector.reset).toHaveBeenCalled();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
   it('uses the real timeout and retry timer to recover without another idle event', async () => {
     vi.useFakeTimers();
     const h = idleAdmissionHarness();
@@ -103,6 +164,39 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.isPromptReady).toBe(false);
     expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
     expect(scope.pendingMessages).toHaveLength(1);
+  });
+
+  it('preserves an accepted-ready that arrives after capture invalidation and retries a serial head', async () => {
+    vi.useFakeTimers();
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    scope.flushPending = h.flush;
+    scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', scope);
+    scope.pendingInputAllowsTypeAhead = () => false;
+    let release!: (screen: string) => void;
+    let started!: () => void;
+    const captureStarted = new Promise<void>(resolve => { started = resolve; });
+    scope.backend.captureViewportAsync.mockImplementationOnce(() => {
+      started();
+      return new Promise<string>(resolve => { release = resolve; });
+    });
+    const first = h.flush();
+    await captureStarted;
+
+    scope.revokePromptReadiness();
+    // Mirror the accepted markPromptReady commit: readiness and its monotonic
+    // edge advance together only after every native lifecycle guard has passed.
+    scope.isPromptReady = true;
+    scope.promptReadyEdges++;
+    release('❯ Use /skills to list available skills');
+    await first;
+    expect(scope.isPromptReady).toBe(true);
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(scope.backend.captureViewportAsync).toHaveBeenCalledTimes(2);
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
   });
 
   it('keeps capacity-queued input outside the CLI until a later capture proves the composer', async () => {
