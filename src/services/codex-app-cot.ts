@@ -1,3 +1,4 @@
+import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from './bridge-fallback-gate.js';
 import type { CotEntry } from '../types.js';
 import { CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES } from '../utils/codex-app-control.js';
 
@@ -261,6 +262,25 @@ export class CodexAppCotCollector {
     const result = toolResult(record);
     return result ? [result] : [];
   }
+}
+
+// Only the authoritative completed item is a card update. The CoT stream can
+// contain partial sentences, tool data, summaries and asynchronous notices.
+export function prepareCodexCommentaryMarker(turnId: string, method: string, item: unknown): CodexAppCotMarker | undefined {
+  if (method !== 'item/completed' || !item || typeof item !== 'object') return;
+  const message = item as Record<string, unknown>;
+  if (message.type !== 'agentMessage' || message.phase !== 'commentary' || message.delivery === 'async'
+    || message.questions != null || typeof message.text !== 'string') return;
+  const text = boundedPublicCommentary(message.text);
+  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+}
+
+export function boundedPublicCommentary(input: string): string | undefined {
+  const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.trim()));
+  if (prose.includes('<oai-mem-citation>')) return;
+  // Cap by code point before the byte budget so a surrogate pair stays intact.
+  const prefix = Array.from(prose.trim().slice(0, 802));
+  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
 }
 
 export interface CodexAppCotMarker {

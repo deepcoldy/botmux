@@ -395,6 +395,11 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
 // no-op for `.integration.test.ts`. The broader pool-capacity fix is #5056;
 // keep this set minimal and add a file only with a real contention failure.
 const DEFAULT_SERIAL_AFTER_FILES = [
+  // Run 49809659417, Bun 2/8 retry (job 153500153099): real Pi workers
+  // missed their first prompt and temp-directory observation under load.
+  // Keep both readiness deadlines intact and isolate their startup windows.
+  'test/worker-restart-interruption.integration.test.ts',
+  'test/session-temp-worker.integration.test.ts',
   // Existing serial tail: real antigravity scheduled-turn recovery.
   'test/worker-antigravity-scheduled-turn.integration.test.ts',
   // ~172s measured; CI shard 6 missed the compact-capability user_notify

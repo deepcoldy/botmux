@@ -160,6 +160,11 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'bridgePostText') return bridgePostText;
   if (key === 'sessionAnchorId') return sessionAnchorId;
   if (key === 'isCodexAppCliId') return isCodexAppCliId;
+  // The absorbed_reply success path retires a card commentary note once the
+  // same text is delivered standalone. Source-sliced delivery harnesses use
+  // minimal ds fixtures without commentary state; no-op the helper here (the
+  // real removal is covered through the full handler in recall-frozen-cards).
+  if (key === 'discardPublicCommentaryText') return () => false;
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
