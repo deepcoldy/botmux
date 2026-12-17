@@ -111,9 +111,13 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
         let row = parseBytedcliCommandDeclaration(raw);
         const path = parseBytedcliCustomCommandPath(row.path);
         if (path.join(' ') !== row.path.join(' ')) row = parseBytedcliCommandDeclaration({...row, path});
-        const writeApi = BYTEDCLI_OPERATION_CATALOG.some(entry => entry.execution === 'host-api' && entry.effect === 'write'
+        // A known mutation keeps its write classification: the declaration may
+        // tighten parameters or upgrade a read to write, but never downgrade a
+        // catalog write (native or managed API) to read. Git keeps its own
+        // adapter and is not a configurable path.
+        const knownWrite = BYTEDCLI_OPERATION_CATALOG.some(entry => entry.effect === 'write' && entry.execution !== 'host-git'
           && entry.path.length === path.length && entry.path.every((word,i) => word === path[i]));
-        if (writeApi && (row.effect === 'read' || typeof row.effect === 'object'
+        if (knownWrite && (row.effect === 'read' || typeof row.effect === 'object'
           && (row.effect.default === 'read' || row.effect.rules.some(rule => rule.effect === 'read')))) invalid();
         const key = row.path.join(' ');
         if (seen.has(key)) invalid();

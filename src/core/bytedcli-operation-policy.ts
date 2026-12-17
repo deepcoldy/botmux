@@ -209,6 +209,10 @@ function declaredNativeOperation(args: readonly string[], snapshots: BytedcliExe
   if (snapshots.stdinBase64 !== undefined && !canonical.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
   let effect: 'unknown' | 'read' | 'write' = 'unknown';
   if (!preflight) { try { effect = evaluateBytedcliCommandDeclarations(canonical, declarations); } catch { deny(); } }
+  // Runtime backstop for the same one-way floor enforced at policy save: a
+  // known catalog mutation must never be classified read, even if a frozen
+  // policy predates the save-time check.
+  if (!preflight && effect === 'read' && native?.effect === 'write') deny();
   return result(bytedcliFallbackOperationId(canonical), effect,
     canonical, {}, staged, 'isolated-native', native?.requiredRuntime);
 }

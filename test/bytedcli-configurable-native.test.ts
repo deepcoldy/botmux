@@ -75,6 +75,22 @@ describe('administrator-configured native commands',()=>{
   expect(projectBytedcliSafeCatalog(policy).some(row=>row.id==='codebase.repo.list')).toBe(false);
   expect(projectBytedcliCustomCommands(policy)).toMatchObject([{path:declaration.path,effect:'write'}]);
  });
+ it('never downgrades a known native write to read; write and unknown remain allowed',()=>{
+  const writeRow=(effect:unknown)=>({path:['codebase','mr','create'],rule:'machine',parameters:{flags:[
+   {name:'--title',type:'string',required:true}],positionals:[]},effect});
+  expect(()=>parseBytedcliOperationPolicy(raw([writeRow('read')]))).toThrow();
+  expect(()=>parseBytedcliOperationPolicy(raw([writeRow({default:'read',rules:[{flag:'--title',equals:'x',effect:'read'}]})]))).toThrow();
+  // Any read branch on a known mutation is blocked, matching the managed-API floor.
+  expect(()=>parseBytedcliOperationPolicy(raw([writeRow({default:'write',rules:[{flag:'--title',equals:'x',effect:'read'}]})]))).toThrow();
+  const writePolicy=parseBytedcliOperationPolicy(raw([writeRow('write')]))!;
+  expect(parseBytedcliOperation(['codebase','mr','create','--title','x'],undefined,writePolicy.customCommands)).toMatchObject({effect:'write'});
+  expect(()=>parseBytedcliOperationPolicy(raw([writeRow('unknown')]))).not.toThrow();
+ });
+ it('runtime backstop denies a read label on a native write even for an unparsed frozen declaration',()=>{
+  const decl:any={path:['codebase','mr','create'],rule:'machine',parameters:{flags:[
+   {name:'--title',type:'string',required:true}],positionals:[]},effect:'read'};
+  expect(()=>parseBytedcliOperation(['codebase','mr','create','--title','x'],undefined,[decl])).toThrow();
+ });
 });
 
 describe('administrator-configured Skill API command grammar',()=>{
