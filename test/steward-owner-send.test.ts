@@ -9,7 +9,7 @@ import { composeStewardGuide, renderStewardHintBlock } from '../src/core/decisio
 import { appendOwnerSendSignature } from '../src/core/owner-send-signature.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { PluginMcpGateway } from '../src/core/plugins/mcp/gateway.js';
-import { resolveEnabledLarkOwnerSendMcpPluginIds, resolveOwnerSendSignature, createLiveOwnerSendSignatureProvider } from '../src/core/plugins/owner-send.js';
+import { resolveEnabledLarkOwnerSendMcpPluginIds, resolveOwnerSendSignature, resolveStrictLarkOwnerSendTarget, createLiveOwnerSendSignatureProvider } from '../src/core/plugins/owner-send.js';
 import { pluginRegistryPath } from '../src/core/plugins/paths.js';
 import { readPluginRegistry, upsertInstalledPlugin } from '../src/services/plugin-registry-store.js';
 
@@ -134,6 +134,30 @@ describe('steward owner-send discovery and guide', () => {
     // The target plugin's OWN malformed declaration must propagate at send time.
     expect(() => resolveOwnerSendSignature(bot, {}, 'status-only')).toThrow();
   });
+
+  it.each([null, false, 0, ''])('treats an explicit falsy imUserBridge=%p as present-invalid and throws', value => {
+    const registry = {
+      schemaVersion: 1,
+      plugins: { 'open-lark': { id: 'open-lark', contributions: { mcp: {}, imUserBridge: value } } },
+    } as any;
+    expect(() => resolveStrictLarkOwnerSendTarget(registry, ['open-lark'], 'open-lark')).toThrow();
+  });
+
+  it('treats a missing imUserBridge key as absent (plain MCP lookalike) without throwing', () => {
+    const registry = {
+      schemaVersion: 1,
+      plugins: { plain: { id: 'plain', contributions: { mcp: {} } } },
+    } as any;
+    expect(resolveStrictLarkOwnerSendTarget(registry, ['plain'], 'plain')).toBe(false);
+  });
+
+  it.each([null, false, 'broken'])('throws when the contributions block itself is %p', value => {
+    const registry = {
+      schemaVersion: 1,
+      plugins: { 'open-lark': { id: 'open-lark', contributions: value } },
+    } as any;
+    expect(() => resolveStrictLarkOwnerSendTarget(registry, ['open-lark'], 'open-lark')).toThrow();
+  });
 });
 
 describe('live owner-send configuration failures', () => {
@@ -255,6 +279,24 @@ describe('owner-send signature transport', () => {
       // plugin's own send endpoint is now an invalid strict HTTP path.
       const registry = JSON.parse(readFileSync(pluginRegistryPath(), 'utf8'));
       registry.plugins['open-lark'].contributions.imUserBridge.endpoints.send = 'not-a-valid-path';
+      writeFileSync(pluginRegistryPath(), JSON.stringify(registry));
+      await expect(client.callTool({ name: 'open_lark_send_message', arguments: { text: 'after' } }))
+        .rejects.toThrow();
+    } finally {
+      await client.close();
+      await gateway.close();
+    }
+  });
+
+  it('fails closed on an explicit null imUserBridge instead of treating it as absent', async () => {
+    installBridge('open-lark');
+    const bot: TestBot = { plugins: ['open-lark'], steward: { enabled: true, ownerSendSignature: '-- Owner' } };
+    const { gateway, client } = await connectGateway(['open-lark'], () => ({ bot, global: {} }));
+    try {
+      expect(downstreamCall(await client.callTool({ name: 'open_lark_send_message', arguments: { text: 'before' } })).arguments.text)
+        .toBe('before\n\n-- Owner');
+      const registry = JSON.parse(readFileSync(pluginRegistryPath(), 'utf8'));
+      registry.plugins['open-lark'].contributions.imUserBridge = null;
       writeFileSync(pluginRegistryPath(), JSON.stringify(registry));
       await expect(client.callTool({ name: 'open_lark_send_message', arguments: { text: 'after' } }))
         .rejects.toThrow();

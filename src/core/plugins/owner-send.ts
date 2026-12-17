@@ -56,9 +56,25 @@ export function resolveStrictLarkOwnerSendTarget(
   pluginId: string,
 ): boolean {
   if (!new Set(enabledPluginIds).has(pluginId)) return false;
-  const record = Object.hasOwn(registry.plugins, pluginId) ? registry.plugins[pluginId] : undefined;
-  const contribution = record?.contributions?.imUserBridge;
-  if (!record?.contributions?.mcp || !contribution) return false;
+  const hasRecord = Object.hasOwn(registry.plugins, pluginId);
+  const record = hasRecord ? registry.plugins[pluginId] : undefined;
+  // Enabled but absent from the registry is simply not an installed bridge.
+  if (!hasRecord) return false;
+  // A present-but-wrong-typed record/contributions block is corruption and
+  // must fail closed rather than collapse to "no bridge".
+  if (!record || typeof record !== 'object') throw new Error('invalid_plugin_im_user_bridge');
+  const contributions = (record as { contributions?: unknown }).contributions;
+  if (contributions === undefined) return false;
+  if (contributions === null || typeof contributions !== 'object') {
+    throw new Error('invalid_plugin_im_user_bridge');
+  }
+  const contribution = (contributions as { imUserBridge?: unknown }).imUserBridge;
+  // Only `undefined` means the bridge contribution was never declared (a plain
+  // MCP `send_message` lookalike). An explicit null/false/0/'' or malformed
+  // object is present-but-invalid and must reach the strict parser so a
+  // corrupted target fails the send closed instead of being skipped as absent.
+  // The live MCP route that invoked this already proves an MCP connection.
+  if (contribution === undefined) return false;
   // Throws on a malformed target declaration; the caller fails the send closed.
   const parsed = parsePluginImUserBridgeContribution(contribution);
   return parsed.platforms.includes('lark') && parsed.capabilities.includes('send');
