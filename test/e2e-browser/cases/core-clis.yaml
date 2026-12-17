@@ -22,6 +22,10 @@ cases:
     tags: [bot, smoke, core, cli]
     steps:
       - feishu.runScenario: { scenario: bot-antigravity-basic }
+  - name: Antigravity multi-turn context continuity
+    tags: [bot, core, cli, continuity]
+    steps:
+      - feishu.runScenario: { scenario: bot-antigravity-multiturn }
   - name: Grok basic bot flow
     tags: [bot, smoke, core, cli]
     steps:
