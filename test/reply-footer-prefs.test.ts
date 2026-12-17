@@ -26,6 +26,7 @@ import * as store from '../src/services/card-prefs-store.js';
 import * as pinStreamingCardChange from '../src/services/pin-streaming-card-change.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { buildReplyCardFooter, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import { REPLY_FOOTER_KEYS } from '../src/services/reply-footer.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -76,6 +77,18 @@ describe('reply footer preference persistence', () => {
     await store.updateBotCardPrefs('app_default', { replyFooterCompact: false });
     expect(readConfig()).not.toHaveProperty('replyFooterCompact');
     expect(read()).toMatchObject({ replyFooterCompact: false, showReplyTiming: true });
+  });
+
+  it('exposes every footer toggle through /botconfig with on/off coercion', () => {
+    // 跨入口一致性：页脚策略里的每个开关都必须登记进 CONFIG_FIELDS，
+    // 否则 Dashboard 能改的项在 /botconfig set 会被当成未知字段拒绝。
+    for (const key of REPLY_FOOTER_KEYS) {
+      const spec = botConfigStore.findConfigField(key);
+      expect(spec, `${key} is missing from CONFIG_FIELDS`).toBeDefined();
+      expect(spec!.kind).toBe('boolean');
+      expect(botConfigStore.coerceConfigValue(spec!, 'on')).toEqual({ ok: true, value: true });
+      expect(botConfigStore.coerceConfigValue(spec!, 'off')).toEqual({ ok: true, value: false });
+    }
   });
 
   it('shares the source preference between Dashboard, slash config, registry reloads and traditional streaming cards', async () => {
