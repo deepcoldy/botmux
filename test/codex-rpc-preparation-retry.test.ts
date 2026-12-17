@@ -18,7 +18,7 @@ describe('Codex RPC retry preparation', () => {
     };
     const scope: Record<string, any> = {
       item,
-      codexRpcPreparedInputs: new WeakSet(),
+      codexRpcPreparedGenerations: new WeakMap(),
       normalWritePrepared: false,
       webWireWriteRefused: false,
       webTerminalInputWireDirty: () => false,
@@ -78,6 +78,36 @@ describe('Codex RPC retry preparation', () => {
     expect(scope.cliGenerationTurnWrites).toBe(1);
   });
 
+  it('binds the preparation lease to cliSpawnGeneration so preservePending restart re-prepares', () => {
+    // Regression for the cross-generation lease: killCli({preservePending:true})
+    // keeps the same item but bumps the generation and clears authority /
+    // capture / evidence. A stale once-per-item lease must not suppress the
+    // new generation's preparation (which would let a later sender's steer
+    // inherit the prior sender's native turn).
+    const item = { turnId: 'om_restart', content: 'RAW' };
+    const scope: Record<string, any> = {
+      item,
+      cliSpawnGeneration: 1,
+      codexRpcPreparedGenerations: new WeakMap(),
+    };
+    scope.prepareCodexRpcInputDispatch = loadWorkerFunction('prepareCodexRpcInputDispatch', scope);
+    const reuseFlags: boolean[] = [];
+    const prepare = (reuse: boolean): void => { reuseFlags.push(reuse); };
+
+    scope.prepareCodexRpcInputDispatch(item, prepare);
+    scope.prepareCodexRpcInputDispatch(item, prepare);
+    // Same generation definite-not-sent retry: reuse the committed preparation.
+    expect(reuseFlags).toEqual([false, true]);
+
+    // Generation teardown/restart preserves the item but advances generation.
+    scope.cliSpawnGeneration = 2;
+    scope.prepareCodexRpcInputDispatch(item, prepare);
+    expect(reuseFlags[2]).toBe(false);
+    // A further retry inside the new generation reuses that generation's prep.
+    scope.prepareCodexRpcInputDispatch(item, prepare);
+    expect(reuseFlags).toEqual([false, true, false, true]);
+  });
+
   it('keeps one preparation through the real sendTurn failure → FIFO retry path', async () => {
     const owner = { requestUserOpenId: 'ou_owner', requestLarkAppId: 'cli_app', senderType: 'user' as const };
     const h = workerSubmitHarness();
@@ -86,7 +116,7 @@ describe('Codex RPC retry preparation', () => {
     authority.markStarted({ turnId: 'om_root', caller: owner, controller: owner });
     Object.assign(h.scope, context, {
       CodexRpcDeliveryError,
-      codexRpcPreparedInputs: new WeakSet(),
+      codexRpcPreparedGenerations: new WeakMap(),
       activeTurnAuthority: authority,
       lastInitConfig: { cliId: 'codex', codexRpcInput: true, cliSessionId: 'thread' },
       currentBotmuxTurnId: undefined,

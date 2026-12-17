@@ -42196,16 +42196,29 @@ function redriveHeldBotInputAtTurnBoundary(): void {
   queueMicrotask(() => { void flushPending(); });
 }
 
-const codexRpcPreparedInputs = new WeakSet<PendingCliInput>();
+/**
+ * Per-item preparation lease, scoped to the CLI generation that first
+ * committed it. A definite-not-sent retry within the SAME generation reuses the
+ * committed capture/authority/evidence side effects. But `killCli({ preservePending:
+ * true })` keeps the same item object while bumping `cliSpawnGeneration` and
+ * clearing capture identity / active-turn authority / delivery evidence / write
+ * counters — so the lease must not carry across generations: the replacement
+ * generation has to rebuild those for the original sender, otherwise a later
+ * sender's steer can inherit the prior sender's native turn. Worker restart
+ * clears this module-level map naturally.
+ */
+const codexRpcPreparedGenerations = new WeakMap<PendingCliInput, number>();
 
-/** Commit one RPC item's preparation once across a definite-not-sent retry.
- * The item itself is the identity: a later turn or rebuilt payload never shares
- * the lease. Preparation runs BEFORE the WeakSet mark, so a thrown prepare never
- * masquerades as a completed commit. */
+/** Commit one RPC item's preparation once per generation across a definite
+ * not-sent retry. The item + generation is the identity: a later turn, a rebuilt
+ * payload, or a new CLI generation never shares the lease. Preparation runs
+ * BEFORE the map mark, so a thrown prepare never masquerades as a completed
+ * commit. */
 function prepareCodexRpcInputDispatch(item: PendingCliInput, prepare: (reuse: boolean) => void): void {
-  const reuse = codexRpcPreparedInputs.has(item);
+  const generation = cliSpawnGeneration;
+  const reuse = codexRpcPreparedGenerations.get(item) === generation;
   prepare(reuse);
-  codexRpcPreparedInputs.add(item);
+  codexRpcPreparedGenerations.set(item, generation);
 }
 
 async function flushPending(): Promise<void> {

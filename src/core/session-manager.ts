@@ -1420,22 +1420,55 @@ export function buildCodexAppTurnInput(opts: {
   };
 }
 
-const CODEX_RPC_UNTRUSTED_BLOCKS = new Set([
-  'sender', 'attachments', 'mentions', 'availableBots', 'relatedTopics',
-  'groupHistory', 'chatContext', 'messageLocation',
+/**
+ * Blocks whose ENTIRE rendered text is bot/operator-owned static content and is
+ * safe to promote to Codex's developer-role `application` context.
+ *
+ * Classification is default-deny: every key not on this allowlist stays
+ * `untrusted` (user-role). In particular the MIXED blocks `role` (custom role +
+ * project policy + Super-Agent ticket title/summary) and `credentials`
+ * (credential boundary + multi-speaker display names) can embed sender-controlled
+ * text, so they must not be promoted. The Codex RPC engine runs
+ * `approvalPolicy: 'never'` + `dangerFullAccess`, so lifting attacker-controlled
+ * text to developer role is a prompt-injection privilege escalation. Pre-PR
+ * Codex RPC carried all of these bytes as user text in `input[0].text`; keeping
+ * mixed blocks untrusted restores the shipped trust posture instead of creating
+ * the elevation.
+ */
+const CODEX_RPC_APPLICATION_BLOCK_KEYS = new Set([
+  'routing', 'skill', 'identity', 'sessionId', 'steward',
+  'summaryMemory', 'responseStyle', 'formatting', 'whiteboard', 'groupJoin',
+  'chatContextPolicy', 'senderNote', 'reminder', 'attentionPolicy', 'sessionHistory',
 ]);
+
+/** Test seam / single source of truth for the Codex RPC trust classification. */
+export function codexRpcBlockKind(key: string): CodexAppAdditionalContextEntry['kind'] {
+  return CODEX_RPC_APPLICATION_BLOCK_KEYS.has(key) ? 'application' : 'untrusted';
+}
+
+function isSelfMentionForRpc(
+  mention: LarkMention,
+  selfMention?: { name?: string | null; openId?: string | null },
+): boolean {
+  if (!selfMention) return false;
+  if (selfMention.openId && mention.openId) return mention.openId === selfMention.openId;
+  return !!selfMention.name && mention.name === selfMention.name;
+}
 
 /** Codex RPC has no Codex App runner declaring routing/credentials out of band.
  * Build its hidden context from the SAME block set as the legacy prompt, not the
- * Codex App-specific reduced sidecar. Zero injection still returns only its
- * steward + attachment exceptions because the block builders short-circuit. */
+ * Codex App-specific reduced sidecar. Zero injection returns only its
+ * steward + attachment/mention exceptions because the block builders short-circuit. */
 function buildCodexRpcStructuredInput<K extends string>(
   blocks: Array<{ key: K; text: string }>,
   opts: {
     text: string;
     attachments?: LarkAttachment[];
+    mentions?: LarkMention[];
+    selfMention?: { name?: string | null; openId?: string | null };
     locale?: Locale;
     cliId?: CliId;
+    zeroInjection?: boolean;
     substituteTrigger?: SubstituteTrigger;
     applicationContextBlock?: string;
     messageContextBlock?: string;
@@ -1446,7 +1479,7 @@ function buildCodexRpcStructuredInput<K extends string>(
   const grouped = new Map<string, { kind: CodexAppAdditionalContextEntry['kind']; texts: string[] }>();
   for (const block of blocks) {
     if (block.key === 'userMessage' || block.key === 'substitute' || !block.text) continue;
-    const kind = CODEX_RPC_UNTRUSTED_BLOCKS.has(block.key) ? 'untrusted' : 'application';
+    const kind = codexRpcBlockKind(block.key);
     const key = `botmux_${block.key}`;
     const existing = grouped.get(key);
     if (existing) {
@@ -1454,7 +1487,7 @@ function buildCodexRpcStructuredInput<K extends string>(
       if (kind === 'untrusted') existing.kind = 'untrusted';
     } else grouped.set(key, { kind, texts: [block.text] });
   }
-  // Zero-injection builders fold the attachment lines into the userMessage
+  // Zero-injection/bare builders fold attachment lines into the userMessage
   // block, which this structured sidecar skips (the wire text is the raw user
   // text). Without this entry a non-image file/video hint would be lost on the
   // structured happy path; keep the same attachment exception as Codex App.
@@ -1462,13 +1495,27 @@ function buildCodexRpcStructuredInput<K extends string>(
     const attachmentHint = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
     if (attachmentHint) grouped.set('botmux_attachments', { kind: 'untrusted', texts: [attachmentHint] });
   }
+  // Bare (transcript+solo) folds non-self mentions into userMessage and omits
+  // the separate `mentions` block. Compensate with the canonical untrusted
+  // mention entry so the structured happy path does not silently drop them.
+  // Zero injection deliberately excludes mentions (only steward + attachments
+  // are allowed through), so do not compensate there.
+  if (!opts.zeroInjection && !grouped.has('botmux_mentions') && opts.mentions?.length) {
+    const visibleMentions = opts.mentions.filter(m => !isSelfMentionForRpc(m, opts.selfMention));
+    const mentionHint = renderMentionBlock(visibleMentions);
+    if (mentionHint) grouped.set('botmux_mentions', { kind: 'untrusted', texts: [mentionHint] });
+  }
   for (const [key, group] of grouped) {
     addCodexAppContext(additionalContext, key, group.texts.join('\n\n'), group.kind);
   }
-  addCodexAppContext(additionalContext, 'botmux_substitute_policy',
-    renderSubstitutePolicy(opts.substituteTrigger), 'application');
-  addCodexAppContext(additionalContext, 'botmux_substitute_target',
-    renderSubstituteTarget(opts.substituteTrigger), 'untrusted');
+  // Zero injection admits only steward + attachment/mention exceptions; the
+  // substitute policy/target are host routing context and must not ride along.
+  if (!opts.zeroInjection) {
+    addCodexAppContext(additionalContext, 'botmux_substitute_policy',
+      renderSubstitutePolicy(opts.substituteTrigger), 'application');
+    addCodexAppContext(additionalContext, 'botmux_substitute_target',
+      renderSubstituteTarget(opts.substituteTrigger), 'untrusted');
+  }
   addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
@@ -2397,8 +2444,11 @@ export function buildNewTopicCliInput(
       {
         text: [opts?.codexAppText ?? userMessage, ...(opts?.codexAppFollowUps ?? [])].join('\n\n'),
         attachments,
+        mentions,
+        selfMention: opts?.selfMention,
         locale,
         cliId,
+        zeroInjection,
         substituteTrigger: opts?.substituteTrigger,
         applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
         messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
@@ -3463,8 +3513,11 @@ function buildFollowUpCliInputUnmarked(
     ? buildCodexRpcStructuredInput(buildFollowUpBlocks(content, sessionId, opts, true), {
       text: opts.codexAppText ?? content,
       attachments: opts.attachments,
+      mentions: opts.mentions,
+      selfMention: opts.selfMention,
       locale: opts.locale,
       cliId: opts.cliId,
+      zeroInjection,
       substituteTrigger: opts.substituteTrigger,
       applicationContextBlock: zeroInjection ? undefined : opts.codexAppApplicationContext,
       messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,

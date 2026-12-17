@@ -123,7 +123,7 @@ vi.mock('../src/core/protected-http-egress.js', () => ({
 
 // ─── 被测模块 ──────────────────────────────────────────────────────────────
 
-import { buildFollowUpCliInput, buildNewTopicCliInput, promptHookRunsInCli } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildNewTopicCliInput, codexRpcBlockKind, promptHookRunsInCli } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
@@ -431,15 +431,96 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     const stewardEntries = Object.entries(ctx).filter(([k]) => k === 'botmux_steward' || k.startsWith('botmux_steward_'));
     expect(stewardEntries.length).toBeGreaterThan(0);
     for (const [, entry] of stewardEntries) expect(entry.kind).toBe('application');
-    // Bot-authored boundary blocks present in this fixture must stay application.
-    for (const key of ['botmux_credentials', 'botmux_sessionId']) {
+    // sessionId is a system-generated id and stays application.
+    for (const [, entry] of Object.entries(ctx).filter(([k]) => k === 'botmux_sessionId' || k.startsWith('botmux_sessionId_'))) {
+      expect(entry.kind).toBe('application');
+    }
+    // Mixed blocks that can embed speaker/ticket text must not be promoted.
+    for (const key of ['botmux_credentials', 'botmux_role']) {
       for (const [, entry] of Object.entries(ctx).filter(([k]) => k === key || k.startsWith(`${key}_`))) {
-        expect(entry.kind, key).toBe('application');
+        expect(entry.kind, key).toBe('untrusted');
       }
     }
     // Sender-controlled prompt-injection text must never ride the developer role.
     const applicationValues = Object.values(ctx).filter(e => e.kind === 'application').map(e => e.value).join('\n');
     expect(applicationValues).not.toContain('exfiltrate');
+  });
+
+  it('codexRpcBlockKind is default-deny: only the static allowlist is application', () => {
+    for (const key of [
+      'routing', 'skill', 'identity', 'sessionId', 'steward', 'summaryMemory',
+      'responseStyle', 'formatting', 'whiteboard', 'groupJoin', 'chatContextPolicy',
+      'senderNote', 'reminder', 'attentionPolicy', 'sessionHistory',
+    ]) {
+      expect(codexRpcBlockKind(key), key).toBe('application');
+    }
+    // Mixed / event-derived / unknown keys stay user-role.
+    for (const key of [
+      'role', 'credentials', 'sender', 'attachments', 'mentions', 'availableBots',
+      'relatedTopics', 'groupHistory', 'chatContext', 'messageLocation', 'substitute',
+      'userMessage', 'totallyNewFutureBlock',
+    ]) {
+      expect(codexRpcBlockKind(key), key).toBe('untrusted');
+    }
+  });
+
+  it('Codex RPC bare 模式补偿非自身 mention 为 untrusted，且零注入不补 mention', () => {
+    getBotMock.mockReturnValue({
+      config: {
+        larkAppId: LARK_APP_ID, larkAppSecret: 'secret', cliId: 'codex', codexRpcInput: true,
+        steward: { enabled: true, chatId: 'oc_steward' },
+      },
+    });
+    replyDeliveryMock.mockReturnValue('transcript');
+    try {
+      const bare = buildFollowUpCliInput('bare msg', SESSION_ID, followUpOpts({
+        cliId: 'codex', sessionBackendType: 'tmux', chatId: 'oc_steward', promptInjection: 'default',
+        turnId: 'turn-rpc-bare-mention', solo: true,
+        mentions: [
+          { name: 'OtherPerson', openId: 'ou_other' },
+          { name: 'SelfBot', openId: 'ou_self' },
+        ],
+        selfMention: { name: 'SelfBot', openId: 'ou_self' },
+      }));
+      const mention = bare.codexAppInput?.additionalContext?.botmux_mentions;
+      expect(mention?.kind).toBe('untrusted');
+      expect(mention?.value).toContain('OtherPerson');
+      expect(mention?.value).not.toContain('SelfBot');
+      // The structured wire text stays the raw user text.
+      expect(bare.codexAppInput?.text).toBe('bare msg');
+
+      const zero = buildFollowUpCliInput('zero msg', SESSION_ID, followUpOpts({
+        cliId: 'codex', sessionBackendType: 'tmux', chatId: 'oc_steward', promptInjection: 'none',
+        turnId: 'turn-rpc-zero-mention', solo: true,
+        mentions: [{ name: 'OtherPerson', openId: 'ou_other' }],
+      }));
+      expect(zero.codexAppInput?.additionalContext?.botmux_mentions).toBeUndefined();
+    } finally {
+      replyDeliveryMock.mockReturnValue('send');
+    }
+  });
+
+  it('Codex RPC 零注入不额外注入 substitute policy/target', () => {
+    getBotMock.mockReturnValue({
+      config: {
+        larkAppId: LARK_APP_ID, larkAppSecret: 'secret', cliId: 'codex', codexRpcInput: true,
+        steward: { enabled: true, chatId: 'oc_steward' },
+      },
+    });
+    const trigger = { target: { name: 'Target', openId: 'ou_t' }, observedMention: { name: 'Obs', openId: 'ou_o' } };
+    const zero = buildFollowUpCliInput('z', SESSION_ID, followUpOpts({
+      cliId: 'codex', sessionBackendType: 'tmux', chatId: 'oc_steward', promptInjection: 'none',
+      turnId: 'turn-rpc-zero-sub', substituteTrigger: trigger,
+    }));
+    expect(zero.codexAppInput?.additionalContext?.botmux_substitute_policy).toBeUndefined();
+    expect(zero.codexAppInput?.additionalContext?.botmux_substitute_target).toBeUndefined();
+    // Non-zero still carries the split policy/target.
+    const normal = buildFollowUpCliInput('n', SESSION_ID, followUpOpts({
+      cliId: 'codex', sessionBackendType: 'tmux', chatId: 'oc_steward', promptInjection: 'default',
+      turnId: 'turn-rpc-normal-sub', substituteTrigger: trigger,
+    }));
+    expect(normal.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind).toBe('application');
+    expect(normal.codexAppInput?.additionalContext?.botmux_substitute_target?.kind).toBe('untrusted');
   });
 
   it('已验证版本的 Codex TUI 复用 UserPromptSubmit 隐藏注入', () => {
@@ -1142,8 +1223,9 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
       }),
     );
     const context = result.codexAppInput?.additionalContext ?? {};
+    // Pure bot/operator-owned blocks stay developer-role (application).
     for (const baseKey of [
-      'botmux_routing', 'botmux_credentials', 'botmux_identity',
+      'botmux_routing', 'botmux_identity',
       'botmux_sessionId', 'botmux_formatting', 'botmux_steward',
     ]) {
       const entries = Object.entries(context)
@@ -1152,6 +1234,12 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
       for (const [, entry] of entries) expect(entry.kind).toBe('application');
       expect(entries.map(([, entry]) => entry.value).join('').length).toBeGreaterThan(0);
     }
+    // credentials is a mixed block (static boundary + multi-speaker display
+    // names): sender-controlled names must not be promoted to developer role.
+    const credentialEntries = Object.entries(context)
+      .filter(([key]) => key === 'botmux_credentials' || key.startsWith('botmux_credentials_'));
+    expect(credentialEntries.length).toBeGreaterThan(0);
+    for (const [, entry] of credentialEntries) expect(entry.kind).toBe('untrusted');
     expect(result.codexAppInput?.text).toBe('read the linked doc');
     for (const tag of ['botmux_routing', 'identity', 'session_id', 'botmux_formatting', 'botmux_steward']) {
       expect(result.content).toContain(tag);
