@@ -38,3 +38,31 @@ it.skipIf(process.platform === 'win32')('logs an executable launch failure witho
     consoleError.mockRestore();
   }
 });
+
+it.skipIf(process.platform === 'win32')('settles promptly when a detached grandchild keeps the stderr pipe open', async () => {
+  const signal = new AbortController().signal;
+  // The main command exits at once; the grandchild closes stdin/stdout but keeps
+  // stderr (the diagnostic pipe) open for 1200ms. Settlement must not wait on it.
+  const command = "echo done; (sleep 1.2 0</dev/null 1>/dev/null &)";
+  const started = Date.now();
+  const output = await runNative('/bin/sh', ['-c', command], '', signal, undefined,
+    { cwd: '/tmp', env: { ...process.env } });
+  expect(output).toBe('done\n');
+  expect(Date.now() - started).toBeLessThan(800);
+});
+
+it.skipIf(process.platform === 'win32')('still records the trusted bwrap diagnostic when a grandchild holds stderr open', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const signal = new AbortController().signal;
+  try {
+    const command = "printf '%s\\n' 'bwrap: Unknown option --disable-userns' '{\"access_token\":\"opaque-secret\"}' >&2; "
+      + "(sleep 1.2 0</dev/null 1>/dev/null &); exit 1";
+    await expect(runNative('/bin/sh', ['-c', command], '', signal, undefined,
+      { cwd: '/tmp', env: { ...process.env } })).rejects.toThrow('isolated_cli_failed');
+    const logs = consoleError.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(logs).toContain('bwrap: Unknown option --disable-userns');
+    expect(logs).not.toContain('opaque-secret');
+  } finally {
+    consoleError.mockRestore();
+  }
+});

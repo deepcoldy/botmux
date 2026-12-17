@@ -5,10 +5,9 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
-import { linuxIsolationLaunch } from '../src/core/linux-isolation.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
-const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), managedSettings: [] as string[] }));
+const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), setuid: false, managedSettings: [] as string[] }));
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   return { ...original, spawn: deps.spawn,
@@ -21,6 +20,10 @@ vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
 }));
 vi.mock('../src/core/system-bwrap.js', () => ({
   systemBwrapPath: () => '/test/bwrap', bwrapSupportsDisableUserns: deps.supports,
+  bwrapUsernsSeal: () => ({
+    setuid: deps.setuid,
+    seal: deps.setuid ? 'seccomp' : (deps.supports() ? 'native' : 'seccomp'),
+  }),
 }));
 vi.mock('../src/utils/executable.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/utils/executable.js')>(), locateExecutable: deps.locate,
@@ -41,34 +44,41 @@ function childReturning(value: string) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
+  const seccomp = new PassThrough();
   const auth = new PassThrough();
-  const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, stdio: [stdin, stdout, stderr, null, null, auth], kill: vi.fn() });
+  const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, stdio: [stdin, stdout, stderr, seccomp, null, auth], kill: vi.fn() });
   const chunks: string[] = [];
   const credentials: string[] = [];
+  const filterChunks: Buffer[] = [];
   stdin.on('data', chunk => chunks.push(chunk.toString()));
   auth.on('data', chunk => credentials.push(chunk.toString()));
+  seccomp.on('data', chunk => filterChunks.push(Buffer.from(chunk)));
   stdin.on('finish', () => {
     stdout.end(value);
     queueMicrotask(() => child.emit('close', 0));
   });
-  return { child, chunks, credentials };
+  return { child, chunks, credentials, filter: () => Buffer.concat(filterChunks) };
 }
 
-function expectBwrapLaunch(call: unknown[], disableUserns: boolean) {
+/** Assert the direct bwrap launch contract: no intermediate shell, filter on fd 3,
+ * and the `--disable-userns`/`--unshare-user` pairing bwrap requires. */
+function expectBwrapLaunch(call: unknown[], native: boolean, unshareUser?: boolean) {
   const [program, argv] = call as [string, string[]];
-  const expected = linuxIsolationLaunch('/test/bwrap', [], { blockUserns: !disableUserns });
-  expect([program, ...argv].slice(0, expected.args.length + 1)).toEqual([expected.bin, ...expected.args]);
-  const bwrap = argv.indexOf('/test/bwrap');
-  const separator = argv.indexOf('--', bwrap);
-  expect(bwrap).toBeGreaterThanOrEqual(0);
-  expect(separator).toBeGreaterThan(bwrap);
-  const options = argv.slice(bwrap + 1, separator);
-  expect(options).toEqual(expect.arrayContaining(['--seccomp', '3']));
-  // bwrap rejects "--disable-userns" unless the sandbox already unshared the
-  // user namespace ("--disable-userns requires --unshare-user").
-  expect(options).toContain('--unshare-user');
-  if (disableUserns) expect(options).toContain('--disable-userns');
-  else expect(options).not.toContain('--disable-userns');
+  expect(program).toBe('/test/bwrap');
+  expect(argv.slice(0, 2)).toEqual(['--seccomp', '3']);
+  const separator = argv.indexOf('--', 2);
+  expect(separator).toBeGreaterThan(2);
+  const options = argv.slice(2, separator);
+  if (native) {
+    expect(options).toContain('--unshare-user');
+    expect(options).toContain('--disable-userns');
+  } else {
+    expect(options).not.toContain('--disable-userns');
+    // The hand-built isolated analyzer args keep master's shape in the seccomp
+    // fallback; the compileToBwrap review path keeps --unshare-user there.
+    if (unshareUser === false) expect(options).not.toContain('--unshare-user');
+    if (unshareUser === true) expect(options).toContain('--unshare-user');
+  }
   return argv;
 }
 
@@ -101,6 +111,7 @@ beforeEach(() => {
   deps.locate.mockReset().mockReturnValue(binary);
   deps.spawn.mockReset();
   deps.supports.mockReset().mockReturnValue(true);
+  deps.setuid = false;
 });
 
 afterEach(() => {
@@ -126,8 +137,8 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.locate).toHaveBeenCalledWith('claude', { PATH: process.env.PATH });
     expect(deps.spawn).toHaveBeenCalledTimes(2);
     const [program, argv, options] = deps.spawn.mock.calls[1]!;
-    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns);
-    expect(program).toBe('/bin/sh');
+    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns, true);
+    expect(program).toBe('/test/bwrap');
     expect(argv).toEqual(expect.arrayContaining(['--ro-bind', binary, '--chdir', '/work', '--model=fixture-model']));
     expect(options.env.CLAUDE_CONFIG_DIR).toBe(profile);
     expect(options.env).not.toHaveProperty('BOTMUX_LARK_APP_ID');
@@ -191,9 +202,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
     const bot = fixture(cli, { cliPathOverride: binary });
     await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
-    expect(deps.spawn.mock.calls[0]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[0]![0]).toBe('/test/bwrap');
     expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining([binary, '--help']));
-    expect(deps.spawn.mock.calls[1]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[1]![0]).toBe('/test/bwrap');
     expect(deps.spawn.mock.calls[1]![1]).toEqual(expect.arrayContaining([...flags, '--model=fixture-model']));
     for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, true);
     expect(probe.chunks).toEqual([]);
@@ -216,7 +227,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     await expect(analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
-    expect(deps.spawn.mock.calls[0]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[0]![0]).toBe('/test/bwrap');
     expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining(['app-server', 'generate-json-schema']));
     expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
     expect(probe.chunks).toEqual([]);
@@ -530,7 +541,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
       .mockReturnValueOnce(run.child);
     await expect(analyzerFor({ kind: 'isolated-cli' }, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
       .resolves.toBe(answer);
-    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns);
+    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns, false);
     expect(deps.spawn.mock.calls[1]![1]).toEqual(expect.arrayContaining(['--file', '5']));
     expect(run.credentials.join('')).toContain('fixture-key');
     expect(deps.spawn.mock.calls[1]![1]).not.toContain('--model=fixture-model');

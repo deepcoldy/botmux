@@ -382,7 +382,7 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
     system, input, signal, checkCurrent } = options;
   const catalogLaunch = await launchArgs();
   const catalog = JSON.parse(await runNative(catalogLaunch.bin, [...catalogLaunch.args, 'debug', 'models'], '', signal,
-    undefined, { cwd: work, env: childEnv }));
+    undefined, { cwd: work, env: childEnv, seccompFilter: catalogLaunch.seccompFilter }));
   // Model metadata can advertise tools independently of the feature flags.
   // Keep the model IDs and transport metadata from this Bot's catalog.
   for (const model of catalog.models) {
@@ -394,7 +394,8 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
   signal.throwIfAborted();
   checkCurrent();
   const appServerLaunch = await launchArgs(catalogHostPath);
-  const client = new CodexAppServerProbe(appServerLaunch.bin, work, childEnv, signal, true, undefined, appServerLaunch.args);
+  const client = new CodexAppServerProbe(appServerLaunch.bin, work, childEnv, signal, true, undefined,
+    appServerLaunch.args, appServerLaunch.seccompFilter);
   try {
     await client.initialize(ANALYZER_TIMEOUT_MS);
     const { requirements } = await client.request('configRequirements/read', {});
@@ -659,7 +660,7 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
             const argv = driver.args(system, launch.model);
             const helpLaunch = await launchFor('probe', profile.files, ['--help'], probeWork);
             const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal,
-              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000 });
+              undefined, { cwd: work, env: childEnv, maxOutputBytes: 300_000, seccompFilter: helpLaunch.seccompFilter });
             const requiredFlags = launch.model ? [...driver.requiredFlags, '--model'] : driver.requiredFlags;
             if (requiredFlags.some(flag => !hasHelpFlag(help, flag))) {
               throw new Error('isolated_cli_no_tool_mode_unverified');
@@ -681,6 +682,7 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
             const file = driver.promptFile ? { inputFile: system + '\n\n' + input } : undefined;
             return await runNative(runLaunch.bin, runLaunch.args, file ? '' : input, signal, file, {
               cwd: work, env: childEnv, maxOutputBytes: 300_000, answer: driver.answer,
+              seccompFilter: runLaunch.seccompFilter,
             });
           } finally { await rm(scratch, { recursive: true, force: true }); }
         },
@@ -894,7 +896,7 @@ const traex: ReviewCliDriver = {
             const protocolLaunch = await launchFor('protocol', new Map(),
               ['app-server', 'generate-json-schema', '--out', '/work/protocol']);
             await runNative(protocolLaunch.bin, protocolLaunch.args, '', signal,
-            undefined, { cwd: work, env: childEnv });
+            undefined, { cwd: work, env: childEnv, seccompFilter: protocolLaunch.seccompFilter });
             for (const [request, fields] of [
               ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
               ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],

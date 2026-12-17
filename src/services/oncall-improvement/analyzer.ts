@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
-import { linuxIsolationLaunch } from '../../core/linux-isolation.js';
-import { bwrapSupportsDisableUserns, systemBwrapPath } from '../../core/system-bwrap.js';
+import { linuxIsolationSeccompLaunch } from '../../core/linux-isolation.js';
+import { bwrapUsernsSeal, systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
@@ -790,7 +790,9 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
       const sandbox = systemBwrapPath();
       const candidate = locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
       if (!sandbox) throw new Error('isolated_cli_unavailable');
-      const disableUserns = bwrapSupportsDisableUserns(sandbox);
+      // One capability/setuid decision for both the help probe and the real run.
+      const userns = bwrapUsernsSeal(sandbox);
+      const nativeUserns = userns.seal === 'native';
       const binary = resolveAnalyzerBinary(candidate);
       if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
       await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -802,7 +804,10 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
         const source = (appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
           : appProfile ?? join(homedir(), codex ? '.codex' : '.claude'));
         if (!isAbsolute(source)) throw new Error('invalid_cli_profile');
-        const args = ['--die-with-parent', '--new-session', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+        // `--unshare-user` is only emitted together with `--disable-userns`
+        // (bwrap requires the pair); the seccomp fallback seals nested userns
+        // without it, which also keeps setuid-root bwrap working.
+        const args = ['--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/scratch', '--dir', '/etc'];
         for (const dir of ['/lib', '/lib64', '/usr/lib', '/usr/lib64', '/etc/ssl', '/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf']) {
           args.push('--ro-bind-try', dir, dir);
@@ -812,11 +817,12 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
           '--ro-bind', join(scratch, 'work'), '/work', '--chdir', '/work',
           '--setenv', 'HOME', '/isolated-home', '--setenv', profileEnv, profile,
           '--setenv', 'TMPDIR', '/scratch', '--setenv', 'PATH', '/no-executables', '--setenv', 'LANG', 'C.UTF-8');
-        if (disableUserns) args.push('--disable-userns');
-        const launch = (argv: readonly string[]) => linuxIsolationLaunch(sandbox,
-          [...args, '--', '/analyzer', ...argv], { blockUserns: !disableUserns });
+        if (nativeUserns) args.push('--unshare-user', '--disable-userns');
+        const launch = (argv: readonly string[]) => linuxIsolationSeccompLaunch(sandbox,
+          [...args, '--', '/analyzer', ...argv], { blockUserns: !nativeUserns });
         const helpLaunch = launch([...(codex ? ['exec'] : []), '--help']);
-        const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal);
+        const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal, undefined,
+          { seccompFilter: helpLaunch.seccompFilter, detached: false, maxOutputBytes: 300_000 });
         const required = codex ? ['--no-tools', '--ignore-user-config', '--ignore-rules']
           : ['--tools', '--strict-mcp-config', '--setting-sources', '--no-session-persistence', '--disable-slash-commands', '--system-prompt'];
         if (required.some(flag => !help.includes(flag))) throw new Error('isolated_cli_no_tool_mode_unverified');
@@ -868,7 +874,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
             '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', '--system-prompt', system,
             '--no-session-persistence', '--permission-mode', 'dontAsk', '--disable-slash-commands', '--output-format', 'json'];
         const outputLaunch = launch(argv);
-        const output = await runNative(outputLaunch.bin, outputLaunch.args, input, signal, credentials);
+        const output = await runNative(outputLaunch.bin, outputLaunch.args, input, signal, credentials,
+          { seccompFilter: outputLaunch.seccompFilter, detached: false, maxOutputBytes: 300_000 });
         if (codex) return codexAnswer(output);
         const parsed = JSON.parse(output);
         if (parsed.is_error || parsed.type !== 'result' || parsed.subtype !== 'success' || typeof parsed.result !== 'string') {

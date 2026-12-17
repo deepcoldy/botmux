@@ -15,7 +15,8 @@ function command(template: string[], job: SkillPublication, workspace: string, d
   const args = template.slice(1).map(arg => arg.replace(/\{(name|directory|baseVersion|version)\}/g,
     (_, key: 'name' | 'directory' | 'baseVersion' | 'version') => values[key]));
   return runNative(template[0]!, args, '', AbortSignal.timeout(60_000), undefined,
-    { cwd: workspace, env: process.env, maxOutputBytes: 16 * 1024 });
+    { cwd: workspace, env: process.env, maxOutputBytes: 16 * 1024,
+      diagnosticLabel: '[oncall-improvement] skill publication command' });
 }
 
 function snapshotDirectory(job: SkillPublication, path: string) {
