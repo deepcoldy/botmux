@@ -940,6 +940,57 @@ describe('lintCompiledWiki (5-gate deterministic linter)', () => {
     }
   });
 
+  it('does not treat blockquote/list paragraph continuation lines as reference definitions', () => {
+    // CommonMark: a link reference definition cannot interrupt a paragraph.
+    // The markdown-it oracle must agree these continuation inputs register no
+    // references, and the linter must not manufacture a definition from them.
+    const oracle = new MarkdownIt({ html: false });
+    const oracleLabels = (markdown: string): string[] => {
+      const env: Record<string, unknown> = {};
+      oracle.parse(markdown, env);
+      return Object.keys((env.references ?? {}) as Record<string, unknown>);
+    };
+
+    const continuations = [
+      '> prose\n> [x]: ../../outside.md\n\n> [x]\n',
+      '> - prose\n>   [x]: ../../outside.md\n\n[x]\n',
+      '- prose\n  [x]: ../../outside.md\n',
+      '> prose\n> [x]: ../../outside.md\n> [x]\n',
+    ];
+    for (const markdown of continuations) {
+      expect(oracleLabels(markdown)).toEqual([]);
+      expect(extractReferenceDefinitionLinks(markdown)).toEqual([]);
+      expect(extractResolvedMarkdownLinks(markdown)).toEqual([]);
+    }
+
+    // A blank line separates a genuine new container block; that real definition
+    // must still be discovered at its exact line.
+    const realAfterBlank = '> prose\n\n> [x]: ../../outside.md\n\n> [x]\n';
+    expect(oracleLabels(realAfterBlank).map(label => label.toLowerCase())).toContain('x');
+    expect(extractReferenceDefinitionLinks(realAfterBlank)).toEqual([
+      { rawTarget: '../../outside.md', line: 3, isImage: false },
+    ]);
+
+    // End-to-end Gate 3: quoted continuation prose passes, while the real
+    // escaping definition after a blank line is reported.
+    const root = join(createTempDir(), 'wiki-container-continuation');
+    initCompiledWiki(root, { template: 'personal' });
+    const focusPath = join(root, 'topics', 'current-focus.md');
+    const base = `${readFileSync(focusPath, 'utf8')}\n\n`;
+    const firstBodyLine = base.split('\n').length;
+
+    writeFileSync(focusPath, `${base}${continuations[0]}`, 'utf8');
+    const okReport = lintCompiledWiki(root);
+    expect(okReport.ok, okReport.errors.join(' | ')).toBe(true);
+
+    writeFileSync(focusPath, `${base}${realAfterBlank}`, 'utf8');
+    const badReport = lintCompiledWiki(root);
+    expect(badReport.ok).toBe(false);
+    expect(badReport.errors).toContain(
+      `Gate 3: topics/current-focus.md:${firstBodyLine + 2}: relative link escapes wiki root "../../outside.md"`,
+    );
+  });
+
   it('Gate 3: ignores reference definitions inside fenced code blocks while preserving exact line numbers and multi-line definitions', () => {
     const sample = [
       '# Doc',

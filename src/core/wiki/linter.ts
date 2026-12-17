@@ -576,14 +576,30 @@ function prepareMarkdownLinkScan(markdown: string): {
   const byLabel = new Map<string, ReferenceLinkDefinition>();
   const definitionLineIndices = new Set<number>();
 
+  // Flat token stream with block open/close markers; track whether the current
+  // token sits inside a blockquote or list item. Container paragraphs are only
+  // trusted via the strict `wiki_reference` signal below: a `[label]: target`
+  // line that continues an existing container paragraph is prose under
+  // CommonMark (a reference definition cannot interrupt a paragraph), and the
+  // lenient legacy paragraph scan must not manufacture a definition there.
+  // At top level the same lenient scan is retained for historical fixtures.
+  let containerDepth = 0;
+
   for (let idx = 0; idx < tokens.length; idx += 1) {
     const token = tokens[idx]!;
+    if (token.type === 'blockquote_open' || token.type === 'list_item_open') {
+      containerDepth += 1;
+    } else if (token.type === 'blockquote_close' || token.type === 'list_item_close') {
+      containerDepth -= 1;
+    }
     if (!token.map) continue;
     const [start, end] = token.map;
     if (token.type === 'fence' || token.type === 'code_block') {
       for (let line = start; line < end; line += 1) lines[line] = '';
     } else if (token.type === 'wiki_reference'
-      || (token.type === 'inline' && tokens[idx - 1]?.type === 'paragraph_open')) {
+      || (token.type === 'inline'
+        && containerDepth === 0
+        && tokens[idx - 1]?.type === 'paragraph_open')) {
       // Paragraph content has quote/list prefixes removed. Parse each paragraph
       // separately so a destination/title cannot leak into a sibling list item.
       // A tab right after a blockquote marker is accounted for via tShift by
