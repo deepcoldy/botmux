@@ -18,6 +18,7 @@ import {
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
+import { acceptDashboardSettingsRead, acceptDashboardSettingsSnapshot, beginDashboardSettingsRead } from './settings-snapshot.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
@@ -173,6 +174,7 @@ interface DashboardSettings {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   repoPickerMode: 'all' | 'repos';
@@ -374,6 +376,7 @@ export function parseSettings(s: any): DashboardSettings {
       enabled: s?.vcMeetingAgent?.enabled !== false,
       larkCliVersion: s?.vcMeetingAgent?.larkCliVersion === undefined ? undefined : (s.vcMeetingAgent.larkCliVersion ?? null),
       larkCliMeetsRequirement: s?.vcMeetingAgent?.larkCliMeetsRequirement === true,
+      larkCliProbePending: s?.vcMeetingAgent?.larkCliProbePending === true,
       larkCliMinVersion: typeof s?.vcMeetingAgent?.larkCliMinVersion === 'string' ? s.vcMeetingAgent.larkCliMinVersion : undefined,
     },
     repoPickerMode: s?.repoPickerMode === 'repos' ? 'repos' : 'all',
@@ -463,6 +466,10 @@ export function SettingsPage() {
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
+  const larkProbeStartedAtRef = useRef<number | undefined>(undefined);
+  const larkProbeWasPendingRef = useRef(false);
+  const larkProbeTrailingDueRef = useRef(false);
+  const [settingsPollRetry, setSettingsPollRetry] = useState(0);
 
   const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
   const upStatus = versionSnapshot.status as UpdateStatus | null;
@@ -597,29 +604,56 @@ export function SettingsPage() {
     void runRedirectRepair();
   }, [runRedirectRepair]);
 
-  const loadSettings = useCallback(async () => {
+  const loadSettings = useCallback(async (background = false, trailing = false) => {
     const revision = store.sessionTitleModeRevision;
-    try {
-      const r = await fetch('/api/settings');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        setSettings(null);
-        setLoadError(body?.error ?? `HTTP ${r.status}`);
+    const scheduleBackgroundRetry = () => {
+      if (trailing) larkProbeTrailingDueRef.current = true;
+      setSettingsPollRetry(value => value + 1);
+    };
+    // If a PUT or another read supersedes this one, retry once with a fresh
+    // generation rather than committing the older document to the page.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = beginDashboardSettingsRead();
+      try {
+        const r = await fetch('/api/settings');
+        const body = await r.json().catch(() => ({}));
+        if (!mountedRef.current) return;
+        if (!r.ok) {
+          if (background) {
+            scheduleBackgroundRetry();
+          } else {
+            setSettings(null);
+            setLoadError(body?.error ?? `HTTP ${r.status}`);
+            setSettingsLoaded(true);
+          }
+          return;
+        }
+        if (!acceptDashboardSettingsRead(body.settings, generation)) continue;
+        setSettings(parseSettings(body.settings));
+        setPlatforms(parseSettingsPlatforms(body.platforms));
+        store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
+        setCanWrite(body.authed === true);
+        setBound(body.bound === true);
+        setLoadError(null);
         setSettingsLoaded(true);
         return;
+      } catch (e) {
+        if (!mountedRef.current) return;
+        if (background) {
+          // A network rejection must restore the trailing flag too, otherwise a
+          // failed final read stops the trailing lifecycle unlike an HTTP error.
+          scheduleBackgroundRetry();
+        } else {
+          setSettings(null);
+          setLoadError(e instanceof Error ? e.message : String(e));
+          setSettingsLoaded(true);
+        }
+        return;
       }
-      setSettings(parseSettings(body.settings));
-      setPlatforms(parseSettingsPlatforms(body.platforms));
-      store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
-      setCanWrite(body.authed === true);
-      setBound(body.bound === true);
-      setLoadError(null);
-      setSettingsLoaded(true);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setSettings(null);
-      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+    if (background) scheduleBackgroundRetry();
+    else {
+      setLoadError('settings_read_superseded');
       setSettingsLoaded(true);
     }
   }, []);
@@ -634,6 +668,32 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
   }, [clearTimers, loadSettings]);
+
+  // A cold settings response deliberately does not wait for lark-cli. Keep
+  // following pending state through the full delay + chained-probe budget, then
+  // back off without stopping. A final read after pending=false closes the race
+  // between the last snapshot and a just-completing background probe.
+  useEffect(() => {
+    if (settings?.vcMeetingAgent.larkCliProbePending === true) {
+      larkProbeWasPendingRef.current = true;
+      larkProbeTrailingDueRef.current = false;
+      larkProbeStartedAtRef.current ??= Date.now();
+      const elapsed = Date.now() - larkProbeStartedAtRef.current;
+      const timer = window.setTimeout(() => { void loadSettings(true); }, elapsed >= 11_000 ? 1_000 : 250);
+      return () => window.clearTimeout(timer);
+    }
+    larkProbeStartedAtRef.current = undefined;
+    if (larkProbeWasPendingRef.current) {
+      larkProbeWasPendingRef.current = false;
+      larkProbeTrailingDueRef.current = true;
+    }
+    if (!larkProbeTrailingDueRef.current) return;
+    const timer = window.setTimeout(() => {
+      larkProbeTrailingDueRef.current = false;
+      void loadSettings(true, true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [settings, settingsPollRetry, loadSettings]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -700,6 +760,7 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      acceptDashboardSettingsSnapshot(body.settings);
       if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
@@ -721,25 +782,36 @@ export function SettingsPage() {
       // response (some settings writes run best-effort local hooks). Re-read
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
+      let confirmationSuperseded = false;
       try {
         const currentRevision = store.sessionTitleModeRevision;
+        const confirmedGeneration = beginDashboardSettingsRead();
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
-          const confirmed = parseSettings(confirmedBody.settings);
-          setPlatforms(parseSettingsPlatforms(confirmedBody.platforms));
-          store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
-          setSettings(confirmed);
-          ui.publicReadOnly = confirmed.publicReadOnly;
-          store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
-          if (key === 'taskRouting') {
-            dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+          if (acceptDashboardSettingsRead(confirmedBody.settings, confirmedGeneration)) {
+            const confirmed = parseSettings(confirmedBody.settings);
+            setPlatforms(parseSettingsPlatforms(confirmedBody.platforms));
+            store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
+            setSettings(confirmed);
+            ui.publicReadOnly = confirmed.publicReadOnly;
+            store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
+            if (key === 'taskRouting') {
+              dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+            }
+            reconciled = true;
+          } else {
+            confirmationSuperseded = true;
           }
-          reconciled = true;
         }
       } catch { /* still offline: fall back to the pre-save snapshot */ }
       if (!mountedRef.current) return;
-      if (!reconciled) setSettings(before);
+      if (!reconciled) {
+        // A newer read/write already owns the page. Never roll it back to the
+        // pre-PUT snapshot; converge through one fresh read instead.
+        if (confirmationSuperseded) void loadSettings(true);
+        else setSettings(before);
+      }
       const code = e instanceof Error ? e.message : String(e);
       // Known error codes have a sentence; anything else is shown as is.
       const known = tr(`settings.saveError.${code}`);
@@ -1917,17 +1989,24 @@ function LarkCliStatus(props: { settings: DashboardSettings['vcMeetingAgent'] })
   const tr = useT();
   const version = props.settings.larkCliVersion;
   const ready = typeof version === 'string' && props.settings.larkCliMeetsRequirement === true;
-  const text = ready
+  const pending = props.settings.larkCliProbePending === true;
+  const text = pending
+    ? tr('settings.larkCliChecking')
+    : ready
     ? tr('settings.larkCliReady', { version })
     : typeof version === 'string'
       ? tr('settings.larkCliOutdated', { version, minimum: props.settings.larkCliMinVersion ?? '-' })
       : tr('settings.larkCliMissing');
 
   return (
-    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}>
+    <div
+      className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}
+      role="status"
+      data-lark-cli-state={pending ? 'pending' : ready ? 'ready' : typeof version === 'string' ? 'outdated' : 'missing'}
+    >
       <span aria-hidden="true" />
       <strong>{text}</strong>
-      {ready ? null : <code>npm i -g @larksuite/cli@latest</code>}
+      {ready || pending ? null : <code>npm i -g @larksuite/cli@latest</code>}
     </div>
   );
 }
