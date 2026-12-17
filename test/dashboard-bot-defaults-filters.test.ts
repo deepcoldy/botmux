@@ -5,6 +5,7 @@ import {
   botDefaultsSectionDomId, botEffectiveSummary, botModifiedSectionIds, type BotDefaultsRow,
 } from '../src/dashboard/web/bot-defaults.js';
 import { BdTabGrid, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../src/core/session-owner-reminder-config.js';
 import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
@@ -339,7 +340,7 @@ describe('BotDefaultsPage summary and filters', () => {
     await click({ 'data-action': 'bot-defaults-modified-only' });
     expect(tile('working-dir').props.hidden).toBe(false);
     await act(async () => {
-      renderer.root.find(node => node.props.role === 'button' && node.props['data-appid'] === maple.larkAppId).props.onClick();
+      renderer.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!.props.onChange(`lark:${maple.larkAppId}`);
     });
     expect(tile('working-dir').props.hidden).toBe(true);
     expect(renderer.root.findByProps({ 'data-action': 'bot-defaults-modified-only' }).props['aria-pressed']).toBe(true);

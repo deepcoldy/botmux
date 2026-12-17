@@ -52,6 +52,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     openTerminalInFeishu: false,
     enableLocalCliOpen: false,
     localCliOpenMode: 'attach',
+    sessionTitleMode: 'task',
     chatBotDiscovery: true,
     cardBrandLabel: true,
     herdrTraexPlugin: { enabled: false, source: '', ref: '', recommendedSource: '', recommendedRef: '' },
@@ -77,6 +78,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     executionConcurrency: null,
     promptCache: null,
     providerRecovery: null,
+    compiledWiki: null,
     multiTopic: { enabled: true },
     taskRouting: { enabled: false },
     maintenance: {},
@@ -287,6 +289,19 @@ describe('applySettingsWrite happy paths', () => {
     const r = await applySettingsWrite({ enableLocalCliOpen: true }, deps);
     expect(r.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ enableLocalCliOpen: true });
+  });
+
+  it('updates only the dashboard title mode and rejects unknown modes before writing', async () => {
+    const deps = makeDeps();
+    for (const sessionTitleMode of ['original', 'summary', 'task']) {
+      expect((await applySettingsWrite({ sessionTitleMode }, deps)).ok).toBe(true);
+      expect(deps.mergeDashboardConfig).toHaveBeenLastCalledWith({ sessionTitleMode });
+    }
+    expect(await applySettingsWrite({ sessionTitleMode: 'generate', publicReadOnly: true }, deps))
+      .toEqual({ ok: false, error: 'invalid_sessionTitleMode' });
+    expect(await applySettingsWrite({ sessionTitleMode: 'summary', repoPickerMode: 'invalid' }, deps))
+      .toEqual({ ok: false, error: 'invalid_repoPickerMode' });
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledTimes(3);
   });
 
   it('writes localCliOpenMode enum', async () => {

@@ -56,19 +56,33 @@ function readIfPresent(path: string): string | undefined {
   }
 }
 
-function findDefaultModels(entries: unknown, parentEnabled = true): Array<{ entry: Record<string, unknown>; enabled: boolean }> {
+function findEntries(entries: unknown, id: string, parentEnabled = true): Array<{ entry: Record<string, unknown>; enabled: boolean }> {
   if (!Array.isArray(entries) || entries.some(entry => !isRecord(entry))) {
     throw new Error('dsh --dump-config: expected a literal YAML entry list');
   }
   return entries.flatMap(entry => {
     const enabled = parentEnabled && (entry.disabled == null || entry.disabled === false);
-    const matches = entry.id === 'agent-default-model' ? [{ entry, enabled }] : [];
+    const matches = entry.id === id ? [{ entry, enabled }] : [];
     // Only group configs contain plugin entries; other plugins may own arbitrary arrays.
     if (entry.group === true || entry.name === 'cordis:group' || entry.name === '@deepseek-ai/cordis-plugin-group') {
-      matches.push(...findDefaultModels(entry.config ?? [], enabled));
+      matches.push(...findEntries(entry.config ?? [], id, enabled));
     }
     return matches;
   });
+}
+
+export function parseDshModels(stdout: string, dshHome: string): string[] {
+  const entries = readConfigYaml(stdout, '--dump-config');
+  const selection = configuredDshModel(entries, dshHome);
+  const plugins = findEntries(entries, 'llm-pi-ai').filter(item => item.enabled);
+  if (plugins.length !== 1) return [];
+  const plugin = plugins[0].entry.config;
+  if (!isRecord(plugin) || !isRecord(plugin.providers)) return [];
+  const provider = plugin.providers[selection.provider];
+  if (!isRecord(provider) || !Array.isArray(provider.models)) return [];
+  const ids = provider.models.flatMap(model =>
+    isRecord(model) && typeof model.id === 'string' && model.id.trim() ? [model.id.trim()] : []);
+  return [...new Set(ids)];
 }
 
 /** Resolve the SDK model through DSH's own composition, using the launch context verbatim. */
@@ -100,7 +114,16 @@ export function resolveDshModel(options: {
   }
 
   const entries = readConfigYaml(result.stdout, '--dump-config');
-  const defaults = findDefaultModels(entries);
+  const selection = configuredDshModel(entries, options.dshHome);
+  if (options.model?.trim()) {
+    selection.model = options.model.trim();
+    selection.modelSource = '--model';
+  }
+  return selection;
+}
+
+function configuredDshModel(entries: unknown, dshHome: string): DshModelSelection {
+  const defaults = findEntries(entries, 'agent-default-model');
   if (defaults.length > 1) throw new Error('dsh --dump-config: duplicate agent-default-model entries');
 
   let selection: DshModelSelection = {
@@ -125,7 +148,7 @@ export function resolveDshModel(options: {
   // Preserve the legacy file's explicit choices while it exists. Old DSH reads
   // them at runtime; new DSH imports them during boot, after --dump-config.
   // Once DSH renames the file to .imported, only the composed profile applies.
-  const legacyText = readIfPresent(join(options.dshHome, 'settings.yaml'));
+  const legacyText = readIfPresent(join(dshHome, 'settings.yaml'));
   if (legacyText !== undefined) {
     const settings = readConfigYaml(legacyText, 'settings.yaml') ?? {};
     if (!isRecord(settings)) throw new Error('dsh settings.yaml: expected a mapping');
@@ -138,10 +161,6 @@ export function resolveDshModel(options: {
         selection[key === 'provider' ? 'providerSource' : 'modelSource'] = 'settings.yaml';
       }
     }
-  }
-  if (options.model?.trim()) {
-    selection.model = options.model.trim();
-    selection.modelSource = '--model';
   }
   return selection;
 }

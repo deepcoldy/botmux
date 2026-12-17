@@ -1530,6 +1530,35 @@ export function clearSessionIdentity(
   } catch { /* best-effort: absence is the desired state */ }
 }
 
+/** Capture the exact identity body an asynchronous publication may later retire. */
+export function readSessionIdentityBodyForInvalidation(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+): string | undefined {
+  if (model === 'proven') return recallProvenIdentityContent(sessionDataDir, sessionId, turnId ?? '', tool);
+  try { return readFileSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), 'utf8'); }
+  catch { return undefined; }
+}
+
+/** Clear only if no newer publication replaced the captured body. The read and
+ * delete are synchronous, so another async publication cannot interleave here. */
+export function clearSessionIdentityIfUnchanged(
+  sessionDataDir: string,
+  sessionId: string,
+  tool: IdentityTool,
+  turnId: string | undefined,
+  model: IdentityStorageModel,
+  expectedBody: string | undefined,
+): boolean {
+  const current = readSessionIdentityBodyForInvalidation(sessionDataDir, sessionId, tool, turnId, model);
+  if (current !== expectedBody) return false;
+  clearSessionIdentity(sessionDataDir, sessionId, tool, turnId, model);
+  return true;
+}
+
 /** Drop every identity for a session (teardown). Proven contents are memory
  *  only; single-snapshot files and any on-disk leftovers from an older layout
  *  are removed as well. */
@@ -3420,7 +3449,7 @@ export function prepareTriggerUserCliEnv(
   let identityResolver: string[] | undefined;
   let gitResolver: string[] | undefined;
   let gitWebhookResolver: string[] | undefined;
-  if (gitCommitIdentity || (model === 'proven' && process.platform === 'linux' && execution)) {
+  if (gitCommitIdentity || (model === 'proven' && execution)) {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     const sourceExecArgs = process.execArgv.map((arg, index, args) =>
       args[index - 1] === '--import' && arg === 'tsx' ? createRequire(import.meta.url).resolve('tsx') : arg);
@@ -3429,10 +3458,10 @@ export function prepareTriggerUserCliEnv(
       : resolveEntrySpawn('cli-identity-runner', resolve(moduleDir, '..'));
     const launcher = [runner.command, ...runner.args].map(p => sessionVisiblePath(p, canonicalPaths));
     if (gitCommitIdentity) gitResolver = [...launcher, '--git-actor-email'];
-    if (model === 'proven' && process.platform === 'linux' && execution) {
+    if (model === 'proven' && execution) {
       const sessionArgs = ['--session-id', sessionId, '--app-id', execution.appId, '--ipc-port', String(execution.ipcPort)];
       identityResolver = [...launcher, '--data-dir', sessionDataDir, ...sessionArgs, '--tool'];
-      if (webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
+      if (process.platform === 'linux' && webhookGitHost && execution.ipcPort && (options?.loopbackShared !== false || options.attestedLoopback)) {
         gitWebhookResolver = [...launcher, ...sessionArgs, '--git-webhook-turn'];
       }
     }

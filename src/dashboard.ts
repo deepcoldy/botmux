@@ -4,6 +4,7 @@ import { WecomDashboard } from './dashboard/wecom/index.js';
 import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
 import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
+import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
@@ -275,6 +276,7 @@ import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catal
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
 import { hostLocalTimeZone, scheduleTimeZone } from './utils/timezone.js';
 import {
   buildDashboardUrls,
@@ -296,7 +298,9 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { sessionWriteOriginAllowed } from './dashboard/session-write-origin.js';
-import { handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
+import { defaultAgentProfilesPath, readAgentProfiles } from './dashboard/agent-profiles-store.js';
+import type { AgentProfilesDoc } from './dashboard/agent-profiles-model.js';
+import { resolveSessionPromptScope, handleSessionPromptInjectionBulkRoute } from './dashboard/session-prompt-injection.js';
 import { parseCloseResidual, type ParsedCloseResidual } from './core/close-residual.js';
 import { dashboardSecretPath } from './core/dashboard-secret.js';
 import type { WorkspaceMetadata } from './core/workspace-metadata.js';
@@ -428,6 +432,7 @@ import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
 import {
   findQuotaFallbackCycles,
+  isQuotaFallbackTargetEligible,
   normalizeQuotaFallbackBotConfig,
   type QuotaFallbackBotConfig,
 } from './services/quota-fallback.js';
@@ -540,7 +545,7 @@ import {
   startDurablePeerEndpointHeartbeat,
 } from './services/durable-peer-endpoint.js';
 import { createPeerTriggerForwardHandler } from './services/durable-peer-forward.js';
-import { createTriggerPeerRouter } from './dashboard/trigger-peer-routing.js';
+import { createTriggerPeerRouter, type TriggerPeerRouterDeps } from './dashboard/trigger-peer-routing.js';
 import {
   createDurableDashboardSessionSync,
   type DurableDashboardSessionSync,
@@ -570,6 +575,8 @@ import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/servi
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
 import { createPluginServiceProxyHandler } from './dashboard/plugin-service-proxy.js';
+import { listPluginDashboardSummaries } from './core/plugins/dashboard-summary.js';
+import { handlePluginDashboardSummaryApi } from './dashboard/plugin-dashboard-summary-api.js';
 import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
@@ -1297,6 +1304,8 @@ const terminalRouteRegistry = dashboardCoordinationRuntime?.mode === 'primary'
       ownerId: `terminal-route-dashboard:${terminalRouteInstanceId}:${process.pid}`,
     })
   : undefined;
+const dispatchLocalTrigger: TriggerPeerRouterDeps['dispatchLocal'] = (request, logContext, webhookUser, connectorAgent, webhookWorkingDir) =>
+  dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent, webhookWorkingDir);
 const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
   && peerForwardConfig.enabled
   && peerForwardConfig.secret
@@ -1311,8 +1320,7 @@ const triggerPeerRouter = dashboardCoordinationRuntime?.mode === 'primary'
       isShuttingDown: () => dashboardShuttingDown,
       hasLocalBot: larkAppId => registry.getByAppId(larkAppId) !== undefined,
       hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
-      dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
-        dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+      dispatchLocal: dispatchLocalTrigger,
       onWarn: message => logger.warn(`[peer-forward] ${message}`),
     })
   : undefined;
@@ -1323,8 +1331,7 @@ const peerTriggerForwardHandler = createPeerTriggerForwardHandler({
   isShuttingDown: () => dashboardShuttingDown,
   isDraining: () => triggerPeerRouter ? triggerPeerRouter.isLocalDraining() : false,
   hasLocalLiveSession: sessionId => aggregator.hasLiveTerminalWorker(sessionId),
-  dispatchLocal: (request, logContext, webhookUser, connectorAgent) =>
-    dispatchTriggerRequest(request, { proxyToDaemon }, logContext, webhookUser, connectorAgent),
+  dispatchLocal: dispatchLocalTrigger,
   queryLocalTriggerResult: async ({ sessionId, botId, triggerId }) => {
     const owner = aggregator.ownerOf(sessionId) ?? botId;
     if (!owner) {
@@ -1751,6 +1758,7 @@ interface ResolvedDashboardSettings {
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default ON. */
   chatBotDiscovery: boolean;
   /** Machine-wide opt-in TraeX herdr plugin bootstrap. Default OFF.
@@ -1860,6 +1868,8 @@ interface ResolvedDashboardSettings {
   promptCache: import('./services/prompt-cache-policy.js').PromptCacheConfig | null;
   /** Machine-wide automatic continuation after provider failures; null = not configured (off). */
   providerRecovery: import('./services/provider-recovery-policy.js').ProviderRecoveryConfig | null;
+  /** Machine-wide Compiled Wiki L1 index defaults; null = not configured (off). */
+  compiledWiki: import('./core/wiki/index.js').CompiledWikiConfig | null;
   /** 定时自动清理空闲会话。默认关闭。olderThanHours/intervalMinutes 反映当前
    *  生效值（含默认回退）。 */
   sessionCleanup: {
@@ -1885,10 +1895,12 @@ interface ResolvedDashboardSettings {
   /** 远程访问: emit central-platform URLs (terminals / cards / webhooks) instead
    *  of local host:port. Off by default; only meaningful when bound. */
   remoteAccess: boolean;
-  /** OAuth 授权回跳基址（`<base>/oauth/callback`），null = 未配置 ⇒ 退回
-   *  `http://127.0.0.1:9768/callback` 的手工粘贴流程。见 global-config 的
-   *  `oauthRedirectBase`。 */
+  /** 持久化的 OAuth 授权回跳基址（`<base>/oauth/callback`）。null 表示手填值为空；
+   *  是否自动派生由 source/effective 字段表达，不能用本字段覆盖。 */
   oauthRedirectBase: string | null;
+  /** 实际生效的 http(s) 回跳基址；null = 本机回环的手工粘贴流程。 */
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   /** Outbound HTTP(S) proxy for botmux's own downloads (binary self-update
    *  from GitHub Releases), null = unset ⇒ falls back to HTTPS_PROXY /
    *  HTTP_PROXY. See global-config `httpProxy`. */
@@ -2372,6 +2384,7 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
           appId: targetAppId,
           brand,
           maxWaitMs: 5_000,
+          preserveExternalEventMode: true,
           ...approvalAutomationOptionsForBot(bot),
           onStatus: (msg) => logger.info(`[vc-agent] scope auto-import: ${msg}`),
         });
@@ -2440,6 +2453,12 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
             ok: false,
             error: `vcMeetingBot_preflight_scope_auto_import_failed: ${reason}: ${hint}`,
             feishuLoginQr: qrDataUrl ?? undefined,
+          };
+        }
+        if (reason === 'external_http_delivery') {
+          return {
+            ok: false,
+            error: `vcMeetingBot_preflight_external_http_delivery: ${result.message}`,
           };
         }
         // 非登录类失败(网络、api_error 等)是 best-effort，不因此判死；但权限与事件
@@ -2512,6 +2531,10 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
+  const remoteAccess = global.remoteAccess === true;
+  // Use the same config snapshot for both switches: an environment override in
+  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const codexNotifierBots = codexNotifierBotOptions();
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
@@ -2536,6 +2559,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
     enableLocalCliOpen: dashboard.enableLocalCliOpen === true,
     localCliOpenMode: dashboard.localCliOpenMode ?? 'attach',
+    sessionTitleMode: dashboard.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: dashboard.chatBotDiscovery !== false, // default ON
     herdrTraexPlugin: {
       enabled: dashboard.herdrTraexPlugin?.enabled === true,
@@ -2620,6 +2644,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     executionConcurrency: global.executionConcurrency ?? null,
     promptCache: global.promptCache ?? null,
     providerRecovery: global.providerRecovery ?? null,
+    compiledWiki: global.compiledWiki ?? null,
     multiTopic: {
       enabled: global.multiTopic?.enabled === true, // default OFF
       taskTreeCard: global.multiTopic?.taskTreeCard === true, // default OFF
@@ -2629,8 +2654,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       enabled: global.taskRouting?.enabled === true, // default OFF
       botOptions: taskRoutingMatcherBotOptions(),
     },
-    remoteAccess: global.remoteAccess === true,
+    remoteAccess,
     oauthRedirectBase: global.oauthRedirectBase ?? null,
+    effectiveOAuthRedirectBase: oauthRedirect.effective,
+    oauthRedirectBaseSource: oauthRedirect.source,
     httpProxy: global.httpProxy ?? null,
     scheduleTimeZone: global.scheduleTimeZone ?? null,
     hostTimeZone: hostLocalTimeZone(),
@@ -2694,6 +2721,10 @@ async function disableCrossPrincipalInterruptionOnAllDaemons(): Promise<void> {
     message => logger.warn(message),
   );
 }
+// Workbench identities cannot fetch /api/settings. Project only this enum onto
+// the board and its authenticated event streams, never the settings document.
+const currentTitleMode = () => readGlobalConfig().dashboard?.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE;
+const titleModeListeners = new Set<() => void>();
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2708,6 +2739,9 @@ settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutatio
     invalidateGlobalConfigCache();
     return mutation();
   },
+}).finally(() => {
+  // Read back committed state even when a later part of a mixed write failed.
+  for (const refresh of titleModeListeners) refresh();
 });
 
 /** Helper to render a {status, body} HandlerResult through `res`. */
@@ -4098,6 +4132,8 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          promptInjection: bot.promptInjection,
+          compiledWiki: bot.compiledWiki,
         }, {
           displayName: bot.displayName ?? null,
           larkBotName: persistedNames.get(bot.larkAppId) ?? null,
@@ -5796,6 +5832,14 @@ const server = createServer(async (req, res) => {
       if (hostTerminalManager.handleHttp(req, res, url)) return;
     }
 
+    if (await handlePluginDashboardSummaryApi(req, res, url, requestIdentity, {
+      load: () => listPluginDashboardSummaries({
+        resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+          forbiddenPorts: pluginProxyForbiddenPorts,
+        }),
+      }),
+    })) return;
+
     if (req.method === 'GET' && url.pathname === '/api/plugins/dashboard') {
       return jsonRes(res, 200, { plugins: listDashboardPluginEntries() });
     }
@@ -5990,6 +6034,12 @@ const server = createServer(async (req, res) => {
         headers: req.headers, authSessionId: requestIdentity.authSessionId, tokens: controlCsrfTokens,
       }).ok),
       bots: () => loadBotConfigs().map(bot => bot.larkAppId),
+      resolveScope: async body => {
+        // Bot and Agent updates require their saved configuration snapshot.
+        let agents: AgentProfilesDoc | null = null;
+        try { agents = await readAgentProfiles(defaultAgentProfilesPath()); } catch { agents = null; }
+        return resolveSessionPromptScope(body, loadBotConfigs(), agents);
+      },
       readBody: readJsonBody,
       proxy: proxyToDaemon,
       respond: jsonRes,
@@ -6043,10 +6093,13 @@ const server = createServer(async (req, res) => {
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
       try {
-        page = selectSessionPage(rows, url.searchParams, {searchText: row => [
-          typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
-          typeof row.chatId === 'string' ? groupPresentation.get(row.chatId)?.name : undefined,
-        ]});
+        page = selectSessionPage(rows, url.searchParams, {
+          includePrivateTitles: sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench',
+          searchText: row => [
+            typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
+            typeof row.chatId === 'string' ? groupPresentation.get(row.chatId)?.name : undefined,
+          ],
+        });
         if (url.searchParams.get('view') === 'content') {
           page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, rows);
         }
@@ -6070,7 +6123,10 @@ const server = createServer(async (req, res) => {
       lazyTopicLinkBackfill.trigger(browserLark);
       const projected = new Map((projectSessionsForAudience(browserLark,sessionBoardAudience) as Array<Record<string,unknown>&{sessionId:string}>).map(row=>[row.sessionId,row]));
       const sessions = page.sessions.flatMap(row=>row.provider==='wecom'?[row]:projected.has(row.sessionId)?[projected.get(row.sessionId)!]:[]);
-      return jsonRes(res,200,{...page,...providerFields,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
+      const sessionTitleMode = url.searchParams.get('view') === 'board'
+        && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
+        ? currentTitleMode() : undefined;
+      return jsonRes(res,200,{...page,...providerFields,sessionTitleMode,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -8154,10 +8210,10 @@ const server = createServer(async (req, res) => {
       try {
         upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/${op}`, {
           method: 'POST',
-          ...(op === 'close' && rootId
+          ...(op === 'close'
             ? {
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ rootId }),
+                body: JSON.stringify({ rootId, closeSource: 'dashboard' }),
               }
             : {}),
           signal: AbortSignal.timeout(dashboardSessionActionTimeoutMs(op)),
@@ -9566,6 +9622,21 @@ const server = createServer(async (req, res) => {
       const brandByAppId = configuredBrands();
       const transportModeByAppId = configuredTransportModes();
       const revertDirectPending = configuredRevertDirectPending();
+      // 保存的零注入模式也要带进在线描述符：当某个 Bot 的 oncall IPC 非 2xx/抛异常时，
+      // 错误行走 botDefaultsPayload(d, undefined, error)，只能从 d 回退到磁盘值，
+      // 否则前端把缺失值当 default，会把「已同步」误锁成「未同步」。
+      const promptInjectionByAppId = new Map<string, 'none' | 'default'>();
+      const compiledWikiByAppId = new Map<string, import('./core/wiki/index.js').CompiledWikiConfig>();
+      try {
+        for (const cfg of loadBotConfigs()) {
+          if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
+            promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
+          }
+          if (cfg.compiledWiki) {
+            compiledWikiByAppId.set(cfg.larkAppId, cfg.compiledWiki);
+          }
+        }
+      } catch { /* 配置不可读时退化为 default，与历史行为一致 */ }
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
         .map(b => ({
@@ -9573,6 +9644,8 @@ const server = createServer(async (req, res) => {
           brand: brandByAppId.get(b.larkAppId),
           transportMode: transportModeByAppId.get(b.larkAppId),
           revertDirectPending: revertDirectPending.has(b.larkAppId),
+          promptInjection: promptInjectionByAppId.get(b.larkAppId),
+          compiledWiki: compiledWikiByAppId.get(b.larkAppId),
         }))
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {
@@ -9647,7 +9720,7 @@ const server = createServer(async (req, res) => {
           }
           const target = all.find(candidate =>
             candidate?.larkAppId === normalized.config!.targetAppId
-            && candidate?.apiOnly !== true
+            && isQuotaFallbackTargetEligible(candidate)
             && candidate?.activationPending !== true
             && candidate?.activationDeactivating === undefined
             && candidate?.activationStarting === undefined
@@ -10184,10 +10257,20 @@ const server = createServer(async (req, res) => {
         }
         stream.write(ev.type, { larkAppId: ev.larkAppId, body });
       });
+      let lastTitleMode = currentTitleMode();
+      const refreshTitleMode = () => {
+        const mode = currentTitleMode();
+        if (mode === lastTitleMode) return;
+        lastTitleMode = mode;
+        stream.write('dashboard.sessionTitleMode', { body: { mode } });
+      };
+      if (eventsAudience !== 'anonymous') titleModeListeners.add(refreshTitleMode);
       // `source: 'dashboard'` 标出这是本流自己的 15s 心跳：各 daemon 的心跳也经上面的
       // aggregator 转发过来，前端判断「链路是否逐帧实时」只能拿单一来源的节奏来比。
       const hb = setInterval(() => {
         stream.write('heartbeat', { ts: Date.now(), source: 'dashboard' });
+        // Pick up changes made outside this dashboard process as well.
+        if (eventsAudience !== 'anonymous') refreshTitleMode();
       }, 15_000);
       // Push a bots.changed frame whenever the online bot roster actually
       // changes (bot added / removed / renamed / re-indexed) so the Bot 配置
@@ -10212,7 +10295,10 @@ const server = createServer(async (req, res) => {
         legacyAuthed && requestIdentity?.kind === 'legacy-dashboard',
         event => { stream.write(event, {}); },
       );
-      res.on('close', () => { off(); offRoster(); offWecomSessions(); clearInterval(hb); stream.dispose(); });
+      res.on('close', () => {
+        titleModeListeners.delete(refreshTitleMode);
+        off(); offRoster(); offWecomSessions(); clearInterval(hb); stream.dispose();
+      });
       return;
     }
 

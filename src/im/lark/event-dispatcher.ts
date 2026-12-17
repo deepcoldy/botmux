@@ -30,6 +30,8 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
+import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
@@ -51,6 +53,7 @@ import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
 import { expandHomePath } from '../../utils/working-dir.js';
 import { parseSlashCommandInvocation, resolvePassthroughCommands } from '../../core/command-handler.js';
+import { listPendingAsksByAnchor } from '../../core/ask-broker.js';
 import { classifySlash } from '../../core/command-router.js';
 import { commandSpec, isBuiltinMentionlessInvocation, isBuiltinSlashCommandName, DAEMON_COMMANDS } from '../../core/command-schema.js';
 import { pluginCommandGateway } from '../../core/plugins/commands/runtime.js';
@@ -451,6 +454,8 @@ async function dmAdmin(
  *   • `'under_review'` = 应用正在飞书审核中、配置被写锁。调用方**不该**再让管理员去点
  *     权限链接（审核期间连 scope/update 都被拒，点了也写不进去），也不该说「等审批通过
  *     就好」——触发审批通常意味着有配置不合规，那一版不会自己通过，得人工修配置。
+ *   • `'external_http'` = 应用由外部 HTTP 托管接收事件/回调；已停止后台切换与发版，
+ *     调用方不得再落入可能改变接收方式的交互式自动配置。
  *   • `'failed'` = 落回人工深链 DM
  *
  * `inReviewVersionId`：仅 `under_review` 时可能有值 —— 当前那个待审版本的 id，用作
@@ -458,7 +463,7 @@ async function dmAdmin(
  * 节流**（那意味着模型与飞书实际状态不一致，每次都值得说；万一是我们判据有 bug，
  * 节流会掐掉唯一的信号）。
  */
-type AutoFixOutcome = { kind: 'fixed' | 'deferred' | 'under_review' | 'failed'; inReviewVersionId?: string };
+type AutoFixOutcome = { kind: 'fixed' | 'deferred' | 'under_review' | 'external_http' | 'failed'; inReviewVersionId?: string };
 
 /** Partial-manifest automation may only union discoveries; full configure owns clearing. */
 async function persistDiscoveredApprovalDeferrals(
@@ -522,6 +527,7 @@ async function tryWebAutoFixScopes(
         brand,
         maxWaitMs: 60_000,
         disableQrLogin: opts?.disableQrLogin,
+        preserveExternalEventMode: true,
         scopeManifest,
         ...approvalAutomationOptionsForBot(bot.config),
         grantedScopeNames: opts?.grantedScopeNames,
@@ -702,6 +708,7 @@ async function tryWebAutoFixScopes(
       missing_csrf: '开放平台页面未返回 CSRF token',
       scope_mapping_failed: '权限映射失败',
       api_error: '开放平台 API 错误',
+      external_http_delivery: '应用使用外部 HTTP 事件/回调托管，后台自愈已跳过切换与发版',
       app_under_review: '应用正在飞书审核中（配置被开放平台写锁，审批通过后自动恢复）',
     };
     // ⚠️ 泛化标签和具体消息**两个都要打**。这里曾写成
@@ -711,6 +718,14 @@ async function tryWebAutoFixScopes(
     // (`code=10043 版本已创建,请刷新`),排查只能靠重放整条链路才拿到。
     // 泛化标签帮人快速归类,具体消息才说得清到底哪儿坏——别再让前者盖掉后者。
     const reasonLabel = reasons[result.reason] ?? result.reason;
+    // External HTTP delivery is an intentional deployment topology, not a
+    // transient repair failure. Stop silently and do NOT fall through to the
+    // interactive scope-confirmation flow, whose setup automation could also
+    // switch event/callback mode.
+    if (result.reason === 'external_http_delivery') {
+      logger.warn(`[${larkAppId}] auto-fix skipped to preserve external HTTP delivery: ${result.message}`);
+      return { kind: 'external_http' };
+    }
     // 审核中不是「修不了」，是「现在不能改、审批通过就好」。日志级别降为 info 并显式
     // 说明不会落回深链 DM——把权限链接推给管理员是**错误的建议**：审核期间开放平台
     // 连 scope/update 都拒（实测 code=10046），点了也写不进去。
@@ -1215,7 +1230,7 @@ async function checkRequiredScopesOnce(
         if (!isCurrent()) return;
         const fixed = await tryWebAutoFixScopes(larkAppId, bot, brand, missingCritical, wholeMissingOptional,
           { disableQrLogin: true, grantedScopeNames: grantedScopeBuckets, isCurrent, signal });
-        if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || !isCurrent()) return;
+        if (fixed.kind === 'fixed' || fixed.kind === 'deferred' || fixed.kind === 'external_http' || !isCurrent()) return;
         if (fixed.kind === 'under_review') {
           underReview = true;
           inReviewVersionId = fixed.inReviewVersionId;
@@ -1460,6 +1475,7 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
         brand,
         maxWaitMs: 60_000,
         disableQrLogin: true,
+        preserveExternalEventMode: true,
         scopeManifest: vcScopeManifest,
         ...approvalAutomationOptionsForBot(bot.config),
         grantedScopeNames: deferredGrantState.required && deferredGrantState.ok ? deferredGrantState.granted : undefined,
@@ -1498,13 +1514,19 @@ export async function ensureVcMeetingEventsSubscribed(larkAppId: string): Promis
     // （不是 session 问题），等审批通过重启即可。给错的操作建议比不给更糟——用户会
     // 反复 `botmux setup` 却始终不见好。
     const underReview = !result.ok && result.reason === 'app_under_review';
-    if (underReview) {
+    const externalProtected = !result.ok && result.reason === 'external_http_delivery';
+    if (externalProtected) {
+      // The automation already logged the actionable migration warning. This
+      // is an intentional external-hosting topology, so do not DM the admin
+      // with advice to rerun setup (which would intentionally switch modes).
+      logger.warn(`[${larkAppId}] VC event auto-subscribe skipped: external HTTP delivery is preserved`);
+    } else if (underReview) {
       logger.info(`[${larkAppId}] VC event auto-subscribe deferred (app under review): ${result.message}`);
     } else {
       logger.warn(`[${larkAppId}] VC event auto-subscribe failed (${result.reason}): ${result.message}`);
     }
     const adminOpenId = getAdminOpenId(bot);
-    if (adminOpenId) {
+    if (adminOpenId && !externalProtected) {
       await dmAdmin(
         larkAppId,
         adminOpenId,
@@ -2180,7 +2202,7 @@ export function isKnownPeerBot(dataDir: string, larkAppId: string, senderOpenId:
 
 /**
  * 同机兄弟 bot 的身份解析：飞书盖章的发送方 union_id 精确对上**此刻** bots.json 里
- * 唯一一个兄弟应用（非本 bot、非 apiOnly）自己学到的 union_id，返回那个兄弟的配置。
+ * 唯一一个兄弟应用（非本 bot、非 apiOnly、非 disabled）自己学到的 union_id，返回那个兄弟的配置。
  *
  * 与跨部署团队 peer（isTeamBot / isPlatformTeamBot）同一口径：只认租户稳定、发送方专属
  * 的 union_id，不看名字、不看 cross-ref。兄弟的 union_id 只从「它自己被 @ / 自己消息回声」
@@ -2201,7 +2223,7 @@ export function resolveLocalSiblingBotByUnionId(
   try {
     for (const cfg of loadBotConfigsCached()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId || cfg.apiOnly === true) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) !== unionId) continue;
       if (match) return undefined; // 两个兄弟学到同一个 union_id → 有歧义，不认
       match = cfg;
@@ -2349,7 +2371,7 @@ export function resolveSiblingBotNameByUnionId(
   try {
     for (const cfg of loadBotConfigs()) {
       const appId = (cfg.larkAppId ?? '').trim();
-      if (!appId || appId === larkAppId) continue;
+      if (!appId || appId === larkAppId || cfg.apiOnly === true || isBotEntryDisabled(cfg)) continue;
       if (getBotUnionId(dataDir, appId) === unionId) {
         if (siblingAppId) return undefined; // two siblings share a union_id → ambiguous
         siblingAppId = appId;
@@ -3135,6 +3157,58 @@ function hasChatGrant(larkAppId: string, chatId: string | undefined, openId: str
   return grantNotExpired(larkAppId, 'chat', chatId, openId, chatQuotaKey(chatId, openId));
 }
 
+/** 授权 key 既无额度记录也无有效期（永久不限额）。 */
+function isUnmeteredGrantKey(larkAppId: string, grantKey: string): boolean {
+  return !getBot(larkAppId).config.quotaState?.[grantKey] && getGrantExpiresAt(larkAppId, grantKey) === undefined;
+}
+
+interface GlobalGrantCandidate {
+  quotaKey: string;
+  unmetered: boolean;
+}
+
+interface ChatGrantCandidate {
+  quotaKey: string;
+}
+
+/**
+ * per-user 授权的唯一优先级（纯判定）：永久不限额 global → 来源 chat → 有限 global。
+ * 候选是否存在、是否过期由调用方实时构造；会话群额外传 originChatId，保证切到
+ * 来源 chat 后的扣费与耗尽撤销仍落在来源 DM，而不是新会话群。
+ */
+function selectGrantTalkByPrecedence(
+  globalGrant: GlobalGrantCandidate | undefined,
+  chatGrant: ChatGrantCandidate | undefined,
+  originChatId?: string,
+): TalkEvaluation | undefined {
+  if (globalGrant?.unmetered) {
+    return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  }
+  if (chatGrant) {
+    return {
+      allowed: true,
+      reason: 'chatGrant',
+      quotaKey: chatGrant.quotaKey,
+      ...(originChatId ? { grantChatId: originChatId } : {}),
+    };
+  }
+  if (globalGrant) return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  return undefined;
+}
+
+function currentGlobalGrantCandidate(larkAppId: string, openId: string | undefined): GlobalGrantCandidate | undefined {
+  if (!openId || !hasGlobalGrant(larkAppId, openId)) return undefined;
+  const quotaKey = globalQuotaKey(openId);
+  return { quotaKey, unmetered: isUnmeteredGrantKey(larkAppId, quotaKey) };
+}
+
+function currentChatGrantCandidate(
+  larkAppId: string, chatId: string | undefined, openId: string | undefined,
+): ChatGrantCandidate | undefined {
+  if (!chatId || !openId || !hasChatGrant(larkAppId, chatId, openId)) return undefined;
+  return { quotaKey: chatQuotaKey(chatId, openId) };
+}
+
 /** 全局对话授权命中判断（人/bot 通用，仅用于 canTalk / bot 路由闸 —— 不给管理命令权）。 */
 function hasGlobalGrant(larkAppId: string, openId: string | undefined): boolean {
   if (!openId || !getBot(larkAppId).config.globalGrants?.includes(openId)) return false;
@@ -3172,10 +3246,11 @@ function oncallTalk(): TalkEvaluation {
  *   • reason 从 chatGrant/globalGrant 变成 oncall → restrictGrantCommands 这道闸静默失效。
  * 一条私聊即可确定性触发，且 oncall 绑定永久留存（onClose 默认 keep）。
  *
- * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行，且沿用出生时持久化下来的原授权
- * —— 原 quotaKey（同一个计数器）、原 reason（restrictGrantCommands 照旧判定）、原 chat 上的
- * 到期与撤销（hasChatGrant/hasGlobalGrant 每条消息实时复查，owner 一撤销/一过期立即失效）。
- * oncall 在会话群里退回它本来的职责：只解析 workingDir。
+ * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行。chat/global provenance
+ * 持久化的是授权来源位置（originChatId），不是终身固定计费 key：每条消息都实时复查
+ * 来源 chat 与 global，并与普通会话共用当前优先级；这样后补的永久 global 不会再被
+ * 残留 chat 额度盖住，global 撤销后也能回到来源 DM 上仍有效的 chat。其它 reason 仍
+ * 沿用出生 verdict；oncall 在会话群里退回它本来的职责：只解析 workingDir。
  *
  * 返回 undefined = 本腿不表态，继续按 evaluateTalk 的其余通用腿判定（但**不再回落 oncall**）。
  */
@@ -3195,25 +3270,15 @@ function evaluateSessionGroupTalk(
   const reason = (TALK_REASONS as readonly string[]).includes(entry.originReason ?? '')
     ? entry.originReason as TalkReason
     : undefined;
-  if (reason === 'chatGrant') {
-    // 实时复查来源私聊上的那条授权：撤销 / 到期都在这里生效（grantNotExpired 还会按
-    // **来源 chatId** 排一次条件式清理，不会误删别的 chat 的记录）。
+  if (reason === 'chatGrant' || reason === 'globalGrant') {
+    // 出生 reason 只证明这条会话群来自 per-user 授权；当前使用哪一条必须按来源 DM
+    // 重新判定，不能沿用 originQuotaKey。否则后补永久 global 仍被旧 chat 盖住，或
+    // global 耗尽撤销后在新群 chatId 上找不到来源 DM 的有效 chatGrant。
     const originChatId = entry.originChatId;
-    if (!originChatId || !hasChatGrant(larkAppId, originChatId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'chatGrant',
-      quotaKey: entry.originQuotaKey ?? chatQuotaKey(originChatId, senderOpenId),
-      grantChatId: originChatId,
-    };
-  }
-  if (reason === 'globalGrant') {
-    if (!hasGlobalGrant(larkAppId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'globalGrant',
-      quotaKey: entry.originQuotaKey ?? globalQuotaKey(senderOpenId),
-    };
+    if (!originChatId) return undefined;
+    const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+    const chatGrant = currentChatGrantCandidate(larkAppId, originChatId, senderOpenId);
+    return selectGrantTalkByPrecedence(globalGrant, chatGrant, originChatId);
   }
   if (reason && reason !== 'none') {
     // 出生时就不带额度的来源（p2pOpen / open / allowedUser / teamMember …）：沿用原
@@ -3268,6 +3333,51 @@ export function canTalk(
 ): boolean {
   return evaluateTalk(larkAppId, chatId, senderOpenId, senderUnionId, memberUnionId, chatType).allowed;
 }
+
+/** Re-evaluate a session-group owner on the source DM, never its frozen birth verdict. */
+function recoveryTalkContext(
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  chatType?: ChatKind,
+): { chatId: string | undefined; chatType?: ChatKind } {
+  const entry = chatId ? getSessionGroup(chatId) : undefined;
+  if (entry && entry.ownerOpenId === senderOpenId) {
+    // New entries name the source DM. For a legacy entry without it, an empty
+    // chatId deliberately bypasses inherited/oncall talk: global/current-user
+    // legs remain usable while source-specific chat grants fail closed.
+    return { chatId: entry.originChatId, chatType: entry.originChatId ? 'p2p' : chatType };
+  }
+  return { chatId, chatType };
+}
+
+function recoveryTalkAdmission(
+  larkAppId: string,
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  senderUnionId?: string,
+  memberUnionId?: string,
+  chatType?: ChatKind,
+): boolean {
+  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
+  return canTalk(larkAppId, source.chatId, senderOpenId, senderUnionId, memberUnionId, source.chatType);
+}
+
+/** Full live human /login admission, including grant-only command revocation. */
+export function loginRecoveryStillAllowed(
+  larkAppId: string,
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  chatType?: ChatKind,
+): boolean {
+  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
+  return canTalk(larkAppId, source.chatId, senderOpenId, undefined, undefined, source.chatType)
+    && !grantCommandRestriction(larkAppId, source.chatId, senderOpenId).blocked;
+}
+
+// Feed/login recovery must use this exact policy without importing the whole
+// dispatcher through their own module graphs. Registration is fail-closed by
+// default and completes before any external event can be admitted.
+registerRecoveryTalkAdmission(recoveryTalkAdmission);
 
 /**
  * @param senderUnionId  BOT-trust union（teamBot 腿）——调用方必须已按 sender_type
@@ -3358,14 +3468,14 @@ export function evaluateTalk(
   // 但解析失败时也保持限制态, 不 fail-open。
   if (!botHasConfiguredAllowlist(bot)) return { allowed: true, reason: 'open' };
 
-  if (hasChatGrant(larkAppId, chatId, senderOpenId)) {
-    return { allowed: true, reason: 'chatGrant', quotaKey: chatQuotaKey(chatId!, senderOpenId!) };
-  }
-  // 全局对话授权（talk-only，人/bot 通用）：命中即在任意群放行，与 chatGrants 同级、不授 operate。
-  if (hasGlobalGrant(larkAppId, senderOpenId)) {
-    return { allowed: true, reason: 'globalGrant', quotaKey: globalQuotaKey(senderOpenId!) };
-  }
-  return { allowed: false, reason: 'none' };
+  // 不限额、不过期的全局对话授权优先于有额度的本群授权：否则旧的本群额度会盖住 owner
+  // 给的永久全局授权，额度用完即拒消息并撤销（跨机 bot 互聊场景）。有限额的全局授权维持原位。
+  // 永久 global 已胜出不读 chat：既不触发其过期清理，也保持“本群授权不删不改”。
+  const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+  const chatGrant = globalGrant?.unmetered
+    ? undefined
+    : currentChatGrantCandidate(larkAppId, chatId, senderOpenId);
+  return selectGrantTalkByPrecedence(globalGrant, chatGrant) ?? { allowed: false, reason: 'none' };
 }
 
 
@@ -3520,6 +3630,49 @@ export function askCustomReplyCandidate(input: {
   const text = input.cmdContent.trim();
   if (!text) return undefined;
   return { senderOpenId: input.senderOpenId, chatId: input.chatId, text };
+}
+
+/**
+ * 群聊 @ 闸的「问题卡作答」放行判据：这条不 @ 本 bot 的话题回复，是不是在回答
+ * 本 bot 发在**同一话题**、仍接受文字作答的问题卡（`botmux ask`）。
+ *
+ * 卡面写着「都不合适可直接在话题里回复」，但默认 @ 策略（always）下不 @ 的话题
+ * 回复在群聊闸就被丢了，到不了 daemon 的自定义回复拦截（askCustomReplyCandidate →
+ * submitCustomReply），卡一直不结算。这里只为「结算那张卡」开一个口子：
+ *
+ *  - 只认真实话题里的回复（thread_id + root_id）；群外层的不 @ 消息不放行。
+ *  - 与 askCustomReplyCandidate 同口径排除：斜杠命令、带资源（图片/文件）、空正文。
+ *  - 只按本 bot 的 larkAppId + chatId + 原始话题根精确匹配（不走旧版无位置记录的
+ *    群内通配），多 bot 同群时只有发卡的那个 bot 放行。
+ *  - 不判答复权限：仍由 broker 的 submitCustomReply 按 canTalk 判定。调用方给放行的
+ *    消息打 askTextReplyOnly，卡没收下就丢弃，不当作新一轮输入进会话。
+ */
+export function pendingAskTakesTopicTextReply(input: {
+  larkAppId: string;
+  chatId: string;
+  message: { message_type?: string; content?: string; root_id?: string; thread_id?: string };
+  /** 去掉前导 @ 后的路由正文（与 daemon 侧 cmdContent 同源的轻量预览）。 */
+  text: string;
+}): boolean {
+  const rootId = input.message.root_id;
+  if (!input.message.thread_id || typeof rootId !== 'string' || !rootId) return false;
+  const text = input.text.trim();
+  if (!text || text.startsWith('/')) return false;
+  let resourceCount = 0;
+  try {
+    resourceCount = extractResources(input.message.message_type ?? 'text', input.message.content ?? '').length;
+  } catch {
+    return false;
+  }
+  if (resourceCount > 0) return false;
+  return listPendingAsksByAnchor({
+    larkAppId: input.larkAppId,
+    chatId: input.chatId,
+    // anchor 填话题根而不是 chatId：旧版无位置记录的群内通配（legacyFallbackMatches）
+    // 只在 anchor === chatId 时命中，这里不该因它放开整个群。
+    anchor: rootId,
+    messageRootId: rootId,
+  }).length > 0;
 }
 
 /**
@@ -4117,8 +4270,14 @@ export interface RoutingContext {
   substituteTrigger?: import('../../types.js').SubstituteTrigger;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
+  /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
+   *  结算问题卡，卡没收下就丢弃，不作为新一轮输入进会话（见 pendingAskTakesTopicTextReply）。 */
+  askTextReplyOnly?: boolean;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
+  /** True once a read-only plugin observation has been emitted for this admitted
+   *  inbound message, preventing duplicate emissions on canonical-owner reroutes. */
+  observationEmitted?: boolean;
   /** This turn arrived in another group's thread on a message sent by this
    *  bot's session in `sourceChatId` (follow-thread-at). */
   crossChatThreadFollowUp?: import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch;
@@ -5416,6 +5575,7 @@ function formatPrecheckReplyPayload(
   replyUuid?: string,
 ): { content: string; msgType: 'interactive' | 'text' } {
   try {
+    // 监听预检发生在会话建立之前，没有可归属的会话，保持无页脚。
     const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
     const parsed = JSON.parse(rawCardJson);
     if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {
@@ -5641,6 +5801,11 @@ async function dispatchHumanMessageViaHandlers(
       }
       if (ownsSession()) {
         return handlers.handleThreadReply(payload.data, payload.ctx);
+      }
+      // ask-only 只能结算/丢弃，所有权在路由等待中丢失时绝不能改走新话题入口。
+      if (payload.ctx.askTextReplyOnly) {
+        logger.info(`[ask-reply:${appId}] session ownership lost before dispatch; dropping msg=${messageId}`);
+        return;
       }
       if (hasActivePrecheck && listenerMatch && precheckCfg) {
         // Durable inbox multi-process consumers can lose and re-claim events
@@ -9710,6 +9875,8 @@ export function createLarkEventDispatcherRuntime(
       //   p2p                     → allowlist only
       // 免@ 斜杠命令的命中结果：在群聊闸里结算，随 ctx 下发给 daemon 渲染 prompt。
       let commandTrigger: CommandTriggerMatch | undefined;
+      /** Set when this message is admitted only to answer a pending ask in its topic. */
+      let askTextReplyOnly = false;
       /** Set when this message is admitted only as an autoStartOnNewTopic seed. */
       let autoTopicSeed = false;
       if (chatType === 'group') {
@@ -9853,7 +10020,7 @@ export function createLarkEventDispatcherRuntime(
           return;
         }
         const topicLeaseRelax = topicLeaseActive && !mentionsOther;
-        const relax = !!crossChatFollowUp
+        const mentionPolicyRelax = !!crossChatFollowUp
           || (!!replyRootId && isAllowed)
           || (!!substituteTrigger && isAllowed)
           || !!messageListener
@@ -9868,7 +10035,46 @@ export function createLarkEventDispatcherRuntime(
           || commandTriggerRelax
           || !!builtinMentionlessCommand
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
-        if (relax && topicLeaseMessageClaimEligible && message.root_id) {
+        // 问题卡作答：只在别的条款都不放行、且没 @ 本 bot 时才看（@ 了的走原 @ 路径），放行的消息打 askTextReplyOnly，
+        // daemon 只拿它结算问题卡。点名了别人（mentionsOther）照常让路。
+        const pendingAskTextReply = !mentionPolicyRelax
+          && !explicitlyMentionedThisBot
+          && isAllowed
+          && data.sender?.sender_type === 'user'
+          && !mentionsOther
+          && pendingAskTakesTopicTextReply({ larkAppId, chatId, message, text: strippedRoutingText });
+        // chat/shared 的会话挂在 chatId，root 只通过 replyThreadAlias 关联。默认 always 的常规
+        // alias 折叠不会为这条不 @ 回复运行；只给精确待答 ask 补同一折叠，并仍要求 alias 的
+        // chat-scope 会话 active。mentionPolicyRelax 已在折叠前结算：这里新增的 replyRootId
+        // 是 ask-only 路由结果，不能反过来变成普通输入放行或话题租约认领。
+        if (pendingAskTextReply && !ownsSession && routing.scope === 'thread' && message.root_id) {
+          const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
+          const aliasAnchor = alias ? (alias.anchor ?? alias.chatId) : undefined;
+          if (alias && aliasAnchor
+              && (handlers.isSessionOwner?.(aliasAnchor, larkAppId) ?? false)
+              && await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group') {
+            routing.scope = 'chat';
+            routing.anchor = aliasAnchor;
+            replyRootId = message.root_id;
+            ownsSession = true;
+            logger.info(
+              `[ask-reply:${larkAppId}] 别名话题待答问题卡折叠到 chat-scope `
+              + `root=${message.root_id.substring(0, 12)} chat=${alias.chatId.substring(0, 12)}`,
+            );
+          }
+        }
+        askTextReplyOnly = pendingAskTextReply && ownsSession;
+        const relax = mentionPolicyRelax || askTextReplyOnly;
+        if (askTextReplyOnly) {
+          logger.info(
+            `[ask-reply:${larkAppId}] 话题有待答问题卡，免@ 放行作答 chat=${chatId.substring(0, 12)} ` +
+            `root=${String(message.root_id).substring(0, 12)} msg=${messageId.substring(0, 12)} ` +
+            `sender=${senderOpenId?.substring(0, 12) ?? '-'}`,
+          );
+        }
+        // 话题租约认领只看原有放行条件：问题卡作答放行（askTextReplyOnly）在卡不收时会被
+        // daemon 丢弃，若也参与认领，会把别的 bot 按租约本该接的消息抢走后丢掉。
+        if (mentionPolicyRelax && topicLeaseMessageClaimEligible && message.root_id) {
           // Re-check root participation late as well: a peer grant/revoke may
           // race the earlier handoff, but every potential responder must either
           // join the same claim or preserve the no-lease legacy behavior.
@@ -10107,6 +10313,7 @@ export function createLarkEventDispatcherRuntime(
           : undefined),
         promptOverride,
         commandTrigger,
+        ...(askTextReplyOnly ? { askTextReplyOnly: true } : {}),
         summaryCommand: summaryCommandTriggered && summaryCommandMatch
           ? { name: 'summary-command', chatKind: summaryCommandMatch.chatKind }
           : undefined,

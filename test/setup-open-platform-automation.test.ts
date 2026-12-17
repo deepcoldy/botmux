@@ -14,6 +14,7 @@ import {
   BOT_BASELINE_CALLBACKS,
   BOT_OPTIONAL_APP_EVENTS,
   LONG_CONNECTION_EVENT_MODE,
+  isExternalHttpDeliveryState,
   MESSAGE_UPDATED_EVENT,
   VC_MEETING_APP_EVENTS,
   VC_MEETING_USER_EVENTS,
@@ -95,6 +96,8 @@ function openPlatformSubscriptionMock(appId: string, opts: {
   failCallbackSwitch?: boolean;
   /** callback/switch 返回成功但 mode 实际不变(回读兜底用例)。 */
   callbackSwitchNoop?: boolean;
+  /** event/switch 成功后把 mode 落到 state（默认保持原值，专供需要成功接管的用例）。 */
+  eventSwitchApplies?: boolean;
   /** event/update 中包含这些事件时整批被拒(逐个重试时对应单个失败)。 */
   rejectEventNames?: string[];
   initial?: { appEvents?: string[]; userEvents?: string[]; callbacks?: string[]; callbackMode?: number; eventMode?: number; redirectUrls?: string[] };
@@ -107,8 +110,14 @@ function openPlatformSubscriptionMock(appId: string, opts: {
   /** visible/online 响应体（不给时用「全员可见」的现行契约形态）。 */
   visibleOnline?: unknown;
 } = {}) {
+  const initial = opts.initial ?? {};
+  // Distinguish "eventMode explicitly undefined" (unconfigured app) from "key
+  // absent" (fixture default long-connection). The `?? 4` fallback previously
+  // collapsed the explicit-undefined branch onto mode 4, so the undefined case
+  // never exercised the missing-mode path.
+  const hasEventMode = Object.prototype.hasOwnProperty.call(initial, 'eventMode');
   const state = {
-    eventMode: opts.initial?.eventMode ?? 4,
+    eventMode: hasEventMode ? initial.eventMode : 4,
     appEvents: [...(opts.initial?.appEvents ?? [])],
     userEvents: [...(opts.initial?.userEvents ?? [])],
     callbackMode: opts.initial?.callbackMode ?? 1,
@@ -142,6 +151,11 @@ function openPlatformSubscriptionMock(appId: string, opts: {
       }
       state.appEvents.push(...(body.appEvents ?? []));
       state.userEvents.push(...(body.userEvents ?? []));
+      return Response.json({ code: 0 });
+    }
+    if (href.endsWith(`/developers/v1/event/switch/${appId}`)) {
+      const body = JSON.parse(String(init?.body));
+      if (opts.eventSwitchApplies) state.eventMode = body.eventMode;
       return Response.json({ code: 0 });
     }
     if (href.endsWith(`/developers/v1/event/${appId}`)) {
@@ -3549,7 +3563,7 @@ describe('automateOpenPlatformSetup', () => {
     sessionDirPrefix: string,
     sub: ReturnType<typeof openPlatformSubscriptionMock>,
     calls: string[],
-    options: { requireVerifiedEvents?: boolean; versionId?: string | null } = {},
+    options: { requireVerifiedEvents?: boolean; versionId?: string | null; preserveExternalEventMode?: boolean } = {},
   ) {
     const dir = mkdtempSync(join(tmpdir(), sessionDirPrefix));
     const sessionFile = join(dir, 'feishu-session.json');
@@ -3560,6 +3574,7 @@ describe('automateOpenPlatformSetup', () => {
       fetchImpl: subscriptionFetchImpl(sub, calls, options.versionId === undefined ? 'v1' : options.versionId),
       scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
       requireVerifiedEvents: options.requireVerifiedEvents,
+      preserveExternalEventMode: options.preserveExternalEventMode,
     });
   }
 
@@ -3628,6 +3643,525 @@ describe('automateOpenPlatformSetup', () => {
       expect(result.subscribedEventCount).toBeGreaterThanOrEqual(8);
       expect(result.eventWarning).toBeUndefined();
     }
+  });
+
+  it('recognizes external HTTP delivery from mode 1 or an HTTP URL, but not from long-connection mode', () => {
+    expect(isExternalHttpDeliveryState({ mode: 1 })).toBe(true);
+    expect(isExternalHttpDeliveryState({ mode: undefined, requestUrl: 'https://hooks.example.com/feishu' })).toBe(true);
+    // Mode 4 is authoritative; a stale URL left in the response must not
+    // block legitimate background self-heal.
+    expect(isExternalHttpDeliveryState({ mode: 4, requestUrl: 'https://hooks.example.com/old' })).toBe(false);
+    expect(isExternalHttpDeliveryState({ mode: undefined })).toBe(false);
+    expect(isExternalHttpDeliveryState(undefined)).toBe(false);
+  });
+
+  it('background preservation stops before any switch or publish when eventMode=1', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 1, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await runSetupWithMock('botmux-sub-external-event-', sub, calls, {
+        preserveExternalEventMode: true,
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+      expect(calls.some(url => url.includes('/event/switch/'))).toBe(false);
+      expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+      expect(calls.some(url => url.includes('/scope/update/'))).toBe(false);
+      expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+      expect(calls.some(url => url.includes('/publish/commit/'))).toBe(false);
+      expect(sub.state.eventMode).toBe(1);
+      // Behavior-level: the skip is surfaced via a warning; copy is not pinned.
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('background preservation also protects an HTTP card-callback mode', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 1, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await runSetupWithMock('botmux-sub-external-callback-', sub, calls, {
+        preserveExternalEventMode: true,
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+      expect(calls.some(url => url.includes('/event/switch/'))).toBe(false);
+      expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+      expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+      expect(sub.state.callbackMode).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('background preservation leaves unconfigured and long-connection apps on the normal path', async () => {
+    for (const initialEventMode of [undefined, 4] as const) {
+      const sub = openPlatformSubscriptionMock('cli_x', {
+        eventSwitchApplies: true,
+        initial: { eventMode: initialEventMode, callbackMode: 4 },
+      });
+      const calls: string[] = [];
+      const result = await runSetupWithMock('botmux-sub-normal-mode-', sub, calls, {
+        preserveExternalEventMode: true,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(calls.some(url => url.includes('/event/switch/'))).toBe(true);
+      expect(sub.state.eventMode).toBe(4);
+    }
+  });
+
+  it('interactive setup is not blocked from switching an existing app to long connection', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 1, callbackMode: 1 },
+    });
+    const calls: string[] = [];
+    const result = await runSetupWithMock('botmux-sub-interactive-', sub, calls);
+
+    expect(result.ok).toBe(true);
+    expect(calls.some(url => url.includes('/event/switch/'))).toBe(true);
+    expect(calls.some(url => url.includes('/callback/switch/'))).toBe(true);
+    expect(sub.state.eventMode).toBe(4);
+    expect(sub.state.callbackMode).toBe(4);
+  });
+
+  it('event pre-switch recheck stops when delivery flips to HTTP after the top guard', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const flipFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 is the top-of-run guard; read 2 is the immediate pre-switch
+      // re-check. An external actor flips the mode in that narrow window.
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 2) sub.state.eventMode = 1;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-event-flip-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: flipFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+    expect(calls.some(url => url.includes('/event/switch/'))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+  });
+
+  it('callback late recheck stops when delivery flips to HTTP after the top guard', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const flipFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 is the top-of-run guard; read 2 is the pre-callback-switch
+      // readback. Flip in between to exercise the narrow-window recheck.
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 2) sub.state.callbackMode = 1;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-callback-flip-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: flipFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'external_http_delivery' });
+    expect(calls.some(url => url.includes('/callback/switch/'))).toBe(false);
+  });
+
+  it('preserve mode fails closed when the post-switch event read fails (no mode-4 event/update)', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 = top guard, read 2 = pre-switch recheck (both healthy). The
+      // subscription-block read (3rd) fails transiently; the run must abort
+      // before emitting a mode-bearing event/update with an assumed mode.
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads >= 3) {
+          return Response.json({ code: 500, msg: 'event read transiently unavailable' });
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-event-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'api_error' });
+    // No mode-bearing subscription write may follow the failed read. The
+    // authoritative event/switch may already have happened after the two good
+    // guard reads, but event/update (the echoed-mode write) must not be sent.
+    expect(sub.updateBodies.some(body => Array.isArray(body.appEvents))).toBe(false);
+    expect(calls.some(url => url.includes('/event/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+    expect(calls.some(url => url.includes('/publish/commit/'))).toBe(false);
+  });
+
+  it('preserve mode fails closed when the late callback read fails (no mode-4 callback/update)', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      // Read 1 = top guard (healthy). The callback-block late read (2nd) fails;
+      // the run must not default the callback mode to 4 in callback/update.
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads >= 2) {
+          return Response.json({ code: 500, msg: 'callback read transiently unavailable' });
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-callback-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+      preserveExternalEventMode: true,
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'api_error' });
+    expect(sub.updateBodies.some(body => Array.isArray(body.callbacks))).toBe(false);
+    expect(calls.some(url => url.includes('/callback/update/'))).toBe(false);
+    expect(calls.some(url => url.includes('/app_version/create/'))).toBe(false);
+  });
+
+  it('preserve mode keeps the normal long-connection positive path and echoes mode 4', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const result = await runSetupWithMock('botmux-sub-preserve-positive-', sub, calls, {
+      preserveExternalEventMode: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(calls.some(url => url.includes('/event/switch/'))).toBe(true);
+    const eventUpdate = sub.updateBodies.find(body => Array.isArray(body.appEvents));
+    expect(eventUpdate).toMatchObject({ operation: 'add', eventMode: 4 });
+    const callbackUpdate = sub.updateBodies.find(body => Array.isArray(body.callbacks));
+    expect(callbackUpdate).toMatchObject({ operation: 'add', callbackMode: 4 });
+  });
+
+  it('non-preserve interactive setup still defaults to long-connection when a read fails', async () => {
+    // Legacy behavior must be unchanged outside preserve mode: a failed
+    // subscription read warns and falls back to mode 4 rather than aborting.
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const failFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads >= 1) return Response.json({ code: 500, msg: 'read unavailable' });
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sub-legacy-readfail-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x',
+      sessionFilePath: sessionFile,
+      fetchImpl: failFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } },
+    });
+
+    // Interactive/legacy path tolerates the read failure and proceeds; the
+    // fallback mode-4 subscription write is still attempted.
+    expect(calls.some(url => url.includes('/event/update/'))).toBe(true);
+    expect(sub.updateBodies.some(body => Array.isArray(body.appEvents) && body.eventMode === 4)).toBe(true);
+    expect(result).toBeTruthy();
+  });
+
+  it('preserve mode fails closed when the post-switch event read omits eventMode', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 3) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.eventMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-event-missing-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      eventUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.appEvents)).map(body => body.eventMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', eventUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode fails closed when callback reads omit callbackMode', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads >= 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.callbackMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-missing-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', callbackUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode stops before event switch when a known mode disappears from the pre-switch recheck', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.eventMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-event-pre-switch-unknown-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      eventSwitchCalls: calls.filter(url => url.includes('/event/switch/')).length,
+      eventUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.appEvents)).map(body => body.eventMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', eventSwitchCalls: 0, eventUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode stops before callback switch when a known mode disappears from the late recheck', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.callbackMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-pre-switch-unknown-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackSwitchCalls: calls.filter(url => url.includes('/callback/switch/')).length,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', callbackSwitchCalls: 0, callbackUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode does not echo a stale callback mode when switch readback fails', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 2, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const failReadbackFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 3) return Response.json({ code: 500, msg: 'readback unavailable' });
+      }
+      if (href.endsWith('/developers/v1/callback/update/cli_x')) {
+        // callback/update is mode-bearing: apply it in the mock so a stale
+        // echoed mode has an observable effect on the final delivery state.
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-stale-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: failReadbackFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      finalCallbackMode: sub.state.callbackMode,
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({
+      ok: false,
+      reason: 'api_error',
+      callbackUpdateModes: [],
+      finalCallbackMode: 4,
+      versionCreated: false,
+    });
+  });
+
+  it('preserve mode does not echo a stale callback mode when the switch result is unknown', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 2, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    const unknownSwitchFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/switch/cli_x')) {
+        // The server commits the switch, but the client loses the response.
+        // The pre-switch mode is therefore stale even though no read was made.
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+        const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw new TypeError('fetch failed', { cause });
+      }
+      if (href.endsWith('/developers/v1/callback/update/cli_x')) {
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-unknown-switch-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: unknownSwitchFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      finalCallbackMode: sub.state.callbackMode,
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({
+      ok: false,
+      reason: 'api_error',
+      callbackUpdateModes: [],
+      finalCallbackMode: 4,
+      versionCreated: false,
+    });
   });
 
   it('is idempotent: already-subscribed apps get no event/callback update calls', async () => {

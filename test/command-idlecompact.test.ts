@@ -200,6 +200,7 @@ vi.mock('../src/utils/user-token.js', () => ({
   generateAuthUrl: vi.fn(),
   getTokenStatus: vi.fn(),
   resolveUserToken: vi.fn(),
+  resolveUserTokenWithScopes: vi.fn(async () => null),
   DOC_COMMENT_OAUTH_SCOPES: [],
   FEED_GROUP_OAUTH_SCOPES: [],
 }));

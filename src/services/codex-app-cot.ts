@@ -1,3 +1,4 @@
+import { stripTrailingBridgeSentinelLine, stripTrailingOaiMemoryCitation } from './bridge-fallback-gate.js';
 import type { CotEntry } from '../types.js';
 import { CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES } from '../utils/codex-app-control.js';
 
@@ -191,7 +192,7 @@ export class CodexAppCotCollector {
     return state;
   }
 
-  private completeStream(key: string, authoritativeText = ''): CotEntry[] {
+  private completeStream(key: string, kind: 'thinking' | 'text', authoritativeText = ''): CotEntry[] {
     const state = this.streams.get(key) ?? { full: '', emitted: 0 };
     if (authoritativeText && authoritativeText.startsWith(state.full)) {
       state.full = boundedUtf8(authoritativeText, THINKING_MAX_CHARS, THINKING_MAX_BYTES);
@@ -200,30 +201,30 @@ export class CodexAppCotCollector {
     }
     this.streams.delete(key);
     const text = state.full.slice(state.emitted).trim();
-    return text ? [{ kind: 'thinking', text }] : [];
+    return text ? [{ kind, text }] : [];
   }
 
-  private streamReady(key: string, delta: string): CotEntry[] {
+  private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
     const state = this.appendStream(key, delta);
     const pending = state.full.slice(state.emitted);
     const boundary = readyTextBoundary(pending);
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;
-    return text ? [{ kind: 'thinking', text }] : [];
+    return text ? [{ kind, text }] : [];
   }
 
   observe(method: string, params: Record<string, unknown>): CotEntry[] {
     if (method === 'item/reasoning/summaryTextDelta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
       const delta = typeof params.delta === 'string' ? params.delta : '';
-      return id && delta ? this.streamReady(`reasoning:${id}`, delta) : [];
+      return id && delta ? this.streamReady(`reasoning:${id}`, 'thinking', delta) : [];
     }
     if (method === 'item/agentMessage/delta') {
       const id = typeof params.itemId === 'string' ? params.itemId : '';
       const delta = typeof params.delta === 'string' ? params.delta : '';
       return id && delta && this.messagePhases.get(id) === 'commentary'
-        ? this.streamReady(`message:${id}`, delta)
+        ? this.streamReady(`message:${id}`, 'text', delta)
         : [];
     }
 
@@ -242,7 +243,7 @@ export class CodexAppCotCollector {
 
     if (record.type === 'reasoning') {
       const id = itemId(record);
-      return this.completeStream(`reasoning:${id}`, completedReasoningText(record));
+      return this.completeStream(`reasoning:${id}`, 'thinking', completedReasoningText(record));
     }
     if (record.type === 'agentMessage') {
       const id = itemId(record);
@@ -251,6 +252,7 @@ export class CodexAppCotCollector {
       if (publicText) {
         return this.completeStream(
           `message:${id}`,
+          'text',
           boundedUtf8(record.text, THINKING_MAX_CHARS, THINKING_MAX_BYTES),
         );
       }
@@ -260,6 +262,25 @@ export class CodexAppCotCollector {
     const result = toolResult(record);
     return result ? [result] : [];
   }
+}
+
+// Only the authoritative completed item is a card update. The CoT stream can
+// contain partial sentences, tool data, summaries and asynchronous notices.
+export function prepareCodexCommentaryMarker(turnId: string, method: string, item: unknown): CodexAppCotMarker | undefined {
+  if (method !== 'item/completed' || !item || typeof item !== 'object') return;
+  const message = item as Record<string, unknown>;
+  if (message.type !== 'agentMessage' || message.phase !== 'commentary' || message.delivery === 'async'
+    || message.questions != null || typeof message.text !== 'string') return;
+  const text = boundedPublicCommentary(message.text);
+  if (text) return prepareCodexAppCotMarker(turnId, [{ kind: 'text', text }]);
+}
+
+export function boundedPublicCommentary(input: string): string | undefined {
+  const prose = stripTrailingBridgeSentinelLine(stripTrailingOaiMemoryCitation(input.trim()));
+  if (prose.includes('<oai-mem-citation>')) return;
+  // Cap by code point before the byte budget so a surrogate pair stays intact.
+  const prefix = Array.from(prose.trim().slice(0, 802));
+  return boundedUtf8(prefix.length > 400 ? prefix.slice(0, 399).join('') + '…' : prefix.join(''), 800, 1200);
 }
 
 export interface CodexAppCotMarker {
@@ -311,7 +332,7 @@ export function prepareCodexAppCotMarker(turnId: string, entries: CotEntry[]): C
   if (payloadBytes(payload) > CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES) {
     for (let index = payload.entries.length - 1; index >= 0; index--) {
       const entry = payload.entries[index];
-      const key = entry.kind === 'thinking' ? 'text' : entry.kind === 'tool_call' ? 'args' : 'result';
+      const key = (entry.kind === 'thinking' || entry.kind === 'text') ? 'text' : entry.kind === 'tool_call' ? 'args' : 'result';
       fitEntryTextToPayload(payload, entry, key);
       if (payloadBytes(payload) <= CODEX_APP_CONTROL_COT_PAYLOAD_MAX_BYTES) break;
     }
@@ -331,11 +352,11 @@ export function normalizeCodexAppCotMarker(payload: unknown): CodexAppCotMarker 
   for (const entry of record.entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
     const value = entry as Record<string, unknown>;
-    if (value.kind === 'thinking') {
+    if (value.kind === 'thinking' || value.kind === 'text') {
       if (typeof value.text !== 'string' || !value.text || value.text.length > THINKING_MAX_CHARS
           || Buffer.byteLength(value.text, 'utf8') > THINKING_MAX_BYTES
           || Object.keys(value).some(key => key !== 'kind' && key !== 'text')) return undefined;
-      entries.push({ kind: 'thinking', text: value.text });
+      entries.push({ kind: value.kind, text: value.text });
       continue;
     }
     if (value.kind === 'tool_call') {

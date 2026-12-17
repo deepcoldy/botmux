@@ -70,7 +70,7 @@ export const STRUCTURED_BRIDGE_ADOPT_CLI_IDS = [
   'antigravity',
 ] as const satisfies readonly CliId[];
 
-export const STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS = ['opencode2'] as const satisfies readonly CliId[];
+export const STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS = ['opencode', 'opencode2'] as const satisfies readonly CliId[];
 const SPAWN_ONLY_SET: ReadonlySet<string> = new Set(STRUCTURED_BRIDGE_SPAWN_ONLY_CLI_IDS);
 
 export function isStructuredBridgeSpawnOnlyCli(cliId: string | undefined): boolean {

@@ -432,7 +432,7 @@ function engageHarness(opts: {
     sessionMcpGatewayHost: null,
     MCP_GATEWAY_SOCKET_ENV: 'MCP_SOCKET', MCP_GATEWAY_REQUIRED_ENV: 'MCP_REQUIRED',
     botInjectedEnv, clearBotmuxPromptEnv: noop, applyCodexInstanceEnv: noop,
-    applySessionOwnerEnv, applyOncallTraceDirEnv, applyOncallBytedcliTraceBinEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false,
+    applySessionOwnerEnv, applyOncallTraceDirEnv, applyOncallBytedcliTraceBinEnv, applySessionTagPathEnv: noop, usesLarkToolBinding: () => false, isWorkflowWorker: () => false, workflowLarkBindingMode: () => false,
     cleanupLarkToolBinding: noop, resolveIdentityStorageModel: () => 'none',
     prepareTurnGitConfigEnv: noop, parseDaemonIpcPort: noop, prepareLarkToolEnv: noop,
     workerCliExecutionReport: () => undefined,

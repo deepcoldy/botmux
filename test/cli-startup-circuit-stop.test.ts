@@ -205,6 +205,7 @@ describe('startup circuit stops the exact failed input batch', () => {
     // retry stop in this generation or roll back the commit-unknown claim.
     for (const turnId of ['first', 'second', 'third']) {
       expect(h.scope.emittedTurnTerminals.statusOf('startup-test', turnId)).toBe('failed');
+      expect(h.scope.emittedTurnTerminals.retryPayload('startup-test', turnId, undefined, 'failed')).toBeUndefined();
     }
     expect(h.scope.inflightInputs.takeCarryOver()).toEqual([]);
     expect(h.scope.inflightInputs.takeStartedCarryOver()).toEqual([]);
@@ -415,6 +416,7 @@ function exitHarness(cliId = 'pi') {
   const h = harness(cliId);
   Object.assign(h.scope, {
     backend: {}, actuallyReattachedPersistent: false,
+    onlyloopsRunnerState: {},
     spawnStartedAtMs: Date.now(), startupNativeInputSeen: false,
     // The quiet screen was heuristically accepted as ready, but has not
     // produced a single native user/final record.

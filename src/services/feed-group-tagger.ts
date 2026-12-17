@@ -36,13 +36,28 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { getBot, getBotClient, effectiveBotDisplayName, type BotState } from '../bot-registry.js';
+import { recoveryCanTalk } from '../core/recovery-talk-admission.js';
 import { config } from '../config.js';
-import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
+import { resolveOwnerUserToken, resolveUserToken, generateAuthUrl, trackAuthorizationCodeRequest, FEED_GROUP_OAUTH_SCOPES } from '../utils/user-token.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { sendUserMessage } from '../im/lark/client.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
+import {
+  deliverUserAuthorizationCard,
+  registerUserAuthorizationCardRecoveryHandler,
+  type UserAuthorizationCardRecoveryBinding,
+} from '../core/user-authorization-card.js';
 import { t, localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { getSessionGroup, setSessionGroupFeedGroup } from './session-groups-store.js';
+import {
+  completePendingFeedGroupContinuation,
+  feedGroupContinuation,
+  listPendingFeedGroupContinuations,
+  registerPendingFeedGroupContinuation,
+  type FeedGroupAuthorizationContinuation,
+} from './feed-group-pending.js';
+import { feedItemAlreadyAbsent } from './feed-group-idempotency.js';
 
 /** 连 bot 显示名都拿不到时的最后兜底（多 bot 下毫无区分度，仅作保底）。 */
 const DEFAULT_TAG_NAME = 'Botmux群会话';
@@ -149,6 +164,8 @@ interface TagCache {
   configuredName?: string;
   /** Epoch ms of the last owner nudge (throttle, shared by both modes). */
   lastAuthNudgeAt?: number;
+  /** OAuth generation owning the nudge; prevents old completions clearing newer throttles. */
+  lastAuthNudgeState?: string;
 }
 
 function cachePath(appId: string): string {
@@ -180,6 +197,21 @@ function nudgeThrottled(appId: string): boolean {
   cache.lastAuthNudgeAt = now;
   saveCache(appId, cache);
   return false;
+}
+
+/** Peek the throttle window without consuming it; paired with {@link markNudgeThrottled}. */
+function peekNudgeThrottled(appId: string): boolean {
+  const cache = loadCache(appId);
+  return !!cache.lastAuthNudgeAt && Date.now() - cache.lastAuthNudgeAt < NUDGE_INTERVAL_MS;
+}
+
+/** Consume one nudge window only once a grant/card issuance actually succeeded. */
+function markNudgeThrottled(appId: string, state?: string): void {
+  const cache = loadCache(appId);
+  cache.lastAuthNudgeAt = Date.now();
+  if (state) cache.lastAuthNudgeState = state;
+  else delete cache.lastAuthNudgeState;
+  saveCache(appId, cache);
 }
 
 // ─── 自愈：分组 / 标签「已不存在」的判定与缓存丢弃（两种模式共用） ──────────────
@@ -470,40 +502,154 @@ async function callFeedGroupApi(
   }
 }
 
-/** 从授权链接里取出本次真正使用的 `redirect_uri`；取不到就退回默认 loopback。 */
-function redirectUriOf(authUrl: string): string {
-  try {
-    return new URL(authUrl).searchParams.get('redirect_uri') || 'http://127.0.0.1:9768/callback';
-  } catch {
-    return 'http://127.0.0.1:9768/callback';
-  }
-}
+const FEED_GROUP_CARD_RECOVERY_KIND = 'feed-group-v1';
 
-async function maybeNudgeOwnerForAuth(larkAppId: string, ownerOpenId: string, reason: string): Promise<void> {
-  if (nudgeThrottled(larkAppId)) return;
+/** Recovery follows the same live talk admission as the session-group owner. */
+function feedGroupAuthorizationStillCurrent(larkAppId: string, ownerOpenId: string, chatId: string): boolean {
   try {
     const cfg = getBot(larkAppId).config;
-    const { authUrl } = generateAuthUrl(
-      cfg.larkAppId,
-      cfg.larkAppSecret,
-      normalizeBrand(cfg.brand),
-      FEED_GROUP_OAUTH_SCOPES,
-      // 飞书「消息分组」是 owner 自己的收件箱侧边栏，所以这个授权本就只能是他本人
-      // 的；归属写明 owner，别让它落到 per-app 文件里跟别人的 token 混在一起。
-      ownerOpenId,
-      cfg.openApiBaseUrl,
+    if (resolveTagMode(cfg.sessionGroup?.tag) !== 'feed-group') return false;
+    // Session-group provenance maps chat/global grants back to their source DM.
+    // Supplying p2p also preserves the private-intake p2pOpen leg for legacy
+    // entries without provenance; canTalk still applies blocked users and every
+    // current grant/expiry check instead of equating talk with operator rights.
+    return recoveryCanTalk(larkAppId, chatId, ownerOpenId, undefined, undefined, 'p2p');
+  } catch { return false; }
+}
+
+function issueFeedGroupAuthorization(
+  larkAppId: string,
+  ownerOpenId: string,
+  continuation: FeedGroupAuthorizationContinuation,
+) {
+  const { chatId } = continuation;
+  if (!feedGroupAuthorizationStillCurrent(larkAppId, ownerOpenId, chatId)) throw new Error('feed_group_owner_changed');
+  const cfg = getBot(larkAppId).config;
+  syncHostedOAuthTransport(cfg);
+  const { authUrl, state } = generateAuthUrl(
+    cfg.larkAppId,
+    cfg.larkAppSecret,
+    normalizeBrand(cfg.brand),
+    FEED_GROUP_OAUTH_SCOPES,
+    ownerOpenId,
+    cfg.openApiBaseUrl,
+    cfg.clientAssertion,
+  );
+  return trackAuthorizationCodeRequest({
+    appId: cfg.larkAppId,
+    appSecret: cfg.larkAppSecret,
+    brand: normalizeBrand(cfg.brand),
+    openId: ownerOpenId,
+    state,
+    authUrl,
+    isCurrent: () => feedGroupAuthorizationStillCurrent(larkAppId, ownerOpenId, chatId),
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+}
+
+function clearAuthNudgeThrottle(binding: UserAuthorizationCardRecoveryBinding): void {
+  const cache = loadCache(binding.appId);
+  if (cache.lastAuthNudgeAt === undefined) return;
+  // State is a generation identity, unlike millisecond timestamps. A retry may
+  // clear only its own card's throttle, even if a newer card was issued in the
+  // same millisecond. Legacy caches without state retain the timestamp fallback.
+  if (cache.lastAuthNudgeState) {
+    if (cache.lastAuthNudgeState !== binding.state) return;
+  } else if (cache.lastAuthNudgeAt > binding.updatedAt) return;
+  delete cache.lastAuthNudgeAt;
+  delete cache.lastAuthNudgeState;
+  saveCache(binding.appId, cache);
+}
+
+registerUserAuthorizationCardRecoveryHandler(FEED_GROUP_CARD_RECOVERY_KIND, {
+  isCurrent: binding => {
+    const continuation = feedGroupContinuation(binding.recovery.payload);
+    return !!continuation && feedGroupAuthorizationStillCurrent(binding.appId, binding.openId, continuation.chatId);
+  },
+  resume: binding => {
+    const continuation = feedGroupContinuation(binding.recovery.payload);
+    if (!continuation
+      || !feedGroupAuthorizationStillCurrent(binding.appId, binding.openId, continuation.chatId)) throw new Error('feed_group_owner_changed');
+    const cfg = getBot(binding.appId).config;
+    syncHostedOAuthTransport(cfg);
+    return trackAuthorizationCodeRequest({
+      appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, brand: normalizeBrand(cfg.brand),
+      openId: binding.openId, state: binding.state, authUrl: binding.authUrl,
+      scopes: binding.scopes, expiresAt: binding.expiresAt,
+      isCurrent: () => feedGroupAuthorizationStillCurrent(binding.appId, binding.openId, continuation.chatId),
+      ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+      ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+    });
+  },
+  restart: async binding => {
+    const continuation = feedGroupContinuation(binding.recovery.payload);
+    if (!continuation) throw new Error('invalid_feed_group_continuation');
+    return issueFeedGroupAuthorization(binding.appId, binding.openId, continuation);
+  },
+  completed: async (binding: UserAuthorizationCardRecoveryBinding) => {
+    if (!feedGroupContinuation(binding.recovery.payload)) return false;
+    clearAuthNudgeThrottle(binding);
+    const pending = listPendingFeedGroupContinuations(binding.appId, binding.openId);
+    if (pending.length === 0) return true;
+    const cfg = getBot(binding.appId).config;
+    const token = await resolveOwnerUserToken(
+      cfg.larkAppId, cfg.larkAppSecret, normalizeBrand(cfg.brand), binding.openId, cfg.openApiBaseUrl,
     );
+    if (!token) return 'auth_required';
+    for (const continuation of pending) {
+      if (!feedGroupAuthorizationStillCurrent(binding.appId, binding.openId, continuation.chatId)) return false;
+      const options = { suppressAuthNudge: true } as const;
+      const done = continuation.operation === 'close'
+        ? (await tagClosedSessionGroup(binding.appId, continuation.chatId, continuation.sessionId, options)).status !== 'failed'
+        : await tagSessionGroup(binding.appId, continuation.chatId, binding.openId, options);
+      if (!done) return false;
+      await completePendingFeedGroupContinuation(binding.appId, binding.openId, continuation);
+    }
+    return listPendingFeedGroupContinuations(binding.appId, binding.openId).length === 0;
+  },
+});
+
+async function maybeNudgeOwnerForAuth(
+  larkAppId: string,
+  ownerOpenId: string,
+  reason: string,
+  continuation: FeedGroupAuthorizationContinuation,
+): Promise<void> {
+  try {
+    await registerPendingFeedGroupContinuation(larkAppId, ownerOpenId, continuation);
+  } catch (err) {
+    logger.warn(`[session-tag] pending continuation persist failed: ${err}`);
+    return;
+  }
+  if (peekNudgeThrottled(larkAppId)) return;
+  try {
+    const cfg = getBot(larkAppId).config;
     const loc = localeForBot(larkAppId);
-    await sendUserMessage(
-      larkAppId,
-      ownerOpenId,
-      // 回跳地址按本次授权链接实际使用的 redirect_uri 说，别写死 127.0.0.1：
-      // 配了 oauthRedirectBase / 平台绑定 / 反代时它是 `<base>/oauth/callback`，
-      // 那种情况下浏览器根本不会跳 loopback，照抄那句话只会把用户带偏。
-      t('sg.tag_auth_nudge', { reason, url: authUrl, redirect: redirectUriOf(authUrl) }, loc),
-      'text',
-    );
-    logger.info(`[session-tag] sent auth nudge to owner ${ownerOpenId.substring(0, 12)} (${reason})`);
+    // Issuance re-validates live owner/policy and can throw for a removed user;
+    // do not consume the app-level throttle on a nudge that never goes out.
+    const authorization = issueFeedGroupAuthorization(larkAppId, ownerOpenId, continuation);
+    markNudgeThrottled(larkAppId, authorization.state);
+    const result = await deliverUserAuthorizationCard({
+      appId: cfg.larkAppId,
+      botName: effectiveBotDisplayName(getBot(larkAppId)),
+      openId: ownerOpenId,
+      locale: loc,
+      notice: t('sg.tag_auth_notice', { reason }, loc),
+      privateChat: true,
+      authorization,
+      // This path is already the owner's DM. A second public/private hint would
+      // be noise; deliverUserAuthorizationCard still retries the SAME card by DM.
+      replyText: async () => undefined,
+      replyCard: card => sendUserMessage(larkAppId, ownerOpenId, card, 'interactive'),
+      isCurrent: () => feedGroupAuthorizationStillCurrent(larkAppId, ownerOpenId, continuation.chatId),
+      recovery: { kind: FEED_GROUP_CARD_RECOVERY_KIND, payload: { ...continuation } },
+    });
+    if (result.delivery === 'inline' || result.delivery === 'dm') {
+      logger.info(`[session-tag] sent interactive auth nudge to owner ${ownerOpenId.substring(0, 12)} (${reason})`);
+    } else {
+      logger.warn(`[session-tag] interactive auth nudge was not delivered (${result.delivery})`);
+    }
   } catch (err) {
     logger.warn(`[session-tag] auth nudge failed: ${err}`);
   }
@@ -548,10 +694,17 @@ async function findFeedGroupByName(brandHost: string, userToken: string, name: s
   return null;
 }
 
+interface FeedGroupTagOptions {
+  /** Automatic completion must never recursively mint another authorization card. */
+  suppressAuthNudge?: boolean;
+}
+
 /** 一次 feed-group 打标链路里到处要传的东西，打包成一个 ctx 免得参数列表爆炸。 */
 interface FeedGroupCtx {
   larkAppId: string;
+  chatId: string;
   ownerOpenId: string;
+  suppressAuthNudge: boolean;
   /** 品牌对应的 open-apis host。 */
   host: string;
   userToken: string;
@@ -617,7 +770,7 @@ async function createOrReuseFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGr
 
   if (!created.ok) {
     logger.warn(`[session-tag] feed group create "${actualName}" failed: code=${created.code} ${created.msg}`);
-    if (created.authProblem) void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, `code_${created.code}`);
+    if (created.authProblem && !ctx.suppressAuthNudge) void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, `code_${created.code}`, { operation: 'tag', chatId: ctx.chatId });
     return null;
   }
   const groupId = created.data?.group_id;
@@ -703,7 +856,13 @@ async function ensureFeedGroup(ctx: FeedGroupCtx): Promise<ResolvedFeedGroup | n
   return { groupId: cache.groupId, actualName: cache.name ?? name };
 }
 
-async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: string, name: string): Promise<void> {
+async function tagViaFeedGroup(
+  larkAppId: string,
+  chatId: string,
+  ownerOpenId: string,
+  name: string,
+  options: FeedGroupTagOptions,
+): Promise<boolean> {
   const cfg = getBot(larkAppId).config;
   const brand = normalizeBrand(cfg.brand);
   const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
@@ -713,13 +872,16 @@ async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: s
   const userToken = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, ownerOpenId, cfg.openApiBaseUrl);
   if (!userToken) {
     logger.info(`[session-tag] no user token for ${larkAppId}; skip feed-group tagging ${chatId.substring(0, 12)}`);
-    void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, 'no_token');
-    return;
+    if (!options.suppressAuthNudge) void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, 'no_token', { operation: 'tag', chatId });
+    return false;
   }
 
-  const ctx: FeedGroupCtx = { larkAppId, ownerOpenId, host, userToken, name, budget: { left: 1 } };
+  const ctx: FeedGroupCtx = {
+    larkAppId, chatId, ownerOpenId, host, userToken, name, budget: { left: 1 },
+    suppressAuthNudge: options.suppressAuthNudge === true,
+  };
   let group = await ensureFeedGroup(ctx);
-  if (!group) return;
+  if (!group) return false;
 
   const addItem = (groupId: string) => callFeedGroupApi(host, userToken, 'POST',
     `/open-apis/im/v1/groups/${encodeURIComponent(groupId)}/batch_add_item`, {
@@ -736,23 +898,24 @@ async function tagViaFeedGroup(larkAppId: string, chatId: string, ownerOpenId: s
     );
     forgetFeedGroup(larkAppId);
     const rebuilt = await ensureFeedGroup(ctx);
-    if (!rebuilt) return;
+    if (!rebuilt) return false;
     group = rebuilt;
     logger.info(`[session-tag] feed group rebuilt/reused "${group.actualName}" (${group.groupId}); retrying tag`);
     added = await addItem(group.groupId);
   }
   if (!added.ok) {
     logger.warn(`[session-tag] feed group add ${chatId.substring(0, 12)} failed: code=${added.code} ${added.msg}`);
-    if (added.authProblem) void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, `code_${added.code}`);
-    return;
+    if (added.authProblem && !ctx.suppressAuthNudge) void maybeNudgeOwnerForAuth(larkAppId, ownerOpenId, `code_${added.code}`, { operation: 'tag', chatId });
+    return false;
   }
   const failed = added.data?.failed_items;
   if (Array.isArray(failed) && failed.length > 0) {
     logger.warn(`[session-tag] feed group add ${chatId.substring(0, 12)} partially failed: ${JSON.stringify(failed)}`);
-    return;
+    return false;
   }
   setSessionGroupFeedGroup(chatId, ownerOpenId, group.groupId);
   logger.info(`[session-tag] tagged ${chatId.substring(0, 12)} into feed group "${group.actualName}" (${group.groupId})`);
+  return true;
 }
 
 /** Explicit /g tag: belongs to the invoking user, never the configured owner.
@@ -813,37 +976,46 @@ export function resolveTagMode(
  * Tag one freshly-born session group per the bot's `sessionGroup.tag` config.
  * Fire-and-forget from the birth flow — never throws.
  */
-async function applySessionGroupTag(larkAppId: string, chatId: string, ownerOpenId: string): Promise<void> {
+async function applySessionGroupTag(
+  larkAppId: string,
+  chatId: string,
+  ownerOpenId: string,
+  options: FeedGroupTagOptions,
+): Promise<boolean> {
   try {
     const state = getBot(larkAppId);
     const tag = state.config.sessionGroup?.tag ?? {};
     const mode = resolveTagMode(tag);
-    if (mode === 'off') return;
+    if (mode === 'off') return true;
     // 两种模式共用同一条回落链：配置名 → 「<bot 显示名>会话」→ 旧默认名。
     const name = resolveSessionTagName({
       configuredName: tag.name,
       botDisplayName: botDisplayLabel(state),
       locale: localeForBot(larkAppId),
     });
-    if (mode === 'feed-group') {
-      await tagViaFeedGroup(larkAppId, chatId, ownerOpenId, name);
-      return;
-    }
+    if (mode === 'feed-group') return tagViaFeedGroup(larkAppId, chatId, ownerOpenId, name, options);
     await tagViaChatTag(larkAppId, chatId, ownerOpenId, name);
+    return true;
   } catch (err) {
     logger.warn(`[session-tag] tagging ${chatId.substring(0, 12)} threw: ${err}`);
+    return false;
   }
 }
 
 /** In-flight birth tagging; close must not race a late add to the original group. */
-const pendingTags = new Map<string, Promise<void>>();
+const pendingTags = new Map<string, Promise<unknown>>();
 
 /** Tag at birth, retaining the promise until close can safely follow its writes. */
-export async function tagSessionGroup(larkAppId: string, chatId: string, ownerOpenId: string): Promise<void> {
+export async function tagSessionGroup(
+  larkAppId: string,
+  chatId: string,
+  ownerOpenId: string,
+  options: FeedGroupTagOptions = {},
+): Promise<boolean> {
   const key = JSON.stringify([larkAppId, chatId, ownerOpenId]);
-  const pending = (pendingTags.get(key) ?? Promise.resolve()).then(() => applySessionGroupTag(larkAppId, chatId, ownerOpenId));
+  const pending = (pendingTags.get(key) ?? Promise.resolve()).then(() => applySessionGroupTag(larkAppId, chatId, ownerOpenId, options));
   pendingTags.set(key, pending);
-  try { await pending; }
+  try { return await pending; }
   finally { if (pendingTags.get(key) === pending) pendingTags.delete(key); }
 }
 
@@ -858,7 +1030,12 @@ export type ClosedSessionTagResult =
  * feed group. Uses the birth owner's OAuth, adds before removing, and never
  * renames/deletes the shared active group. Called only by explicit /close.
  */
-export async function tagClosedSessionGroup(larkAppId: string, chatId: string, sessionId: string): Promise<ClosedSessionTagResult> {
+export async function tagClosedSessionGroup(
+  larkAppId: string,
+  chatId: string,
+  sessionId: string,
+  options: FeedGroupTagOptions = {},
+): Promise<ClosedSessionTagResult> {
   try {
     const state = getBot(larkAppId);
     const tag = state.config.sessionGroup?.tag;
@@ -875,7 +1052,7 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     const host = larkHosts(brand, cfg.openApiBaseUrl).openApi;
     const token = await resolveOwnerUserToken(cfg.larkAppId, cfg.larkAppSecret, brand, owner, cfg.openApiBaseUrl);
     if (!token) {
-      void maybeNudgeOwnerForAuth(larkAppId, owner, 'no_token');
+      if (!options.suppressAuthNudge) void maybeNudgeOwnerForAuth(larkAppId, owner, 'no_token', { operation: 'close', chatId, sessionId });
       return { status: 'failed' };
     }
     const signal = AbortSignal.timeout(10_000);
@@ -911,8 +1088,11 @@ export async function tagClosedSessionGroup(larkAppId: string, chatId: string, s
     if (sourceId && sourceId !== targetId) {
       const removed = await callFeedGroupApi(host, token, 'POST',
         `/open-apis/im/v1/groups/${encodeURIComponent(sourceId)}/batch_remove_item`, items, signal);
-      if ((!removed.ok && !isFeedGroupGone(removed))
-        || (Array.isArray(removed.data?.failed_items) && removed.data.failed_items.length > 0)) {
+      // A retry after the remove already succeeded reports the exact chat as
+      // absent (230005); treat that as done so the durable continuation drains.
+      const alreadyAbsent = feedItemAlreadyAbsent(removed.data, chatId);
+      if ((!removed.ok && !isFeedGroupGone(removed) && !alreadyAbsent)
+        || (Array.isArray(removed.data?.failed_items) && removed.data.failed_items.length > 0 && !alreadyAbsent)) {
         logger.warn(`[session-tag] active group removal failed: code=${removed.code}`);
         return { status: 'failed' };
       }

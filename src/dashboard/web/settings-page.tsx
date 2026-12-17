@@ -2,7 +2,8 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dropdownLabel } from './dashboard-components.js';
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
-import { useT } from './react-hooks.js';
+import { useStoreSelector, useT } from './react-hooks.js';
+import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, SESSION_TITLE_MODES, type SessionTitleMode } from '../../core/session-title-mode.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
@@ -21,12 +22,19 @@ import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js'
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
+import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import {
+  normalizeCompiledWikiConfig,
+  WIKI_L1_HARD_MAX_BYTES,
+  WIKI_L1_HARD_MAX_LINES,
+  type CompiledWikiConfig,
+} from '../../core/wiki/types.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { TASK_ROUTING_LIMITS, type TaskRoutingMatcherMode } from '../../core/task-routing/model.js';
@@ -63,6 +71,7 @@ interface DashboardSettings {
   taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
   localCliOpenMode: 'attach' | 'resume';
+  sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
   herdrTraexPlugin: {
     enabled: boolean;
@@ -144,6 +153,7 @@ interface DashboardSettings {
   executionConcurrency: import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig | null;
   promptCache: PromptCacheConfig | null;
   providerRecovery: ProviderRecoveryConfig | null;
+  compiledWiki: CompiledWikiConfig | null;
   multiTopic: { enabled: boolean; taskTreeCard: boolean };
   taskRouting: import('../../core/task-routing/model.js').TaskRoutingGlobalConfig & {
     enabled: boolean;
@@ -156,8 +166,11 @@ interface DashboardSettings {
     }>;
   };
   remoteAccess: boolean;
-  /** OAuth 回跳基址；'' = 未配置（退回 127.0.0.1 粘贴流程）。 */
+  /** 持久化的手填 OAuth 回跳基址；'' = 未手填。 */
   oauthRedirectBase: string;
+  /** 实际生效的 OAuth 回跳基址；null = 本机回环。 */
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   /** GitHub Release 下载代理（二进制自更新）；'' = 未配置（读 HTTPS_PROXY / HTTP_PROXY）。 */
   httpProxy: string;
   scheduleTimeZone: string;
@@ -283,6 +296,7 @@ export function parseSettings(s: any): DashboardSettings {
       : 3,
     enableLocalCliOpen: s?.enableLocalCliOpen === true,
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
+    sessionTitleMode: isSessionTitleMode(s?.sessionTitleMode) ? s.sessionTitleMode : DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: s?.chatBotDiscovery !== false,
     herdrTraexPlugin: {
       enabled: s?.herdrTraexPlugin?.enabled === true,
@@ -380,6 +394,7 @@ export function parseSettings(s: any): DashboardSettings {
       ? s.executionConcurrency as import('../../core/execution-capacity-policy.js').ExecutionConcurrencyConfig : null,
     promptCache: readPromptCacheConfig(s?.promptCache) ?? null,
     providerRecovery: readProviderRecoveryConfig(s?.providerRecovery) ?? null,
+    compiledWiki: normalizeCompiledWikiConfig(s?.compiledWiki) ?? null,
     multiTopic: { enabled: s?.multiTopic?.enabled === true, taskTreeCard: s?.multiTopic?.taskTreeCard === true },
     taskRouting: {
       ...s?.taskRouting,
@@ -388,6 +403,14 @@ export function parseSettings(s: any): DashboardSettings {
     },
     remoteAccess: s?.remoteAccess === true,
     oauthRedirectBase: typeof s?.oauthRedirectBase === 'string' ? s.oauthRedirectBase : '',
+    effectiveOAuthRedirectBase: typeof s?.effectiveOAuthRedirectBase === 'string' && s.effectiveOAuthRedirectBase
+      ? s.effectiveOAuthRedirectBase
+      : null,
+    oauthRedirectBaseSource: s?.oauthRedirectBaseSource === 'manual'
+      || s?.oauthRedirectBaseSource === 'platform_auto'
+      || s?.oauthRedirectBaseSource === 'loopback'
+      ? s.oauthRedirectBaseSource
+      : (typeof s?.oauthRedirectBase === 'string' && s.oauthRedirectBase.trim() ? 'manual' : 'loopback'),
     httpProxy: typeof s?.httpProxy === 'string' ? s.httpProxy : '',
     scheduleTimeZone: typeof s?.scheduleTimeZone === 'string' ? s.scheduleTimeZone : '',
     hostTimeZone: typeof s?.hostTimeZone === 'string' && s.hostTimeZone ? s.hostTimeZone : 'UTC',
@@ -420,6 +443,7 @@ export function SettingsPage() {
   const timersRef = useRef<Set<number>>(new Set());
   const updatePollStopRef = useRef<(() => void) | null>(null);
   const [settings, setSettings] = useState<DashboardSettings | null>(null);
+  const sharedTitleMode = useStoreSelector(snapshot => snapshot.sessionTitleMode);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [canWrite, setCanWrite] = useState(true);
@@ -498,6 +522,7 @@ export function SettingsPage() {
   }, []);
 
   const loadSettings = useCallback(async () => {
+    const revision = store.sessionTitleModeRevision;
     try {
       const r = await fetch('/api/settings');
       const body = await r.json().catch(() => ({}));
@@ -509,6 +534,7 @@ export function SettingsPage() {
         return;
       }
       setSettings(parseSettings(body.settings));
+      store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setCanWrite(body.authed === true);
       setBound(body.bound === true);
       setLoadError(null);
@@ -579,6 +605,7 @@ export function SettingsPage() {
   ): Promise<void> {
     if (!settings) return;
     const before = settings;
+    const revision = store.sessionTitleModeRevision;
     setSettings(optimistic(settings));
     setSavingKey(key);
     setSettingsMsg({ text: tr('settings.saving') });
@@ -596,6 +623,7 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
       store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
@@ -617,10 +645,12 @@ export function SettingsPage() {
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
       try {
+        const currentRevision = store.sessionTitleModeRevision;
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
           const confirmed = parseSettings(confirmedBody.settings);
+          store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
           setSettings(confirmed);
           ui.publicReadOnly = confirmed.publicReadOnly;
           store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
@@ -923,7 +953,7 @@ export function SettingsPage() {
 
   const settingsBody = settings ? (
     <SettingsBody
-      settings={settings}
+      settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
       canWrite={canWrite}
       bound={bound}
       savingKey={savingKey}
@@ -1028,6 +1058,7 @@ export function SettingsBody(props: {
     { value: 'all' as const, label: tr('settings.repoPickerModeAll') },
     { value: 'repos' as const, label: tr('settings.repoPickerModeRepos') },
   ], [tr]);
+  const titleOptions = SESSION_TITLE_MODES.map(value => ({ value, label: tr(`settings.sessionTitleMode.${value}`) }));
   const localCliModeOptions = useMemo(() => [
     { value: 'attach' as const, label: tr('settings.localCliOpenModeAttach') },
     { value: 'resume' as const, label: tr('settings.localCliOpenModeResume') },
@@ -1073,11 +1104,18 @@ export function SettingsBody(props: {
           ) : null}
           <OAuthRedirectBaseRow
             value={settings.oauthRedirectBase}
+            effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
+            oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
               { oauthRedirectBase: value },
-              s => ({ ...s, oauthRedirectBase: value }),
+              s => ({
+                ...s,
+                oauthRedirectBase: value,
+                effectiveOAuthRedirectBase: value || null,
+                oauthRedirectBaseSource: value ? 'manual' : 'loopback',
+              }),
             )}
           />
         </SettingsBlock>
@@ -1103,6 +1141,24 @@ export function SettingsBody(props: {
               s => ({ ...s, larkOpenApiBaseUrls: { ...s.larkOpenApiBaseUrls, lark: value } }),
             )}
           />
+        </SettingsBlock>
+        <SettingsBlock id="settings-sessions" title={tr('settings.sectionSessions')}>
+          <div className="settings-field-row">
+            <FieldTitle>{tr('settings.sessionTitleMode')}</FieldTitle>
+            <DropdownMenu
+              className="settings-field-menu"
+              ariaLabel={tr('settings.sessionTitleMode')}
+              disabled={dis || savingKey === 'sessionTitleMode'}
+              value={settings.sessionTitleMode}
+              label={dropdownLabel(titleOptions, settings.sessionTitleMode)}
+              options={titleOptions}
+              onChange={value => {
+                void props.onSave('sessionTitleMode', { sessionTitleMode: value }, s => ({ ...s, sessionTitleMode: value }));
+              }}
+            />
+          </div>
+          <p className="hint">{tr('settings.sessionTitleModeHelp')}</p>
+          {settings.sessionTitleMode === 'summary' && <p className="hint">{tr('settings.sessionTitleSummaryHelp')}</p>}
         </SettingsBlock>
         <SettingsBlock id="settings-cards" title={tr('settings.sectionCards')}>
           <ToggleRow
@@ -1539,6 +1595,14 @@ export function SettingsBody(props: {
             value={settings.executionConcurrency}
             disabled={dis || savingKey === 'executionConcurrency'}
             onSave={next => props.onSave('executionConcurrency', { executionConcurrency: next }, s => ({ ...s, executionConcurrency: next }))}
+          />
+        </SettingsBlock>
+        <SettingsBlock id="settings-compiled-wiki" title={tr('settings.sectionCompiledWiki')}>
+          <p className="settings-help">{tr('settings.compiledWikiNote')}</p>
+          <CompiledWikiSettingsRow
+            value={settings.compiledWiki}
+            disabled={dis || savingKey === 'compiledWiki'}
+            onSave={next => props.onSave('compiledWiki', { compiledWiki: next }, s => ({ ...s, compiledWiki: next }))}
           />
         </SettingsBlock>
       </SettingsGroup>
@@ -2617,6 +2681,141 @@ export function WorktreeRootRow(props: {
   );
 }
 
+export function CompiledWikiSettingsRow(props: {
+  value: CompiledWikiConfig | null;
+  disabled: boolean;
+  onSave(value: CompiledWikiConfig | null): Promise<void> | void;
+}) {
+  const tr = useT();
+  const savedRoot = props.value?.root ?? '';
+  const savedMaxLines = props.value?.maxIndexLines != null ? String(props.value.maxIndexLines) : '';
+  const savedMaxBytes = props.value?.maxIndexBytes != null ? String(props.value.maxIndexBytes) : '';
+  const [root, setRoot] = useState(savedRoot);
+  const [maxLines, setMaxLines] = useState(savedMaxLines);
+  const [maxBytes, setMaxBytes] = useState(savedMaxBytes);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRoot(savedRoot);
+    setMaxLines(savedMaxLines);
+    setMaxBytes(savedMaxBytes);
+    setLocalError(null);
+  }, [savedRoot, savedMaxLines, savedMaxBytes]);
+
+  const submit = () => {
+    if (props.disabled) return;
+    const trimmedRoot = root.trim();
+    if (!trimmedRoot) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    let parsedLines: number | undefined;
+    if (maxLines.trim() !== '') {
+      const n = Number(maxLines.trim());
+      if (!Number.isInteger(n) || n < 1 || n > WIKI_L1_HARD_MAX_LINES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedLines = n;
+    }
+    let parsedBytes: number | undefined;
+    if (maxBytes.trim() !== '') {
+      const n = Number(maxBytes.trim());
+      if (!Number.isInteger(n) || n < 1024 || n > WIKI_L1_HARD_MAX_BYTES) {
+        setLocalError(tr('settings.compiledWikiInvalidBounds'));
+        return;
+      }
+      parsedBytes = n;
+    }
+    const next: CompiledWikiConfig = {
+      root: trimmedRoot,
+      ...(parsedLines !== undefined ? { maxIndexLines: parsedLines } : {}),
+      ...(parsedBytes !== undefined ? { maxIndexBytes: parsedBytes } : {}),
+    };
+    if (!normalizeCompiledWikiConfig(next, { strictBounds: true })) {
+      setLocalError(tr('settings.compiledWikiInvalidBounds'));
+      return;
+    }
+    setLocalError(null);
+    void props.onSave(next);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiRootHelp')}>{tr('settings.compiledWikiRoot')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.root"
+          type="text"
+          value={root}
+          placeholder={tr('settings.compiledWikiRootPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => { setRoot(event.currentTarget.value); setLocalError(null); }}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxLinesHelp')}>{tr('settings.compiledWikiMaxLines')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexLines"
+          type="number"
+          min={1}
+          max={WIKI_L1_HARD_MAX_LINES}
+          step={1}
+          value={maxLines}
+          placeholder={String(WIKI_L1_HARD_MAX_LINES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxLines(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.compiledWikiMaxBytesHelp')}>{tr('settings.compiledWikiMaxBytes')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          data-input="compiledWiki.maxIndexBytes"
+          type="number"
+          min={1024}
+          max={WIKI_L1_HARD_MAX_BYTES}
+          step={1}
+          value={maxBytes}
+          placeholder={String(WIKI_L1_HARD_MAX_BYTES)}
+          disabled={props.disabled}
+          onChange={event => { setMaxBytes(event.currentTarget.value); setLocalError(null); }}
+        />
+      </div>
+      <p className="settings-subfield-hint" data-compiled-wiki-hint>
+        {props.value
+          ? tr('settings.compiledWikiCurrent', { path: props.value.root })
+          : tr('settings.compiledWikiDisabled')}
+      </p>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          data-action="compiled-wiki-save"
+          disabled={props.disabled || !root.trim()}
+          onClick={submit}
+        >
+          {tr('settings.compiledWikiSave')}
+        </button>
+        {props.value ? (
+          <button
+            type="button"
+            data-action="compiled-wiki-clear"
+            disabled={props.disabled}
+            onClick={() => { setLocalError(null); void props.onSave(null); }}
+          >
+            {tr('settings.compiledWikiClear')}
+          </button>
+        ) : null}
+        {localError ? <small className="is-error" data-compiled-wiki-error>{`✗ ${localError}`}</small> : null}
+      </div>
+    </div>
+  );
+}
+
 export function SessionTmpRootRow(props: {
   value: string;
   disabled: boolean;
@@ -2863,26 +3062,34 @@ export function isValidOAuthRedirectBase(raw: string): boolean {
   }
 }
 
-/** OAuth 回跳基址：配了之后授权链接回跳 `<base>/oauth/callback`，Dashboard 自动收下，
- *  用户不用再复制粘贴回调 URL。留空 = 退回 127.0.0.1 粘贴流程。 */
+/** OAuth 回跳基址：手工值与平台自动派生值分开展示，清除时显式选择本机回环。 */
 export function OAuthRedirectBaseRow(props: {
   value: string;
+  effectiveOAuthRedirectBase: string | null;
+  oauthRedirectBaseSource: OAuthRedirectBaseSource;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
   const tr = useT();
-  const [draft, setDraft] = useState(props.value);
-  useEffect(() => setDraft(props.value), [props.value]);
+  const automatic = props.oauthRedirectBaseSource === 'platform_auto';
+  const displayedValue = automatic ? (props.effectiveOAuthRedirectBase ?? '') : props.value;
+  const [draft, setDraft] = useState(displayedValue);
+  useEffect(() => setDraft(displayedValue), [props.value, props.effectiveOAuthRedirectBase, props.oauthRedirectBaseSource]);
 
   // 与服务端同款归一：削尾斜杠。这样「保存的」和「看到的」是同一个串，也不会因为
   // 多一条斜杠让保存按钮永远亮着（服务端存的是削过的）。
   const trimmed = draft.trim().replace(/\/+$/, '');
-  // 空串是合法输入（=清除配置），只有「填了但不是 http(s) origin」才拦。
+  // 空串是合法输入（=明确选择本机回环），只有「填了但不是 http(s) origin」才拦。
   const valid = trimmed === '' || isValidOAuthRedirectBase(trimmed);
-  const dirty = trimmed !== props.value.trim().replace(/\/+$/, '');
+  // 自动地址只是展示值，不是待保存的手填值；编辑后才允许保存为 manual。
+  const dirty = trimmed !== displayedValue.trim().replace(/\/+$/, '');
   const submit = () => {
     if (props.disabled || !dirty || !valid) return;
     void props.onSave(trimmed);
+  };
+  const useLoopback = () => {
+    if (props.disabled) return;
+    void props.onSave('');
   };
 
   return (
@@ -2901,11 +3108,13 @@ export function OAuthRedirectBaseRow(props: {
         />
       </div>
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
-        {trimmed === ''
-          ? tr('settings.oauthRedirectBaseUnset')
-          : valid
-            ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
-            : tr('settings.oauthRedirectBaseInvalid')}
+        {automatic && !dirty && trimmed
+          ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
+          : trimmed === ''
+            ? tr('settings.oauthRedirectBaseLoopback')
+            : valid
+              ? tr('settings.oauthRedirectBasePreview', { url: `${trimmed}/oauth/callback` })
+              : tr('settings.oauthRedirectBaseInvalid')}
       </p>
       <div className="actions">
         <button
@@ -2916,6 +3125,16 @@ export function OAuthRedirectBaseRow(props: {
         >
           {tr('settings.oauthRedirectBaseUseCurrent')}
         </button>
+        {automatic ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-base-use-loopback"
+            disabled={props.disabled}
+            onClick={useLoopback}
+          >
+            {tr('settings.oauthRedirectBaseUseLoopback')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"

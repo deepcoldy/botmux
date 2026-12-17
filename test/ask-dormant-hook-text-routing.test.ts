@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => {
     )),
     updateSession: vi.fn(),
     getSession: vi.fn(),
+    handleCallbackUrl: vi.fn(async () => 'callback-result'),
     useFakeGetSession: false,
     forkWorker: vi.fn(),
   };
@@ -64,6 +65,11 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
   return { ...actual, resolveSender: (...args: any[]) => mocks.resolveSender(...args) };
 });
 
+vi.mock('../src/utils/user-token.js', async () => {
+  const actual = await vi.importActual<any>('../src/utils/user-token.js');
+  return { ...actual, handleCallbackUrl: (...args: any[]) => mocks.handleCallbackUrl(...args) };
+});
+
 vi.mock('../src/core/worker-pool.js', async () => {
   const actual = await vi.importActual<any>('../src/core/worker-pool.js');
   return { ...actual, forkWorker: (...args: any[]) => mocks.forkWorker(...args) };
@@ -95,6 +101,9 @@ import {
 } from '../src/core/ask-broker.js';
 import { createAskPersistStore, askKeyFor, type PersistedAsk } from '../src/core/ask-persist-store.js';
 import type { AskResult, CreateAskInput, PendingAsk } from '../src/core/ask-types.js';
+import { config } from '../src/config.js';
+import * as scheduleStore from '../src/services/schedule-store.js';
+import { stopScheduler } from '../src/core/scheduler.js';
 
 const APP = 'ask_dormant_route_app';
 const CHAT = 'oc_ask_dormant_route_chat';
@@ -355,6 +364,168 @@ describe('hook ask that is still waiting (unchanged behaviour)', () => {
     expect(settled).toHaveLength(1);
     expect(await waiting).toMatchObject({ kind: 'answered', comment: '继续等' });
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe('群聊闸只为作答放行的不 @ 话题回复（askTextReplyOnly）', () => {
+  const ROOT = 'om_ask_topic_root';
+
+  function seedThread(): ReturnType<typeof seedChatSession> {
+    const seeded = seedChatSession();
+    activeSessions.delete(sessionKey(CHAT, APP));
+    seeded.ds.scope = 'thread';
+    seeded.ds.session.rootMessageId = ROOT;
+    activeSessions.set(sessionKey(ROOT, APP), seeded.ds);
+    return seeded;
+  }
+
+  function threadEvent(messageId: string, text: string): any {
+    const event = makeEventData(messageId, text);
+    event.message.root_id = ROOT;
+    event.message.thread_id = 'omt_ask_topic';
+    return event;
+  }
+
+  function threadCtx(messageId: string): any {
+    return { ...makeCtx(messageId), scope: 'thread' as const, anchor: ROOT, askTextReplyOnly: true };
+  }
+
+  it('有待答卡：结算卡，文字不进会话', async () => {
+    const { send } = seedThread();
+    const waiting = registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit' });
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+
+    await handleThreadReply(threadEvent('om_unat_answer', '两个都不要'), threadCtx('om_unat_answer'));
+
+    expect(await waiting).toMatchObject({ kind: 'answered', comment: '两个都不要' });
+    expect(workerStrings(send)).not.toContain('两个都不要');
+  });
+
+  it('卡没收下（放行后卡已结算）：丢弃，不当新一轮输入进会话', async () => {
+    const { send } = seedThread();
+
+    await handleThreadReply(threadEvent('om_unat_late', '晚到的一句'), threadCtx('om_unat_late'));
+
+    expect(settled).toHaveLength(0);
+    expect(workerStrings(send)).not.toContain('晚到的一句');
+  });
+
+  function foldedChatCtx(messageId: string): any {
+    return {
+      ...makeCtx(messageId), scope: 'chat' as const, anchor: CHAT,
+      replyRootId: ROOT, regularGroupTopLevel: false, askTextReplyOnly: true,
+    };
+  }
+
+  it('chat/shared 折叠会话：scope=chat 仍按原始话题根结算，文字不进会话', async () => {
+    const { send } = seedChatSession();
+    const waiting = registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit' });
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+
+    await handleThreadReply(threadEvent('om_unat_folded_answer', '两个都不要'), foldedChatCtx('om_unat_folded_answer'));
+
+    expect(await waiting).toMatchObject({ kind: 'answered', comment: '两个都不要' });
+    expect(workerStrings(send)).not.toContain('两个都不要');
+  });
+
+  it('chat/shared 折叠会话：放行后卡已结算则丢弃，不进群会话', async () => {
+    const { send } = seedChatSession();
+
+    await handleThreadReply(threadEvent('om_unat_folded_late', '晚到的一句'), foldedChatCtx('om_unat_folded_late'));
+
+    expect(settled).toHaveLength(0);
+    expect(workerStrings(send)).not.toContain('晚到的一句');
+  });
+
+  it('chat/shared 折叠会话：非指定作答者无权时被丢弃，不进群会话', async () => {
+    const { send } = seedChatSession();
+    const waiting = registerAsk({
+      ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit', answererOpenId: 'ou_designated_answerer',
+    });
+    void waiting.catch(() => undefined);
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+
+    await handleThreadReply(threadEvent('om_unat_folded_unauthorized', '我来替他回答'), foldedChatCtx('om_unat_folded_unauthorized'));
+
+    expect(settled).toHaveLength(0);
+    expect(_getPending(cards[0]!.askId)?.settled).toBe(false);
+    expect(workerStrings(send)).not.toContain('我来替他回答');
+  });
+
+  it.each(['thread', 'chat'] as const)('post 标题藏 /schedule：%s 路径也不排程、不结算、不进 worker', async scope => {
+    const previousDataDir = config.session.dataDir;
+    config.session.dataDir = join(storeRoot, 'data');
+    scheduleStore.__resetScheduleStoreForTest();
+    scheduleStore.setScheduleScope(APP);
+    stopScheduler();
+    try {
+      const { send } = scope === 'thread' ? seedThread() : seedChatSession();
+      const waiting = registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit' });
+      void waiting.catch(() => undefined);
+      await vi.waitFor(() => expect(cards).toHaveLength(1));
+      const event = threadEvent(`om_unat_schedule_${scope}`, '每日17:50给我两个都不要');
+      event.message.message_type = 'post';
+      event.message.content = JSON.stringify({
+        zh_cn: {
+          title: '/schedule',
+          content: [[{ tag: 'text', text: '每日17:50给我两个都不要' }]],
+        },
+      });
+
+      await handleThreadReply(event, scope === 'thread'
+        ? threadCtx(`om_unat_schedule_${scope}`)
+        : foldedChatCtx(`om_unat_schedule_${scope}`));
+
+      expect(scheduleStore.listTasks(APP)).toEqual([]);
+      expect(settled).toHaveLength(0);
+      expect(_getPending(cards[0]!.askId)?.settled).toBe(false);
+      expect(workerStrings(send)).not.toContain('两个都不要');
+    } finally {
+      stopScheduler();
+      scheduleStore.__resetScheduleStoreForTest();
+      config.session.dataDir = previousDataDir;
+    }
+  });
+
+  it.each(['thread', 'chat'] as const)('OAuth callback 控制面：%s 路径也不消费、不结算、不进 worker', async scope => {
+    const { send } = scope === 'thread' ? seedThread() : seedChatSession();
+    const waiting = registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit' });
+    void waiting.catch(() => undefined);
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+    const callbackUrl = 'http://127.0.0.1:9768/callback?code=abc&state=xyz';
+    const event = threadEvent(`om_unat_callback_${scope}`, callbackUrl);
+
+    await handleThreadReply(event, scope === 'thread'
+      ? threadCtx(`om_unat_callback_${scope}`)
+      : foldedChatCtx(`om_unat_callback_${scope}`));
+
+    expect(mocks.handleCallbackUrl).not.toHaveBeenCalled();
+    expect(settled).toHaveLength(0);
+    expect(_getPending(cards[0]!.askId)?.settled).toBe(false);
+    expect(workerStrings(send)).not.toContain(callbackUrl);
+  });
+
+  it('多张待答卡无法判定时：提示引用对应卡片，且不说「按普通输入继续处理」，文字不进会话', async () => {
+    const { send } = seedThread();
+    void registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'native-user-input-async', requestId: 'native-one' });
+    void registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit', requestId: 'explicit-two' });
+    await vi.waitFor(() => expect(cards).toHaveLength(2));
+
+    await handleThreadReply(threadEvent('om_unat_ambiguous', '选第一个'), threadCtx('om_unat_ambiguous'));
+
+    const replied = JSON.stringify(mocks.replyMessage.mock.calls);
+    expect(replied).toContain('多张待答卡片');
+    expect(replied).not.toContain('按普通输入继续处理');
+    expect(settled).toHaveLength(0);
+    expect(workerStrings(send)).not.toContain('选第一个');
+  });
+
+  it('对照：没有作答专用标记的同一条消息照常进会话', async () => {
+    const { send } = seedThread();
+
+    await handleThreadReply(threadEvent('om_plain', '普通的一句'), { ...threadCtx('om_plain'), askTextReplyOnly: undefined });
+
+    expect(workerStrings(send)).toContain('普通的一句');
   });
 });
 

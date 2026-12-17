@@ -12,6 +12,8 @@ import { isPersonActorTurnId } from '../core/workflow-event-turn.js';
 import type { LinkRefMode } from '../services/link-ref-types.js';
 
 export interface PendingCliInput {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   scheduledRun?: Session['scheduledRun'];
   queueAfterActiveTurn?: true;
   /** Bot queue provenance. Followed replies still carry their own serial
@@ -106,6 +108,10 @@ export interface PendingCliInput {
    *  coalescing (earliest timestamp wins), requeue, promotion, and unsent-input
    *  persistence. */
   enqueuedAt?: number;
+  /** Internal unsent-journal lineage and first-save age. The journal stores these
+   *  in aligned file metadata rather than as user-input content; queue transforms
+   *  preserve them so repeated handoffs cannot renew an expired input. */
+  unsentInputRecovery?: { ids: string[]; savedAtMs: number };
 }
 
 export function isValidEnqueuedAt(value: unknown): value is number {
@@ -295,6 +301,7 @@ export function mergeQueuedCliInput(
   const sourceIds = (item: PendingCliInput) => item.structuredSourceTurnIds ?? (item.turnId ? [item.turnId] : []);
   tail.structuredSourceTurnIds = [...sourceIds(tail), ...sourceIds(next)];
   tail.content = `${tail.content}\n\n${next.content}`;
+  if (tail.displayText || next.displayText) tail.displayText = [tail.displayText, next.displayText].filter(Boolean).join("\n\n");
   if (!isPersonActorTurnId(tail.turnId) || isPersonActorTurnId(next.turnId)) {
     tail.turnId = next.turnId ?? tail.turnId;
   }
@@ -304,6 +311,14 @@ export function mergeQueuedCliInput(
     tail.enqueuedAt = Math.min(tailEnqueuedAt, nextEnqueuedAt);
   } else if (tailEnqueuedAt === undefined && nextEnqueuedAt !== undefined) {
     tail.enqueuedAt = nextEnqueuedAt;
+  }
+  const recoveries = [tail.unsentInputRecovery, next.unsentInputRecovery]
+    .filter((recovery): recovery is NonNullable<PendingCliInput['unsentInputRecovery']> => !!recovery);
+  if (recoveries.length > 0) {
+    tail.unsentInputRecovery = {
+      ids: [...new Set(recoveries.flatMap(recovery => recovery.ids))],
+      savedAtMs: Math.min(...recoveries.map(recovery => recovery.savedAtMs)),
+    };
   }
   return true;
 }
@@ -407,27 +422,31 @@ export interface SpawnEffectiveInitialPrompt<TCodexAppInput = unknown> {
   effectiveInitialPrompt: string;
   effectivePromptCodexAppInput?: TCodexAppInput;
   effectiveInitialSkillCatalogFingerprint?: string;
+  effectiveInitialWikiIndexFingerprint?: string;
 }
 
 /** Resolve the authoritative opening-turn prompt, structured input, and
- * embedded skill-catalog fingerprint consumed by the worker `init` handler
- * after `spawnCli` completes. Prefers the explicit `spawnCli` return value,
- * then the module-level last-spawn state, falling back to the incoming `init`
- * payload only when neither was produced (e.g. legacy test stubs). */
+ * embedded skill-catalog/wiki-index fingerprints consumed by the worker `init`
+ * handler after `spawnCli` completes. Prefers the explicit `spawnCli` return
+ * value, then the module-level last-spawn state, falling back to the incoming
+ * `init` payload only when neither was produced (e.g. legacy test stubs). */
 export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
   spawnResult?: SpawnEffectiveInitialPrompt<TCodexAppInput>;
   lastSpawnEffectiveInitialPrompt?: string;
   lastSpawnEffectivePromptCodexAppInput?: TCodexAppInput;
   lastSpawnInitialSkillCatalogFingerprint?: string;
+  lastSpawnInitialWikiIndexFingerprint?: string;
   fallbackPrompt: string;
   fallbackPromptCodexAppInput?: TCodexAppInput;
   fallbackPendingSkillCatalogFingerprint?: string;
+  fallbackPendingWikiIndexFingerprint?: string;
 }): SpawnEffectiveInitialPrompt<TCodexAppInput> {
   if (opts.spawnResult) {
     return {
       effectiveInitialPrompt: opts.spawnResult.effectiveInitialPrompt,
       effectivePromptCodexAppInput: opts.spawnResult.effectivePromptCodexAppInput,
       effectiveInitialSkillCatalogFingerprint: opts.spawnResult.effectiveInitialSkillCatalogFingerprint,
+      effectiveInitialWikiIndexFingerprint: opts.spawnResult.effectiveInitialWikiIndexFingerprint,
     };
   }
   return {
@@ -435,6 +454,8 @@ export function resolveInitEffectivePrompt<TCodexAppInput = unknown>(opts: {
     effectivePromptCodexAppInput: opts.lastSpawnEffectivePromptCodexAppInput ?? opts.fallbackPromptCodexAppInput,
     effectiveInitialSkillCatalogFingerprint: opts.lastSpawnInitialSkillCatalogFingerprint
       ?? opts.fallbackPendingSkillCatalogFingerprint,
+    effectiveInitialWikiIndexFingerprint: opts.lastSpawnInitialWikiIndexFingerprint
+      ?? opts.fallbackPendingWikiIndexFingerprint,
   };
 }
 

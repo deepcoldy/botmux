@@ -23,8 +23,8 @@ import type { ProtectedHttpEgressWorkerPolicy } from '../src/core/protected-http
 
 // Keep all real filesystem effects; intercept only the open boundary to
 // deterministically replace an intermediate directory while its fd is live.
-vi.mock('node:fs', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return { ...actual, openSync: vi.fn(actual.openSync) };
 });
 

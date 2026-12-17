@@ -15,6 +15,8 @@ export interface SessionLastTurn {
   outcome: TurnOutcome;
   /** daemon 确认结果的时刻（epoch ms）。delivered 时晚于最终回复送达。 */
   at: number;
+  /** 普通群值守 Trace 的最终消息回执时间，可能早于结算时间 at。 */
+  deliveredAt?: number;
   /** 这一轮开始的时刻（daemon 把输入交给 CLI）。daemon 重启前开始的轮没有。 */
   startedAt?: number;
   /** 最终回复第一行（仅 delivered）。 */
@@ -101,6 +103,7 @@ export function normalizeLastTurn(raw: unknown): SessionLastTurn | undefined {
     ? normalizePreStartDiagnosticDetail(r.detail) : undefined;
   const heldThrough = finiteMs(r.heldThrough);
   const startedAt = finiteMs(r.startedAt);
+  const deliveredAt = finiteMs(r.deliveredAt);
   const dispatchAttempt = finiteMs(r.dispatchAttempt);
   return {
     turnId,
@@ -108,6 +111,8 @@ export function normalizeLastTurn(raw: unknown): SessionLastTurn | undefined {
     at,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     ...(startedAt !== undefined && startedAt <= at ? { startedAt } : {}),
+    ...(r.outcome === 'delivered' && deliveredAt !== undefined && deliveredAt <= at
+      && (startedAt === undefined || deliveredAt >= startedAt) ? { deliveredAt } : {}),
     ...(summary ? { summary: summary.slice(0, TURN_SUMMARY_MAX_CHARS) } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(detail ? { detail } : {}),

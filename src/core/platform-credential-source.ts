@@ -75,9 +75,19 @@ function platformBindingKey(binding: NonNullable<ReturnType<Deps['readBinding']>
   return JSON.stringify([binding.platformUrl.replace(/\/+$/, ''), binding.machineId]);
 }
 
-export function activePlatformCredentialBindingKey(): string | undefined {
-  const binding = deps.readBinding();
+/** Only hosted transports select a URL-level binding; direct preserves the legacy primary lookup. */
+export function platformBindingUrlForTransport(transport: BotConfig['larkTransport']): string | undefined {
+  return transport?.mode === 'hosted' ? transport.platformUrl : undefined;
+}
+
+export function activePlatformCredentialBindingKey(platformUrl?: string): string | undefined {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformBindingKey(binding) : undefined;
+}
+
+/** Canonical URL shared by authorization and later identity selection. */
+export function activePlatformCredentialUrl(platformUrl?: string): string | undefined {
+  return deps.readBinding(platformUrl)?.platformUrl.replace(/\/+$/, '');
 }
 
 const realDeps: Deps = {
@@ -269,9 +279,9 @@ function toIdentity(
   };
 }
 
-/** The platform page a refused person should open (null when unbound). */
-export function platformAuthorizeUrl(): string | null {
-  const binding = deps.readBinding();
+/** The platform page a refused person should open (null when the selected platform is unbound). */
+export function platformAuthorizeUrl(platformUrl?: string): string | null {
+  const binding = deps.readBinding(platformUrl);
   return binding ? platformCredentialsUrl({ binding }) : null;
 }
 
@@ -287,6 +297,55 @@ export function hostedTurnGrantSourceFor(
 }
 
 /**
+ * Wire id shape enforced by the platform's credential endpoints
+ * (`credentialGrantID`): sessionId is mandatory on hosted requests and must
+ * match this set; turnId, when present, uses the same shape.
+ */
+const HOSTED_CREDENTIAL_WIRE_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+/**
+ * Resolve an ALS-carried ingress source reference into credential-request
+ * material for commands that run BEFORE the dispatch-time turn binding
+ * (`/login` on a brand-new topic/DM or an existing session where slash
+ * interception precedes bindForDispatch).
+ *
+ * Return semantics intentionally mirror {@link hostedTurnGrantSourceFor}:
+ *  - `undefined`: this bot is not on the hosted transport; the caller keeps the
+ *    ordinary bound-turn/direct path;
+ *  - `null`: hosted but the current message carries no valid, matching source —
+ *    the caller must fail closed instead of sending an unsigned request;
+ *  - material: turnProof/turnGrantId plus a digest computed over the exact
+ *    session/turn ids the caller will put on the wire.
+ *
+ * This never weakens {@link hostedTurnGrantSourceFor}: the ordinary gate still
+ * requires an explicit dispatch binding. Identity checks (app + authenticated
+ * message id) live in {@link HostedTurnProvenanceStore.sourceRequestGrant}.
+ */
+export function hostedTurnGrantSourceFromIngressRef(
+  botConfig: Pick<BotConfig, 'larkAppId' | 'larkTransport'>,
+  sourceRef: string | undefined,
+  expected: { messageId: string; sessionId: string; turnId: string },
+): HostedTurnGrantSource | null | undefined {
+  if (botConfig.larkTransport?.mode !== 'hosted') return undefined;
+  if (!sourceRef) return null;
+  if (!expected.messageId || !expected.sessionId || !expected.turnId) return null;
+  if (!HOSTED_CREDENTIAL_WIRE_ID_RE.test(expected.sessionId)
+    || !HOSTED_CREDENTIAL_WIRE_ID_RE.test(expected.turnId)) {
+    return null;
+  }
+  try {
+    return hostedTurnProvenance.sourceRequestGrant(sourceRef, {
+      appId: botConfig.larkAppId,
+      messageId: expected.messageId,
+      sessionId: expected.sessionId,
+      turnId: expected.turnId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve this turn's identity from the platform. Never throws.
  */
 export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs): Promise<PlatformIdentityResolution> {
@@ -295,8 +354,7 @@ export async function resolvePlatformIdentity(args: ResolvePlatformIdentityArgs)
   if (hostedTurn === null) {
     return { state: 'unavailable', detail: 'hosted turn source unavailable' };
   }
-  const binding = deps.readBinding(args.botConfig.larkTransport?.mode === 'hosted'
-    ? args.botConfig.larkTransport.platformUrl : undefined);
+  const binding = deps.readBinding(platformBindingUrlForTransport(args.botConfig.larkTransport));
   if (!binding) return { state: 'unbound' };
 
   const unionId = args.unionId !== undefined

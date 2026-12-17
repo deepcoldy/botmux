@@ -314,6 +314,7 @@ export type OpenPlatformAutomationResult =
         | 'owner_session_mismatch'
         | 'scope_mapping_failed'
         | 'event_verification_failed'
+        | 'external_http_delivery'
         | 'version_verification_failed'
         | 'visibility_unreadable'
         | 'network'
@@ -373,6 +374,15 @@ export interface OpenPlatformAutomationOptions {
   disableQrLogin?: boolean;
   /** Require all baseline events/callbacks and a published version to be proven before managed activation. */
   requireVerifiedEvents?: boolean;
+  /**
+   * 后台自愈/非交互式同步保护：在任何开放平台写入之前先只读核对事件与回调的
+   * 接收方式。若当前由外部 HTTP 地址接收（例如 eventMode/callbackMode=1），
+   * 立即停止本次自动配置，绝不切换成长连接（4）或创建/发布新版本。
+   *
+   * 交互式 setup、显式重新配置和本次新建应用不要传这个选项：那些流程本来就以
+   * 让 Botmux 长连接接管为目标。
+   */
+  preserveExternalEventMode?: boolean;
   /**
    * 「这个 app 是本次流程刚刚创建出来的」。**只有** setup / onboarding 的建应用链路
    * 能传 true。
@@ -1636,6 +1646,8 @@ export function buildCallbackSubscriptionPayload(appId: string, callbackMode: nu
 
 export interface OpenPlatformEventState {
   eventMode?: number;
+  /** Console's configured HTTP request URL, when the response exposes one. */
+  requestUrl?: string;
   /** 所有已订阅事件(顶层 events + 应用/用户身份分组的并集)。 */
   events: string[];
   appEvents: string[];
@@ -1644,7 +1656,26 @@ export interface OpenPlatformEventState {
 
 export interface OpenPlatformCallbackState {
   callbackMode?: number;
+  /** Console's configured HTTP callback URL, when the response exposes one. */
+  requestUrl?: string;
   callbacks: string[];
+}
+
+/** 开放平台「将事件/回调发送到开发者服务器（HTTP）」对应的 mode 值。 */
+export const EXTERNAL_HTTP_EVENT_MODE = 1;
+
+/**
+ * Whether a readback state positively identifies external HTTP delivery.
+ * Mode 4 (long connection) is authoritative even if a stale URL remains in
+ * the response. Unknown/unconfigured modes without an HTTP URL stay
+ * inconclusive rather than being treated as external.
+ */
+export function isExternalHttpDeliveryState(
+  state: { mode?: number; requestUrl?: string } | undefined,
+): boolean {
+  if (!state || state.mode === LONG_CONNECTION_EVENT_MODE) return false;
+  if (state.mode === EXTERNAL_HTTP_EVENT_MODE) return true;
+  return typeof state.requestUrl === 'string' && /^https?:\/\//i.test(state.requestUrl);
 }
 
 /** Extract the event mode and subscribed event ids from `/developers/v1/event/:clientId`. */
@@ -1669,6 +1700,7 @@ export function extractOpenPlatformEventState(payload: unknown): OpenPlatformEve
     : undefined;
   return {
     eventMode,
+    requestUrl: pickString(data, ['requestUrl', 'requestURL', 'eventRequestUrl', 'eventRequestURL']),
     events: uniqueStrings([...genericEvents, ...appEvents, ...userEvents]),
     appEvents,
     userEvents,
@@ -1683,7 +1715,11 @@ export function extractOpenPlatformCallbackState(payload: unknown): OpenPlatform
   const callbackMode = typeof data.callbackMode === 'number' && Number.isFinite(data.callbackMode)
     ? data.callbackMode
     : undefined;
-  return { callbackMode, callbacks: extractEventIds(data.callbacks) };
+  return {
+    callbackMode,
+    requestUrl: pickString(data, ['requestUrl', 'requestURL', 'callbackUrl', 'callbackURL']),
+    callbacks: extractEventIds(data.callbacks),
+  };
 }
 
 function extractEventIds(value: unknown): string[] {
@@ -1972,6 +2008,80 @@ export async function automateOpenPlatformSetup(
   // 所以这里以「本次 scope/update 是否真的发出且成功」作为保守近似：宁可偶尔
   // 多发一版，也不少发导致新权限不生效。
   let mutated = false;
+
+  const externalDeliverySkipResult = (detail: string): OpenPlatformAutomationResult => {
+    const message =
+      `检测到该应用当前通过外部 HTTP 地址接收事件或卡片回调（${detail}）。`
+      + '为避免切断现有入站推送，已停止后台自动配置：不会切换为长连接，也不会创建或发布新版本。'
+      + `如确认要改由本机 Botmux 长连接接管，请先停用外部 HTTP 托管，再显式运行 \`botmux setup configure ${options.appId}\`；否则无需处理。`;
+    console.warn(`[${options.appId}] ${message}`);
+    return {
+      ok: false,
+      reason: 'external_http_delivery',
+      message,
+      sessionFile,
+      redirectConfigured,
+    };
+  };
+
+  // A missing mode at the first read can be a genuinely unconfigured app.
+  // Once a mode was observed, losing it in a later read must stop the switch.
+  let preserveInitialEventModeKnown = false;
+  let preserveInitialCallbackModeKnown = false;
+  // Background self-heal must prove the current delivery mode BEFORE the
+  // unconditional robot/event switch below (and before any scope/redirect
+  // write that could end in a publish). A failed read also stops the run:
+  // treating "unknown" as safe could repeat the exact silent hijack.
+  if (options.preserveExternalEventMode === true) {
+    let protectedEventState: OpenPlatformEventState;
+    try {
+      protectedEventState = extractOpenPlatformEventState(
+        await postJson(`/developers/v1/event/${options.appId}`, { needEventDetail: true }),
+      );
+    } catch (err: any) {
+      const message =
+        `后台自愈在写入前无法读取当前事件接收方式（${safeErrorMessage(err)}）。`
+        + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；'
+        + '请稍后重试，或在开放平台手动核对「事件与回调」设置。';
+      console.warn(`[${options.appId}] ${message}`);
+      return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+    }
+    preserveInitialEventModeKnown = protectedEventState.eventMode !== undefined;
+    if (isExternalHttpDeliveryState({
+      mode: protectedEventState.eventMode,
+      requestUrl: protectedEventState.requestUrl,
+    })) {
+      return externalDeliverySkipResult(
+        `eventMode=${protectedEventState.eventMode ?? 'unknown'}`
+        + `${protectedEventState.requestUrl ? '，已配置事件 HTTP 地址' : ''}`,
+      );
+    }
+
+    let protectedCallbackState: OpenPlatformCallbackState;
+    try {
+      protectedCallbackState = extractOpenPlatformCallbackState(
+        await postJson(`/developers/v1/callback/${options.appId}`, {}),
+      );
+    } catch (err: any) {
+      const message =
+        `后台自愈在写入前无法读取当前卡片回调接收方式（${safeErrorMessage(err)}）。`
+        + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；'
+        + '请稍后重试，或在开放平台手动核对「事件与回调」设置。';
+      console.warn(`[${options.appId}] ${message}`);
+      return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+    }
+    preserveInitialCallbackModeKnown = protectedCallbackState.callbackMode !== undefined;
+    if (isExternalHttpDeliveryState({
+      mode: protectedCallbackState.callbackMode,
+      requestUrl: protectedCallbackState.requestUrl,
+    })) {
+      return externalDeliverySkipResult(
+        `callbackMode=${protectedCallbackState.callbackMode ?? 'unknown'}`
+        + `${protectedCallbackState.requestUrl ? '，已配置回调 HTTP 地址' : ''}`,
+      );
+    }
+  }
+
   if (!redirectConfigured) try {
     // wanted 显式算一次并原样传下去：`redirectConfigured` 要靠「wanted 是否全部落盘」
     // 判定（见 {@link missingRedirectUrls}），拿不到这份 wanted 就只能退回按 status
@@ -2145,6 +2255,36 @@ export async function automateOpenPlatformSetup(
   // Web 创建的是普通企业自建应用（不是 SDK PersonalAgent），需要显式开启
   // 机器人能力并把事件接收方式切到长连接。对已启用的 SDK/已有应用重复调用
   // 是幂等的；这里设为致命步骤，因为缺任一项 daemon 都无法正常收消息。
+  //
+  // 事件通道的窄窗口复查：开头的保护读取只证明了运行开始时的模式，而那次读取
+  // 到下面这个无条件 event/switch 之间隔着 redirect/scope/权限范围等多次写，
+  // 真实耗时不短。外部操作者或另一套集成可能在这个窗口里把应用改成 HTTP 接收；
+  // 在主劫持写之前立刻再读一次。读取失败同样 fail-closed，与开头守卫一致。
+  if (options.preserveExternalEventMode === true) {
+    try {
+      const preSwitchEventState = extractOpenPlatformEventState(
+        await postJson(`/developers/v1/event/${options.appId}`, { needEventDetail: true }),
+      );
+      if (preserveInitialEventModeKnown && preSwitchEventState.eventMode === undefined) {
+        throw new Error('前置复查响应缺少 eventMode');
+      }
+      if (isExternalHttpDeliveryState({
+        mode: preSwitchEventState.eventMode,
+        requestUrl: preSwitchEventState.requestUrl,
+      })) {
+        return externalDeliverySkipResult(
+          `eventMode=${preSwitchEventState.eventMode ?? 'unknown'}`
+          + `${preSwitchEventState.requestUrl ? '，已配置事件 HTTP 地址' : ''}`,
+        );
+      }
+    } catch (err: any) {
+      const message =
+        `后台自愈在切换事件接收方式前无法读取当前模式（${safeErrorMessage(err)}）。`
+        + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；请稍后重试。';
+      console.warn(`[${options.appId}] ${message}`);
+      return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+    }
+  }
   try {
     await postJson(`/developers/v1/robot/switch/${options.appId}`, { clientId: options.appId, enable: true });
     await postJson(`/developers/v1/event/switch/${options.appId}`, { clientId: options.appId, eventMode: 4 });
@@ -2249,11 +2389,26 @@ export async function automateOpenPlatformSetup(
     );
   };
 
+  // In preserve mode a later read failure must never be papered over with the
+  // long-connection default: the mode-bearing subscription update echoes the
+  // current mode, and assuming 4 could write back into an external-HTTP delivery
+  // that an intervening actor set. Fail closed and let the next self-heal retry.
+  const preservedReadFailureResult = (channel: string, err: unknown): OpenPlatformAutomationResult => {
+    const message =
+      `后台自愈在${channel}订阅补全前无法读取当前接收方式（${safeErrorMessage(err)}）。`
+      + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；请稍后重试。';
+    console.warn(`[${options.appId}] ${message}`);
+    return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+  };
+
   let eventState: OpenPlatformEventState | undefined;
   try {
     eventState = await readEventState();
   } catch (err: any) {
     eventWarnings.push(`读取当前事件订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('事件', err);
+    }
   }
   const hasEvent = (name: string) => Boolean(eventState?.events.includes(name));
   const wantedAppEvents = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS, ...VC_MEETING_APP_EVENTS];
@@ -2263,6 +2418,9 @@ export async function automateOpenPlatformSetup(
     // 有缺失事件才进这一支，说明确实要发写请求补订阅——置 mutated。逐个补的
     // 兜底分支即使个别失败，也已经改过一部分，仍算改动过。
     mutated = true;
+    if (options.preserveExternalEventMode === true && eventState?.eventMode === undefined) {
+      return preservedReadFailureResult('事件', new Error('读取响应缺少 eventMode'));
+    }
     const eventMode = eventState?.eventMode ?? LONG_CONNECTION_EVENT_MODE;
     try {
       await addEvents(missingAppEvents, missingUserEvents, eventMode);
@@ -2310,8 +2468,23 @@ export async function automateOpenPlatformSetup(
     callbackState = await readCallbackState();
   } catch (err: any) {
     eventWarnings.push(`读取当前回调订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('卡片回调', err);
+    }
   }
   if (callbackState && callbackState.callbackMode !== LONG_CONNECTION_EVENT_MODE) {
+    if (preserveInitialCallbackModeKnown && callbackState.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('后置复查响应缺少 callbackMode'));
+    }
+    if (options.preserveExternalEventMode === true && isExternalHttpDeliveryState({
+      mode: callbackState.callbackMode,
+      requestUrl: callbackState.requestUrl,
+    })) {
+      return externalDeliverySkipResult(
+        `callbackMode=${callbackState.callbackMode ?? 'unknown'}`
+        + `${callbackState.requestUrl ? '，已配置回调 HTTP 地址' : ''}`,
+      );
+    }
     // 回调接收模式不是长连接才需要切——发了 switch 写请求即算改动过。
     mutated = true;
     try {
@@ -2322,10 +2495,18 @@ export async function automateOpenPlatformSetup(
       callbackState = await readCallbackState();
     } catch (err: any) {
       eventWarnings.push(`切换回调长连接模式失败: ${safeErrorMessage(err)}`);
+      // A transport failure may arrive after the switch has committed. In
+      // preserve mode never feed the pre-switch mode to callback/update.
+      if (options.preserveExternalEventMode === true) {
+        return preservedReadFailureResult('卡片回调', err);
+      }
     }
   }
   let missingCallbacks = BOT_BASELINE_CALLBACKS.filter(name => !callbackState?.callbacks.includes(name));
   if (missingCallbacks.length > 0) {
+    if (options.preserveExternalEventMode === true && callbackState?.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('读取响应缺少 callbackMode'));
+    }
     // 有缺失回调才补——发了 callback/update 写请求即算改动过。
     mutated = true;
     try {

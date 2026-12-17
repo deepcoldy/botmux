@@ -38,6 +38,8 @@ vi.mock('../src/utils/user-token.js', () => ({
   isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
   // capability-authorization 的 lark 本地登录态检查拉入此命名导出；vitest 容忍缺导出、bun link 期拒绝，本测试不走该路径。
   userTokenAuthState: vi.fn(() => ({ state: 'unknown' })),
+  // PR #5337 起 capability-authorization 还从 user-token 导入 generateAuthUrl；bun link 期同样要求桩提供该导出。
+  generateAuthUrl: vi.fn(() => ({ authUrl: 'https://local.example.test/auth', state: 'stub-state', expiresAt: Date.now() + 5 * 60_000 })),
 }));
 
 // bytedcli shells out to the real CLI; here we control who is authorized.

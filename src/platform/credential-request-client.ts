@@ -21,6 +21,7 @@ import {
   type HostedTurnGrantSource,
 } from './credential-grant-client.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
+import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 
 export const CREDENTIAL_REQUEST_PATH = '/v1/machine/credential-request';
 /** One request only: a retry after a timeout can deliver the card twice. */
@@ -73,6 +74,8 @@ export type CredentialRequestFailure =
   | { ok: false; reason: 'not_deployed' }
   /** Several cards were already sent to this person today; nothing was sent. */
   | { ok: false; reason: 'request_cap' }
+  /** The platform app has not enabled these scopes; the whole request was rejected atomically. */
+  | { ok: false; reason: 'scope_not_enabled'; notEnabledScopes: string[] }
   | { ok: false; reason: 'failed'; detail: string; writeOutcomeUnknown?: true };
 
 export type CredentialRequestResult = ({ ok: true } & CredentialRequestOutcome) | CredentialRequestFailure;
@@ -89,6 +92,27 @@ function resolveBinding(opts: CredentialRequestClientOptions, platformUrl?: stri
   return b ? { platformUrl: b.platformUrl, machineToken: b.machineToken, machineId: b.machineId } : null;
 }
 
+const MAX_NOT_ENABLED_SCOPES = 100;
+const MAX_SCOPE_NAME_LENGTH = 256;
+
+/** Only the platform's definite capability answer can authorize a local fallback.
+ * Unknown scopes are allowed here (the public scope catalog grows independently),
+ * but malformed or oversized wire values are never propagated to OAuth. */
+function notEnabledScopesOf(rec: Record<string, unknown>): string[] {
+  const raw = rec.notEnabledScopes === undefined ? rec.scopes : rec.notEnabledScopes;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_NOT_ENABLED_SCOPES) return [];
+  const scopes: string[] = [];
+  const seen = new Set<string>();
+  for (const value of raw) {
+    if (typeof value !== 'string' || value.length > MAX_SCOPE_NAME_LENGTH || !isValidLarkScopeSyntax(value)) return [];
+    if (!seen.has(value)) {
+      seen.add(value);
+      scopes.push(value);
+    }
+  }
+  return scopes;
+}
+
 function classify(status: number, json: unknown): CredentialRequestFailure {
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   const error = typeof rec.error === 'string' ? rec.error : '';
@@ -96,6 +120,10 @@ function classify(status: number, json: unknown): CredentialRequestFailure {
   // platform without this endpoint.
   if (status === 404) return { ok: false, reason: 'not_deployed' };
   if (status === 429 && error === 'request_cap') return { ok: false, reason: 'request_cap' };
+  if (status === 409 && error === 'scope_not_enabled') {
+    const notEnabledScopes = notEnabledScopesOf(rec);
+    if (notEnabledScopes.length > 0) return { ok: false, reason: 'scope_not_enabled', notEnabledScopes };
+  }
   return { ok: false, reason: 'failed', detail: `http ${status}${error ? ` ${error}` : ''}`,
     ...(status >= 500 ? {writeOutcomeUnknown:true as const} : {}) };
 }

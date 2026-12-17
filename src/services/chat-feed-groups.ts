@@ -4,6 +4,7 @@ import { canOperate } from '../im/lark/event-dispatcher.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { resolveUserToken } from '../utils/user-token.js';
 import { AsyncSerialQueue } from '../utils/async-serial-queue.js';
+import { feedItemAlreadyAbsent } from './feed-group-idempotency.js';
 
 const writes = new AsyncSerialQueue();
 const LEGACY_LABELS = new Set(['p0', 'p1', 'pending', 'watching']);
@@ -59,14 +60,8 @@ async function groups(api: ChatFeedGroupApi): Promise<FeedGroup[]> {
 /** Accept removal's already-absent result only for the exact requested chat. */
 function assertItemResult(data: Record<string, unknown>, chatId: string, removing = false): void {
   if (!Array.isArray(data.failed_items) || data.failed_items.length === 0) return;
-  const alreadyAbsent = removing && data.failed_items.every((failure: unknown) => {
-    if (!failure || typeof failure !== 'object') return false;
-    const entry = failure as Record<string, unknown>;
-    if (entry.error_code !== 230005 || !entry.item || typeof entry.item !== 'object') return false;
-    const item = entry.item as Record<string, unknown>;
-    return item.feed_id === chatId && item.feed_type === 'chat';
-  });
-  if (!alreadyAbsent) throw new Error('feed_group_item_failed');
+  if (removing && feedItemAlreadyAbsent(data, chatId)) return;
+  throw new Error('feed_group_item_failed');
 }
 
 /** Add the target first, then remove this chat only from the supplied scope (null/undefined: all normal groups). */

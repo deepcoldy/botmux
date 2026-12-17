@@ -140,11 +140,57 @@ describe('requestCredentialAuthorization', () => {
     ['a 404 that names an error', 404, { error: 'credential_not_found' }, { reason: 'not_deployed' }],
     ['429 request_cap', 429, { error: 'request_cap' }, { reason: 'request_cap' }],
     ['429 rate_limited', 429, { error: 'rate_limited' }, { reason: 'failed', detail: 'http 429 rate_limited' }],
+    ['429 with a scope-like error', 429, { error: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] }, { reason: 'failed', detail: 'http 429 scope_not_enabled' }],
+    ['another 409 error', 409, { error: 'scope_unavailable', notEnabledScopes: ['docx:document:readonly'] }, { reason: 'failed', detail: 'http 409 scope_unavailable' }],
     ['403', 403, { error: 'machine_mismatch' }, { reason: 'failed', detail: 'http 403 machine_mismatch' }],
+    ['503 with a scope-like error', 503, { error: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'] }, { reason: 'failed', detail: 'http 503 scope_not_enabled',writeOutcomeUnknown:true }],
     ['503', 503, { error: 'store_unavailable' }, { reason: 'failed', detail: 'http 503 store_unavailable',writeOutcomeUnknown:true }],
   ])('classifies %s', async (_label, status, json, expected) => {
     const { http } = fakeHttp([{ status, json }]);
     expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({ ok: false, ...expected });
+  });
+
+  it('parses only a definite 409 scope_not_enabled answer and deduplicates its public scope list', async () => {
+    const { http } = fakeHttp([
+      { status: 409, json: {
+        error: 'scope_not_enabled',
+        notEnabledScopes: ['im:message.group_msg:get_as_user', 'im:message.group_msg:get_as_user'],
+        scopes: ['docx:document:readonly'],
+      } },
+      { status: 409, json: {
+        error: 'scope_not_enabled',
+        notEnabledScopes: ['im:message.group_msg:get_as_user', 42],
+      } },
+    ]);
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false,
+      reason: 'scope_not_enabled',
+      notEnabledScopes: ['im:message.group_msg:get_as_user'],
+    });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false, reason: 'failed', detail: 'http 409 scope_not_enabled',
+    });
+  });
+
+  it('accepts the legacy scopes field only when notEnabledScopes is absent', async () => {
+    const { http } = fakeHttp([
+      { status: 409, json: { error: 'scope_not_enabled', scopes: ['docx:document:readonly'] } },
+      { status: 409, json: { error: 'scope_not_enabled', notEnabledScopes: [], scopes: ['docx:document:readonly'] } },
+      { status: 409, json: { error: 'scope_not_enabled', notEnabledScopes: null, scopes: ['docx:document:readonly'] } },
+      { status: 409, json: { error: 'scope_not_enabled', notEnabledScopes: ['invalid'] } },
+    ]);
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['docx:document:readonly'],
+    });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false, reason: 'failed', detail: 'http 409 scope_not_enabled',
+    });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false, reason: 'failed', detail: 'http 409 scope_not_enabled',
+    });
+    expect(await requestCredentialAuthorization(REQ, { binding: BINDING, http })).toEqual({
+      ok: false, reason: 'failed', detail: 'http 409 scope_not_enabled',
+    });
   });
 
   it('sends one request only after a network error and never throws', async () => {

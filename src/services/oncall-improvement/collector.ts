@@ -20,7 +20,8 @@ const threadId = /^omt_[\w-]+$/;
 const historyPermissionErrors = new Set([99991672, 99991677, 99991679, 230027]);
 
 function historyGap(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message === 'history_permission_denied' ? error.message : fallback;
+  return error instanceof Error && ['history_permission_denied', 'bot_not_in_chat'].includes(error.message)
+    ? error.message : fallback;
 }
 
 // Keep the existing page safety bound while allowing every eligible group on those pages.
@@ -136,6 +137,7 @@ async function* historyPages(input: ChatHistoryInput, chatId: string, maxPages: 
     if (state.cursor) params.set('page_token', state.cursor);
     const response = await input.read('messages', params);
     input.signal.throwIfAborted();
+    if (response.code === 230002) throw new Error('bot_not_in_chat');
     if (historyPermissionErrors.has(response.code)) throw new Error('history_permission_denied');
     if (response.code !== 0 || !Array.isArray(response.data?.items)) throw new Error('history_unavailable');
     const items: HistoryItem[] = [];
@@ -291,7 +293,7 @@ async function summarizeChat(input: ChatReadInput & { appId: string; botOpenId?:
 
 export async function collectImprovementEvidence(input: {
   appId: string; botOpenId?: string; owner: string; from: number; to: number; groups: string[]; sessions: Session[];
-  expansion?: ImprovementExpansion; read: ReadLark; signal: AbortSignal;
+  expansion?: ImprovementExpansion; read: ReadLark; readChats?: ReadLark; readFallback?: ReadLark; signal: AbortSignal;
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
@@ -349,7 +351,29 @@ export async function collectImprovementEvidence(input: {
   }
   const chats = new Map<string, ChatSource>();
   const candidates: Array<{ chatId: string; name?: string }> = [];
-  for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion, input.read, input.signal,
+  const chatReaders = new Map<string, ReadLark>();
+  function readerFor(chatId: string, source: ChatSource): ReadLark {
+    const cached = chatReaders.get(chatId);
+    if (cached) return cached;
+    let useFallback = false;
+    const reader: ReadLark = async (resource, parameters) => {
+      if (resource === 'chats') return (input.readChats ?? input.read)(resource, parameters);
+      if (useFallback && input.readFallback) return input.readFallback(resource, parameters);
+      const response = await input.read(resource, parameters);
+      // A legacy owner grant is only a compatibility fallback for expansion
+      // groups the Bot has not joined. Bound Oncall groups always stay on the
+      // Bot identity so their setup problems remain visible.
+      if (source === 'expansion' && input.readFallback && response?.code === 230002) {
+        useFallback = true;
+        return input.readFallback(resource, parameters);
+      }
+      return response;
+    };
+    chatReaders.set(chatId, reader);
+    return reader;
+  }
+  for await (const [chatId, source, name] of improvementChatCandidates(input.groups, input.expansion,
+    input.readChats ?? input.read, input.signal,
     () => gap('', 'expansion_list_unavailable'), () => truncateChat('', 'directory_scan_limit'))) {
     if (source === 'oncall') chats.set(chatId, source);
     else {
@@ -394,7 +418,7 @@ export async function collectImprovementEvidence(input: {
         const index = next++;
         const { chatId, name } = candidates[index]!;
         try {
-          directory[index] = await summarizeChat(input, chatId, name, oldRoots.get(chatId) ?? [],
+          directory[index] = await summarizeChat({ ...input, read: readerFor(chatId, 'expansion') }, chatId, name, oldRoots.get(chatId) ?? [],
             reason => gap(chatId, reason), () => truncateChat(chatId, 'directory_sample_limit'), () => {
               if (readsLeft > reservedAnchorReads && takeRead()) return true;
               truncateChat(chatId, 'directory_read_budget');
@@ -449,7 +473,8 @@ export async function collectImprovementEvidence(input: {
   async function scan(chatId: string, source: ChatSource, thread?: string,
     scanState: ChatScan = { history: newHistoryState(), threads: new Set<string>() }, maxPages = IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT) {
     const { history, threads } = scanState;
-    for await (const items of historyPages(input, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
+    const chatInput = { ...input, read: readerFor(chatId, source) };
+    for await (const items of historyPages(chatInput, chatId, maxPages, () => takeChatRead(chatId), history, thread)) {
       for (const { item: raw, at } of items) {
         const item = input.protection.redactMessage(raw, chatId);
         if (!item) continue;
@@ -487,6 +512,7 @@ export async function collectImprovementEvidence(input: {
   }
   for (const [chatId, { scan: scanState, source }] of mainScans) {
     input.signal.throwIfAborted();
+    const chatInput = { ...input, read: readerFor(chatId, source) };
     const roots = oldRoots.get(chatId) ?? [];
     try {
       if (!scanState.history.done) {
@@ -497,7 +523,7 @@ export async function collectImprovementEvidence(input: {
         if (roots.length || scanState.threads.size) truncateChat(chatId, 'evidence_budget');
         continue;
       }
-      const threadIds = await includeOlderThreads(input, chatId, roots, scanState.threads,
+      const threadIds = await includeOlderThreads(chatInput, chatId, roots, scanState.threads,
         reason => gap(chatId, reason), () => truncateChat(chatId, 'history_scan_limit'), () => takeChatRead(chatId));
       for (const thread of threadIds) {
         if (groupBudgetSpent(chatId, source)) {

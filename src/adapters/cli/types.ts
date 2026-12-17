@@ -110,6 +110,8 @@ export type RunnerSubmissionDisposition =
  * ignore it; runner-based adapters use the immutable botmux/Lark turn id to
  * keep protocol ids separate from reply-routing ids. */
 export interface WriteInputContext {
+  /** Original user-visible text only. Never reconstruct from the prompt. */
+  displayText?: string;
   turnId?: string;
   /** Commit worker-side turn/write state after the adapter's pre-write input
    * checks, immediately before the actual paste. A pre-write refusal therefore
@@ -183,7 +185,7 @@ export interface SkillDeliveryCapability {
 export interface McpGatewayInstallSpec {
   /** Stable CLI-global config file that receives the single `botmux` entry. */
   readonly configPath: string;
-  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json';
+  readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
 
 /** UTF-8 budget for a first prompt baked into launch argv.
@@ -234,6 +236,7 @@ export interface CliLaunchResolution {
 
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
+  readonly dshProfile?: string;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
@@ -465,6 +468,8 @@ export interface CliAdapter {
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -1397,13 +1402,23 @@ export interface CliAdapter {
   /** Absolute paths (files or dirs) this adapter needs visible READ-ONLY inside
    *  the file sandbox — distinct from `authPaths`, which are bound READ-WRITE.
    *  Use this for host state the CLI only READS (e.g. traex/coco's first-run
-   *  migration done-markers at the ~/.trae root): exposing them read-only lets
+   *  migration done-markers at the TRAE root): exposing them read-only lets
    *  the CLI see them without widening the writable surface to sibling
    *  hook/plugin/skill code. Wired into the fs-policy `readonlyRoots` channel
    *  (→ readOnly rule). `~`-expanded + existence-filtered by the worker, so
    *  listing a path absent on this host is a no-op. Missing/empty → nothing extra
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
+  /** One read-only DIRECTORY whose canonical identity must be revalidated after
+   *  realpath. Linux additionally opens that exact identity in the final launch
+   *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
+   *  window for PTY and persistent backends alike. macOS Seatbelt remains a
+   *  path policy: generation-side identity checks reject replacement during
+   *  canonicalization, but a same-user writer can still race the later spawn.
+   *  Missing → no grant; symlinks/non-directories and identity changes fail
+   *  closed. Keep this out of the ordinary realpath-based readonlyRoots channel. */
+  sandboxPinnedReadonlyPath?(env?: NodeJS.ProcessEnv): string | undefined;
 
   /** Single FILES (never directories) the CLI must be able to open read-write
    *  inside the oncall file sandbox even though their parent dir stays hidden
@@ -1525,6 +1540,8 @@ export interface CliAdapter {
    *  by the daemon. Undefined means this adapter has no proven native rename
    *  command and must never receive a best-guess slash command. */
   buildSessionRenameCommand?(title: string): string;
+  /** Runner control frame (including delimiter). Never type as a TUI command. */
+  buildSessionRenameFrame?(title: string, sessionId: string, requestId: string): string;
 
   /** Where the native rename typed by `buildSessionRenameCommand` stands, read
    *  from the backend's current viewport (and cursor when the backend reports
@@ -1684,7 +1701,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };
@@ -1721,7 +1738,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

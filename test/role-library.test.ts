@@ -307,7 +307,10 @@ describe('roleLibraryWorkingDirEscapes（worker spawn 前的软链接替换闸�
     const at = src.indexOf(call);
     expect(at).toBeGreaterThan(0);
     expect(src.indexOf(call, at + 1)).toBe(-1);
-    expect(src.indexOf('buildFsPolicy(fsPolicyCtx)')).toBeGreaterThan(at);
+    // The policy build is reached through the Compiled-Wiki wrapper, but it must
+    // still happen after the role-library symlink hard gate for every spawn.
+    expect(src.indexOf('buildWorkerSandboxFsPolicy(fsPolicyCtx')).toBeGreaterThan(at);
+    expect(src).toMatch(/function buildWorkerSandboxFsPolicy\([\s\S]*?\.\.\.baseCtx/);
     expect(src.slice(at - 20, at)).toMatch(/\n {4}try \{\n$/);
     expect(src.slice(at, at + 300)).toMatch(/catch \(err\) \{[\s\S]*?log\(msg\);\s*throw new Error\(msg\);/);
   });

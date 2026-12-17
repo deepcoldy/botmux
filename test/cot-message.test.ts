@@ -19,7 +19,7 @@ vi.mock('../src/bot-registry.js', () => ({
 import { mkdtempSync, existsSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown } from '../src/im/lark/cot-message.js';
+import { handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages, settleCotMessageForShutdown, prepareCotMessageBeforeReply } from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { t, localeForBot } from '../src/i18n/index.js';
@@ -330,11 +330,12 @@ describe('handleCotThinkingUpdate', () => {
     expect(events.filter(e => e.type === 'TOOL_CALL_END').map(e => e.content.toolCallId)).toEqual(['toolu_1', 'toolu_2']);
   });
 
-  it('renders interim assistant narration (text entries) as reasoning nodes, in transcript order', async () => {
+  it('renders interim assistant narration (text entries) as exposed TEXT_MESSAGE nodes, in transcript order', async () => {
     const ds = makeDs();
     // Extended thinking OFF is Claude Code's default: the turn carries text
-    // blocks and tool calls, no thinking at all. Both kinds must reach the
-    // bubble, interleaved exactly as the transcript ordered them.
+    // blocks and tool calls, no thinking at all. Mid-turn narration must use
+    // TEXT_MESSAGE_* (not REASONING_MESSAGE_*) so it surfaces outside the fold,
+    // and following tools hang under that text node without a placeholder.
     handleCotThinkingUpdate(ds, upd([
       say('先看一眼配置'),
       { kind: 'tool_call', id: 'x1', name: 'Read', args: '{"file_path":"/a/b.json"}' },
@@ -342,12 +343,14 @@ describe('handleCotThinkingUpdate', () => {
       say('确认了，改这里'),
     ]));
     await flush();
-    const deltas = pushedEvents().filter(e => e.type === 'REASONING_MESSAGE_CONTENT').map(e => e.content.delta);
+    const events = pushedEvents();
+    const textStarts = events.filter(e => e.type === 'TEXT_MESSAGE_START');
+    expect(textStarts.map(e => e.content.role)).toEqual(['assistant', 'assistant']);
+    const deltas = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
     expect(deltas).toEqual(['先看一眼配置', '确认了，改这里']);
-    // The narration node is a real reasoning node — the tool hangs under it,
-    // so no placeholder is needed.
-    const start = pushedEvents().find(e => e.type === 'TOOL_CALL_START')!;
-    expect(start.content.parentMessageId).toBeDefined();
+    expect(events.filter(e => e.type === 'REASONING_MESSAGE_CONTENT')).toEqual([]);
+    const start = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(start.content.parentMessageId).toBe(textStarts[0].content.messageId);
     expect(deltas).not.toContain(placeholder());
   });
 
@@ -1458,6 +1461,208 @@ describe('CoT stop policy', () => {
     await sweepOrphanCotMessages('app1');
     expect(existsSync(join(orphanDir, 'cot1.json'))).toBe(true);
     expect(request.mock.calls.filter(([req]) => req.method !== 'GET').map(([req]) => req.method)).toEqual(['PUT']);
+  });
+
+  it('brackets interleaved thinking and text with REASONING_START/END and mounts tools to the latest parent', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      think('先分析问题'),
+      say('我先查看构建脚本'),
+      { kind: 'tool_call', id: 't1', name: 'Read', args: '{"file_path":"package.json"}' },
+      { kind: 'tool_result', id: 't1', result: '{}' },
+      think('再确认依赖关系'),
+    ]));
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    const types = events.map(e => e.type);
+    expect(types).toEqual([
+      'RUN_STARTED',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'TEXT_MESSAGE_START',
+      'TEXT_MESSAGE_CONTENT',
+      'TEXT_MESSAGE_END',
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+      'REASONING_START',
+      'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_END',
+      'REASONING_END',
+      'RUN_FINISHED',
+    ]);
+    const textStart = events.find(e => e.type === 'TEXT_MESSAGE_START')!;
+    const toolStart = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(toolStart.content.parentMessageId).toBe(textStart.content.messageId);
+  });
+
+  it('sanitizes local addresses in exposed TEXT_MESSAGE_CONTENT deltas', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    handleCotThinkingUpdate(ds, upd([
+      say('正在查看 /Users/alice/secret/config.ts 和 http://localhost:3000/status'),
+    ]));
+    await flush();
+    const delta = pushedEvents().find(e => e.type === 'TEXT_MESSAGE_CONTENT')!.content.delta;
+    expect(delta).not.toContain('/Users/alice/secret/config.ts');
+    expect(delta).not.toContain('http://localhost:3000/status');
+  });
+
+  it('chunks oversized text deltas under Feishu 4096-byte event ceiling without splitting surrogate pairs', async () => {
+    const ds = makeDs();
+    const longText = '进度更新🚀'.repeat(900); // > 8KB UTF-8, includes 4-byte emoji surrogate pairs
+    handleCotThinkingUpdate(ds, upd([say(longText)]));
+    await flush();
+    const putEvents = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string }>);
+    const contentEvents = putEvents.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT');
+    expect(contentEvents.length).toBeGreaterThan(1);
+    for (const ev of contentEvents) {
+      expect(Buffer.byteLength(ev.content, 'utf8')).toBeLessThanOrEqual(4096);
+    }
+    const reassembled = contentEvents.map(e => JSON.parse(e.content).delta).join('');
+    expect(reassembled).toBe(longText);
+  });
+
+  it('filters bridge sentinels from text entries and avoids creating an empty bubble for sentinel-only batches', async () => {
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NOTHING_TO_SEND')]))).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NO_REPLY\n\nBOTMUX_NOTHING_TO_SEND')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    // Mixed prose + trailing sentinel keeps only the prose.
+    expect(handleCotThinkingUpdate(ds, upd([say('已检查完毕\n\nBOTMUX_NOTHING_TO_SEND')]))).toBe(true);
+    await flush();
+    const deltas = pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(deltas).toEqual(['已检查完毕']);
+  });
+
+  it('creates no CoT bubble and no orphan marker for a thinking-only turn when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理 1')]))).toBe(false);
+    expect(handleCotThinkingUpdate(ds, upd([think('内部推理 1'), think('内部推理 2')]))).toBe(false);
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir)).toBe(false);
+  });
+
+  it('defers bubble creation until a non-thinking entry arrives and omits placeholder reasoning when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    expect(handleCotThinkingUpdate(ds, upd([think('先想一下')]))).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+
+    expect(handleCotThinkingUpdate(ds, upd([
+      think('先想一下'),
+      { kind: 'tool_call', id: 'c1', name: 'Bash', args: '{"command":"ls"}' },
+      { kind: 'tool_result', id: 'c1', result: 'ok' },
+      think('再想一下'),
+      say('已完成目录扫描'),
+    ]))).toBe(true);
+    await flush();
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+
+    const events = pushedEvents();
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    const toolStart = events.find(e => e.type === 'TOOL_CALL_START')!;
+    expect(toolStart.content.parentMessageId).toBeUndefined();
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['已完成目录扫描']);
+    expect(events.at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('skips new thinking entries without empty PUT calls when cotShowThinking is toggled off mid-turn', async () => {
+    const cfg: any = { cotEnabled: true, cotShowThinking: true };
+    vi.mocked(getBot).mockImplementation(() => ({ config: cfg }) as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('第一步')]));
+    await flush();
+    const putCountBefore = request.mock.calls.filter(([req]) => req.method === 'PUT').length;
+
+    cfg.cotShowThinking = false;
+    handleCotThinkingUpdate(ds, upd([say('第一步'), think('隐藏推理')]));
+    await flush();
+    const putCountAfter = request.mock.calls.filter(([req]) => req.method === 'PUT').length;
+    expect(putCountAfter).toBe(putCountBefore);
+
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+  });
+
+  it('redacts local addresses across chunk boundaries and keeps post-redaction chunks under 4096 bytes', async () => {
+    const ds = makeDs({ workingDir: '/custom/project' });
+    // Put a local URL right across the 3600-byte split point, plus repeated short paths that expand when redacted.
+    const prefix = `${'a'.repeat(3570)} `;
+    const straddling = `${prefix}http://localhost:3000/boundary-secret ` + '/tmp/x '.repeat(80);
+    handleCotThinkingUpdate(ds, upd([say(straddling)]));
+    await flush();
+    const putEvents = request.mock.calls
+      .filter(([req]) => req.method === 'PUT')
+      .flatMap(([req]) => req.data.events as Array<{ event_type: string; content: string }>);
+    const contentEvents = putEvents.filter(e => e.event_type === 'TEXT_MESSAGE_CONTENT');
+    expect(contentEvents.length).toBeGreaterThan(1);
+    for (const ev of contentEvents) {
+      expect(Buffer.byteLength(ev.content, 'utf8')).toBeLessThanOrEqual(4096);
+    }
+    const joined = contentEvents.map(e => JSON.parse(e.content).delta).join('');
+    expect(joined).not.toContain('http://localhost:3000/boundary-secret');
+    expect(joined).not.toContain('/tmp/x');
+  });
+
+  it('preserves literal BOTMUX_NOTHING_TO_SEND in adopt mode', async () => {
+    const ds = makeDs({ session: { adoptedFrom: { tmuxTarget: 'ext:0.0' } } });
+    expect(handleCotThinkingUpdate(ds, upd([say('BOTMUX_NOTHING_TO_SEND')]))).toBe(true);
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta))
+      .toEqual(['BOTMUX_NOTHING_TO_SEND']);
+  });
+
+  it('brackets interrupted notice with REASONING_START/END during shutdown and worker disconnect when reasoning span is closed', async () => {
+    const ds1 = makeDs();
+    handleCotThinkingUpdate(ds1, upd([say('正在扫描')]));
+    await flush();
+    await settleCotMessageForShutdown(ds1);
+    const ev1 = pushedEvents();
+    const shutdownStart = ev1.findIndex(e => e.type === 'REASONING_START');
+    const shutdownEnd = ev1.findIndex(e => e.type === 'REASONING_END');
+    expect(shutdownStart).toBeGreaterThan(-1);
+    expect(shutdownEnd).toBeGreaterThan(shutdownStart);
+
+    request.mockClear();
+    const ds2 = makeDs();
+    handleCotThinkingUpdate(ds2, upd([say('正在扫描')]));
+    await flush();
+    abortCotMessage(ds2);
+    await flush();
+    const ev2 = pushedEvents();
+    const abortStart = ev2.findIndex(e => e.type === 'REASONING_START');
+    const abortEnd = ev2.findIndex(e => e.type === 'REASONING_END');
+    expect(abortStart).toBeGreaterThan(-1);
+    expect(abortEnd).toBeGreaterThan(abortStart);
+  });
+
+  it('keeps the unified prepareCotMessageBeforeReply ordering barrier when cotShowThinking is false while skipping thinking entries', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, replyCardNativeCot: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    const active = await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' });
+    expect(active).toBe(true);
+    handleCotThinkingUpdate(ds, upd([think('内部推理'), say('公开进度')]), 'unified');
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type.startsWith('REASONING_'))).toBe(false);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
   });
 
 });

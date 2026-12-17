@@ -330,6 +330,7 @@ async function resumeRestoredPendingRepoSetup(
         turnId: setup.turnId,
         sessionBackendType: plannedOpeningBackendType(ds, cliId, bot.config),
         substituteTrigger: ds.pendingSubstituteTrigger,
+        displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
         codexAppText: ds.pendingCodexAppText,
         acceptedInput: ds.pendingAcceptedInput,
         codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
@@ -1157,7 +1158,7 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   try {
     const steward = resolveStewardChat(larkAppId, getBot(larkAppId).config.steward);
     if (steward?.enabled !== true || steward.chatId !== chatId) return '';
-    return renderStewardHintBlock(chatId);
+    return renderStewardHintBlock(chatId, steward);
   } catch {
     return '';
   }
@@ -1539,11 +1540,11 @@ function replyDeliveryFor(
   cliId?: string,
   promptInjection?: PromptInjection,
   sessionSandbox?: Session['sandbox'],
+  sessionEnv?: { env?: Record<string, string>; envUnset?: readonly string[] },
 ): ReplyDelivery {
   if (!larkAppId || !cliId) return 'send';
   try {
-    return effectiveReplyDelivery(larkAppId, cliId, promptInjection,
-      sessionSandbox !== undefined ? { sessionSandbox } : undefined);
+    return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
 }
 
@@ -1580,6 +1581,17 @@ function isTMatesPrompt(session: Session | undefined, cliId?: string, appId?: st
  *  回退 live+env 解析口径；不能让 poisoned store 把续轮信封构造整个抛掉）。 */
 function frozenSessionSandbox(sessionId: string): Session['sandbox'] | undefined {
   try { return sessionStore.getSession(sessionId)?.sandbox; } catch { return undefined; }
+}
+
+/** Environment overlay frozen in the live worker init. Session rows do not carry
+ * this launch snapshot; use the same active-session registry as other runtime
+ * prompt facts. A missing worker/legacy init falls back to the live resolver. */
+function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; envUnset?: readonly string[] } | undefined {
+  try {
+    const registry = getActiveSessionsRegistry();
+    const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
+    return ds?.initConfig ? { env: ds.initConfig.env, envUnset: ds.initConfig.envUnset } : undefined;
+  } catch { return undefined; }
 }
 
 /** All public builders share the durable session policy, including callers
@@ -2163,6 +2175,7 @@ export function buildNewTopicCliInput(
     relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
     acceptedInput?: AcceptedCommandInput;
+    displayText?: string;
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
@@ -2359,6 +2372,7 @@ type FollowUpOpts = {
   relatedTopics?: string;
   substituteTrigger?: SubstituteTrigger;
   acceptedInput?: AcceptedCommandInput;
+  displayText?: string;
   codexAppText?: string;
   codexAppApplicationContext?: string;
   codexAppMessageContext?: string;
@@ -2492,7 +2506,7 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId)) === 'transcript');
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
   const bare = transcript && opts?.solo === true && !opts?.traexRpcContext;
   const attentionSupported = resolveFollowUpAttentionSupport(sessionId, opts, noTransport, session);
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -3098,6 +3112,7 @@ function finalizeCliTurnInput(
   userText: string,
   opts: {
     acceptedInput?: AcceptedCommandInput;
+    displayText?: string;
     cliId?: string;
     linkRefMode?: LinkRefMode;
     linkRefSourceType?: Extract<LinkRefSourceType, 'user_message' | 'card'>;
@@ -3106,6 +3121,11 @@ function finalizeCliTurnInput(
     attachments?: LarkAttachment[];
   } | undefined,
 ): CliTurnPayload {
+  // Only opt in when ingress retained the original question. A model prompt
+  // can include report context, document excerpts, or generated instructions.
+  if (opts?.cliId === 'onlyloops' && opts.displayText?.trim()) {
+    payload = { ...payload, displayText: opts.displayText };
+  }
   // Host-accepted structured input owns its exact content and caller. Keep the
   // shared LinkRefs finalization below, including when no CLI envelope is needed.
   if (opts?.acceptedInput) {
@@ -3120,7 +3140,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if (opts?.cliId === 'qodercli' && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -3253,7 +3273,7 @@ function buildFollowUpCliInputUnmarked(
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
-    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId)),
+    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)),
     locale: opts.locale,
   });
   const summaryMemoryBlock = renderSummaryMemoryBlock(opts.larkAppId, opts.locale);
@@ -3425,6 +3445,7 @@ export function buildReforkCliInput(
     sender?: ResolvedSender;
     substituteTrigger?: SubstituteTrigger;
     acceptedInput?: AcceptedCommandInput;
+    displayText?: string;
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
@@ -3466,6 +3487,7 @@ export function buildReforkCliInput(
     attentionSendSupported: opts?.attentionSendSupported,
     linkRefSourceType: opts?.linkRefSourceType,
     substituteTrigger: opts?.substituteTrigger,
+    displayText: opts?.displayText,
     codexAppText: opts?.codexAppText,
     acceptedInput: opts?.acceptedInput,
     codexAppApplicationContext: opts?.codexAppApplicationContext,
@@ -7726,6 +7748,7 @@ async function forkOrShowRepoCard(
       promptInjection: sessionPromptInjection(ds),
       turnId: openingTurnId,
       sessionBackendType: plannedOpeningBackendType(ds, openingCliId, bot.config),
+      displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
       codexAppText: ds.pendingCodexAppText,
       acceptedInput: ds.pendingAcceptedInput,
       codexAppApplicationContext: ds.pendingCodexAppApplicationContext,

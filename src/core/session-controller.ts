@@ -408,9 +408,13 @@ export class SessionController {
     const { operation } = this.beginControl('resume'); this.controlStarted(operation.operationId); return operation.operationId;
   }
   /** Operation the first runtime of a newly forked worker binds under. A new
-   * worker replaces whatever executor an unverified suspend/cancel left. */
+   * worker replaces whatever executor an unverified suspend/cancel left. A
+   * resume created here supersedes a requested restart whose outcome stayed
+   * uncertain, so the retired request must not win the binding operation. */
   prepareWorkerStart(requested?: string): string | undefined {
-    const resume = this.prepareResume(); if (requested || resume) return requested ?? resume;
+    const resume = this.prepareResume();
+    if (resume) return resume;
+    if (requested) return requested;
     let operation = this.operation();
     if (operation?.phase === 'uncertain' && (operation.kind === 'suspend' || operation.kind === 'cancel')) {
       operation = this.beginControl('restart').operation; this.controlStarted(operation.operationId);

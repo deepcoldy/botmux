@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const fetchMock = vi.hoisted(() => vi.fn());
-vi.mock('../src/services/session-tag-readback.js', () => ({ fetchSessionTagReadback: fetchMock }));
+vi.mock('../src/services/session-tag-readback.js', () => ({ fetchSessionTagReadback: vi.fn() }));
 
 import { runTagCommand } from '../src/cli/tag-command.js';
+import { fetchSessionTagReadback } from '../src/services/session-tag-readback.js';
+
+const fetchMock = vi.mocked(fetchSessionTagReadback);
 
 afterEach(() => {
   vi.restoreAllMocks();

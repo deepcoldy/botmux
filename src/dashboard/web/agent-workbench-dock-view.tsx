@@ -22,7 +22,7 @@ import {
   WorkbenchAppearanceMenu,
   useWorkbenchAppearanceRoot,
 } from './agent-workbench-appearance-menu.js';
-import { WorkbenchSessionList } from './agent-workbench-session-list.js';
+import { WorkbenchSessionList, useWorkbenchRows } from './agent-workbench-session-list.js';
 import { WorkbenchLinkedSessionNotice, type WorkbenchLinkedSession } from './agent-workbench-linked-session.js';
 // 终端面板用的同一份触屏契约（P1-17）：坞里的终端链接不能自己另发一条裸 Cookie 地址。
 import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touch.js';
@@ -60,6 +60,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
   const api = useMemo(() => props.api ?? createWorkbenchApi(), [props.api]);
   // 坞和完整工作台是同一份外观：挂载期间落到文档根，离开时还回全站机制。
   useWorkbenchAppearanceRoot();
+  const rows = useWorkbenchRows(props.sessions);
   const [selectedId, setSelectedId] = useState(props.initialSessionId ?? firstSessionId(props.sessions));
   // The first SSE inventory may arrive after the dock's initial render.
   useEffect(() => {
@@ -69,7 +70,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
     }
   }, [selectedId, props.initialSessionId, props.sessions]);
   const [h5, setH5] = useState<WorkbenchH5Context | null>(props.h5Context ?? null);
-  const selected = props.sessions.find(session => session.sessionId === selectedId) ?? null;
+  const selected = rows.find(session => session.sessionId === selectedId) ?? null;
   const targetOrigin = props.targetOrigin ?? (typeof window === 'undefined' ? 'https://dashboard.invalid' : window.location.origin);
   const location = props.location ?? (typeof window === 'undefined' ? null : window.location);
 
@@ -143,7 +144,7 @@ export function AgentWorkbenchDockView(props: AgentWorkbenchDockViewProps): Reac
         <WorkbenchAppearanceMenu standingLink={props.manageAuthed === true} api={api} />
       </header>
       <WorkbenchSessionList
-        sessions={props.sessions}
+        sessions={rows}
         selectedSessionId={selectedId}
         linkedSessionId={props.linkedSession?.id}
         locale={props.locale}

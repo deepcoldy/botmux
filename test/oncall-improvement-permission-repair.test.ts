@@ -7,10 +7,11 @@ import type { OncallSelfImprovementConfig } from '../src/services/oncall-improve
 const bot = { larkAppId: 'cli_fixture' } as BotConfig;
 const settings: OncallSelfImprovementConfig = { enabled: true, time: '18:00', timezone: 'UTC', teamRole: true, skillPaths: [], analyzer: { kind: 'isolated-cli' } };
 const identity = { userId: 'owner', tenantId: 'tenant', userName: 'Owner', tenantName: 'Fixture' };
-const missingScope = 'im:message.group_msg:get_as_user';
+const missingScope = 'im:message.group_msg';
 const diagnostics: AuthorizationDiagnostics = {
   appPermissions: { status: 'missing', scopes: [{ scope: missingScope, status: 'missing', name: { zh: '群消息', en: 'Group messages' }, url: null }] },
-  redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null }, publication: { status: 'published' },
+  userPermissions: { status: 'granted', scopes: [] },
+  redirect: { status: 'unknown', url: null, settingsUrl: null }, publication: { status: 'published' },
 };
 function fixture(commitStatuses: number[] = [2]) {
   let committed = false;
@@ -41,14 +42,32 @@ function fixture(commitStatuses: number[] = [2]) {
   return { deps, postJson, visible, blocked, postCommitReads: () => postCommitReads };
 }
 
-it('adds only diagnosed user permissions, retains visibility, and confirms the published version', async () => {
+it('adds only the diagnosed tenant history permission, retains visibility, and confirms the published version', async () => {
   const f = fixture();
   expect(await repairOncallPermissions({ bot, settings, current: () => true }, f.deps)).toEqual({ ok: true, state: 'published' });
   expect(f.postJson.mock.calls.map(([path]) => path)).toEqual([
     '/developers/v1/scope/update/cli_fixture', '/developers/v1/app_version/create/cli_fixture', '/developers/v1/publish/commit/cli_fixture/new',
   ]);
-  expect(f.postJson.mock.calls[0]?.[1]).toMatchObject({ operation: 'add', appScopeIDs: [], userScopeIDs: ['target'] });
+  expect(f.postJson.mock.calls[0]?.[1]).toMatchObject({ operation: 'add', appScopeIDs: ['tenant-target'], userScopeIDs: [] });
   expect(f.postJson.mock.calls[1]?.[1]).toMatchObject({ visibleSuggest: f.visible, blackVisibleSuggest: f.blocked });
+});
+
+it('repairs tenant history and minimal expansion user scopes in their own buckets', async () => {
+  const f = fixture();
+  const expandedDiagnostics: AuthorizationDiagnostics = {
+    ...diagnostics,
+    userPermissions: { status: 'missing', scopes: [
+      { scope: 'im:chat:read', status: 'missing', name: { zh: '群列表', en: 'Chat list' }, url: null },
+    ] },
+    redirect: { status: 'configured', url: 'http://127.0.0.1:9768/callback', settingsUrl: null },
+  };
+  f.deps.diagnose = vi.fn(async () => expandedDiagnostics);
+  const expanded = { ...settings, expansion: { kind: 'all' as const } };
+  expect(await repairOncallPermissions({ bot, settings: expanded, current: () => true }, f.deps)).toEqual({ ok: true, state: 'published' });
+  expect(f.postJson.mock.calls[0]?.[1]).toMatchObject({
+    operation: 'add', appScopeIDs: ['tenant-target'], userScopeIDs: ['unrelated'],
+  });
+  expect(JSON.stringify(f.postJson.mock.calls)).not.toContain('get_as_user');
 });
 
 it('keeps a pending approval distinct from success and writes nothing with an expired or declined session', async () => {
@@ -81,7 +100,7 @@ it('refuses platform-only credential policy before opening the console and retur
   const platformBot: BotConfig = { ...bot, brand: 'lark',
     triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' } };
   expect(await repairOncallPermissions({ bot: platformBot, settings, current: () => true }, f.deps)).toEqual({
-    ok: false, reason: 'platform_only', manualUrl: 'https://open.larksuite.com/app/cli_fixture/auth?token_type=user',
+    ok: false, reason: 'platform_only', manualUrl: 'https://open.larksuite.com/app/cli_fixture/auth?token_type=tenant',
   });
   expect(f.deps.diagnose).not.toHaveBeenCalled();
   expect(f.deps.inspect).not.toHaveBeenCalled();

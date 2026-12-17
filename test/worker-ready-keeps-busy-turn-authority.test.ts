@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
-import { CodexBridgeQueue, preStartAttributionLeaseRemainingMs, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
+import {
+  CodexBridgeQueue,
+  codexBridgeEventRolloutOffset,
+  preStartAttributionLeaseRemainingMs,
+  STRUCTURED_SUBMIT_START_GRACE_MS,
+} from '../src/services/codex-bridge-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import {
   isAntigravityIdleComposerScreen,
@@ -17,6 +22,7 @@ import {
 import {
   hasAntigravityPendingTasks,
   hasAntigravityTranscriptPendingTasks,
+  reconcileAntigravityDaemonHistory,
   resolveAntigravityTranscriptPath,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
@@ -1844,5 +1850,151 @@ describe('hasLiveAntigravityPendingTasks across send mode and adopt/zero-prompt 
     expect(h.hasLiveAntigravityPendingTasks()).toBe(true);
     expect(h.antigravityFooterTurnBaseline?.untrackedOrdinaryExcessFloor).toBe(1);
     expect(h.antigravityFooterBackgroundTasks).toBe(1);
+  });
+
+  describe('reattached worker with a standing schedule(IsDaemon) cron', () => {
+    const CID = '22222222-2222-2222-2222-222222222222';
+    const CRON = `${CID}/task-2`;
+    const footerScreen = (counts: string) => [
+      '已提交并推送，日报定时任务保持运行。',
+      '────────',
+      '>',
+      '────────',
+      '● [18:37:37] cron (daily at 10:00) running',
+      '────────',
+      `? for shortcuts   auto · Gemini 4 Neon · medium · ${counts} · /tasks`,
+      '',
+    ].join('\n');
+    const cronCreation = (stepBase: number, taskId: string, cron: string, prompt: string) => [
+      { step_index: stepBase, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` },
+      { step_index: stepBase + 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { CronExpression: cron, IsDaemon: true, Prompt: prompt } }] },
+      { step_index: stepBase + 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Created At: 2026-12-10T18:37:28+08:00\nTool is running as a background task with task id: ${taskId}\nTask Description: Cron: ${cron}, Prompt: ${prompt}` },
+      { step_index: stepBase + 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已设置定时任务。' },
+    ];
+    // A later explicit turn whose own background command already finished.
+    const finishedBuildTurn = (stepBase: number) => [
+      { step_index: stepBase, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n构建并发布\n</USER_REQUEST>' },
+      { step_index: stepBase + 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run build' } }] },
+      { step_index: stepBase + 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CID}/task-${stepBase + 2}\nTask Description: npm run build` },
+      { step_index: stepBase + 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '正在等待构建完成。' },
+      { step_index: stepBase + 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] sender=${CID}/task-${stepBase + 2} content=Task id "${CID}/task-${stepBase + 2}" finished with result:\nCommand exited with code 0\n</SYSTEM_MESSAGE>` },
+      { step_index: stepBase + 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'BOTMUX_NOTHING_TO_SEND' },
+    ];
+
+    // Mirrors a daemon restart: the worker re-attaches to the live tmux pane
+    // (isReattach for its whole lifetime), the bridge baselines at EOF with no
+    // persisted cron anchors, then an explicit turn reaches the idle prompt.
+    function reattachedHarness(records: any[], screen: string) {
+      const { h, transcriptPath } = sendModeHarness({ screen, records, bridgeActive: true });
+      h.backend = { isReattach: true };
+      h.turnAuthorityIdentity = loadWorkerFunction('turnAuthorityIdentity', h);
+      Object.assign(h, {
+        codexBridgeQueue: new CodexBridgeQueue(Date.now),
+        codexBridgeOffset: statSync(transcriptPath).size,
+        structuredBridgeDriverState: undefined,
+        reconcileAntigravityDaemonHistory,
+        codexBridgeEventRolloutOffset,
+      });
+      h.antigravityBridgeState = () => h.structuredBridgeDriverState ?? {};
+      loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', h)(transcriptPath);
+      loadWorkerFunction('markActiveTurnStarted', h)({ turnId: 'turn-a' });
+      expect(h.antigravityFooterTurnBaseline).toBeUndefined();
+      return { h, transcriptPath };
+    }
+
+    it('reports idle when the only footer task is the transcript-live cron', () => {
+      const screen = footerScreen('1 task(s)');
+      const { h } = reattachedHarness([
+        ...cronCreation(0, CRON, '0 10 * * *', 'Run the daily report and send it to this group'),
+        ...finishedBuildTurn(4),
+      ], screen);
+      expect(h.structuredBridgeDriverState).toMatchObject({
+        activeDaemonTaskIds: [CRON],
+        scheduleDaemonTaskIds: [CRON],
+      });
+
+      expect(h.hasLiveAntigravityPendingTasks(screen)).toBe(false);
+      expect(h.antigravityFooterBackgroundTasks).toBe(0);
+
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.publishScreenStatus).toHaveBeenCalledWith('idle');
+      expect(h.publishScreenStatus).not.toHaveBeenCalledWith('working');
+      expect(h.releaseActiveTurnAuthority).toHaveBeenCalledWith('prompt_ready');
+    });
+
+    it('credits several live crons of different cadences, but only up to the raw footer', () => {
+      const records = [
+        ...cronCreation(0, CRON, '0 10 * * *', 'daily report'),
+        ...cronCreation(4, `${CID}/task-6`, '*/30 * * * *', 'half-hourly check'),
+      ];
+      const { h } = reattachedHarness(records, footerScreen('2 task(s)'));
+      expect(h.hasLiveAntigravityPendingTasks(footerScreen('2 task(s)'))).toBe(false);
+      // A third footer slot is not a cron the transcript knows about.
+      expect(h.hasLiveAntigravityPendingTasks(footerScreen('3 task(s)'))).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+    });
+
+    it('keeps working while a real background command is still running next to the cron', () => {
+      const screen = footerScreen('2 task(s)');
+      const { h } = reattachedHarness([
+        ...cronCreation(0, CRON, '0 10 * * *', 'daily report'),
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n跑测试\n</USER_REQUEST>' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CID}/task-6\nTask Description: npm test` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '正在等待测试完成。' },
+      ], screen);
+      expect(h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+      expect(h.antigravityFooterBackgroundTasks).toBe(1);
+      loadWorkerFunction('markPromptReady', h)();
+      expect(h.publishScreenStatus).toHaveBeenCalledWith('working');
+      expect(h.releaseActiveTurnAuthority).not.toHaveBeenCalled();
+
+      // Transcript already settled but the footer still shows an extra task
+      // (footer-only ordinary work): that slot is not the cron's and holds.
+      const settled = reattachedHarness([
+        ...cronCreation(0, CRON, '0 10 * * *', 'daily report'),
+        ...finishedBuildTurn(4),
+      ], screen);
+      expect(settled.h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+    });
+
+    it('keeps working while a subagent runs next to the cron', () => {
+      const screen = footerScreen('1 task(s) · 1 subagent(s)');
+      const { h } = reattachedHarness([
+        ...cronCreation(0, CRON, '0 10 * * *', 'daily report'),
+        ...finishedBuildTurn(4),
+      ], screen);
+      expect(h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+    });
+
+    it('gives no credit to a cron retired by a confirmed kill, to a non-daemon timer, or to a dev-server daemon', () => {
+      const screen = footerScreen('1 task(s)');
+      const killed = reattachedHarness([
+        ...cronCreation(0, CRON, '0 10 * * *', 'daily report'),
+        { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n停掉日报\n</USER_REQUEST>' },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: CRON } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Task ${CRON} killed.` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已停止。' },
+      ], screen);
+      expect(killed.h.structuredBridgeDriverState?.activeDaemonTaskIds ?? []).toEqual([]);
+      expect(killed.h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+
+      const timer = reattachedHarness([
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n20 秒后再看\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'schedule', args: { TimerCondition: 'any', Seconds: 20 } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CID}/task-2\nTask Description: Timer: 20s` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '稍后再看。' },
+      ], screen);
+      expect(timer.h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+
+      const devServer = reattachedHarness([
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n启动 dev server\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${CID}/task-2\nTask Description: npm run dev` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '开发服务已在后台启动。' },
+      ], screen);
+      expect(devServer.h.structuredBridgeDriverState?.activeDaemonTaskIds).toEqual([`${CID}/task-2`]);
+      expect(devServer.h.hasLiveAntigravityPendingTasks(screen)).toBe(true);
+    });
   });
 });

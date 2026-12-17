@@ -7,7 +7,9 @@
 import type { BackendType } from '../../../adapters/backend/types.js';
 import { validateCoreOnlyBotProfile, type CoreOnlyBotProfile } from '../../../core/core-only-bot-profile.js';
 import { isNativeGatewayReservedEnvKey, type NativeGatewayCoreProfile } from '../../../core/native-gateway-contract.js';
-import { NATIVE_GATEWAY_CORE_ENV, NATIVE_GATEWAY_CUSTOMIZATION_DIR_ENV } from '../../../core/runtime-mode.js';
+import {
+  NATIVE_GATEWAY_CORE_ENV, NATIVE_GATEWAY_CUSTOMIZATION_DIR_ENV, NATIVE_GATEWAY_MERGED_TURNS_ENV,
+} from '../../../core/runtime-mode.js';
 import { wecomCustomizationStoreDir } from '../../../services/customization-scope.js';
 import { resolve } from 'node:path';
 import {
@@ -124,6 +126,8 @@ export function wecomManagedCoreEnvironment(
   Object.assign(env, {
     BOTMUX_CORE_ONLY: '1',
     [NATIVE_GATEWAY_CORE_ENV]: '1',
+    // The bridge closes each merged request but posts the shared answer once.
+    [NATIVE_GATEWAY_MERGED_TURNS_ENV]: '1',
     BOTMUX_CORE_SKIP_DOTENV: '1',
     BOTMUX_API_ONLY_BOT: settings.botId,
     BOTMUX_API_PORT: String(settings.port),

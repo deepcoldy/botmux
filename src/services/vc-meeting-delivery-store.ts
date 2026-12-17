@@ -329,6 +329,65 @@ function normalizePersistedProjectionPolicies(state: VcMeetingDeliveryStateFile)
  * read failures as StoreFileUnavailableError; the default keeps the historical
  * "unreadable → undefined" behaviour for every other caller.
  */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Structural check for the strict (retirement-safety) read. A parseable but
+ * wrongly-shaped file must fail closed instead of being traversed as an empty
+ * member set (e.g. `members: []` iterates to zero entries and would be mistaken
+ * for "no projection"). Only the containers traversed by
+ * listVcMeetingMemberProjections are validated; the permissive default read is
+ * unchanged.
+ */
+function assertVcMeetingDeliveryStateShape(raw: unknown): asserts raw is VcMeetingDeliveryStateFile {
+  if (!isPlainRecord(raw)) throw new Error('vc meeting delivery state is malformed: root');
+  if (typeof raw.schemaVersion !== 'number') {
+    throw new Error('vc meeting delivery state is malformed: schemaVersion');
+  }
+  if (!isPlainRecord(raw.members)) {
+    throw new Error('vc meeting delivery state is malformed: members must be an object');
+  }
+  for (const [memberKey, member] of Object.entries(raw.members)) {
+    if (!isPlainRecord(member)) {
+      throw new Error(`vc meeting delivery state is malformed: member ${memberKey}`);
+    }
+    if (member.projections !== undefined && !isPlainRecord(member.projections)) {
+      throw new Error(`vc meeting delivery state is malformed: projections for ${memberKey}`);
+    }
+    if (!isPlainRecord(member.projections)) continue;
+    for (const [epochKey, projection] of Object.entries(member.projections)) {
+      if (!isPlainRecord(projection)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey}`);
+      }
+      // The existence classification filters by memberId and sorts by epoch; a
+      // record missing these identity fields is silently dropped/ignored, which
+      // would turn a live projection into "no projection". Require the fields
+      // and canonical key/identity consistency so such a record fails closed.
+      if (typeof projection.memberId !== 'string' || projection.memberId.length === 0) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing memberId`);
+      }
+      if (projection.memberId !== memberKey) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} memberId mismatch`);
+      }
+      if (typeof projection.memberEpoch !== 'number' || !Number.isFinite(projection.memberEpoch)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing memberEpoch`);
+      }
+      if (String(projection.memberEpoch) !== epochKey) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} epoch key mismatch`);
+      }
+      if (typeof projection.membershipGeneration !== 'number'
+        || !Number.isFinite(projection.membershipGeneration)) {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} missing membershipGeneration`);
+      }
+      if (projection.status !== 'active' && projection.status !== 'paused' && projection.status !== 'removed') {
+        throw new Error(`vc meeting delivery state is malformed: projection ${memberKey}/${epochKey} invalid status`);
+      }
+    }
+  }
+}
+
 function readStateFile(
   fp: string,
   ioErrors: VcMeetingDeliveryReadIoErrors = 'skip',
@@ -344,10 +403,18 @@ function readStateFile(
   if (text === undefined) return undefined;
   try {
     const raw = JSON.parse(text) as VcMeetingDeliveryStateFile;
-    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') return undefined;
+    if (!raw || typeof raw !== 'object' || typeof raw.schemaVersion !== 'number') {
+      // Strict callers (retirement safety decisions) must distinguish
+      // "unreadable/corrupt" from "no projection": a malformed file must not be
+      // read as an empty member set and then claimed removed.
+      if (ioErrors === 'throw') throw new Error('vc meeting delivery state is malformed');
+      return undefined;
+    }
+    if (ioErrors === 'throw') assertVcMeetingDeliveryStateShape(raw);
     normalizePersistedProjectionPolicies(raw);
     return raw;
   } catch (err) {
+    if (ioErrors === 'throw') throw err;
     logger.warn(
       `[vc-meeting-delivery-store] failed to read ${fp}: ${err instanceof Error ? err.message : String(err)}`,
     );

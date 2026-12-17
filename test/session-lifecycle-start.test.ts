@@ -12,6 +12,7 @@ import { applyQueuedCodexAppLegacyFallback } from '../src/core/session-create.js
 import { WorkerOwnerDiagnostics } from '../src/core/worker-owner-diagnostic.js';
 import { acceptSessionGroupTitle } from '../src/services/session-group-title.js';
 import { __testOnly_resetBytedcliWorkerRetirement } from '../src/core/bytedcli-worker-retirement.js';
+import { agentPushRequests } from '../src/dashboard/agent-profiles-model.js';
 const sharedOpenMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/core/shared-thread-opening.js', () => ({
   SharedThreadClient: class {
@@ -133,7 +134,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
     config: {
@@ -322,6 +323,7 @@ import {
   __testOnly_resetTurnTerminalReportingClis,
   __testOnly_resetRestartCoordinator,
   requestSessionRestart,
+  isSessionRestartInFlight,
   manualSuspendWaits,
   queueManualSuspend,
   streamCardLabel,
@@ -458,6 +460,64 @@ describe('new topics on the existing shared server', () => {
     });
     return ds;
   }
+
+  it.each(['app_test', 'app_other'])('resolves a reused Agent execution profile before thread creation for %s', async appId => {
+    const ds = setup();
+    ds.larkAppId = appId;
+    ds.session.larkAppId = appId;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const push = agentPushRequests({ exec: {
+      cliId: 'codex', model: 'gpt-5.4', reasoningEffort: 'medium', configDir: '',
+    } }, appId).find(request => request.section === 'exec')!;
+    // Agent templates use the existing Bot /agent API; its materialized values
+    // must reach the same launch resolver as manually configured Bot defaults.
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      larkAppId: appId, wrapperCli: undefined, ...push.body,
+    }));
+    expect(ds.session.model).toBeUndefined();
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (_method: string, _params: unknown) => ({
+      thread: { id: 'agent-default-thread', name: 'Existing name' },
+    }));
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.4',
+      config: { model_reasoning_effort: 'medium' },
+    });
+    expect(ds.initConfig).toMatchObject({
+      cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
+    });
+  });
+
+  it('passes effective group effort and a one-turn model override before worker launch', async () => {
+    const ds = setup();
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      wrapperCli: undefined, model: 'gpt-5.4', reasoningEffort: undefined,
+    }));
+    ds.session.groupDefaultModels = { codex: { model: 'gpt-5.4', reasoningEffort: 'high' } };
+    ds.spawnModelOverride = 'gpt-5.3-codex';
+    const actual = await vi.importActual<typeof import('../src/core/shared-thread-opening.js')>(
+      '../src/core/shared-thread-opening.js');
+    const request = vi.fn(async (method: string, _params: unknown) => {
+      if (method === 'thread/start') expect(forkMock).not.toHaveBeenCalled();
+      return { thread: { id: 'resolved-default-thread', name: 'Existing name' } };
+    });
+    sharedOpenMock.mockImplementation((mutate: Parameters<typeof actual.openSharedThread>[0],
+      _client: unknown, defaults: Parameters<typeof actual.openSharedThread>[2]) =>
+      actual.openSharedThread(mutate, { request }, defaults));
+    forkWorker(ds, 'first task', 'first-turn');
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(request).toHaveBeenCalledWith('thread/start', {
+      cwd: REPO, ephemeral: false, model: 'gpt-5.3-codex',
+      config: { model_reasoning_effort: 'high' },
+    });
+  });
 
   function replacementAfterClose(oldDs: DaemonSession): DaemonSession {
     const replacement = {
@@ -1131,6 +1191,64 @@ describe('worker start operation', () => {
       expect(controller.operation(stop.operationId)).toMatchObject({ phase: 'uncertain', error: 'superseded_by_restart' });
     } finally {
       contractController.value = undefined; store.close(); rmSync(data, { recursive: true, force: true });
+    }
+  });
+  it.each(['normal', 'adopt'])('resumes a %s worker over a timed-out requested restart and starts the next restart afresh', async mode => {
+    vi.useFakeTimers();
+    __testOnly_resetRestartCoordinator();
+    const data = mkdtempSync(join(tmpdir(), 'botmux-resume-supersedes-restart-'));
+    const store = new SessionContractStore(data, 'app_test');
+    try {
+      const ds = makeDs(mode === 'adopt' ? {
+        adoptedFrom: { tmuxTarget: 'bmx-resume-restart:0.0', originalCliPid: 23456, sessionId: 'fixture-adopted', cliId: 'codex', cwd: REPO },
+      } : undefined);
+      ds.workerGeneration = 1; ds.session.workerGeneration = 1; ds.hasHistory = true;
+      const initialWorker = makeFakeWorker(); ds.worker = initialWorker;
+      const controller = new SessionController(ds, store); const oldWorker = controller.bindWorker(1).worker;
+      controller.reserveBinding('binding-before-restart', oldWorker);
+      controller.bindRuntime('binding-before-restart', oldWorker, { backend: 'tmux', physicalId: '111:start', nativeSessionId: 'native-old', proof: 'process_start' });
+      const suspend = controller.beginControl('suspend').operation; controller.controlStarted(suspend.operationId);
+      controller.controlResult(suspend.operationId, 'confirmed');
+      contractController.value = controller;
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      const firstNotify = vi.fn();
+      const first = requestSessionRestart(ds, { source: 'cli_crash', notify: firstNotify })!;
+      await vi.advanceTimersByTimeAsync(40_001);
+      expect(controller.operation(first.attemptId)).toMatchObject({ kind: 'restart', phase: 'uncertain' });
+
+      ds.worker = null;
+      const child = makeFakeWorker(); const send = child.send; forkMock.mockImplementationOnce(() => child);
+      if (mode === 'adopt') expect(forkAdoptWorker(ds, { prompt: '' })).toBe('accepted');
+      else expect(forkWorker(ds, '', { resume: true, restartAttemptId: first.attemptId })).toBe(true);
+      const init = send.mock.calls[0][0];
+      const resumeId = init.restartAttemptId as string;
+      expect(init.type).toBe('init');
+      expect(resumeId).not.toBe(first.attemptId);
+      expect(controller.operation()).toMatchObject({ kind: 'resume', operationId: resumeId });
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      expect(firstNotify.mock.calls.map(([status]) => status)).toEqual(['in_progress', 'timed_out', 'cancelled']);
+      expect(isSessionRestartInFlight(ds)).toBe(false);
+
+      controller.reserveBinding('binding-resumed-worker', init.sessionContract.worker);
+      const bound = controller.bindRuntime('binding-resumed-worker', init.sessionContract.worker, {
+        backend: 'tmux', physicalId: '222:start', nativeSessionId: mode === 'adopt' ? 'fixture-adopted' : 'native-resume', proof: 'process_start',
+      }, resumeId);
+      expect(bound.phase).toBe('starting');
+      controller.controlResult(resumeId, 'confirmed');
+      expect(store.read(controller.ref)?.lifecycle).toBe('active');
+
+      const second = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      expect(second.joined).toBe(false);
+      expect(second.attemptId).not.toBe(first.attemptId);
+      expect(second.attemptId).not.toBe(resumeId);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'restart', attemptId: second.attemptId }));
+      expect(controller.operation(second.attemptId)).toMatchObject({ kind: 'restart', phase: 'applying' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+      contractController.value = undefined;
+      setActiveSessionsRegistry(undefined);
+      store.close(); rmSync(data, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 });
