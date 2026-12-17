@@ -2510,18 +2510,17 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
 
   it.each([
     ['om_sr_root', 'om_sr_follow'],
+    ['cct_next_step', 'om_sr_follow'],
+    ['om_sr_root', 'cct_next_step'],
     ['codex-async-answer-legacy', 'om_sr_follow'],
     ['om_sr_root', 'trg_duty_original'],
-  ])('steers a human follow-up into %s before the start response returns (%s)', async (rootTurnId, followId) => {
+  ])('routes follow-ups during turn/start: %s → %s', async (rootTurnId, followId) => {
     // B1: the app-server may publish an exact-client `turn/started` before it
     // replies to `turn/start`. That exact match proves the canonical native id,
     // so a follow-up must be able to steer into the SAME turn during the pending
     // start response — startResponsePending and steerInFlight are separate. The
     // steer-started-first fixture emits turn/started (full items with the root
-    // clientId) then delays the start response 120ms and holds the turn open,
-    // completing after one steer. If the driver waited for the start response
-    // before proving canonical, no turn/steer would be emitted (the follow-up
-    // would serialize) — so a single turn/steer here IS the checkpoint.
+    // clientId) and withholds the start response until we observe turn/steer.
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-started-first-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -2529,8 +2528,10 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     chmodSync(fakeCodex, 0o755);
     const control = new ControlCollector(dir);
     await control.listen();
-    const legacyDraft = followId === 'trg_duty_original';
-    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', legacyDraft ? 'delayed-first' : 'steer-started-first', control.bootstrap.path);
+    const separateTurn = followId === 'trg_duty_original' || followId === 'cct_next_step';
+    const releaseStart = join(dir, 'release-start');
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', separateTurn ? 'delayed-first' : 'steer-started-first',
+      control.bootstrap.path, { env: separateTurn ? {} : { FAKE_CODEX_START_RELEASE: releaseStart } });
 
     const send = (text: string, replyTurnId: string) => {
       const encoded = encodeRunnerInput(
@@ -2546,20 +2547,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
 
     try {
       await waitFor(harness, () => control.states.some(state => state.busy === false));
-      // Root: turn/started (exact clientId) arrives ~immediately; the start
-      // response is delayed 120ms. Wait until the runner logged the turn/start
-      // request so the follow-up races the pending response.
       send('root', rootTurnId);
       await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
-      // Follow-up arrives while the root start response is STILL pending.
       send('follow', followId);
+      if (!separateTurn) {
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/steer'));
+        writeFileSync(releaseStart, '1');
+      }
 
-      // One native completion → two finals (root superseded + follow-up real).
       await waitFor(harness, () => control.finals.length === 2
         && control.states.filter(state => state.busy === false).length >= 2);
 
       const requests = readRequests(logPath);
-      if (legacyDraft) {
+      if (separateTurn) {
         expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(0);
         expect(control.finals.map(f => [f.turnId, f.content])).toEqual([[rootTurnId, 'fake answer 1'], [followId, 'fake answer 2']]);
         return;

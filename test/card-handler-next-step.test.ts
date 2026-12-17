@@ -72,6 +72,7 @@ vi.mock('../src/services/platform-team-store.js', () => ({ isPlatformTeamBot: ()
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
+import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
 import { issueSessionCardClickTurn } from '../src/services/card-click-turn-secret.js';
 import { buildNextStepElement, NEXT_STEP_PROMPT_FIELD } from '../src/im/lark/next-step-card.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -111,7 +112,7 @@ function setup(noteTurnReceived = async () => {}) {
     dataDir: () => mocks.dataDir,
     noteTurnReceived,
     beginNewTurn,
-    trustedCallerForInboundTurn: async (_app, openId) => ({ senderType: 'user', requestUserOpenId: openId } as any),
+    trustedCallerForInboundTurn: async (app, openId) => ({ senderType: 'user', requestUserOpenId: openId, requestLarkAppId: app }),
   });
   const sessionReply = vi.fn(async () => 'om_ack');
   const deps = { activeSessions, sessionReply, lastRepoScan: new Map(), cardClickTurn: binder.accept } as any;
@@ -146,6 +147,8 @@ async function click(data: any, deps: any): Promise<any> {
 
 beforeEach(() => {
   mocks.botConfig.replyCardNextStep = true;
+  delete mocks.botConfig.groupSerialInput;
+  vi.mocked(forkWorker).mockClear();
   mocks.canOperate.mockReset().mockReturnValue(true);
   mocks.sendWorkerInput.mockReset().mockReturnValue(true);
   mocks.sendMessage.mockClear();
@@ -246,6 +249,29 @@ function editableClick(prompt?: string, responseToTurnId = 'om_completed') {
 }
 
 describe('editable Codex next step', () => {
+  it.each(['live', 'serial', 'adopted', 'listener', 'other CLI'])('checks follow-up steering on a live worker (%s)', async mode => {
+    const { ds, deps } = setup();
+    ds.session.cliId = mode === 'other CLI' ? 'claude' : 'codex-app';
+    if (mode === 'adopted') ds.adoptedFrom = { cwd: '/tmp' };
+    if (mode === 'listener') ds.session.messageListenerRun = { sourceMessageId: 'om_source', replyMode: 'none' };
+    const accepted = await handleCardAction(editableClick('检查构建结果').data, deps, APP);
+    if (mode === 'serial') mocks.botConfig.groupSerialInput = { [ds.chatId]: true };
+    await accepted?.afterAck?.(false);
+
+    expect(sendWorkerInput).toHaveBeenCalledTimes(1);
+    const opts = vi.mocked(sendWorkerInput).mock.calls[0][3];
+    expect(opts?.codexAppSteerable).toBe(mode === 'live' ? true : undefined);
+  });
+
+  it('keeps the steering grant on the payload when resuming without a live worker', async () => {
+    const { ds, deps } = setup();
+    ds.session.cliId = 'codex-app';
+    ds.worker = null;
+    await click(editableClick('检查构建结果').data, deps);
+    expect(forkWorker).toHaveBeenCalledWith(ds, expect.objectContaining({ codexAppSteerable: true }),
+      expect.objectContaining({ resume: true }));
+  });
+
   it('renders a collapsed draft and delivers only the confirmed edited text, once', async () => {
     const { deps, sessionReply } = setup();
     const { row, panel, field, submit, data } = editableClick('只查 Linux CI 的失败日志');
