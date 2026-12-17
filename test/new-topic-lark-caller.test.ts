@@ -3,6 +3,9 @@ import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { executionDisplayTurnId } from '../src/core/session-execution-activity.js';
+import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
+import { resolveQueuedActivationEffectiveTurn } from '../src/services/queued-activation-reconcile.js';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
@@ -108,7 +111,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
       replyTargets: {[turnId]: {senderOpenId:'ou_real_sender'}}},
     larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
     cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg:{},pinnedWorkingDir:'/test/base',autoWt:true,
-    promptContent:options.replaceOpening ? '' : 'new ticket',replyAnchorId:turnId,codexAppVisibleText:undefined,
+    promptContent:options.replaceOpening ? '' : 'new ticket',replyAnchorId:turnId,anchor:'root-message',codexAppVisibleText:undefined,
     codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
     parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     newTopicSender:{openId:'ou_real_sender'},computeCodexAppSteerable:()=>false,isKnownPeerBot:()=>false,
@@ -258,6 +261,9 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   if (options.fallback) assert.equal(ds.session.autoWorktreeFallbackDir, '/test/base');
   assert.equal(ds.worktreeCreating, false);
   assert.notEqual(ds.pendingRepoCommitInFlight, true);
+  // The display identity must track the effective opening turn through the
+  // empty-placeholder replacement and the thread auto-create bypass.
+  assert.equal(ds.openingDisplayTurnId, turnId, name + ': opening display turn follows the effective opening');
 }
 
 describe('new topic caller through auto worktree and Lark user gateway', () => {
@@ -297,6 +303,116 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});
   });
+
+  it('keeps a raw thread opening on its reply turn before and after dequeue', () => {
+    const functionStart = daemon.indexOf('async function startInitialPassthroughSession(');
+    const start = daemon.indexOf('  const ds: DaemonSession = {', functionStart);
+    assert(functionStart > 0 && start > functionStart, 'raw opening literal exists');
+    const source = daemon.slice(start, daemon.indexOf('\n  };', start) + 5);
+    const rawOpening = new Function('deps', 'with(deps){' + stripTypeScriptTypes(source, { mode: 'transform' }) + '; return ds;}');
+    const ds = rawOpening({
+      session: { createdAt: new Date(0).toISOString(), rootMessageId: 'om_root' },
+      larkAppId: 'test-app', chatId: 'test-chat', chatType: 'group', scope: 'thread',
+      now: 1, cliVersionCache: new Map(), cliRuntimeVersionKey: () => '', botCfg: {},
+      commandContent: '/compact', messageId: 'om_raw', pinnedWorkingDir: '/test/base', autoWt: false,
+      initialPassthroughSender: undefined, ownerOpenId: 'ou_real_sender',
+    });
+    assert.equal(ds.pendingRawTurnId, 'om_raw');
+    assert.equal(executionDisplayTurnId(ds), 'om_raw');
+    // prompt_ready consumes the live raw pointer before raw_input is delivered.
+    ds.pendingRawTurnId = undefined;
+    assert.equal(executionDisplayTurnId(ds), 'om_raw');
+  });
+
+  it('aligns openingDisplayTurnId when a same-caller fold rebinds the pending turn', () => {
+    // Execute the real raw / normal opening fold block from daemon.ts.
+    const marker = daemon.indexOf('One deferred model prompt may fold several same-user messages together');
+    assert(marker > 0, 'fold comment exists');
+    const head = daemon.lastIndexOf('    if (ds.pendingRawInput) {', marker);
+    const braceOpen = daemon.indexOf('{', head);
+    let depth = 0, blockEnd = -1;
+    for (let i = braceOpen; i < daemon.length; i++) {
+      if (daemon[i] === '{') depth++;
+      else if (daemon[i] === '}') {
+        depth--;
+        // The raw if's closing brace continues into the normal `else if` arm.
+        if (depth === 0 && !/^\s*else if \(ds\.pendingTurnId\)/.test(daemon.slice(i + 1))) {
+          blockEnd = i + 1; break;
+        }
+      }
+    }
+    assert(head > 0 && blockEnd > head, 'fold block extracted');
+    const block = daemon.slice(head, blockEnd);
+    const runFold = new Function('deps', 'with(deps){' + stripTypeScriptTypes(block, { mode: 'transform' }) + '}');
+
+    const sameCallerDs: any = { pendingTurnId: 'om_open', openingDisplayTurnId: 'om_open', session: {} };
+    runFold({ ds: sameCallerDs, parsed: { messageId: 'om_folded' }, sameInitialCaller: true });
+    assert.equal(sameCallerDs.pendingTurnId, 'om_folded');
+    assert.equal(sameCallerDs.openingDisplayTurnId, 'om_folded');
+
+    // A different caller revokes authority; without a persisted fallback the
+    // stale display survivor is cleared too.
+    const otherCallerDs: any = { pendingTurnId: 'om_open', openingDisplayTurnId: 'om_open', session: {} };
+    runFold({ ds: otherCallerDs, parsed: { messageId: 'om_other' }, sameInitialCaller: false });
+    assert.equal(otherCallerDs.pendingTurnId, undefined);
+    assert.equal(otherCallerDs.openingDisplayTurnId, undefined);
+
+    const rawDs: any = {
+      pendingRawInput: '/compact', pendingRawTurnId: 'om_raw_1', openingDisplayTurnId: 'om_raw_1',
+      session: { rootMessageId: 'om_root', pendingRepoSetup: { turnId: 'om_raw_1', rawInput: '/compact' } },
+    };
+    runFold({ ds: rawDs, parsed: { messageId: 'om_raw_2' }, sameInitialCaller: true, hadBufferedFollowUps: false });
+    assert.equal(rawDs.pendingRawTurnId, 'om_raw_2');
+    assert.equal(rawDs.pendingFollowUpTurnId, 'om_raw_2');
+    assert.equal(rawDs.openingDisplayTurnId, 'om_raw_2');
+    retainQueuedActivationRawInput(rawDs.session, rawDs.pendingRawInput, rawDs.pendingRawTurnId);
+    rawDs.pendingRawInput = undefined;
+    rawDs.pendingRawTurnId = undefined;
+    assert.equal(resolveQueuedActivationEffectiveTurn(rawDs.session).turnId, 'om_raw_2');
+    assert.equal(executionDisplayTurnId(rawDs), 'om_raw_2');
+    rawDs.session.queuedActivationRawInput = undefined;
+    rawDs.session.queuedActivationRawTurnId = undefined;
+    rawDs.session.queuedActivationTurnId = undefined;
+    rawDs.session.pendingRepoSetup = undefined;
+    assert.equal(executionDisplayTurnId(rawDs), 'om_raw_2');
+
+    const sequenceDs: any = {
+      pendingTurnId: 'om_A1', openingDisplayTurnId: 'om_A1',
+      session: { rootMessageId: 'om_A1', pendingRepoSetup: { turnId: 'om_A1' } },
+    };
+    runFold({ ds: sequenceDs, parsed: { messageId: 'om_A2' }, sameInitialCaller: true });
+    runFold({ ds: sequenceDs, parsed: { messageId: 'om_B' }, sameInitialCaller: false });
+    const dispatchTurnId = sequenceDs.pendingTurnId ?? sequenceDs.session.pendingRepoSetup.turnId;
+    assert.equal(dispatchTurnId, 'om_A1');
+    assert.equal(sequenceDs.openingDisplayTurnId, 'om_A1');
+    assert.equal(executionDisplayTurnId(sequenceDs), dispatchTurnId);
+    sequenceDs.session.pendingRepoSetup = undefined;
+    assert.equal(executionDisplayTurnId(sequenceDs), 'om_A1');
+
+    for (const withSetup of [true, false]) {
+      const ds: any = {
+        pendingRawInput: '/compact', pendingRawTurnId: 'om_A1', openingDisplayTurnId: 'om_A1',
+        session: {
+          rootMessageId: 'om_raw_root',
+          ...(withSetup ? { pendingRepoSetup: { turnId: 'om_A1', rawInput: '/compact' } } : {}),
+        },
+      };
+      runFold({ ds, parsed: { messageId: 'om_A2' }, sameInitialCaller: true, hadBufferedFollowUps: false });
+      runFold({ ds, parsed: { messageId: 'om_B' }, sameInitialCaller: false, hadBufferedFollowUps: false });
+      assert.equal(ds.pendingRawTurnId, undefined);
+      assert.equal(ds.openingDisplayTurnId, withSetup ? 'om_A1' : undefined);
+      retainQueuedActivationRawInput(ds.session, ds.pendingRawInput, ds.pendingRawTurnId);
+      ds.pendingRawInput = undefined;
+      const effective = resolveQueuedActivationEffectiveTurn(ds.session).turnId;
+      assert.equal(effective, withSetup ? 'om_A1' : undefined);
+      assert.equal(executionDisplayTurnId(ds), effective ?? 'om_raw_root');
+      ds.session.queuedActivationRawInput = undefined;
+      ds.session.queuedActivationRawTurnId = undefined;
+      ds.session.queuedActivationTurnId = undefined;
+      ds.session.pendingRepoSetup = undefined;
+      assert.equal(executionDisplayTurnId(ds), effective ?? 'om_raw_root');
+    }
+  });
 });
 
 // 行为断言（非文本断言）：这里执行的是从 src/daemon.ts 抽出的真实新话题 ds
@@ -312,7 +428,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
         replyTargets: { firstTurn: { senderOpenId:'ou_real_sender' } }},
       larkAppId:'test-app',chatId:'test-chat',chatType:'p2p',scope:'thread',now:Date.now(),
       cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg,pinnedWorkingDir:'/test/base',autoWt:true,
-      promptContent:'new ticket',replyAnchorId:'firstTurn',codexAppVisibleText:undefined,
+      promptContent:'new ticket',replyAnchorId:'firstTurn',anchor:'firstTurn',codexAppVisibleText:undefined,
       codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
       parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
       newTopicSender:{openId:'ou_real_sender'},

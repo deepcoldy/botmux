@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { createConnection, createServer as createNetServer, type Server, type Socket } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
@@ -182,6 +182,9 @@ describe('hosted native CLI proxy boundary', () => {
       },
     });
     try {
+      if (process.platform !== 'win32') {
+        expect(statSync(proxy.env.LARKSUITE_CLI_CA_PATH!).mode & 0o777).toBe(0o600);
+      }
       const caPem = readFileSync(proxy.env.LARKSUITE_CLI_CA_PATH!, 'utf8');
       const certDer = Buffer.from(caPem.replace(/-----[^-]+-----|\s+/g, ''), 'base64');
       // RFC 5480 AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey (1.2.840.10045.2.1), OID prime256v1 (1.2.840.10045.3.1.7) }

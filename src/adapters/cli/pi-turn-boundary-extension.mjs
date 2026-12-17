@@ -89,6 +89,24 @@ export function lastAssistantStopReason(event) {
   return undefined;
 }
 
+function hasStructuredSystemPromptSections(opts) {
+  if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) return false;
+  const sections = opts.sections;
+  return sections !== null && typeof sections === 'object' && !Array.isArray(sections);
+}
+
+function appendPromptToForcedSystemPrompt(forced, prompt) {
+  if (typeof forced === 'string') {
+    if (forced.includes(prompt)) return forced;
+    return forced ? `${forced}\n\n${prompt}` : prompt;
+  }
+  if (Array.isArray(forced)) {
+    if (forced.some(item => typeof item === 'string' && item.includes(prompt))) return forced;
+    return [...forced, prompt];
+  }
+  return forced;
+}
+
 export default function registerBotmuxTurnBoundaryExtension(pi) {
   pi.on('session_start', (event, ctx) => {
     emitSubmitReady();
@@ -148,6 +166,18 @@ export default function registerBotmuxTurnBoundaryExtension(pi) {
       } catch { /* ignore */ }
     }
     if (!prompt) return;
+    // Pi 1.10+ builds the system prompt from structured `systemPromptOptions.sections`.
+    // Returning `{ systemPrompt }` locks `forceSystemPrompt` and discards sections
+    // added by other extensions (e.g. built-in `codemode`). Older `pi-mono` also
+    // passes `systemPromptOptions` without `sections` and only honors the return value.
+    const opts = event?.systemPromptOptions;
+    if (hasStructuredSystemPromptSections(opts)) {
+      opts.sections.botmux = prompt;
+      if (opts.forceSystemPrompt != null) {
+        opts.forceSystemPrompt = appendPromptToForcedSystemPrompt(opts.forceSystemPrompt, prompt);
+      }
+      return;
+    }
     const current = event?.systemPrompt;
     if (Array.isArray(current)) {
       return {

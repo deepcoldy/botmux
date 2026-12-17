@@ -20,7 +20,17 @@ same Agent/Bot launch resolver used by ordinary workers. Agent templates are
 materialized into Bot configuration through the existing per-field API; this
 path uses that configuration rather than reading `agents.json` at runtime.
 The resolved model and reasoning effort, including group defaults and per-turn
-overrides, are passed to thread creation. Each configured field overrides the server default independently;
+overrides, are captured once for both thread creation and the first remote TUI
+resume. Omitting them on resume lets the TUI reset the thread to server defaults.
+The creation receipt keeps these values until the worker confirms a prompt for
+that thread and the daemon persists their removal. If an unconfirmed forced-ready
+edge wins first, the first later evidence-bearing prompt re-entry sends a
+dedicated attach receipt without replaying readiness or turn settlement. Later
+ready re-entries retry until a matching-generation ACK; only that ACK discards
+the worker's snapshot, and duplicate receipts are ACKed idempotently. Launch
+failures can retry with the same values. Later restarts resume without
+reapplying them, preserving terminal model changes.
+Each configured field overrides the server default independently;
 unset fields inherit the server configuration. Different bots can therefore
 use different defaults on the same server. Forks and already-created threads
 retain their existing selection during binding and retries.

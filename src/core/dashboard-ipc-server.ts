@@ -3310,9 +3310,35 @@ ipcRoute('POST', '/api/asks/answer', async (req, res) => {
 
 ipcRoute('GET', '/api/execution-capacity', async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
-  const { queryExecutionCapacity } = await import('../services/execution-capacity.js');
-  try { return jsonRes(res, 200, { receiverBot: cachedLarkAppId, subjects: queryExecutionCapacity(cachedLarkAppId) }); }
-  catch { return jsonRes(res, 503, { ok: false, error: 'capacity_store_unavailable' }); }
+  const { queryExecutionCapacity, summarizeExecutionCapacity } = await import('../services/execution-capacity.js');
+  const { resolveExecutionConcurrencyPolicy } = await import('./execution-capacity-policy.js');
+  try {
+    const botCfg = (() => { try { return getBot(cachedLarkAppId).config.executionConcurrency; } catch { return undefined; } })();
+    const effective = resolveExecutionConcurrencyPolicy(readGlobalConfig().executionConcurrency, botCfg);
+    const now = Date.now();
+    const subjects = queryExecutionCapacity(cachedLarkAppId, now);
+    const summary = summarizeExecutionCapacity(cachedLarkAppId, now, effective.executionStaleMs);
+    const numOrNull = (n: number) => (Number.isFinite(n) ? n : null);
+    return jsonRes(res, 200, {
+      receiverBot: cachedLarkAppId,
+      policy: {
+        ...effective,
+        defaultPerInitiator: numOrNull(effective.defaultPerInitiator),
+        totalPerBot: numOrNull(effective.totalPerBot),
+        perInitiator: Object.fromEntries(Object.entries(effective.perInitiator).map(([k, v]) => [k, numOrNull(v)])),
+        postTerminalStaleMs: numOrNull(effective.postTerminalStaleMs),
+        idleUnsettledStaleMs: numOrNull(effective.idleUnsettledStaleMs),
+        reservedStaleMs: numOrNull(effective.reservedStaleMs),
+        usageLimitReleaseMs: numOrNull(effective.usageLimitReleaseMs),
+        reconciliationStaleMs: numOrNull(effective.reconciliationStaleMs),
+        executionStaleMs: numOrNull(effective.executionStaleMs),
+        maxColdStartsPerDrain: numOrNull(effective.maxColdStartsPerDrain),
+        warmContinuationWindowMs: numOrNull(effective.warmContinuationWindowMs),
+      },
+      summary,
+      subjects,
+    });
+  } catch { return jsonRes(res, 503, { ok: false, error: 'capacity_store_unavailable' }); }
 });
 
 ipcRoute('GET', '/api/sessions', async (req, res) => {
@@ -5066,7 +5092,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/failure-recovery', (req, res, params) 
   const row = ds?.session ?? sessionStore.getOwnedSession(params.sessionId);
   const failure = row?.lastFailedTurn;
   if (!failure) return jsonRes(res, 404, { ok: false, error: 'failure_not_found' });
-  return jsonRes(res, 200, { ok: true, sessionId: params.sessionId, failure: {
+  return jsonRes(res, 200, { ok: true, sessionId: params.sessionId, capacityReplayVersion: 1, failure: {
     turnId: failure.turnId, failedAt: failure.failedAt, errorCode: failure.errorCode,
     originalTurnId: failure.originalTurnId ?? failure.turnId,
     actorBound: !!failure.trustedCaller, recovery: failure.recovery,
@@ -18598,6 +18624,10 @@ botConfigPutRoute<{ executionConcurrency?: unknown }>('/api/bot-execution-concur
     if (!parsed.ok && parsed.reason === 'empty') return fieldOk(null);
     return parsed.ok ? fieldOk(parsed.value) : fieldInvalid(parsed.reason);
   },
+  afterApply: async () => {
+    const { requestExecutionCapacityQueueWake } = await import('./worker-pool.js');
+    requestExecutionCapacityQueueWake();
+  },
   respond: value => ({ ok: true, executionConcurrency: value ?? null }),
 });
 
@@ -19713,9 +19743,27 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
   try {
     const latest = loadBotConfigs().find(bot => bot.larkAppId === cachedLarkAppId);
     if (!latest) return jsonRes(res, 404, { ok: false, error: 'bot_not_in_config' });
-    getBot(cachedLarkAppId).config.vcMeetingAgent = latest.vcMeetingAgent;
+    const botCfg = getBot(cachedLarkAppId).config;
+    const prevExecutionConcurrency = JSON.stringify(botCfg.executionConcurrency ?? null);
+    const prevMaxLiveWorkers = botCfg.maxLiveWorkers;
+    botCfg.vcMeetingAgent = latest.vcMeetingAgent;
+    botCfg.executionConcurrency = latest.executionConcurrency;
+    botCfg.maxLiveWorkers = latest.maxLiveWorkers;
+    const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;
+    const maxLiveWorkersChanged = latest.maxLiveWorkers !== prevMaxLiveWorkers;
+    if (executionConcurrencyChanged) {
+      const { requestExecutionCapacityQueueWake } = await import('./worker-pool.js');
+      requestExecutionCapacityQueueWake();
+    }
     const openApiBaseUrlChanged = reloadBotOpenApiBaseUrl(cachedLarkAppId, latest.openApiBaseUrl);
-    jsonRes(res, 200, { ok: true, larkAppId: cachedLarkAppId, vcMeetingAgentEnabled: latest.vcMeetingAgent?.enabled === true, openApiBaseUrlChanged });
+    jsonRes(res, 200, {
+      ok: true,
+      larkAppId: cachedLarkAppId,
+      vcMeetingAgentEnabled: latest.vcMeetingAgent?.enabled === true,
+      openApiBaseUrlChanged,
+      executionConcurrencyChanged,
+      maxLiveWorkersChanged,
+    });
   } catch (err: any) {
     jsonRes(res, 500, { ok: false, error: ipcErrorText(err) });
   }

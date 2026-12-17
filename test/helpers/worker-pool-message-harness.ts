@@ -110,6 +110,20 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  // PR #5462's screen/terminal/final clauses evaluate activity stamping, the
+  // input-pending probe, policy lookup and exact-ledger verification eagerly,
+  // and call the outcome/final-delivery capacity writers inside the
+  // observeCapacity callback. Sliced clauses run under a raw `with(scope)` and
+  // cannot see those module/import bindings. Reply-card fixtures model no
+  // capacity receipt, so observeCapacity returns before invoking the callback;
+  // inert defaults keep the clauses executable. The real capacity paths are
+  // covered end-to-end by test/execution-capacity.test.ts via initWorkerPool.
+  if (!('noteExecutionActivity' in scope)) scope.noteExecutionActivity = () => {};
+  if (!('executionCapacityInputsPending' in scope)) scope.executionCapacityInputsPending = () => false;
+  if (!('executionPolicyFor' in scope)) scope.executionPolicyFor = () => ({ releaseOnDeliveredFinal: false });
+  if (!('readVerifiedFinalForCapacity' in scope)) scope.readVerifiedFinalForCapacity = () => undefined;
+  if (!('settleExecutionCapacityTurnWithOutcome' in scope)) scope.settleExecutionCapacityTurnWithOutcome = () => ({ settled: false, released: false });
+  if (!('observeExecutionCapacityFinalDelivery' in scope)) scope.observeExecutionCapacityFinalDelivery = () => false;
   if (!('syncBackgroundOnlyProjection' in scope)) {
     scope.syncBackgroundOnlyProjection = loadWorkerPoolFunction('syncBackgroundOnlyProjection', scope);
   }

@@ -1,6 +1,13 @@
 import { authenticationFailureMetadata, observeAuthenticationFailure } from './credential-recovery.js';
-import { prepareRecoveryOutcome, recoveryOutcomeStore } from './recovery-outcome.js';
+import { prepareRecoveryOutcome, recoveryOutcomeStore, replayRecoveryObservations } from './recovery-outcome.js';
 import { randomUUID } from 'node:crypto';
+import { config } from '../config.js';
+import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { ProtectedResultStore } from '../services/protected-result-store.js';
+import { existingImDeliveryOutput, isCapacityNoticeReceipt } from '../services/im-delivery-recovery.js';
+import { outputDeliveryJournal } from '../services/output-delivery-journal.js';
+import { assertScheduledReplayAuthority, scheduledSessionRun, settleScheduledSend } from './scheduled-send.js';
+import { getScheduleAuthorityRecord, revokeManualRunTurn } from './scheduler.js';
 import { recoveryReplyCardHandoff } from './reply-card-turn-start.js';
 import type { FailedTurnRecord, TrustedCaller, CliTurnPayload, Session } from '../types.js';
 import type { DaemonSession } from './types.js';
@@ -18,11 +25,12 @@ import { canTalk } from '../im/lark/event-dispatcher.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
-import { pickTurnReplyTarget } from './reply-target.js';
+import { beginReplyTargetTurn, frozenReplyContextForTurn, pickTurnReplyTarget } from './reply-target.js';
 import { failedTurnCaller, failedTurnCrossChatOrigin } from './failed-turn-caller.js';
 import { buildFollowUpCliInput, rememberLastCliInput } from './session-manager.js';
 import { advancePendingStreamingCardTurn } from './streaming-card-post-slot.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
+import { parseScheduledTurnId } from './scheduled-turn-id.js';
 import { localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
@@ -53,8 +61,12 @@ export function parseFailedTurnRecoveryRequest(value: unknown): FailedTurnRecove
 
 /** Only incoming, daemon-routed IM can cancel a pending recovery. Entries exist
  * only during the transaction, including while the bot's mutation gate waits. */
-const pending = new Map<string, { originalTurnId: string; cancelled: boolean }>();
+const pending = new Map<string, { originalTurnId: string; failedTurnId: string; cancelled: boolean }>();
 function routeKey(appId: string, anchor: string): string { return `${appId}:${anchor}`; }
+function recoveryRoute(ds: DaemonSession): string {
+  return routeKey(ds.larkAppId, ds.runtimeRoutingAnchor
+    ?? (ds.scope === 'chat' ? ds.chatId : ds.session.rootMessageId));
+}
 export function noteFailedTurnRecoveryInput(appId: string, anchor: string, messageId: string): void {
   const transaction = pending.get(routeKey(appId, anchor));
   if (transaction && messageId !== transaction.originalTurnId) transaction.cancelled = true;
@@ -197,6 +209,110 @@ function retryLimitedFailedTurnClear(
   schedule();
 }
 
+const capacityFailureCodes = new Set([
+  'rpm_limited', 'tpm_limited', 'rate_limited', 'quota_limited', 'usage_limited',
+  'rate_limit_limited', 'quota_exhausted_limited', 'codex_usage_limited', 'codex_rate_limited',
+  'rate_limit_exceeded', 'insufficient_quota',
+]);
+
+function captureCapacityReplay(ds: DaemonSession, record: FailedTurnRecord): void {
+  if (record.status !== 'failed' || !capacityFailureCodes.has(record.errorCode ?? '')
+    || ds.session.larkAppId !== ds.larkAppId || ds.session.chatId !== ds.chatId
+    || record.crossChatOrigin || failedTurnCrossChatOrigin(ds.session, record.turnId)
+    || (!record.silent && !turnAnswersInChat(ds, record.turnId))
+    || ds.session.headless || !ds.session.rootMessageId) return;
+  const observedCallers = [
+    ds.activeInteractiveTurn?.turnId === record.turnId ? ds.activeInteractiveTurn.caller : undefined,
+    ds.managedTurnOrigin?.turnId === record.turnId ? ds.managedTurnOrigin.trustedCaller ?? undefined : undefined,
+    ds.scheduledTurnCallers?.get(record.turnId),
+    ds.session.failedTurnRecovery?.turnId === record.turnId
+      ? ds.session.failedTurnRecovery.caller : undefined,
+  ].filter((caller): caller is TrustedCaller => !!caller);
+  // A caller-less replay is safe only with positive non-person provenance. In
+  // particular, legacy/unknown sender types and rejected scheduled-caller cache
+  // entries must not turn a possible human into an unrestricted service turn.
+  // A bot's own open/union ids are not a human principal; a service recovery
+  // continuation instead proves its class by having no personal fields at all.
+  const hasUnverifiedCaller = observedCallers.some(caller => {
+    if (caller.requestLarkAppId !== ds.larkAppId
+      || caller.botOwner || caller.taskContinuation || caller.verifiedEmail
+      || caller.source === 'schedule_creator') return true;
+    const explicitBot = caller.senderType === 'bot';
+    const serviceRecovery = caller.source === 'failed_turn_recovery'
+      && caller.senderType === undefined && !caller.requestUserOpenId && !caller.requestUserUnionId;
+    return !explicitBot && !serviceRecovery;
+  });
+  if (!record.trustedCaller && hasUnverifiedCaller) return;
+  // In a shared session, preserve a positively recorded plain-chat destination
+  // as well as frozen thread/quote targets.
+  if (!record.silent && ds.scope === 'chat' && !ds.session.turnReplyContexts?.[record.turnId]
+    && !pickTurnReplyTarget(ds.session, record.turnId)?.rootMessageId) return;
+  record.capacityReplay = {
+    larkAppId: ds.larkAppId,
+    chatId: ds.chatId,
+    rootMessageId: ds.session.rootMessageId,
+    replyTarget: { ...frozenReplyContextForTurn(ds, record.turnId).target },
+  };
+}
+
+function originalCapacityOutput(
+  ds: DaemonSession, record: Pick<FailedTurnRecord, 'originalTurnId' | 'turnId'>,
+  continuationTurnIds: readonly string[] = [],
+): 'already_answered' | 'delivery_unknown' | undefined {
+  try {
+    const dataDir = config.session.dataDir;
+    const ledger = new TurnSendLedger(dataDir);
+    const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+    const protectedResults = new ProtectedResultStore(dataDir);
+    for (const turnId of new Set([record.originalTurnId ?? record.turnId, record.turnId, ...continuationTurnIds])) {
+      const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId };
+      const scheduled = settleScheduledSend(dataDir, ds.session, turnId, {
+        treatPartialAsUnknown: true,
+        ignoreReceipt: receipt => isCapacityNoticeReceipt(receipt, journal.forTurn(key.sessionId, turnId)),
+      });
+      if (scheduled.state === 'delivered') return 'already_answered';
+      if (scheduled.state === 'in_flight'
+        || (scheduled.state === 'failed' && scheduled.errorCode === 'schedule_send_unknown')) return 'delivery_unknown';
+      const state = ledger.tryWithReceiptLock(key, () => {
+        if (ds.chatId.startsWith('oc_')) {
+          const protectedFinal = protectedResults.finalDeliveryStatus(ds.larkAppId, ds.session.sessionId, turnId, ds.chatId,
+            (ds.session.projectRouteRevision ?? 1) > 1);
+          if (protectedFinal.completed?.length) return 'already_answered' as const;
+          if (protectedFinal.uncertain) return 'delivery_unknown' as const;
+        }
+        const output = existingImDeliveryOutput({ dataDir, key, journal, ignoreCapacityNotices: true }, ledger);
+        return output?.kind === 'delivered' ? 'already_answered' as const
+          : output ? 'delivery_unknown' as const : 'no_receipt' as const;
+      });
+      if (state !== 'no_receipt') return state ?? 'delivery_unknown';
+    }
+    return undefined;
+  } catch {
+    return 'delivery_unknown';
+  }
+}
+
+/** The worker can wait after the host records acceptance. Recheck original
+ * delivery at its pre-write admission, including provider continuations. */
+export function canAdmitScheduledCapacityReplay(ds: DaemonSession, turnId: string): boolean {
+  const replay = ds.session.failedTurnRecovery;
+  if (!replay?.scheduleReplay || replay.turnId !== turnId) return false;
+  const firstReplayTurn = replay.recoveryLogicalTurnId ?? turnId;
+  const failure = ds.session.lastFailedTurn;
+  if (firstReplayTurn === turnId) {
+    if (!failure || failure.capacityReplayRetired || !replay.resultId) return false;
+    replayRecoveryObservations();
+    const result = recoveryOutcomeStore().read(replay.resultId);
+    return !!result && result.appId === ds.larkAppId && result.targetSessionId === ds.session.sessionId
+      && result.turnId === turnId && !result.execution && result.dispatch !== 'cancelled'
+      && !originalCapacityOutput(ds, failure);
+  }
+  const continuationTurnIds = Object.values(ds.session.scheduledRuns ?? {})
+    .filter(run => run.recoveryOfTurnId === replay.originalTurnId)
+    .map(run => run.turnId);
+  return !originalCapacityOutput(ds, { originalTurnId: replay.originalTurnId, turnId: firstReplayTurn }, continuationTurnIds);
+}
+
 /** Some structured quota failures have no turn_terminal. Record their input
  * once at the native limited edge, while the authenticated turn still exists.
  * Unclaimed provisional snapshots also track live `directFailure` proof updates
@@ -232,7 +348,6 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
   }
 
   const caller = failedTurnCaller(ds, turnId);
-  if (!caller) return;
   const record = buildFailedTurnRecord({
     turnId,
     status: 'failed',
@@ -249,6 +364,9 @@ export function recordLimitedFailedTurn(ds: DaemonSession, turnId: string | unde
   });
   if (record) {
     record.limitedSnapshot = true;
+    if (!record.silent && turnAnswersInChat(ds, turnId)) record.answersInChat = true;
+    captureCapacityReplay(ds, record);
+    if (!caller && !record.capacityReplay) return;
     ds.session.lastFailedTurn = syncFailedTurnDirectFailureProof(record, ds.usageLimit);
     try {
       store.updateSession(ds.session);
@@ -309,6 +427,18 @@ export function recordFailedTurnTerminal(
   if (pendingRecordRetry?.turnId === terminal.turnId) {
     cancelLimitedFailedTurnRecordRetry(ds);
   }
+  if ((terminal.status === 'completed' || terminal.status === 'cancelled')
+    && ds.session.workerGeneration === context.workerGeneration) {
+    const original = ds.session.lastFailedTurn;
+    if (original?.turnId === terminal.turnId && capacityFailureCodes.has(original.errorCode ?? '')) {
+      const transaction = pending.get(recoveryRoute(ds));
+      if (transaction?.failedTurnId === terminal.turnId) transaction.cancelled = true;
+      if (original.recovery || !original.limitedSnapshot) {
+        original.capacityReplayRetired = true;
+        store.updateSession(ds.session);
+      }
+    }
+  }
   if (terminal.status === 'completed' && ds.session.workerGeneration === context.workerGeneration) {
     clearLimitedFailedTurn(ds, terminal.turnId, { currentGenerationCompleted: true });
     if (clearRecoveredRemoteTurnMarker(ds.session, terminal.turnId)) {
@@ -346,6 +476,7 @@ export function recordFailedTurnTerminal(
   if (record && terminal.recoveredRemoteTurn) record.recoveredRemoteTurn = true;
   if (record && crossChatOrigin) record.crossChatOrigin = crossChatOrigin;
   if (record) {
+    if (ds.session.workerGeneration === context.workerGeneration) captureCapacityReplay(ds, record);
     const authentication = authenticationFailureMetadata(ds, record, context.workerGeneration);
     if (authentication) record.authentication = authentication;
     ds.session.lastFailedTurn = record; store.updateSession(ds.session);
@@ -386,6 +517,12 @@ function newerInput(ds: DaemonSession, record: FailedTurnRecord, allowRecoveryTu
     || ds.lastScreenStatus === 'working' || ds.lastScreenStatus === 'analyzing';
 }
 
+function capacityFailureStillCurrent(ds: DaemonSession, record: FailedTurnRecord): boolean {
+  return !record.capacityReplayRetired && (!record.limitedSnapshot
+    || (!!ds.usageLimit?.limited && ds.lastScreenStatus === 'limited'
+      && !ds.terminalIdentityTurnIds?.has(record.turnId)));
+}
+
 /** Admin-only primitive; polling, error classification and delay policy stay
  * outside Botmux. A durable attempting receipt precedes every side effect.
  * Unknown admission is never replayed, including after daemon restart. */
@@ -408,10 +545,9 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       ? receipt(old) : { ok: false, error: 'failure_already_claimed' };
   }
   if (!initial || initial.session.status !== 'active') return { ok: false, error: 'session_not_active' };
-  const key = routeKey(initial.larkAppId, initial.runtimeRoutingAnchor
-    ?? (initial.scope === 'chat' ? initial.chatId : initial.session.rootMessageId));
+  const key = recoveryRoute(initial);
   if (pending.has(key)) return { ok: false, error: 'recovery_in_progress' };
-  const transaction = { originalTurnId: old.originalTurnId ?? old.turnId, cancelled: false };
+  const transaction = { originalTurnId: old.originalTurnId ?? old.turnId, failedTurnId: old.turnId, cancelled: false };
   pending.set(key, transaction);
   try {
     return await withBotTurnMutation(initial.larkAppId, async () => {
@@ -422,7 +558,7 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || record.failedAt !== request.failedAt) return { ok: false, error: 'failure_changed' };
       // Harvested-answer self-heal may never emit another screen frame. Do not
       // replay a provisional quota observation after native recovery succeeds.
-      if (record.limitedSnapshot && (!ds.usageLimit?.limited || ds.lastScreenStatus !== 'limited')) {
+      if (!capacityFailureStillCurrent(ds, record)) {
         return { ok: false, error: 'failure_changed' };
       }
       if (record.crossChatOrigin
@@ -430,18 +566,34 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           || failedTurnCrossChatOrigin(ds.session, record.originalTurnId ?? record.turnId)) {
         return { ok: false, error: 'original_actor_unavailable' };
       }
+      const isCapacityFailure = record.status === 'failed'
+        && capacityFailureCodes.has(record.errorCode ?? '');
+      const isCapacityRetry = request.mode === 'retry' && isCapacityFailure;
+      const replay = isCapacityRetry ? record.capacityReplay : undefined;
       const caller = record.trustedCaller;
-      if (!caller || caller.senderType !== 'user' || caller.requestLarkAppId !== ds.larkAppId
-          || !caller.requestUserOpenId?.startsWith('ou_')) return { ok: false, error: 'original_actor_unavailable' };
-      if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
-        caller.requestUserUnionId, ds.chatType)) return { ok: false, error: 'original_actor_no_longer_allowed' };
+      if (replay && (replay.larkAppId !== ds.larkAppId || replay.chatId !== ds.chatId
+          || replay.rootMessageId !== ds.session.rootMessageId)) return { ok: false, error: 'recovery_route_changed' };
+      if (caller ? (caller.senderType !== 'user' || caller.requestLarkAppId !== ds.larkAppId
+          || !caller.requestUserOpenId?.startsWith('ou_')) : !replay) {
+        return { ok: false, error: 'original_actor_unavailable' };
+      }
+      const originalActorAllowed = () => !caller || canTalk(ds.larkAppId, ds.chatId,
+        caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType);
+      if (!originalActorAllowed()) return { ok: false, error: 'original_actor_no_longer_allowed' };
       if (!allowed() || transaction.cancelled || newerInput(ds, record)) return { ok: false, error: 'newer_input' };
       if (ds.adoptedFrom || ds.initConfig?.adoptMode || isRemoteBackendSession(ds)
           || ds.session.principalLane || ds.session.workspaceRetirement) {
         return { ok: false, error: 'recovery_unsupported' };
       }
-      const proposedTurnId = caller.source === 'schedule_creator' && caller.taskId
-        ? `schedule:${caller.taskId}:${randomUUID()}` : `bmx-recovery-${randomUUID()}`;
+      const output = isCapacityFailure ? originalCapacityOutput(ds, record) : undefined;
+      if (output) return { ok: false, error: output };
+      const taskId = parseScheduledTurnId(transaction.originalTurnId)
+        ?? (caller?.source === 'schedule_creator' ? caller.taskId : undefined);
+      const scheduledReplay = isCapacityRetry && taskId ? scheduledSessionRun(ds.session, transaction.originalTurnId) : undefined;
+      if (isCapacityFailure && taskId && !scheduledReplay?.replayAuthorityKey) {
+        return { ok: false, error: 'schedule_original_authority_unavailable' };
+      }
+      const proposedTurnId = taskId ? `schedule:${taskId}:${randomUUID()}` : `bmx-recovery-${randomUUID()}`;
       const outcome = prepareRecoveryOutcome(ds, record, request.requestId, proposedTurnId);
       const turnId = outcome.turnId;
       record.recovery = { requestId: request.requestId, mode: request.mode,
@@ -465,6 +617,14 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
       const previousActive = ds.activeInteractiveTurn;
       const previousReply = ds.currentReplyTarget;
       const previousRecovery = ds.session.failedTurnRecovery;
+      const previousReplyTargets = ds.session.replyTargets;
+      const previousReplyContexts = ds.session.turnReplyContexts;
+      const previousReplyPruned = ds.session.replyTargetsPrunedThrough;
+      const previousScheduledRun = ds.session.scheduledRun;
+      const previousDeferredScheduleRun = ds.session.deferredScheduleRun
+        ? { ...ds.session.deferredScheduleRun } : undefined;
+      const previousDeferredUnconfirmedTurnId = ds.deferredScheduleUnconfirmedTurnId;
+      let deferredScheduleRunTransferred = false;
       const abandonUndispatched = () => {
         disarmSilentScheduledTurn(target, turnId);
         if (target !== ds) {
@@ -476,6 +636,19 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
           target.currentReplyTarget = previousReply;
           target.session.currentReplyTarget = previousReply ? { ...previousReply } : undefined;
           target.session.failedTurnRecovery = previousRecovery;
+          target.session.replyTargets = previousReplyTargets;
+          target.session.turnReplyContexts = previousReplyContexts;
+          target.session.replyTargetsPrunedThrough = previousReplyPruned;
+          if (deferredScheduleRunTransferred) {
+            target.session.deferredScheduleRun = previousDeferredScheduleRun;
+            target.deferredScheduleUnconfirmedTurnId = previousDeferredUnconfirmedTurnId;
+          }
+          if (scheduledReplay && taskId) {
+            if (target.session.scheduledRun?.turnId === turnId) target.session.scheduledRun = previousScheduledRun;
+            delete target.session.scheduledRuns?.[turnId];
+            delete target.session.scheduledRunOutstanding?.[turnId];
+            revokeManualRunTurn(taskId, scheduledReplay.runId, turnId, ds.larkAppId);
+          }
           store.updateSession(target.session);
         }
       };
@@ -506,23 +679,38 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
             return setState('dispatch_unknown');
           }
         }
-        const recoveredCaller: TrustedCaller = { ...caller,
-          source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' };
+        const recoveredCaller: TrustedCaller = caller ? { ...caller,
+          source: caller.source === 'schedule_creator' ? caller.source : 'failed_turn_recovery' }
+          : { requestLarkAppId: ds.larkAppId, source: 'failed_turn_recovery' };
+        if (replay && recoveredCaller.source === 'failed_turn_recovery'
+            && /^om_[A-Za-z0-9_-]{1,150}$/.test(transaction.originalTurnId)) {
+          recoveredCaller.failedTurnOrigin = { messageId: transaction.originalTurnId, chatId: replay.chatId };
+        }
         recoveryOutcomeStore().target(outcome.id, target.session.sessionId);
         target.session.failedTurnRecovery = { resultId: outcome.id, recoveryLogicalTurnId: turnId, recoveryAttempt: 0,
-          originalTurnId: transaction.originalTurnId, turnId, caller: { ...caller } };
+          originalTurnId: transaction.originalTurnId, turnId, caller: caller ? { ...caller } : recoveredCaller,
+          ...(scheduledReplay ? { scheduleReplay: true as const } : {}) };
         const priorReply = pickTurnReplyTarget(ds.session, record.turnId);
-        target.session.replyTargets = { ...target.session.replyTargets,
-          [turnId]: { ...priorReply, rootMessageId: priorReply?.rootMessageId ?? ds.session.rootMessageId,
-            senderOpenId: caller.requestUserOpenId, participants: priorReply?.participants ?? [{ openId: caller.requestUserOpenId, isBot: false }], updatedAt: new Date().toISOString() } };
+        const replyTarget = replay?.replyTarget;
+        const rootMessageId = replyTarget
+          ? replyTarget.mode === 'plain' ? undefined : replyTarget.rootMessageId
+          : priorReply?.rootMessageId ?? ds.session.rootMessageId;
+        const senderOpenId = caller?.requestUserOpenId;
+        const participants = senderOpenId ? priorReply?.participants ?? [{ openId: senderOpenId, isBot: false }] : undefined;
+        const quoteOnly = replyTarget ? replyTarget.mode === 'quote' : priorReply?.quoteOnly;
+        const updatedAt = new Date().toISOString();
+        if (replay) {
+          beginReplyTargetTurn(target, rootMessageId, turnId, updatedAt, {
+            quoteOnly, senderOpenId, participants, synthetic: true, ...(record.silent ? { noAnswerRequired: true } : {}),
+          });
+        } else {
+          target.session.replyTargets = { ...target.session.replyTargets,
+            [turnId]: { ...priorReply, rootMessageId, senderOpenId, participants, updatedAt } };
+        }
         target.activeInteractiveTurn = { turnId, caller: recoveredCaller, userPrompt: record.userPrompt };
-        // The mutable reply cursor belongs only to chat-scope routing. Thread
-        // ingress updates replyTargets but never advances this cursor; recovery
-        // must not manufacture chat routing state for a thread session.
-        target.currentReplyTarget = target.scope === 'chat'
-          ? { rootMessageId: priorReply?.rootMessageId ?? ds.session.rootMessageId,
-            turnId, updatedAt: new Date().toISOString() }
-          : undefined;
+        // A group cursor is meaningful only for replies anchored to a message.
+        target.currentReplyTarget = target.scope === 'chat' && rootMessageId
+          ? { rootMessageId, turnId, updatedAt, quoteOnly } : undefined;
         target.session.currentReplyTarget = target.currentReplyTarget
           ? { ...target.currentReplyTarget } : undefined;
         const codexAppInput = record.codexAppInput
@@ -553,9 +741,18 @@ export async function recoverFailedTurn(sessionId: string, request: FailedTurnRe
         store.updateSession(target.session);
         persistRecord();
         await prepareFailedTurnRecoveryIdentity(target, turnId);
+        if (scheduledReplay && taskId) {
+          assertScheduledReplayAuthority(target.session, turnId, getScheduleAuthorityRecord(taskId, target.larkAppId));
+        }
+        if (scheduledReplay && previousDeferredScheduleRun
+            && previousDeferredScheduleRun.turnId !== turnId
+            && target.session.deferredScheduleRun?.turnId === turnId) {
+          deferredScheduleRunTransferred = true;
+        }
         if (record.silent) armSilentScheduledTurn(target, turnId);
         // Synchronous final check + worker admission is the linearization edge.
-        if (!allowed() || !canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType)
+        if (!allowed() || !originalActorAllowed()
+          || (isCapacityFailure && (!capacityFailureStillCurrent(ds, record) || originalCapacityOutput(ds, record)))
           || transaction.cancelled || newerInput(ds, record, turnId) || (target !== ds && target.lastDirectTerminalInputAt !== undefined)) {
           abandonUndispatched();
           return setState('cancelled');

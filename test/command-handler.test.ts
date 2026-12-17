@@ -87,7 +87,13 @@ vi.mock('../src/config.js', () => ({
   config: {
     web: { externalHost: 'localhost' },
     daemon: { workingDir: '~', backendType: 'pty', cliId: 'claude-code' },
-    session: { dataDir: '/fake/data' },
+    session: (() => {
+      let override: string | undefined;
+      return {
+        get dataDir() { return override ?? process.env.SESSION_DATA_DIR ?? '/fake/data'; },
+        set dataDir(value: string) { override = value; },
+      };
+    })(),
   },
 }));
 
@@ -677,6 +683,14 @@ vi.mock('../src/core/platform-credential-source.js', async importOriginal => ({
   platformUnionIdFor: vi.fn(async () => null),
 }));
 
+vi.mock('../src/im/lark/hosted/hosted-oauth-client.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/im/lark/hosted/hosted-oauth-client.js')>();
+  return {
+    ...actual,
+    syncHostedOAuthTransport: vi.fn((cfg: Parameters<typeof actual.syncHostedOAuthTransport>[0]) => actual.syncHostedOAuthTransport(cfg)),
+  };
+});
+
 vi.mock('../src/utils/user-token.js', () => {
   const resolveOAuthRedirectUri = vi.fn(() => 'http://127.0.0.1:9768/callback');
   const generatedScopes = new Map<string, string[]>();
@@ -911,6 +925,7 @@ import { hasLarkCliHome, beginLarkCliLogin, completeLarkCliLogin, pendingLarkCli
 import { platformCredentialsUrl } from '../src/platform/credential-grant-client.js';
 import { askPlatformToAuthorize } from '../src/core/platform-authorization-request.js';
 import { isKnownLarkUserScope } from '../src/utils/lark-scope-catalog.js';
+import { syncHostedOAuthTransport } from '../src/im/lark/hosted/hosted-oauth-client.js';
 import { generateAuthUrl, getTokenStatus, resolveUserToken, resolveOAuthRedirectUri, listAuthorizedUsers, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES } from '../src/utils/user-token.js';
 import { DocSubscriptionPermissionError, resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../src/im/lark/doc-comment.js';
 import { putDocSubscription, removeDocSubscription, listAllDocSubscriptions, getDocSubscription } from '../src/services/doc-subs-store.js';
@@ -10898,6 +10913,25 @@ describe('handleCommand', () => {
       expect(card).toContain('user_oauth_');
     });
 
+    it('/login tags synchronizes hosted OAuth and forwards the current clientAssertion', async () => {
+      const clientAssertion = { oauthBaseUrl: 'https://oauth.example.test' } as any;
+      vi.mocked(getBot).mockImplementation(((id?: string) => ({
+        ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'],
+        config: { ...defaultGetBot(id).config, clientAssertion },
+      })) as any);
+      onTestFinished(() => vi.mocked(getBot).mockImplementation(defaultGetBot as any));
+      const deps = makeDeps(makeDaemonSession({ chatType: 'p2p' }));
+
+      await handleCommand('/login', ROOT_ID, makeLarkMessage('/login tags'), deps, LARK_APP_ID);
+
+      expect(syncHostedOAuthTransport).toHaveBeenCalledWith(expect.objectContaining({ clientAssertion }));
+      expect(generateAuthUrl).toHaveBeenCalledWith(
+        'app-1', 'secret-1', 'feishu', FEED_GROUP_OAUTH_SCOPES, 'ou_sender', undefined, clientAssertion,
+      );
+      expect(vi.mocked(syncHostedOAuthTransport).mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(generateAuthUrl).mock.invocationCallOrder[0]!);
+    });
+
     // ByteCloud SSO is a different identity provider from Feishu OAuth, with no
     // conversion between them, so `/login` and `/login bytedcli` are two
     // separate authorizations. Split into begin/done because the device-code
@@ -16023,13 +16057,13 @@ describe('/role subcommand routing', () => {
   it('routes "/role cap set <label>" to setBotCapability with sender as updatedBy', async () => {
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role cap set 后端排查能手'), deps, LARK_APP_ID);
-    expect(setBotCapability).toHaveBeenCalledWith('/fake/data', LARK_APP_ID, '后端排查能手', 'ou_sender');
+    expect(setBotCapability).toHaveBeenCalledWith(config.session.dataDir, LARK_APP_ID, '后端排查能手', 'ou_sender');
   });
 
   it('routes "/role cap clear" to clearBotCapability', async () => {
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role cap clear'), deps, LARK_APP_ID);
-    expect(clearBotCapability).toHaveBeenCalledWith('/fake/data', LARK_APP_ID);
+    expect(clearBotCapability).toHaveBeenCalledWith(config.session.dataDir, LARK_APP_ID);
   });
 
   it('plain "/role" shows the EFFECTIVE role via resolveRole (chat override ＞ team)', async () => {
@@ -16124,8 +16158,8 @@ describe('/role subcommand routing', () => {
     vi.mocked(readRoleProfileEntry).mockReturnValue('profile role');
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile list'), deps, LARK_APP_ID);
-    expect(listRoleProfiles).toHaveBeenCalledWith('/fake/data');
-    expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
+    expect(listRoleProfiles).toHaveBeenCalledWith(config.session.dataDir);
+    expect(readRoleProfileEntry).toHaveBeenCalledWith(config.session.dataDir, 'collab-main', LARK_APP_ID);
     const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     expect(reply).toContain('collab-main');
     expect(reply).toContain('已配置');
@@ -16136,7 +16170,7 @@ describe('/role subcommand routing', () => {
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile save collab-main'), deps, LARK_APP_ID);
     expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
-    expect(writeRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
+    expect(writeRoleProfileEntry).toHaveBeenCalledWith(config.session.dataDir, 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
   });
 
   it('routes "/role profile apply <profile>" to write this chat role in replace mode when empty', async () => {
@@ -16144,7 +16178,7 @@ describe('/role subcommand routing', () => {
     vi.mocked(readRoleFileStrict).mockReturnValue({ kind: 'missing' });
     const deps = makeDeps(makeDaemonSession());
     await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
-    expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
+    expect(readRoleProfileEntry).toHaveBeenCalledWith(config.session.dataDir, 'collab-main', LARK_APP_ID);
     expect(readRoleFileStrict).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
     expect(writeRoleComposition).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'replace', 'PROFILE_ROLE');
   });

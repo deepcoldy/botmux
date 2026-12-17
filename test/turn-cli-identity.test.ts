@@ -80,8 +80,10 @@ const { renewBytedcliJwts } = await import('../src/services/bytedcli-auth.js');
 const { capabilityOn, parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { __setPlatformCredentialDepsForTest, noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
 const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
-const { prepareScheduledRecoveryRun } = await import('../src/core/scheduled-send.js');
-const { assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn } = await import('../src/core/scheduled-turn-provenance.js');
+const { prepareScheduledRecoveryRun, assertScheduledReplayAuthority, assertScheduledReplayPrincipal } = await import('../src/core/scheduled-send.js');
+const { assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn, scheduledAuthorityAdmissionKey } = await import('../src/core/scheduled-turn-provenance.js');
+const { dispatchDeferredTopicSend } = await import('../src/cli/deferred-topic-send.js');
+const { advanceDeferredScheduleReplay } = await import('../src/core/deferred-schedule-replay.js');
 const { getLarkToolDelegation, rememberLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
 const { activeIdentityTurns } = await import('../src/core/active-identity-turns.js');
 const { beginReplyTargetTurn } = await import('../src/core/reply-target.js');
@@ -738,6 +740,8 @@ describe('target daemon consumes signed message authority', () => {
       // schedule-authority dependencies; bind the real ones (recovery is inert
       // here because these sessions carry no ordinaryTurnRecovery).
       prepareScheduledRecoveryRun,
+      advanceDeferredScheduleReplay,
+      assertScheduledReplayAuthority, assertScheduledReplayPrincipal,
       assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn,
       resolveScheduledRunIdentity,
       // prepareScheduledTurnCliIdentity / the extracted scheduler callback gained
@@ -761,6 +765,7 @@ describe('target daemon consumes signed message authority', () => {
       getDashboardAdminOpenIds: () => [ALICE],
       canOperate: vi.fn((_appId: string, _chatId: string, openId?: string) => openId === ALICE),
       scheduleAuthorityStore: undefined as any,
+      sessionStore: { updateSession: vi.fn() },
       // noteTurnReceived's reaction bookkeeping: a card-on session stops there.
       streamingCardDisabledFor: () => false,
       // This harness isolates identity; Oncall acceptance has no configured source.
@@ -826,6 +831,68 @@ describe('target daemon consumes signed message authority', () => {
   }
   const firstScheduledTurn = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
   const nextScheduledTurn = 'schedule:a1b2c3d4:23456789-1234-1234-1234-123456789abc';
+  const continuationScheduledTurn = 'schedule:a1b2c3d4:34567890-1234-1234-1234-123456789abc';
+
+  it.each(['first replay', 'provider continuation'] as const)('hands an unmaterialized deferred run to a %s through the real daemon preparation', async stage => {
+    const h = await targetHarness();
+    const { authority } = directSchedule(h, {
+      ownerOpenId: undefined, ownerUnionId: undefined, creatorLarkAppId: undefined,
+      enabled: true, lastRunId: 'run-original',
+    });
+    const targetTurn = stage === 'first replay' ? nextScheduledTurn : continuationScheduledTurn;
+    const currentTurn = stage === 'first replay' ? firstScheduledTurn : nextScheduledTurn;
+    const originalRun = {
+      taskId: 'a1b2c3d4', runId: 'run-original', turnId: firstScheduledTurn, silent: true,
+      replayAuthorityKey: scheduledAuthorityAdmissionKey(authority as any),
+    };
+    const replayRun = { ...originalRun, turnId: nextScheduledTurn, recoveryOfTurnId: firstScheduledTurn };
+    Object.assign(h.ds.session, {
+      larkAppId: APP, chatId: 'oc_chat', status: 'active', scope: 'chat',
+      rootMessageId: 'schedule-task:a1b2c3d4',
+      scheduledRun: currentTurn === firstScheduledTurn ? originalRun : replayRun,
+      scheduledRuns: stage === 'first replay'
+        ? { [firstScheduledTurn]: originalRun }
+        : { [firstScheduledTurn]: originalRun, [nextScheduledTurn]: replayRun },
+      scheduledRunOutstanding: stage === 'first replay'
+        ? { [firstScheduledTurn]: true }
+        : { [firstScheduledTurn]: true, [nextScheduledTurn]: true },
+      deferredScheduleRun: {
+        taskId: 'a1b2c3d4', turnId: currentTurn, routingAnchor: 'schedule-task:a1b2c3d4',
+        createdAt: '2026-10-16T00:00:00.000Z', runId: 'run-original',
+      },
+      failedTurnRecovery: {
+        originalTurnId: firstScheduledTurn, turnId: nextScheduledTurn,
+        recoveryLogicalTurnId: nextScheduledTurn, scheduleReplay: true, resultId: 'replay-result',
+        caller: { requestLarkAppId: APP, source: 'failed_turn_recovery' },
+      },
+      lastFailedTurn: {
+        turnId: firstScheduledTurn, originalTurnId: firstScheduledTurn, failedAt: '2026-10-16T00:00:00.000Z',
+        status: 'failed', errorCode: 'codex_rate_limited', silent: true, retryCount: 0,
+        recovery: {
+          requestId: 'replay', mode: 'retry', turnId: nextScheduledTurn,
+          sessionId: SESSION, state: 'accepted', resultId: 'replay-result',
+        },
+      },
+    });
+    if (stage === 'provider continuation') {
+      h.ds.session.ordinaryTurnRecovery = {
+        logicalTurnId: nextScheduledTurn, currentTurnId: continuationScheduledTurn,
+        status: 'dispatching', continuationsStarted: 1,
+      };
+    }
+    h.ds.deferredScheduleUnconfirmedTurnId = currentTurn;
+
+    await h.prepare(targetTurn);
+    expect(h.ds.session.deferredScheduleRun?.turnId).toBe(targetTurn);
+    expect(h.ds.deferredScheduleUnconfirmedTurnId).toBe(targetTurn);
+    await expect(dispatchDeferredTopicSend({
+      dataDir: dir, session: h.ds.session, currentTurnId: targetTurn, explicitTopLevel: false,
+      content: 'recovered', msgType: 'text',
+      sendRoot: vi.fn(async () => 'om_recovered_root'),
+      sendTitleSeed: vi.fn(async () => 'om_unused'),
+      replyRoot: vi.fn(async () => 'om_recovered_reply'),
+    })).resolves.toMatchObject({ materializedNow: true, rootMessageId: 'om_recovered_root' });
+  });
 
   it('an unattended external turn whose person has credentials again ends its lapse: the next lapse is a new notice', async () => {
     __resetUnattendedNoticesForTest();
