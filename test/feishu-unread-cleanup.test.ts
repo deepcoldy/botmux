@@ -14,11 +14,9 @@ import {
   pickConfirmLabel,
   pickDismissLabel,
   pickRightClickTarget,
-  parseBadgeCount,
   PlaywrightUnreadDriver,
   runFeishuUnreadCleanup,
   runUnreadCleanup,
-  sumBadgeCounts,
   UNREAD_SCOPES,
   type UnreadUiDriver,
 } from './e2e-browser/feishu-unread-cleanup.js';
@@ -74,23 +72,6 @@ describe('unread cleanup pure label/count logic', () => {
 
   it('returns null when there is no confirm button', () => {
     expect(pickConfirmLabel(['取消', '关闭'])).toBeNull();
-  });
-
-  it.each([
-    ['99+', 99],
-    ['2,500', 2500],
-    ['12', 12],
-    ['3', 3],
-  ])('parses badge count %s', (text, expected) => {
-    expect(parseBadgeCount(text)).toBe(expected);
-  });
-
-  it.each(['', 'abc', '12px', '-3', '1.5', '＋'])( 'rejects non-count text %j', (text) => {
-    expect(parseBadgeCount(text)).toBeNull();
-  });
-
-  it('sums badge counts ignoring nulls', () => {
-    expect(sumBadgeCounts([3, null, 12, 99])).toBe(114);
   });
 
   it('picks the smallest visible control in the filter column', () => {
@@ -381,6 +362,28 @@ describe('runFeishuUnreadCleanup fail-soft entry', () => {
     expect(Date.now() - started).toBeLessThan(3_000);
     expect(report.ran).toBe(true);
   });
+
+  it('bounds a never-settling browser setup by the overall timeout', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'unread-cleanup-setuphang-'));
+    const statePath = join(dir, 'storageState.json');
+    writeFileSync(statePath, '{}');
+    const fakeBrowser: any = {
+      // newContext never settles; the overall deadline must still return.
+      newContext: () => new Promise(() => {}),
+      close: async () => {},
+    };
+    const started = Date.now();
+    const report = await runFeishuUnreadCleanup({
+      messengerUrl: 'https://tenant.feishu.cn/next/messenger',
+      storageStatePath: statePath,
+      timeoutMs: 30,
+      closeTimeoutMs: 30,
+      launch: (async () => fakeBrowser) as any,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // The timeout surfaces as a fail-soft skip, never a thrown/hanging promise.
+    expect(report.ran).toBe(false);
+  });
 });
 
 describe('cleanup container scoping and target column', () => {
@@ -399,6 +402,7 @@ describe('cleanup container scoping and target column', () => {
       innerText: '',
       textContent: '',
       children: [],
+      contains: () => false,
       getAttribute: () => null,
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 30, ...(overrides.rect ?? {}) }),
       ...overrides,
@@ -477,19 +481,60 @@ describe('cleanup container scoping and target column', () => {
     expect(snapshot.total).toBe(5);
   });
 
+  it('counts a parent/child nested badge only once (deepest leaf)', () => {
+    const child = fakeEl({ textContent: '5', rect: { left: 260, width: 18, height: 16 } });
+    const parent = fakeEl({
+      textContent: '5',
+      rect: { left: 250, width: 40, height: 24 },
+      children: [child],
+      contains: (other: unknown) => other === child,
+    });
+    const doc: any = {
+      documentElement: { clientWidth: 1920 },
+      querySelectorAll: (selector: string) => {
+        if (selector.includes('badge') || selector.includes('unread') || selector.includes('count') || selector.includes('aria-label')) {
+          return [parent, child];
+        }
+        if (selector === 'body *') return [parent, child];
+        return [];
+      },
+    };
+    vi.stubGlobal('document', doc);
+    const snapshot = collectUnreadBadgesInPage();
+    expect(snapshot.badges).toEqual([5]);
+    expect(snapshot.total).toBe(5);
+  });
+
+  it('parses overflow and thousands separators through the real collector', () => {
+    const badge = fakeEl({ textContent: '2,500', rect: { left: 260, width: 44, height: 18 } });
+    const doc: any = {
+      documentElement: { clientWidth: 1920 },
+      querySelectorAll: (selector: string) => {
+        if (selector.includes('badge') || selector.includes('unread') || selector.includes('count') || selector.includes('aria-label')) {
+          return [badge];
+        }
+        return [];
+      },
+    };
+    vi.stubGlobal('document', doc);
+    expect(collectUnreadBadgesInPage().badges).toEqual([2500]);
+  });
+
   it('clicks nothing when no confirmation dialog is present, even with a dangerous global button', async () => {
-    // Simulates Kimi's probe: the page has a "Clear chat history" button but no
+    // Regression probe: the page has a "Clear chat history" button but no
     // dialog. The dialog-scoped collector returns []; confirmDialog must not
     // click the global button or report confirmed.
     let clicks = 0;
     const fakePage: any = {
-      waitForTimeout: async () => {},
+      waitForTimeout: async (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))),
       evaluate: async () => [],
       mouse: { click: async () => { clicks += 1; } },
     };
     const driver = new PlaywrightUnreadDriver(fakePage, 1_000);
+    const started = Date.now();
     const confirmed = await driver.confirmDialog();
     expect(confirmed).toBe(false);
     expect(clicks).toBe(0);
+    expect(Date.now() - started).toBeLessThan(3_000);
   }, 15_000);
 });

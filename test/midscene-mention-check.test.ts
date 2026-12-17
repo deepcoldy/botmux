@@ -11,6 +11,7 @@ import {
   inputHolds,
   isClosedTargetError,
   isTopicReplyComposer,
+  MessengerNavigationError,
   normalizeInput,
   openNativeTopicWith,
   openTopicFromList,
@@ -1077,6 +1078,60 @@ describe('Feishu E2E command reply wait', () => {
       log: () => {},
     };
     await expect(awaitCommandReply(deps as any, command, updated, 1_000)).rejects.toBe(closedError);
+  });
+
+  it('rethrows a discarded-context navigation error even if isPageClosed is still false', async () => {
+    // The bounded context close may still be racing, so page.isClosed() can
+    // remain false and the navigation message lacks the closed-target regex.
+    // A definitive contextDiscarded error must still abort immediately instead
+    // of swallowing the root cause and reading a dead context.
+    const discarded = new MessengerNavigationError('blank white screen', { contextDiscarded: true });
+    let readsAfterDiscard = 0;
+    let reopenFailed = false;
+    let t = 0;
+    const deps = {
+      read: async () => {
+        if (reopenFailed) readsAfterDiscard += 1;
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => {
+        reopenFailed = true;
+        throw discarded;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async () => {
+        t += 600;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps as any, command, updated, 1_000)).rejects.toBe(discarded);
+    expect(readsAfterDiscard).toBe(0);
+  });
+
+  it('keeps retrying on a non-discarded slow-load navigation error', async () => {
+    const warm = new MessengerNavigationError('still syncing', { contextDiscarded: false });
+    let reopenCalls = 0;
+    let t = 0;
+    const deps = {
+      read: async () => 'no reply text yet',
+      nudge: async () => {},
+      reopen: async () => {
+        reopenCalls += 1;
+        throw warm;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async () => {
+        t += 600;
+      },
+      log: () => {},
+    };
+    // The warm-context error is not definitive discard; the loop runs to the
+    // deadline and returns null rather than throwing.
+    await expect(awaitCommandReply(deps as any, command, updated, 1_000)).resolves.toBeNull();
+    expect(reopenCalls).toBe(1);
   });
 
   it('throws a clear closed-page error on the final read when the context died after reopen', async () => {

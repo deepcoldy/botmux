@@ -14,7 +14,7 @@
  * never throws, and a selector drift / login expiry only logs a warning so the
  * main suite still starts.
  */
-import { chromium, type Page } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
@@ -140,16 +140,6 @@ export function messengerUrlFromGroupUrl(groupUrl: string | undefined): string |
 /** Normalize a label for comparison: collapse whitespace, trim, lowercase. */
 export function normalizeLabel(text: string | null | undefined): string {
   return (text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
-}
-
-/** True when `text` equals or contains one of the candidate labels. */
-export function labelMatchesAny(text: string | null | undefined, labels: readonly string[]): boolean {
-  const normalized = normalizeLabel(text);
-  if (!normalized) return false;
-  return labels.some((label) => {
-    const candidate = normalizeLabel(label);
-    return normalized === candidate || normalized.includes(candidate);
-  });
 }
 
 /**
@@ -281,23 +271,6 @@ export function collectDialogButtonCandidatesInPage(): LabelCandidate[] {
 }
 
 /**
- * Parse a badge count. Feishu renders overflow as `99+` and large counts with
- * thousands separators (`2,500`). Returns null for non-count text.
- */
-export function parseBadgeCount(text: string | null | undefined): number | null {
-  if (text === null || text === undefined) return null;
-  const trimmed = text.replace(/\s+/g, '').replace(/[＋+]$/, '');
-  if (!/^\d{1,9}(?:,\d{3})*$/.test(trimmed) && !/^\d{1,9}$/.test(trimmed)) return null;
-  const value = Number(trimmed.replace(/,/g, ''));
-  return Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-/** Sum badge numbers, ignoring unparseable entries. */
-export function sumBadgeCounts(badges: readonly (number | null)[]): number {
-  return badges.reduce<number>((sum, value) => sum + (value ?? 0), 0);
-}
-
-/**
  * The in-page badge collector. Self-contained and serialized into the page;
  * uses structural/class hints that survive Feishu class renames. It must not
  * call module helpers: Playwright only serializes this function's own source.
@@ -310,10 +283,11 @@ export function collectUnreadBadgesInPage(): UnreadBadgeSnapshot {
   const candidates = Array.from(document.querySelectorAll<HTMLElement>(
     '[class*="badge" i],[class*="unread" i],[class*="count" i],[aria-label*="未读"],[aria-label*="unread" i]',
   ));
-  const badges: number[] = [];
-  // The class-hint scan and the body-wide leaf scan can both visit the same
-  // node; count each element once or the total/diagnosis doubles.
-  const counted = new Set<HTMLElement>();
+  // Collect numeric candidates as element/value pairs. The two scans can hit
+  // the same node (deduped by element) and nested parent/child badge nodes can
+  // both match (pruned by containment below).
+  const occurrences: Array<{ el: HTMLElement; value: number }> = [];
+  const seenEls = new Set<HTMLElement>();
   let unreadControlVisible = false;
   for (const el of candidates) {
     const rect = el.getBoundingClientRect();
@@ -329,11 +303,9 @@ export function collectUnreadBadgesInPage(): UnreadBadgeSnapshot {
     const trimmed = (el.textContent ?? '').replace(/\s+/g, '').replace(/[＋+]$/, '');
     if (/^\d{1,9}(?:,\d{3})*$/.test(trimmed)) {
       const value = Number(trimmed.replace(/,/g, ''));
-      if (Number.isSafeInteger(value) && value >= 0) {
-        if (!counted.has(el)) {
-          counted.add(el);
-          badges.push(value);
-        }
+      if (Number.isSafeInteger(value) && value >= 0 && !seenEls.has(el)) {
+        seenEls.add(el);
+        occurrences.push({ el, value });
       }
     }
   }
@@ -347,12 +319,19 @@ export function collectUnreadBadgesInPage(): UnreadBadgeSnapshot {
     const trimmed = (el.textContent ?? '').replace(/\s+/g, '').replace(/[＋+]$/, '');
     if (/^\d{1,9}(?:,\d{3})*$/.test(trimmed)) {
       const value = Number(trimmed.replace(/,/g, ''));
-      if (Number.isSafeInteger(value) && value > 0 && !counted.has(el)) {
-        counted.add(el);
-        badges.push(value);
+      if (Number.isSafeInteger(value) && value > 0 && !seenEls.has(el)) {
+        seenEls.add(el);
+        occurrences.push({ el, value });
       }
     }
   }
+  // A parent badge and its numeric descendant are the same badge rendered
+  // twice; keep only the deepest candidate. Sibling badges never contain each
+  // other and are all retained.
+  const leafOccurrences = occurrences.filter((occ) => !occurrences.some(
+    (other) => other.el !== occ.el && occ.el.contains(other.el),
+  ));
+  const badges = leafOccurrences.map((occ) => occ.value);
   const total = badges.reduce<number>((sum, value) => sum + value, 0);
   return { badges, total, unreadControlVisible };
 }
@@ -549,10 +528,12 @@ export class PlaywrightUnreadDriver implements UnreadUiDriver {
   async confirmDialog(): Promise<boolean> {
     // The confirmation modal can appear a beat after the menu click. Only
     // buttons INSIDE a visible dialog are considered; with no dialog the
-    // candidate list is empty and we click nothing.
+    // candidate list is empty and we click nothing. The wait is capped by both
+    // the fixed 5s dialog budget and the driver's action timeout.
     let label: string | null = null;
     let dialogCandidates: LabelCandidate[] = [];
-    const deadline = Date.now() + 5_000;
+    const confirmTimeoutMs = Math.min(5_000, Math.max(1_000, this.actionTimeoutMs));
+    const deadline = Date.now() + confirmTimeoutMs;
     while (Date.now() < deadline) {
       dialogCandidates = await this.collectDialogButtonCandidates();
       label = pickConfirmLabel(dialogCandidates.map((c) => c.text));
@@ -685,10 +666,20 @@ export async function cleanupFeishuUnreads(
   }
 
   const launch = options.launch ?? chromium.launch;
-  const browser = await launch.call(chromium, { headless: true });
+  let browser: Browser | undefined;
   let page: Page | undefined;
   let overallTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
+  // The overall deadline starts BEFORE launch/setup: a never-settling
+  // launch/newContext/newPage must not leave the high-level entry pending and
+  // block run-e2e before the daemon fleet starts.
+  const deadline = new Promise<never>((_, reject) => {
+    overallTimer = setTimeout(
+      () => reject(new Error(`unread cleanup exceeded ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+  });
+  const work = (async () => {
+    browser = await launch.call(chromium, { headless: true });
     const context = await browser.newContext({
       storageState: storageStatePath,
       viewport: { width: DEFAULT_VIEWPORT_WIDTH, height: 1080 },
@@ -709,26 +700,26 @@ export async function cleanupFeishuUnreads(
     ).catch(() => warnings.push('messenger shell did not become ready within 30s'));
 
     const driver = new PlaywrightUnreadDriver(page);
-    const result = await Promise.race([
-      runUnreadCleanup(driver, { warnings }),
-      new Promise<never>((_, reject) => {
-        overallTimer = setTimeout(() => reject(new Error(`unread cleanup exceeded ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
+    const result = await runUnreadCleanup(driver, { warnings });
     return {
-      ran: true,
+      ran: true as const,
       ...result,
       durationMs: Date.now() - startedAt,
       warnings,
     };
+  })();
+  // If the deadline wins, the orphaned setup/cleanup promise must not become an
+  // unhandled rejection once it later settles.
+  work.catch(() => {});
+  try {
+    return await Promise.race([work, deadline]);
   } finally {
     if (overallTimer) clearTimeout(overallTimer);
-    // The overall timeout only races the cleanup state machine; a hung
-    // page/browser close must not extend the unbounded wait. Bound each close
-    // and detach the pending promise (with a rejection handler) so a stuck
-    // close cannot block run-e2e before the daemon fleet starts.
+    // A hung page/browser close must not extend the bounded wait. Bound each
+    // close and detach the pending promise (with a rejection handler) so a
+    // stuck close cannot block run-e2e before the daemon fleet starts.
     await boundedClose(() => page?.close(), closeTimeoutMs);
-    await boundedClose(() => browser.close(), closeTimeoutMs);
+    await boundedClose(() => browser?.close(), closeTimeoutMs);
   }
 }
 

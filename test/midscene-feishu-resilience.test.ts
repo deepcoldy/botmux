@@ -367,6 +367,24 @@ describe('messengerWhiteScreen visibility', () => {
     stubWhiteScreenDom(visibleSkeleton);
     expect(messengerWhiteScreen()).toBe(false);
   });
+
+  it('treats a visibility:hidden control with non-zero box as not rendered', () => {
+    const hiddenControl = { getBoundingClientRect: () => ({ width: 80, height: 32 }) };
+    const doc: any = {
+      body: { innerText: '' },
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => {
+        if (selector.includes('skeleton') || selector.includes('loading')) return [];
+        if (selector.includes('button')) return [hiddenControl];
+        return [];
+      },
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('getComputedStyle', () => ({ display: 'block', visibility: 'hidden', opacity: '1' }));
+    // Geometry alone would see the button; computed visibility must hide it so
+    // the blank page is classified white and the lane can be discarded.
+    expect(messengerWhiteScreen()).toBe(true);
+  });
 });
 
 describe('closed view recovery', () => {

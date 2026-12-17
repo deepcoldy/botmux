@@ -444,8 +444,17 @@ export function messengerWhiteScreen(): boolean {
   const hasVisibleControl = [...document.querySelectorAll(
     'input,textarea,button,a,[role="button"],[contenteditable="true"]',
   )].some((el) => {
+    // Same visibility test as loading chrome: a visibility:hidden / opacity:0
+    // control with a non-zero box must not count as a rendered control.
     const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+      }
+    }
+    return true;
   });
   return !hasLoadingChrome && !hasVisibleControl && bodyText.length < 8;
 }
@@ -2859,8 +2868,15 @@ export async function awaitCommandReply(
         deps.log(`Re-opening the view failed: ${(error as Error).message.split('\n')[0]}`);
         // reopen() -> navigateToMessenger() may have destroyed the whole lane
         // context. Continuing would only make the next read fail with a
-        // confusing closed-target error; surface the original cause now.
-        if (deps.isPageClosed?.() || isClosedTargetError(error)) {
+        // confusing closed-target error (or return stale text and yield null),
+        // masking the navigation root cause. A discarded-context navigation error
+        // is definitive even if page.isClosed() has not flipped yet (the bounded
+        // close may still be racing), so surface it immediately.
+        if (
+          deps.isPageClosed?.()
+          || isClosedTargetError(error)
+          || (error instanceof MessengerNavigationError && error.contextDiscarded)
+        ) {
           throw error;
         }
       }
