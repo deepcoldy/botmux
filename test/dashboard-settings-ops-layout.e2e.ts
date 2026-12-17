@@ -70,10 +70,19 @@ function measureOps() {
     const card = el.querySelector('.settings-card');
     const last = card?.lastElementChild as HTMLElement | null;
     const lr = last?.getBoundingClientRect();
+    const cardCs = card ? getComputedStyle(card) : null;
     return {
       top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height,
       lastBottom: lr ? lr.bottom : null,
       slack: lr ? r.bottom - lr.bottom : null,
+      // 组内卡片扁平化后的可见外观：更新卡若被多余包裹 div 隔开，就不会命中
+      // `.settings-group-card > .settings-block > .settings-card` 重置，而保留
+      // 一层嵌套边框/内边距。用兄弟卡做正对照，断言三者计算样式一致。
+      chrome: cardCs ? {
+        paddingTop: cardCs.paddingTop,
+        paddingLeft: cardCs.paddingLeft,
+        borderTopWidth: cardCs.borderTopWidth,
+      } : null,
     };
   };
   const auto = measureBlock('#settings-autostart');
@@ -125,6 +134,11 @@ describe('settings 系统与维护组布局', () => {
       expect(m.contentGap, `contentGap=${m.contentGap}`).toBeLessThan(STACK_GAP_MAX_PX);
       // 更新卡自身也不被拉伸。
       expect(m.upd!.slack).toBeLessThan(SLACK_MAX_PX);
+      // 三张卡同属一个组卡片，扁平化外观必须一致：更新卡不能因包裹层残留嵌套边框/内边距。
+      expect(m.upd!.chrome).toEqual(m.auto!.chrome);
+      expect(m.upd!.chrome).toEqual(m.maint!.chrome);
+      expect(m.upd!.chrome?.borderTopWidth).toBe('0px');
+      expect(m.upd!.chrome?.paddingTop).toBe('0px');
       // 桌面无横向溢出。
       expect(m.docScrollWidth).toBeLessThanOrEqual(m.innerWidth + 1);
 
