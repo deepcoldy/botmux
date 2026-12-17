@@ -6,10 +6,12 @@ import {
   normalizeExecutionConcurrencyConfig,
   resolveExecutionConcurrencyPolicy,
   type ExecutionConcurrencyConfig,
+  type ExecutionQueueStrategy,
   type ExecutionCapacityLimit,
 } from '../../core/execution-capacity-policy.js';
 
 type EnabledChoice = '' | 'on' | 'off';
+type QueueStrategyChoice = '' | ExecutionQueueStrategy;
 
 export interface ExecutionConcurrencyDraft {
   enabled: EnabledChoice;
@@ -21,26 +23,57 @@ export interface ExecutionConcurrencyDraft {
   maxInputsPerSession: string;
   maxInputBytes: string;
   exemptScheduledPerCreator: EnabledChoice;
+  queueStrategy: QueueStrategyChoice;
+  warmContinuationWindowMs: string;
+  releaseOnDeliveredFinal: EnabledChoice;
+  postTerminalIdleGraceMs: string;
+  postTerminalStaleMs: string;
+  idleUnsettledStaleMs: string;
+  reservedStaleMs: string;
+  usageLimitReleaseMs: string;
+  reconciliationStaleMs: string;
+  executionStaleMs: string;
+  staleExecutionRelease: EnabledChoice;
+  maxColdStartsPerDrain: string;
+  coldStartSpacingMs: string;
 }
 
 const displayLimit = (value: ExecutionCapacityLimit | undefined): string =>
   value === undefined ? '' : value === null ? 'unlimited' : String(value);
+const displayNumber = (value: number | undefined): string => value === undefined ? '' : String(value);
+// Preserve explicit false at global scope instead of collapsing it into the
+// built-in default; blank remains inheritance/default.
+const explicitChoice = (value: boolean | undefined): EnabledChoice =>
+  value === true ? 'on' : value === false ? 'off' : '';
 
 /** Convert one persisted layer to form fields. Bot blanks retain inheritance;
- * global blanks use the built-in defaults. */
+ * global blanks use the built-in defaults. Every supported field is represented
+ * so loading and saving the form cannot silently discard newer JSON settings. */
 export function executionConcurrencyDraftFromConfig(value: ExecutionConcurrencyConfig | null | undefined,
-  scope: 'global' | 'bot'): ExecutionConcurrencyDraft {
-  const enabled = (flag: boolean | undefined): EnabledChoice => flag === true ? 'on' : flag === false && scope === 'bot' ? 'off' : '';
+  _scope: 'global' | 'bot'): ExecutionConcurrencyDraft {
   return {
-    enabled: enabled(value?.enabled),
+    enabled: explicitChoice(value?.enabled),
     defaultPerInitiator: displayLimit(value?.defaultPerInitiator),
     totalPerBot: displayLimit(value?.totalPerBot),
     perInitiator: Object.entries(value?.perInitiator ?? {}).map(([id, limit]) => `${id}=${displayLimit(limit)}`).join('\n'),
-    maxQueuedSessions: value?.maxQueuedSessions === undefined ? '' : String(value.maxQueuedSessions),
-    maxWaitMs: value?.maxWaitMs === undefined ? '' : String(value.maxWaitMs),
-    maxInputsPerSession: value?.maxInputsPerSession === undefined ? '' : String(value.maxInputsPerSession),
-    maxInputBytes: value?.maxInputBytes === undefined ? '' : String(value.maxInputBytes),
-    exemptScheduledPerCreator: enabled(value?.exemptScheduledPerCreator),
+    maxQueuedSessions: displayNumber(value?.maxQueuedSessions),
+    maxWaitMs: displayNumber(value?.maxWaitMs),
+    maxInputsPerSession: displayNumber(value?.maxInputsPerSession),
+    maxInputBytes: displayNumber(value?.maxInputBytes),
+    exemptScheduledPerCreator: explicitChoice(value?.exemptScheduledPerCreator),
+    queueStrategy: value?.queueStrategy ?? '',
+    warmContinuationWindowMs: displayLimit(value?.warmContinuationWindowMs),
+    releaseOnDeliveredFinal: explicitChoice(value?.releaseOnDeliveredFinal),
+    postTerminalIdleGraceMs: displayNumber(value?.postTerminalIdleGraceMs),
+    postTerminalStaleMs: displayLimit(value?.postTerminalStaleMs),
+    idleUnsettledStaleMs: displayLimit(value?.idleUnsettledStaleMs),
+    reservedStaleMs: displayLimit(value?.reservedStaleMs),
+    usageLimitReleaseMs: displayLimit(value?.usageLimitReleaseMs),
+    reconciliationStaleMs: displayLimit(value?.reconciliationStaleMs),
+    executionStaleMs: displayLimit(value?.executionStaleMs),
+    staleExecutionRelease: explicitChoice(value?.staleExecutionRelease),
+    maxColdStartsPerDrain: displayLimit(value?.maxColdStartsPerDrain),
+    coldStartSpacingMs: displayNumber(value?.coldStartSpacingMs),
   };
 }
 
@@ -50,19 +83,29 @@ function draftLimit(raw: string): ExecutionCapacityLimit | undefined {
   return value === 'unlimited' ? value : Number(value);
 }
 
-/** Parse the complete visible form, then delegate range/type checks to the same
+/** Parse the complete form, then delegate range/type checks to the same
  * normalizer used by config.json and bots.json. No raw JSON is exposed in the UI. */
 export function executionConcurrencyConfigFromDraft(draft: ExecutionConcurrencyDraft): ExecutionConcurrencyConfig | null {
   const raw: Record<string, unknown> = {};
   if (draft.enabled) raw.enabled = draft.enabled === 'on';
-  if (draft.exemptScheduledPerCreator) raw.exemptScheduledPerCreator = draft.exemptScheduledPerCreator === 'on';
-  for (const key of ['defaultPerInitiator', 'totalPerBot'] as const) {
+  for (const key of ['exemptScheduledPerCreator', 'releaseOnDeliveredFinal', 'staleExecutionRelease'] as const) {
+    if (draft[key]) raw[key] = draft[key] === 'on';
+  }
+  for (const key of [
+    'defaultPerInitiator', 'totalPerBot', 'postTerminalStaleMs', 'idleUnsettledStaleMs',
+    'reservedStaleMs', 'usageLimitReleaseMs', 'reconciliationStaleMs', 'executionStaleMs',
+    'maxColdStartsPerDrain', 'warmContinuationWindowMs',
+  ] as const) {
     const value = draftLimit(draft[key]);
     if (value !== undefined) raw[key] = value;
   }
-  for (const key of ['maxQueuedSessions', 'maxWaitMs', 'maxInputsPerSession', 'maxInputBytes'] as const) {
+  for (const key of [
+    'maxQueuedSessions', 'maxWaitMs', 'maxInputsPerSession', 'maxInputBytes',
+    'postTerminalIdleGraceMs', 'coldStartSpacingMs',
+  ] as const) {
     if (draft[key].trim()) raw[key] = Number(draft[key].trim());
   }
+  if (draft.queueStrategy) raw.queueStrategy = draft.queueStrategy;
   if (draft.perInitiator.trim()) {
     const entries: Record<string, ExecutionCapacityLimit> = Object.create(null);
     for (const line of draft.perInitiator.split('\n').map(value => value.trim()).filter(Boolean)) {
@@ -99,7 +142,19 @@ export function ExecutionConcurrencyEditor(props: {
   const enabledOptions: DropdownOption<EnabledChoice>[] = props.scope === 'bot'
     ? [{ value: '', label: tr('executionConcurrency.inherit') },
       { value: 'on', label: tr('executionConcurrency.on') }, { value: 'off', label: tr('executionConcurrency.off') }]
-    : [{ value: '', label: tr('executionConcurrency.off') }, { value: 'on', label: tr('executionConcurrency.on') }];
+    : [{ value: '', label: tr('executionConcurrency.defaultOff') }, { value: 'on', label: tr('executionConcurrency.on') },
+      { value: 'off', label: tr('executionConcurrency.off') }];
+  const booleanOptions = (defaultValue: boolean): DropdownOption<EnabledChoice>[] => props.scope === 'bot'
+    ? [{ value: '', label: tr('executionConcurrency.inherit') },
+      { value: 'on', label: tr('executionConcurrency.on') }, { value: 'off', label: tr('executionConcurrency.off') }]
+    : [{ value: '', label: tr(defaultValue ? 'executionConcurrency.defaultOn' : 'executionConcurrency.defaultOff') },
+      { value: 'on', label: tr('executionConcurrency.on') }, { value: 'off', label: tr('executionConcurrency.off') }];
+  const queueOptions: DropdownOption<QueueStrategyChoice>[] = [
+    { value: '', label: tr(props.scope === 'bot' ? 'executionConcurrency.inherit' : 'executionConcurrency.queueStrategy.default') },
+    { value: 'fair_round_robin', label: tr('executionConcurrency.queueStrategy.fair_round_robin') },
+    { value: 'continuous_delivery', label: tr('executionConcurrency.queueStrategy.continuous_delivery') },
+    { value: 'fifo', label: tr('executionConcurrency.queueStrategy.fifo') },
+  ];
   const set = (patch: Partial<ExecutionConcurrencyDraft>) => setDraft(current => ({ ...current, ...patch }));
 
   let preview: ExecutionConcurrencyConfig | null = null;
@@ -110,6 +165,36 @@ export function ExecutionConcurrencyEditor(props: {
     : resolveExecutionConcurrencyPolicy(preview ?? undefined, undefined);
   const limitText = (value: number) => Number.isFinite(value) ? String(value) : tr('executionConcurrency.unlimited');
   const inheritedOr = (fallback: string) => props.scope === 'bot' ? tr('executionConcurrency.inherit') : fallback;
+
+  const limitField = (key: 'postTerminalStaleMs' | 'idleUnsettledStaleMs' | 'reservedStaleMs'
+    | 'usageLimitReleaseMs' | 'reconciliationStaleMs' | 'executionStaleMs'
+    | 'maxColdStartsPerDrain' | 'warmContinuationWindowMs', fallback: string) => (
+    <div className="settings-field-row" key={key}>
+      <FieldTitle>{tr(`executionConcurrency.${key}`)}</FieldTitle>
+      <input type="text" inputMode="numeric" data-input={`executionConcurrency.${key}`}
+        placeholder={inheritedOr(fallback)} value={draft[key]} disabled={props.disabled}
+        onChange={event => set({ [key]: event.currentTarget.value })} />
+    </div>
+  );
+  const numberField = (key: 'postTerminalIdleGraceMs' | 'coldStartSpacingMs', fallback: string) => (
+    <div className="settings-field-row" key={key}>
+      <FieldTitle>{tr(`executionConcurrency.${key}`)}</FieldTitle>
+      <input type="number" min={1} step={1} data-input={`executionConcurrency.${key}`}
+        placeholder={inheritedOr(fallback)} value={draft[key]} disabled={props.disabled}
+        onChange={event => set({ [key]: event.currentTarget.value })} />
+    </div>
+  );
+  const booleanField = (key: 'releaseOnDeliveredFinal' | 'staleExecutionRelease', defaultValue: boolean, help?: string) => {
+    const options = booleanOptions(defaultValue);
+    return (
+      <div className="settings-field-row" key={key}>
+        <FieldTitle help={help}>{tr(`executionConcurrency.${key}`)}</FieldTitle>
+        <DropdownMenu className="settings-field-menu" ariaLabel={tr(`executionConcurrency.${key}`)}
+          disabled={props.disabled} value={draft[key]} label={dropdownLabel(options, draft[key])}
+          options={options} onChange={value => set({ [key]: value })} />
+      </div>
+    );
+  };
 
   return (
     <div className="execution-concurrency-editor" data-execution-concurrency-scope={props.scope}>
@@ -167,6 +252,24 @@ export function ExecutionConcurrencyEditor(props: {
           label={dropdownLabel(enabledOptions, draft.exemptScheduledPerCreator)} options={enabledOptions}
           onChange={value => set({ exemptScheduledPerCreator: value })} />
       </div>
+      <div className="settings-field-row">
+        <FieldTitle help={tr('executionConcurrency.queueStrategyHelp')}>{tr('executionConcurrency.queueStrategy')}</FieldTitle>
+        <DropdownMenu className="settings-field-menu" ariaLabel={tr('executionConcurrency.queueStrategy')}
+          disabled={props.disabled} value={draft.queueStrategy} label={dropdownLabel(queueOptions, draft.queueStrategy)}
+          options={queueOptions} onChange={value => set({ queueStrategy: value })} />
+      </div>
+      {limitField('warmContinuationWindowMs', '1200000')}
+      {booleanField('releaseOnDeliveredFinal', true, tr('executionConcurrency.releaseOnDeliveredFinalHelp'))}
+      {booleanField('staleExecutionRelease', false, tr('executionConcurrency.staleExecutionReleaseHelp'))}
+      {limitField('maxColdStartsPerDrain', tr('executionConcurrency.unlimited'))}
+      {numberField('coldStartSpacingMs', '1000')}
+      {numberField('postTerminalIdleGraceMs', '5000')}
+      {limitField('postTerminalStaleMs', '600000')}
+      {limitField('idleUnsettledStaleMs', '120000')}
+      {limitField('reservedStaleMs', '180000')}
+      {limitField('usageLimitReleaseMs', '120000')}
+      {limitField('reconciliationStaleMs', '300000')}
+      {limitField('executionStaleMs', '1800000')}
       {!previewError ? <small data-execution-concurrency-effective>{effective.enabled
         ? tr('executionConcurrency.effectiveOn', { perCreator: limitText(effective.defaultPerInitiator),
           total: limitText(effective.totalPerBot), queued: effective.maxQueuedSessions })

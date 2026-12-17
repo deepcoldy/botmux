@@ -14,7 +14,7 @@ vi.mock('../src/config.js', async importOriginal => {
 });
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
-import { registerBot } from '../src/bot-registry.js';
+import { registerBot, getBot } from '../src/bot-registry.js';
 const { spawnWorkerMock, probePersistentMock } = vi.hoisted(() => ({
   spawnWorkerMock: vi.fn(),
   probePersistentMock: vi.fn(() => 'missing' as 'exists' | 'missing' | 'unknown'),
@@ -41,13 +41,14 @@ vi.mock('../src/core/session-controller.js', async importOriginal => ({
 import {
   initWorkerPool, sendWorkerInput, setActiveSessionsRegistry, forkWorker,
   drainExecutionCapacityQueue, __testOnly_resetTurnTerminalReportingClis,
+  getDaemonBootId, __testOnly_deliverFinalOutput, resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import {
   queryExecutionCapacity, summarizeExecutionCapacity, admitExecutionCapacity,
   markExecutionCapacitySpawn,
   reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
-  dequeueExecutionCapacity,
+  dequeueExecutionCapacity, bindExecutionCapacityWorker,
 } from '../src/services/execution-capacity.js';
 import {
   resolveExecutionConcurrencyPolicy,
@@ -55,6 +56,9 @@ import {
   type ExecutionConcurrencyConfig,
 } from '../src/core/execution-capacity-policy.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { registerExecutionCapacitySubjectDriver } from '../src/core/execution-capacity-drivers.js';
+import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
+import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
 
 const sessions = new Map<string, DaemonSession>();
 const botConfig = () => ({ larkAppId: 'local_capacity_test', larkAppSecret: '', apiOnly: true, cliId: 'codex' as const });
@@ -166,6 +170,17 @@ describe('execution capacity redesign E2E', () => {
 
   function configureBot(executionConcurrency: ExecutionConcurrencyConfig): void {
     registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex', executionConcurrency });
+  }
+
+  function resumeAppCapacity(): void {
+    initWorkerPool({
+      larkAppId: APP,
+      sessionReply: async () => 'om_notice',
+      getSessionWorkingDir: () => dataDir,
+      getActiveCount: () => redesignSessions.size,
+      closeSession: () => {},
+    });
+    resumeExecutionCapacityQueue();
   }
 
   function makeRedesignSession(label: string, creator = 'ou_creator_a', backendType: 'pty' | 'tmux' = 'pty'): DaemonSession {
@@ -729,6 +744,7 @@ describe('execution capacity redesign E2E', () => {
     });
     const holder = makeRedesignSession('holder', 'ou_pace');
     expect(forkWorker(holder, 'hold', { resume: false, turnId: 'om_hold' })).toBe(true);
+    drainExecutionCapacityQueue();
     await bootWorker(holder, 'om_hold', 0);
 
     const queued = Array.from({ length: 6 }, (_, i) => makeRedesignSession(`cold-${i}`, `ou_p_${i}`));
@@ -745,6 +761,7 @@ describe('execution capacity redesign E2E', () => {
       coldStartSpacingMs: 1_000,
     });
 
+    await vi.advanceTimersByTimeAsync(1_000);
     drainExecutionCapacityQueue();
     expect(spawnWorkerMock).toHaveBeenCalledTimes(3);
 
@@ -782,10 +799,12 @@ describe('execution capacity redesign E2E', () => {
     expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
   });
 
-  it('defaults queueStrategy to continuous_delivery with 20-minute warm window and rejects invalid values', () => {
+  it('defaults queueStrategy to fair_round_robin with a 20-minute opt-in warm window and rejects invalid values', () => {
     const defaults = resolveExecutionConcurrencyPolicy({ enabled: true });
-    expect(defaults.queueStrategy).toBe('continuous_delivery');
+    expect(defaults.queueStrategy).toBe('fair_round_robin');
     expect(defaults.warmContinuationWindowMs).toBe(20 * 60_000);
+    expect(resolveExecutionConcurrencyPolicy({ enabled: true, queueStrategy: 'continuous_delivery' }).queueStrategy)
+      .toBe('continuous_delivery');
 
     const overridden = resolveExecutionConcurrencyPolicy(
       { enabled: true, queueStrategy: 'fifo', warmContinuationWindowMs: 60_000 },
@@ -801,12 +820,13 @@ describe('execution capacity redesign E2E', () => {
       .toThrow('invalid executionConcurrency.queueStrategy');
   });
 
-  it('continuous_delivery (default) prioritizes same-session warm follow-ups ahead of queued new sessions while binding strictly to sessionId and respecting concurrency caps', async () => {
+  it('continuous_delivery (explicit opt-in) prioritizes same-session warm follow-ups ahead of queued new sessions while binding strictly to sessionId and respecting concurrency caps', async () => {
     configureBot({
       enabled: true,
       defaultPerInitiator: 2,
       totalPerBot: 1,
       releaseOnDeliveredFinal: true,
+      queueStrategy: 'continuous_delivery',
     });
 
     const sessionA = makeRedesignSession('warm-a', 'ou_alice');
@@ -896,6 +916,7 @@ describe('execution capacity redesign E2E', () => {
       defaultPerInitiator: 1,
       totalPerBot: 2,
       releaseOnDeliveredFinal: true,
+      queueStrategy: 'continuous_delivery',
     });
 
     const a1 = makeRedesignSession('a-fail', 'ou_alice');
@@ -986,5 +1007,404 @@ describe('execution capacity redesign E2E', () => {
     await emitDeliveredFinal(a1, workerA1, 'om_fifo_a1', 0);
     expect(recordFor(a2)?.token).toBeDefined();
     expect(recordFor(b1)?.phase).toBe('waiting_for_capacity');
+  });
+
+  it('does not treat a seeded live-working worker as post-terminal, but still recovers after an explicit idle frame', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 2, totalPerBot: 1, postTerminalStaleMs: 60_000 });
+    const seeded = makeRedesignSession('seeded-still-working', 'ou_seeded_working', 'pty');
+    seeded.worker = makeFakeWorker();
+    seeded.workerGeneration = 1;
+    seeded.session.workerGeneration = 1;
+    seeded.lastScreenStatus = 'working';
+    seeded.backgroundTaskCount = 0;
+    resumeAppCapacity();
+    const originalToken = recordFor(seeded)?.token;
+    expect(originalToken).toBeDefined();
+    expect(recordFor(seeded)?.inFlight).toEqual([]);
+
+    const waiter = makeRedesignSession('seeded-working-waiter', 'ou_seeded_waiter', 'pty');
+    expect(forkWorker(waiter, 'must-not-overtake-live-work', { resume: false, turnId: 'om_seeded_waiter' })).toBe(true);
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(seeded)?.token).toBe(originalToken);
+    expect(recordFor(seeded)?.phase).toBe('executing');
+    expect(recordFor(waiter)?.phase).toBe('waiting_for_capacity');
+    expect(spawnWorkerMock).not.toHaveBeenCalled();
+
+    seeded.lastScreenStatus = 'idle';
+    drainExecutionCapacityQueue();
+    expect(recordFor(seeded)?.token).toBeUndefined();
+    expect(recordFor(seeded)?.reason).toBe('post_terminal_stale_timeout');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reprobes a bound reserved worker whose pre-IPC exit callback was missed', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, reservedStaleMs: 60_000 });
+    const ds = makeRedesignSession('reserved-bound-dead', 'ou_reserved_dead', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, reservedStaleMs: 60_000 });
+    const admission = admitExecutionCapacity({
+      botId: APP, sessionId: ds.session.sessionId, policy, bootId: getDaemonBootId(),
+      request: { id: 'reserved-bound-dead-request', kind: 'fork', turnId: 'om_reserved_dead',
+        payload: { content: 'retry after proven death' }, state: 'prepared', admittedAt: Date.now() },
+    });
+    expect(admission.kind).toBe('dispatch');
+    if (admission.kind !== 'dispatch') return;
+    markExecutionCapacitySpawn(APP, ds.session.sessionId, admission.token, 0, admission.ownerEpoch);
+    bindExecutionCapacityWorker(APP, ds.session.sessionId, admission.token, 0,
+      { pid: 99999999, procStart: 'provably-dead-birth' }, admission.ownerEpoch);
+    // Direct service admission deliberately bypasses the runtime projection;
+    // provide the same reserved projection capacityAdmissionFor would publish.
+    ds.session.executionCapacity = { phase: 'reserved', initiator: recordFor(ds)!.initiator,
+      token: admission.token, pendingInputs: 0 };
+
+    resumeAppCapacity();
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+    expect(recordFor(ds)?.token).toBeDefined();
+    expect(recordFor(ds)?.token).not.toBe(admission.token);
+  });
+
+  it('keeps an unbound spawn intent fenced because missing PID is not death evidence', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, reconciliationStaleMs: 60_000 });
+    const ds = makeRedesignSession('unbound-spawn-unknown', 'ou_unbound_unknown', 'pty');
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, reconciliationStaleMs: 60_000 });
+    const admission = admitExecutionCapacity({
+      botId: APP, sessionId: ds.session.sessionId, policy, bootId: 'previous-boot',
+      request: { id: 'unbound-spawn-unknown-request', kind: 'fork', turnId: 'om_unbound_unknown',
+        payload: { content: 'must not spawn a successor on a guess' }, state: 'prepared', admittedAt: Date.now() },
+    });
+    expect(admission.kind).toBe('dispatch');
+    if (admission.kind !== 'dispatch') return;
+    markExecutionCapacitySpawn(APP, ds.session.sessionId, admission.token, 0, admission.ownerEpoch);
+    sessionStore.mutateExecutionCapacity(APP, state => {
+      const record = state.records[ds.session.sessionId];
+      record.phase = 'reconciliation_required';
+      record.reason = 'backing_process_unreconciled';
+      record.workerPid = undefined;
+      record.workerProcStart = undefined;
+    });
+    ds.session.executionCapacity = { phase: 'reconciliation_required', initiator: recordFor(ds)!.initiator,
+      token: admission.token, pendingInputs: 0 };
+
+    resumeAppCapacity();
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).not.toHaveBeenCalled();
+    expect(recordFor(ds)?.token).toBe(admission.token);
+    expect(recordFor(ds)?.phase).toBe('reconciliation_required');
+    expect(recordFor(ds)?.inFlight.map(input => input.state)).toEqual(['prepared']);
+  });
+
+  it('paces direct cold admissions with no pre-existing queue through the same drain budget', async () => {
+    configureBot({
+      enabled: true, defaultPerInitiator: 10, totalPerBot: 10,
+      maxColdStartsPerDrain: 2, coldStartSpacingMs: 1_000,
+    });
+    const queued = Array.from({ length: 5 }, (_, i) => makeRedesignSession(`direct-cold-${i}`, `ou_direct_${i}`));
+    for (const [i, ds] of queued.entries()) {
+      expect(forkWorker(ds, `direct-cold-task-${i}`, { resume: false, turnId: `om_direct_cold_${i}` })).toBe(true);
+    }
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('does not pace direct cold starts while capacity admission is disabled', () => {
+    configureBot({ enabled: false, defaultPerInitiator: 10, totalPerBot: 10,
+      maxColdStartsPerDrain: 1, coldStartSpacingMs: 1_000 });
+    const first = makeRedesignSession('disabled-cold-0', 'ou_disabled_cold_0');
+    const second = makeRedesignSession('disabled-cold-1', 'ou_disabled_cold_1');
+    expect(forkWorker(first, 'disabled direct 0', { resume: false, turnId: 'om_disabled_cold_0' })).toBe(true);
+    expect(forkWorker(second, 'disabled direct 1', { resume: false, turnId: 'om_disabled_cold_1' })).toBe(true);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+    expect(recordFor(first)?.phase).not.toBe('waiting_for_capacity');
+    expect(recordFor(second)?.phase).not.toBe('waiting_for_capacity');
+  });
+
+  it('applies the cold-start budget to queued v3 subject dispatches', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 2, totalPerBot: 2, maxColdStartsPerDrain: 1, coldStartSpacingMs: 1_000 });
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 2, totalPerBot: 2, maxColdStartsPerDrain: 1, coldStartSpacingMs: 1_000 });
+    const dispatched: string[] = [];
+    const unregister: Array<() => void> = [];
+    try {
+      for (const index of [0, 1]) {
+        const subject = { kind: 'v3_attempt' as const, receiverBot: APP, subjectId: `v3-cold-${index}`,
+          runId: `run-cold-${index}`, attemptId: 'attempts/001', attemptDir: `/tmp/v3-cold-${index}` };
+        const admission = admitExecutionCapacity({
+          botId: APP, sessionId: subject.subjectId, subject, policy, bootId: 'v3-cold-test', forceQueue: true,
+          request: { id: `v3-cold-request-${index}`, kind: 'v3_attempt', turnId: `v3-cold-turn-${index}`,
+            payload: { content: `v3 cold ${index}` }, state: 'prepared', admittedAt: Date.now() },
+        });
+        expect(admission.kind).toBe('waiting');
+        unregister.push(registerExecutionCapacitySubjectDriver(subject.subjectId, {
+          receiverBot: APP, allowed: () => true, dispatch: () => { dispatched.push(subject.subjectId); },
+        }));
+      }
+      drainExecutionCapacityQueue();
+      expect(dispatched).toEqual(['v3-cold-0']);
+      resumeAppCapacity();
+      expect(dispatched).toEqual(['v3-cold-0']); // durable spacing survives restart
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(dispatched).toEqual(['v3-cold-0', 'v3-cold-1']);
+    } finally {
+      for (const dispose of unregister) dispose();
+    }
+  });
+
+  it('tracks same-length screen changes above an unchanged footer as execution progress', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      executionStaleMs: 60_000, staleExecutionRelease: true });
+    const ds = makeRedesignSession('activity-full-content', 'ou_activity_full', 'pty');
+    expect(forkWorker(ds, 'active-input', { resume: false, turnId: 'om_activity_full' })).toBe(true);
+    const worker = await bootWorker(ds, 'om_activity_full', 0);
+    const footer = 'Z'.repeat(128);
+    worker.emit('message', { type: 'screen_update', content: `${'A'.repeat(200)}${footer}`,
+      status: 'working', turnId: 'om_activity_full', backgroundTasks: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    const originalToken = recordFor(ds)?.token;
+
+    await vi.advanceTimersByTimeAsync(40_000);
+    const progressAt = Date.now();
+    worker.emit('message', { type: 'screen_update', content: `${'B'.repeat(200)}${footer}`,
+      status: 'working', turnId: 'om_activity_full', backgroundTasks: 0 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.lastExecutionActivityAt).toBe(progressAt);
+    await vi.advanceTimersByTimeAsync(30_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(ds)?.token).toBe(originalToken);
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(ds)?.token).toBeUndefined();
+    expect(recordFor(ds)?.reason).toBe('execution_stale_timeout');
+  });
+
+  it('releases a retried handoff final before terminal using its exact dispatchAttempt', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1, releaseOnDeliveredFinal: true });
+    const first = makeRedesignSession('handoff-retry-first', 'ou_handoff_first');
+    const second = makeRedesignSession('handoff-retry-second', 'ou_handoff_second');
+    expect(forkWorker(first, 'retried handoff input', { resume: false, turnId: 'om_handoff_retry', dispatchAttempt: 2 })).toBe(true);
+    expect(forkWorker(second, 'waiting input', { resume: false, turnId: 'om_handoff_waiting' })).toBe(true);
+    await bootWorker(first, 'om_handoff_retry', 1);
+    first.worker!.emit('message', { type: 'native_input_consumed', turnId: 'om_handoff_retry', dispatchAttempt: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const msg = { type: 'final_output' as const, sessionId: first.session.sessionId, turnId: 'om_handoff_retry',
+      dispatchAttempt: 2, lastUuid: 'handoff-retry-final', content: 'retried answer' };
+    const store = new FinalOutputHandoffStore(dataDir, APP);
+    try {
+      const snapshot = finalOutputSnapshot(APP, msg);
+      const accepted = store.accept(snapshot,
+        { mode: 'thread', rootMessageId: first.session.rootMessageId }, 'ou_handoff_first', Date.now(),
+        { chatId: first.chatId, chatType: 'group' });
+      const record = store.claim(accepted.intentId, Date.now())!;
+      expect(record.claim).toBeDefined();
+      const handoff = {
+        record, store, suppressed: false,
+        control: {
+          owns: () => store.owns(record.intentId, record.claim!),
+          beforeEffect: () => store.attempting(record.intentId, record.claim!),
+        },
+      };
+      __testOnly_deliverFinalOutput(first, msg, 'capacity-handoff', 0, undefined, () => true,
+        undefined, undefined, undefined, { omitImages: false }, handoff);
+      // The real handoff pipeline includes asynchronous publication steps;
+      // wait for the durable final itself rather than assuming it is immediate.
+      await vi.advanceTimersByTimeAsync(5_000);
+      const ledger = new TurnSendLedger(dataDir);
+      try {
+        expect(ledger.readFinalForAttempt({ larkAppId: APP, sessionId: first.session.sessionId,
+          turnId: 'om_handoff_retry', dispatchAttempt: 2 })?.messageId).toBe('om_notice');
+      } finally {
+        ledger.close();
+      }
+      expect(recordFor(first)?.token).toBeDefined(); // terminal has not arrived yet
+
+      first.worker!.emit('message', { type: 'turn_terminal', sessionId: first.session.sessionId,
+        turnId: 'om_handoff_retry', dispatchAttempt: 2, status: 'completed', backgroundTasks: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      drainExecutionCapacityQueue();
+      expect(recordFor(first)?.token).toBeUndefined();
+      expect(recordFor(first)?.detachedBackgroundTasks).toBe(1);
+      expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('does not let a historical completed turn release a different working execution', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      releaseOnDeliveredFinal: false, postTerminalStaleMs: 60_000 });
+    const first = makeRedesignSession('history-then-new-work', 'ou_history_work');
+    const waiter = makeRedesignSession('history-work-waiter', 'ou_history_waiter');
+    expect(forkWorker(first, 'turn one', { resume: false, turnId: 'om_history_turn_1' })).toBe(true);
+    expect(forkWorker(waiter, 'waiter', { resume: false, turnId: 'om_history_waiter' })).toBe(true);
+    const worker = await bootWorker(first, 'om_history_turn_1', 1);
+    worker.emit('message', { type: 'turn_terminal', sessionId: first.session.sessionId,
+      turnId: 'om_history_turn_1', status: 'completed', backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    const originalToken = recordFor(first)?.token;
+    expect(originalToken).toBeDefined();
+    expect(recordFor(first)?.inFlight).toEqual([]);
+    expect(recordFor(first)?.lastCompletedTurn?.turnId).toBe('om_history_turn_1');
+
+    // Model restored/adopted new work with no reconstructed accepted-input row.
+    first.acceptedInputTurns = undefined;
+    first.currentTurnId = 'om_history_turn_2';
+    first.lastScreenTurnId = 'om_history_turn_2';
+    first.lastScreenTurnGeneration = recordFor(first)?.workerGeneration;
+    first.lastScreenStatus = 'working';
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBe(originalToken);
+    expect(recordFor(waiter)?.phase).toBe('waiting_for_capacity');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    // Same-turn background work retains the intended safety-bounded release.
+    first.currentTurnId = 'om_history_turn_1';
+    first.lastScreenTurnId = 'om_history_turn_1';
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBeUndefined();
+    expect(recordFor(first)?.reason).toBe('post_terminal_stale_timeout');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('vetoes an event-only different turn under apiOnly=%s', async apiOnly => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      releaseOnDeliveredFinal: false, postTerminalStaleMs: 60_000 });
+    getBot(APP).config.apiOnly = apiOnly;
+    const first = makeRedesignSession(`event-only-turn-${apiOnly}`, `ou_event_${apiOnly}`);
+    const waiter = makeRedesignSession(`event-only-waiter-${apiOnly}`, `ou_event_waiter_${apiOnly}`);
+    expect(forkWorker(first, 'turn one', { resume: false, turnId: 'om_event_turn_1' })).toBe(true);
+    expect(forkWorker(waiter, 'waiter', { resume: false, turnId: 'om_event_waiter' })).toBe(true);
+    const worker = await bootWorker(first, 'om_event_turn_1', 1);
+    worker.emit('message', { type: 'turn_terminal', sessionId: first.session.sessionId,
+      turnId: 'om_event_turn_1', status: 'completed', backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    const originalToken = recordFor(first)?.token;
+    expect(originalToken).toBeDefined();
+    first.acceptedInputTurns = undefined;
+    first.currentTurnId = undefined; // event-only: no direct currentTurnId advancement
+
+    worker.emit('message', { type: 'screen_update', content: 'different working turn', status: 'working',
+      turnId: 'om_event_turn_2', backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.lastScreenTurnId).toBe('om_event_turn_2');
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBe(originalToken);
+    expect(recordFor(waiter)?.phase).toBe('waiting_for_capacity');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    first.lastScreenStatus = 'idle';
+    first.postTerminalLiveWorkAt = undefined;
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBeUndefined();
+    expect(recordFor(first)?.reason).toBe('post_terminal_stale_timeout');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['direct-submit', 'newer-attempt'] as const)('vetoes H3 and H1 during a post-terminal live-work episode (%s)', async mode => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      releaseOnDeliveredFinal: true, postTerminalStaleMs: 60_000 });
+    getBot(APP).config.apiOnly = false; // real IM transport enables live-work episodes
+
+    const first = makeRedesignSession(`live-episode-${mode}`, `ou_live_${mode}`);
+    const waiter = makeRedesignSession(`live-episode-waiter-${mode}`, `ou_live_waiter_${mode}`);
+    expect(forkWorker(first, 'original turn', { resume: false, turnId: 'om_live_episode', dispatchAttempt: 1 })).toBe(true);
+    expect(forkWorker(waiter, 'waiter', { resume: false, turnId: 'om_live_episode_waiter' })).toBe(true);
+    const worker = await bootWorker(first, 'om_live_episode', 1);
+    worker.emit('message', { type: 'native_input_consumed', turnId: 'om_live_episode', dispatchAttempt: 1 });
+    worker.emit('message', { type: 'turn_terminal', sessionId: first.session.sessionId,
+      turnId: 'om_live_episode', dispatchAttempt: 1, status: 'completed', backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    const originalToken = recordFor(first)?.token;
+    expect(originalToken).toBeDefined();
+    expect(recordFor(first)?.inFlight).toEqual([]);
+    first.acceptedInputTurns = undefined; // restored new work has no reconstructed guard
+
+    if (mode === 'direct-submit') {
+      worker.emit('message', { type: 'screen_update', content: 'direct foreground work', status: 'working',
+        directSubmit: true, clearTurnId: true, backgroundTasks: 1 });
+    } else {
+      worker.emit('message', { type: 'screen_update', content: 'retry foreground work', status: 'working',
+        turnId: 'om_live_episode', dispatchAttempt: 2, backgroundTasks: 1 });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.postTerminalLiveWorkAt).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBe(originalToken); // H3 veto
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    const ledger = new TurnSendLedger(dataDir);
+    try {
+      await ledger.execute({ larkAppId: APP, sessionId: first.session.sessionId,
+        turnId: 'om_live_episode', dispatchAttempt: 1 }, 'final', 'old final', async () => 'om_live_old_final');
+    } finally {
+      ledger.close();
+    }
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBe(originalToken); // H1 veto while direct/retry work is live
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    first.postTerminalLiveWorkAt = undefined; // explicit live/idle episode boundary
+    drainExecutionCapacityQueue();
+    expect(recordFor(first)?.token).toBeUndefined();
+    expect(recordFor(first)?.reason).toBe('foreground_delivered_background_detached');
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('paces a workerless replacement that still holds its old lease without self-deadlock', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 1, totalPerBot: 1,
+      releaseOnDeliveredFinal: false, maxColdStartsPerDrain: 1, coldStartSpacingMs: 60_000 });
+    const first = makeRedesignSession('held-exit-cold-replacement', 'ou_held_exit');
+    expect(forkWorker(first, 'initial', { resume: false, turnId: 'om_held_initial' })).toBe(true);
+    drainExecutionCapacityQueue();
+    const worker = await bootWorker(first, 'om_held_initial', 1);
+    worker.emit('message', { type: 'turn_terminal', sessionId: first.session.sessionId,
+      turnId: 'om_held_initial', status: 'completed', backgroundTasks: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    const originalToken = recordFor(first)?.token;
+    expect(originalToken).toBeDefined();
+    expect(recordFor(first)?.inFlight).toEqual([]);
+
+    // Missed exit callback: durable lease remains, but the runtime worker is gone.
+    first.worker = null;
+    first.workerReady = false;
+    expect(sendWorkerInput(first, 'cold replacement', 'om_held_replacement')).toBe(true);
+    expect(recordFor(first)?.phase).toBe('waiting_for_capacity');
+    expect(recordFor(first)?.token).toBe(originalToken);
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
+    expect(recordFor(first)?.token).toBeDefined();
+    expect(recordFor(first)?.token).not.toBe(originalToken);
+  });
+
+  it('preserves the cold-start wave timestamp across a same-store restart', async () => {
+    configureBot({ enabled: true, defaultPerInitiator: 2, totalPerBot: 2,
+      maxColdStartsPerDrain: 1, coldStartSpacingMs: 60_000 });
+    const first = makeRedesignSession('restart-cold-0', 'ou_restart_cold_0');
+    const second = makeRedesignSession('restart-cold-1', 'ou_restart_cold_1');
+    expect(forkWorker(first, 'first', { resume: false, turnId: 'om_restart_cold_0' })).toBe(true);
+    expect(forkWorker(second, 'second', { resume: false, turnId: 'om_restart_cold_1' })).toBe(true);
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+    expect(sessionStore.readExecutionCapacityState(APP)?.lastColdStartAt).toBe(Date.now());
+
+    resumeAppCapacity();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(1);
+    expect(recordFor(second)?.phase).toBe('waiting_for_capacity');
+    await vi.advanceTimersByTimeAsync(60_000);
+    drainExecutionCapacityQueue();
+    expect(spawnWorkerMock).toHaveBeenCalledTimes(2);
   });
 });

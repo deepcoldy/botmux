@@ -53,10 +53,10 @@ export interface ExecutionConcurrencyConfig {
   /** Spacing (ms) before waking the next paced cold-start batch. Default 1000ms. */
   coldStartSpacingMs?: number;
   /** Queue scheduling strategy when slots free up:
-   *  - "continuous_delivery" (default): strictly prioritize same-session warm
+   *  - "continuous_delivery": strictly prioritize same-session warm
    *    continuations (L0) within warmContinuationWindowMs over new/cold tasks (L1);
    *    round-robin across initiators within each lane.
-   *  - "fair_round_robin": round-robin across all waiting initiators regardless of lane.
+   *  - "fair_round_robin" (default): round-robin across all waiting initiators regardless of lane.
    *  - "fifo": global arrival order across all waiting sessions. */
   queueStrategy?: ExecutionQueueStrategy;
   /** Time window (ms) after a normal session turn delivery during which the same
@@ -172,7 +172,7 @@ export function resolveExecutionConcurrencyPolicy(global?: ExecutionConcurrencyC
     staleExecutionRelease: (b.staleExecutionRelease ?? g.staleExecutionRelease) === true,
     maxColdStartsPerDrain: pickLimit('maxColdStartsPerDrain', Infinity),
     coldStartSpacingMs: b.coldStartSpacingMs ?? g.coldStartSpacingMs ?? 1_000,
-    queueStrategy: b.queueStrategy ?? g.queueStrategy ?? 'continuous_delivery',
+    queueStrategy: b.queueStrategy ?? g.queueStrategy ?? 'fair_round_robin',
     warmContinuationWindowMs: pickLimit('warmContinuationWindowMs', 20 * 60_000),
   };
 }

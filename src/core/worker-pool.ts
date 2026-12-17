@@ -25393,10 +25393,17 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
   if (executionCaller?.source === 'schedule_creator' && executionCaller.taskId
     && executionCaller.requestLarkAppId === ds.larkAppId) request.executionKind = 'scheduled';
   executionCapacitySessionOwners.set(ds.session.sessionId, ds);
-  const admission = admitExecutionCapacity({ botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID });
+  // A finite cold-start budget must cover direct admission too, not only waiters
+  // that happened to form while every slot was occupied. Route new cold workers
+  // through the same durable drain; live-worker followups remain direct.
+  const forceQueue = policy.enabled && Number.isFinite(policy.maxColdStartsPerDrain) && (!ds.worker || ds.worker.killed);
+  const admission = admitExecutionCapacity({ botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID, forceQueue });
   if (admission.kind === 'dispatch') executionCapacityOwnerReceipts.set(ds, { token: admission.token, ownerEpoch: admission.ownerEpoch });
   publishExecutionCapacity(ds);
-  if (admission.kind === 'waiting') notifyExecutionCapacityQueue(ds);
+  if (admission.kind === 'waiting') {
+    notifyExecutionCapacityQueue(ds);
+    if (forceQueue) requestExecutionCapacityQueueWake();
+  }
   return admission;
 }
 
@@ -25429,7 +25436,11 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
 /** Enable dequeue only after restore has reconciled backing processes. */
 export function resumeExecutionCapacityQueue(): void {
   const appId = callbacks?.larkAppId ?? executionCapacityDriverReceiver();
-  const records = appId ? sessionStore.readExecutionCapacityState(appId)?.records : undefined;
+  const capacityState = appId ? sessionStore.readExecutionCapacityState(appId) : undefined;
+  const records = capacityState?.records;
+  if (capacityState?.lastColdStartAt !== undefined) {
+    executionCapacityLastColdStartAt = Math.max(executionCapacityLastColdStartAt, capacityState.lastColdStartAt);
+  }
   for (const ds of activeSessionsRegistry?.values() ?? []) {
     const record = records?.[ds.session.sessionId];
     if (record?.token || record?.pending.length || executionCapacityObservations.get(ds)?.length) {
@@ -25500,6 +25511,10 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       const needsReprobe = !liveWorker && (
         cap.phase === 'reconciliation_required'
         || cap.phase === 'executing'
+        // A bound worker can die after spawn but before the first IPC dispatch.
+        // Excluding reserved records here would bypass H5c forever, while H5b
+        // deliberately covers only records that never attempted spawn.
+        || cap.phase === 'reserved'
       );
       const needsFinalCheck = policy.releaseOnDeliveredFinal && ds.lastTurnTerminalStatus === 'completed' && !!ds.lastTurnTerminalTurnId;
       if (needsReprobe || needsFinalCheck) probeCandidates.push(ds);
@@ -25544,9 +25559,10 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
                     && retiringWorkersForSession(record.sessionId).length === 0;
                 } else if (record.workerPid && !hasLiveWorker && retiringWorkersForSession(record.sessionId).length === 0) {
                   workerPidGone = !defaultPidLiveness(record.workerPid);
-                } else if (!record.workerPid && !hasLiveWorker && retiringWorkersForSession(record.sessionId).length === 0) {
-                  workerPidGone = true;
                 }
+                // No PID means an unbound spawn intent, hence UNKNOWN liveness —
+                // never evidence that the child is gone. Keep it fenced until an
+                // exact exit/binding proof exists rather than spawning a successor.
                 if (workerPidGone && target) {
                   backingProbe = probePersistentBackendTarget(target);
                 } else if (workerPidGone && !target && row) {
@@ -25585,6 +25601,9 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             hasLiveWorker,
             workerGeneration: ds?.workerGeneration ?? ds?.session.workerGeneration,
             screenStatus: ds?.lastScreenStatus,
+            screenTurnId: ds?.lastScreenTurnId ?? ds?.currentTurnId,
+            screenTurnGeneration: ds?.lastScreenTurnGeneration ?? ds?.workerGeneration,
+            hasPostTerminalLiveWork: ds ? sessionHasLiveWorkAfterTerminal(ds) : false,
             backgroundTaskCount: ds?.backgroundTaskCount,
             idleSinceAt: ds?.idleSinceAt,
             usageLimitSinceAt: ds?.usageLimitRecordedAtMs,
@@ -25598,16 +25617,25 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       reconciledReleases = reconcileResult.released;
       staleObservations = reconcileResult.staleObserved;
       let coldStartsSelected = 0;
-      const pacingActive = Number.isFinite(policy.maxColdStartsPerDrain);
+      const pacingActive = policy.enabled && Number.isFinite(policy.maxColdStartsPerDrain);
       const coldStartCooldownRemaining = pacingActive && executionCapacityLastColdStartAt > 0
         ? Math.max(0, policy.coldStartSpacingMs - (now - executionCapacityLastColdStartAt))
         : 0;
-      const coldStartBudget = coldStartCooldownRemaining > 0 ? 0 : policy.maxColdStartsPerDrain;
+      const coldStartBudget = !pacingActive ? Infinity
+        : coldStartCooldownRemaining > 0 ? 0 : policy.maxColdStartsPerDrain;
       for (let count = 0; count < maxDispatch; count++) {
         const allowColdStart = coldStartsSelected < coldStartBudget;
         const selected = dequeueExecutionCapacity({ botId: appId, policy, bootId: DAEMON_BOOT_ID, now: Date.now(),
           registered: id => {
-            if (executionCapacitySubjectDriver(id)?.receiverBot === appId) return true;
+            if (executionCapacitySubjectDriver(id)?.receiverBot === appId) {
+              // A queued v3 attempt is a new cold execution too. Restored leases
+              // return directly from reserve() and never pass through this queue.
+              if (!allowColdStart) {
+                coldStartsPaced = true;
+                return false;
+              }
+              return true;
+            }
             const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
             if (!ds || !canForkRegisteredSession(ds)) return false;
             const isColdStart = !ds.worker || ds.worker.killed;
@@ -25621,12 +25649,20 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
             const ds = findActiveBySessionId(id) ?? executionCapacitySessionOwners.get(id);
             return !!ds?.worker && !ds.worker.killed && ds.workerReady === true;
           },
+          isColdStart: pacingActive ? record => {
+            const driver = executionCapacitySubjectDriver(record.sessionId);
+            if (driver) return driver.receiverBot === appId;
+            const ds = findActiveBySessionId(record.sessionId) ?? executionCapacitySessionOwners.get(record.sessionId);
+            return !ds?.worker || ds.worker.killed;
+          } : undefined,
           allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
           allowed: (row, request) => queuedExecutionAllowed(appId, row, request),
         });
         if (!selected) break;
         const subjectDriver = executionCapacitySubjectDriver(selected.sessionId);
-        if (!subjectDriver) {
+        if (subjectDriver) {
+          coldStartsSelected++;
+        } else {
           const ds = findActiveBySessionId(selected.sessionId) ?? executionCapacitySessionOwners.get(selected.sessionId);
           if (!ds?.worker || ds.worker.killed) coldStartsSelected++;
         }
@@ -37116,7 +37152,7 @@ function setupWorkerHandlers(
           const capacityStatus = ds.lastScreenStatus ?? '';
           const capacityBackground = ds.backgroundTaskCount ?? 0;
           const contentSig = typeof msg.content === 'string'
-            ? `${msg.content.length}:${msg.content.slice(-128)}` : '';
+            ? createHash('sha256').update(msg.content, 'utf8').digest('hex') : '';
           if (capacityStatus !== prevStatus
             || capacityBackground !== (prevBackgroundTaskCount ?? 0)
             || contentSig !== ds.lastScreenContentSignature) {
@@ -45547,7 +45583,7 @@ function deliverFinalOutput(
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
       });
       const ledger = new TurnSendLedger(config.session.dataDir);
-      return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId }, 'final',
+      return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt }, 'final',
         JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
         uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
           { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),

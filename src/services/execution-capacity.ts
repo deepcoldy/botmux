@@ -125,6 +125,8 @@ export interface ExecutionCapacityState {
   version: 1;
   botId: string;
   nextOrder: number;
+  /** Durable timestamp of the latest cold-start wave for this receiving Bot. */
+  lastColdStartAt?: number;
   cursor?: string;
   initiators?: string[];
   records: Record<string, ExecutionCapacityRecord>;
@@ -337,6 +339,9 @@ export function seedExistingExecutionCapacity(botId: string, live: Array<{ sessi
 export function admitExecutionCapacity(args: {
   botId: string; sessionId: string; request: CapacityRequest; policy: ExecutionConcurrencyPolicy; bootId: string;
   subject?: ExecutionCapacitySubject; creatorBirth?: CreatorBirth;
+  /** Route a new cold start through the durable queue so runtime pacing can
+   *  apply before any spawn. Held-session follow-ups ignore this flag. */
+  forceQueue?: boolean;
 }): CapacityAdmission {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     const row = rows.get(args.sessionId);
@@ -377,7 +382,7 @@ export function admitExecutionCapacity(args: {
         order: state.nextOrder++, pending: [], inFlight: [], history: [] };
       state.records[args.sessionId] = record;
     }
-    if (held(record)) {
+    if (held(record) && !args.forceQueue) {
       if (record.pending.length || record.inFlight.some(request => request.state === 'prepared')) {
         record.pending.push(structuredClone(input));
         publish(rows, record);
@@ -392,13 +397,16 @@ export function admitExecutionCapacity(args: {
       publish(rows, record);
       return { kind: 'dispatch', token: record.token!, ownerEpoch: record.ownerEpoch, request: structuredClone(input) };
     }
+    // A workerless cold replacement must queue even while its old session lease
+    // is still held. The dequeuer replaces that same lease without charging a
+    // second slot; only actual live-worker followups may dispatch directly here.
     const sameCreatorWaiting = Object.values(state.records).some(other => other !== record
       && other.initiator === initiator && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
     // A new creator cannot steal a shared total slot from existing waiters.
     const anyWaiting = Object.values(state.records).some(other => other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
     // A same-session arrival cannot bypass its own durable head while a slot
     // becomes available. Only the shared dequeuer may reserve that head.
-    if (record.pending.length === 0 && !sameCreatorWaiting && !anyWaiting
+    if (record.pending.length === 0 && !sameCreatorWaiting && !anyWaiting && !args.forceQueue
       && (!args.policy.enabled || room(state, initiator, creator, args.policy, scheduled))) {
       if (previous) record.history = record.history.filter(candidate => candidate !== previous);
       const result = reserve(state, record, structuredClone(input), args.bootId);
@@ -446,6 +454,9 @@ export function dequeueExecutionCapacity(args: {
   allowedSubject?: (record: ExecutionCapacityRecord, request: CapacityRequest) => boolean;
   registered: (sessionId: string) => boolean;
   canSendFollowup: (sessionId: string) => boolean;
+  /** Mark a selected reservation as a new cold start and persist its wave time.
+   * Undefined means pacing is disabled and no timestamp is written. */
+  isColdStart?: (record: ExecutionCapacityRecord) => boolean;
 }): { sessionId: string; token: string; ownerEpoch?: string; request: CapacityRequest } | undefined {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     for (const record of Object.values(state.records)) {
@@ -497,9 +508,12 @@ export function dequeueExecutionCapacity(args: {
     if (args.policy.queueStrategy === 'fifo') {
       for (const record of waiters) {
         if (!args.registered(record.sessionId)) continue;
-        if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
+        const selfLeaseReplacement = record.subject?.kind !== 'v3_attempt'
+          && record.token !== undefined && record.inFlight.length === 0;
+        if (args.policy.enabled && !selfLeaseReplacement && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
         const request = record.pending.shift()!;
         const result = reserve(state, record, request, args.bootId);
+        if (result.kind === 'dispatch' && args.isColdStart?.(record) === true) state.lastColdStartAt = args.now;
         publish(rows, record);
         if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
       }
@@ -516,9 +530,12 @@ export function dequeueExecutionCapacity(args: {
       for (const initiator of roundRobin) {
         const record = pool.find(candidate => candidate.initiator === initiator);
         if (!record || !args.registered(record.sessionId)) continue;
-        if (args.policy.enabled && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
+        const selfLeaseReplacement = record.subject?.kind !== 'v3_attempt'
+          && record.token !== undefined && record.inFlight.length === 0;
+        if (args.policy.enabled && !selfLeaseReplacement && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
         const request = record.pending.shift()!;
         const result = reserve(state, record, request, args.bootId);
+        if (result.kind === 'dispatch' && args.isColdStart?.(record) === true) state.lastColdStartAt = args.now;
         publish(rows, record);
         if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
       }
@@ -847,6 +864,12 @@ export interface ExecutionCapacityRuntimeInspection {
   hasLiveWorker: boolean;
   workerGeneration?: number;
   screenStatus?: string;
+  /** Event-only fallback for transports that suppress card live-work episodes. */
+  screenTurnId?: string;
+  screenTurnGeneration?: number;
+  /** Existing worker-pool live-work episode semantics: newer turn, newer
+   *  dispatchAttempt, or directSubmit after the last completed terminal. */
+  hasPostTerminalLiveWork?: boolean;
   backgroundTaskCount?: number;
   idleSinceAt?: number;
   usageLimitSinceAt?: number;
@@ -993,8 +1016,28 @@ export function reconcileExecutionCapacityStaleSlots(args: {
         continue;
       }
 
+      // Empty inFlight alone is not terminal evidence: seeded/adopted live
+      // workers have no reconstructed accepted-input records. A live working
+      // frame must never reach post-terminal release checks merely because time
+      // elapsed; non-terminal CLIs can still use an explicit idle/limited frame.
+      // Empty inFlight alone is not terminal evidence: seeded/adopted live
+      // workers have no reconstructed accepted-input records. Reuse the same
+      // post-terminal live-work episode semantics as the card path so newer
+      // turns, newer attempts and direct submits veto H1/H2/H3/H4 alike. An
+      // event-only turn/generation conflict is a second guard for apiOnly and
+      // other transports that suppress the card episode entirely.
+      const completedTurn = record.lastCompletedTurn;
+      const screenIsWorking = info.hasLiveWorker
+        && (info.screenStatus === 'working' || info.screenStatus === 'analyzing');
+      const workingConflictsCompletedTurn = completedTurn !== undefined && screenIsWorking
+        && info.screenTurnId !== undefined
+        && (info.screenTurnId !== completedTurn.turnId
+          || (info.screenTurnGeneration !== undefined && info.screenTurnGeneration !== completedTurn.generation));
+      const hasPostTerminalEvidence = !info.hasPostTerminalLiveWork && !workingConflictsCompletedTurn
+        && (completedTurn !== undefined
+          || info.screenStatus === 'idle' || info.screenStatus === 'limited');
       // Post-terminal checks (main turn inFlight is empty, no queued followups or pending inputs).
-      if (record.inFlight.length === 0 && record.pending.length === 0 && !info.inputsPending) {
+      if (hasPostTerminalEvidence && record.inFlight.length === 0 && record.pending.length === 0 && !info.inputsPending) {
         // H1: Late/out-of-band exact-attempt final delivery receipt in TurnSendLedger.
         if (policy.releaseOnDeliveredFinal && record.lastCompletedTurn?.status === 'completed'
           && deliveredFinalMessageId) {

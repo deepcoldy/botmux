@@ -243,6 +243,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
     'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
     'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
+    'executionConcurrency.queueStrategy', 'executionConcurrency.warmContinuationWindowMs',
+    'executionConcurrency.releaseOnDeliveredFinal', 'executionConcurrency.staleExecutionRelease',
+    'executionConcurrency.maxColdStartsPerDrain', 'executionConcurrency.coldStartSpacingMs',
+    'executionConcurrency.postTerminalIdleGraceMs', 'executionConcurrency.postTerminalStaleMs',
+    'executionConcurrency.idleUnsettledStaleMs', 'executionConcurrency.reservedStaleMs',
+    'executionConcurrency.usageLimitReleaseMs', 'executionConcurrency.reconciliationStaleMs', 'executionConcurrency.executionStaleMs',
   ] },
   // codex / codex-app（或留有显式覆盖的 Bot）才渲染，见 codexArchiveSectionVisible；覆盖全局 sessionCleanup.archiveCodex。
   { id: 'codex-archive', tab: 'sessions', titleKey: 'botDefaults.sectionCodexArchive', fieldKeys: ['botDefaults.archiveCodexLabel'] },
