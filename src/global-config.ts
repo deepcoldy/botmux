@@ -621,14 +621,6 @@ export interface MaintenanceToggle {
   enabled?: boolean;
 }
 
-export interface HerdrTraexPluginConfig {
-  enabled?: boolean;
-  /** herdr plugin source: `owner/repo[/subdir]` passed to `herdr plugin install`. */
-  source?: string;
-  /** Optional git ref (tag / branch / commit SHA) → `--ref`. Prefer a pinned SHA. */
-  ref?: string;
-}
-
 export interface DashboardGlobalConfig {
   /** When true, dashboard GET/HEAD pages and JSON APIs are public read-only;
    *  mutations still require the active dashboard token. */
@@ -679,8 +671,6 @@ export interface DashboardGlobalConfig {
   /** Installed plugin Dashboard pages pinned into the main sidebar. This is a
    *  machine-wide display preference and does not enable the plugin for a Bot. */
   pinnedPlugins?: string[];
-  /** Opt-in TraeX herdr plugin bootstrap. Default OFF; source/ref are operator-supplied. */
-  herdrTraexPlugin?: HerdrTraexPluginConfig;
   /** Experimental: globally enable RPC input mode for RPC-capable codex-family
    *  bots (codex / traex) — user input goes via the app-server JSON-RPC channel
    *  instead of a tmux paste, bypassing codex's terminal paste-drop. Default OFF
@@ -930,16 +920,6 @@ function readLocalCliOpenMode(raw: unknown): LocalCliOpenMode | undefined {
   return raw === 'attach' || raw === 'resume' ? raw : undefined;
 }
 
-function readHerdrTraexPlugin(raw: unknown): HerdrTraexPluginConfig | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const out: HerdrTraexPluginConfig = {};
-  if (typeof r.enabled === 'boolean') out.enabled = r.enabled;
-  if (typeof r.source === 'string' && r.source.trim()) out.source = r.source.trim();
-  if (typeof r.ref === 'string' && r.ref.trim()) out.ref = r.ref.trim();
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const d = raw as Record<string, unknown>;
@@ -960,8 +940,6 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.chatBotDiscovery === 'boolean') out.chatBotDiscovery = d.chatBotDiscovery;
   const pinnedPlugins = normalizePluginIdList(d.pinnedPlugins);
   if (pinnedPlugins) out.pinnedPlugins = pinnedPlugins;
-  const herdrTraexPlugin = readHerdrTraexPlugin(d.herdrTraexPlugin);
-  if (herdrTraexPlugin) out.herdrTraexPlugin = herdrTraexPlugin;
   if (typeof d.codexRpcInput === 'boolean') out.codexRpcInput = d.codexRpcInput;
   if (typeof d.autoUpgradeCodexSessions === 'boolean') out.autoUpgradeCodexSessions = d.autoUpgradeCodexSessions;
   if (typeof d.terminalEffortWriteback === 'boolean') out.terminalEffortWriteback = d.terminalEffortWriteback;

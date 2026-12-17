@@ -73,13 +73,6 @@ interface DashboardSettings {
   localCliOpenMode: 'attach' | 'resume';
   sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
-  herdrTraexPlugin: {
-    enabled: boolean;
-    source: string;
-    ref: string;
-    recommendedSource: string;
-    recommendedRef: string;
-  };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback: boolean;
@@ -242,25 +235,6 @@ function parseAutostartState(value: unknown): AutostartState | null {
     : null;
 }
 
-/** Map a `herdrTraexInstall` result (returned by PUT /api/settings when the
- *  write triggered a live TraeX plugin install) to a settings status message. */
-function traexInstallMessage(install: any, tr: (k: string) => string): StatusMessage {
-  if (!install || typeof install !== 'object') return null;
-  if (install.failed) {
-    const step = install.failed.step === 'install'
-      ? tr('settings.herdrTraexInstallStepInstall')
-      : tr('settings.herdrTraexInstallStepAction');
-    return { text: `${tr('settings.herdrTraexInstallFailed')}（${step}）: ${install.failed.reason ?? ''}`, cls: 'hint-warn-inline' };
-  }
-  if (install.skippedReason === 'plugin_unsupported') {
-    const version = typeof install.herdrVersion === 'string' && install.herdrVersion ? ` (${install.herdrVersion})` : '';
-    return { text: `${tr('settings.herdrTraexUnsupported')}${version}`, cls: 'hint-warn-inline' };
-  }
-  if (install.installed || install.actionInvoked) return { text: tr('settings.herdrTraexInstalled'), cls: 'hint-ok' };
-  if (install.alreadyInstalled) return { text: tr('settings.herdrTraexAlreadyInstalled'), cls: 'hint-ok' };
-  return null;
-}
-
 export function parseSettings(s: any): DashboardSettings {
   return {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
@@ -298,13 +272,6 @@ export function parseSettings(s: any): DashboardSettings {
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     sessionTitleMode: isSessionTitleMode(s?.sessionTitleMode) ? s.sessionTitleMode : DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: s?.chatBotDiscovery !== false,
-    herdrTraexPlugin: {
-      enabled: s?.herdrTraexPlugin?.enabled === true,
-      source: typeof s?.herdrTraexPlugin?.source === 'string' ? s.herdrTraexPlugin.source : '',
-      ref: typeof s?.herdrTraexPlugin?.ref === 'string' ? s.herdrTraexPlugin.ref : '',
-      recommendedSource: typeof s?.herdrTraexPlugin?.recommendedSource === 'string' ? s.herdrTraexPlugin.recommendedSource : '',
-      recommendedRef: typeof s?.herdrTraexPlugin?.recommendedRef === 'string' ? s.herdrTraexPlugin.recommendedRef : '',
-    },
     codexRpcInput: s?.codexRpcInput === true,
     autoUpgradeCodexSessions: s?.autoUpgradeCodexSessions === true,
     terminalEffortWriteback: s?.terminalEffortWriteback === true,
@@ -630,18 +597,13 @@ export function SettingsPage() {
       if (key === 'taskRouting') {
         dispatchTaskRoutingChanged(saved.taskRouting.enabled);
       }
-      // If this write triggered a live TraeX plugin install, surface its result
-      // instead of the generic "saved" toast.
-      const traexMsg = traexInstallMessage(body.herdrTraexInstall, tr);
-      setSettingsMsg(traexMsg ?? { text: tr('settings.saved'), cls: 'hint-ok' });
-      // 成功轻反馈 1.5s 后淡出；错误/安装结果不自动清
-      if (!traexMsg) {
-        setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
-      }
+      setSettingsMsg({ text: tr('settings.saved'), cls: 'hint-ok' });
+      // 成功轻反馈 1.5s 后淡出；错误不自动清
+      setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
     } catch (e) {
       if (!mountedRef.current) return;
       // The PUT may have committed before a proxy/browser timeout dropped its
-      // response (TraeX installation can legitimately take minutes). Re-read
+      // response (some settings writes run best-effort local hooks). Re-read
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
       try {
@@ -1021,13 +983,6 @@ export function SettingsBody(props: {
   const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
-  const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
-    return props.onSave(
-      'herdrTraexPlugin',
-      { herdrTraexPlugin: patch },
-      s => ({ ...s, herdrTraexPlugin: { ...s.herdrTraexPlugin, ...patch } }),
-    );
-  };
   const saveCodexNotifier = (patch: Partial<Pick<DashboardSettings['codexNotifier'], 'enabled' | 'targetBotAppId' | 'notifyWhen'>>) => {
     return props.onSave(
       'codexNotifier',
@@ -1292,20 +1247,6 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'chatBotDiscovery'}
             onChange={value => saveBoolean('chatBotDiscovery', value)}
           />
-          <ToggleRow
-            title={tr('settings.herdrTraexPlugin')}
-            help={tr('settings.herdrTraexPluginHelp')}
-            checked={settings.herdrTraexPlugin.enabled}
-            disabled={dis || savingKey === 'herdrTraexPlugin'}
-            onChange={value => saveHerdrTraexPlugin({ enabled: value })}
-          />
-          {settings.herdrTraexPlugin.enabled ? (
-            <TraexPluginEditor
-              value={settings.herdrTraexPlugin}
-              disabled={dis || savingKey === 'herdrTraexPlugin'}
-              onSave={patch => saveHerdrTraexPlugin(patch)}
-            />
-          ) : null}
           <ToggleRow
             title={tr('settings.codexRpcInput')}
             help={tr('settings.codexRpcInputHelp')}
@@ -3143,87 +3084,6 @@ export function OAuthRedirectBaseRow(props: {
           onClick={submit}
         >
           {tr('settings.oauthRedirectBaseSave')}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function TraexPluginEditor(props: {
-  value: DashboardSettings['herdrTraexPlugin'];
-  disabled: boolean;
-  onSave(patch: { source: string; ref: string }): Promise<void>;
-}) {
-  const tr = useT();
-  const [source, setSource] = useState(props.value.source);
-  const [ref, setRef] = useState(props.value.ref);
-  useEffect(() => {
-    setSource(props.value.source);
-    setRef(props.value.ref);
-  }, [props.value.source, props.value.ref]);
-
-  const normalizedSource = source.trim();
-  const normalizedRef = ref.trim();
-  const dirty = normalizedSource !== props.value.source.trim() || normalizedRef !== props.value.ref.trim();
-  const submit = () => {
-    if (props.disabled || !dirty) return;
-    void props.onSave({ source: normalizedSource, ref: normalizedRef });
-  };
-
-  return (
-    <div className="settings-subfield">
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginSourceHelp')}>{tr('settings.herdrTraexPluginSource')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={source}
-          placeholder={tr('settings.herdrTraexPluginSourcePlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setSource(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginRefHelp')}>{tr('settings.herdrTraexPluginRef')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={ref}
-          placeholder={tr('settings.herdrTraexPluginRefPlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setRef(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      {normalizedSource ? null : (
-        <p className="hint-warn-inline settings-subfield-hint">{tr('settings.herdrTraexPluginSourceRequired')}</p>
-      )}
-      {props.value.recommendedSource
-        && (normalizedSource !== props.value.recommendedSource || normalizedRef !== props.value.recommendedRef) ? (
-          <p className="settings-subfield-hint">
-            {tr('settings.herdrTraexPluginRecommended')}{' '}
-            <button
-              type="button"
-              className="settings-inline-link"
-              disabled={props.disabled}
-              onClick={() => {
-                setSource(props.value.recommendedSource);
-                setRef(props.value.recommendedRef);
-              }}
-            >
-              {props.value.recommendedSource}{props.value.recommendedRef ? ` @ ${props.value.recommendedRef}` : ''}
-            </button>
-          </p>
-        ) : null}
-      <div className="actions">
-        <button
-          type="button"
-          className="page-primary-action"
-          disabled={props.disabled || !dirty}
-          onClick={submit}
-        >
-          {tr('settings.herdrTraexPluginSave')}
         </button>
       </div>
     </div>
