@@ -8,7 +8,7 @@ import { matchBytedcliBusinessCommand, matchBytedcliBusinessHelp, BytedcliBusine
   type BytedcliBusinessCommandDiagnostic } from './bytedcli-business-command-catalog.js';
 import { assertBytedcliNoIdentityOverrides, bytedcliFallbackOperationId, parseBytedcliFallbackArgv } from './bytedcli-fallback-operation.js';
 import { evaluateBytedcliCommandDeclarations, bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
-import {bytedcliCustomCommandMatches, bytedcliClassifyCommandPath, bytedcliContentOffset} from './bytedcli-custom-commands.js';
+import {bytedcliCustomCommandMatches, bytedcliClassifyCommandPath, tokenizeBytedcliContent} from './bytedcli-custom-commands.js';
 
 import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_GRAMMAR,
@@ -167,6 +167,15 @@ function hasRegisteredLegacyCommand(argv: readonly string[], candidates: readonl
     return visit(0, 0);
   }));
 }
+/** The only legacy --file grammar is the audited-native remote diff selector.
+ * Recognize its path even when a host declaration adds flags that make the
+ * worker's default parser fail, so the client never snapshots a local path. */
+export function hasBytedcliRemoteFileSelector(argv: readonly string[]): boolean {
+  try {
+    const args = validateBytedcliArgv(argv);
+    return hasRegisteredLegacyCommand(args, entries.filter(entry => entry.flags.some(flag => flag.name === '--file')));
+  } catch { return false; }
+}
 function result(id: string, effect: BytedcliOperationEffect, argv: string[], resources: Record<string, string>,
   stagedInputs: BytedcliStagedInput[] = [], execution: BytedcliOperationExecution = effect === 'auth' || effect === 'help' ? 'host-api' : 'audited-native', requiredRuntime?: 'db-cli' | 'python3'): BytedcliOperation {
   return Object.freeze({ id, effect, execution, ...(requiredRuntime ? { requiredRuntime } : {}), argv: Object.freeze(argv), region: 'cn', resources: Object.freeze(resources),
@@ -175,31 +184,69 @@ function result(id: string, effect: BytedcliOperationEffect, argv: string[], res
     outputLimitBytes: BYTEDCLI_EXEC_LIMITS.outputBytes, inputLimitBytes: BYTEDCLI_EXEC_LIMITS.inputBytes,
     outputPolicy: 'credential-redaction' });
 }
+type NativeCatalogEntry = typeof BYTEDCLI_OPERATION_CATALOG[number];
+const isNativeCatalogEntry = (entry: NativeCatalogEntry) => entry.execution === 'audited-native' || entry.execution === 'isolated-native';
+const sameCommandPath = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((word, index) => word === b[index]);
+function combinedDeclarationArity(commands: readonly BytedcliCustomCommandRule[]) {
+  const valueFlags = new Set<string>(), switchFlags = new Set<string>();
+  for (const command of commands) for (const spec of command.parameters?.flags ?? []) {
+    (spec.type === 'boolean' ? switchFlags : valueFlags).add(spec.name);
+  }
+  return { valueFlags, switchFlags };
+}
+/** Replace alias words at their arity-aware token positions, preserving every
+ * interleaved flag/value. The returned canonical form is stable on reparse. */
+function canonicalizeDeclaredNativeAlias(canonical: string[], declarations: readonly BytedcliCustomCommandRule[]): string[] {
+  for (const entry of BYTEDCLI_OPERATION_CATALOG) {
+    if (!isNativeCatalogEntry(entry)) continue;
+    const arity = combinedDeclarationArity(declarations.filter(row => sameCommandPath(row.path, entry.path)));
+    for (const alias of [entry.path, ...entry.aliases]) {
+      if (!alias.length) continue;
+      const { words, wordIndices, ambiguousAtWordCount } = tokenizeBytedcliContent(canonical, arity);
+      if (!alias.every((word, index) => words[index] === word)
+        || ambiguousAtWordCount !== null && ambiguousAtWordCount < alias.length) continue;
+      const indices = wordIndices.slice(0, alias.length), first = indices[0]!;
+      return canonical.flatMap((token, index) => index === first ? [...entry.path] : indices.includes(index) ? [] : [token]);
+    }
+  }
+  return canonical;
+}
+function matchingNativeCatalogEntries(canonical: readonly string[], declarations: readonly BytedcliCustomCommandRule[]) {
+  const paths = declarations.filter(row => bytedcliCustomCommandMatches(row.path, canonical, bytedcliCommandFlagArity(row))).map(row => row.path);
+  return BYTEDCLI_OPERATION_CATALOG.filter(entry => isNativeCatalogEntry(entry) && paths.some(path => sameCommandPath(path, entry.path)));
+}
+/** A declaration may widen syntax, but it cannot manufacture read evidence.
+ * Shared paths keep the any-write floor; generic execution mechanisms must
+ * additionally pass the original route/command/SQL semantic proof per call. */
+function assertDeclaredNativeReadAllowed(canonical: readonly string[], declarations: readonly BytedcliCustomCommandRule[]): void {
+  const candidates = matchingNativeCatalogEntries(canonical, declarations);
+  if (!candidates.length || candidates.some(entry => entry.effect === 'write')) deny();
+  if (!candidates.some(entry => entry.readRequiresCatalogProof)) return;
+  let proved: ReturnType<typeof matchBytedcliBusinessCommand>;
+  try { proved = matchBytedcliBusinessCommand(canonical); } catch { deny(); }
+  if (!proved || proved.entry.effect !== 'read' || !candidates.some(entry => entry.id === proved.entry.id)) deny();
+}
 function declaredNativeOperation(args: readonly string[], snapshots: BytedcliExecInputs,
   declarations: readonly BytedcliCustomCommandRule[], preflight = false): BytedcliOperation | undefined {
-  const nativePath = (path: readonly string[]) => BYTEDCLI_OPERATION_CATALOG.some(entry =>
-    (entry.execution === 'audited-native' || entry.execution === 'isolated-native') && entry.path.length === path.length
-    && entry.path.every((word,i) => word === path[i]));
+  const nativePath = (path: readonly string[]) => BYTEDCLI_OPERATION_CATALOG.some(entry => isNativeCatalogEntry(entry) && sameCommandPath(entry.path, path));
   if (!preflight && !declarations.some(row => row.parameters && nativePath(row.path))) return undefined;
   let canonical: string[];
   try { canonical = parseBytedcliFallbackArgv(args); } catch { return undefined; }
-  const offset = bytedcliContentOffset(canonical);
-  for (const entry of BYTEDCLI_OPERATION_CATALOG) {
-    if (entry.execution !== 'audited-native' && entry.execution !== 'isolated-native') continue;
-    const alias = entry.aliases.find(path => path.length && path.every((word,i) => canonical[offset+i] === word));
-    if (alias) { canonical.splice(offset, alias.length, ...entry.path); break; }
-  }
+  canonical = canonicalizeDeclaredNativeAlias(canonical, declarations);
   const configured = declarations.filter(row => row.parameters && nativePath(row.path)
     && bytedcliCustomCommandMatches(row.path, canonical, bytedcliCommandFlagArity(row)));
-  const native = BYTEDCLI_OPERATION_CATALOG.find(row => (row.execution === 'audited-native' || row.execution === 'isolated-native')
+  const native = BYTEDCLI_OPERATION_CATALOG.find(row => isNativeCatalogEntry(row)
     && [row.path, ...row.aliases].some(path => path.length && (configured.length
-      ? configured.some(command => path.length === command.path.length && path.every((word,i) => command.path[i] === word))
+      ? configured.some(command => sameCommandPath(path, command.path))
       : preflight ? bytedcliClassifyCommandPath(path, canonical) !== 'none' : bytedcliCustomCommandMatches(path, canonical))));
   if (!configured.length && (!preflight || !native)) return undefined;
   const staged: BytedcliStagedInput[] = [];
   for (let index = 0; index < canonical.length; index++) {
     const flag = canonical[index]!;
     if (flag !== '--file' && flag !== '--body-file' && flag !== '--attachment') continue;
+    // Audited-native --file is a remote diff selector, not a host file. Only
+    // snapshot-taking native commands turn file flags into immutable inputs.
+    if (flag === '--file' && native?.execution === 'audited-native') continue;
     const id = canonical[++index];
     const dataBase64 = id === '-' ? snapshots.stdinBase64 : snapshots.files?.find(file => file.id === id)?.dataBase64;
     if (!id || dataBase64 === undefined) deny();
@@ -208,11 +255,10 @@ function declaredNativeOperation(args: readonly string[], snapshots: BytedcliExe
   }
   if (snapshots.stdinBase64 !== undefined && !canonical.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
   let effect: 'unknown' | 'read' | 'write' = 'unknown';
-  if (!preflight) { try { effect = evaluateBytedcliCommandDeclarations(canonical, declarations); } catch { deny(); } }
-  // Runtime backstop for the same one-way floor enforced at policy save: a
-  // known catalog mutation must never be classified read, even if a frozen
-  // policy predates the save-time check.
-  if (!preflight && effect === 'read' && native?.effect === 'write') deny();
+  if (!preflight) {
+    try { effect = evaluateBytedcliCommandDeclarations(canonical, declarations); } catch { deny(); }
+    if (effect === 'read') assertDeclaredNativeReadAllowed(canonical, declarations);
+  }
   return result(bytedcliFallbackOperationId(canonical), effect,
     canonical, {}, staged, 'isolated-native', native?.requiredRuntime);
 }
@@ -396,16 +442,24 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
     if (operation.effect === 'write' && effect === 'read') deny();
     return Object.freeze({...operation, effect});
   }
-  if (/^unknown\./.test(operation.id) || !declarations.some(row => row.parameters)
+  if (/^unknown\./.test(operation.id)
     || operation.execution !== 'audited-native' && operation.execution !== 'isolated-native') return operation;
-  const matching = declarations.some(row => row.parameters
+  const matching = declarations.filter(row => (row.parameters || row.effect !== undefined)
     && bytedcliCustomCommandMatches(row.path, operation.argv, bytedcliCommandFlagArity(row)));
-  if (!matching) return operation;
-  // Native parsing normalizes short flags and aliases. It must never be a
-  // fallback that escapes a configured schema when generic preflight refused.
-  const configured = declaredNativeOperation(operation.argv, inputs === undefined ? {} : parseBytedcliExecInputs(inputs), declarations);
-  if (!configured) deny();
-  return configured;
+  if (!matching.length) return operation;
+  if (matching.some(row => row.parameters)) {
+    // Native parsing normalizes short flags and aliases. It must never be a
+    // fallback that escapes a configured schema when generic preflight refused.
+    const configured = declaredNativeOperation(operation.argv, inputs === undefined ? {} : parseBytedcliExecInputs(inputs), declarations);
+    if (!configured) deny();
+    return configured;
+  }
+  // Effect-only declarations retain the default grammar and execution adapter.
+  // An omitted effect is identity-only; explicit unknown is write-like.
+  let effect: 'read' | 'write' | 'unknown';
+  try { effect = evaluateBytedcliCommandDeclarations(operation.argv, declarations); } catch { deny(); }
+  if (effect === 'read') assertDeclaredNativeReadAllowed(operation.argv, declarations);
+  return Object.freeze({ ...operation, effect });
 }
 export function reparseBytedcliOperation(operation: BytedcliOperation, declarations: readonly BytedcliCustomCommandRule[]): BytedcliOperation {
   const stdin = operation.stagedInputs.find(input => operation.argv[input.argvIndex] === '-');

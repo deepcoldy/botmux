@@ -4,8 +4,7 @@ import { BytedcliBrokerError } from './bytedcli-broker-process.js';
 import type { BytedcliLeaseResolver } from './bytedcli-broker-credentials.js';
 import type { BytedcliExecutionRequest } from './bytedcli-executor.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
-import { resolveBytedcliCustomCommandRule, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
-import {bytedcliDeclaredEffectSummary} from './bytedcli-command-declaration.js';
+import { resolveBytedcliCustomCommandRule, resolveBytedcliOperationRule, projectBytedcliCustomCommandEffect } from './bytedcli-operation-policy-config.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 
 /** Separate from audited catalog: custom paths never claim an audited effect. */
@@ -16,7 +15,7 @@ export function projectBytedcliCustomCommands(policy?: BytedcliFrozenOperationPo
     const selected = resolveBytedcliCustomCommandRule(['--site', 'cn', ...path], policy?.globalPolicy, policy?.botPolicy);
     const declarations=[...policy?.globalPolicy?.customCommands??[],...policy?.botPolicy?.customCommands??[]]
       .filter(c=>bytedcliCustomCommandMatches(c.path,['--site','cn',...path]));
-    return Object.freeze({path, effect: bytedcliDeclaredEffectSummary(declarations), enabled: selected.enabled, executionIdentity: selected.identity,
+    return Object.freeze({path, effect: projectBytedcliCustomCommandEffect(path, declarations), enabled: selected.enabled, executionIdentity: selected.identity,
       ...(declarations.some(c=>c.parameters||c.effect!==undefined)?{declarations:Object.freeze(declarations)}:{})});
   }));
 }

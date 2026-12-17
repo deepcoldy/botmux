@@ -14,9 +14,8 @@ import { useDingtalkConnections } from './dingtalk-connections-section.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
 import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule, resolveBytedcliCustomCommandRule,
-  type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
+  projectBytedcliCustomCommandEffect, type BytedcliCustomCommandRule, type BytedcliOperationPolicyStatus } from '../../core/bytedcli-operation-policy-config.js';
 import { bytedcliCustomCommandMatches, isBytedcliConfigurableCommandPath } from '../../core/bytedcli-custom-commands.js';
-import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
 import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
@@ -8810,11 +8809,17 @@ export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: P
     .map(row => [row.path.join(' '), row.path])).values()].sort((a, b) => a.join(' ') < b.join(' ') ? -1 : 1);
   const operationRows = [
     ...customPaths.map(path => ({kind: 'custom' as const, id: `custom.${path.join('.')}`, path,
-      effect: bytedcliDeclaredEffectSummary([...globalPolicy?.customCommands??[],...customCommands]
+      effect: projectBytedcliCustomCommandEffect(path, [...globalPolicy?.customCommands??[],...customCommands]
         .filter(row=>bytedcliCustomCommandMatches(row.path,['--site','cn',...path]))), condition: undefined})),
-    ...BYTEDCLI_OPERATION_CATALOG.filter(row => (row.effect === 'read' || row.effect === 'write')
-      && !customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
-        && registered.every((word,i) => word === path[i])))).map(row => ({...row, kind: 'builtin' as const})),
+    ...BYTEDCLI_OPERATION_CATALOG.filter(row => {
+      if (row.effect !== 'read' && row.effect !== 'write') return false;
+      const replaced = customPaths.some(path => [row.path, ...row.aliases].some(registered => registered.length === path.length
+        && registered.every((word,i) => word === path[i])));
+      // Keep an explicit original operationId rule visible/editable beside the
+      // declaration row; it still participates in deny > actor > machine.
+      return !replaced || globalPolicy?.rules[row.id] !== undefined
+        || policy?.bytedcliOperationPolicy?.rules[row.id] !== undefined;
+    }).map(row => ({...row, kind: 'builtin' as const})),
   ];
   const botRuleFor = (row: typeof operationRows[number]) => row.kind === 'custom'
     ? customCommands.find(command => command.path.join(' ') === row.path.join(' '))?.rule

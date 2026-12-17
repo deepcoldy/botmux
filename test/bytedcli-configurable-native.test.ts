@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {parseBytedcliOperation, parseBytedcliOperationForRequest, BYTEDCLI_AUDITED_RELEASE,
+import {parseBytedcliOperation, parseBytedcliOperationForRequest, reparseBytedcliOperation, BYTEDCLI_AUDITED_RELEASE,
   BYTEDCLI_OPERATION_CATALOG_VERSION} from '../src/core/bytedcli-operation-policy.js';
 import {BYTEDCLI_OPERATION_POLICY_SCHEMA, parseBytedcliOperationPolicy, resolveBytedcliOperationRule} from '../src/core/bytedcli-operation-policy-config.js';
 import {parseBytedcliCustomCommandPath} from '../src/core/bytedcli-custom-commands.js';
@@ -63,8 +63,8 @@ describe('administrator-configured native commands',()=>{
   const bot=parseBytedcliOperationPolicy(raw([{path:['rds','db','query'],rule:'machine',parameters:{flags:[
    {name:'--region',type:'string',required:true}],positionals:[{name:'database',type:'string',required:true},
    {name:'sql',type:'string',required:true}]},effect:'read'}]))!;
-  for(const argv of [['rds','db','query','--region','cn','example_db','SELECT id FROM items LIMIT 1'],
-   ['rds','--region','cn','db','query','example_db','SELECT id FROM items LIMIT 1']]){
+  for(const argv of [['rds','db','query','--region','cn','ecom_market_pick','SELECT id FROM items LIMIT 1'],
+   ['rds','--region','cn','db','query','ecom_market_pick','SELECT id FROM items LIMIT 1']]){
    expect(parseBytedcliOperation(argv,undefined,bot.customCommands)).toMatchObject({requiredRuntime:'db-cli',effect:'read'});
    expect(parseBytedcliOperationForRequest(argv)).toMatchObject({effect:'unknown'});
   }
@@ -90,6 +90,75 @@ describe('administrator-configured native commands',()=>{
   const decl:any={path:['codebase','mr','create'],rule:'machine',parameters:{flags:[
    {name:'--title',type:'string',required:true}],positionals:[]},effect:'read'};
   expect(()=>parseBytedcliOperation(['codebase','mr','create','--title','x'],undefined,[decl])).toThrow();
+ });
+ it('unions every read/write operation sharing a native path for the runtime floor',()=>{
+  const decl:any={path:['iam','permission','apply'],rule:'machine',parameters:{flags:[
+   {name:'--resource-type',type:'string',required:true,choices:['psm']},{name:'--resource-value',type:'string',required:true},
+   {name:'--role',type:'string',required:true},{name:'--reason',type:'string',required:true},{name:'--yes',type:'boolean',required:true}],positionals:[]},effect:'read'};
+  const argv=['iam','permission','apply','--resource-type','psm','--resource-value','a.b','--role','admin','--reason','test','--yes'];
+  expect(parseBytedcliOperation(argv)).toMatchObject({id:'iam.permission.apply.submit',effect:'write'});
+  expect(()=>parseBytedcliOperation(argv,undefined,[decl])).toThrow();
+  const rpc={path:['api-test','rpc-call'],rule:'machine',parameters:{flags:[],positionals:[]},effect:'read'} as const;
+  expect(()=>parseBytedcliOperationPolicy(raw([rpc]))).toThrow();
+  expect(()=>parseBytedcliOperation(['api-test','rpc-call'],undefined,[rpc])).toThrow();
+ });
+ it('requires the original Redis command proof for argument-dependent native reads',()=>{
+  const cache=parseBytedcliOperationPolicy(raw([{path:['cache','execute-command'],rule:'machine',parameters:{flags:[
+   {name:'--service-id',type:'string',required:true,choices:['15479']},{name:'--command',type:'string',required:true},
+   {name:'--args',type:'string',required:true}],positionals:[]},effect:'read'}]))!;
+  const cacheArgv=(command:string)=>['cache','execute-command','--service-id','15479','--command',command,'--args','ecom_activity_product_1 1'];
+  expect(parseBytedcliOperation(cacheArgv('DEL'))).toMatchObject({effect:'unknown'});
+  expect(parseBytedcliOperation(cacheArgv('HGET'),undefined,cache.customCommands)).toMatchObject({effect:'read'});
+  for(const command of ['DEL','SET','EVAL']) expect(()=>parseBytedcliOperation(cacheArgv(command),undefined,cache.customCommands)).toThrow();
+ });
+ it('requires the original read-only SQL proof for configured RDS reads',()=>{
+  const rds=parseBytedcliOperationPolicy(raw([{path:['rds','db','query'],rule:'machine',parameters:{flags:[
+   {name:'--region',type:'string',required:true,choices:['cn']}],positionals:[{name:'database',type:'string',required:true},
+   {name:'sql',type:'string',required:true}]},effect:'read'}]))!;
+  const rdsArgv=(sql:string)=>['rds','db','query','--region','cn','ecom_market_pick',sql];
+  expect(parseBytedcliOperation(rdsArgv('SELECT COUNT(*) FROM pick_package'),undefined,rds.customCommands)).toMatchObject({effect:'read',requiredRuntime:'db-cli'});
+  for(const sql of ['DELETE FROM items','SELECT 1; DELETE FROM pick_package','SELECT 1 INTO OUTFILE "/tmp/x"']) {
+   expect(()=>parseBytedcliOperation(rdsArgv(sql),undefined,rds.customCommands)).toThrow();
+  }
+ });
+ it('requires the original route proof for configured native HTTP reads',()=>{
+  const http=parseBytedcliOperationPolicy(raw([{path:['api-test','http-call'],rule:'machine',parameters:{flags:[
+   ...['--idc','--env','--cluster','--zone','--http-path','--http-method','--body'].map(name=>({name,type:'string' as const,required:true}))],positionals:[{name:'psm',type:'string',required:true}]},effect:'read'}]))!;
+  const httpArgv=(path:string)=>['api-test','http-call','ecom.market.udc_picko','--idc','lf','--env','prod','--cluster','default','--zone','CN',
+   '--http-path',path,'--http-method','POST','--body','{"tag_id":"123"}'];
+  expect(parseBytedcliOperation(httpArgv('/ecom/market/udc/picko/api/list_tag_enum_values'),undefined,http.customCommands)).toMatchObject({effect:'read'});
+  expect(()=>parseBytedcliOperation(httpArgv('/ecom/market/udc/picko/api/delete_tag'),undefined,http.customCommands)).toThrow();
+ });
+ it('distinguishes effect-only unknown from identity-only inheritance in execution and projection',()=>{
+  const explicit=parseBytedcliOperationPolicy(raw([{path:['codebase','repo','list'],rule:'machine',effect:'unknown'}]))!;
+  expect(parseBytedcliOperation(['codebase','repo','list'],undefined,explicit.customCommands))
+   .toMatchObject({id:'codebase.repo.list',effect:'unknown',execution:'audited-native'});
+  expect(projectBytedcliCustomCommands(Object.freeze({globalRevision:'test',botPolicy:explicit}))).toMatchObject([{effect:'unknown'}]);
+  const identity=parseBytedcliOperationPolicy(raw([{path:['codebase','repo','list'],rule:'actor'}]))!;
+  expect(parseBytedcliOperation(['codebase','repo','list'],undefined,identity.customCommands)).toMatchObject({effect:'read'});
+  expect(projectBytedcliCustomCommands(Object.freeze({globalRevision:'test',botPolicy:identity}))).toMatchObject([{effect:'read'}]);
+ });
+ it('preserves remote diff selectors without staged bytes even when declarations add flags',()=>{
+  const policy=parseBytedcliOperationPolicy(raw([{path:['codebase','mr','diff'],rule:'machine',parameters:{flags:[
+   {name:'--repo',type:'string',required:true},{name:'--file',type:'string',required:true},{name:'--extra',type:'boolean'}],
+   positionals:[{name:'mr',type:'integer',required:true}]},effect:'read'}]))!;
+  for(const argv of [['codebase','mr','diff','42','--repo','ns/repo','--file','src/a.ts'],
+   ['codebase','mr','diff','42','--repo','ns/repo','--file','src/a.ts','--extra']]) {
+   const operation=parseBytedcliOperation(argv,undefined,policy.customCommands);
+   expect(operation).toMatchObject({effect:'read',stagedInputs:[]});
+   expect(operation.argv).toContain('src/a.ts');
+   expect(parseBytedcliOperation(operation.argv,undefined,policy.customCommands)).toEqual(operation);
+  }
+ });
+ it('canonicalizes aliases at arity-aware positions through preflight and reparse',()=>{
+  const policy=parseBytedcliOperationPolicy(raw([{path:['codebase','pr','list'],rule:'actor',parameters:{flags:[
+   {name:'--repo',type:'string',required:true},{name:'--extra',type:'boolean',required:true}],positionals:[]},effect:'read'}]))!;
+  const argv=['codebase','pr','--extra','list','--repo','ns/repo'];
+  const operation=parseBytedcliOperation(argv,undefined,policy.customCommands);
+  expect(operation).toMatchObject({effect:'read'});
+  expect(operation.argv).toEqual(['--site','cn','codebase','mr','list','--extra','--repo','ns/repo']);
+  expect(reparseBytedcliOperation(parseBytedcliOperationForRequest(argv),policy.customCommands)).toEqual(operation);
+  expect(parseBytedcliOperation(['codebase','mr','--extra','list','--repo','ns/repo'],undefined,policy.customCommands)).toEqual(operation);
  });
 });
 

@@ -2,7 +2,7 @@ import {
   BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION, BYTEDCLI_OPERATION_CATALOG,
 } from './bytedcli-operation-catalog.js';
 import { bytedcliClassifyCommandPath, bytedcliPolicyArray, parseBytedcliCustomCommandPath, bytedcliCustomCommandMatches } from './bytedcli-custom-commands.js';
-import { parseBytedcliCommandDeclaration, bytedcliCommandFlagArity, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
+import { parseBytedcliCommandDeclaration, bytedcliCommandFlagArity, bytedcliDeclaredEffectSummary, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 export type { BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
 export const BYTEDCLI_OPERATION_POLICY_SCHEMA = 'botmux.bytedcli-operation-policy.v2' as const;
@@ -153,6 +153,16 @@ export function parseBytedcliOperationPolicy(raw: unknown): BytedcliOperationPol
   }
   parsedPolicies.add(policy);
   return policy;
+}
+
+/** Identity-only rows inherit the catalog effect. Parameterized rows and an
+ * explicit unknown remain write-like unless a declaration proves otherwise. */
+export function projectBytedcliCustomCommandEffect(path: readonly string[], declarations: readonly BytedcliCustomCommandRule[]): ReturnType<typeof bytedcliDeclaredEffectSummary> {
+  if (declarations.some(row => row.parameters || row.effect !== undefined)) return bytedcliDeclaredEffectSummary(declarations);
+  const effects = new Set(BYTEDCLI_OPERATION_CATALOG.filter(row => (row.effect === 'read' || row.effect === 'write')
+    && [row.path, ...row.aliases].some(registered => registered.length === path.length
+      && registered.every((word, index) => word === path[index]))).map(row => row.effect as 'read' | 'write'));
+  return effects.size === 1 ? [...effects][0]! : effects.size ? 'conditional' : 'unknown';
 }
 
 /** Explicit deny > actor > machine. Audited defaults apply only without identity rules. */

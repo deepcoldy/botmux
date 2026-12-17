@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runBytedcliExecClient } from '../src/cli/bytedcli-exec.js';
 import { parseBytedcliOperation, parseBytedcliOperationForRequest } from '../src/core/bytedcli-operation-policy.js';
+import { bytedcliFallbackOperationId } from '../src/core/bytedcli-fallback-operation.js';
 let server:Server|undefined;const roots:string[]=[];
 afterEach(async()=>{server?.closeAllConnections();await new Promise<void>(resolve=>server?server.close(()=>resolve()):resolve());server=undefined;for(const dir of roots.splice(0))rmSync(dir,{recursive:true,force:true});});
 async function host(handler:Parameters<typeof createServer>[0]){server=createServer(handler as any);await new Promise<void>(r=>server!.listen(0,'127.0.0.1',r));return (server.address() as any).port;}
@@ -52,6 +53,47 @@ describe('sandbox broker client',()=>{
     });});
     let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);
     expect(stdout).toBe('ok');
+  });
+  it('rejects a legacy read proof for a shared-path native submit',async()=>{
+    const argv=['iam','permission','apply','--resource-type','psm','--resource-value','a.b','--role','admin','--reason','test','--yes'];
+    const declarations=[{path:['iam','permission','apply'],rule:'machine',parameters:{flags:[
+      {name:'--resource-type',type:'string',required:true,choices:['psm']},{name:'--resource-value',type:'string',required:true},
+      {name:'--role',type:'string',required:true},{name:'--reason',type:'string',required:true},{name:'--yes',type:'boolean',required:true}],positionals:[]},effect:'read'}];
+    const operationId=bytedcliFallbackOperationId(['--site','cn',...argv]);
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+        operationId,operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},
+        outcome:'completed',stdoutBase64:'c2hvdWxkLW5vdC1lc2NhcGU=',stderrBase64:'',exitCode:0}));
+    });});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(75);
+    expect(stdout).toBe('');
+  });
+  it('verifies an alias with declaration-dependent interleaved flag positions',async()=>{
+    const argv=['codebase','pr','--extra','list','--repo','ns/repo'];
+    const declarations=[{path:['codebase','mr','list'],rule:'actor',parameters:{flags:[
+      {name:'--repo',type:'string',required:true},{name:'--extra',type:'boolean',required:true}],positionals:[]},effect:'read'}];
+    const operation=parseBytedcliOperation(argv,undefined,declarations as any);
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      const request=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+        operationId:operation.id,operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'actor'},
+        outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));
+    });});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);
+    expect(stdout).toBe('ok');
+  });
+  it.each([false,true])('keeps configured remote diff selectors unsnapshotted (extra flag=%s)',async extra=>{
+    const argv=['codebase','mr','diff','42','--repo','ns/repo','--file','src/a.ts',...(extra?['--extra']:[])];
+    const declarations=[{path:['codebase','mr','diff'],rule:'machine',parameters:{flags:[
+      {name:'--repo',type:'string',required:true},{name:'--file',type:'string',required:true},{name:'--extra',type:'boolean'}],
+      positionals:[{name:'mr',type:'integer',required:true}]},effect:'read'}];
+    const operation=parseBytedcliOperation(argv,undefined,declarations as any);let received:any;
+    const port=await host((req:any,res:any)=>{let body='';req.on('data',(b:Buffer)=>body+=b);req.on('end',()=>{
+      received=JSON.parse(body);res.end(JSON.stringify({schema:'botmux.bytedcli-exec.v1',requestId:received.requestId,
+        operationId:operation.id,operationEffect:'read',commandDeclarations:declarations,effectiveIdentity:{kind:'machine'},
+        outcome:'completed',stdoutBase64:'b2s=',stderrBase64:'',exitCode:0}));
+    });});
+    let stdout='';expect(await runBytedcliExecClient({sessionId:'s',port,argv,stdout:b=>stdout+=b,stderr:()=>{}})).toBe(0);
+    expect(received.inputs).toBeUndefined();expect(received.argv).toContain('src/a.ts');expect(stdout).toBe('ok');
   });
   it.each(['original', 'minimal'])('explains rejected Slardar %s default flags after a host refusal without printing values', async mode => {
     let calls = 0, stderr = '';

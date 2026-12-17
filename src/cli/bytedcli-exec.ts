@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { BYTEDCLI_EXEC_LIMITS, BYTEDCLI_EXEC_ROUTE, BYTEDCLI_EXEC_SCHEMA,
   decodeBytedcliBase64, parseBytedcliExecRequest, parseBytedcliExecResponse,
   type BytedcliExecInputs } from './bytedcli-exec-protocol.js';
-import { parseBytedcliOperation, parseBytedcliOperationForRequest, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
+import { parseBytedcliOperation, parseBytedcliOperationForRequest, hasBytedcliRemoteFileSelector, isBytedcliWriteLike, BytedcliOperationPolicyError } from '../core/bytedcli-operation-policy.js';
 import {bytedcliCustomCommandMatches,parseBytedcliCustomCommandPath} from '../core/bytedcli-custom-commands.js';
 import {bytedcliCommandFlagArity} from '../core/bytedcli-command-declaration.js';
 export interface BytedcliExecClientOptions {
@@ -37,10 +37,9 @@ async function snapshotStdin(stream:NodeJS.ReadableStream,signal:AbortSignal,lim
 }
 async function snapshotInputs(argv:readonly string[],stdin:NodeJS.ReadableStream|undefined,signal:AbortSignal){
   const result=[...argv];const files:{id:string;dataBase64:string}[]=[];let stdinBase64:string|undefined,total=0;
-  // Reviewed legacy --file is a remote diff selector. A snapshot-taking
-  // operation cannot parse without its wire bytes and follows the file path.
-  let remoteFileSelector=false;
-  try{remoteFileSelector=parseBytedcliOperation(argv).execution==='audited-native';}catch{/* snapshot bytes not yet available */}
+  // A registered remote diff selector stays remote even when a host-side
+  // declaration adds parameters that the worker's default parser cannot parse.
+  const remoteFileSelector=hasBytedcliRemoteFileSelector(argv);
   for(let index=0;index<result.length;index++){
     const arg=result[index]!;const fileFlag=arg==='--attachment'||arg.startsWith('--attachment=')?'--attachment':arg==='--file'||arg.startsWith('--file=')?'--file':'--body-file';let path:string|undefined,valueIndex:number|undefined;
     if(fileFlag==='--file'&&remoteFileSelector)continue;
@@ -99,8 +98,6 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
     submitted=true;
     const response=parseBytedcliExecResponse(await send(options.port,body,controller.signal));
     if(response.requestId!==requestId)throw new Error('response_unverified');
-    const canonical=operation.argv;
-    if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,canonical,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
     response.commandDeclarations?.forEach(c=>parseBytedcliCustomCommandPath(c.path));
     const preflightRefusal=response.outcome==='rejected'&&!!response.errorCode&&!response.commandDeclarations
       &&response.operationId===operation.id;
@@ -108,6 +105,9 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
       if(response.outcome!=='rejected'||!response.errorCode||response.commandDeclarations)throw new Error('response_unverified');
     }else if(!preflightRefusal){
       const verified = parseBytedcliOperation(snapshot.argv,snapshot.inputs,response.commandDeclarations);
+      // Bind proof to the independently reparsed form of the submitted bytes.
+      // Alias normalization may need declaration arity unavailable at preflight.
+      if (response.commandDeclarations?.some(c=>!bytedcliCustomCommandMatches(c.path,verified.argv,bytedcliCommandFlagArity(c)))) throw new Error('response_unverified');
       if(response.operationId!==verified.id||response.operationEffect!==undefined&&response.operationEffect!==verified.effect)throw new Error('response_unverified');
     }
     if (operation.execution === 'host-git' && response.outcome !== 'rejected' && response.effectiveIdentity.kind !== 'actor') throw new Error('response_unverified');

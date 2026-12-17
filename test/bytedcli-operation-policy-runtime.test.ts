@@ -71,6 +71,32 @@ describe('hot host policy through real authority, credentials and executor', () 
    .toMatchObject({outcome:'rejected',errorCode:'operation_disabled'});
   expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);
  });
+ it('blocks argument-dependent native mutations before mint while preserving proved reads',async()=>{
+  const s=await setup();
+  const cache={path:['cache','execute-command'],rule:'machine',parameters:{flags:[
+   {name:'--service-id',type:'string',required:true,choices:['15479']},{name:'--command',type:'string',required:true},
+   {name:'--args',type:'string',required:true}],positionals:[]},effect:'read'};
+  s.setCustom('bot',[cache]);
+  const argv=(command:string)=>['cache','execute-command','--service-id','15479','--command',command,'--args','ecom_activity_product_1 1'];
+  expect(await s.execute(parseBytedcliOperationForRequest(argv('DEL')),'cache-delete'))
+   .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
+  expect(s.minted).toEqual([]);expect(s.dispatches).toEqual([]);expect(s.audit).toEqual([]);
+  expect(await s.execute(parseBytedcliOperationForRequest(argv('HGET')),'cache-hget'))
+   .toMatchObject({outcome:'completed',operationEffect:'read',effectiveIdentity:{kind:'machine'}});
+  expect(s.dispatches).toEqual(['machine']);expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['result','read']]);
+
+  s.setCustom('bot',[{path:['rds','db','query'],rule:'machine',parameters:{flags:[{name:'--region',type:'string',required:true,choices:['cn']}],
+   positionals:[{name:'database',type:'string',required:true},{name:'sql',type:'string',required:true}]},effect:'read'}]);
+  expect(await s.execute(parseBytedcliOperationForRequest(['rds','db','query','--region','cn','ecom_market_pick','DELETE FROM items']),'rds-delete'))
+   .toMatchObject({outcome:'rejected',errorCode:'unsupported_operation'});
+  expect(s.minted).toEqual(['machine']);expect(s.dispatches).toEqual(['machine']);expect(s.audit).toHaveLength(1);
+ });
+ it('audits an effect-only unknown declaration as write-like without replacing the native grammar',async()=>{
+  const s=await setup();s.setCustom('bot',[{path:['codebase','repo','list'],rule:'machine',effect:'unknown'}]);
+  expect(await s.execute(parseBytedcliOperationForRequest(['codebase','repo','list']),'effect-only-unknown'))
+   .toMatchObject({outcome:'completed',operationId:'codebase.repo.list',operationEffect:'unknown',effectiveIdentity:{kind:'machine'}});
+  expect(s.audit.map(r=>[r.phase,r.effect])).toEqual([['intent','unknown'],['result','unknown']]);
+ });
  const schema = {path:['new-service','inspect'],rule:'machine',parameters:{flags:[{name:'--id',type:'integer',required:true,min:1,max:100},
   {name:'--check-only',type:'boolean'}],positionals:[]},effect:{default:'write',rules:[{flag:'--check-only',equals:'true',effect:'read'}]}};
  it('enforces manual parameters before mint and audits the resolved effect',async()=>{
