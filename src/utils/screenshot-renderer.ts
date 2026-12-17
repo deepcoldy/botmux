@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import xtermHeadless from '@xterm/headless';
+import { WEB_TERMINAL_APPEARANCE, readableTerminalForeground } from '../core/web-terminal-appearance.js';
 type Terminal = InstanceType<typeof xtermHeadless.Terminal>;
 
 // ─── Font registration ──────────────────────────────────────────────────────
@@ -169,11 +170,12 @@ function isPictograph(ch: string): boolean {
   );
 }
 
-const BG = '#1a1b26';
-const FG = '#a9b1d6';
+const THEME = WEB_TERMINAL_APPEARANCE.theme;
+const BG = THEME.background;
+const FG = THEME.foreground;
 
 const ANSI16 = [
-  '#15161e', '#f7768e', '#9ece6a', '#e0af68', '#7aa2f7', '#bb9af7', '#7dcfff', '#a9b1d6',
+  THEME.black, THEME.red, THEME.green, THEME.yellow, THEME.blue, THEME.magenta, THEME.cyan, THEME.white,
   '#414868', '#ff7a93', '#b9f27c', '#ff9e64', '#7da6ff', '#bb9af7', '#0db9d7', '#c0caf5',
 ];
 
@@ -239,6 +241,7 @@ export async function captureToPng(terminal: Terminal, opts: CaptureOpts): Promi
   ctx.textBaseline = 'top';
   ctx.font = fontSpec(false);
   let currentBold = false;
+  const foregroundColors = new Map<string, string>();
 
   for (let row = 0; row < rows; row++) {
     const line = buffer.getLine(startY + row);
@@ -262,19 +265,25 @@ export async function captureToPng(terminal: Terminal, opts: CaptureOpts): Promi
         bg = fg;
         fg = tmp;
       }
+      const colorKey = fg + (bg ?? BG);
+      let readableForeground = foregroundColors.get(colorKey);
+      if (!readableForeground) {
+        readableForeground = readableTerminalForeground(fg, bg ?? BG);
+        foregroundColors.set(colorKey, readableForeground);
+      }
 
       if (bg) {
         ctx.fillStyle = bg;
         ctx.fillRect(x, y, CELL_W * w, CELL_H);
       }
 
-      if (ch && ch !== ' ') {
+      if (ch && ch !== ' ' && !cell.isInvisible()) {
         const bold = !!cell.isBold();
         if (bold !== currentBold) {
           currentBold = bold;
           ctx.font = fontSpec(bold);
         }
-        ctx.fillStyle = fg;
+        ctx.fillStyle = readableForeground;
         // Pictographs (emoji + dingbats) use bitmap metrics that don't align with
         // text top-baseline — center them vertically in the cell instead.
         if (isPictograph(ch)) {

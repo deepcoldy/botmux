@@ -8,6 +8,7 @@
  */
 import type { RunNodeView } from '../../workflows/v3/ops-projection.js';
 import { XTERM_VENDOR_ASSETS, xtermVendorRootUrl } from '../../core/xterm-vendor-assets.js';
+import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 
 export type NodeTerminalRenderKind = 'live' | 'replay' | 'empty';
 
@@ -107,7 +108,7 @@ export function buildReplayTerminalSrcdoc(endpoint: string, title: string): stri
   <meta charset="utf-8">
   <link rel="stylesheet" href="${css}">
   <style>
-    html,body{margin:0;height:100%;background:#0d1117;color:#c9d1d9;font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+    html,body{margin:0;height:100%;background:${WEB_TERMINAL_APPEARANCE.theme.background};color:${WEB_TERMINAL_APPEARANCE.theme.foreground};font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
     #bar{height:31px;display:flex;align-items:center;gap:10px;padding:0 10px;background:#161b22;border-bottom:1px solid #30363d;box-sizing:border-box}
     #status{margin-left:auto;color:#8b949e;white-space:nowrap}
     #term{height:calc(100% - 31px);padding:4px;box-sizing:border-box;overflow:auto}
@@ -138,7 +139,7 @@ export function buildReplayTerminalSrcdoc(endpoint: string, title: string): stri
       scrollback:100000,
       fontSize:13,
       disableStdin:true,
-      theme:{background:'#0d1117',foreground:'#c9d1d9',cursor:'#c9d1d9'}
+      ...${JSON.stringify(WEB_TERMINAL_APPEARANCE)}
     });
     var fit=null;
     if(window.FitAddon){fit=new window.FitAddon.FitAddon();term.loadAddon(fit);}
