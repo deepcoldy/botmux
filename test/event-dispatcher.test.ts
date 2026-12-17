@@ -119,6 +119,20 @@ vi.mock('../src/services/hook-runner.js', () => ({
   runGroupJoinCommand: (...args: unknown[]) => runGroupJoinCommandMock(...args),
 }));
 
+// 群聊 @ 闸的「问题卡作答」放行只读 ask-broker 的待答表；默认走真实实现（空表），
+// 个别用例注入一张待答问题卡。
+const pendingAskLookup = vi.hoisted(() => ({
+  fn: undefined as undefined | ((args: { larkAppId: string; chatId: string; anchor: string; messageRootId?: string | null }) => unknown[]),
+}));
+vi.mock('../src/core/ask-broker.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/ask-broker.js')>();
+  return {
+    ...actual,
+    listPendingAsksByAnchor: (args: Parameters<typeof actual.listPendingAsksByAnchor>[0]) =>
+      pendingAskLookup.fn ? pendingAskLookup.fn(args) : actual.listPendingAsksByAnchor(args),
+  };
+});
+
 const mockGetBot = vi.fn();
 const mockGetAllBots = vi.fn(() => []);
 const mockGetBotOpenId = vi.fn((larkAppId: string) => mockGetBot(larkAppId)?.botOpenId as string | undefined);
@@ -12725,6 +12739,123 @@ describe('im.message.receive_v1 — per-chat mention mode (chatMentionModes over
 
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+});
+
+describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默认 always 策略）', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+  const ASK_CHAT = 'chat-ask-unat';
+  const ASK_ROOT = 'om_ask_topic_root';
+
+  beforeEach(() => {
+    capturedHandlers = {};
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupReplyMode: 'new-topic', soloGroupMentionBypass: false });
+    handlers = makeHandlers();
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_ROOT);
+    mockFindOncallChat.mockReturnValue(undefined);
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetChatInfo.mockResolvedValue({ userCount: 3, botCount: 1 });
+    mockListChatBotMembers.mockResolvedValue([{ openId: MY_OPEN_ID, name: 'BotA' }]);
+    // 只有本 bot、本群、本话题有一张接受文字作答的待答卡。
+    pendingAskLookup.fn = (args) => (
+      args.larkAppId === MY_APP_ID && args.chatId === ASK_CHAT && args.messageRootId === ASK_ROOT
+        ? [{ askId: 'ask-unat-1' }]
+        : []
+    );
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+  });
+
+  afterEach(() => {
+    pendingAskLookup.fn = undefined;
+  });
+
+  function topicReply(opts: { text: string; messageId: string; rootId?: string; mentions?: TestMention[]; messageType?: string; content?: string }) {
+    return makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: opts.content ?? JSON.stringify({ text: opts.text }),
+      rootId: opts.rootId ?? ASK_ROOT,
+      messageId: opts.messageId,
+      chatId: ASK_CHAT,
+      chatType: 'group',
+      mentions: opts.mentions,
+      messageType: opts.messageType,
+    });
+  }
+
+  it('不 @ 的纯文字话题回复在有待答卡时放行，并标记只用于作答', async () => {
+    const event = topicReply({ text: '两个都不要，换成第三种', messageId: 'om_unat_answer' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread',
+      anchor: ASK_ROOT,
+      larkAppId: MY_APP_ID,
+      askTextReplyOnly: true,
+    }));
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('话题里没有待答卡时，不 @ 的回复照旧被丢', async () => {
+    pendingAskLookup.fn = () => [];
+    const event = topicReply({ text: '随便聊一句', messageId: 'om_unat_no_ask' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('待答卡在别的话题时，本话题不 @ 的回复不放行', async () => {
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === 'om_other_topic_root');
+    const event = topicReply({ text: '这是另一个话题', messageId: 'om_unat_other_topic', rootId: 'om_other_topic_root' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('@ 了别的成员时让路，不当作答', async () => {
+    const event = topicReply({
+      text: '@张三 你来选',
+      messageId: 'om_unat_mentions_other',
+      mentions: [{ key: '@_user_1', name: '张三', id: { open_id: 'ou_someone_else' } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('斜杠命令和带图片的消息不走作答放行', async () => {
+    await capturedHandlers['im.message.receive_v1'](topicReply({ text: '/status', messageId: 'om_unat_slash' }));
+    await capturedHandlers['im.message.receive_v1'](topicReply({
+      text: '',
+      messageId: 'om_unat_image',
+      messageType: 'image',
+      content: JSON.stringify({ image_key: 'img_v3_unat' }),
+    }));
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('@ 本 bot 的回复照常进入，不打作答专用标记', async () => {
+    const event = topicReply({
+      text: '@BotA 两个都不要',
+      messageId: 'om_at_answer',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledTimes(1);
+    expect(handlers.handleThreadReply.mock.calls[0]![1]).not.toHaveProperty('askTextReplyOnly');
   });
 });
 

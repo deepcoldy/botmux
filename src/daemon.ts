@@ -35397,6 +35397,12 @@ async function handleThreadReplyAdmittedInner(
       }
     }
   }
+  if (ctx.askTextReplyOnly) {
+    // 群聊闸只为结算问题卡放行了这条不 @ 的话题回复；卡没收下（已结算、无权作答、
+    // 不收文字等）就按原 @ 策略丢弃，不当作新一轮输入进会话。
+    logger.info(`[${anchor.substring(0, 12)}] un-@ topic reply admitted only for a pending ask was not taken; dropping`);
+    return;
+  }
 
   logger.info(`Reply in ${scope}-scope session ${anchor.substring(0, 12)}: ${redactTraeLoginCommand(content, stripLeadingMentions(parsed.content, parsed.mentions)).substring(0, 100)} (resources: ${resources.length})`);
 

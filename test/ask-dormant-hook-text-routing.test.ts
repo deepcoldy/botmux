@@ -358,6 +358,58 @@ describe('hook ask that is still waiting (unchanged behaviour)', () => {
   });
 });
 
+describe('群聊闸只为作答放行的不 @ 话题回复（askTextReplyOnly）', () => {
+  const ROOT = 'om_ask_topic_root';
+
+  function seedThread(): ReturnType<typeof seedChatSession> {
+    const seeded = seedChatSession();
+    activeSessions.delete(sessionKey(CHAT, APP));
+    seeded.ds.scope = 'thread';
+    seeded.ds.session.rootMessageId = ROOT;
+    activeSessions.set(sessionKey(ROOT, APP), seeded.ds);
+    return seeded;
+  }
+
+  function threadEvent(messageId: string, text: string): any {
+    const event = makeEventData(messageId, text);
+    event.message.root_id = ROOT;
+    event.message.thread_id = 'omt_ask_topic';
+    return event;
+  }
+
+  function threadCtx(messageId: string): any {
+    return { ...makeCtx(messageId), scope: 'thread' as const, anchor: ROOT, askTextReplyOnly: true };
+  }
+
+  it('有待答卡：结算卡，文字不进会话', async () => {
+    const { send } = seedThread();
+    const waiting = registerAsk({ ...hookAsk(), rootMessageId: ROOT, originKind: 'explicit' });
+    await vi.waitFor(() => expect(cards).toHaveLength(1));
+
+    await handleThreadReply(threadEvent('om_unat_answer', '两个都不要'), threadCtx('om_unat_answer'));
+
+    expect(await waiting).toMatchObject({ kind: 'answered', comment: '两个都不要' });
+    expect(workerStrings(send)).not.toContain('两个都不要');
+  });
+
+  it('卡没收下（放行后卡已结算）：丢弃，不当新一轮输入进会话', async () => {
+    const { send } = seedThread();
+
+    await handleThreadReply(threadEvent('om_unat_late', '晚到的一句'), threadCtx('om_unat_late'));
+
+    expect(settled).toHaveLength(0);
+    expect(workerStrings(send)).not.toContain('晚到的一句');
+  });
+
+  it('对照：没有作答专用标记的同一条消息照常进会话', async () => {
+    const { send } = seedThread();
+
+    await handleThreadReply(threadEvent('om_plain', '普通的一句'), { ...threadCtx('om_plain'), askTextReplyOnly: undefined });
+
+    expect(workerStrings(send)).toContain('普通的一句');
+  });
+});
+
 describe('群级 ask 与同群话题隔离（真实消息路由）', () => {
   function seedTopic(root: string): ReturnType<typeof seedChatSession> {
     const seeded = seedChatSession();
