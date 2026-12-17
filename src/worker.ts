@@ -1094,6 +1094,7 @@ import {
   startupIdleReportScreenAdmits,
 } from './core/program-status-gate.js';
 import { shouldFenceTraexStartupInput, traexStartupInputReady } from './core/traex-startup-input.js';
+import { TraexRetiredOwnerIdleGate } from './core/traex-retired-owner-idle.js';
 import {
   TraexNativeContinuationTracker,
   type TraexNativeContinuationObservation,
@@ -5466,6 +5467,7 @@ let lastInitConfig: Extract<DaemonToWorker, { type: 'init' }> | null = null;
  *  Keep the launch snapshot until that ACK so later ready edges can retry. */
 let sharedThreadAttachConfirmationPending: { threadId: string; cliGeneration: number } | undefined;
 let traexAutoModelController: TraexAutoModelController | null = null;
+const traexRetiredOwnerIdleGate = new TraexRetiredOwnerIdleGate();
 let traexAutoModelSwitching = false;
 let traexAutoModelTurnReplayForbidden = false;
 type TraexPendingRecovery = { turnId: string; failedTurn?: CodexPendingTurn; stopRequested?: boolean };
@@ -10806,6 +10808,9 @@ function rememberQueuedTurnAdvanceForPendingReady(predecessorTurnId?: string): v
 const retiredTurnIds = new Set<string>();
 function markTurnRetired(turnId?: string): void {
   if (!turnId) return;
+  if (typeof traexAutoModelController !== 'undefined' && traexAutoModelController?.currentTurnId() === turnId) {
+    traexRetiredOwnerIdleGate.retire(turnId, cliSpawnGeneration);
+  }
   retiredTurnIds.add(turnId);
   if (retiredTurnIds.size > 256) {
     const oldest = retiredTurnIds.values().next().value;
@@ -11957,6 +11962,7 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
   }
   if (!controller || !traexAutoModelRuntimeEligible() || !head?.turnId
     || head.traexAutoModelRecovery) return false;
+  const previousTurnId = controller.currentTurnId();
   // Busy with no Botmux authority, queued type-ahead, or native continuation
   // owning the pane: the head is an independent turn that must wait for the
   // real idle/composer edge instead of being spliced into the busy CLI.
@@ -11964,31 +11970,50 @@ function resetTraexAutoModelBeforePendingTurn(): boolean {
     && !activeTurnAuthority.snapshot()
     && queuedTypeAheadTurns.length === 0
     && !traexNativeContinuationActive();
-  if (controller.currentTurnId() === head.turnId) {
+  if (previousTurnId === head.turnId) {
     // A noReplay head adopted early by the retain-only latch cleanup is still
     // unwritten. If an external/manual write invalidated readiness mid-capture
     // with no Botmux owner, hold it rather than type-ahead it into that turn.
     if (head.noReplay === true && independentBusyNoOwner()) return true;
     return false;
   }
+  if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return head.noReplay !== true;
+  // An expired ordinary bridge mark retires without emitting turn_terminal,
+  // leaving the Auto controller waiting for its activity. Release that hold
+  // only after positive native completion acquired after retirement. Old
+  // screen readiness (including launches without OSC) is not completion.
+  if (isPromptReady && previousTurnId && retiredTurnIds.has(previousTurnId)
+    && traexRetiredOwnerIdleGate.canRelease(previousTurnId, cliSpawnGeneration)
+    && (!currentBotmuxTurnId || turnTerminalEmitted(currentBotmuxTurnId, currentBotmuxDispatchAttempt))
+    && !activeTurnAuthority.snapshot()
+    && queuedTypeAheadTurns.length === 0 && !idleDetector?.programStatusHeldBusy()
+    && !traexNativeContinuationActive()) {
+    controller.endTurn(previousTurnId);
+  }
+  // Retain the old activity fence before beginCliWriteCycle can revoke the
+  // completion proof. A continuation kick may precede aggregate idle's ready
+  // callback; at-most-once inputs must wait here too, without model selection.
+  if (previousTurnId && retiredTurnIds.has(previousTurnId)
+    && controller.currentTurnId() === previousTurnId && controller.awaitingModelActivity()) {
+    retryTraexAutoModelAdmission();
+    return true;
+  }
   if (head.noReplay === true) {
-    // At-most-once inputs never drive preflight or model selection (see #2691),
-    // so they return before the ordinary registration below. They still must
-    // not wait forever on a predecessor's activity latch: with the composer
-    // observed idle and no switch/quota/preflight in flight, register the new
-    // turn retained on its current model so the stale latch is cleared. A busy
-    // CLI keeps the latch and is held by the screen/type-ahead gates; admission's
-    // composer evidence is the final fence.
+    // #5482 owns retention of a live/retired predecessor fence; the retired
+    // blocks above have already adjudicated that. We only force-release the
+    // stale latch in the definitive staleness case from #5494 R3: the
+    // predecessor's model has left the catalog, so activity can never satisfy
+    // the fence on it. Retain-only registration skips the catalog gate; the
+    // write-edge catalog guard still routes the removed model into recovery.
+    // When the model is still catalog-eligible, keep the owner/fence untouched
+    // (the merged ownership contract) instead of clearing it on an idle frame.
+    const catalogBlocked = controller.catalogAdmissionDecision(head.turnId).kind !== 'none';
     if (isPromptReady && !traexAutoModelSwitching && !traexQuotaPending
-      && !traexAutoModelPreflightPending && controller.awaitingModelActivity()) {
-      // Retain-only: even if the current model vanished from the catalog,
-      // register the turn and clear the stale latch instead of bailing on a
-      // catalog_unavailable switch. The write-edge catalog guard fences write.
+      && !traexAutoModelPreflightPending && controller.awaitingModelActivity() && catalogBlocked) {
       controller.beginRetainedTurn(head.turnId);
     }
     return false;
   }
-  if (traexAutoModelSwitching || traexQuotaPending || traexAutoModelPreflightPending) return true;
   // Type-ahead steers the turn that currently owns the CLI. Once a structured
   // terminal has released that turn (no active authority) but the PTY composer
   // has not been re-observed yet, the queued message is an independent turn —
@@ -27904,6 +27929,9 @@ function codexBridgeIngest(opts: {
   if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode) {
     const traex = result as TraexDrainResult;
     if (traex.nativeTurnLifecycle?.length) {
+      if (traex.nativeTurnLifecycle.some(event => event.kind === 'started')) {
+        traexRetiredOwnerIdleGate.noteNativeStarted(cliSpawnGeneration);
+      }
       const ownedNativeTurnIds = new Set<string>();
       let hasOpenBotmuxTurn = false;
       for (const turn of codexBridgeQueue.peek()) {
@@ -27984,11 +28012,15 @@ function codexBridgeIngest(opts: {
   noteSpawnArgvTurnStartTranscriptEvidence(result.events);
   opts.onDrainedEvents?.(result.events);
   const traexLifecycle = structuredBridgeIs('traex') ? traexTurnCompletion.observe(result.events, cliSpawnGeneration) : undefined;
+  if (traexLifecycle?.started) traexRetiredOwnerIdleGate.noteNativeStarted(cliSpawnGeneration);
   if (traexLifecycle?.started) idleDetector?.noteTranscriptTurnStarted();
   pruneExpiredStructuredHeadsAndEmit('structured ingest');
   if (traexLifecycle?.completed
     && !codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined)) {
     idleDetector?.noteTranscriptTerminal();
+    if (!traexNativeContinuationOpen) {
+      traexRetiredOwnerIdleGate.noteCompleted(cliSpawnGeneration, traexTurnCompletion.completedTurnSequence());
+    }
   }
   // A newer native turn supersedes the previous terminal as initialization
   // evidence. Its own terminal must complete before an unknown custom footer
@@ -31946,7 +31978,10 @@ async function snapshotWithLatestRuntimeStatus<T>(
  *  several type-ahead items, and adopt writeInput can await history polling;
  *  either path may observe an assistant_final before the await returns. Reset
  *  here (never after the await) so that final remains a usable ready edge. */
-function beginCliWriteCycle(): void {
+function beginCliWriteCycle(opts: { preserveTraexRetiredOwnerCompletion?: boolean } = {}): void {
+  if (lastInitConfig?.cliId === 'traex' && !opts.preserveTraexRetiredOwnerCompletion) {
+    traexRetiredOwnerIdleGate.invalidate(cliSpawnGeneration);
+  }
   cancelAntigravityFoldedReconcilePending();
   // A new input supersedes an idle edge still settling: that edge belonged to
   // the previous turn, and the CLI is about to work again. Its transcript
@@ -38445,6 +38480,21 @@ function onPtyData(data: string, isLiveStream = true): void {
       const wasPromptReady = isPromptReady;
       const wasAuthoritative = idleDetector?.programStatusActive() ?? false;
       idleDetector?.observeProgramStatus(statusEvent);
+      if (lastInitConfig?.cliId === 'traex' && (statusEvent.state === 'working' || statusEvent.state === 'blocked')) {
+        if (statusEvent.id === undefined) traexRetiredOwnerIdleGate.invalidate(cliSpawnGeneration);
+        else traexRetiredOwnerIdleGate.holdForChild(cliSpawnGeneration);
+      }
+      if (lastInitConfig?.cliId === 'traex' && idleDetector?.programStatusActive()
+        && (statusEvent.state === 'idle' || statusEvent.state === 'done')) {
+        if (statusEvent.id === undefined && idleDetector.lastProgramStatusReport() === statusEvent.state) {
+          // Root completion can precede child completion. Keep the positive
+          // root evidence, but wait until the detector accepts aggregate idle.
+          traexRetiredOwnerIdleGate.noteRootCompleted(cliSpawnGeneration);
+        }
+        if (idleDetector.isIdleNow() && !idleDetector.programStatusHeldBusy()) {
+          traexRetiredOwnerIdleGate.noteAggregateIdle(cliSpawnGeneration);
+        }
+      }
       programStatusReportedThisSpawn = true;
       if (statusEvent.state === 'working' || statusEvent.state === 'blocked') lastProgramStatusBusyAtMs = Date.now();
       if (wasAuthoritative && !idleDetector?.programStatusActive() && statusEvent.state === 'clear' && rawEvent.state !== 'clear') {
@@ -42698,7 +42748,10 @@ async function flushPending(): Promise<void> {
   // synthetic false. Normal prompt/startup flushes keep the original re-arm.
   if (!rawInputReady && !supportedSessionRenameReady && !adoptInputReady
     && !traexAdmissionWriteCyclePending) {
-    beginCliWriteCycle();
+    // No queue item has been dequeued yet. A viewport/admission refusal here is
+    // not a new native cycle and must not erase an already-observed completion.
+    // The TraeX admission path defers its cycle until admission succeeds below.
+    beginCliWriteCycle({ preserveTraexRetiredOwnerCompletion: true });
   }
 
   try {
@@ -43466,6 +43519,15 @@ async function flushPending(): Promise<void> {
           && !promptReadyAtFlushStart
           && itemsWrittenInThisFlush === 0
           && traexNativeContinuationActive();
+        if (item.turnId && traexAutoModelRuntimeEligible() && !isTypeAhead && !isNativeContinuationTypeAhead) {
+          const native = traexTurnCompletion.snapshot(cliSpawnGeneration);
+          traexRetiredOwnerIdleGate.beginOwner({
+            turnId: item.turnId,
+            generation: cliSpawnGeneration,
+            nativeSequence: native.sequence,
+            nativeTurnOpen: native.nativeTurnOpen,
+          });
+        }
         if (item.turnId && item.dispatchAttempt === undefined) {
           // A live correction belongs to the running model, even when idle
           // turns opt into reselection. Once multiple native inputs coexist,
