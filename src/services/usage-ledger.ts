@@ -603,6 +603,7 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
             cacheReadTokens: deltaCacheRead,
             cacheCreateTokens: deltaCacheCreate,
             model: recordModel,
+            ...(cur.modelAttributionIncomplete === true ? { modelAttributionIncomplete: true } : {}),
             ...(deltas ? { models: deltas } : {}),
           },
           pricing,
@@ -627,7 +628,7 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
       ...(providerAttribution.provider ? { provider: providerAttribution.provider } : {}),
       model: recordModel,
       ...(deltas ? { models: deltas.map((delta, index) => {
-        const cost = estimateCostCny(delta, pricing);
+        const cost = cur.modelAttributionIncomplete === true ? null : estimateCostCny(delta, pricing);
         const partProvider = providerAttribution.modelProviders?.[index];
         return {
           ...delta,

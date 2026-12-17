@@ -10,10 +10,16 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { __testOnly_resetBotRegistry, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import { setIpcAuthSecret, setLarkAppId, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
+import { CORE_ONLY_ENV, NATIVE_GATEWAY_CORE_ENV } from '../src/core/runtime-mode.js';
+import { __testOnly_setNativeGatewayCoreCredential } from '../src/core/native-gateway-credential.js';
+import { NativeGatewayCoreClient } from '../packages/native-gateway-sdk/src/client.js';
 import {
   EXPECTED_CORE_BOOT_HEADER,
+  NATIVE_GATEWAY_CAPABILITIES,
+  NATIVE_GATEWAY_PROTOCOL_VERSION,
   NATIVE_GATEWAY_TRIGGER_PATH,
   nativeGatewayAskCallbackPath,
   nativeGatewayAsksPath,
@@ -56,12 +62,20 @@ const GATEWAY_REQUESTS: ReadonlyArray<[method: 'GET' | 'POST', path: string]> = 
 ];
 
 let server: IpcServerHandle | undefined;
+const savedCoreOnly = process.env[CORE_ONLY_ENV];
+const savedNativeCore = process.env[NATIVE_GATEWAY_CORE_ENV];
 
 afterEach(async () => {
   await server?.close();
   server = undefined;
   setIpcAuthSecret(null);
   setLarkAppId('');
+  __testOnly_resetBotRegistry();
+  if (savedCoreOnly === undefined) delete process.env[CORE_ONLY_ENV];
+  else process.env[CORE_ONLY_ENV] = savedCoreOnly;
+  if (savedNativeCore === undefined) delete process.env[NATIVE_GATEWAY_CORE_ENV];
+  else process.env[NATIVE_GATEWAY_CORE_ENV] = savedNativeCore;
+  __testOnly_setNativeGatewayCoreCredential(undefined);
 });
 
 async function staleBootRequest(method: 'GET' | 'POST', path: string): Promise<{ status: number; error: unknown }> {
@@ -93,5 +107,37 @@ describe('native gateway contract routes', () => {
     // Same path, wrong method: the method is part of what must match.
     expect(await staleBootRequest('GET', nativeGatewaySlashPath(SESSION)))
       .toEqual({ status: 404, error: 'not_found' });
+  });
+
+  it('sourceIdentity advertises protocol v1 and capabilities without changing its legacy identity fields', async () => {
+    process.env[CORE_ONLY_ENV] = '1';
+    process.env[NATIVE_GATEWAY_CORE_ENV] = '1';
+    __testOnly_resetBotRegistry();
+    registerBot(parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'local_contract_routes', apiOnly: true, cliId: 'codex' },
+    ]))[0]!);
+    const credential = 'C'.repeat(43);
+    __testOnly_setNativeGatewayCoreCredential(credential);
+    setLarkAppId('local_contract_routes');
+    setIpcAuthSecret(credential);
+    server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true, coreOnlyPublicRoutes: true });
+    const client = new NativeGatewayCoreClient({
+      url: `http://127.0.0.1:${server.port}`,
+      credential,
+      expectedPid: process.pid,
+      expectedBotId: 'local_contract_routes',
+    });
+    const body = await client.prove();
+    expect(body).toMatchObject({
+      ok: true,
+      coreOnly: true,
+      coreBotId: 'local_contract_routes',
+      pid: process.pid,
+      protocolVersion: NATIVE_GATEWAY_PROTOCOL_VERSION,
+      capabilities: [...NATIVE_GATEWAY_CAPABILITIES],
+    });
+    expect(typeof body.bootInstanceId).toBe('string');
+    expect(body.bootInstanceId).not.toBe('');
+    await expect(client.result('missing-session', 'missing-turn')).resolves.toMatchObject({ ok: true, state: 'not_found' });
   });
 });

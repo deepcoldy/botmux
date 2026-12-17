@@ -755,6 +755,7 @@ describe('getSessionTokenUsage', () => {
       cacheCreateTokens: 0,
       turns: 0,
       model: '',
+      modelAttributionIncomplete: true,
     });
     expect(findCodexSessionIdByBotmuxSessionId).toHaveBeenCalledWith(
       'botmux-sid',
@@ -821,6 +822,7 @@ describe('getSessionTokenUsage', () => {
         cacheCreateTokens: 0,
         turns: 0,
         model: '',
+        modelAttributionIncomplete: true,
       },
       // Codex folds to a cumulative-only snapshot; no per-turn tracking.
       turnTokens: null,

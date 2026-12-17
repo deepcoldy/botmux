@@ -689,7 +689,7 @@ describe('compact_session card action', () => {
   // mira/mir 把它当**普通用户消息**发给模型白烧一个 turn。router
   // （resolvePassthroughCommands）对这些 CLI 返回空集，handler 也必须拒——否则
   // 卡片侧闸门一旦再漏，这条路又会被打开（本次缺陷正是这么发生的）。
-  it.each(['mira', 'mir', 'dsh', 'ebsd', 'codex-app'])(
+  it.each(['mira', 'mir', 'dsh', 'ebsd'])(
     'refuses for %s (no raw passthrough surface) instead of writing a literal /compact',
     async (cliId) => {
       const ds = makeDs({ sessionOverrides: { cliId } as any });
@@ -1030,7 +1030,7 @@ describe('toggle_idle_compact card action', () => {
   });
 
   it('refuses unsupported CLIs without touching the session', async () => {
-    for (const cliId of ['gemini', 'codex-app']) {
+    for (const cliId of ['gemini', 'mira']) {
       const ds = makeDs({ sessionOverrides: { cliId } as any });
       const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
       expect(result.toast.type, cliId).toBe('warning');

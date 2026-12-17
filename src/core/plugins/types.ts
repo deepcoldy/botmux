@@ -1,13 +1,22 @@
 import type { ProtectedHttpEgressPolicy } from '../protected-http-egress.js';
+import type { PluginObservationSource } from '../cognition/types.js';
 import type { PluginBytedcliOperationPresetsContribution } from './bytedcli-operation-presets-protocol.js';
 
 export type PluginRuntime = 'cli' | 'service';
 export type PluginServiceMode = 'manual' | 'auto';
 
+export interface PluginDashboardSummaryDeclaration {
+  schemaVersion: 1;
+  /** Fixed host-only endpoint; the Dashboard never accepts an arbitrary plugin URL. */
+  endpoint: '/botmux/dashboard-summary';
+}
+
 export interface PluginDashboardEntry {
   id: string;
   route: string;
   entry: string;
+  /** Opt-in read-only summary fetched by the host through the plugin Service token. */
+  summary?: PluginDashboardSummaryDeclaration;
 }
 
 export interface PluginSkillEntry {
@@ -44,6 +53,12 @@ export interface PluginMcpContribution {
 
 export interface PluginServiceConfig {
   mode: PluginServiceMode;
+  /** Require the legacy host administrator, not a platform co-manager or Workbench identity. */
+  hostAdminOnly?: true;
+  /** Per-plugin upload cap; the proxy still applies the lower configured/global limit. */
+  maxBodyBytes?: number;
+  /** Opt in to the versioned, host-owned direct core-only launch descriptor. */
+  nativeGateway?: 1;
 }
 
 export interface PluginRuntimeEntrypoint {
@@ -131,6 +146,15 @@ export interface PluginImUserBridgeContribution {
   endpoints: PluginImUserBridgeEndpoints;
 }
 
+/** Public, install-time declaration of a read-only observation stream consumer. */
+export interface PluginObservationsContribution {
+  schemaVersion: 1;
+  endpoint: string;
+  sources: PluginObservationSource[];
+  includeTextPreview?: boolean;
+  maxBatchSize?: number;
+}
+
 export interface PluginContributions {
   bytedcliOperationPresets?: PluginBytedcliOperationPresetsContribution;
   skills?: PluginSkillEntry[];
@@ -143,6 +167,7 @@ export interface PluginContributions {
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
+  observations?: PluginObservationsContribution;
   prerequisites?: PluginRuntimeEntrypoint;
 }
 
@@ -161,6 +186,8 @@ export interface BotmuxPluginManifest {
     plugins?: string[];
   };
   service?: PluginServiceConfig;
+  /** Explicitly opt in to the host-owned dashboard summary convention. */
+  dashboard?: { summary: 1 };
   /** Opt in to install-time preparation and a live check before enabling. */
   prerequisites?: true;
 }
@@ -246,4 +273,5 @@ export interface PluginMaterializedFile {
   substituteIntent?: PluginSubstituteIntentContribution;
   webhooks?: PluginWebhooksContribution;
   imUserBridge?: PluginImUserBridgeContribution;
+  observations?: PluginObservationsContribution;
 }

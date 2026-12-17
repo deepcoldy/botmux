@@ -57,7 +57,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   getCliDisplayName: vi.fn(() => 'TraeX'),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBot: vi.fn(() => ({
     config: botConfig,
     resolvedAllowedUsers: ['ou_recovery_actor'],

@@ -4162,6 +4162,9 @@ export interface RoutingContext {
   commandTrigger?: CommandTriggerMatch;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
+  /** True once a read-only plugin observation has been emitted for this admitted
+   *  inbound message, preventing duplicate emissions on canonical-owner reroutes. */
+  observationEmitted?: boolean;
   /** This turn arrived in another group's thread on a message sent by this
    *  bot's session in `sourceChatId` (follow-thread-at). */
   crossChatThreadFollowUp?: import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch;
@@ -5459,6 +5462,7 @@ function formatPrecheckReplyPayload(
   replyUuid?: string,
 ): { content: string; msgType: 'interactive' | 'text' } {
   try {
+    // 监听预检发生在会话建立之前，没有可归属的会话，保持无页脚。
     const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
     const parsed = JSON.parse(rawCardJson);
     if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {

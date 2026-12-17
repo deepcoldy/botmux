@@ -4,7 +4,8 @@ import {
   BYTEDCLI_EXEC_LIMITS, decodeBytedcliBase64, parseBytedcliExecInputs, validateBytedcliArgv,
   type BytedcliExecInputs,
 } from '../cli/bytedcli-exec-protocol.js';
-import { matchBytedcliBusinessCommand, matchBytedcliBusinessHelp } from './bytedcli-business-command-catalog.js';
+import { matchBytedcliBusinessCommand, matchBytedcliBusinessHelp, BytedcliBusinessCommandValidationError,
+  type BytedcliBusinessCommandDiagnostic } from './bytedcli-business-command-catalog.js';
 import { assertBytedcliNoIdentityOverrides, bytedcliFallbackOperationId, parseBytedcliFallbackArgv } from './bytedcli-fallback-operation.js';
 import { evaluateBytedcliCommandDeclarations, type BytedcliCustomCommandRule } from './bytedcli-command-declaration.js';
 
@@ -45,7 +46,8 @@ export interface BytedcliOperation {
 }
 export class BytedcliOperationPolicyError extends Error {
   readonly code: 'unsupported_operation' | 'unsupported_cli_version';
-  constructor(code: 'unsupported_operation' | 'unsupported_cli_version' = 'unsupported_operation') {
+  constructor(code: 'unsupported_operation' | 'unsupported_cli_version' = 'unsupported_operation',
+    readonly diagnostic?: BytedcliBusinessCommandDiagnostic) {
     super(code === 'unsupported_cli_version' ? 'Unaudited bytedcli release' : 'Operation or argument combination is not audited');
     this.name = 'BytedcliOperationPolicyError'; this.code = code;
   }
@@ -302,7 +304,12 @@ export function parseBytedcliOperation(argv: readonly string[], inputs?: Bytedcl
       }
       if (snapshots.stdinBase64 !== undefined && !canonical.includes('-') || snapshots.files?.some(file => !staged.some(input => input.id === file.id))) deny();
       return result(bytedcliFallbackOperationId(canonical), evaluateBytedcliCommandDeclarations(canonical,declarations), canonical, {}, staged, 'isolated-native');
-    } catch { deny(); }
+    } catch (error) {
+      if (error instanceof BytedcliBusinessCommandValidationError) {
+        throw new BytedcliOperationPolicyError('unsupported_operation', error.diagnostic);
+      }
+      deny();
+    }
   }
   const parsed = help;
   const group = BYTEDCLI_OPERATION_GRAMMAR.helpGroups.find(({ path }) => path.length === parsed.words.length && path.every((word, index) => parsed.words[index] === word));
