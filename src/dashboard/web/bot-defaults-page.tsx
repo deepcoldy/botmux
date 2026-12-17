@@ -230,6 +230,16 @@ import {
 } from './traex-auto-model-preferences.js';
 import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
+import {
+  botDefaultsConfigHash,
+  canonicalTab,
+  currentEntryIsOncallOwn,
+  parseBotDefaultsHash,
+  pushCurrentHash,
+  replaceCurrentHash,
+  tagCurrentEntryAsOncallOwn,
+  withBotDefaultsQuery,
+} from './bot-defaults-route.js';
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
@@ -1003,7 +1013,11 @@ export function normalizeDeepLinkForBot(
   // 调用方可能传飞书 BotDefaultsRow 或企微 WecomConnectionDto；只有飞书形态的 brand/apiOnly 参与判定。
   const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
   const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
-  if (oncallWorkspace || !link.section) return link;
+  if (oncallWorkspace) return link;
+  // 不支持 Oncall 工作台的形态：裸 tab=oncall（没有 section）也要确定性降级到 common，
+  // 否则深链消费 effect 会把 tab 写回 oncall、与 Bot 形态归一化 effect 竞争写同一个参数。
+  if (link.tab === 'oncall' && !link.section) return { ...link, tab: 'common' };
+  if (!link.section) return link;
   if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
     const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
     if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
@@ -1215,11 +1229,55 @@ export function BotDefaultsPage() {
   const [modifiedOnly, setModifiedOnly] = useState(false);
   const [summaryTarget, setSummaryTarget] = useState<BotDefaultsDeepLink | null>(null);
   const clearFilter = () => { setFilterQuery(''); setModifiedOnly(false); };
+  // 每次同路由 hashchange 自增：让「URL 上的 bot 与当前选中 Bot 对账」effect 在 hash 被
+  // 外部改成不带 bot 的同路由 query 时也能重新执行（selectedAppId 不变时依赖不会触发）。
+  const [hashNonce, setHashNonce] = useState(0);
+  // 当前这条 Oncall 历史条目是否由本页点击 Tab 推入。不能用挂载级粘性布尔：同一次挂载内
+  // 若又被外部 hash 导航带到另一个 Bot 的 Oncall，旧标记会让面包屑 history.back() 回到错的 Bot。
+  const oncallOwnEntryRef = useRef(false);
+  const pendingOwnOncallPushRef = useRef(false);
+  const persistTabToHash = (tab: BotDefaultsTab) => {
+    const currentHash = typeof location === 'undefined' ? '' : location.hash;
+    const currentQuery = parseBotDefaultsHash(currentHash);
+    if (tab === 'oncall') {
+      // 切入 Oncall 是一条明确的新历史条目，浏览器 Back 才会回到进入前的 Bot 配置页。
+      if (currentQuery.tab !== 'oncall') {
+        // 防御：个别同路由跳转可能把 ?bot 丢掉，推入时用内存里的当前 Bot 兜底，保证 URL 可刷新/分享。
+        const bot = currentQuery.bot ?? selectedAppId;
+        pendingOwnOncallPushRef.current = true;
+        pushCurrentHash(withBotDefaultsQuery(currentHash, { tab: 'oncall', bot: bot ?? undefined }));
+      }
+      return;
+    }
+    // 其它分类只对齐当前条目上的 tab，不额外污染历史栈；同样补回可能缺失的 bot。
+    const bot = currentQuery.bot ?? selectedAppId;
+    replaceCurrentHash(withBotDefaultsQuery(currentHash, { tab, bot: bot ?? undefined }));
+  };
+  const handleTabChange = (tab: BotDefaultsTab) => {
+    setSummaryTarget(null);
+    setActiveTab(tab);
+    persistTabToHash(tab);
+  };
+  const handleOncallBack = () => {
+    clearFilter();
+    // 点击时再读一次当前条目 token：跨页导航会真实 remount 本组件，而恢复 Oncall 的那次
+    // hashchange 可能发生在新页面监听挂载之前，导致 ref 停在初始 false；token 仍随条目恢复。
+    const ownedHere = oncallOwnEntryRef.current || currentEntryIsOncallOwn();
+    if (ownedHere && typeof window !== 'undefined' && typeof window.history?.back === 'function') {
+      // 与浏览器返回完全同一条路径：回到推入 Oncall 之前的配置条目（保留其 tab / bot）。
+      window.history.back();
+      return;
+    }
+    // 深链直入 / 刷新 / 外部导航带来的 Oncall 条目：没有可信任的同页前驱，显式打开当前 Bot 配置页。
+    setActiveTab('common');
+    pushCurrentHash(botDefaultsConfigHash({ bot: selectedAppId }));
+  };
   const locateSummary = (id: string, field: string | null = null) => {
     const section = findBotDefaultsSection(id);
     if (!section) return;
     clearFilter();
     setActiveTab(section.tab);
+    persistTabToHash(section.tab);
     setSummaryTarget({ tab: section.tab, section, field });
   };
 
@@ -1329,7 +1387,28 @@ export function BotDefaultsPage() {
       setSelectedAppId(null);
       setActiveTab('common');
     };
+    // Back/Forward 在同一路由内只改 query：tab 以 hash 为唯一事实源同步，缺省回到 common。
+    // 该监听与壳层的 hashchange 处理器并存；壳层对 bot-defaults 只做原地同步、不重挂页面。
+    const syncTabFromHash = () => {
+      const tab = parseBotDefaultsTab(hashQueryParam('tab'));
+      setActiveTab(canonicalTab(tab));
+    };
     const selectHash = () => {
+      // 所有权绑定到具体历史条目，而不是易失的布尔：本次本页 push 的 Oncall 给当前条目打
+      // history.state token；Back/Forward 恢复该条目时从 token 重新识别（Forward 回 Oncall
+      // 后仍为自有），外部深链 / 跨页导航的条目无 token。这样第二次页内返回仍走 history.back()，
+      // 不会退化成 push 新配置条目而增长 history、截断前进栈。
+      const isOwnPush = pendingOwnOncallPushRef.current;
+      pendingOwnOncallPushRef.current = false;
+      if (isOwnPush) tagCurrentEntryAsOncallOwn();
+      oncallOwnEntryRef.current = isOwnPush || currentEntryIsOncallOwn();
+      // 任何到「无一次性落点参数」URL 的真实 hashchange 都意味着导航已离开旧深链上下文：
+      // 作废旧的 pending deepLinkRef，避免延迟名单/配置返回后旧 section 覆盖新分类
+      // （locale 绕行、replaceState 漂移等壳层无法仅靠 routedHash 追踪的情形）。
+      // 初始深链在挂载时读取、不触发本监听；带 section/field 的新深链由壳层整页重挂消费。
+      if (!hashQueryParam('section') && !hashQueryParam('field')) deepLinkRef.current = null;
+      // 触发 bot 对账 effect：外部 hash 可能把 ?bot 丢掉，而 selectedAppId 未必变化。
+      setHashNonce(value => value + 1);
       setRevertDirectAppId(null);
       setPendingRevertDirectAppId(revertDirectAppIdFromHash(location.hash));
       const provider = hashQueryParam('provider');
@@ -1338,11 +1417,23 @@ export function BotDefaultsPage() {
         setSelectedDingtalkId(hashQueryParam('bot'));
         setSelectedWecomId(null);
         setSelectedAppId(null);
+        syncTabFromHash();
         return;
       }
       if (provider === 'wecom') {
         const id = hashQueryParam('bot');
-        if (id) selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        if (id) {
+          selectCreated(new CustomEvent(BOT_ONBOARDING_COMPLETED_EVENT,{detail:{platform:'wecom',connectionId:id}}));
+        } else {
+          // 无 bot 的企微历史条目（如从飞书 Bot 按 Back 回到 ?provider=wecom）：清掉飞书/钉钉
+          // 选择并重启企微自动选择，不能保留陈旧的飞书 Bot，也不能让对账 effect 把 URL 改写成飞书。
+          setChoosingDingtalk(false);
+          setSelectedDingtalkId(null);
+          setSelectedAppId(null);
+          setSelectedWecomId(null);
+          setChoosingWecom(true);
+        }
+        syncTabFromHash();
         return;
       }
       // A plain Lark deep link (or the bare defaults hash) must release the
@@ -1353,6 +1444,7 @@ export function BotDefaultsPage() {
       setSelectedWecomId(null);
       const larkBotId = hashQueryParam('bot');
       if (larkBotId) setSelectedAppId(larkBotId);
+      syncTabFromHash();
     };
     if (typeof window === 'undefined') return;
     window.addEventListener?.(BOT_ONBOARDING_COMPLETED_EVENT, selectCreated);
@@ -1372,9 +1464,29 @@ export function BotDefaultsPage() {
     if (!selectedAppId || !bots.some(bot => bot.larkAppId === selectedAppId)) {
       const firstBot = bots[0];
       setSelectedAppId(firstBot.larkAppId);
-      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) setActiveTab('advanced');
+      if (firstBot.startupBlocked?.reason === 'quota_fallback_cycle' && !deepLinkRef.current) {
+        // Advanced 是该受限 Bot 的确定性落点，必须写进当前历史条目，否则 Oncall 再 Back
+        // 时 syncTabFromHash 会把缺省 tab 归一成 common。
+        setActiveTab('advanced');
+        replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, { tab: 'advanced' }));
+      }
     }
   }, [bots, loadError, loading, selectedAppId, holdLarkSelection]);
+
+  // 选中的飞书 Bot 必须始终落在当前历史条目上（replaceState，不新增栈条目）：
+  // 这样切入 Oncall 再按浏览器 Back 时，回到的是进入前那个 Bot 的配置条目，而不是更早的页面。
+  // hashNonce 让外部 hashchange 把 ?bot 丢掉（⌘K 裸 tab 项 / 侧栏裸路由）后也能补回。
+  // 企微 / 钉钉沿用 provider 深链自己的选择语义，不在此同步。
+  useEffect(() => {
+    if (choosingDingtalk || selectedDingtalkId !== null || choosingWecom || selectedWecomId !== null) return;
+    if (!selectedAppId) return;
+    const current = parseBotDefaultsHash(typeof location === 'undefined' ? '' : location.hash);
+    if (current.bot === selectedAppId && !current.provider) return;
+    replaceCurrentHash(withBotDefaultsQuery(
+      typeof location === 'undefined' ? '' : location.hash,
+      { bot: selectedAppId, provider: null },
+    ));
+  }, [selectedAppId, hashNonce, choosingDingtalk, selectedDingtalkId, choosingWecom, selectedWecomId]);
 
   const wecomConnections = wecom.connections;
   useEffect(() => {
@@ -1418,6 +1530,16 @@ export function BotDefaultsPage() {
     else if (selectedBot) lastShownWecomId = null;
   }, [selectedWecom?.id, selectedBot]);
 
+  // URL 上的 oncall 分类在当前 Bot 形态下不可用（国际版 Lark / apiOnly）时，回落到 common，
+  // 避免 Back/Forward 到一个没有 Oncall tab 的 Bot 后停在空白分类。
+  useEffect(() => {
+    if (activeTab !== 'oncall' || !selectedBot) return;
+    if (selectedBot.apiOnly || selectedBot.brand === 'lark') {
+      setActiveTab('common');
+      replaceCurrentHash(withBotDefaultsQuery(location.hash, { tab: 'common' }));
+    }
+  }, [activeTab, selectedBot]);
+
   const wecomConfigurationKey=selectedWecom?`${selectedWecom.id}:${wecomConfigGeneration}`:null;
   const onWecomConfigurationReady=useCallback(()=>setWecomReadyKey(wecomConfigurationKey),[wecomConfigurationKey]);
   const onWecomConfigurationFailed = useCallback(() => setWecomFailedKey(wecomConfigurationKey), [wecomConfigurationKey]);
@@ -1429,12 +1551,18 @@ export function BotDefaultsPage() {
     if (!link || wecomLink || choosingDingtalk || selectedDingtalkId) return;
     if (!selectedBot&&(!selectedWecom||wecomReadyKey!==wecomConfigurationKey)) return;
     deepLinkRef.current = null;
-    for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
     // 企业微信 Bot 渲染出来就落在企业微信卡片上，否则是飞书卡片。
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
     // 国际版 Lark / apiOnly 形态没有 Oncall Tab：把迁移到 Oncall 区块的字段校正回 Working Directory。
     const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
     setActiveTab(targetLink.tab);
+    // section/field 是一次性落点参数，消费后清除；tab 是持久路由，对齐到实际分类后保留，
+    // 不再像旧逻辑那样连 tab 一起抹掉（深链 ?tab=oncall 加载后必须仍可 Back/Forward/刷新还原）。
+    replaceCurrentHash(withBotDefaultsQuery(location.hash, {
+      section: null,
+      field: null,
+      tab: targetLink.tab,
+    }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [selectedBot,selectedWecom?.id,wecomReadyKey,wecomConfigurationKey]);
 
@@ -1464,11 +1592,19 @@ export function BotDefaultsPage() {
     });
     if (step === 'wait') return;
     deepLinkRef.current = null;
-    for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
-    if (step === 'drop') return;
+    if (step === 'drop') {
+      // 放弃落点：链接整体作废，一次性参数连同 tab 一起清掉（保持旧语义）。
+      for (const name of ['tab', 'section', 'field']) clearHashQueryParam(name);
+      return;
+    }
     const provider: ProviderKind = selectedWecom ? 'wecom' : 'lark';
     const targetLink = normalizeDeepLinkForBot(link, selectedWecom ?? selectedBot ?? undefined, provider);
     setActiveTab(targetLink.tab);
+    replaceCurrentHash(withBotDefaultsQuery(location.hash, {
+      section: null,
+      field: null,
+      tab: targetLink.tab,
+    }));
     window.requestAnimationFrame(() => focusBotDefaultsTarget(targetLink, tr, provider));
   }, [wecomLink, choosingWecom, activeTab, selectedWecom?.id, selectedBot, wecomReadyKey, wecomFailedKey, wecomConfigurationKey]);
 
@@ -1677,7 +1813,13 @@ export function BotDefaultsPage() {
           setSelectedWecomId(null);
           setSummaryTarget(null);
           setSelectedAppId(bot.larkAppId);
-          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') setActiveTab('advanced');
+          if (bot.startupBlocked?.reason === 'quota_fallback_cycle') {
+            // 与自动选择路径一致：Advanced 作为确定性落点写入历史条目，Back 才能还原。
+            setActiveTab('advanced');
+            replaceCurrentHash(withBotDefaultsQuery(typeof location === 'undefined' ? '' : location.hash, {
+              bot: bot.larkAppId, provider: null, tab: 'advanced',
+            }));
+          }
         },
       };
     }),
@@ -1727,7 +1869,8 @@ export function BotDefaultsPage() {
         selectOncallBot={id => { setSummaryTarget(null); clearFilter(); setSelectedAppId(id); }}
         brandEnabled={brandEnabled}
         activeTab={activeTab}
-        onTabChange={tab => { setSummaryTarget(null); setActiveTab(tab); }}
+        onTabChange={handleTabChange}
+        onBackFromOncall={handleOncallBack}
         onLocate={locateSummary}
         filterQuery={filterQuery}
         onFilterQuery={setFilterQuery}
@@ -2063,6 +2206,8 @@ export function BotDefaultsCard(props: {
   brandEnabled: boolean;
   activeTab: BotDefaultsTab;
   onTabChange(tab: BotDefaultsTab): void;
+  /** Oncall 工作台左上角「← Bot 配置」：与浏览器 Back 同语义，深链直入时回配置路由。 */
+  onBackFromOncall?(): void;
   onLocate(id: string, field?: string): void;
   filterQuery: string;
   onFilterQuery(query: string): void;
@@ -2204,7 +2349,11 @@ export function BotDefaultsCard(props: {
           <OncallImprovementSection key={bot.larkAppId} bot={bot} patchBot={patchBot} active={activeTab === 'oncall'}
             onSummary={setOncallStatus} onEditAnalyzer={() => props.onLocate('oncall-self-improve', 'botDefaults.oncallImproveAnalyzer')}
             renderWorkspace={review => <OncallWorkbench bot={bot} review={review}
-              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => { props.onClearFilter(); props.onTabChange('common'); }}
+              filterBar={filterBar} bots={props.bots} selectBot={props.selectOncallBot} back={() => {
+                props.onClearFilter();
+                if (props.onBackFromOncall) props.onBackFromOncall();
+                else props.onTabChange('common');
+              }}
               target={props.oncallTarget} active={activeTab === 'oncall'} refreshBot={props.refreshBot}
               filtering={!!props.filterQuery.trim() || props.modifiedOnly} onClear={props.onClearFilter}
               onAdjustDirectory={() => props.onLocate('working-dir')}>
