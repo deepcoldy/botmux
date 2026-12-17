@@ -23060,6 +23060,12 @@ async function applyVcMeetingConsumerProfileSelection(
     // lets the existing removal loop retire their durable hub/receiver member,
     // so we never leave runtime=failed alongside a still-active durable member.
     const vcSnapshot = readVcBotConfigSnapshot();
+    // A malformed/unreadable config is an unknown authority: do NOT infer that
+    // every profile is disabled and tear down durable members. Abort before any
+    // state write/removal so runtime + durable selection stay unchanged.
+    if (vcSnapshot.status === 'invalid') {
+      return { ok: false, error: 'bots.json 无法解析，已拒绝变更 VC consumer 选择以避免误删成员' };
+    }
     const resolution = {
       ...resolvedSelection,
       selectedProfiles: resolvedSelection.selectedProfiles.filter(
