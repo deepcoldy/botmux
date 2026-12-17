@@ -5736,6 +5736,11 @@ async function dispatchHumanMessageViaHandlers(
       if (ownsSession()) {
         return handlers.handleThreadReply(payload.data, payload.ctx);
       }
+      // ask-only 只能结算/丢弃，所有权在路由等待中丢失时绝不能改走新话题入口。
+      if (payload.ctx.askTextReplyOnly) {
+        logger.info(`[ask-reply:${appId}] session ownership lost before dispatch; dropping msg=${messageId}`);
+        return;
+      }
       if (hasActivePrecheck && listenerMatch && precheckCfg) {
         // Durable inbox multi-process consumers can lose and re-claim events
         // across workers; until claim-fenced replies with stable event UUIDs
@@ -9966,13 +9971,33 @@ export function createLarkEventDispatcherRuntime(
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
         // 问题卡作答：只在别的条款都不放行、且没 @ 本 bot 时才看（@ 了的走原 @ 路径），放行的消息打 askTextReplyOnly，
         // daemon 只拿它结算问题卡。点名了别人（mentionsOther）照常让路。
-        askTextReplyOnly = !mentionPolicyRelax
+        const pendingAskTextReply = !mentionPolicyRelax
           && !explicitlyMentionedThisBot
           && isAllowed
-          && ownsSession
           && data.sender?.sender_type === 'user'
           && !mentionsOther
           && pendingAskTakesTopicTextReply({ larkAppId, chatId, message, text: strippedRoutingText });
+        // chat/shared 的会话挂在 chatId，root 只通过 replyThreadAlias 关联。默认 always 的常规
+        // alias 折叠不会为这条不 @ 回复运行；只给精确待答 ask 补同一折叠，并仍要求 alias 的
+        // chat-scope 会话 active。mentionPolicyRelax 已在折叠前结算：这里新增的 replyRootId
+        // 是 ask-only 路由结果，不能反过来变成普通输入放行或话题租约认领。
+        if (pendingAskTextReply && !ownsSession && routing.scope === 'thread' && message.root_id) {
+          const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
+          const aliasAnchor = alias ? (alias.anchor ?? alias.chatId) : undefined;
+          if (alias && aliasAnchor
+              && (handlers.isSessionOwner?.(aliasAnchor, larkAppId) ?? false)
+              && await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group') {
+            routing.scope = 'chat';
+            routing.anchor = aliasAnchor;
+            replyRootId = message.root_id;
+            ownsSession = true;
+            logger.info(
+              `[ask-reply:${larkAppId}] 别名话题待答问题卡折叠到 chat-scope `
+              + `root=${message.root_id.substring(0, 12)} chat=${alias.chatId.substring(0, 12)}`,
+            );
+          }
+        }
+        askTextReplyOnly = pendingAskTextReply && ownsSession;
         const relax = mentionPolicyRelax || askTextReplyOnly;
         if (askTextReplyOnly) {
           logger.info(

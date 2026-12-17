@@ -12866,6 +12866,78 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
     expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
   });
 
+  it.each(['chat', 'shared'] as const)('%s 折叠会话：别名话题的待答卡放行到 chat，且不认领租约', async regularGroupReplyMode => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode,
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue({ chatId: ASK_CHAT, sessionId: 'sess-chat-ask' });
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '两个都不要', messageId: `om_unat_folded_${regularGroupReplyMode}` });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.resolveReplyThreadAlias).toHaveBeenCalledWith(ASK_ROOT, ASK_CHAT, MY_APP_ID);
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('别名话题有卡但 chat 会话不 active 时不放行、不凭空建话题', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupReplyMode: 'shared', soloGroupMentionBypass: false });
+    handlers.isSessionOwner.mockReturnValue(false);
+    handlers.resolveReplyThreadAlias.mockReturnValue({ chatId: ASK_CHAT, sessionId: 'sess-not-active' });
+    const event = topicReply({ text: '两个都不要', messageId: 'om_unat_alias_without_owner' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it.each(['chat', 'shared'] as const)('%s 折叠等待中会话失权：不得改走新话题入口', async regularGroupReplyMode => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupReplyMode, soloGroupMentionBypass: false });
+    let owns = true;
+    let askSeen = false;
+    let aliasOwnershipChecked = false;
+    let aliasFoldChatModeEntered = false;
+    const lookup = pendingAskLookup.fn!;
+    pendingAskLookup.fn = args => {
+      const result = lookup(args);
+      if (result.length > 0) askSeen = true;
+      return result;
+    };
+    handlers.isSessionOwner.mockImplementation((anchor: string) => {
+      if (askSeen && anchor === ASK_CHAT) aliasOwnershipChecked = true;
+      return owns && anchor === ASK_CHAT;
+    });
+    handlers.resolveReplyThreadAlias.mockReturnValue({ chatId: ASK_CHAT, sessionId: 'sess-chat-ask' });
+    let releaseChatMode!: (mode: 'group') => void;
+    const chatModeGate = new Promise<'group'>(resolve => { releaseChatMode = resolve; });
+    mockGetChatMode.mockImplementation(() => {
+      if (!aliasOwnershipChecked) return Promise.resolve('group');
+      aliasFoldChatModeEntered = true;
+      return chatModeGate;
+    });
+    const event = topicReply({ text: '两个都不要', messageId: `om_unat_owner_lost_${regularGroupReplyMode}` });
+
+    const processing = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(aliasFoldChatModeEntered).toBe(true));
+    owns = false;
+    releaseChatMode('group');
+    await processing;
+    await flushEventWork();
+
+    expect(handlers.resolveReplyThreadAlias).toHaveBeenCalledWith(ASK_ROOT, ASK_CHAT, MY_APP_ID);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
   it('机器人发送的不 @ 话题回复不走作答放行', async () => {
     // 发送人真人判断（sender_type === 'user'）：机器人消息在群聊闸之前的 bot 分支
     // 已按「没 @ 本 bot 就忽略」处理，到不了这条放行，此用例只钉住最终行为。
