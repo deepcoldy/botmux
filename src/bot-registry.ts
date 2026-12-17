@@ -2580,6 +2580,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * are unaffected.
    */
   showUsageQuota?: boolean;
+  /** Short timing, bare mentions and no routine completion suffix. */
+  replyFooterCompact?: boolean;
   /**
    * Session-cumulative cost display on cards (streaming card & reply-card footer):
    *   • `'off'` (default / unset) → omit cost
