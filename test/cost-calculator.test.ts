@@ -1036,7 +1036,7 @@ describe('getSessionTokenUsage', () => {
       turns: 1,
       model: 'claude-sonnet-4-20250514',
     });
-    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined);
+    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined, 'botmux-sid');
   });
 
   it('reports Pi context usage without window when models.json is unavailable', () => {

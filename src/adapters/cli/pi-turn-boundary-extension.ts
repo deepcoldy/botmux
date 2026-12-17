@@ -68,7 +68,12 @@ export const PI_SUBMIT_READY_NONCE_ENV = 'BOTMUX_PI_SUBMIT_READY_NONCE';
 /** `kind` of the transient OSC 7501 startup proof; never a turn-idle report. */
 export const PI_SUBMIT_READY_KIND = 'botmux-submit-ready';
 
+/** Env carrying the per-session path where Pi publishes its active session id/file
+ *  on `session_start` (startup, /new, /resume, /fork, /clone, /import, /reload). */
+export const PI_SESSION_STATE_FILE_ENV = 'BOTMUX_PI_SESSION_STATE_FILE';
+
 let submitReadyEmitted = false;
+let sessionStateSeq = 0;
 
 /** Emit the native session_start proof once per process (see the .mjs twin). */
 function emitSubmitReady(): void {
@@ -88,7 +93,50 @@ export interface PiInputQueuedEntryData {
   behavior: 'steer' | 'followUp';
 }
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+
+function writeSessionState(
+  event: { reason?: string } | undefined,
+  ctx?: { sessionManager?: {
+    getSessionId?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
+  } },
+): void {
+  const stateFile = process.env[PI_SESSION_STATE_FILE_ENV];
+  if (!stateFile) return;
+  try {
+    const manager = ctx?.sessionManager;
+    const sessionFile = typeof manager?.getSessionFile === 'function' ? manager.getSessionFile() : undefined;
+    let sessionId = typeof manager?.getSessionId === 'function' ? manager.getSessionId() : undefined;
+    if ((!sessionId || typeof sessionId !== 'string') && typeof sessionFile === 'string') {
+      const match = /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(sessionFile);
+      if (match) sessionId = match[1];
+    }
+    if (!sessionId || typeof sessionId !== 'string') return;
+    const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    // Captured before our declaration marker and before any later user turn:
+    // an exact resumed-history boundary for a worker that attaches late.
+    let sessionFileOffset: number | undefined;
+    if (sessionFile) {
+      try { sessionFileOffset = statSync(sessionFile).size; } catch { /* lazy new session */ }
+    }
+    const payload = JSON.stringify({
+      sessionId,
+      ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
+      ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+      ...(reason ? { reason } : {}),
+      updatedAtMs: Date.now(),
+    });
+    const tmp = `${stateFile}.${process.pid}.${++sessionStateSeq}.tmp`;
+    writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      renameSync(tmp, stateFile);
+    } catch {
+      try { unlinkSync(tmp); } catch { /* ignore */ }
+      writeFileSync(stateFile, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch { /* never break Pi session lifecycle */ }
+}
 
 export interface PiTurnBoundaryEntryData {
   /** Stop reason of the final assistant message in the settled turn, or null
@@ -100,6 +148,7 @@ interface PiTurnBoundaryExtensionApi {
   on(event: 'session_start', handler: (
     event: { reason?: string } | undefined,
     ctx?: { sessionManager?: {
+      getSessionId?: () => string | undefined;
       getSessionFile?: () => string | undefined;
       getEntries?: () => readonly { type: string }[];
     } },
@@ -137,6 +186,7 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
   // "the extension is live here".
   pi.on('session_start', (event, ctx) => {
     emitSubmitReady();
+    writeSessionState(event, ctx);
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     delete process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
     if (fallbackThinking && (event?.reason === undefined || event.reason === 'startup')) {

@@ -1101,6 +1101,16 @@ export class CodexBridgeQueue {
     return dropped;
   }
 
+  /** Drop every buffered event from an outgoing native session before dropping
+   *  its unstarted marks. At the detach boundary no event from the incoming
+   *  session has been attached yet, so every buffered item belongs to the old
+   *  path — even when its record timestamp is late or ahead of the worker clock.
+   *  Keeping a time-filtered subset would let dropPendingTurn replay old records
+   *  against a newer mark immediately. */
+  discardUnmatched(): void {
+    this.bufferedUnmatched = [];
+  }
+
   /** Remove one exact worker delivery attempt. Submit-confirmation cleanup is
    *  pre-start-only by default: once the transcript has started a turn, only a
    *  structured terminal may retire it. An authoritative failed/ambiguous
