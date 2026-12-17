@@ -227,6 +227,7 @@ import {
   xtermVendorDocumentWriteSource,
 } from './core/xterm-vendor-assets.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
+import { WEB_TERMINAL_APPEARANCE } from './core/web-terminal-appearance.js';
 import { WEB_TERMINAL_BOOT_ERROR_HANDLER_SOURCE } from './core/web-terminal-boot-error.js';
 import { terminalBufferTextSource } from './core/web-terminal-text.js';
 import {
@@ -35918,6 +35919,13 @@ async function handleTrustedCodexAppMarker(
     }
     return true;
   }
+  if (kind === 'runtime' && isCodexAppCliId(lastInitConfig?.cliId)) {
+    if (!payload.threadId || payload.threadId !== inputDeliveryObservedCliSessionId
+      || typeof payload.model !== 'string' || payload.model.length > 256) return false;
+    publishActiveRuntime({ model: payload.model,
+      ...(isCodexReasoningEffort(payload.reasoningEffort) ? { reasoningEffort: payload.reasoningEffort } : {}) });
+    return true;
+  }
   if (kind === 'runtime' && acpRuntimeCliId) {
     if (typeof payload.threadId !== 'string' || !lastInitConfig?.cliSessionId || payload.threadId !== lastInitConfig.cliSessionId
       || (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256))
@@ -37214,10 +37222,21 @@ async function handleTrustedCodexAppMarker(
       // synthesized terminal from this settlement before our own emitTurnTerminal
       // below runs, so both must report the same numbers.
       const settlementTiming = turnExecutionClock.peek(turnId, dispatchAttempt, completedAtMs);
+      // A surviving runner can finish after the worker that observed the CLI
+      // write is gone. Only carry the signed native start for reply presentation.
+      // Do not change settlement / analytics or restart the execution clock.
+      const recoveredStart = settlementTiming?.durationMs === undefined
+        && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= completedAtMs
+        && payload.completedAtMs === completedAtMs
+        && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+          && entry.dispatchId === codexAppDispatchId && entry.turnId === turnId
+          && entry.dispatchAttempt === dispatchAttempt)
+        ? startedAtMs : undefined;
       // A superseded member is durably settled but NEVER delivered: force empty
       // content + suppressDelivery so the daemon persists the FIFO advance without
       // deliverFinalOutput, and tag the disposition so the sink is explicit.
       const persisted = await waitForCodexAppDaemonPersistence(requestId, () => send({
+        ...(recoveredStart !== undefined ? { executionStartedAtMs: recoveredStart } : {}),
         type: 'final_output',
         content: (suppressDelivery || isSuperseded) ? '' : deliverableContent,
         lastUuid: turnId,
@@ -59496,17 +59515,9 @@ function _wbTerminalWidth(){
 }
 document.getElementById('status').textContent='初始化…';
 var term=new Terminal({
-  theme:{background:'#1a1b26',foreground:'#a9b1d6',cursor:'#c0caf5',
-    selectionBackground:'#33467c',black:'#15161e',red:'#f7768e',
-    green:'#9ece6a',yellow:'#e0af68',blue:'#7aa2f7',magenta:'#bb9af7',
-    cyan:'#7dcfff',white:'#a9b1d6'},
+  ...${JSON.stringify(WEB_TERMINAL_APPEARANCE)},
   fontSize:_wbAutoFontSize(_wbTerminalWidth()),fontFamily:"'JetBrains Mono','Fira Code',monospace",
-  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true,
-  // CLIs paint hints and status text in ANSI black or near-black truecolor,
-  // unreadable on every dark canvas here (#4534). xterm raises text colors
-  // that fall below WCAG AA against the current background; the theme's
-  // red/yellow already pass, so status colors keep their hue.
-  minimumContrastRatio:4.5
+  cursorBlink:!isTouch,scrollback:50000,allowProposedApi:true
 });
 var fit=new FitAddon.FitAddon();
 term.loadAddon(fit);

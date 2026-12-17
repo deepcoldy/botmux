@@ -43,7 +43,7 @@ export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
-  | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
+  | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 
 /** 区块内配置项（按 i18n 键）的收窄：`only` 只留这些，`hidden` 去掉这些。 */

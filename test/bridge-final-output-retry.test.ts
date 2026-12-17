@@ -364,7 +364,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     // positive usage-render tests see footer usage (individual tests override).
     vi.mocked(resolveUsageDisplay).mockReturnValue('footer');
     rmSync(config.session.dataDir, { recursive: true, force: true });
-    mkdirSync(config.session.dataDir, { recursive: true });
+    mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   });
 
   afterEach(async () => {
@@ -568,6 +568,160 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     expect(complete).toHaveBeenCalledExactlyOnceWith(false);
     expect(ds.lastBridgeEmittedUuid).toBeUndefined();
+  });
+
+  it('binds the effort menu to the delivered final even before the Codex App dispatch settles', async () => {
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_reply', nonce: expect.any(String) });
+    expect(sessionReply.mock.calls[0][1]).toContain(ds.replyEffortTarget!.nonce);
+  });
+
+  it('keeps signed recovered timing beside the footer selector only for the matching dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    const turnId = 'om_request';
+    ds.session.codexAppDispatchLedger = [{ turnId, state: 'prepared', dispatchId: 'exact', enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    for (const dispatchId of ['exact', 'different']) {
+      deliver(ds, { ...finalOutputMsg(), turnId, executionStartedAtMs: 4900,
+        codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId, completedAtMs: 139300 } }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    const card = sessionReply.mock.calls[0][1];
+    expect(card).toContain('reply_effort_nonce');
+    expect(card).toContain('等待 3.9 秒');
+    expect(card).toContain('执行耗时 2 分 14.4 秒');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('执行耗时');
+    expect(sessionReply.mock.calls[1][1]).not.toContain('等待 3.9 秒');
+  });
+
+  it('keeps the posted effort nonce stable when an ambiguous delivery retry recovers the same message', async () => {
+    const posted: string[] = [];
+    const sessionReply = vi.fn()
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); throw new Error('response lost after post'); })
+      .mockImplementationOnce(async (_anchor: string, card: string) => { posted.push(card); return 'om_same'; });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request' } as any];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(posted).toHaveLength(2);
+    const nonce = (card: string) => /"reply_effort_nonce":"([^"]+)"/.exec(card)?.[1];
+    expect(nonce(posted[0])).toEqual(expect.any(String));
+    expect(nonce(posted[1])).toBe(nonce(posted[0]));
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_same', nonce: nonce(posted[0]) });
+  });
+
+  it('does not let an older reply card overwrite the target after a newer card completes first', async () => {
+    const pending = new Map<string, { card: string; resolve: (messageId: string) => void }>();
+    const sessionReply = vi.fn((_anchor: string, card: string) =>
+      new Promise<string>(resolve => {
+        const turnId = card.includes('old answer') ? 'om_old' : 'om_new';
+        pending.set(turnId, { card, resolve });
+      }));
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect([...pending.keys()]).toEqual(['om_old', 'om_new']);
+    expect(pending.get('om_old')!.card).toContain('reply_effort_nonce');
+    expect(pending.get('om_new')!.card).toContain('reply_effort_nonce');
+    pending.get('om_new')!.resolve('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    pending.get('om_old')!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it.each(['provider', 'prepare'] as const)('preserves the first delivery sequence across a LinkRef %s retry', async retryKind => {
+    const oldAttempts: Array<{ card: string; resolve: (id: string) => void; reject: (error: Error) => void }> = [];
+    let resolveNew!: (id: string) => void;
+    const sessionReply = vi.fn((_anchor: string, card: string) => new Promise<string>((resolve, reject) => {
+      if (card.includes('new answer')) resolveNew = resolve;
+      else oldAttempts.push({ card, resolve, reject });
+    }));
+    let prepareCalls = 0;
+    linkRefRuntime.current = {
+      prepareFinalDraft: vi.fn(() => {
+        if (retryKind === 'prepare' && prepareCalls++ === 0) throw new Error('transient LinkRef prepare failure');
+        return { content: 'expanded old answer', draftPending: false };
+      }),
+      clearPendingDraft: vi.fn(),
+    };
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'antigravity';
+    Object.assign(getBot('app_test').config, { cliId: 'antigravity', model: 'gemini-4-neon-medium' });
+    ds.activeModel = 'gemini-4-neon-medium';
+    ds.activeReasoningEffort = 'medium';
+    ds.workerReady = true;
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const oldComplete = vi.fn();
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_old', lastUuid: 'uuid-old', content: 'old answer', linkRefMode: 'enabled' }, 'tag', 0, oldComplete);
+    await vi.advanceTimersByTimeAsync(0);
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_new', lastUuid: 'uuid-new', content: 'new answer' }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 1 : 0);
+    resolveNew('om_new');
+    await vi.waitFor(() => expect(ds.replyEffortTarget?.messageId).toBe('om_new'));
+    if (retryKind === 'provider') oldAttempts[0].reject(new Error('response lost after LinkRef expansion'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(oldAttempts).toHaveLength(retryKind === 'provider' ? 2 : 1));
+    oldAttempts.at(-1)!.resolve('om_old');
+    await vi.waitFor(() => expect(oldComplete).toHaveBeenCalled());
+    expect(ds.replyEffortTarget).toMatchObject({ messageId: 'om_new' });
+  });
+
+  it('restores waiting time from the matching prepared ledger entry for a numbered dispatch', async () => {
+    getBot('app_test').config.showReplyTiming = true;
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.3-astra';
+    ds.activeReasoningEffort = 'medium';
+    ds.session.codexAppDispatchLedger = [{ turnId: 'om_request', state: 'prepared', dispatchId: 'exact', dispatchAttempt: 1, enqueuedAt: 1000, content: 'q' }];
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    deliver(ds, { ...finalOutputMsg(), turnId: 'om_request', dispatchAttempt: 1, executionStartedAtMs: 4900,
+      codexAppSettlement: { requestId: 'req', generation: 'gen', seq: 1, dispatchId: 'exact', completedAtMs: 139300 } }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sessionReply.mock.calls[0][1]).toContain('等待 3.9 秒');
+    expect(sessionReply.mock.calls[0][1]).toContain('执行耗时 2 分 14.4 秒');
   });
 
   it('expands LinkRefs before markdown card rendering and keeps the worker IPC immutable', async () => {
