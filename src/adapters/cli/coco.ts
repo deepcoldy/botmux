@@ -162,9 +162,11 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     // ~/.cache/coco is CoCo's own fixed location.
     get authPaths(): string[] { return [traeCliStatePath(), '~/.cache/coco']; },
     // CoCo runs the same traecli binary and reads the same Gateway entry and
-    // 0.210+ plugin cache. Expose both plus migration markers READ-ONLY; never
-    // widen shared plugins/hooks/skills through authPaths or writable files.
-    sandboxReadonlyPaths: env => [traeConfigPath(env), traeSandboxPluginsPath(env), ...traeMigrationDoneMarkers(env)],
+    // 0.210+ plugin cache. Expose both plus migration markers READ-ONLY; the
+    // cache uses the identity-pinned channel below, never writable files or
+    // widened shared plugins/hooks/skills authPaths.
+    sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    sandboxPinnedReadonlyPath: env => traeSandboxPluginsPath(env),
     // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
     // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
     // bind such as a relocated /opt -> /data00 baseline). Only that one file.

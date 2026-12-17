@@ -237,7 +237,9 @@ export async function tryHandleInviteCommand(
   const usingDefaults = /^all$/i.test(args.leftover);
   const hasExplicitTargets = mentionTargets.length > 0 || args.appIds.length > 0;
   if (args.badAppTokens.length > 0 || (args.leftover && !usingDefaults)
-      || (usingDefaults && hasExplicitTargets) || (!usingDefaults && !hasExplicitTargets)) {
+      || (usingDefaults && hasExplicitTargets) || (!usingDefaults && !hasExplicitTargets)
+      // post 占位 key 映射不到真实身份的目标：绝不按名字兜底拉人，fail closed。
+      || mentionTargets.some(t => t.unresolved)) {
     await reply('cmd.invite.usage');
     return true;
   }

@@ -851,7 +851,11 @@ describe('Compiled Wiki SessionStart injection and runtime integration', () => {
       compiledWiki: cfg.compiledWiki,
     });
     digestScope.resolveWorkerDarwinWikiReadonlyRoots = loadWorkerFunction('resolveWorkerDarwinWikiReadonlyRoots', digestScope);
-    const buildDigest = loadWorkerFunction<(opts: any) => string>('buildWorkerDarwinIsolationPolicyDigest', digestScope);
+    // #5419 makes the worker digest builder return { current, additional } so
+    // the one released #5410 scratch generation can be accepted as an alias.
+    // This case asserts the current digest string's invalidation semantics.
+    const buildDigestSet = loadWorkerFunction<(opts: any) => { current: string; additional: readonly string[] }>('buildWorkerDarwinIsolationPolicyDigest', digestScope);
+    const buildDigest = (opts: any) => buildDigestSet(opts).current;
 
     const canonicalPolicyPath = (p: string | undefined): string => {
       if (!p) return '';

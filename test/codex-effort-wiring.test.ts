@@ -3,12 +3,17 @@
  * boundary (launch args / thread config).
  */
 import { describe, it, expect, vi } from 'vitest';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 
 // codex-app buildArgs resolves the codex binary via resolveCommand; return the
 // path as-is so we can assert the emitted flags without shelling out.
-vi.mock('../src/adapters/cli/registry.js', async (orig) => {
-  const actual = await orig<typeof import('../src/adapters/cli/registry.js')>();
-  return { ...actual, resolveCommand: (bin: string) => bin };
+vi.mock('../src/adapters/cli/registry.js', function () {
+  type Registry = typeof import('../src/adapters/cli/registry.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/adapters/cli/registry.js') as Registry,
+    { resolveCommand: (bin: string) => bin },
+  );
 });
 
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';

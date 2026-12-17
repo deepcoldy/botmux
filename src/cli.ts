@@ -25458,6 +25458,7 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'topic-indexer') await import('./index-topic-indexer.js');
   else if (__entrySubcommand === 'topic-search-query') await import('./index-topic-search-query.js');
   else if (__entrySubcommand === 'sandbox-network-runner') await import('./sandbox-network-runner.js');
+  else if (__entrySubcommand === 'sandbox-mount-launcher') await import('./sandbox-mount-launcher.js');
   else if (__entrySubcommand === 'program-status-relay') await import('./program-status-relay.js');
   else if (__entrySubcommand === 'reply-file-sanitizer') {
     await import('./reply-file-sanitizer.js');

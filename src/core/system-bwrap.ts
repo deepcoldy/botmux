@@ -85,9 +85,11 @@ export interface BwrapCapabilityDeps {
 }
 
 const capabilityCache = new Map<string, boolean>();
+const roBindFdCapabilityCache = new Map<string, boolean>();
 
 export function __testOnly_resetBwrapCapabilityCache(): void {
   capabilityCache.clear();
+  roBindFdCapabilityCache.clear();
 }
 
 /** 只有成功读取的帮助信息才能触发兼容模式。探测失败仍要求原生封堵。 */
@@ -107,6 +109,32 @@ export function bwrapSupportsDisableUserns(bwrapPath?: string, deps: BwrapCapabi
   if (!help.trim()) return true;
   const supported = /(?:^|\s)--disable-userns(?:\s|$)/.test(help);
   if (key !== undefined) capabilityCache.set(key, supported);
+  return supported;
+}
+
+/** `--ro-bind-fd` only exists upstream since bubblewrap 0.10; Debian 12 backported
+ * it into 0.8.0-2+deb12u1 (CVE-2024-42472). Older distro builds (Ubuntu 22.04's
+ * 0.6, unpatched 0.8/0.9) reject the option and would make a pinned traex/coco
+ * plugin mount fail every sandboxed launch. Callers degrade to an ordinary
+ * path bind (the pre-pin behavior) instead of hard-failing. A probe we cannot
+ * read is treated as unsupported: the plain bind is universally available. */
+export function bwrapSupportsRoBindFd(bwrapPath?: string, deps: BwrapCapabilityDeps = {}): boolean {
+  const path = bwrapPath ?? bwrapExecutable();
+  if (!path) return false;
+  let key: string | undefined;
+  try {
+    const { dev, ino, mtimeMs, ctimeMs } = statSync(path);
+    key = `ro-bind-fd\0${path}\0${dev}\0${ino}\0${mtimeMs}\0${ctimeMs}`;
+    const cached = roBindFdCapabilityCache.get(key);
+    if (cached !== undefined) return cached;
+  } catch { /* 无法确认文件身份时，每次重新探测。 */ }
+  const result = deps.readHelp ? deps.readHelp(path) : spawnSync(path, ['--help'], { encoding: 'utf8', timeout: 2_000 });
+  // A probe we cannot read is treated as unsupported (plain bind is universal),
+  // but is not cached: a transient timeout must re-probe on the next launch.
+  if (result.error !== undefined || result.signal !== null || result.status !== 0) return false;
+  const help = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  const supported = /(?:^|\s)--ro-bind-fd(?:\s|$)/m.test(help);
+  if (key !== undefined) roBindFdCapabilityCache.set(key, supported);
   return supported;
 }
 

@@ -31,7 +31,7 @@ import { pathToFileURL } from 'node:url';
 
 export type BotmuxEntry =
   | 'core-only' | 'daemon' | 'worker' | 'supervisor' | 'dashboard' | 'topic-indexer' | 'topic-search-query'
-  | 'plugin-supervisor' | 'sandbox-network-runner' | 'program-status-relay' | 'background-execution-runner'
+  | 'plugin-supervisor' | 'sandbox-network-runner' | 'sandbox-mount-launcher' | 'program-status-relay' | 'background-execution-runner'
   | 'zellij-socket-probe' | 'reply-file-sanitizer'
   // CLI-adapter runners. Unlike the entries above these are not fleet processes:
   // an adapter spawns one as the CLI session itself (`resolvedBin` is
@@ -52,6 +52,7 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'topic-search-query': '__topic-search-query',
   'plugin-supervisor': '__plugin-supervisor',
   'sandbox-network-runner': '__sandbox-network-runner',
+  'sandbox-mount-launcher': '__sandbox-mount-launcher',
   'program-status-relay': '__program-status-relay',
   'background-execution-runner': '__background-execution-runner',
   'zellij-socket-probe': '__zellij-socket-probe',
@@ -83,6 +84,7 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'topic-search-query': 'index-topic-search-query.js',
   'plugin-supervisor': 'index-plugin-supervisor.js',
   'sandbox-network-runner': 'sandbox-network-runner.js',
+  'sandbox-mount-launcher': 'sandbox-mount-launcher.js',
   'program-status-relay': 'program-status-relay.js',
   'background-execution-runner': 'background-execution-runner.js',
   'zellij-socket-probe': 'adapters/backend/zellij-socket-probe.js',
