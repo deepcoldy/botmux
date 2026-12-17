@@ -40147,3 +40147,98 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .session-injection-update > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
 .session-injection-result { margin-top: 12px; }
 .session-injection-result p { margin: 6px 0; }
+
+/* Read-only Cognition & Wiki Health monitoring panel */
+.cognition-health-panel {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+}
+
+.cognition-summary-pills {
+  justify-content: flex-start;
+}
+
+.cognition-degraded-banner {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cognition-plugin-cards {
+  display: grid;
+  gap: 12px;
+}
+
+.cognition-plugin-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-muted) 42%, transparent);
+}
+
+.cognition-plugin-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cognition-plugin-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cognition-plugin-title strong {
+  font-size: 14px;
+  color: var(--fg);
+}
+
+.cognition-plugin-title span {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.cognition-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.cognition-metric-card strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cognition-inline-pill {
+  font-weight: 700;
+}
+
+.cognition-top-loops {
+  display: grid;
+  gap: 6px;
+}
+
+.cognition-top-loops-title {
+  margin: 0;
+  font-size: 12px;
+}
+
+.cognition-metrics-hint {
+  margin: 0;
+  font-size: 12px;
+}

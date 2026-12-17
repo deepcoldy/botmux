@@ -529,6 +529,7 @@ import {
   handleClusterObservabilityApi,
   handleReplicaReadinessProbe,
 } from './dashboard/cluster-observability-api.js';
+import { handleCognitionObservabilityApi } from './dashboard/cognition-observability-api.js';
 import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
 import {
   createDurableReplicaPoolRegistry,
@@ -569,7 +570,7 @@ import { materializePlugin } from './core/plugins/materializer.js';
 import { resolveEffectivePluginIds, updateBotPluginOverride } from './core/plugins/effective.js';
 import { assertPluginBindingTransition, describePluginDependencyError } from './core/plugins/dependencies.js';
 import { inspectGatewayEntry } from './core/plugins/mcp/gateway-installer.js';
-import { readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
+import { readPluginCognitionTelemetryToken, readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
 import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/service-target.js';
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
@@ -6017,6 +6018,18 @@ const server = createServer(async (req, res) => {
       isAuthorized: () => authed,
       jsonRes,
       onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
+      return;
+    }
+
+    if (await handleCognitionObservabilityApi(req, res, url, {
+      isAuthorized: () => authed,
+      resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+        readToken: readPluginCognitionTelemetryToken,
+        forbiddenPorts: pluginProxyForbiddenPorts,
+      }),
+      jsonRes,
+      onWarn: message => logger.warn(`[cognition-observability] ${message}`),
     })) {
       return;
     }
