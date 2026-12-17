@@ -59,6 +59,37 @@ const server = createServer((request, response) => {
         response.end(JSON.stringify({ schemaVersion: 1, ack: { card: { schema: '2.0', body: { elements: [] } } } }));
         return;
       }
+      if (mode === 'micro-feedback-card') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({
+          schemaVersion: 1,
+          ack: {
+            toast: { type: 'success', content: 'feedback recorded' },
+            card: {
+              schema: '2.0',
+              body: {
+                elements: [
+                  { tag: 'markdown', content: 'Updated after feedback' },
+                  {
+                    tag: 'button',
+                    text: { tag: 'plain_text', content: 'Accept' },
+                    behaviors: [
+                      {
+                        type: 'callback',
+                        value: {
+                          action: 'botmux.micro_feedback.accepted',
+                          target_id: 'loop:followup-1',
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        }));
+        return;
+      }
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ schemaVersion: 1, ack: { toast: { type: 'success', content: 'accepted' } } }));
     };

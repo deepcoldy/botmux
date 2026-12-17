@@ -563,4 +563,22 @@ describe('Card 2.0 forms with behaviors-based submit and reset', () => {
     };
     expect(findDisallowedCardCallback(legitCard, 'card', pluginPolicy)).toBeNull();
   });
+
+  it.each(['input', 'select_static'] as const)(
+    'admits standalone Card 2.0 %s carrying allowed behaviors callback and rejects unauthorized top-level value',
+    tag => {
+      const control = {
+        tag,
+        name: 'standalone_control',
+        ...(tag === 'select_static' ? { options: [{ text: { tag: 'plain_text', content: 'A' }, value: 'a' }] } : {}),
+        behaviors: [{ type: 'callback', value: { action: 'demo.pick' } }],
+      };
+      expect(findDisallowedCardCallback(control, 'card', pluginPolicy)).toBeNull();
+      expect(findDisallowedCardCallback(control, 'card')).not.toBeNull();
+      expect(findDisallowedCardCallback({ ...control, value: { action: 'other.evil' } }, 'card', pluginPolicy))
+        .toBe('card.value');
+      expect(findDisallowedCardCallback({ ...control, value: {} }, 'card', pluginPolicy))
+        .toBe('card.value');
+    },
+  );
 });
