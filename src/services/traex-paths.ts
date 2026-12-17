@@ -91,8 +91,9 @@ export function traeConfigPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Shared plugin cache read by the traecli binary at startup. Sandbox callers
- *  must expose this through sandboxReadonlyPaths, never authPaths or writable
- *  files: plugin code is shared with other bots and non-sandboxed TRAE panes. */
+ *  must expose this through sandboxPinnedReadonlyPath, never authPaths, writable
+ *  files, or the ordinary realpath-only readonlyRoots channel: plugin code is
+ *  shared with other bots and non-sandboxed TRAE panes. */
 export function traePluginsPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(traeHomeFor(env), 'plugins');
 }

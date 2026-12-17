@@ -17,8 +17,8 @@ import {
 
 const DANGLING = 'botmux-test-dangling-entry';
 
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   const readdirSync = ((path: unknown, ...rest: unknown[]) => {
     const entries = (actual.readdirSync as (...args: unknown[]) => unknown)(path, ...rest);
     return path === '/etc' && Array.isArray(entries) ? [...entries, 'botmux-test-dangling-entry'] : entries;

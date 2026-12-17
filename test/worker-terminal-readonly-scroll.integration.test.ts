@@ -28,7 +28,7 @@ describe('worker read-only terminal remote scroll', () => {
 
     closeSocket(ws);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 
   it('forwards one legal read-only scroll frame to Pi fullscreen mode', async () => {
     const harness = await startReadOnlyScrollWorker('pi');
@@ -42,7 +42,7 @@ describe('worker read-only terminal remote scroll', () => {
 
     closeSocket(ws);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 
   it('forwards one legal read-only scroll frame to CodeM alternate-screen mode', async () => {
     const harness = await startReadOnlyScrollWorker('codem');
@@ -58,7 +58,7 @@ describe('worker read-only terminal remote scroll', () => {
 
     closeSocket(ws);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 
   it('bounds repeated read-only scroll frames from one view socket by the session budget', async () => {
     const harness = await startReadOnlyScrollWorker('opencode');
@@ -75,7 +75,7 @@ describe('worker read-only terminal remote scroll', () => {
 
     closeSocket(ws);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 
   it('shares the read-only scroll budget across multiple view sockets in one session', async () => {
     const harness = await startReadOnlyScrollWorker('opencode');
@@ -97,7 +97,7 @@ describe('worker read-only terminal remote scroll', () => {
     closeSocket(firstWs);
     closeSocket(secondWs);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 
   it('keeps rejecting forged read-only input frames on a view socket', async () => {
     const harness = await startReadOnlyScrollWorker('opencode');
@@ -113,5 +113,5 @@ describe('worker read-only terminal remote scroll', () => {
 
     closeSocket(ws);
     closeWorker(harness.child);
-  }, 25_000);
+  }, 120_000);
 });

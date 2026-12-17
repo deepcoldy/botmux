@@ -1,11 +1,19 @@
 import * as feedGroupTagger from '../src/services/feed-group-tagger.js';
+import { partialOriginalModule } from './helpers/partial-original-module.js';
 import { pluginCommandGateway } from '../src/core/plugins/commands/runtime.js';
 import { nativeReleaseWorker } from './helpers/codex-cleanup-release.js';
 import { EventEmitter } from 'node:events';
 import * as globalConfig from '../src/global-config.js';
 import { setCodexAppThreadArchived } from '../src/services/codex-app-threads.js';
 import { restoreCodexCleanupArchive } from '../src/services/codex-cleanup-archive.js';
-vi.mock('../src/services/codex-app-threads.js', async original => ({ ...await original<typeof import('../src/services/codex-app-threads.js')>(), setCodexAppThreadArchived: vi.fn(async () => undefined) }));
+vi.mock('../src/services/codex-app-threads.js', function () {
+  type CodexAppThreads = typeof import('../src/services/codex-app-threads.js');
+  return partialOriginalModule(
+    arguments[0],
+    () => require('../src/services/codex-app-threads.js') as CodexAppThreads,
+    { setCodexAppThreadArchived: vi.fn(async () => undefined) },
+  );
+});
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

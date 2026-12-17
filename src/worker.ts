@@ -180,7 +180,8 @@ import {
   qoderReadIsolationRedirectSupported,
   resolveQoderSpawnIsolationRoots,
   isolationPaneMarkerContent,
-  isolationPanePolicyDigest,
+  isolationPanePolicyDigestSet,
+  isolationReattachPolicyDigestFields,
   type IsolationCapability,
 } from './adapters/cli/read-isolation.js';
 import { qoderConfigDir, resolveLaunchAdditionalDirs } from './adapters/cli/qodercli.js';
@@ -980,6 +981,7 @@ import { builtinSkillBlockForInjectsSessionContext } from './skills/injection-mo
 import { whiteboardEnabled } from './services/whiteboard-store.js';
 import {
   prepareDirectSandbox,
+  resolveSandboxPinnedReadonlyDirectory,
   prepareCredentialOnlySandbox,
   credentialOnlySandboxAvailable,
   prepareCredentialOnlyRelayOutbox,
@@ -4062,6 +4064,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   pluginGenerationPrepared?: boolean;
   readIsolation: boolean;
   writeSandbox: boolean;
+  scratchSandbox: boolean;
   writeAllowExtraPaths: string[];
   homeDir: string;
   osUserHomeDir: string;
@@ -4070,7 +4073,7 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
   resolvedBin: string;
   canonicalPolicyPath: (p: string | undefined) => string;
   cliCredentialSource?: CompiledWikiCliCredentialSource;
-}): string {
+}): { current: string; additional: readonly string[] } {
   const wikiReadonlyRoots = typeof resolveWorkerDarwinWikiReadonlyRoots === 'function'
     ? resolveWorkerDarwinWikiReadonlyRoots(
         opts.cfg,
@@ -4079,9 +4082,10 @@ function buildWorkerDarwinIsolationPolicyDigest(opts: {
         opts.cliCredentialSource,
       )
     : (opts.pluginGenerationPrepared === true ? (opts.cfg.wikiReadonlyRoots ?? []) : []);
-  return isolationPanePolicyDigest({
+  return isolationPanePolicyDigestSet({
     readIsolation: opts.readIsolation,
     writeSandbox: opts.writeSandbox,
+    scratchSandbox: opts.scratchSandbox,
     readDenyExtraPaths: [
       ...(opts.cfg.readDenyExtraPaths ?? []),
       ...(opts.cfg.sandboxPaths?.deny ?? []),
@@ -48311,7 +48315,7 @@ async function spawnCliBody(
   const nativeHookProtocolToken = cfg.cliId === 'traex' && !remoteWsUrl
     ? 'native-subagent-runtime-hook.v1'
     : '';
-  const darwinIsolationPolicyDigest = process.platform === 'darwin'
+  const darwinIsolationPolicyDigestSet = process.platform === 'darwin'
     ? (typeof buildWorkerDarwinIsolationPolicyDigest === 'function'
       ? buildWorkerDarwinIsolationPolicyDigest({
           cfg,
@@ -48319,6 +48323,7 @@ async function spawnCliBody(
           pluginGenerationPrepared: opts.pluginGenerationPrepared === true,
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           writeAllowExtraPaths: [canonicalPolicyPath(sessionScratchDir), ...(sandboxOncallTraceDir ? [sandboxOncallTraceDir] : [])],
           homeDir: homedir(),
           osUserHomeDir: userInfo().homedir,
@@ -48330,9 +48335,10 @@ async function spawnCliBody(
           canonicalPolicyPath,
           cliCredentialSource: cliAdapter,
         })
-      : isolationPanePolicyDigest({
+      : isolationPanePolicyDigestSet({
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
+          scratchSandbox: scratchRequested,
           readDenyExtraPaths: [
             ...(cfg.readDenyExtraPaths ?? []),
             ...(cfg.sandboxPaths?.deny ?? []),
@@ -48357,6 +48363,7 @@ async function spawnCliBody(
           ),
         }))
     : undefined;
+  const darwinIsolationPolicyDigest = darwinIsolationPolicyDigestSet?.current;
   const managedOriginChannelRequired = willReadIsolate
     || credentialOnlySeatbelt
     || credentialOnlyBwrap
@@ -48993,7 +49000,10 @@ async function spawnCliBody(
           readIsolation: willReadIsolate,
           writeSandbox: willWriteSandbox,
           requireOriginChannel: true,
-          policyDigest: managedOriginChannelPolicyDigest,
+          ...isolationReattachPolicyDigestFields({
+            policyDigest: managedOriginChannelPolicyDigest,
+            digestSet: darwinIsolationPolicyDigestSet,
+          }),
         } : {}),
       });
     // Every Linux bwrap pane (oncall / scratch file sandbox, credential-only)
@@ -52163,6 +52173,18 @@ async function spawnCliBody(
     const canonicalSelectedLarkStore = selectedLarkStore === defaultLarkStore
       ? canonicalDefaultLarkStore
       : canonicalNearestAncestor(selectedLarkStore);
+    // This declaration bypasses keepExisting deliberately: realpath must not
+    // re-resolve a replacement after identity validation. Linux reopens the
+    // returned dev/inode in the final non-blocking launch helper and mounts that fd; Darwin
+    // uses the canonical path directly (Seatbelt's residual path-race boundary
+    // is documented on CliAdapter.sandboxPinnedReadonlyPath).
+    const declaredPinnedReadonlyPath = cliAdapter.sandboxPinnedReadonlyPath?.({
+      ...childEnv,
+      ...perBotInjectEnv,
+    });
+    const pinnedReadOnlyDirectory = declaredPinnedReadonlyPath
+      ? resolveSandboxPinnedReadonlyDirectory(expandTildeLexical(declaredPinnedReadonlyPath))
+      : undefined;
     const fsPolicyCtx = {
       platform: process.platform as 'darwin' | 'linux',
       homeDir: sandboxHome,
@@ -52282,17 +52304,22 @@ async function spawnCliBody(
         ...execCarve,
         ...(sandboxWrapperLaunch ? wrapperAutoAllowPaths(sandboxWrapperLaunch, defaultWrapperFsIo(() => undefined)) : []),
       ]),
-      readonlyRoots: keepExisting([
-        botmuxDependencyRoot,
-        // Adapter-declared read-only host paths (e.g. traex/coco first-run
-        // migration done-markers at ~/.trae root). Exposed read-only so the CLI
-        // sees them without widening the read-WRITE authPaths surface. `~`-expanded
-        // here; keepExisting drops any absent on this host.
-        ...[...(cliAdapter.sandboxReadonlyPaths?.({
-          ...childEnv,
-          ...perBotInjectEnv,
-        }) ?? [])].map(expandTildeLexical),
-      ]),
+      readonlyRoots: [
+        ...keepExisting([
+          botmuxDependencyRoot,
+          // Adapter-declared read-only host paths (e.g. traex/coco first-run
+          // migration done-markers at ~/.trae root). Exposed read-only so the CLI
+          // sees them without widening the read-WRITE authPaths surface. `~`-expanded
+          // here; keepExisting drops any absent on this host.
+          ...[...(cliAdapter.sandboxReadonlyPaths?.({
+            ...childEnv,
+            ...perBotInjectEnv,
+          }) ?? [])].map(expandTildeLexical),
+        ]),
+        // Already canonical and identity-checked above. Do NOT pass this back
+        // through keepExisting/realpath, which would reopen the replacement race.
+        ...(pinnedReadOnlyDirectory ? [pinnedReadOnlyDirectory.path] : []),
+      ],
       // Daemon-generated per-session roots (skill delivery, Pi initial prompt).
       // Separate channel so no-transport turns keep them (see fs-policy).
       // User-configured Compiled Wiki roots NEVER enter here — they pass through
@@ -52488,6 +52515,7 @@ async function spawnCliBody(
         sessionId: cfg.sessionId,
         dataDir,
         policy,
+        ...(pinnedReadOnlyDirectory ? { pinnedReadOnlyDirectory } : {}),
         chdir: canonical(cfg.workingDir),
         home: sandboxHome,
         cliBin: sandboxWrapperLaunch?.bin ?? cliAdapter.resolvedBin,
