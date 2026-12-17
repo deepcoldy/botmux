@@ -56,10 +56,35 @@ describe('shared terminal screenshot contrast', () => {
         expect(peak, 'screenshot row ' + row).toBeGreaterThanOrEqual(4.5);
       }
       // Raising low-contrast text must not reveal SGR invisible content.
+      //
+      // The renderer skips `isInvisible()` cells, so this band should be flat
+      // background — but we assert the semantic property (no raised strokes),
+      // not byte equality. On heterogeneous self-hosted slots the native canvas
+      // build and available fonts differ: a font-poor image that only has a
+      // CJK TTC fallback rasterizes the bright row above (row 3, #dddddd cell)
+      // with a ~1px antialiased fringe across the y=80 boundary. Measured on
+      // the affected slots that fringe is ≤2 RGB and ≈1.02 contrast, so a
+      // per-pixel toEqual against the theme background is a machine-specific
+      // flake (issue #5495). The bounds below sit far below the ≥4.5 contrast
+      // that the identical █ glyph produces without SGR 8 in row 0 (asserted
+      // above): if the invisible guard is removed, opaque ≥4.5 strokes appear
+      // here and both bounds fail deterministically.
       const invisible = ctx.getImageData(8, 80, 33, 18).data;
+      const invisibleBackground = rgb(WEB_TERMINAL_APPEARANCE.theme.background);
+      let invisiblePeakContrast = 0;
+      let invisibleMaxChannelDelta = 0;
       for (let i = 0; i < invisible.length; i += 4) {
-        expect(Array.from(invisible.slice(i, i + 3))).toEqual(rgb(WEB_TERMINAL_APPEARANCE.theme.background));
+        const pixel = [invisible[i], invisible[i + 1], invisible[i + 2]];
+        invisiblePeakContrast = Math.max(invisiblePeakContrast, contrast(pixel, invisibleBackground));
+        for (let channel = 0; channel < 3; channel++) {
+          invisibleMaxChannelDelta = Math.max(
+            invisibleMaxChannelDelta,
+            Math.abs(pixel[channel] - invisibleBackground[channel]),
+          );
+        }
       }
+      expect(invisibleMaxChannelDelta, 'invisible band channel drift').toBeLessThanOrEqual(4);
+      expect(invisiblePeakContrast, 'invisible band peak contrast').toBeLessThan(1.15);
     } finally {
       terminal.dispose();
     }
