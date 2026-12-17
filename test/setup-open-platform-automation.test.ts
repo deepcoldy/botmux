@@ -4001,6 +4001,80 @@ describe('automateOpenPlatformSetup', () => {
     }).toEqual({ ok: false, reason: 'api_error', callbackUpdateModes: [], versionCreated: false });
   });
 
+  it('preserve mode stops before event switch when a known mode disappears from the pre-switch recheck', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.eventMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-event-pre-switch-unknown-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      eventSwitchCalls: calls.filter(url => url.includes('/event/switch/')).length,
+      eventUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.appEvents)).map(body => body.eventMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', eventSwitchCalls: 0, eventUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode stops before callback switch when a known mode disappears from the late recheck', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.callbackMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-pre-switch-unknown-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackSwitchCalls: calls.filter(url => url.includes('/callback/switch/')).length,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', callbackSwitchCalls: 0, callbackUpdateModes: [], versionCreated: false });
+  });
+
   it('preserve mode does not echo a stale callback mode when switch readback fails', async () => {
     const sub = openPlatformSubscriptionMock('cli_x', {
       eventSwitchApplies: true,

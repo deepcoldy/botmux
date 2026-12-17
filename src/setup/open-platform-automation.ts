@@ -2024,6 +2024,10 @@ export async function automateOpenPlatformSetup(
     };
   };
 
+  // A missing mode at the first read can be a genuinely unconfigured app.
+  // Once a mode was observed, losing it in a later read must stop the switch.
+  let preserveInitialEventModeKnown = false;
+  let preserveInitialCallbackModeKnown = false;
   // Background self-heal must prove the current delivery mode BEFORE the
   // unconditional robot/event switch below (and before any scope/redirect
   // write that could end in a publish). A failed read also stops the run:
@@ -2042,6 +2046,7 @@ export async function automateOpenPlatformSetup(
       console.warn(`[${options.appId}] ${message}`);
       return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
     }
+    preserveInitialEventModeKnown = protectedEventState.eventMode !== undefined;
     if (isExternalHttpDeliveryState({
       mode: protectedEventState.eventMode,
       requestUrl: protectedEventState.requestUrl,
@@ -2065,6 +2070,7 @@ export async function automateOpenPlatformSetup(
       console.warn(`[${options.appId}] ${message}`);
       return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
     }
+    preserveInitialCallbackModeKnown = protectedCallbackState.callbackMode !== undefined;
     if (isExternalHttpDeliveryState({
       mode: protectedCallbackState.callbackMode,
       requestUrl: protectedCallbackState.requestUrl,
@@ -2259,6 +2265,9 @@ export async function automateOpenPlatformSetup(
       const preSwitchEventState = extractOpenPlatformEventState(
         await postJson(`/developers/v1/event/${options.appId}`, { needEventDetail: true }),
       );
+      if (preserveInitialEventModeKnown && preSwitchEventState.eventMode === undefined) {
+        throw new Error('前置复查响应缺少 eventMode');
+      }
       if (isExternalHttpDeliveryState({
         mode: preSwitchEventState.eventMode,
         requestUrl: preSwitchEventState.requestUrl,
@@ -2464,6 +2473,9 @@ export async function automateOpenPlatformSetup(
     }
   }
   if (callbackState && callbackState.callbackMode !== LONG_CONNECTION_EVENT_MODE) {
+    if (preserveInitialCallbackModeKnown && callbackState.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('后置复查响应缺少 callbackMode'));
+    }
     if (options.preserveExternalEventMode === true && isExternalHttpDeliveryState({
       mode: callbackState.callbackMode,
       requestUrl: callbackState.requestUrl,
