@@ -164,6 +164,22 @@ async function waitForDecision(h: WorkerHandle, model: 'single' | 'proven'): Pro
   throw new Error(`no ${model} session_identity_decision\n${h.logs.join('')}`);
 }
 
+// Bun's test runner has no vitest-only `expect.poll` (the bun-runner selector
+// self-check fails the whole Bun leg on it), so poll the message log directly.
+async function waitForAttestation(
+  h: WorkerHandle,
+  predicate: (m: WorkerToDaemon) => boolean,
+  timeoutMs = 30_000,
+): Promise<WorkerToDaemon> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const found = h.messages.find(predicate);
+    if (found) return found;
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for local_process_attestation\n${h.logs.join('')}`);
+    await delay(100);
+  }
+}
+
 describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('opening-turn identity survives the real worker spawn (N1)', () => {
   it('single init keeps the accept-time root file so the first turn is not denied', async () => {
     // apiOnly ⇒ structurally single on every platform path; no sandbox involved.
@@ -231,16 +247,17 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
   it.skipIf(process.platform !== 'darwin')('reports proven and attests the actual Darwin tmux CLI process', async () => {
     const h = spawnIdentityWorker({ apiOnly: false, backend: 'tmux' });
     await waitForDecision(h, 'proven');
-    await expect.poll(() => h.messages.find(m => m.type === 'local_process_attestation'
-      && m.backendType === 'tmux' && m.cliProcStart), { timeout: 30_000 }).toMatchObject({ cliPid: expect.any(Number) });
+    const tmuxAttestation = await waitForAttestation(h, m => m.type === 'local_process_attestation'
+      && m.backendType === 'tmux' && !!m.cliProcStart);
+    expect(tmuxAttestation).toMatchObject({ cliPid: expect.any(Number) });
     expect(existsSync(sessionIdentityPath(h.root, h.sessionId, 'bytedcli'))).toBe(false);
   }, 45_000);
 
   it.skipIf(process.platform !== 'darwin')('keeps proven on a Darwin PTY replacement worker for the same session', async () => {
     const first = spawnIdentityWorker({ apiOnly: false });
     await waitForDecision(first, 'proven');
-    await expect.poll(() => first.messages.find(m => m.type === 'local_process_attestation' && m.cliProcStart),
-      { timeout: 15_000 }).toMatchObject({ cliPid: expect.any(Number) });
+    const firstAttestation = await waitForAttestation(first, m => m.type === 'local_process_attestation' && !!m.cliProcStart);
+    expect(firstAttestation).toMatchObject({ cliPid: expect.any(Number) });
     const exited = once(first.child, 'exit');
     first.child.kill('SIGKILL');
     await exited;
@@ -248,8 +265,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     const replacement = spawnIdentityWorker({ apiOnly: false, restartFrom: first });
     expect(replacement.child.pid).not.toBe(first.child.pid);
     await waitForDecision(replacement, 'proven');
-    await expect.poll(() => replacement.messages.find(m => m.type === 'local_process_attestation' && m.cliProcStart),
-      { timeout: 15_000 }).toMatchObject({ cliPid: expect.any(Number) });
+    const replacementAttestation = await waitForAttestation(replacement, m => m.type === 'local_process_attestation' && !!m.cliProcStart);
+    expect(replacementAttestation).toMatchObject({ cliPid: expect.any(Number) });
     expect(existsSync(sessionIdentityPath(replacement.root, replacement.sessionId, 'bytedcli'))).toBe(false);
   }, 45_000);
 });

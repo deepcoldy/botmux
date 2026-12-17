@@ -7004,7 +7004,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   // Publication is withheld on both models until a current worker reports again.
   // The Darwin key-only fallback must not turn that unresolved conflict into a
   // personal-credential issuance bypass, so refuse here with a retryable conflict.
-  if (ds && identityDecisionConflict(ds)) {
+  // The route's already-resolved bot config is passed so an unregistered v3
+  // ephemeral target falls back to the cached config instead of throwing 500.
+  if (ds && identityDecisionConflict(ds, bot)) {
     return jsonRes(res, 409, { ok: false, error: 'identity_decision_conflict' });
   }
   let peerProofRefusal: string | undefined;
@@ -7201,6 +7203,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const stableAfterAwait = () => liveOrigin?.turnId
     ? (!!ds && findSession(params.sessionId) === ds && ds.session.status === 'active'
       && requirePeerProof === requiresPeerProof()
+      // A conflict can form while the token provider is awaited (a fresh worker
+      // report normalized to single but retaining a sticky conflict). The model
+      // boolean above stays false===false in that transition, so check the
+      // conflict explicitly against the route-resolved bot config.
+      && !identityDecisionConflict(ds, bot)
       && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
       && ds.managedTurnOrigin?.turnId === turnId
       && (usesBoundScheduledToolActor
@@ -7318,6 +7325,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!resolved.ok) return jsonRes(res, 403, { ok: false, error: delegated
     ? `The original user's authorization for ${bot.larkAppId} is missing. Run botmux auth request --scope "<required scopes>" --json and send the link to that human, then retry with --as user. Do not ask the dispatch bot to authorize.`
     : `Application ${bot.larkAppId} needs this user's authorization. Run ${asPrefix}botmux auth request --scope "<required scopes>" --json${asPrefix ? ` and ${asPrefix}botmux auth wait` : ', or send /login in this conversation'}, then retry with --as user.` });
+  // Last barrier before any credential enters the response: a conflict (or any
+  // turn/policy change) may have landed during the final awaits.
+  if (!credentialRequestStillCurrent()) return refusalIfChanged();
   auditOwnerFallback('granted');
   return jsonRes(res, 200, {
     ok: true, appId: resolved.appId, mode: 'user', credentialType: 'user_access_token', credential: resolved.credential,

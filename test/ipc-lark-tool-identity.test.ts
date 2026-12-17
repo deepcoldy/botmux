@@ -991,6 +991,33 @@ describe('session application identity route', () => {
     expect(response.status).not.toBe(200);
     expect(await response.text()).not.toContain('bound-user-token');
   });
+  it('withholds a personal credential when a conflict forms while the token is in flight', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const started = Promise.withResolvers<void>();
+    const credential = Promise.withResolvers<string>();
+    vi.mocked(tokens.resolveUserToken).mockImplementation(() => {
+      started.resolve();
+      return credential.promise;
+    });
+    const pending = request('user');
+    await started.promise;
+    // Conflict forms after admission but before the token resolves: a proven
+    // report arrives while binding is disabled, is normalized to single and
+    // keeps a sticky conflict; binding is restored without a worker re-report.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    credential.resolve('in-flight-conflict-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('in-flight-conflict-token');
+  });
   it.each([false, true])('runs the real tool process with only the selected application credentials (headless=%s)', async headless => {
     if (headless) {
       markHeadless();
