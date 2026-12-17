@@ -1251,4 +1251,53 @@ describe('SettingsBody switches, nav order, and SettingsPage task-routing reconc
     expect(settingsReads).toBe(4);
     expect(view.root.findByProps({ 'data-action': 'toggle-task-routing' }).props.checked).toBe(false);
   });
+
+  it('retries a trailing read whose network request rejects, like an HTTP error', async () => {
+    vi.useFakeTimers();
+    let pending = true;
+    let settingsReads = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/settings') {
+        settingsReads++;
+        if (settingsReads === 3) throw new TypeError('network down');
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            settings: { vcMeetingAgent: {
+              larkCliVersion: pending ? null : '1.2.3',
+              larkCliMeetsRequirement: !pending,
+              larkCliProbePending: pending,
+            } },
+            authed: true, bound: true,
+          }),
+        } as Response;
+      }
+      return { ok: false, status: 503, json: async () => ({}) } as Response;
+    }));
+    vi.stubGlobal('window', {
+      dispatchEvent: vi.fn(() => true),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+      requestAnimationFrame: () => 1,
+      addEventListener: () => {}, removeEventListener: () => {},
+      location: { hash: '#/settings' },
+    });
+
+    let view!: TestRenderer.ReactTestRenderer;
+    await act(async () => { view = TestRenderer.create(React.createElement(SettingsPage)); });
+    activeRenderers.push(view);
+    expect(settingsReads).toBe(1);
+
+    pending = false;
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(2); // pending=false poll schedules the trailing read
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(3); // trailing read rejects on the network
+
+    // The rejection must restore trailingDue and schedule one more read.
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(settingsReads).toBe(4);
+    expect(view.root.findByProps({ 'data-lark-cli-state': 'ready' }).findByType('strong').children.join('')).toContain('1.2.3');
+  });
 });

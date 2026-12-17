@@ -640,7 +640,9 @@ export function SettingsPage() {
       } catch (e) {
         if (!mountedRef.current) return;
         if (background) {
-          setSettingsPollRetry(value => value + 1);
+          // A network rejection must restore the trailing flag too, otherwise a
+          // failed final read stops the trailing lifecycle unlike an HTTP error.
+          scheduleBackgroundRetry();
         } else {
           setSettings(null);
           setLoadError(e instanceof Error ? e.message : String(e));
