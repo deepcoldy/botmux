@@ -373,7 +373,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
-import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
+import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, pendingAskTakesTopicTextReply, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
 import { setAssistantOwner } from '../src/services/assistant-owner-store.js';
@@ -12923,6 +12923,59 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
     await flushEventWork();
 
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('同一消息正文与图片资源并存时不走作答放行（资源排除不能只被空正文挡住）', async () => {
+    const mixedPost = JSON.stringify({
+      zh_cn: {
+        title: '',
+        content: [[
+          { tag: 'text', text: '两个都不要' },
+          { tag: 'img', image_key: 'img_v3_mixed_reply' },
+        ]],
+      },
+    });
+    const event = topicReply({
+      text: '两个都不要',
+      messageId: 'om_unat_text_and_image',
+      messageType: 'post',
+      content: mixedPost,
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('有 root_id 但缺 thread_id 的引用气泡消息不走作答放行（只认真实话题回复）', async () => {
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '两个都不要' }),
+      rootId: ASK_ROOT,
+      threadId: null,
+      messageId: 'om_unat_root_only',
+      chatId: ASK_CHAT,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('谓词直接钉住：缺 thread_id 即使 broker 命中也不放行，双字段齐全才放行', () => {
+    const text = JSON.stringify({ text: '两个都不要' });
+    const base = { larkAppId: MY_APP_ID, chatId: ASK_CHAT, text: '两个都不要' };
+    expect(pendingAskTakesTopicTextReply({
+      ...base,
+      message: { message_type: 'text', content: text, root_id: ASK_ROOT, thread_id: undefined },
+    })).toBe(false);
+    expect(pendingAskTakesTopicTextReply({
+      ...base,
+      message: { message_type: 'text', content: text, root_id: ASK_ROOT, thread_id: 'omt_ask_topic' },
+    })).toBe(true);
   });
 
   it('@ 本 bot 的回复照常进入，不打作答专用标记', async () => {
