@@ -4861,7 +4861,7 @@ async function ensureSystemDependencies(): Promise<void> {
   }
 
   // Final snapshot after all (slow) extra probes; both gates share it.
-  const finalSnap = readGateSnapshot();
+  let finalSnap = readGateSnapshot();
   // The requirement may only appear in the final snapshot (e.g. a session
   // switched hc→tmux during the hc probe). If tmux is still the skipped report,
   // probe for real so an installed tmux is not false-hard-failed on stale false.
@@ -4872,6 +4872,9 @@ async function ensureSystemDependencies(): Promise<void> {
     } catch {
       /* probe failure: keep the report; the gate fails closed */
     }
+    // The probe itself is slow; re-read so changes during it are reflected in
+    // the snapshot the gates actually decide on.
+    finalSnap = readGateSnapshot();
   }
 
   if (shouldHardFailStartupForMissingTmux({
