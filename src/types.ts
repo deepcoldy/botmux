@@ -1231,6 +1231,10 @@ export interface Session {
    *  Used by `botmux send` to address the card to the actual caller in oncall
    *  groups (where the caller is often not the session owner). */
   lastCallerOpenId?: string;
+  /** The person this session's tools run as when the calling process cannot be
+   *  tied to a live turn (a background job, a detached script, a turn nobody
+   *  started): the latest person a turn ran as. Unset means the bot owner. */
+  identityPrincipalOpenId?: string;
   /** Chat-scope quote chain (普通群): the latest inbound message this turn is
    *  responding to. `botmux send` quotes it by default so replies render
    *  Lark's 引用 chain. Updated on every inbound message routed into the

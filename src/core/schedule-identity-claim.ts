@@ -1,22 +1,14 @@
 /**
- * Claim card for scheduled tasks that have no usable run-as identity.
+ * Claim cards for scheduled tasks that have no usable run-as identity.
  *
  * With trigger-user auth on, a scheduled turn runs as its creator (or, after a
- * claim, its claimant), re-checked against the bot's live access at every fire.
- * Tasks created before creators were recorded, by a bot turn or on the platform
- * have no such person; others have one who lost access. Their turns run with no
- * identity, so every identity-bound tool call is refused and an unattended task
- * stays stuck. Instead of a command nobody would know to type, the fire posts a
- * card into the task's chat (or bound topic) that says which task, why it needs
- * a claimant and what would run under the claimant's identity. Whoever clicks
- * "claim" — taken from the Lark-verified callback operator, never from the
- * button value or any model input — becomes the task's run-as identity in its
- * host authority record.
- *
- * Quiet by construction: one card per task (SQLite bookkeeping, survives
- * restarts). While unclaimed, later fires refresh that card in place; a
- * re-publication of the same turn (restore, identity-model replay) is not a
- * fire. A task that has an identity never gets a card.
+ * claim, its claimant), re-checked against the bot's live access at every fire;
+ * a turn without one runs as the session principal (core/session-principal).
+ * A task's claim card (SQLite bookkeeping, survives restarts) lets whoever
+ * clicks "claim" — taken from the Lark-verified callback operator, never from
+ * the button value or any model input — become the task's run-as identity in
+ * its host authority record. A fire that has an identity settles a card that
+ * still asks for a claimant.
  *
  * Every button requires the clicker to pass `canOperate` for the bot — the same
  * check a fire applies to the identity — and every accepted action is logged
@@ -46,7 +38,6 @@ import {
   scheduleTaskAuthorizationFingerprint,
   scheduleTaskAuthorizationRevision,
 } from './schedule-task-generation.js';
-import { isUntilDoneOpen } from '../services/schedule-until-done.js';
 import type { ClaimTaskRunAsResult } from './scheduler.js';
 
 /** Same shape the schedule mutation route accepts. */
@@ -112,29 +103,6 @@ export async function backfillOwnerUnionId(input: {
   return stored?.ownerUnionId ? stored : task;
 }
 
-export type ClaimCardLocation =
-  | { kind: 'thread'; rootMessageId: string }
-  | { kind: 'chat'; chatId: string };
-
-/**
- * Where the task's single card lives: inside the topic a task is bound to, so
- * the people who follow that topic see it; anywhere else (top level, a fresh
- * topic per run, follow-active, another chat of a multi-chat task) at the top
- * of the chat the fire ran in, which stays put across fires.
- */
-export function claimCardLocation(input: {
-  position: 'top-level' | 'topic' | 'new-topic' | 'task';
-  task: Pick<ScheduledTask, 'chatId' | 'rootMessageId' | 'followActive'>;
-  fireChatId: string;
-}): ClaimCardLocation {
-  const root = input.task.rootMessageId?.trim();
-  if (input.position === 'topic' && root?.startsWith('om_')
-    && input.task.followActive !== true && input.fireChatId === input.task.chatId) {
-    return { kind: 'thread', rootMessageId: root };
-  }
-  return { kind: 'chat', chatId: input.fireChatId };
-}
-
 export interface ScheduleIdentityClaimDeps {
   getAuthority(appId: string, taskId: string): ScheduleAuthorityRecord | undefined;
   getCard(appId: string, taskId: string): ScheduleClaimCardRecord | undefined;
@@ -151,8 +119,6 @@ export interface ScheduleIdentityClaimDeps {
   canOperate(appId: string, chatId: string, openId: string, unionId: string): boolean;
   /** Lark-verified operator of a card callback (`resolveCardOperatorUnionId`). */
   resolveOperator(data: CardActionData, appId: string): Promise<{ openId?: string; unionId?: string }>;
-  sendCard(appId: string, chatId: string, card: string): Promise<string>;
-  replyCard(appId: string, rootMessageId: string, card: string): Promise<string>;
   updateCard(appId: string, messageId: string, card: string): Promise<void>;
   /** The message can no longer be written (past the edit window, withdrawn). */
   isCardGone(error: unknown): boolean;
@@ -161,16 +127,6 @@ export interface ScheduleIdentityClaimDeps {
   timeZone(): string;
   now(): Date;
   log: { info(message: string): void; warn(message: string): void };
-}
-
-export interface ScheduleIdentityGapInput {
-  appId: string;
-  task: ScheduledTask;
-  /** The scheduled turn that found no identity. */
-  turnId: string;
-  fireChatId: string;
-  location: ClaimCardLocation;
-  gap: Extract<ScheduledRunIdentity, { ok: false }>;
 }
 
 function cardTask(task: ScheduledTask): ScheduleClaimCardTask {
@@ -300,23 +256,6 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     return current;
   }
 
-  function currentGapSnapshot(input: ScheduleIdentityGapInput): {
-    task: ScheduledTask;
-    gap: Extract<ScheduledRunIdentity, { ok: false }>;
-  } | undefined {
-    const task = currentTaskSnapshot(input.appId, input.task);
-    if (!task) return undefined;
-    const live = identityOf(input.appId, input.fireChatId, task);
-    // hosted_unregistered is a platform observation, not a local access
-    // failure. It remains valid only for the same still-usable local person.
-    if (input.gap.reason === 'hosted_unregistered') {
-      if (!live.ok || live.openId !== input.gap.lapsedOpenId) return undefined;
-      return { task, gap: { ...input.gap, lapsedOpenId: live.openId } };
-    }
-    if (live.ok || live.reason !== input.gap.reason || live.lapsedOpenId !== input.gap.lapsedOpenId) return undefined;
-    return { task, gap: live };
-  }
-
   function currentRestoredSnapshot(input: {
     appId: string;
     task: ScheduledTask;
@@ -330,77 +269,14 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     return { task, identity };
   }
 
-  /** A scheduled turn of `task` found no usable identity: post the task's card,
-   *  or refresh the pending one. A refresh that fails for any reason other than
-   *  the card being gone is left for the next fire (no duplicate card); a
-   *  failed post rejects, and the caller logs it. Async on purpose: any
-   *  failure, including a store read, must reach the caller as a rejection,
-   *  never as a synchronous throw into the turn that is being prepared. */
-  async function noteIdentityGap(input: ScheduleIdentityGapInput): Promise<void> {
-    const { appId, task, turnId } = input;
-    if (deps.governedTools(appId).length === 0) return;
-    if (task.parsed?.kind === 'once' && !isUntilDoneOpen(task)) {
-      deps.log.info(`[schedule-claim] no card for one-shot task=${task.id} reason=${input.gap.reason}`);
-      return;
-    }
-    return serialized(`${appId}:${task.id}`, async () => {
-      const record = deps.getCard(appId, task.id);
-      if (record?.lastTurnId === turnId) return;
-      const current = currentGapSnapshot(input);
-      if (!current) return;
-      const { task: currentTask, gap } = current;
-      const firedAt = deps.now().toISOString();
-      const card = JSON.stringify(pendingCard(appId, currentTask, gap, firedAt));
-      // Only a still-pending card is refreshed in place. A card showing a claim
-      // whose claimant has since lost access is history; that lapse is news
-      // and gets a card of its own.
-      if (record?.status === 'pending') {
-        try {
-          await deps.updateCard(appId, record.messageId, card);
-          if (!currentGapSnapshot(input)) return;
-          deps.putCard({
-            appId, taskId: currentTask.id, messageId: record.messageId, chatId: record.chatId,
-            status: 'pending', reason: gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
-          });
-          return;
-        } catch (error) {
-          if (!deps.isCardGone(error)) {
-            deps.log.warn(`[schedule-claim] refresh failed task=${task.id} message=${record.messageId}: ${errorText(error)}`);
-            return;
-          }
-        }
-      }
-      let messageId: string;
-      let chatId = input.fireChatId;
-      if (input.location.kind === 'thread') {
-        try {
-          messageId = await deps.replyCard(appId, input.location.rootMessageId, card);
-        } catch (error) {
-          if (!deps.isCardGone(error)) throw error;
-          // The bound topic is gone; the chat is still the task's home.
-          messageId = await deps.sendCard(appId, input.fireChatId, card);
-        }
-      } else {
-        chatId = input.location.chatId;
-        messageId = await deps.sendCard(appId, chatId, card);
-      }
-      if (!currentGapSnapshot(input)) return;
-      deps.putCard({
-        appId, taskId: currentTask.id, messageId, chatId,
-        status: 'pending', reason: gap.reason, lastTurnId: turnId, lastFiredAt: firedAt,
-      });
-      deps.log.info(`[schedule-claim] card posted task=${currentTask.id} chat=${chatId} message=${messageId} reason=${gap.reason}`);
-    });
-  }
-
   /** A scheduled turn of `task` has a usable identity. If the task's card no
    *  longer says what is true — still asking for a claimant, or still naming a
    *  claimant although the task now runs as its creator (a Dashboard edit
    *  recorded a new creator and dropped the claim) — turn it into what is true:
    *  claimed, or resolved by the creator. Does nothing (one record read) for
    *  the usual task whose card, if any, is already current.
-   *  Async for the same reason as noteIdentityGap: this runs on every fire
-   *  that HAS an identity, and a broken card store must not fail that run. */
+   *  Async on purpose: this runs on every fire that HAS an identity, and a
+   *  broken card store must reach the caller as a rejection, never fail that run. */
   async function noteIdentityRestored(input: {
     appId: string;
     task: ScheduledTask;
@@ -647,7 +523,7 @@ export function createScheduleIdentityClaims(deps: ScheduleIdentityClaimDeps) {
     };
   }
 
-  return { noteIdentityGap, noteIdentityRestored, handleCardAction };
+  return { noteIdentityRestored, handleCardAction };
 }
 
 function recordFields(record: ScheduleClaimCardRecord): Omit<ScheduleClaimCardRecord, 'createdAt' | 'updatedAt'> {

@@ -769,10 +769,10 @@ describe('unattended turns (scheduled and background)', () => {
       expect(requestMeegoLogin).not.toHaveBeenCalled();
     });
 
-    it('a person logged in to Meego through another bot is asked once, at creation, whether this bot may use it', async () => {
+    it('a person logged in to Meego through another bot is sent no consent card at creation', async () => {
       const { recordPerson, __resetPersonDirectoryForTest } = await import('../src/services/person-directory.js');
       const { ensureMeegoStore } = await import('../src/services/bytedcli-home.js');
-      const { grantSharedLoginConsent, clearSharedLoginConsents } = await import('../src/services/shared-login-consent.js');
+      const { clearSharedLoginConsents } = await import('../src/services/shared-login-consent.js');
       const CAROL = 'ou_carol_on_bot';
       recordPerson('cli_bot', CAROL, 'on_carol');
       try {
@@ -789,15 +789,8 @@ describe('unattended turns (scheduled and background)', () => {
         writeFileSync(join(ensureMeegoStore(CAROL), '.meegle', 'credentials-bytedcli.enc'), 'carol-login');
         await create();
         await create();
-        expect(card).toHaveBeenCalledTimes(1);
-        expect(card.mock.calls[0]).toEqual([CAROL, expect.stringContaining('shared_login_consent')]);
-        expect(requestMeegoLogin).not.toHaveBeenCalled();
-
-        grantSharedLoginConsent('cli_bot', CAROL);
-        __resetUnattendedNoticesForTest();
-        card.mockClear();
-        await create();
         expect(card).not.toHaveBeenCalled();
+        expect(requestMeegoLogin).not.toHaveBeenCalled();
       } finally {
         clearSharedLoginConsents('on_carol');
         __resetPersonDirectoryForTest();

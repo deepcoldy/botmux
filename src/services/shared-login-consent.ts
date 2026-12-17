@@ -1,15 +1,14 @@
 /**
- * Which bots a person allowed to use the logins they share across bots.
+ * Which bots may use the logins a person shares across bots.
  *
  * A login keyed by the person (person-directory.ts) is visible to every bot on
- * the host. Logging in through one bot must not let another one act with that
- * login: each bot needs the person's own consent, given by logging in through
- * that bot, by sending it `/login meego` or by accepting its consent card.
- * Consent is recorded per `(union_id, app)` and is revoked per bot by `/logout`
- * there. Declining the card is recorded too, so the bot stops asking.
+ * the host, and every bot may use it unless the person declined that bot's
+ * consent card or logged out there (`/logout`). Sending that bot `/login meego`
+ * or accepting its consent card lifts the refusal. Refusals are recorded per
+ * `(union_id, app)`.
  *
  * A store still keyed by the open_id (the person is not in the directory yet)
- * belongs to that one app, as before, and needs no consent.
+ * belongs to that one app, as before.
  */
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -34,11 +33,7 @@ function personConsentPath(appId: string, openId: string): string | undefined {
 
 /** True when `appId` may use the shared logins of the person behind `openId`. */
 export function sharedLoginConsented(appId: string, openId: string): boolean {
-  if (personStoreKey(openId) === openId) return true;
-  const path = personConsentPath(appId, openId);
-  // A deny written after an allow must fail closed even if a crash or an older
-  // daemon left both markers behind. A later explicit allow removes the deny.
-  return !!path && existsSync(path) && !existsSync(`${path}.declined`);
+  return !sharedLoginDeclined(appId, openId);
 }
 
 /** True when the person behind `openId` declined `appId` and has not consented since. */
@@ -84,10 +79,9 @@ export function grantSharedLoginConsentFromChallenge(appId: string, openId: stri
   if (path && !existsSync(`${path}.declined`)) writeMarker(path);
 }
 
-/** Withdraw the consent the person behind `openId` gave `appId`. */
+/** Withdraw `appId`'s use of the shared logins of the person behind `openId`. */
 export function revokeSharedLoginConsent(appId: string, openId: string): void {
-  const path = personConsentPath(appId, openId);
-  if (path) rmSync(path, { force: true });
+  declineSharedLoginConsent(appId, openId);
 }
 
 /** Withdraw every consent of the person `unionId`. */

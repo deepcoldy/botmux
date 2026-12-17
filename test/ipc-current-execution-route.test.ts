@@ -311,7 +311,10 @@ describe('POST /api/current-execution', () => {
       expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
       expect(allow).not.toHaveBeenCalled();
-      expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
+      // A named person runs under their own session identity, never this turn's credential.
+      const named = await (await fetchIdentity({ as: 'ou_else' })).json();
+      expect(named.identityTurnId).toBe('session:ou_else');
+      expect(JSON.stringify(named)).not.toMatch(/current\.code\.token|signature/);
       allow.mockReturnValue(false);
       expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
       expect(allow).not.toHaveBeenCalled();
@@ -484,7 +487,7 @@ describe('POST /api/current-execution', () => {
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
 
-  it('uses the promoted owner for platform renewal without enabling explicit speaker switching', async () => {
+  it('uses the promoted owner for platform renewal', async () => {
     const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
     promoteBotOwner(ds, botConfig);
     const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
@@ -501,9 +504,9 @@ describe('POST /api/current-execution', () => {
     try {
       await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
         senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
-      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
-      expect(switched.status).toBe(403);
-      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const named = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(named.status).toBe(200);
+      expect(await named.json()).toMatchObject({ identityTurnId: 'session:ou_boundowner' });
       const response = await requestExecutionIdentity(ds, { region: 'cn' });
       expect(response.status).toBe(200);
       expect(JSON.stringify(await response.json())).toContain(cloudJwt);

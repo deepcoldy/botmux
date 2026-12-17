@@ -1,0 +1,313 @@
+/**
+ * Tool calls that were refused in recorded sessions, replayed against the
+ * daemon routes. Each case names the session pattern it reproduces: a call
+ * the daemon cannot tie to a live human turn runs as the session principal
+ * (the latest person a turn of this session ran as, else the bot owner).
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import * as registry from '../src/bot-registry.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
+import * as identities from '../src/im/lark/identity-cache.js';
+import * as tokens from '../src/utils/user-token.js';
+import { config } from '../src/config.js';
+import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
+import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
+import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
+import * as credentialRequestClient from '../src/platform/credential-request-client.js';
+import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
+import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
+import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
+
+const APP = 'cli_replay';
+const SID = 's-replay';
+const ALICE = 'ou_alice';
+const BOB = 'ou_bobby';
+const OWNER = 'ou_owner';
+const SOURCE_BOT = 'ou_sourcebot';
+
+const cloudJwt = (who: string, kind = 'cloud') =>
+  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600, who, kind })).toString('base64url')}.fixture`;
+
+let ipc: IpcServerHandle | undefined;
+let dataDir: string;
+let previousDataDir: string;
+let ds: any;
+let botConfig: any;
+let grants: CredentialGrantRequest[];
+let platformGrants: (req: CredentialGrantRequest) => CredentialGrantResult;
+
+function liveSession(): any {
+  const procStart = readAttestedProcessStartIdentity(process.pid);
+  return {
+    session: { sessionId: SID, status: 'active', backendType: 'pty', chatId: 'oc_replay', larkAppId: APP },
+    larkAppId: APP, chatId: 'oc_replay', workerGeneration: 7,
+    worker: { pid: process.pid, killed: false },
+    reportedIdentityModel: { model: 'proven', sandboxEngaged: false, loopbackShared: true,
+      workerPid: process.pid, workerGeneration: 7, reportedAt: 1 },
+    localProcessAttestation: { backendType: 'pty', workerGeneration: 7, cliPid: process.pid, cliProcStart: procStart },
+    managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'om_turn', dispatchAttempt: 1, callerOpenId: ALICE,
+      preexistingProcessIdentities: [`${process.pid}:${procStart}`] },
+  };
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  previousDataDir = config.session.dataDir;
+  config.session.dataDir = dataDir;
+  ds = liveSession();
+  botConfig = {
+    larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'pty',
+    triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli', 'lark-cli'], credentialSource: 'platform' }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? ds : undefined);
+  vi.spyOn(workerPool, 'identityModelRefusalReason').mockReturnValue(undefined);
+  vi.spyOn(registry, 'getBot').mockImplementation(() => ({ config: botConfig }) as any);
+  vi.spyOn(registry, 'getOwnerOpenId').mockReturnValue(undefined);
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({ ok: true, peer: { pid: process.pid, procStart: '1' } });
+  grants = [];
+  platformGrants = req => ({ ok: true, value: {
+    tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
+    variables: req.tool === 'lark-cli'
+      ? { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: `uat-${req.unionId}` }
+      : { BYTEDCLI_USER_CLOUD_JWT: cloudJwt(req.unionId), BYTEDCLI_USER_CODE_JWT: cloudJwt(req.unionId, 'code') },
+    person: { name: req.unionId, email: `${req.unionId.slice(3)}@example.com` },
+  } });
+  __setPlatformCredentialDepsForTest({
+    readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+    resolveUnionId: async (_app, openId) => openId.replace(/^ou_/, 'on_'),
+    requestGrant: async req => { grants.push(req); return platformGrants(req); },
+  });
+  __resetPlatformAuthorizationRequestForTest();
+  setIpcAuthSecret('replay-key');
+  ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+});
+
+afterEach(async () => {
+  await ipc?.close(); ipc = undefined;
+  setIpcAuthSecret(null);
+  __setPlatformCredentialDepsForTest(null);
+  __resetPlatformAuthorizationRequestForTest();
+  config.session.dataDir = previousDataDir;
+  vi.restoreAllMocks();
+  rmSync(dataDir, { recursive: true, force: true });
+});
+
+/** The caller is a process the daemon cannot place inside the live turn. */
+function callerOutsideLiveTurn(): void {
+  vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue(null as any);
+}
+
+async function bytedcliIdentity(fields: Record<string, unknown> = {}, tool = 'bytedcli') {
+  const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: SID, tool, ...fields }),
+  });
+  return { status: response.status, body: await response.json() as any };
+}
+
+describe('bytedcli / codebase / git credentials outside the live turn', () => {
+  it.each([
+    // bgnotify-01..06, 12: a queued notification turn took over; the background job's next call has no live turn.
+    ['a background-notification turn took over (bgnotify)', () => {
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'bgnotify-turn', callerOpenId: undefined };
+      callerOutsideLiveTurn();
+    }],
+    // lineage-01/02/07: a nohup or re-parented script is no descendant of the turn.
+    ['a detached script is outside the turn lineage (lineage)', callerOutsideLiveTurn],
+    // lineage-09: under load the peer process could not be resolved at all.
+    ['the peer process could not be resolved (lineage-09)', () => {
+      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    }],
+    // bgnotify-09, platformturn-05: the turn ended while a background loop kept polling.
+    ['the turn already ended (bgnotify-09)', () => { ds.managedTurnOrigin = undefined; }],
+  ])('runs as the session principal when %s', async (_label, arrange) => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    arrange();
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ status: 'verified', identityTurnId: `session:${ALICE}` });
+    expect(response.body.env).toContain(cloudJwt('on_alice'));
+    const bytedcliGrants = () => grants.filter(grant => grant.tool === 'bytedcli');
+    expect(bytedcliGrants().map(grant => grant.unionId)).toEqual(['on_alice']);
+    expect(bytedcliGrants()[0]).not.toHaveProperty('hostedTurn');
+    // A second call reuses the published identity.
+    expect((await bytedcliIdentity()).status).toBe(200);
+    expect(bytedcliGrants()).toHaveLength(1);
+  });
+
+  it.each([
+    // lineage-05: git and git-lfs in a background sparse-checkout ask for the Codebase token.
+    ['codebase', 'CODEBASE_CLI_USER_JWT'],
+    // bgnotify-06, lineage-01: bitscli in a background script.
+    ['bitscli', 'AIME_USER_CLOUD_JWT'],
+  ])('serves %s outside the live turn as the session principal (lineage-05, platformturn-12)', async (tool, variable) => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    ds.managedTurnOrigin = undefined;
+    const response = await bytedcliIdentity({}, tool);
+    expect(response.status).toBe(200);
+    expect(response.body.env).toContain(variable);
+    expect(response.body.env).toContain(cloudJwt('on_alice', tool === 'codebase' ? 'code' : 'cloud'));
+  });
+
+  it('runs a webhook or schedule session nobody spoke in as the bot owner (lineage-09, identity-05)', async () => {
+    vi.mocked(registry.getOwnerOpenId).mockReturnValue(OWNER);
+    ds.managedTurnOrigin = undefined;
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(200);
+    expect(response.body.env).toContain(cloudJwt('on_owner'));
+  });
+
+  it('runs a live turn whose identity was never published as the session principal (identity-05)', async () => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
+      ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
+      dispatchAttempt: ds.managedTurnOrigin.dispatchAttempt, capability: ds.managedTurnOrigin.capability,
+      workerPid: process.pid, workerProcStart: '1', processIdentities: [],
+    }) as any);
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(200);
+    expect(response.body.env).toContain(cloudJwt('on_alice'));
+  });
+
+  it('runs as a named person who did not speak in this turn (identity-10, BOTMUX_AS)', async () => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    callerOutsideLiveTurn();
+    const response = await bytedcliIdentity({ as: BOB });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ identityTurnId: `session:${BOB}` });
+    expect(response.body.env).toContain(cloudJwt('on_bobby'));
+  });
+
+  it('asks the platform once to authorize a principal who has not authorized yet, then succeeds once they have (identity-06, lineage-04)', async () => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    callerOutsideLiveTurn();
+    let authorized = false;
+    platformGrants = req => authorized
+      ? { ok: true, value: { tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
+        variables: { BYTEDCLI_USER_CLOUD_JWT: cloudJwt(req.unionId) } } }
+      : { ok: false, reason: 'not_authorized', error: 'not authorized', authorizeUrl: 'https://platform.example.test/credentials' };
+    const ask = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization').mockResolvedValue({
+      ok: true, status: 'sent', deduped: false, delivery: 'dm',
+    } as any);
+    const refused = await bytedcliIdentity();
+    expect(refused.status).toBe(200);
+    expect(refused.body.env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    await bytedcliIdentity();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0]![0]).not.toHaveProperty('hostedTurn');
+    authorized = true;
+    const granted = await bytedcliIdentity();
+    expect(granted.status).toBe(200);
+    expect(granted.body.env).toContain(cloudJwt('on_alice'));
+  });
+
+  it('still refuses a session with no principal and no bot owner', async () => {
+    ds.managedTurnOrigin = undefined;
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(403);
+    expect(response.body).toMatchObject({ status: 'blocked' });
+    expect(grants).toHaveLength(0);
+  });
+});
+
+describe('git author (botmux actor current)', () => {
+  async function actor() {
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-actor`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: SID }),
+    });
+    return { status: response.status, body: await response.json() as any };
+  }
+
+  it.skipIf(process.platform !== 'linux')('uses the email the platform issued for, without a contact lookup (identity-01, identity-11)', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
+    const contact = vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(null);
+    await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: SID,
+      senderOpenId: ALICE, turnId: 'om_turn', storageModel: 'proven' });
+    const response = await actor();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ status: 'verified', actor: { email: 'alice@example.com' } });
+    expect(contact).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform !== 'linux')('commits as the delegated person when the turn was relayed by another bot (identity-02, identity-03)', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
+    const contact = vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(null);
+    vi.spyOn(identities, 'getIdentity').mockImplementation((_app, openId) =>
+      openId === SOURCE_BOT ? { openId, type: 'bot', source: 'sender' } as any : undefined);
+    await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: SID,
+      senderOpenId: ALICE, turnId: 'om_turn', storageModel: 'proven' });
+    ds.managedTurnOrigin.callerOpenId = SOURCE_BOT;
+    ds.session.identityPrincipalOpenId = ALICE;
+    const response = await actor();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ actor: { email: 'alice@example.com' }, turnId: `session:${ALICE}` });
+    expect(contact).not.toHaveBeenCalledWith(APP, SOURCE_BOT);
+  });
+
+  it('commits from a background job as the session principal (bgnotify-03, bgnotify-06)', async () => {
+    ds.managedTurnOrigin = undefined;
+    ds.session.identityPrincipalOpenId = ALICE;
+    const response = await actor();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ actor: { email: 'alice@example.com' }, chatId: 'oc_replay' });
+  });
+});
+
+describe('lark-cli --as user outside the live turn', () => {
+  let binding: LarkToolBinding;
+  beforeEach(() => {
+    binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId: SID, appId: APP });
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null as any);
+    vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+  });
+
+  async function larkUser(fields: Record<string, unknown> = {}) {
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${SID}/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'user', ...fields }),
+    });
+    return { status: response.status, body: await response.json() as any };
+  }
+
+  it.each([
+    // bgnotify-01/05, lineage-02/04: the call came after a notification turn took over or from a nohup lane.
+    ['no live turn is left (bgnotify-01, lineage-02)', () => { ds.managedTurnOrigin = undefined; }],
+    // bgnotify-11, platformturn-03/07, identity-04: a scheduled or retry turn with nobody behind it.
+    ['the live turn has no sender (bgnotify-11, identity-04)', () => {
+      ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'schedule:abcdef12:12345678-1234-1234-1234-123456789abc', callerOpenId: undefined };
+      vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockImplementation(() => ({
+        ds, turnId: ds.managedTurnOrigin.turnId, generation: ds.workerGeneration,
+        dispatchAttempt: ds.managedTurnOrigin.dispatchAttempt, capability: ds.managedTurnOrigin.capability,
+        workerPid: process.pid, workerProcStart: '1', processIdentities: [],
+      }) as any);
+    }],
+  ])('uses the session principal when %s', async (_label, arrange) => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    arrange();
+    const response = await larkUser();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ ok: true, mode: 'user', appId: 'cli_platform', credential: 'uat-on_alice' });
+  });
+
+  it('uses the bot owner when no person ever ran a turn here (identity-04, platformturn-03)', async () => {
+    vi.mocked(registry.getOwnerOpenId).mockReturnValue(OWNER);
+    ds.managedTurnOrigin = undefined;
+    const response = await larkUser();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_owner' });
+  });
+
+  it('uses a person named with BOTMUX_AS (identity-10)', async () => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    ds.managedTurnOrigin = undefined;
+    const response = await larkUser({ as: BOB });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_bobby' });
+  });
+});

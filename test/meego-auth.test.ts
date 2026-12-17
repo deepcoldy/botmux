@@ -301,7 +301,7 @@ describe('revocation', () => {
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(true);
   });
 
-  it('an in-flight completion after logout all leaves no consent behind', async () => {
+  it('an in-flight completion after logout all leaves no login behind', async () => {
     const m = await load();
     m.recordPerson(APP_A, ALICE, PERSON);
     m.recordPerson(APP_B, ALICE_B, PERSON);
@@ -319,8 +319,8 @@ describe('revocation', () => {
       });
     });
     expect(result.state).toBe('unavailable');
-    expect(m.sharedLoginConsented(APP_A, ALICE)).toBe(false);
-    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m.hasMeegoLogin(ALICE)).toBe(false);
+    expect(m.hasMeegoLogin(ALICE_B)).toBe(false);
   });
 
   it('the union fence blocks grants in the logout-all window before HOME cleanup', async () => {
@@ -342,8 +342,8 @@ describe('revocation', () => {
       m.clearSharedLoginConsents(PERSON);
     });
     expect(result.state).toBe('unavailable');
-    expect(m.sharedLoginConsented(APP_A, ALICE)).toBe(false);
-    expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
+    expect(m.hasMeegoLogin(ALICE)).toBe(false);
+    expect(m.hasMeegoLogin(ALICE_B)).toBe(false);
   });
 });
 
@@ -465,8 +465,6 @@ describe('background completion poller', () => {
       expect(begins()).toBe(1);
       expect(completeCalls('dcar')).toHaveLength(1);
       expect(readFileSync(join(currentHome, '.meegle', 'credentials-bytedcli.enc'), 'utf8')).toBe('legacy-background-login');
-      // No persisted owner/requester fence existed in this old document.
-      expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
     } finally {
       unsubscribe();
     }
@@ -502,7 +500,6 @@ describe('background completion poller', () => {
       expect(completeCalls('dcar')).toHaveLength(0);
       expect(begins()).toBe(1);
       expect(existsSync(join(home, '.meegle', 'credentials-bytedcli.enc'))).toBe(false);
-      expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
     } finally {
       unsubscribe();
     }

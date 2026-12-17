@@ -1007,7 +1007,6 @@ import {
   resumeSession,
   takeOverDurableActiveRemoteSession,
   closeCliMismatchedSessionsForBot,
-  resolveScheduledTaskExecutionPosition,
   promptHookRunsInCli,
   setSuperAgentContextBlockProvider,
 } from './core/session-manager.js';
@@ -1020,10 +1019,10 @@ import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
+import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
-import { inspectHostedTurnProof } from './im/lark/hosted/turn-proof.js';
-import { acquireHostedScheduleTurn, HOSTED_SCHEDULE_FIRE_EVENT_TYPE, registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
+import { registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
 import { scheduledTaskRunAs } from './core/schedule-run-as.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
@@ -1062,7 +1061,7 @@ import {
 } from './core/scheduled-send.js';
 import { advanceDeferredScheduleReplay } from './core/deferred-schedule-replay.js';
 import { markScheduleRunLogDelivered } from './services/schedule-run-log-store.js';
-import { backfillOwnerUnionId, claimCardLocation, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
+import { backfillOwnerUnionId, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
 import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
 import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
@@ -5456,48 +5455,6 @@ function bindHostedTurnSource(ds: DaemonSession, turnId: string, sourceRef?: str
   }
 }
 
-/** A hosted Bot's scheduled run has no inbound event to carry the platform
- *  TurnAuth. Each fire asks the platform for one from the task's registration
- *  and binds it as the turn's source. `undefined`: the Bot is not hosted, or
- *  its platform predates scheduled-task registration. */
-async function acquireScheduledHostedTurn(
-  ds: DaemonSession,
-  taskId: string,
-  turnId: string,
-  unionId: string,
-): Promise<'bound' | 'unregistered' | 'failed' | undefined> {
-  const transport = getBot(ds.larkAppId).config.larkTransport;
-  if (transport?.mode !== 'hosted') return undefined;
-  if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId)) return 'bound';
-  const result = await acquireHostedScheduleTurn(
-    { appId: ds.larkAppId, scheduleId: taskId, fireId: turnId, unionId },
-    { platformUrl: transport.platformUrl },
-  );
-  if (!result.ok) {
-    if (result.reason === 'not_deployed') return undefined;
-    if (result.reason === 'unregistered') return 'unregistered';
-    logger.warn(`[schedule-hosted] task=${taskId} turn source unavailable: ${result.reason === 'failed' ? result.detail : result.reason}`);
-    return 'failed';
-  }
-  try {
-    const sourceRef = hostedTurnProvenance.capture({
-      appId: ds.larkAppId,
-      eventId: turnId,
-      eventType: HOSTED_SCHEDULE_FIRE_EVENT_TYPE,
-      generation: inspectHostedTurnProof(result.turnProof).claims.hostedGeneration,
-      turnProof: result.turnProof,
-      turnGrantId: result.turnGrantId,
-      grantExpiresAtMs: result.expiresAt,
-    });
-    bindHostedTurnSource(ds, turnId, sourceRef);
-    if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId) === sourceRef) return 'bound';
-    logger.warn(`[schedule-hosted] task=${taskId} turn source could not be bound`);
-  } catch (error) {
-    logger.warn(`[schedule-hosted] task=${taskId} turn source rejected: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return 'failed';
-}
-
 /** Registers `task` on the platform to run as `unionId`, who must be the person
  *  of the live interaction `sourceRef`. `not_required` means a direct Bot or a
  *  platform that predates scheduled-task registration. */
@@ -5961,7 +5918,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
   // open_id is app-scoped. Ownerless/legacy tasks and people whose access was
-  // removed receive a denial, even if this session once held valid tokens.
+  // removed run as the session principal.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -5984,16 +5941,14 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const senderOpenId = identity.ok ? identity.openId : undefined;
+  const senderOpenId = identity.ok ? identity.openId : sessionPrincipalOpenId(ds.session, ds.larkAppId);
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
-    const hosted = await acquireScheduledHostedTurn(ds, taskId, turnId, identity.unionId);
-    if (hosted === 'unregistered' && !isTalkerScheduledTask(task)) {
-      noteScheduledIdentityGap(ds, task, turnId, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId });
-    } else if (hosted !== 'failed') noteScheduledIdentityRestored(ds, task, turnId, identity);
-  } else noteScheduledIdentityGap(ds, task, turnId, identity);
+    noteSessionPrincipal(ds, identity.openId);
+    noteScheduledIdentityRestored(ds, task, turnId, identity);
+  }
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
@@ -6017,27 +5972,6 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   }
   assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
     { turnId, allowCompleted: true });
-}
-
-/** Ask the task's chat for a claimant (core/schedule-identity-claim). Off the
- *  turn's critical path: the run proceeds without an identity either way, and
- *  a Lark failure here must not fail it. */
-function noteScheduledIdentityGap(
-  ds: DaemonSession,
-  task: import('./types.js').ScheduledTask,
-  turnId: string,
-  gap: Extract<ScheduledRunIdentity, { ok: false }>,
-): void {
-  const location = claimCardLocation({
-    position: resolveScheduledTaskExecutionPosition(task),
-    task,
-    fireChatId: ds.chatId,
-  });
-  void scheduleIdentityClaims.noteIdentityGap({
-    appId: ds.larkAppId, task, turnId, fireChatId: ds.chatId, location, gap,
-  }).catch(error => logger.warn(
-    `[schedule-claim] could not post claim card for ${task.id}: ${error instanceof Error ? error.message : String(error)}`,
-  ));
 }
 
 /** The task has a usable identity on this turn: settle a claim card that is
@@ -6073,8 +6007,6 @@ const scheduleIdentityClaims = createScheduleIdentityClaims({
   registerHostedSchedule: (appId, task, unionId, sourceRef) => registerHostedScheduleFor(appId, task, unionId, sourceRef, 1_500),
   canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),
   resolveOperator: (data, appId) => resolveCardOperatorUnionId(data, appId),
-  sendCard: (appId, chatId, card) => sendMessage(appId, chatId, card, 'interactive'),
-  replyCard: (appId, rootMessageId, card) => replyMessage(appId, rootMessageId, card, 'interactive', true),
   updateCard: (appId, messageId, card) => updateMessage(appId, messageId, card),
   isCardGone: error => error instanceof MessageUpdateExpiredError
     || error instanceof MessageWithdrawnError
@@ -6400,12 +6332,13 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
+  noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId);
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId,
+    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId)),
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,

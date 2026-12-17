@@ -84,9 +84,9 @@ describe('shared-login consent card', () => {
 
   it('someone else clicking it is refused', async () => {
     const sent = sharedLoginConsentCard({ openId: PERSON_ON_APP, provider: 'Meego', locale: 'zh' });
-    const result = await handleCardAction(click(sent, 'allow', 'ou_someone_else'), deps, APP);
+    const result = await handleCardAction(click(sent, 'deny', 'ou_someone_else'), deps, APP);
     expect(result?.toast?.type).toBe('error');
-    expect(sharedLoginConsented(APP, PERSON_ON_APP)).toBe(false);
+    expect(sharedLoginDeclined(APP, PERSON_ON_APP)).toBe(false);
   });
 
   it('an expired card is refused', async () => {
@@ -94,8 +94,8 @@ describe('shared-login consent card', () => {
       openId: PERSON_ON_APP, provider: 'Meego', locale: 'zh',
       now: Date.now() - SHARED_LOGIN_CONSENT_CARD_TTL_MS - 1,
     });
-    const result = await handleCardAction(click(sent, 'allow', PERSON_ON_APP), deps, APP);
+    const result = await handleCardAction(click(sent, 'deny', PERSON_ON_APP), deps, APP);
     expect(result?.toast?.type).toBe('error');
-    expect(sharedLoginConsented(APP, PERSON_ON_APP)).toBe(false);
+    expect(sharedLoginDeclined(APP, PERSON_ON_APP)).toBe(false);
   });
 });

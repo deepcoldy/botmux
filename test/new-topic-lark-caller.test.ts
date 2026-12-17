@@ -67,7 +67,10 @@ const gatewayCaller = compile(extract(gateway, 'currentGatewayCallerOpenId'), 'c
 });
 const gateStart = ipc.indexOf('  const sender = delegated?.targetOpenId ?? originSender;');
 const gateSource = ipc.slice(gateStart, ipc.indexOf('  const cached =', gateStart));
-const larkSenderGate = new Function('delegated', 'originSender', 'jsonRes', 'res', 'ephemeralWorkflow', gateSource + '; return {status:200,sender};');
+const AsyncFunction = (async () => {}).constructor as FunctionConstructor;
+// No session principal in these fixtures: a callerless turn keeps the refusal.
+const larkSenderGate = new AsyncFunction('delegated', 'originSender', 'jsonRes', 'res', 'ephemeralWorkflow', 'sessionPrincipalLarkUser',
+  gateSource + '; return {status:200,sender};');
 const callerSource = extract(daemon, 'startAutoWorktreePending');
 
 const helperSource = extract(card, 'runAutoWorktreeCommit');
@@ -78,7 +81,7 @@ const openingPostMention = () => undefined;
 
 async function runCase(name: string, options: Record<string, any> = {}) {
   const events: string[] = [], errors: string[] = [];
-  let completion: Promise<void> | undefined, prepared = false;
+  let completion: Promise<void> | undefined, decisionCheck: Promise<void> | undefined, prepared = false;
   let releasePreparation!: () => void, enteredPreparation!: () => void;
   const gate = new Promise<void>(resolve => { releasePreparation = resolve; });
   const entered = new Promise<void>(resolve => { enteredPreparation = resolve; });
@@ -214,15 +217,13 @@ async function runCase(name: string, options: Record<string, any> = {}) {
         send: (value: any) => {msg=value;}});
       const callerOpenId=originCaller(msg,ds,gatewayCaller);
       ds.managedTurnOrigin = {turnId, trustedCaller:msg.trustedCaller,callerOpenId};
-      const decision=larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{},false);
-      const probe={prepared, trustedCallerAtFork:trustedCaller??null,
-        publishedTrustedCaller:msg.trustedCaller, callerAfterPublication:callerOpenId??null,
-        replyTargetSender:ds.session.replyTargets[turnId].senderOpenId,
-        gatewayCallerAfterPublication:gatewayCaller(ds,turnId)??null,larkUserDecision:decision};
-      assert.equal(probe.prepared,true,'existing hotfix already prepares CLI material');
-      assert.equal(decision.status,options.anonymous?403:200);
-      if(options.anonymous) assert.equal(decision.error,'No current requesting user; --as user requires their authorization');
-      else assert.equal(decision.sender,senderId);
+      assert.equal(prepared,true,'existing hotfix already prepares CLI material');
+      decisionCheck=(async()=>{
+        const decision=await larkSenderGate(undefined,callerOpenId,(_res: any,status: number,body: any)=>({status,...body}),{},false,async()=>null);
+        assert.equal(decision.status,options.anonymous?403:200);
+        if(options.anonymous) assert.equal(decision.error,'No current requesting user; --as user requires their authorization');
+        else assert.equal(decision.sender,senderId);
+      })();
     },
   };
   deps.commitRepoSelection = compile(commitSource, 'commitRepoSelection', deps);
@@ -245,6 +246,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     releasePreparation();
   }
   await completion;
+  await decisionCheck;
   const shouldPrepare = !options.empty && !options.worktreeError && !options.takeover && !options.missingSubdir && !options.negative;
   const shouldFork = !options.prepareError && !options.worktreeError && !options.takeover && !options.missingSubdir;
   assert.equal(events.filter(event => event === 'prepare:start').length, shouldPrepare ? 1 : 0, name + ': preparation count');
