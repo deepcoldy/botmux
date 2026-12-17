@@ -27,6 +27,7 @@ import { getIdentity, resolveSender } from '../im/lark/identity-cache.js';
 import { sendMessage } from '../im/lark/client.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { beginReplyTargetTurn } from '../core/reply-target.js';
+import { isSilentMessageListenerSession } from '../core/message-listener-silence.js';
 import { isSerialGroupInput } from '../core/trusted-session-controller.js';
 import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } from '../core/types.js';
 import { sessionPromptInjection } from '../core/prompt-injection.js';
@@ -391,13 +392,15 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       };
       // The verified clicker starts a human turn. Live workers read the
       // admission flag from options, while a fork reads it from the payload.
-      const steerable = isCodexAppCliId(cliId) && !isSerialGroupInput(ds, trustedCaller)
+      // An opening has no active turn to cut into. Each follow-up still checks
+      // the group's serial setting at its own admission.
+      const steerable = isCodexAppCliId(cliId) && (opening || !isSerialGroupInput(ds, trustedCaller))
         && !ds.session.workflowNode && computeCodexAppSteerable({
           humanSender: true, adopted: !!(ds.adoptedFrom || ds.session.adoptedFrom),
           isForeignBot: false, isBotSenderType: false, explicitBotSteer: false,
           substituteTrigger: false, controlRewrite: false, crossChatFollowUp: false,
-          messageListener: !!ds.session.messageListenerRun, vcMeetingReceiver: !!ds.session.vcMeetingReceiver,
-          vcMeetingImTurnOrigin: false,
+          messageListener: !!ds.session.messageListenerRun || isSilentMessageListenerSession(ds.session),
+          vcMeetingReceiver: !!ds.session.vcMeetingReceiver, vcMeetingImTurnOrigin: false,
         });
       if (steerable) input.codexAppSteerable = true;
       sent = live
