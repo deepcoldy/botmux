@@ -93,6 +93,7 @@ function admissionHarness(extra: Record<string, unknown> = {}) {
     retryTraexAutoModelAdmission: vi.fn(), traexCapacityQueueVisible,
     traexModelProgressVisible, traexQueuedTypeAheadVisible,
     captureBackendScreen: (be: any) => be.captureViewport?.() ?? '',
+    isPromptReady: true, log: vi.fn(),
     ...extra,
   };
   const admit = loadWorkerFunction<(item: any) => Promise<boolean>>('admitTraexAutoModelPendingInput', scope);
@@ -711,6 +712,104 @@ describe('Auto live follow-up input policy', () => {
       scope.pendingMessages.length = 0;
       await vi.advanceTimersByTimeAsync(201);
       expect(scope.flushPending).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('backs off repeated retries exponentially up to a stable cap', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(0);
+    const head = { content: 'held' };
+    const scope: Record<string, any> = {
+      traexAutoModelAdmissionRetry: undefined, traexAutoModelRuntimeEligible: () => true,
+      backend: {}, pendingMessages: [head], flushPending: vi.fn(),
+    };
+    try {
+      const retry = loadWorkerFunction<() => void>('retryTraexAutoModelAdmission', scope);
+      const firedAt: number[] = [];
+      scope.flushPending = vi.fn(() => { firedAt.push(Date.now()); retry(); });
+      retry();
+      for (let index = 0; index < 7; index++) await vi.advanceTimersToNextTimerAsync();
+      const intervals = firedAt.slice(1).map((at, index) => at - firedAt[index]!);
+      expect(intervals).toHaveLength(6);
+      expect(intervals[1]).toBe(intervals[0]! * 2);
+      for (let index = 1; index < intervals.length; index++) {
+        expect(intervals[index]!).toBeGreaterThanOrEqual(intervals[index - 1]!);
+      }
+      expect(new Set(intervals).size).toBeGreaterThan(3);
+      expect(intervals.at(-1)).toBe(intervals.at(-2));
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('cancels a pending retry and resets its backoff when admission succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(0);
+    const h = admissionHarness({ backend: { captureViewportAsync: async () => '' } });
+    h.scope.flushPending = vi.fn();
+    h.scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', h.scope);
+    try {
+      expect(await h.admit()).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.scope.flushPending).toHaveBeenCalledOnce();
+      expect(await h.admit()).toBe(false); // the same head now owns a longer delay
+      h.scope.backend.captureViewportAsync = async () => '❯ Ask anything';
+      expect(await h.admit()).toBe(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(h.scope.flushPending).toHaveBeenCalledOnce();
+
+      h.scope.backend.captureViewportAsync = async () => '';
+      expect(await h.admit()).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.scope.flushPending).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not carry a previous queue head\'s backoff to its replacement', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(0);
+    const first = { content: 'first', turnId: 'first' };
+    const replacement = { content: 'replacement', turnId: 'replacement' };
+    const scope: Record<string, any> = {
+      traexAutoModelAdmissionRetry: undefined, traexAutoModelRuntimeEligible: () => true,
+      backend: {}, pendingMessages: [first], flushPending: vi.fn(),
+    };
+    try {
+      const retry = loadWorkerFunction<() => void>('retryTraexAutoModelAdmission', scope);
+      retry();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(scope.flushPending).toHaveBeenCalledOnce();
+      retry(); // same head: next delay is 400ms
+      scope.pendingMessages[0] = replacement;
+      retry(); // replacement: cancel that delay and return to the initial one
+      await vi.advanceTimersByTimeAsync(200);
+      expect(scope.flushPending).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('logs diagnostic hold reasons on entry, reason changes, and a bounded periodic cadence', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(0);
+    const log = vi.fn();
+    const h = admissionHarness({ backend: { captureViewportAsync: async () => '' }, log });
+    h.scope.traexAutoModelController.beginTurn('turn');
+    try {
+      expect(await h.admit()).toBe(false);
+      expect(await h.admit()).toBe(false);
+      expect(log).toHaveBeenCalledOnce();
+      expect(log.mock.calls[0]![0]).toContain('reason=empty_capture');
+      expect(log.mock.calls[0]![0]).toContain('awaitingActivity=false');
+      expect(log.mock.calls[0]![0]).toContain('poolTurnId=turn');
+      expect(log.mock.calls[0]![0]).toContain('headTurnId=next');
+      expect(log.mock.calls[0]![0]).toContain('isPromptReady=true');
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await h.admit()).toBe(false);
+      expect(log).toHaveBeenCalledTimes(2);
+      h.scope.backend.captureViewportAsync = async () => '◆ Queued for capacity (20s • esc to interrupt)';
+      expect(await h.admit()).toBe(false);
+      expect(log).toHaveBeenCalledTimes(3);
+      expect(log.mock.calls[2]![0]).toContain('reason=capacity_queue_visible');
+      expect(await h.admit()).toBe(false);
+      expect(log).toHaveBeenCalledTimes(3);
     } finally { vi.useRealTimers(); }
   });
 
