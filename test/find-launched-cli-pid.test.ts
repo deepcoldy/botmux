@@ -97,6 +97,12 @@ function loadRealLeafFns(deps: {
 
 function runWorkerWiring(late: boolean, options: {
   cliId?: string; wrapperCli?: string; claudeDataDir?: string; sandboxRequested?: boolean; credentialOnlyBwrap?: boolean;
+  /** Model a beforeAgentSpawn result that replaced the original argv. */
+  runtimePluginRewroteLaunch?: boolean;
+  /** Model a verified persistent reattach created by a runtime plugin. */
+  runtimePluginConfigured?: boolean;
+  /** A turn may already have captured the current root's process snapshot. */
+  currentTurnId?: string;
   launchedCliPid?: number | null;
   launchedCliAfterMs?: number;
   beforeTimers?: (scope: Record<string, any>) => void;
@@ -167,6 +173,8 @@ function runWorkerWiring(late: boolean, options: {
   /** Run the real BFS over the synthetic table (`children` / `childComms`)
    *  with the depth the worker passes, instead of the canned result. */
   realCodexSearch?: boolean;
+  /** Observe a discovery result before the worker applies it (race injection). */
+  afterFind?: (pid: number | null) => void;
   /** Pids whose process has exited: their birth token no longer reads back. */
   exited?: number[];
   nativeRelayAvailable?: boolean;
@@ -213,17 +221,21 @@ function runWorkerWiring(late: boolean, options: {
   };
   const findLaunchedCliPidMock = vi.fn(function (this: unknown, ...args: unknown[]) {
     if (scheduler.now() < (options.launchedCliAfterMs ?? 0)) return null;
+    let found: number | null;
     if (options.realCodexSearch) {
       const [pid, cliId, depth, probes, filter] = args as Parameters<typeof findLaunchedCliPid>;
-      return findLaunchedCliPid(pid, cliId, depth, {
+      found = findLaunchedCliPid(pid, cliId, depth, {
         childrenOf: context.getChildPids,
         commOf: context.readComm,
         cmdlineOf: (p) => options.cmdlines?.[p] ?? [],
         isZombie: (p) => options.zombies?.[p] ?? false,
         ...probes,
       }, filter);
+    } else {
+      found = options.launchedCliPid === undefined ? 200 : options.launchedCliPid;
     }
-    return options.launchedCliPid === undefined ? 200 : options.launchedCliPid;
+    options.afterFind?.(found);
+    return found;
   });
   const childSnapshot = () => {
     const cache = new Map<number, number[]>();
@@ -253,6 +265,10 @@ function runWorkerWiring(late: boolean, options: {
     },
     claudeDataDir: options.claudeDataDir, sandboxRequested: options.sandboxRequested ?? false,
     credentialOnlyBwrap: options.credentialOnlyBwrap ?? false, backend, bridgeCliPid: undefined,
+    effectiveCliId: options.cliId ?? 'codex',
+    runtimePlugin: options.runtimePluginConfigured ? '/runtime-plugin.mjs' : undefined,
+    runtimePluginRewrittenLaunch: options.runtimePluginRewroteLaunch
+      ? { cliId: options.cliId ?? 'codex', bin: '/usr/bin/bwrap', args: [] } : undefined,
     configuredWrapperLaunch: options.wrapperLaunch ?? { bin: '/opt/wrapper/launcher', args: ['claude'] },
     sandboxDirectCliIdentityAtSpawn: undefined as unknown,
     sandboxWrapperExecutableIdentityAtSpawn: undefined as unknown,
@@ -262,6 +278,7 @@ function runWorkerWiring(late: boolean, options: {
     // wiring runs in this VM without worker.ts's declaration, so supply its
     // initial value. It is only read inside the slice, never assigned.
     cliSpawnGeneration: 0,
+    currentBotmuxTurnId: options.currentTurnId,
     lastSpawnTraexAppliedProcess: undefined,
     spawnGeneration: 0,
     deferredNativeRelayOwnership: undefined,
@@ -2194,6 +2211,18 @@ describe('findLaunchedCliPid()', () => {
     })).toBeNull();
   });
 
+  it('rejects same-depth CLI candidates only when ambiguity rejection is enabled', () => {
+    const tree: Record<number, number[]> = { 100: [101, 102], 101: [], 102: [] };
+    const probes = {
+      childrenOf: (pid: number) => tree[pid] ?? [],
+      commOf: (pid: number) => ({ 100: 'bwrap', 101: 'agy', 102: 'agy' })[pid],
+    };
+    expect(findLaunchedCliPid(100, 'antigravity', 6, probes)).toBe(101);
+    expect(findLaunchedCliPid(100, 'antigravity', 6, {
+      ...probes, rejectAmbiguousMatches: true,
+    })).toBeNull();
+  });
+
   it('terminates on cycles in the reported tree (seen guard)', () => {
     const cyc: Record<number, number[]> = { 1: [2], 2: [1] }; // 2 points back to 1
     const c: Record<number, string> = { 1: 'node', 2: 'sh' };
@@ -2532,5 +2561,139 @@ describe('Antigravity agy-real leaf recognition', () => {
     });
     expect(lastPublishedPid(result)).toBe(200);
     expect(publicationPids(result)).not.toContain(250);
+  });
+});
+
+describe('runtime-plugin wrapped CLI leaf attestation', () => {
+  it.each([
+    { cliId: 'antigravity', leafComm: 'agy' },
+    { cliId: 'claude-code', leafComm: 'claude' },
+  ])('publishes only the discovered $cliId leaf with its birth token', ({ cliId, leafComm }) => {
+    const result = runWorkerWiring(false, {
+      cliId, wrapperCli: '', runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152], 152: [153] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: leafComm, 153: 'lark-cli' },
+    });
+    expect(result.findLaunchedCliPid).toHaveBeenCalledWith(expect.any(Number), cliId, CODEX_LEAF_SEARCH_DEPTH,
+      expect.objectContaining({ rejectAmbiguousMatches: true }));
+    expect(lastPublishedPid(result)).toBe(152);
+    expect(result.backend.cliPid).not.toBe(152);
+    const leafPublication = result.publishLocalProcessAttestation.mock.calls.find((call: unknown[]) => call[0] === 152);
+    expect(leafPublication?.[2]).toEqual({ expectedCliProcStart: 'birth-152' });
+    expect(publicationPids(result)).not.toContain(153);
+  });
+
+  it('does not enable descendant discovery for a pass-through plugin launch', () => {
+    const result = runWorkerWiring(false, {
+      cliId: 'antigravity', wrapperCli: '', runtimePluginConfigured: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'agy' },
+      realCodexSearch: true,
+    });
+    expect(result.findLaunchedCliPid).not.toHaveBeenCalled();
+    expect(publicationPids(result)).not.toContain(152);
+  });
+
+  it('uses only the birth-fenced resolver when wrapperCli is also configured', () => {
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: 'launcher', claudeDataDir: '/claude',
+      runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude' },
+    });
+    expect(result.findLaunchedCliPid).toHaveBeenCalled();
+    for (const call of result.findLaunchedCliPid.mock.calls) {
+      expect(call[3]).toEqual(expect.objectContaining({ rejectAmbiguousMatches: true }));
+    }
+    // Discovery still follows the leaf for PID-keyed transcripts, but the
+    // generic resolver did not publish a second, unfenced attestation.
+    expect(result.backend.cliPid).toBe(152);
+    expect(result.bridgeCliPid).toBe(152);
+    expect(result.publishLocalProcessAttestation.mock.calls.filter((call: unknown[]) => call[0] === 152)).toHaveLength(1);
+  });
+
+  it('does not swap roots on a verified persistent reattach without durable leaf identity', () => {
+    const result = runWorkerWiring(false, {
+      cliId: 'antigravity', wrapperCli: '', runtimePluginConfigured: true,
+      runtimePluginRewroteLaunch: true, reattached: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'agy' },
+      realCodexSearch: true,
+    });
+    expect(result.findLaunchedCliPid).not.toHaveBeenCalled();
+    expect(publicationPids(result)).not.toContain(152);
+  });
+
+  it('fails closed while two same-depth CLI candidates are ambiguous', () => {
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: '', runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152, 153] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude', 153: 'claude' },
+    });
+    expect(result.findLaunchedCliPid).toHaveBeenCalled();
+    expect(publicationPids(result)).not.toContain(152);
+    expect(publicationPids(result)).not.toContain(153);
+    expect(lastPublishedPid(result)).not.toBe(152);
+    expect(lastPublishedPid(result)).not.toBe(153);
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS);
+  });
+
+  it('does not replace a root after a failed capability report if the daemon may have accepted it', () => {
+    const exited: number[] = [];
+    const children: Record<number, number[]> = { 150: [151], 151: [152] };
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: '', runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      currentTurnId: 'om_turn', exited, children,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude', 153: 'claude' },
+      beforeTimers: scope => {
+        const publish = scope.publishLocalProcessAttestation;
+        const original = publish.getMockImplementation()!;
+        let replaced = false;
+        publish.mockImplementation((pid: number, ...rest: unknown[]) => {
+          let published = original(pid, ...rest);
+          if (pid === 152 && !replaced) {
+            replaced = true;
+            // The IPC root was already sent; only the later capability publish
+            // failed. That must not make a later sibling root eligible.
+            published = false;
+            exited.push(152);
+            children[151] = [153];
+          }
+          return published;
+        });
+      },
+    });
+    expect(publicationPids(result)).toContain(152);
+    expect(publicationPids(result)).not.toContain(153);
+  });
+
+  it('rejects a PID reused between BFS discovery and publication until a fresh scan', () => {
+    const processStarts: Record<number, string | undefined> = {
+      100: 'birth-100', 150: 'birth-150', 151: 'birth-151', 152: 'birth-152',
+    };
+    let reused = false;
+    const result = runWorkerWiring(false, {
+      cliId: 'claude-code', wrapperCli: '', runtimePluginRewroteLaunch: true, realCodexSearch: true,
+      scopeLaunched: false, comm: 'sh', relayChildren: [150],
+      children: { 150: [151], 151: [152] },
+      childComms: { 150: 'bwrap', 151: 'bwrap', 152: 'claude' }, processStarts,
+      afterFind: pid => {
+        if (pid === 152 && !reused) {
+          reused = true;
+          processStarts[152] = 'reused-birth-152';
+        }
+      },
+    });
+    expect(reused).toBe(true);
+    expect(result.findLaunchedCliPid.mock.calls.length).toBeGreaterThan(1);
+    const publication = result.publishLocalProcessAttestation.mock.calls
+      .find((call: unknown[]) => call[0] === 152 && (call[2] as any)?.expectedCliProcStart === 'reused-birth-152');
+    expect(publication).toBeDefined();
   });
 });

@@ -51977,6 +51977,10 @@ async function spawnCliBody(
   // Keep the configured/resolved entry for execution, as for the other CLIs.
   let spawnBin = cliAdapter.resolvedBin;
   let spawnArgs = args;
+  // Set only when the runtime plugin actually replaces the pre-hook argv. The
+  // original CLI id drives host-side descendant discovery; no PID or executable
+  // claim from the plugin is trusted.
+  let runtimePluginRewrittenLaunch: { cliId: CliId; bin: string; args: string[] } | undefined;
   let configuredWrapperLaunch: { bin: string; args: string[] } | undefined;
   let sandboxDirectCliIdentityAtSpawn: { generation: number; identity: ExecutableIdentity | undefined } | undefined;
   let sandboxWrapperExecutableIdentityAtSpawn: { generation: number; identity: ExecutableIdentity | undefined } | undefined;
@@ -54235,11 +54239,12 @@ async function spawnCliBody(
       // authenticated host identity/routing keys afterwards so the plugin
       // cannot forge or drop them.
       const hookEnv = composeRuntimeHookEnv(childEnv, perBotInjectEnv);
+      const runtimeHookLaunch = { bin: spawnBin, args: [...spawnArgs] };
       try {
         runtime = await resolveAgentRuntime(runtimePlugin, {
           cliId: effectiveCliId,
-          bin: spawnBin,
-          args: [...spawnArgs],
+          bin: runtimeHookLaunch.bin,
+          args: [...runtimeHookLaunch.args],
           cwd: spawnCwd,
           env: hookEnv,
           adoptMode: cfg.adoptMode === true,
@@ -54261,6 +54266,16 @@ async function spawnCliBody(
       runtimeFingerprint = runtime.fingerprint;
       if (closeRequested) throw new CliSpawnSupersededError();
       ({ bin: spawnBin, args: spawnArgs, cwd: spawnCwd } = runtime);
+      if (runtimeHookLaunch.bin !== spawnBin
+        || runtimeHookLaunch.args.length !== spawnArgs.length
+        || runtimeHookLaunch.args.some((arg, index) => arg !== spawnArgs[index])) {
+        runtimePluginRewrittenLaunch = {
+          cliId: effectiveCliId,
+          bin: runtimeHookLaunch.bin,
+          args: runtimeHookLaunch.args,
+        };
+        log(`Runtime plugin replaced the CLI launch; host-side leaf attestation enabled (cliId=${effectiveCliId})`);
+      }
     }
     if (spawnGeneration !== cliSpawnGeneration) throw new CliSpawnSupersededError();
     prepareFreshCodexAppControlBootstrap(cfg, !!persistentSessionName);
@@ -55050,6 +55065,10 @@ async function spawnCliBody(
   const reattachedNativeRelay = actuallyReattachedPersistent ? pinnedNativeRelay : undefined;
   const launchedLayerCount = (reattachedNativeRelay || (programStatusRelayLaunched && !actuallyReattachedPersistent) ? 1 : 0)
     + (scopePayloadLauncherActive ? 1 : 0);
+  // A fresh plugin-rewritten tree is the only shape where comm-only leaf
+  // discovery may run. Actual reattach is excluded even if a predicted fresh
+  // launch later resolves to an existing pane.
+  const runtimePluginLeafActive = !actuallyReattachedPersistent && runtimePluginRewrittenLaunch !== undefined;
   const unwrapLaunchLayers = (pid: number): UnwrappedLaunchLayers =>
     unwrapBotmuxLaunchLayers(pid, {
       relay: relayMayFrontPane,
@@ -55133,7 +55152,8 @@ async function spawnCliBody(
   // MARKER inference is unaffected (the launcher-pid marker is still a valid
   // ancestor of an in-CLI `botmux send`, and the env fallback covers it too).
   const applyResolvedCliPid = (realPid: number, label: string, launcherPid: number, expectedProcStart?: string,
-    statuslineReattach?: boolean, nativeStatusRelayWitness?: NativeStatusRelayWitness): boolean => {
+    statuslineReattach?: boolean, nativeStatusRelayWitness?: NativeStatusRelayWitness,
+    publishAttestation = true): boolean => {
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) return false;
     const observed = backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend;
     const previousCliPid = observed.cliPid;
@@ -55144,9 +55164,10 @@ async function spawnCliBody(
     // module-level bridgeCliPid and re-points to the real CLI's jsonl.
     bridgeCliPid = realPid;
     if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
-    const published = expectedProcStart || statuslineReattach || nativeStatusRelayWitness
-      ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
-      : publishLocalProcessAttestation(realPid);
+    const published = !publishAttestation ? true
+      : expectedProcStart || statuslineReattach || nativeStatusRelayWitness
+        ? publishLocalProcessAttestation(realPid, undefined, { expectedCliProcStart: expectedProcStart, statuslineReattach, nativeStatusRelayWitness })
+        : publishLocalProcessAttestation(realPid);
     if (expectedProcStart && readProcessStartIdentity(realPid) !== expectedProcStart) {
       // The publisher refuses to substitute a replacement's birth. Roll back
       // the numeric PID rewiring as well; the daemon can retain only the old,
@@ -55174,7 +55195,9 @@ async function spawnCliBody(
     // Codex also needs the real execution root, even without a Claude JSONL bridge.
     // Credential-only bwrap uses the single monitored resolver below; running
     // both would attest the same leaf twice and rotate live-turn authority twice.
+    // A plugin-rewritten launch likewise has its own birth/lineage-fenced resolver.
     if (!cfg.wrapperCli || !cfg.wrapperCli.trim() || sandboxRequested || credentialOnlyBwrap
+      || runtimePluginLeafActive
       || (!claudeDataDir && cfg.cliId !== 'codex')) return;
     const targetCliId = cfg.cliId as CliId;
     const generation = cliSpawnGeneration;
@@ -55210,8 +55233,17 @@ async function spawnCliBody(
   // predates every turn, so the lineage proof needs the CLI leaf attested too.
   // Codex and TRAE rebind ownership to their leaf through their own resolvers.
   const attestSandboxedCliLeaf = (payloadPid: number, panePid: number): void => {
-    if (!(sandboxRequested || credentialOnlyBwrap) || cfg.cliId === 'codex' || cfg.cliId === 'traex') return;
-    const targetCliId = cfg.cliId as CliId;
+    // Only a fresh, plugin-rewritten launch has a new process tree whose
+    // startup candidates predate every turn. A persistent reattach proves the
+    // plugin module, not which pane process is the CLI, so comm-only discovery
+    // could promote a leftover tool; keep the previous root until a fresh spawn
+    // or durable leaf identity exists.
+    const runtimePluginLeafCliId = runtimePluginLeafActive
+      ? runtimePluginRewrittenLaunch!.cliId : undefined;
+    if (!(sandboxRequested || credentialOnlyBwrap || runtimePluginLeafCliId)
+      || cfg.cliId === 'codex' || cfg.cliId === 'traex') return;
+    const targetCliId = (runtimePluginLeafCliId ?? cfg.cliId) as CliId;
+    const runtimePluginLeaf = runtimePluginLeafCliId !== undefined;
     const generation = cliSpawnGeneration;
     const backendAtSpawn = backend;
     const stablePanePid = readStablePanePid() ?? panePid;
@@ -55219,12 +55251,13 @@ async function spawnCliBody(
     // to the leaf. Preserve that here; full sandboxes keep the outer payload.
     const rewireOwnership = credentialOnlyBwrap && !sandboxRequested
       && !!cfg.wrapperCli?.trim() && !!claudeDataDir;
-    const payloadProcStart = rewireOwnership ? readProcessStartIdentity(payloadPid) : undefined;
+    const monitorPayloadBirth = rewireOwnership || runtimePluginLeaf;
+    const payloadProcStart = monitorPayloadBirth ? readProcessStartIdentity(payloadPid) : undefined;
     const launchPayloadStillCurrent = (): boolean => {
       if (generation !== cliSpawnGeneration || backend !== backendAtSpawn || readStablePanePid() !== stablePanePid) return false;
       // A non-CLI payload (sh/bwrap) needs the same birth fence as a direct CLI:
       // pid reuse must terminate discovery rather than authorize its new tree.
-      return !rewireOwnership || (!!payloadProcStart && readProcessStartIdentity(payloadPid) === payloadProcStart);
+      return !monitorPayloadBirth || (!!payloadProcStart && readProcessStartIdentity(payloadPid) === payloadProcStart);
     };
     // Only distinctive executable identity proves a persistent wrapper: for an
     // interpreter launch, that is the script, never the shared interpreter.
@@ -55342,6 +55375,9 @@ async function spawnCliBody(
       const found = findLaunchedCliPid(lp, targetCliId, CODEX_LEAF_SEARCH_DEPTH, {
         // One process-table snapshot per BFS, not one synchronous ps per node.
         childrenOf: snapshotChildPids(),
+        // An external plugin wrapper supplies no install identity for choosing
+        // between same-name candidates. Never let sibling order pick a root.
+        rejectAmbiguousMatches: runtimePluginLeaf,
         commOf: (pid) => {
           candidateProcStart(pid);
           // Filter at the match position, not after BFS returns its first match:
@@ -55426,21 +55462,45 @@ async function spawnCliBody(
       if (isAttested(leafPid)) return true;
       const procStart = readProcessStartIdentity(leafPid);
       if (!procStart || isZombieProcess(leafPid)) return false;
+      if (runtimePluginLeaf && attested && currentBotmuxTurnId
+        && (leafPid !== attested.pid || procStart !== attested.procStart)) {
+        // The daemon reuses the previous origin's process snapshot for the same
+        // execution. A sibling or replacement root may therefore cover processes
+        // that snapshot never marked pre-existing. Freeze after the FIRST publish
+        // attempt: local_process_attestation is sent before capability publication,
+        // so published=false does not prove the daemon ignored that root.
+        return false;
+      }
+      // The BFS birth is authoritative. Re-reading only at publication would let
+      // a reused PID pair the old discovery with a new process birth.
+      if (procStart !== leafProcStart) return false;
       if (rewireOwnership && (payloadRole() !== 'wrapper'
-        || procStart !== leafProcStart
         || !lineageContains(payloadPid, leafPid)
         || !isDirectCliProcess(leafPid, procStart))) return false;
+      if (runtimePluginLeaf && !lineageContains(payloadPid, leafPid)) return false;
       // Close the observation window between the fresh lineage snapshot and
       // publication. applyResolvedCliPid / publishLocalProcessAttestation repeat
       // this expectation so a replacement's birth is never substituted.
       if (!launchPayloadStillCurrent() || readProcessStartIdentity(leafPid) !== procStart) return false;
-      log(`Sandbox: attesting CLI leaf pid ${leafPid} under launch payload ${payloadPid} (cliId=${cfg.cliId})`);
+      log(`${runtimePluginLeaf ? 'Runtime plugin' : 'Sandbox'}: attesting CLI leaf pid ${leafPid} under launch payload ${payloadPid} (cliId=${targetCliId})`);
       const observed = backend as TmuxBackend | PtyBackend | ZellijBackend | ZmxBackend;
       const previousCliPid = observed.cliPid;
       const previousBridgeCliPid = bridgeCliPid;
-      const published = rewireOwnership
-        ? applyResolvedCliPid(leafPid, 'Credential-only sandbox CLI leaf', payloadPid, procStart)
-        : publishLocalProcessAttestation(leafPid);
+      let published: boolean;
+      if (rewireOwnership) {
+        published = applyResolvedCliPid(leafPid, 'Credential-only sandbox CLI leaf', payloadPid, procStart);
+      } else {
+        // With wrapperCli + Claude, keep PID-keyed session/transcript discovery
+        // on the leaf, but leave root publication to this fenced path below.
+        if (runtimePluginLeaf && !!cfg.wrapperCli?.trim() && !!claudeDataDir) {
+          const rewired = applyResolvedCliPid(
+            leafPid, 'Runtime plugin CLI leaf', payloadPid, procStart, undefined, undefined, false,
+          );
+          if (!rewired) return false;
+        }
+        published = publishLocalProcessAttestation(leafPid, undefined,
+          runtimePluginLeaf ? { expectedCliProcStart: procStart } : undefined);
+      }
       if (rewireOwnership && payloadRole() !== 'wrapper') {
         // exec keeps the payload birth, so the leaf-birth fence cannot catch a
         // role flip that happened inside publication. Undo the leaf rewiring,
