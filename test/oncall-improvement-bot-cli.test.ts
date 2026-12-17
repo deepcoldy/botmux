@@ -64,6 +64,9 @@ function expectBwrapLaunch(call: unknown[], disableUserns: boolean) {
   expect(separator).toBeGreaterThan(bwrap);
   const options = argv.slice(bwrap + 1, separator);
   expect(options).toEqual(expect.arrayContaining(['--seccomp', '3']));
+  // bwrap rejects "--disable-userns" unless the sandbox already unshared the
+  // user namespace ("--disable-userns requires --unshare-user").
+  expect(options).toContain('--unshare-user');
   if (disableUserns) expect(options).toContain('--disable-userns');
   else expect(options).not.toContain('--disable-userns');
   return argv;

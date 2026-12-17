@@ -802,7 +802,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
         const source = (appProfile?.startsWith('~/') ? join(homedir(), appProfile.slice(2))
           : appProfile ?? join(homedir(), codex ? '.codex' : '.claude'));
         if (!isAbsolute(source)) throw new Error('invalid_cli_profile');
-        const args = ['--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+        const args = ['--die-with-parent', '--new-session', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
           '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/scratch', '--dir', '/etc'];
         for (const dir of ['/lib', '/lib64', '/usr/lib', '/usr/lib64', '/etc/ssl', '/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf']) {
           args.push('--ro-bind-try', dir, dir);
