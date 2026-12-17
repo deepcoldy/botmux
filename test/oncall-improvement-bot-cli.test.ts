@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
+import { linuxIsolationLaunch } from '../src/core/linux-isolation.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
 
-const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), managedSettings: [] as string[] }));
+const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), managedSettings: [] as string[] }));
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   return { ...original, spawn: deps.spawn,
@@ -18,7 +19,9 @@ vi.mock('../src/services/cli-credential-source.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/cli-credential-source.js')>(),
   CLAUDE_MANAGED_SETTINGS_PATHS: deps.managedSettings,
 }));
-vi.mock('../src/core/system-bwrap.js', () => ({ systemBwrapPath: () => '/test/bwrap' }));
+vi.mock('../src/core/system-bwrap.js', () => ({
+  systemBwrapPath: () => '/test/bwrap', bwrapSupportsDisableUserns: deps.supports,
+}));
 vi.mock('../src/utils/executable.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/utils/executable.js')>(), locateExecutable: deps.locate,
 }));
@@ -37,8 +40,9 @@ const claudeHelp = '--print --tools --strict-mcp-config --mcp-config --setting-s
 function childReturning(value: string) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
+  const stderr = new PassThrough();
   const auth = new PassThrough();
-  const child = Object.assign(new EventEmitter(), { stdin, stdout, stdio: [stdin, stdout, null, auth], kill: vi.fn() });
+  const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, stdio: [stdin, stdout, stderr, null, null, auth], kill: vi.fn() });
   const chunks: string[] = [];
   const credentials: string[] = [];
   stdin.on('data', chunk => chunks.push(chunk.toString()));
@@ -48,6 +52,21 @@ function childReturning(value: string) {
     queueMicrotask(() => child.emit('close', 0));
   });
   return { child, chunks, credentials };
+}
+
+function expectBwrapLaunch(call: unknown[], disableUserns: boolean) {
+  const [program, argv] = call as [string, string[]];
+  const expected = linuxIsolationLaunch('/test/bwrap', [], { blockUserns: !disableUserns });
+  expect([program, ...argv].slice(0, expected.args.length + 1)).toEqual([expected.bin, ...expected.args]);
+  const bwrap = argv.indexOf('/test/bwrap');
+  const separator = argv.indexOf('--', bwrap);
+  expect(bwrap).toBeGreaterThanOrEqual(0);
+  expect(separator).toBeGreaterThan(bwrap);
+  const options = argv.slice(bwrap + 1, separator);
+  expect(options).toEqual(expect.arrayContaining(['--seccomp', '3']));
+  if (disableUserns) expect(options).toContain('--disable-userns');
+  else expect(options).not.toContain('--disable-userns');
+  return argv;
 }
 
 let root: string;
@@ -78,6 +97,7 @@ beforeEach(() => {
   deps.managedSettings.length = 0;
   deps.locate.mockReset().mockReturnValue(binary);
   deps.spawn.mockReset();
+  deps.supports.mockReset().mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -91,7 +111,8 @@ function fixture(cliId: BotConfig['cliId'], overrides: Partial<BotConfig> = {}):
 }
 
 describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
-  it('runs Claude with its own model and no-tools isolation', async () => {
+  it.each([true, false])('runs Claude with its own model and no-tools isolation (native disable-userns=%s)', async disableUserns => {
+    deps.supports.mockReturnValue(disableUserns);
     const token = 'sk-ant-oat01-fixture';
     writeFileSync(join(profile, '.credentials.json'), JSON.stringify({ claudeAiOauth: { expiresAt: Date.now() + 360_000, accessToken: token } }));
     const run = childReturning(claudeAnswer);
@@ -102,7 +123,8 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(deps.locate).toHaveBeenCalledWith('claude', { PATH: process.env.PATH });
     expect(deps.spawn).toHaveBeenCalledTimes(2);
     const [program, argv, options] = deps.spawn.mock.calls[1]!;
-    expect(program).toBe('/test/bwrap');
+    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns);
+    expect(program).toBe('/bin/sh');
     expect(argv).toEqual(expect.arrayContaining(['--ro-bind', binary, '--chdir', '/work', '--model=fixture-model']));
     expect(options.env.CLAUDE_CONFIG_DIR).toBe(profile);
     expect(options.env).not.toHaveProperty('BOTMUX_LARK_APP_ID');
@@ -155,7 +177,7 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     { cli: 'atomcode', help: '--ephemeral --no-tools --no-telemetry --dev --output-format --prompt-file --model',
       output: [JSON.stringify({ type: 'run.started', schema_version: 1 }), JSON.stringify({ type: 'message.delta', text: answer }),
         JSON.stringify({ type: 'turn.completed', stop_reason: 'Stopped', exit_code: 0, tool_calls: 0 })].join('\n'),
-      flags: ['--ephemeral', '--no-tools', '--prompt-file', '--file', '3'], stdin: '' },
+      flags: ['--ephemeral', '--no-tools', '--prompt-file', '--file', '5'], stdin: '' },
     { cli: 'pi', help: '--print --mode --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-session --offline --system-prompt --model',
       output: [JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: answer }] } }),
         JSON.stringify({ type: 'agent_end' })].join('\n'),
@@ -166,8 +188,11 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     deps.spawn.mockReturnValueOnce(probe.child).mockReturnValueOnce(run.child);
     const bot = fixture(cli, { cliPathOverride: binary });
     await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review', 'fixture evidence', signal)).resolves.toBe(answer);
-    expect(deps.spawn.mock.calls[0]!.slice(0, 2)).toEqual(['/test/bwrap', expect.arrayContaining([binary, '--help'])]);
-    expect(deps.spawn.mock.calls[1]!.slice(0, 2)).toEqual(['/test/bwrap', expect.arrayContaining([...flags, '--model=fixture-model'])]);
+    expect(deps.spawn.mock.calls[0]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining([binary, '--help']));
+    expect(deps.spawn.mock.calls[1]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[1]![1]).toEqual(expect.arrayContaining([...flags, '--model=fixture-model']));
+    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, true);
     expect(probe.chunks).toEqual([]);
     expect(run.chunks.join('')).toBe(stdin);
     expect(run.credentials.join('')).toBe(cli === 'atomcode' ? 'Review\n\nfixture evidence' : '');
@@ -188,8 +213,9 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     await expect(analyzerFor(settings, fixture('traex'), reviewDataDir).analyze('Review', 'fixture evidence', signal))
       .rejects.toThrow('isolated_cli_no_tool_mode_unverified');
     expect(deps.spawn).toHaveBeenCalledTimes(1);
-    expect(deps.spawn.mock.calls[0]!.slice(0, 2)).toEqual(['/test/bwrap',
-      expect.arrayContaining(['app-server', 'generate-json-schema'])]);
+    expect(deps.spawn.mock.calls[0]![0]).toBe('/bin/sh');
+    expect(deps.spawn.mock.calls[0]![1]).toEqual(expect.arrayContaining(['app-server', 'generate-json-schema']));
+    expectBwrapLaunch(deps.spawn.mock.calls[0]!, true);
     expect(probe.chunks).toEqual([]);
   });
 
@@ -493,12 +519,17 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(run.chunks).toEqual([]);
   });
 
-  it('leaves the existing isolated mode on its default model', async () => {
+  it.each([true, false])('leaves the existing isolated mode on its default model (native disable-userns=%s)', async disableUserns => {
+    deps.supports.mockReturnValue(disableUserns);
     writeFileSync(join(profile, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'fixture-key' }));
+    const run = childReturning(codexEvents);
     deps.spawn.mockReturnValueOnce(childReturning(codexHelp.replace('--model', '')).child)
-      .mockReturnValueOnce(childReturning(codexEvents).child);
+      .mockReturnValueOnce(run.child);
     await expect(analyzerFor({ kind: 'isolated-cli' }, fixture('codex'), root).analyze('Review', 'fixture evidence', signal))
       .resolves.toBe(answer);
+    for (const call of deps.spawn.mock.calls) expectBwrapLaunch(call, disableUserns);
+    expect(deps.spawn.mock.calls[1]![1]).toEqual(expect.arrayContaining(['--file', '5']));
+    expect(run.credentials.join('')).toContain('fixture-key');
     expect(deps.spawn.mock.calls[1]![1]).not.toContain('--model=fixture-model');
   });
 });

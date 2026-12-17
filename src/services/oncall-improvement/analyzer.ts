@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { loopbackFetch } from '../../core/loopback-fetch.js';
-import { systemBwrapPath } from '../../core/system-bwrap.js';
+import { linuxIsolationLaunch } from '../../core/linux-isolation.js';
+import { bwrapSupportsDisableUserns, systemBwrapPath } from '../../core/system-bwrap.js';
 import { locateExecutable } from '../../utils/executable.js';
 import { readSkillFrontmatter, skillFrontmatterHeader } from '../../core/skills/frontmatter.js';
 import { MAX_ROLE_BYTES, normalizeRoleContent } from '../../core/role-resolver.js';
@@ -789,6 +790,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
       const sandbox = systemBwrapPath();
       const candidate = locateExecutable(bot.cliPathOverride || (codex ? 'codex' : 'claude'));
       if (!sandbox) throw new Error('isolated_cli_unavailable');
+      const disableUserns = bwrapSupportsDisableUserns(sandbox);
       const binary = resolveAnalyzerBinary(candidate);
       if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
       await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -810,7 +812,11 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
           '--ro-bind', join(scratch, 'work'), '/work', '--chdir', '/work',
           '--setenv', 'HOME', '/isolated-home', '--setenv', profileEnv, profile,
           '--setenv', 'TMPDIR', '/scratch', '--setenv', 'PATH', '/no-executables', '--setenv', 'LANG', 'C.UTF-8');
-        const help = await runNative(sandbox, [...args, '--', '/analyzer', ...(codex ? ['exec'] : []), '--help'], '', signal);
+        if (disableUserns) args.push('--disable-userns');
+        const launch = (argv: readonly string[]) => linuxIsolationLaunch(sandbox,
+          [...args, '--', '/analyzer', ...argv], { blockUserns: !disableUserns });
+        const helpLaunch = launch([...(codex ? ['exec'] : []), '--help']);
+        const help = await runNative(helpLaunch.bin, helpLaunch.args, '', signal);
         const required = codex ? ['--no-tools', '--ignore-user-config', '--ignore-rules']
           : ['--tools', '--strict-mcp-config', '--setting-sources', '--no-session-persistence', '--disable-slash-commands', '--system-prompt'];
         if (required.some(flag => !help.includes(flag))) throw new Error('isolated_cli_no_tool_mode_unverified');
@@ -839,7 +845,7 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
             credentials = { inputFile: JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date().toISOString(),
               tokens: { access_token: auth.access_token, id_token: auth.id_token, account_id: auth.account_id, refresh_token: '' } }) };
           }
-          args.push('--perms', '0600', '--file', '3', join(profile, 'auth.json'));
+          args.push('--perms', '0600', '--file', '5', join(profile, 'auth.json'));
         } else {
           let access = bot.env?.CLAUDE_CODE_OAUTH_TOKEN;
           if (!access) {
@@ -861,7 +867,8 @@ export function isolatedCliAnalyzer(bot: BotConfig, dataDir: string, currentBot 
           : ['-p', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '',
             '--settings', '{"disableAllHooks":true,"disableClaudeAiConnectors":true}', '--system-prompt', system,
             '--no-session-persistence', '--permission-mode', 'dontAsk', '--disable-slash-commands', '--output-format', 'json'];
-        const output = await runNative(sandbox, [...args, '--', '/analyzer', ...argv], input, signal, credentials);
+        const outputLaunch = launch(argv);
+        const output = await runNative(outputLaunch.bin, outputLaunch.args, input, signal, credentials);
         if (codex) return codexAnswer(output);
         const parsed = JSON.parse(output);
         if (parsed.is_error || parsed.type !== 'result' || parsed.subtype !== 'success' || typeof parsed.result !== 'string') {
