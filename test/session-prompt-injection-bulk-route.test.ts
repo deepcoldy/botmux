@@ -36,24 +36,13 @@ describe('saved Bot and Agent prompt injection scope', () => {
   it.each([{ botId: 'unknown' }, { botIds: [] }, { botId: 'offline', mode: 'default' }, null, { mode: 'bogus' }, { mode: 'none', botIds: ['ghost'] }])('rejects invalid scope before any dispatch: %j', async body => {
     const f = fixture(body); await f.invoke(); expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(400);
   });
-  it('restores the published fleet contract: bare mode targets every configured bot', async () => {
-    const f = fixture({ mode: 'none' }); await f.invoke();
-    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['one', 'two', 'offline']);
-    expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'none' }));
-    expect(f.respond.mock.calls[0][1]).toBe(200);
+  it.each([{ mode: 'none' }, { mode: 'default', botIds: ['one', 'two'] }])('rejects the removed global or temporary-mode contract: %j', async body => {
+    const f = fixture(body); await f.invoke();
+    expect(f.respond.mock.calls[0][1]).toBe(400); expect(f.proxy).not.toHaveBeenCalled();
   });
-  it('restores multi-bot subset with an explicit per-operation mode', async () => {
-    const f = fixture({ mode: 'default', botIds: ['two', 'two', 'one'] }); await f.invoke();
-    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['two', 'one']);
-    expect(f.proxy.mock.calls[0][2].body).toBe(JSON.stringify({ mode: 'default' }));
-  });
-  it('keeps fleet working when the agent doc is unavailable but fails closed for scoped updates', () => {
-    const bots = ['one', 'two'].map(larkAppId => ({ larkAppId, promptInjection: 'none' as const }));
-    expect(resolveSessionPromptScope({ mode: 'none' }, bots, null)).toMatchObject({ kind: 'fleet', botIds: ['one', 'two'] });
-    expect(() => resolveSessionPromptScope({ botId: 'one', expected: { mode: 'none', botIds: ['one'] } }, bots, null))
-      .toThrow('configuration_unavailable');
-    expect(() => resolveSessionPromptScope({ agentId: 'agent', expected: { mode: 'none', botIds: ['one'] } }, bots, null))
-      .toThrow('configuration_unavailable');
+  it('rejects scoped updates when Agent configuration is unavailable', () => {
+    const bots = [{ larkAppId: 'one', promptInjection: 'none' as const }];
+    expect(() => resolveSessionPromptScope({ botId: 'one', expected: { mode: 'none', botIds: ['one'] } }, bots, null)).toThrow('configuration_unavailable');
   });
   it('rejects an unauthorized fleet-wide mutation', async () => {
     const f = fixture({ agentId: 'agent' }, false); await f.invoke(); expect(f.proxy).not.toHaveBeenCalled(); expect(f.respond.mock.calls[0][1]).toBe(403);
@@ -81,9 +70,9 @@ describe('saved Bot and Agent prompt injection scope', () => {
     const doc = { version: 1 as const, agents: [{ id: 'agent', name: 'Agent', description: '', promptInjection: { mode: 'none' as const }, createdAt: 1, updatedAt: 1 }], links: { one: 'agent', two: 'agent' } };
     expect(resolveSessionPromptScope({ agentId: 'agent', expected: { mode: 'none', botIds: ['two', 'one'] } }, bots, doc)).toMatchObject({ mode: 'none', botIds: ['one', 'two'], kind: 'agent' });
   });
-  it('defaults a status read to every configured bot when botIds is omitted', async () => {
+  it('requires an explicit Bot scope when reading update status', async () => {
     const f = fixture(undefined); await f.invoke('GET');
-    expect(f.proxy.mock.calls.map(call => call[0])).toEqual(['one', 'two', 'offline']);
+    expect(f.respond.mock.calls[0][1]).toBe(400); expect(f.proxy).not.toHaveBeenCalled();
   });
   it('reads status using GET without changing mode', async () => {
     const f = fixture(undefined); await f.invoke('GET', '?botIds=one');
