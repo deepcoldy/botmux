@@ -407,6 +407,7 @@ export type LocalHomeLinkMode = 'filesystem' | 'lexical' | 'disabled';
  * Missing facts are omitted independently and must never be estimated. */
 export interface CardUsageSnapshot {
   modelPin?: ReturnType<typeof import('../../core/model-pin.js').modelPinView>;
+  commentary?: readonly string[];
   /** 旁路提取的话题内任务步骤与关联子话题 / 原生 Subagent 进度（受开关与 >=N 步门控控制）。 */
   taskProgress?: import('../../services/session-task-progress.js').SessionTaskProgressSnapshot;
   context: {
@@ -439,6 +440,7 @@ export interface CardUsageSnapshot {
   reasoningEffortSource?: 'selected' | 'last-execution';
   /** Session-only configuration; separate from the last executor-reported effort. */
   reasoningControl?: {
+    inline?: { cli: 'codex-app' | 'antigravity'; model: string };
     /** Native CLI menu accepted this setting for the next turn. */
     nextTurn?: boolean;
     choices: readonly import('../../services/codex-reasoning-effort.js').CodexReasoningEffort[];
@@ -489,6 +491,13 @@ export interface CardUsageSnapshot {
   credits?: number;
   /** Session-cumulative cost when bot `costDisplay` is `'usd'` or `'cny'`. */
   cost?: CardCostSnapshot;
+}
+
+export interface ReplyEffortMenu {
+  rootId: string;
+  sessionId: string;
+  nonce: string;
+  control: NonNullable<CardUsageSnapshot['reasoningControl']>;
 }
 
 export interface ReplyCardFooter {
@@ -1018,6 +1027,55 @@ function runtimeEffortLabel(
   return effort;
 }
 
+/** Bold a compacted runtime label so the strong span closes no matter what
+ * the caller puts right after it. A closing `**` preceded by punctuation only
+ * closes when whitespace or punctuation follows; the signed footer appends an
+ * invisible signature marker (U+2063, neither) directly after a model-only
+ * segment, so a native label such as `Gemini 4 Hydrogen (Medium)` or a label
+ * truncated to `…` rendered its asterisks literally. A trailing parenthesized
+ * qualifier (ASCII or full-width) stays outside the bold, matching the mapped
+ * `**Name** (Effort)` form; any other trailing punctuation run is moved past
+ * the closer together with the whitespace before it. HTML entities (`&amp;`,
+ * `&#35;`, `&#x23;`) move as one unit so splitting at their final `;` does
+ * not corrupt the decoded text. An all-punctuation label is left unbolded
+ * rather than emitting an unpairable delimiter. */
+function strongRuntimeLabel(label: string): string {
+  const { isMdAsciiPunct, isPunctChar } = md.utils;
+  const punct = (char: string | undefined) => char !== undefined
+    && (isMdAsciiPunct(char.codePointAt(0)!) || isPunctChar(char));
+  // A complete trailing HTML entity (named / decimal / hex) is one unit:
+  // moving only its `;` would leave `&amp` behind and change the visible text.
+  const trailingEntity = /&(?:[A-Za-z][A-Za-z0-9]{1,31}|#\d{1,8}|#[xX][0-9A-Fa-f]{1,8});$/u;
+  let head = label;
+  let tail = '';
+  for (let qualifier; (qualifier = /^(.*[^\s])(\u00a0\([^()]*\)|\u00a0?（[^（）]*）)$/su.exec(head));) {
+    head = qualifier[1];
+    tail = qualifier[2] + tail;
+  }
+  const chars = Array.from(head);
+  let cut = chars.length;
+  // An escape pair (`\]`) moves as one unit so no dangling backslash stays
+  // inside the bold; whitespace (NBSP) left in front of the moved run would
+  // stop the closer from closing, so it moves with it.
+  for (;;) {
+    const prefix = chars.slice(0, cut).join('');
+    const entity = trailingEntity.exec(prefix);
+    if (entity) {
+      cut -= entity[0].length;
+    } else if (cut >= 2 && chars[cut - 2] === '\\' && punct(chars[cut - 1])) {
+      cut -= 2;
+    } else if (cut > 0 && (punct(chars[cut - 1]) || /\s/u.test(chars[cut - 1]))) {
+      cut--;
+    } else {
+      break;
+    }
+  }
+  tail = chars.slice(cut).join('') + tail;
+  head = chars.slice(0, cut).join('');
+  if (!head) return label;
+  return `**${head}**${tail}`;
+}
+
 /** Runtime identity shared by status and reply cards, independent of metrics.
  * Missing model/effort is never guessed. Keep the selected model ID intact
  * within the label budget: CLIs such as Cursor encode effort in that ID. */
@@ -1038,7 +1096,7 @@ export function cardUsageRuntimeSegment(
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
     const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
-    return `**${model}**${label ? ` (${label})` : ''}`;
+    return `${strongRuntimeLabel(model)}${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
     ? 'Standard'
@@ -1047,7 +1105,7 @@ export function cardUsageRuntimeSegment(
       : '';
   const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
   const tail = [variant, effortLabel].filter(Boolean);
-  return `**${model}**${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
+  return `${strongRuntimeLabel(model)}${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
 
 /** Friendly Claude model name for card copy: `claude-fable-5-1[1m]` → `Fable 5.1`,
@@ -1131,6 +1189,16 @@ export function cardModelFallbackNotice(
   }, locale);
 }
 
+function compactReplyDuration(ms: number): string {
+  if (ms > 0 && ms < 1000) return '<1s';
+  const total = Math.round(ms / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
+    + (seconds || !total ? seconds + 's' : '');
+}
+
 function formatReplyDuration(durationMs: number, locale?: Locale): string {
   // Round before splitting units so seconds never overflow into 60.0.
   const tenths = Math.round(durationMs / 100);
@@ -1178,7 +1246,7 @@ export function buildReplyCardFooter(opts: {
   if (!policy.enabled) return null;
   const parts: string[] = [];
   const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
-  if (brandSeg) parts.push(brandSeg);
+  if (brandSeg) parts.push(policy.compact ? brandSeg.replace(/^(✨\s*)?Powered by\s+(?=\[)/i, '$1') : brandSeg);
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
   if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
     parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
@@ -1194,11 +1262,14 @@ export function buildReplyCardFooter(opts: {
   const hasDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
   const waitingMs = opts.presentation?.timing?.waitingDurationMs ?? opts.waitingDurationMs;
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
-  if (hasWaiting) {
-    parts.push(t('card.waiting_duration', { duration: formatReplyDuration(waitingMs, opts.locale) }, opts.locale));
+  const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
+  if (hasWaiting && (!policy.compact || waitingMs > 5000)) {
+    parts.push(t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
   }
   if (hasDuration) {
-    parts.push(t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration', { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale));
+    parts.push(policy.compact ? `⏱ ${duration(durationMs)}`
+      : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
+        { duration: duration(durationMs) }, opts.locale));
   }
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
   if (shortSessionId) parts.push(`sid: ${shortSessionId}`);
@@ -1207,7 +1278,7 @@ export function buildReplyCardFooter(opts: {
   const hasRecipient = recipientOpenIds.length > 0;
   if (hasRecipient) {
     parts.push(
-      `${t('card.sent_to', undefined, opts.locale)}`
+      (policy.compact ? '' : t('card.sent_to', undefined, opts.locale))
       + recipientOpenIds.map(id => `<at id=${id}></at>`).join(' '),
     );
   }
@@ -1255,12 +1326,40 @@ export function buildReplyCardFooterElements(
   opts: Parameters<typeof buildReplyCardFooter>[0] & {
     voiceButton?: Record<string, unknown>;
     actionMenu?: Record<string, unknown>;
+    effortMenu?: ReplyEffortMenu;
   },
 ): any[] {
   const policy = resolveReplyFooterPolicy(opts.presentation?.footerPreferences);
   if (!policy.enabled) return [];
-  const footer = buildReplyCardFooter(opts);
   const controls: Array<Record<string, unknown>> = [];
+  const menu = opts.effortMenu;
+  const inline = menu?.control.inline;
+  const runtime = policy.model && opts.usage && inline && opts.usage.model === inline.model
+    ? cardUsageRuntimeSegment({ ...opts.usage, reasoningEffort: undefined }, opts.locale) : null;
+  let footer = buildReplyCardFooter(opts);
+  if (footer && menu && inline && runtime && opts.usage && menu.control.choices.length) {
+    // Keep the executed model in the receipt. The text selector supplies the effort and native chevron.
+    const rest = buildReplyCardFooter({ ...opts, usage: { ...opts.usage, model: undefined } });
+    footer = rest ?? buildReplyCardFooter({ ...opts, usage: { ...opts.usage, reasoningEffort: undefined } });
+    if (rest) {
+      controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
+    }
+    const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
+      opts.locale, false, policy.effortSource);
+    controls.push({
+      tag: 'select_static', type: 'text',
+      placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },
+      behaviors: [{ type: 'callback', value: {
+        action: 'set_reasoning_effort', session_id: menu.sessionId, root_id: menu.rootId,
+        cli_id: inline.cli, reply_effort_nonce: menu.nonce, expected_model: inline.model,
+        expected_effort: menu.control.selected ?? '',
+      } }],
+      options: menu.control.choices.map(value => ({
+        value, text: { tag: 'plain_text', content: value + (value === menu.control.selected && menu.control.pending
+          ? ' · ' + t('card.effort.restart_pending', undefined, opts.locale) : '') },
+      })),
+    });
+  }
   if (policy.voice && opts.voiceButton) controls.push(opts.voiceButton);
   if (opts.actionMenu) controls.push(opts.actionMenu);
   if (!footer && controls.length === 0) return [];
@@ -2176,6 +2275,7 @@ export function buildCanonicalFinalReplyCard(opts: {
   executionDurationMs?: number;
   waitingDurationMs?: number;
   presentation?: ReplyCardPresentation;
+  effortMenu?: ReplyEffortMenu;
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
@@ -2192,6 +2292,7 @@ export function buildCanonicalFinalReplyCard(opts: {
     executionDurationMs: opts.executionDurationMs,
     waitingDurationMs: opts.waitingDurationMs,
     locale: opts.locale,
+    effortMenu: opts.effortMenu,
     ...(opts.cardActions
       ? { actionMenu: buildReplyCardActionOverflow(opts.cardActions, opts.locale) }
       : {}),

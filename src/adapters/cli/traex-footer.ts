@@ -91,7 +91,36 @@ const STATUS_ROW = new RegExp(
 const PROMPT_ROW = /^[›❯](?:[ \t]|$)/;
 /** Native status cells can be cut off by a cwd wider than the pane. */
 const TRUNCATED_STATUS_ROW = /^[ \t]*(?![^\r\n]*│)\S[^\r\n]* · [^\r\n]*…[ \t]*$/;
-const MODEL_CONTEXT_ROW = /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|—)(?: · [^\r\n]*)?[ \t]*$/;
+
+/**
+ * The percentage meter vocabulary of TraeX's native Context cell — the single
+ * source of truth for every footer/status predicate in botmux.
+ *
+ * Wording history observed in live panes:
+ *  - older builds: "Context 100% left" (remaining) and "Context 0% used";
+ *  - TraeX 0.223.0: "Context 100% unused" (the same meter renamed).
+ * All three words stay accepted so older installs and recorded tapes keep
+ * working. This is the meter cell BODY only: each caller composes its own row
+ * geometry, anchors and boundaries, so extending the vocabulary never relaxes
+ * the positional anti-forgery checks (the cell is only read in the live
+ * footer below the composer, never from transcript/draft text).
+ */
+export const TRAEX_CONTEXT_PERCENT_SOURCE = '\\d+% (?:left|used|unused)';
+/** Byte-stream ready-arm meter vocabulary. The readyPattern meter alternative
+ * is unanchored (no `Context` prefix) and only a fallback for chunks that miss
+ * the composer glyph, so it keeps the historical `left` arm and adds only the
+ * 0.223.0 `unused` rename. Deliberately excludes `used`: bare `N% used` is
+ * common disk/memory transcript output, and the anchored footer predicates
+ * (which carry full geometry) still accept `used` via
+ * {@link TRAEX_CONTEXT_PERCENT_SOURCE}. */
+export const TRAEX_CONTEXT_READY_METER_SOURCE = '\\d+% (?:left|unused)';
+/** The full Context cell, including the pre-usage empty-session dash marker.
+ * Captures show three dash glyphs: U+2014 (—), U+2013 (–) and ASCII '-'. */
+export const TRAEX_CONTEXT_CELL_SOURCE = `Context (?:${TRAEX_CONTEXT_PERCENT_SOURCE}|[—–-])`;
+/** Full model/context status row in the live footer geometry. */
+const MODEL_CONTEXT_ROW = new RegExp(
+  `^[ \\t]*\\S[^│\\r\\n]* · (?:[^│\\r\\n]* · )?${TRAEX_CONTEXT_CELL_SOURCE}(?: · [^\\r\\n]*)?[ \\t]*$`,
+);
 
 // Startup diagnostics (e.g. an unparsable SKILL.md) are collected in the
 // bottom warning indicator, right-aligned on the hint row. A wide pane shows
@@ -167,7 +196,7 @@ export function traexActiveEmptyComposerReady(screen: string): boolean {
   // below this exact empty composer are independent initialization evidence.
   const footer = rows.slice(composer + 1).filter(row => row.trim());
   if (/^[ \t]*─+[ \t]*$/.test(footer[0] ?? '')) footer.shift();
-  if (!/^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|—)(?: · [^\r\n]*)?[ \t]*$/.test(footer[0] ?? '')
+  if (!MODEL_CONTEXT_ROW.test(footer[0] ?? '')
     && !TRUNCATED_STATUS_ROW.test(footer[0] ?? '')) return false;
   // Remove only the positively recognized model status row; all other draft,
   // dialog, login, loading and footer checks remain in the existing predicate.
@@ -498,7 +527,7 @@ export function traexCurrentActivityRows(screen: string): string[] {
     const footer = rows.slice(composer + 1).filter(row => row.trim());
     if (/^[ \t]*─+[ \t]*$/.test(footer[0] ?? '')) footer.shift();
     const nativeFooter = footer.length >= 1 && footer.length <= 2
-      && /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|[—–-])(?: · [^\r\n]*)?[ \t]*$/.test(footer[0]!)
+      && MODEL_CONTEXT_ROW.test(footer[0]!)
       && (footer.length === 1 || /^[ \t]*(?:☢ )?(?:Full Access|Read Only|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!));
     if (nativeFooter) {
       let sawInput = false;

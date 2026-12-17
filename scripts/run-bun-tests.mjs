@@ -152,11 +152,55 @@ function mintFencedEnv() {
 // Why a subprocess rather than a loader: this script is the thing that launches bun,
 // so it is already a hard dependency, and shelling out keeps the runner free of a
 // TS-transform requirement of its own.
-function loadDeferredSet(files) {
-  // The file list goes over STDIN, not argv. At 1159 files it is 42,604 bytes in a
-  // single argument: comfortably under Linux's MAX_ARG_STRLEN (131,072) but 130% of
-  // Windows' 32,767-character command-line limit, where it would fail outright — and
-  // the failure would grow in with the suite rather than showing up in review.
+async function runDeferredSelectorChunk(files, probe) {
+  const { scratch, env } = mintFencedEnv();
+  try {
+    return await new Promise((resolveResult, reject) => {
+      const child = spawn('bun', ['-e', probe], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      // A selector that fails at import/parse exits before reading the file
+      // list; writing the (possibly large) list then fails with EPIPE on stdin.
+      // That write error is secondary — the close handler below reports the
+      // child's real exit code and stderr. Swallow EPIPE so it cannot become an
+      // uncaught exception that replaces the actionable diagnostic; other stdin
+      // errors still reject.
+      child.stdin.on('error', error => {
+        if (error.code !== 'EPIPE') reject(error);
+      });
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) {
+          reject(new Error(`selector worker exited ${code}: ${stderr || stdout}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout);
+          if (!Array.isArray(parsed)) throw new Error('selector worker did not return an array');
+          resolveResult(parsed);
+        } catch (error) {
+          reject(new Error(`selector worker returned unparseable output: ${error.message}; ${stdout.slice(0, 200)}`));
+        }
+      });
+      child.stdin.end(JSON.stringify(files));
+    });
+  } finally {
+    removeScratch(scratch);
+  }
+}
+
+async function loadDeferredSet(files) {
+  // The selector parses/scans every test source. On a loaded CI slot this serial
+  // pass took ~60s in BOTH self-check and the real suite. Four independent Bun
+  // workers use the slot's existing CPU budget; every file is still scanned and
+  // any worker failure rejects the whole selection rather than dropping a slice.
+  // Tiny synthetic/targeted repositories keep one worker: spawning several Bun
+  // processes there costs more than the scan itself. The real suite uses four.
+  const workerCount = files.length < 32 ? 1 : Math.min(4, files.length);
+  const chunks = Array.from({ length: workerCount }, () => []);
+  files.forEach((file, index) => chunks[index % workerCount].push(file));
   const probe = [
     "const { isDeferredFromBunLeg } = await import('./test/helpers/bun-leg-selectors.ts');",
     "const { readFileSync } = await import('node:fs');",
@@ -166,26 +210,10 @@ function loadDeferredSet(files) {
     '}',
     'process.stdout.write(JSON.stringify(out));',
   ].join('\n');
-  // This spawn happens BEFORE any test runs, so it is the first thing that could
-  // pollute the real home — fence it exactly like a test child.
-  const { scratch, env } = mintFencedEnv();
-  let res;
-  try {
-    res = spawnSync('bun', ['-e', probe], { encoding: 'utf8', input: JSON.stringify(files), env });
-  } finally {
-    removeScratch(scratch);
-  }
-  if (res.status !== 0 || res.error) {
-    console.error('Failed to evaluate the bun-leg selectors:');
-    console.error(res.stderr || res.error?.message || `exit ${res.status}`);
-    exitCleanly(1);
-  }
-  try {
-    return new Set(JSON.parse(res.stdout));
-  } catch {
-    console.error(`Selector probe returned unparseable output: ${res.stdout.slice(0, 200)}`);
-    exitCleanly(1);
-  }
+  const settled = await Promise.allSettled(chunks.map(chunk => runDeferredSelectorChunk(chunk, probe)));
+  const failed = settled.find(result => result.status === 'rejected');
+  if (failed) throw new Error(failed.reason instanceof Error ? failed.reason.message : String(failed.reason));
+  return new Set(settled.flatMap(result => result.value));
 }
 
 // Bun's per-test default is 5s, but the unit project runs at vitest's 30s and
@@ -260,7 +288,13 @@ function exitCleanly(code) {
   process.exit(code);
 }
 
-const deferred = loadDeferredSet(all);
+let deferred;
+try {
+  deferred = await loadDeferredSet(all);
+} catch (error) {
+  console.error(`Failed to evaluate the bun-leg selectors: ${error instanceof Error ? error.message : String(error)}`);
+  exitCleanly(1);
+}
 const allRunnable = all.filter(f => !deferred.has(f));
 const skipped = all.filter(f => deferred.has(f));
 
@@ -347,8 +381,57 @@ if (selfCheck && !allRunnable.includes(SELF_CHECK_FILE)) {
 // Serial-after files affect shard planning as well as execution. Weigh their
 // measured duration by the actual file parallelism so the planner balances
 // critical-path wall time instead of treating the final serial tail as free.
+//
+// These heavy real-worker/tmux recovery suites already run in their own Bun
+// process (the `.integration.test.ts` filename rule isolates them), but the
+// shard worker pool still runs up to `concurrency` of them at once. On a
+// saturated self-hosted slot the concurrent real-worker/fake-CLI/tmux process
+// trees starve their fixed readiness windows and the failures migrate between
+// files/shards across runs (CI run 49944584328 shards 6/10, run 49950388433
+// shard 11; each file passes one-at-a-time). Pin the evidence-backed heaviest
+// suites to the post-parallel serial phase so they do not overlap sibling
+// process-spawning files. Do NOT add them to BUN_ISOLATED_FILES: that list only
+// changes scheduling for files the AST does not already isolate, and is a
+// no-op for `.integration.test.ts`. The broader pool-capacity fix is #5056;
+// keep this set minimal and add a file only with a real contention failure.
+const DEFAULT_SERIAL_AFTER_FILES = [
+  // Run 49809659417, Bun 2/8 retry (job 153500153099): real Pi workers
+  // missed their first prompt and temp-directory observation under load.
+  // Keep both readiness deadlines intact and isolate their startup windows.
+  'test/worker-restart-interruption.integration.test.ts',
+  'test/session-temp-worker.integration.test.ts',
+  // Run 49973913914, Bun 1/12 attempts 1/2 (jobs 154040605908 and
+  // 154053379621): the first restored PTY prompt missed its 22s window on two
+  // slots, while all five cases passed alone. Keep that deadline intact
+  // and remove sibling process-tree overlap instead of relaxing the assertion.
+  'test/worker-deployment-continuation.integration.test.ts',
+  // Existing serial tail: real antigravity scheduled-turn recovery.
+  'test/worker-antigravity-scheduled-turn.integration.test.ts',
+  // ~172s measured; CI shard 6 missed the compact-capability user_notify
+  // window under 4-way heavy contention, 45/45 alone (run 49944584328).
+  'test/worker-codex-app-turn-routing.integration.test.ts',
+  // ~126s measured; the first-prompt-timeout notice hit its 40s bound in two
+  // attempts on shard 10, 8/8 alone (runs 49944584328 a1/a2).
+  'test/worker-restart-interruption-claude-notice.integration.test.ts',
+  // ~33s but a multi-step resume/recovery readiness suite; shard 11 never saw
+  // the "Startup command skipped (empty-hold-cap)" log in its window under load
+  // (run 49950388433). Same readiness-sensitive tier as the antigravity entry.
+  'test/worker-claude-resume-startup-recovery.integration.test.ts',
+  // worker-pi-cot's first case (pty, singleBatch=false) waits on the exact
+  // "Codex bridge fresh-empty:" attach event with a 15s boot budget. It times out
+  // only as the FIRST case of the file under the shard's cold-start herd: the
+  // same case passes 8/8 alone and in a full run with healthy capacity, and the
+  // identical assertion recurred on runs 50004238762 (shard 10, job
+  // 154139210235 and rerun 154176128557) and 50044654231 (shard 1, job
+  // 154276787955), while other heavy files were the victim on intervening runs.
+  // Controlled same-SHA probe (isolated, --cpus 2): one cold worker boot is
+  // 0.86-0.91s serially but 6.14-6.79s for eight simultaneous cold boots
+  // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
+  // Keep the 15s deadline intact and remove sibling overlap instead.
+  'test/worker-pi-cot.integration.test.ts',
+];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
-  ?? 'test/worker-antigravity-scheduled-turn.integration.test.ts')
+  ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
   .split(',').map(file => file.trim()).filter(Boolean));
 const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
 const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0

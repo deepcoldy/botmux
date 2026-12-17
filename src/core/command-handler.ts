@@ -48,7 +48,7 @@ import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
 import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
-import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability } from '../services/trigger-user-auth.js';
+import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
 import { requestMeegoLogin } from '../services/meego-auth.js';
@@ -136,7 +136,8 @@ import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import { generateAuthUrl, trackAuthorizationCodeRequest, getTokenStatus, resolveUserToken, listAuthorizedUsers, resolveOAuthRedirectUri, DOC_COMMENT_OAUTH_SCOPES, FEED_GROUP_OAUTH_SCOPES, isUsableOpenId } from '../utils/user-token.js';
-import { deliverUserAuthorizationCard } from './user-authorization-card.js';
+import { deliverUserAuthorizationCard, registerUserAuthorizationCardRecoveryHandler, type UserAuthorizationCardRecoveryBinding } from './user-authorization-card.js';
+import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 import { revokeAllTriggerUserAuth, revokeTriggerUserAuth } from '../services/revoke-trigger-user-auth.js';
 import { platformUnionIdFor, hostedTurnGrantSourceFromIngressRef } from './platform-credential-source.js';
 import { bytecloudBrokerEnabled } from './identity-policy.js';
@@ -174,7 +175,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { hostedIngressTurnSourceRef } from '../im/lark/transport/hosted-connection.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
@@ -258,6 +259,90 @@ import { runGroupContextSlashCommand } from './group-context-command.js';
 import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput, cliHasNoRawPassthroughSurface, narrowFramedPassthroughCommands, slashInvocationHasArgs } from './passthrough-commands.js';
 export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 import { antigravityTransport } from '../services/antigravity-transport.js';
+
+const LOCAL_LOGIN_CARD_RECOVERY_KIND = 'local-login-v1';
+
+interface LocalLoginRecoveryPayload {
+  requested: string[];
+  governed: boolean;
+  source: TriggerUserAuthCredentialSource;
+  /** Required for context-sensitive talk legs such as p2pOpen; old bindings stay fail-closed there. */
+  chatType?: 'p2p' | 'group';
+}
+
+function localLoginRecoveryPayload(value: unknown): LocalLoginRecoveryPayload | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (!Object.keys(candidate).every(key => ['requested', 'governed', 'source', 'chatType'].includes(key))) return null;
+  if (!Array.isArray(candidate.requested) || candidate.requested.length > 64
+    || candidate.requested.some(scope => typeof scope !== 'string' || !/^[a-z0-9_.:-]{1,256}$/i.test(scope))) return null;
+  if (typeof candidate.governed !== 'boolean' || !['auto', 'platform', 'local'].includes(String(candidate.source))) return null;
+  if (candidate.chatType !== undefined && candidate.chatType !== 'p2p' && candidate.chatType !== 'group') return null;
+  return {
+    requested: [...candidate.requested], governed: candidate.governed, source: candidate.source as TriggerUserAuthCredentialSource,
+    ...(candidate.chatType ? { chatType: candidate.chatType } : {}),
+  };
+}
+
+function localLoginRecoveryCurrent(binding: UserAuthorizationCardRecoveryBinding): boolean {
+  const payload = localLoginRecoveryPayload(binding.recovery.payload);
+  if (!payload) return false;
+  try {
+    const bot = getBot(binding.appId);
+    // Recovery uses the same admission tier as /login itself: operators, open
+    // bots and current talk-only grants are valid; p2pOpen requires the chatType
+    // captured at issuance, so old context-free bindings remain fail-closed.
+    return capabilityOn(bot.config.triggerUserAuth, 'lark-user') === payload.governed
+      && credentialSourceOf(bot.config.triggerUserAuth, 'lark-user') === payload.source
+      && loginRecoveryStillAllowed(binding.appId, binding.chatId, binding.openId, payload.chatType);
+  } catch { return false; }
+}
+
+function generateLocalAuthorization(cfg: BotConfig, requested: string[], openId?: string) {
+  syncHostedOAuthTransport(cfg);
+  const base = [
+    cfg.larkAppId, cfg.larkAppSecret, normalizeBrand(cfg.brand), requested, openId, cfg.openApiBaseUrl,
+  ] as const;
+  return cfg.clientAssertion
+    ? generateAuthUrl(...base, cfg.clientAssertion)
+    : generateAuthUrl(...base);
+}
+
+function trackLocalLoginCard(
+  binding: UserAuthorizationCardRecoveryBinding,
+  authUrl: string,
+  state: string,
+  persisted?: { scopes: string[]; expiresAt: number },
+) {
+  const cfg = getBot(binding.appId).config;
+  return trackAuthorizationCodeRequest({
+    appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, brand: normalizeBrand(cfg.brand),
+    openId: binding.openId, state, authUrl,
+    ...(persisted ? { scopes: persisted.scopes, expiresAt: persisted.expiresAt } : {}),
+    isCurrent: () => localLoginRecoveryCurrent(binding),
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+}
+
+function restartLocalLoginCard(binding: UserAuthorizationCardRecoveryBinding) {
+  const payload = localLoginRecoveryPayload(binding.recovery.payload);
+  if (!payload || !localLoginRecoveryCurrent(binding)) throw new Error('authorization policy changed');
+  const cfg = getBot(binding.appId).config;
+  const { authUrl, state } = generateLocalAuthorization(cfg, payload.requested, binding.openId);
+  return trackLocalLoginCard(binding, authUrl, state);
+}
+
+registerUserAuthorizationCardRecoveryHandler(LOCAL_LOGIN_CARD_RECOVERY_KIND, {
+  isCurrent: localLoginRecoveryCurrent,
+  resume: binding => {
+    if (!localLoginRecoveryCurrent(binding)) throw new Error('authorization policy changed');
+    const cfg = getBot(binding.appId).config;
+    syncHostedOAuthTransport(cfg);
+    return trackLocalLoginCard(binding, binding.authUrl, binding.state, binding);
+  },
+  restart: async binding => restartLocalLoginCard(binding),
+});
 
 /** Resolve the Antigravity transport for adapter-capability display/routing;
  *  an invalid env value fails safe to the terminal TUI rules (the wedge
@@ -6750,8 +6835,9 @@ export async function handleCommand(
         // Any reply carrying an authorization link reaches only the sender: a
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
+        const loginChatType = ds?.chatType ?? message.chatType;
         const authLinkReply = (text: string, privateCommand = '/login') => deliverAuthLink({
-          privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+          privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
           text,
           replyInPlace: content => sessionReply(rootId, content),
@@ -6790,19 +6876,19 @@ export async function handleCommand(
             botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
             openId,
             locale: loc,
-            privateChat: (ds?.chatType ?? message.chatType) === 'p2p',
+            privateChat: loginChatType === 'p2p',
             authorization: track(authUrl, state),
             ...(loginChatId ? { chatId: loginChatId } : {}),
             replyText: content => sessionReply(rootId, content),
             replyCard: card => sessionReply(rootId, card, 'interactive'),
             outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
             isCurrent: () => loginSourceStillCurrent('lark-user'),
-            restart: async () => {
-              const next = generateAuthUrl(
-                botCfg2.larkAppId, botCfg2.larkAppSecret, normalizeBrand(botCfg2.brand),
-                requested, openId, botCfg2.openApiBaseUrl, botCfg2.clientAssertion,
-              );
-              return track(next.authUrl, next.state);
+            recovery: {
+              kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
+              payload: {
+                requested: [...requested], governed: larkGoverned, source: larkSource,
+                ...(loginChatType ? { chatType: loginChatType } : {}),
+              },
             },
           });
         };
@@ -6981,8 +7067,7 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl, state } = generateAuthUrl(botCfg2.larkAppId, botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand), [], loginOpenId, botCfg2.openApiBaseUrl);
+          const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
           await localOAuthCardReply(authUrl, state, []);
           break;
         }
@@ -7122,14 +7207,7 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl, state: scopedState } = generateAuthUrl(
-            botCfg2.larkAppId,
-            botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand),
-            requested,
-            loginOpenId,
-            botCfg2.openApiBaseUrl,
-          );
+          const { authUrl: scopedUrl, state: scopedState } = generateLocalAuthorization(botCfg2, requested, loginOpenId);
           await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
           break;
         }
@@ -7193,13 +7271,8 @@ export async function handleCommand(
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl, state: tagAuthState } = generateAuthUrl(
-            botCfg2.larkAppId,
-            botCfg2.larkAppSecret,
-            normalizeBrand(botCfg2.brand),
-            FEED_GROUP_OAUTH_SCOPES,
-            loginOpenId,
-            botCfg2.openApiBaseUrl,
+          const { authUrl: tagAuthUrl, state: tagAuthState } = generateLocalAuthorization(
+            botCfg2, FEED_GROUP_OAUTH_SCOPES, loginOpenId,
           );
           await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
@@ -7208,14 +7281,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl, state } = generateAuthUrl(
-          botCfg2.larkAppId,
-          botCfg2.larkAppSecret,
-          normalizeBrand(botCfg2.brand),
-          [],
-          loginOpenId,
-          botCfg2.openApiBaseUrl,
-        );
+        const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
         await localOAuthCardReply(authUrl, state, []);
         break;
       }
@@ -7256,16 +7322,7 @@ export async function handleCommand(
         // 旧流程：文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 链接。
         const subCfg = getBot(larkAppId).config;
         const replyDocLogin = async () => {
-          const { authUrl } = generateAuthUrl(
-            subCfg.larkAppId,
-            subCfg.larkAppSecret,
-            normalizeBrand(subCfg.brand),
-            DOC_COMMENT_OAUTH_SCOPES,
-            // 归属到下这条 /subscribe-lark-doc 的人：订阅是他建立的，之后的评论
-            // 读写就按他的权限走。
-            message.senderId,
-            subCfg.openApiBaseUrl,
-          );
+          const { authUrl } = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
           await deliverAuthLink({
             privateChat: (ds.chatType ?? message.chatType) === 'p2p',
             openId: isUsableOpenId(message.senderId) ? message.senderId : undefined,

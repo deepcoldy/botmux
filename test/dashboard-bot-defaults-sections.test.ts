@@ -8,13 +8,14 @@ import {
   CardBehaviorSection,
   LarkToolBindingSection,
   LocalAddressSection,
-  OncallChatCounts,
+  OncallProfileChip,
+  HostedTransportChip,
   SenderTagSection,
   SessionGroupTagRow,
   SharedBotSandboxAdvice,
   TaskRoutingSection,
 } from '../src/dashboard/web/bot-defaults-page.js';
-import { fetchCliOptions, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { fetchCliOptions, fmtSince, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { createDashboardTranslator, type DashboardLocale } from '../src/dashboard/web/i18n.js';
 import { botProfileCapabilities, botProfileSectionProps } from '../src/dashboard/web/providers/profile.js';
 import { ui } from '../src/dashboard/web/ui.js';
@@ -358,7 +359,7 @@ describe('LarkToolBindingSection owner-fallback & TaskRoutingSection switches', 
   });
 });
 
-describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
+describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => {
   it('SharedBotSandboxAdvice renders accurately across browser/CLI/sandbox/wrapper/remote states', () => {
     const shared = {
       larkAppId: 'cli_demo', cliId: 'claude-code', sandboxMode: 'off',
@@ -462,30 +463,65 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     expect(wecom.injectMode).not.toBe(wecom.tr('roles.injectModeHint'));
   });
 
-  it('OncallChatCounts keeps bound vs autobound counts separate and follows locale switching', () => {
+  it('OncallProfileChip merges counts and last-enabled time into one compact chip with full detail in the tip', () => {
     const zh = createDashboardTranslator('zh');
     const en = createDashboardTranslator('en');
-    const render = (bot: { autoboundChatCount?: number; oncallChatCount?: number | null }) => {
+    const since = Date.UTC(2026, 6, 3, 8, 14, 44);
+    const render = (bot: Record<string, unknown>) => {
       let r!: TestRenderer.ReactTestRenderer;
-      act(() => { r = TestRenderer.create(createElement(OncallChatCounts, { bot })); });
+      act(() => { r = TestRenderer.create(createElement(OncallProfileChip, { bot: bot as BotDefaultsRow })); });
       activeRenderers.push(r);
       return r;
     };
-    const chipText = (r: TestRenderer.ReactTestRenderer) =>
-      r.root.findByProps({ 'data-oncall-chat-counts': true }).children.filter((c): c is string => typeof c === 'string').join('');
-    const helpText = (r: TestRenderer.ReactTestRenderer) =>
+    const chip = (r: TestRenderer.ReactTestRenderer) => r.root.findByProps({ 'data-oncall-profile-chip': true });
+    const label = (r: TestRenderer.ReactTestRenderer) =>
+      chip(r).findByProps({ className: 'bd-meta-chip-label' }).props.children as string;
+    // InfoTip 触发器的 aria-label 承载完整明细（关闭的 Popup 不进测试树）。
+    const tipText = (r: TestRenderer.ReactTestRenderer) =>
       String(r.root.find(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip')).props['aria-label'] ?? '');
 
+    // bound=0（新 daemon 明确报 0）+ 名单 1052：主文案让位给名单，明细里仍保留绑定 0。
     const r1 = render({ autoboundChatCount: 1052, oncallChatCount: 0 });
-    expect(chipText(r1)).toBe(`${zh('botDefaults.oncallBound', { count: 0 })} · ${zh('botDefaults.autobound', { count: 1052 })}`);
-    expect(helpText(r1)).toBe(zh('botDefaults.autoboundHelp'));
-    expect(chipText(render({ autoboundChatCount: 3, oncallChatCount: 2 }))).toBe(`${zh('botDefaults.oncallBound', { count: 2 })} · ${zh('botDefaults.autobound', { count: 3 })}`);
+    expect(label(r1)).toBe(zh('botDefaults.oncallChipAuto', { count: 1052 }));
+    expect(tipText(r1)).toBe([
+      zh('botDefaults.oncallTipBound', { count: 0 }),
+      zh('botDefaults.oncallTipAuto', { count: 1052 }),
+      zh('botDefaults.autoboundHelp'),
+    ].join('\n'));
+
+    // 有当前绑定数时主文案只说「值班 N 群」，两段长文案收进 tip。
+    const r2 = render({ autoboundChatCount: 3, oncallChatCount: 2 });
+    expect(label(r2)).toBe(zh('botDefaults.oncallChipBound', { count: 2 }));
+    expect(tipText(r2)).toContain(zh('botDefaults.oncallTipBound', { count: 2 }));
+    expect(tipText(r2)).toContain(zh('botDefaults.oncallTipAuto', { count: 3 }));
+
+    // 旧 daemon 不报 oncallChatCount（null/undefined）：主文案用名单，tip 省略绑定行。
     for (const oncallChatCount of [null, undefined]) {
-      expect(chipText(render({ autoboundChatCount: 7, oncallChatCount }))).toBe(zh('botDefaults.autobound', { count: 7 }));
+      const r = render({ autoboundChatCount: 7, oncallChatCount });
+      expect(label(r)).toBe(zh('botDefaults.oncallChipAuto', { count: 7 }));
+      expect(tipText(r)).not.toContain('oncallTipBound');
+      expect(tipText(r)).not.toContain(zh('botDefaults.oncallTipBound', { count: 0 }));
     }
+
+    // 只有当前绑定数：主文案 + 绑定明细，不出现名单行/帮助。
     const manualOnly = render({ autoboundChatCount: 0, oncallChatCount: 25 });
-    expect(chipText(manualOnly)).toBe(zh('botDefaults.oncallBound', { count: 25 }));
-    expect(manualOnly.root.findAll(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip'))).toHaveLength(0);
+    expect(label(manualOnly)).toBe(zh('botDefaults.oncallChipBound', { count: 25 }));
+    expect(tipText(manualOnly)).toBe(zh('botDefaults.oncallTipBound', { count: 25 }));
+
+    // 仅 since>0、两计数皆无（旧 daemon 不报绑定数）：显示「自动值班已启用」，
+    // tip 只给带歧义消除前缀的启用时间。
+    const sinceOnly = render({ autoboundChatCount: 0, oncallChatCount: null, defaultOncall: { enabled: true, since } });
+    expect(label(sinceOnly)).toBe(zh('botDefaults.oncallChipEnabled'));
+    expect(tipText(sinceOnly)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
+
+    // since 在关闭 oncall 后仍保留（开关往返会保留上次启用时间）：enabled=false
+    // 时不能声称「已启用」，主文案改为「值班已关闭」，tip 仍保留上次启用时间。
+    const sinceDisabled = render({ autoboundChatCount: 0, oncallChatCount: null, defaultOncall: { enabled: false, since } });
+    expect(label(sinceDisabled)).toBe(zh('botDefaults.oncallChipOff'));
+    expect(label(sinceDisabled)).not.toBe(zh('botDefaults.oncallChipEnabled'));
+    expect(tipText(sinceDisabled)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
+
+    // 没有任何可展示信息时不渲染胶囊。
     expect(render({ autoboundChatCount: 0, oncallChatCount: 0 }).toJSON()).toBeNull();
     expect(render({ autoboundChatCount: 0, oncallChatCount: null }).toJSON()).toBeNull();
     expect(render({}).toJSON()).toBeNull();
@@ -494,10 +530,49 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     vi.stubGlobal('window', { localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) } });
     vi.stubGlobal('document', { documentElement: { lang: '', dataset: {} } });
     act(() => { ui.setLocale('en'); });
-    const rEn = render({ autoboundChatCount: 1052, oncallChatCount: 0 });
-    const enText = `${chipText(rEn)}\n${helpText(rEn)}`;
-    expect(enText).toBe(`${en('botDefaults.oncallBound', { count: 0 })} · ${en('botDefaults.autobound', { count: 1052 })}\n${en('botDefaults.autoboundHelp')}`);
+    const rEn = render({ autoboundChatCount: 1052, oncallChatCount: 0, defaultOncall: { since } });
+    const enText = `${label(rEn)}\n${tipText(rEn)}`;
+    expect(enText).toContain(en('botDefaults.oncallChipAuto', { count: 1052 }));
+    expect(enText).toContain(en('botDefaults.oncallTipBound', { count: 0 }));
+    expect(enText).toContain(en('botDefaults.oncallTipAuto', { count: 1052 }));
+    expect(enText).toContain(en('botDefaults.oncallTipSince', { time: fmtSince(since) }));
     expect(enText).not.toMatch(/[一-鿿]/);
+  });
+
+  it('HostedTransportChip renders the compact hosted/pending capsule and gates the action', () => {
+    const zh = createDashboardTranslator('zh');
+    const render = (bot: Record<string, unknown>, onRevertDirect?: () => void) => {
+      let r!: TestRenderer.ReactTestRenderer;
+      act(() => { r = TestRenderer.create(createElement(HostedTransportChip, { bot: bot as BotDefaultsRow, onRevertDirect })); });
+      activeRenderers.push(r);
+      return r;
+    };
+    const action = (r: TestRenderer.ReactTestRenderer) =>
+      r.root.findAllByProps({ 'data-action': 'open-revert-direct' });
+    const tipLabel = (r: TestRenderer.ReactTestRenderer) =>
+      String(r.root.find(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip')).props['aria-label'] ?? '');
+
+    const hosted = render({ transportMode: 'hosted' }, () => {});
+    expect(hosted.root.findByProps({ 'data-hosted-transport': 'hosted' })).toBeDefined();
+    expect(hosted.root.findByProps({ className: 'bd-meta-chip-label' }).props.children).toBe(zh('revertDirect.hostedChip'));
+    expect(action(hosted)).toHaveLength(1);
+    expect(action(hosted)[0]!.props.children).toBe(zh('revertDirect.chipRevert'));
+    // 说明文字也要进无障碍名，不能只剩标题。
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedTitle'));
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedDescription'));
+
+    const pending = render({ transportMode: 'direct', revertDirectPending: true }, () => {});
+    expect(pending.root.findByProps({ 'data-hosted-transport': 'pending' })).toBeDefined();
+    expect(pending.root.findByProps({ className: 'bd-meta-chip-label' }).props.children).toBe(zh('revertDirect.pendingChip'));
+    expect(action(pending)[0]!.props.children).toBe(zh('revertDirect.chipResume'));
+
+    // 无 host 权限：只读状态胶囊仍在，但不渲染动作按钮。
+    const readOnly = render({ transportMode: 'hosted' });
+    expect(readOnly.root.findByProps({ 'data-hosted-transport': 'hosted' })).toBeDefined();
+    expect(action(readOnly)).toHaveLength(0);
+
+    // 直连且无 pending：不渲染。
+    expect(render({ transportMode: 'direct' }, () => {}).toJSON()).toBeNull();
   });
 
   it('CardBehaviorSection shows and saves costDisplay for Feishu bots and hides it when supportedFields narrows to WeCom', async () => {

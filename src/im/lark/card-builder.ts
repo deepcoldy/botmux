@@ -193,7 +193,7 @@ export function buildTurnTerminalFooterPatch(
   locale?: Locale,
   /** A newer turn is already running: the card's turn ended, but the session
    * is not awaiting input. */
-  opts: { superseded?: boolean } = {},
+  opts: { superseded?: boolean; compact?: boolean } = {},
 ): { content: string; alreadyApplied: boolean } | undefined {
   let card: any;
   try { card = JSON.parse(cardJson); } catch { return undefined; }
@@ -201,6 +201,11 @@ export function buildTurnTerminalFooterPatch(
   const footer = findCardElementById(card.body.elements, REPLY_CARD_FOOTER_ELEMENT_ID);
   if (footer?.tag !== 'markdown' || typeof footer.content !== 'string' || !footer.content.trim()) {
     return undefined;
+  }
+  // Compact replies already convey normal completion. Never leave an
+  // authorization wait on the card when the final event closes it.
+  if (opts.compact && kind === 'completed' && !carriesAwaitingAuthorizationReceipt(footer.content)) {
+    return { content: footer.content, alreadyApplied: true };
   }
   // A waiting authorization receipt is deliberately replaceable by its final
   // authorized/ordinary completion. Every other terminal receipt remains the
@@ -1356,12 +1361,15 @@ const MODEL_FALLBACK_NOTICE_TEXT_SIZE = 'x-small';
 
 function pushStreamBody(
   elements: any[],
-  opts: { cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
+  opts: { hideRuntime?: boolean; cliId?: CliId; status: StreamStatus; usageLimit?: CliUsageLimitState; displayMode: DisplayMode; imageKey?: string; cliName: string; locale?: Locale; usage?: CardUsageSnapshot; screenshotUnavailable?: boolean; activity?: boolean | StreamCardLabel; footerPreferences?: ReplyFooterPreferences },
 ): void {
   const { cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable } = opts;
   const activity = opts.activity;
   const waiting = waitingCardLabel(status, activity);
-  if (waiting) {
+  // The header already shows tool execution. Inserting a second row on every
+  // call shifts all subsequent progress content until the tool returns.
+  const hasActivity = status === 'working' && activity && typeof activity === 'object' && 'activity' in activity;
+  if (waiting && !(waiting.reason === 'tool' && hasActivity && activity.activity === 'tool')) {
     // The first observation of a wait can land on elapsedSeconds === 0; never
     // render the translationese "已等待 0 秒 ·" prefix — the hint alone is the
     // useful content until at least one second has elapsed.
@@ -1372,7 +1380,7 @@ function pushStreamBody(
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_waiting', text_size: 'notation_small_v2',
       content: elapsed ? `${elapsed} · ${hint}` : hint });
   }
-  if (status === 'working' && activity && typeof activity === 'object' && 'activity' in activity) {
+  if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
     const hint = (cliId === 'codex-app' || cliId === 'antigravity')
@@ -1417,6 +1425,24 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
+  const notes = usage?.commentary;
+  if (notes?.length && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+    // Render model prose as literal text. Never resolve mentions, images or actions.
+    const note = (content: string) => ({
+      tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
+    });
+    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+      note(notes[notes.length - 1]));
+    if (notes.length > 1) elements.push({
+      tag: 'collapsible_panel', expanded: false,
+      header: {
+        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
+        icon_position: 'right', icon_expanded_angle: -180,
+      },
+      elements: notes.slice(0, -1).reverse().map(note),
+    });
+  }
   if (usage?.taskProgress) {
     const settledIdle = status === 'idle' && isTaskProgressSettled(usage.taskProgress);
     const planElements = buildTaskProgressElements(usage.taskProgress, {
@@ -1435,7 +1461,7 @@ function pushStreamBody(
   const usageSeg = usage
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
-  const runtimeSeg = usage ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
+  const runtimeSeg = usage && !opts.hideRuntime ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
   if (usageSeg || runtimeSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
@@ -1542,7 +1568,9 @@ export function buildStreamingCard(
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  pushStreamBody(elements, { cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
+  const effortControl = !adoptMode && usage?.reasoningControl;
+  const hideRuntime = !!(effortControl && effortControl.inline && effortControl.choices.length);
+  pushStreamBody(elements, { hideRuntime, cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
   // ── 上下文余量：**不再单独渲染一行** ────────────────────────────────────
   // 曾经这里 push 过一行 `📊 上下文 N%`，但卡片下方本来就有 usage footer
@@ -1716,8 +1744,7 @@ export function buildStreamingCard(
       { action: 'toggle_substitute', desired: substituteControl.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
-  const effortControl = !adoptMode && usage?.reasoningControl;
-  const hasEffortControl = !!effortControl && effortControl.choices.length > 0;
+  const hasEffortControl = !!effortControl && !effortControl.inline && effortControl.choices.length > 0;
   const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
@@ -1792,7 +1819,7 @@ export function buildStreamingCard(
       elements: foldedMorePanelElements,
     });
   }
-  if (effortControl && effortControl.choices.length > 0) {
+  if (effortControl && !effortControl.inline && effortControl.choices.length > 0) {
     const onlyloops = effortControl.onlyloops;
     if (onlyloops?.modelPicker) {
       const current = onlyloops.currentModel;

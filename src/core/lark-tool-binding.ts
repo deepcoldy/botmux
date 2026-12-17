@@ -126,13 +126,13 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
 /**
  * Which identity publication model a spawn runs.
  *
- * - `proven`: the Linux managed entry proves its execution over the loopback
+ * - `proven`: a supported managed entry proves its execution over the loopback
  *   current-execution channel and receives the identity CONTENT in memory; no
  *   token is written to disk. Requires the daemon loopback to be reachable
  *   inside the sandbox, so network-isolated sandboxes (`--unshare-net`, or a
  *   slirp policy that does not share host loopback) are excluded.
  * - `single`: every other path (adopt / remote / external app-server /
- *   workflow / non-Lark transport / non-Linux / loopback-isolated sandbox)
+ *   workflow / non-Lark transport / unsupported platform or backend / loopback-isolated sandbox)
  *   keeps the legacy single-snapshot file that is overwritten or removed on
  *   every turn.
  *
@@ -147,10 +147,16 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
  */
 export type IdentityStorageModel = 'single' | 'proven';
 
+function platformSupportsProven(platform: NodeJS.Platform, backendType?: LarkToolBindingFacts['backendType']): boolean {
+  return platform === 'linux' || (platform === 'darwin' && (backendType === 'pty' || backendType === 'tmux'));
+}
+
 export function resolveIdentityStorageModel(input: {
   /** A live protected relay verifies the original process on each exact route. */
   attestedLoopback?: boolean;
   platform: NodeJS.Platform;
+  /** The managed terminal backend, when this decision is for a terminal launch. */
+  backendType?: LarkToolBindingFacts['backendType'];
   binding: boolean;
   /** Whether a local sandbox actually wraps the spawn (worker spawn fact). */
   sandboxEngaged: boolean;
@@ -158,13 +164,14 @@ export function resolveIdentityStorageModel(input: {
    *  fact: false under --unshare-net and under a slirp policy). */
   loopbackShared: boolean;
 }): IdentityStorageModel {
-  if (input.platform !== 'linux' || !input.binding) return 'single';
+  if (!platformSupportsProven(input.platform, input.backendType) || !input.binding) return 'single';
+  if (input.platform === 'darwin' && !input.loopbackShared) return 'single';
   if (input.sandboxEngaged && !input.loopbackShared && input.attestedLoopback !== true) return 'single';
   return 'proven';
 }
 
 /** Structural half the daemon can check independently of the worker: proven
- *  requires Linux and the managed lark-tool binding (adopt / remote / external
+ *  requires a supported platform/backend and the managed lark-tool binding (adopt / remote / external
  *  app-server / workflow / apiOnly / disabled transport are structurally
  *  single). Sandbox engagement and loopback reachability are deliberately NOT
  *  inputs here — they are spawn-time facts only the worker has. The daemon
@@ -174,7 +181,8 @@ export function resolveIdentityStorageModel(input: {
 export function identityBindingAllowsProven(input: Parameters<typeof usesLarkToolBinding>[0] & {
   platform: NodeJS.Platform;
 }): boolean {
-  return input.platform === 'linux' && usesLarkToolBinding(input);
+  if (input.platform === 'darwin' && input.headless) return false;
+  return platformSupportsProven(input.platform, input.backendType) && usesLarkToolBinding(input);
 }
 
 /** Clean up managed lark-cli binding files and wrappers when binding is disabled. */

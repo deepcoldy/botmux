@@ -117,6 +117,7 @@ import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { deliverWithDispatchTurnProtocol, dispatchTurnProtocolContextForInbound, hasBoundDispatchKickoff, selectDispatchKickoffContent } from './core/dispatch-turn-protocol.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
+import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver } from './core/ask-broker.js';
@@ -413,7 +414,7 @@ import {
   durableDirectSessionControlEvent,
   durableLarkSessionControlPartitionPrefix,
 } from './services/durable-lark-session-control.js';
-import { failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
+import { canAdmitScheduledCapacityReplay, failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
 import { clearRecoveredRemoteTurnMarker } from './services/failed-turn-retry.js';
 import { startQuotaFallbackChainSwitch } from './core/quota-fallback-chain-switch.js';
 import {
@@ -945,6 +946,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { restoreUserAuthorizationCards } from './core/user-authorization-card.js';
 import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
@@ -1046,6 +1048,8 @@ import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedu
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
+  assertScheduledReplayAuthority,
+  assertScheduledReplayPrincipal,
   prepareScheduledRecoveryRun,
   reconcileScheduledDelivery,
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
@@ -1056,6 +1060,7 @@ import {
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
 } from './core/scheduled-send.js';
+import { advanceDeferredScheduleReplay } from './core/deferred-schedule-replay.js';
 import { markScheduleRunLogDelivered } from './services/schedule-run-log-store.js';
 import { backfillOwnerUnionId, claimCardLocation, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
 import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
@@ -3343,6 +3348,9 @@ let vcMeetingConsumerDeliveryCapsOverrideForTest: {
   maxRenderedChars: number;
 } | undefined;
 let vcMeetingAllowCrossAppLocalReceiverForTest = false;
+// Test fault injection: force the next profile-member retirement for the given
+// memberId to fail, exercising the removal-pending retry/settlement branches.
+let vcMeetingForceRemoveMemberFailureForTest: { memberId: string; message: string } | undefined;
 
 function vcMeetingConsumerUsesLocalReceiver(agentAppId: string): boolean {
   return agentAppId === selfDaemonLarkAppId
@@ -3598,23 +3606,89 @@ function vcMeetingLocalBotConfig(larkAppId: string): BotConfig | undefined {
   return getAllBots().find(bot => bot.config.larkAppId === larkAppId)?.config;
 }
 
+/** One read of bots.json summarized for VC consumer selection. */
+interface VcBotConfigSnapshot {
+  /**
+   * ok: readable & parsed; absent: no config file (registry-driven deployment /
+   * unit tests); invalid: file exists but is malformed or fails validation.
+   */
+  status: 'ok' | 'absent' | 'invalid';
+  rows: BotConfig[];
+  /** App IDs whose EVERY row is disabled (duplicate enabled rows keep the app selectable). */
+  disabledOnlyAppIds: Set<string>;
+}
+
+function readVcBotConfigSnapshot(): VcBotConfigSnapshot {
+  try {
+    const rows = loadBotConfigs();
+    const seen = new Set<string>();
+    const enabled = new Set<string>();
+    for (const cfg of rows) {
+      const id = cfg?.larkAppId;
+      if (!id) continue;
+      seen.add(id);
+      if (!isBotEntryDisabled(cfg)) enabled.add(id);
+    }
+    const disabledOnlyAppIds = new Set<string>();
+    for (const id of seen) if (!enabled.has(id)) disabledOnlyAppIds.add(id);
+    return { status: 'ok', rows, disabledOnlyAppIds };
+  } catch (err: any) {
+    // A missing file is the normal registry-driven case (env-registered bots,
+    // isolated tests): there is no on-disk disabled fact, so selection falls back
+    // to the in-memory registry rather than failing closed. A present-but-broken
+    // config is a real fault and direct selection paths reject it.
+    // Only a genuinely absent DEFAULT config is the registry-driven/unit-test
+    // case (BotConfigNotFoundError). A raw ENOENT on an explicit pinned
+    // BOTS_CONFIG that was deleted is a broken authority and stays invalid
+    // (fail-closed), not "absent".
+    if (err?.name === 'BotConfigNotFoundError') {
+      return { status: 'absent', rows: [], disabledOnlyAppIds: new Set() };
+    }
+    logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
+    return { status: 'invalid', rows: [], disabledOnlyAppIds: new Set() };
+  }
+}
+
 function vcMeetingConfiguredBotConfigs(): BotConfig[] {
+  const snapshot = readVcBotConfigSnapshot();
   const configs = new Map<string, BotConfig>();
   for (const bot of getAllBots()) {
     configs.set(bot.config.larkAppId, bot.config);
   }
-  try {
-    for (const cfg of loadBotConfigs()) {
-      if (cfg.larkAppId && !configs.has(cfg.larkAppId)) configs.set(cfg.larkAppId, cfg);
+  if (snapshot.status === 'ok') {
+    for (const cfg of snapshot.rows) {
+      const id = cfg.larkAppId;
+      if (!id) continue;
+      const existing = configs.get(id);
+      if (!existing) {
+        configs.set(id, cfg);
+      } else if (isBotEntryDisabled(existing) && !isBotEntryDisabled(cfg)) {
+        // Duplicate App-ID rows: prefer an enabled row over a disabled one so
+        // the chosen runtime config does not depend on row order.
+        configs.set(id, cfg);
+      }
     }
-  } catch (err) {
-    logger.warn(`[vc-agent] failed to load bots.json for meeting consumer candidates: ${err instanceof Error ? err.message : String(err)}`);
+    // Exclude disabled-only apps even when an in-memory registry copy is stale
+    // (registered while enabled, then the row was flipped to disabled on disk).
+    for (const id of snapshot.disabledOnlyAppIds) configs.delete(id);
   }
+  // absent/invalid: keep the in-memory registry seed (best-effort legacy path).
   return [...configs.values()];
 }
 
 function vcMeetingConfiguredBotConfig(larkAppId: string): BotConfig | undefined {
   return vcMeetingConfiguredBotConfigs().find(cfg => cfg.larkAppId === larkAppId);
+}
+
+/**
+ * Gate for DIRECT selection paths (explicit `agentCandidates`, profile
+ * activation). Rejects when the config is malformed (fail closed) or the app is
+ * disabled-only. An absent config defers to the registry/online gates, and an
+ * app with at least one enabled duplicate row is allowed.
+ */
+function vcMeetingSelectionRejected(larkAppId: string, snapshot: VcBotConfigSnapshot = readVcBotConfigSnapshot()): boolean {
+  if (snapshot.status === 'invalid') return true;
+  return snapshot.disabledOnlyAppIds.has(larkAppId);
 }
 
 export type VcMeetingJoinProfileResult =
@@ -3771,10 +3845,12 @@ function vcMeetingConsumerCandidateFromConfig(cfg: BotConfig): VcMeetingConsumer
 }
 
 function vcMeetingConsumerCandidates(cfg: VcMeetingAgentConfig): VcMeetingConsumerAgentConfig[] {
+  const snapshot = readVcBotConfigSnapshot();
   const configuredCandidates = cfg.meetingConsumer?.agentCandidates;
   if (configuredCandidates && configuredCandidates.length > 0) {
     const candidates = configuredCandidates.filter(candidate =>
       candidate.larkAppId
+      && !vcMeetingSelectionRejected(candidate.larkAppId, snapshot)
       && vcMeetingConsumerBotOnline(candidate.larkAppId),
     );
     if (candidates.length === 0) {
@@ -5457,7 +5533,15 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       persist: () => sessionStore.updateSession(ds.session),
     });
   }
+  const deferredReplayHandoff = ds.session.failedTurnRecovery?.scheduleReplay
+    ? advanceDeferredScheduleReplay(ds, turnId, () => sessionStore.updateSession(ds.session)) : undefined;
   if (turnId.startsWith('schedule:')) {
+    const verifyReplayAuthority = () => {
+      if (ds.session.failedTurnRecovery?.turnId !== turnId || !ds.session.failedTurnRecovery.scheduleReplay) return;
+      const taskId = parseScheduledTurnId(turnId);
+      assertScheduledReplayAuthority(ds.session, turnId, taskId ? scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId) : undefined);
+    };
+    verifyReplayAuthority();
     const modeAtStart = configuredCliExecutionMode(getBot(ds.larkAppId).config);
     const authAtStart = triggerUserAuthEnabledFor(ds);
     const clearControlActor = () => {
@@ -5482,6 +5566,7 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       try {
         await preparation;
         const assertStable = () => {
+          verifyReplayAuthority();
           if (configuredCliExecutionMode(getBot(ds.larkAppId).config) !== modeAtStart
             || triggerUserAuthEnabledFor(ds) !== authAtStart) {
             throw new Error('CLI execution policy changed during scheduled turn admission');
@@ -5517,12 +5602,14 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       }
     };
     if (modeAtStart === 'native' || !authAtStart) {
-      return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId, true)
-        .then(() => prepareNativeScheduledControlIdentity(ds, turnId)));
+      const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId, true)
+        .then(() => prepareNativeScheduledControlIdentity(ds, turnId));
+      return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
     }
     // managed delegated turn 不再保留 native 控制人证明；即时查询另有模式门控。
     clearControlActor();
-    return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId));
+    const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId);
+    return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
   }
   if (!triggerUserAuthEnabledFor(ds)) return;
   bindHostedTurnSource(ds, turnId);
@@ -5570,6 +5657,9 @@ async function dispatchUserForTurn(ds: DaemonSession, turnId: string, opts: { ke
   const active = ds.activeInteractiveTurn;
   const recoveryCaller = ds.session.failedTurnRecovery?.turnId === turnId
     ? ds.session.failedTurnRecovery.caller : undefined;
+  // A host replay of a non-person turn does not acquire a grant by looking
+  // up another turn on the same reply root.
+  if (recoveryCaller && !recoveryCaller.requestUserOpenId) return undefined;
   const caller = recoveryCaller ?? (active?.turnId === turnId ? active.caller : dispatchCallerFromReply(ds.larkAppId, reply));
   // A positively identified human already has a platform identity. Their turn
   // does not depend on the unrelated delegation store being readable.
@@ -5891,6 +5981,9 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     identity = resolveScheduledRunIdentity(task, ds.larkAppId,
       (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId));
   }
+  if (ds.session.failedTurnRecovery?.scheduleReplay) {
+    assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
+  }
   const senderOpenId = identity.ok ? identity.openId : undefined;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
@@ -6028,6 +6121,7 @@ async function prepareNativeScheduledControlIdentity(ds: DaemonSession, turnId: 
     assertCurrent: () => assertScheduledAuthorityCurrent(authority,
       scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId!), { turnId, allowCompleted: true }),
   });
+  if (ds.session.failedTurnRecovery?.scheduleReplay) assertScheduledReplayPrincipal(ds.session, turnId, actor);
   if (actor) {
     noteSenderUnionId(ds.larkAppId, actor.openId, actor.unionId);
     (ds.scheduledControlActors ??= new Map()).set(turnId, actor);
@@ -7724,6 +7818,7 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
           retainKeys: [...new Set([...configured, ...(liveBot.config.blockedUsers ?? [])])],
         });
         republishResolvedAllowedUsers(larkAppId, applied.resolved);
+        restoreUserAuthorizationCards();
         if (!applied.failed) {
           logger.info(
             `[${larkAppId}] allowedUsers resolve retry succeeded: ${applied.resolved.join(', ') || '(empty — entries definitively gone)'}`,
@@ -11464,6 +11559,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     return jsonRes(res, 403, { ok: false, error: 'session_identity_incomplete' });
   }
 
+  const legacyPublishFallback = body?.legacyPublishFallback === true;
   // Machine-wide multi-topic orchestration kill-switch. This daemon route is
   // the authoritative sink that actually creates a new sub-project topic: the
   // CLI never sends the seed itself, it posts here and the daemon performs the
@@ -11473,9 +11569,13 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   // CLI-side gate in cmdDispatch cannot cover for a hand-rolled POST. Mirror the
   // workflow feature's daemon-side 409. Appending to an existing topic via
   // `dispatch --into` never reaches this route, so only new-topic creation is
-  // refused.
-  if (!isMultiTopicOrchestrationEnabled()) {
+  // refused. The narrowly validated legacy-publish marker is the sole exception:
+  // it sends the seed but returns before creating any orchestration binding.
+  if (!isMultiTopicOrchestrationEnabled() && !legacyPublishFallback) {
     return jsonRes(res, 409, { ok: false, error: 'multi_topic_disabled' });
+  }
+  if (legacyPublishFallback && isMultiTopicOrchestrationEnabled()) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_legacy_publish_fallback' });
   }
 
   // An isolated pane that calls this route directly (capability-authenticated,
@@ -11502,7 +11602,8 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     : [];
   const targetAppIds = stringArray(body?.targetAppIds);
   const replyRequested = body?.resultDelivery === 'reply';
-  if (body?.resultDelivery !== undefined && !replyRequested) {
+  if (body?.resultDelivery !== undefined && !replyRequested
+    && !(legacyPublishFallback && body.resultDelivery === 'publish')) {
     return jsonRes(res, 400, { ok: false, error: 'bad_result_delivery' });
   }
   if (replyRequested && (targetAppIds.length !== 1 || body?.hasLegacyBots === true || !acceptanceRequested
@@ -11521,6 +11622,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   const rawRequestedLaunch = body?.requestedLaunch;
   const rawEffectiveRuntime = body?.effectiveRuntime;
   const hasLaunchSpec = rawRequestedLaunch !== undefined || rawEffectiveRuntime !== undefined;
+  if (legacyPublishFallback && (body.resultDelivery !== 'publish'
+    || targetAppIds.length !== 1 || !acceptanceRequested || body?.hasLegacyBots === true
+    || !title || !purpose || hasLaunchSpec)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_legacy_publish_fallback' });
+  }
   // Zod-parse both sides at the daemon boundary so a malformed enum, extra key,
   // or missing model can never reach on-disk bindings — nor (via
   // applyDispatchLaunchBinding) the codex `-c model_reasoning_effort=` argv.
@@ -11551,6 +11657,9 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
     existingDispatch: false,
   });
   if (!dispatchPolicy.ok) return jsonRes(res, 403, dispatchPolicy);
+  if (legacyPublishFallback && dispatchPolicy.projectMode) {
+    return jsonRes(res, 409, { ok: false, error: 'legacy_fallback_project_mode_unsupported' });
+  }
 
   // The classic `--repo` path is now subject to the same target-authoritative
   // dispatch launch policy that gates the direct-IPC coordinator: when a launch
@@ -11597,6 +11706,9 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       error: 'dispatch_seed_send_failed',
       detail: error instanceof Error ? error.message : String(error),
     });
+  }
+  if (legacyPublishFallback) {
+    return jsonRes(res, 200, { ok: true, dispatchRoot, mode: 'legacy-fallback' });
   }
   if (requestedLaunch && effectiveRuntime) {
     registerDispatchLaunchBinding(config.session.dataDir, {
@@ -17673,6 +17785,8 @@ function vcMeetingConsumerCardForSession(
           agentLabel: vcMeetingConsumerBotDisplayLabel(profile.agentAppId),
           ...(selected ? { activationStatus: selected.status === 'paused' ? 'failed' : selected.status } : {}),
           ...(selected?.activationError ? { activationError: selected.activationError } : {}),
+          ...(selected?.removalPending ? { removalPending: true } : {}),
+          ...(selected?.retirementError ? { retirementError: selected.retirementError } : {}),
         };
       }),
       defaultMode: cfg.meetingConsumer?.defaultMode === 'agents' ? 'agents' : 'listenOnly',
@@ -20487,10 +20601,32 @@ function vcMeetingLatestProfileMember(
     .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
 }
 
+/** Latest receiver-side projection for a profile. When `strict` is set an
+ *  unreadable/corrupt store throws instead of being reported as "no projection",
+ *  so retirement decisions never mistake an unknown authority for an absent one. */
+function vcMeetingLatestReceiverProfileProjection(
+  session: VcMeetingDaemonSession,
+  memberId: string,
+  strict = false,
+): ReturnType<typeof listVcMeetingMemberProjections>[number] | undefined {
+  return listVcMeetingMemberProjections(config.session.dataDir, {
+    listenerAppId: session.larkAppId,
+    meetingId: session.state.meeting.id,
+  }, strict ? { ioErrors: 'throw' } : {})
+    .filter(member => member.memberId === memberId)
+    .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+}
+
 function vcMeetingRuntimeAgentForProfile(
   profile: VcMeetingConsumerProfileConfig,
   status: VcMeetingRuntimeSelectedAgent['status'],
-  opts: { activationError?: string; deliveryProfileHash?: string } = {},
+  opts: {
+    activationError?: string;
+    deliveryProfileHash?: string;
+    removalPending?: boolean;
+    retirementError?: string;
+    disabledFrozen?: boolean;
+  } = {},
 ): VcMeetingRuntimeSelectedAgent {
   const filter = vcMeetingCanonicalProfileFilter(profile);
   return {
@@ -20502,6 +20638,9 @@ function vcMeetingRuntimeAgentForProfile(
     ...(profile.instructions ? { instructions: profile.instructions } : {}),
     status,
     ...(opts.activationError ? { activationError: opts.activationError.slice(0, 500) } : {}),
+    ...(opts.removalPending ? { removalPending: true } : {}),
+    ...(opts.retirementError ? { retirementError: opts.retirementError.slice(0, 500) } : {}),
+    ...(opts.disabledFrozen ? { disabledFrozen: true } : {}),
     ...(filter ? { filter } : {}),
     responseMode: profile.responseMode,
     listenerPlacement: profile.listenerDelivery?.placement ?? 'auto',
@@ -22712,7 +22851,22 @@ async function removeVcMeetingProfileMember(
   selected: VcMeetingRuntimeSelectedAgent,
 ): Promise<void> {
   const prior = vcMeetingLatestProfileMember(session, selected.memberId);
-  if (!prior || prior.status === 'removed') return;
+  if (!prior || prior.status === 'removed') {
+    // The receiver registers before the hub projection, so an active
+    // receiver-only orphan can survive with no live hub member. The hub removal
+    // path cannot clear it. Never report success here: callers would otherwise
+    // wipe removalPending / clear the runtime row while the receiver stays active
+    // (#5477; full transactional compensation tracked in #5463). A strict read
+    // also makes an unreadable/corrupt receiver store fail rather than look empty.
+    const receiverLatest = vcMeetingLatestReceiverProfileProjection(session, selected.memberId, true);
+    if (receiverLatest && receiverLatest.status !== 'removed') {
+      throw new Error('receiver projection 仍为 active，缺少可退役的 hub member');
+    }
+    return;
+  }
+  if (vcMeetingForceRemoveMemberFailureForTest?.memberId === selected.memberId) {
+    throw new Error(vcMeetingForceRemoveMemberFailureForTest.message);
+  }
   const memberKey = {
     listenerAppId: prior.listenerAppId,
     meetingId: prior.meetingId,
@@ -22791,6 +22945,11 @@ async function activateVcMeetingConsumerProfile(
   listenerChatId: string,
   opts: { deliveryProfileHash?: string } = {},
 ): Promise<VcMeetingRuntimeSelectedAgent> {
+  // Direct profile activation bypasses candidate filtering; enforce the same
+  // disabled-only / unreadable-config gate before any membership or pin call.
+  if (vcMeetingSelectionRejected(profile.agentAppId)) {
+    throw new Error(`VC meeting consumer agent ${profile.agentAppId} is disabled or its configuration is unreadable`);
+  }
   const candidate: VcMeetingConsumerAgentConfig = {
     larkAppId: profile.agentAppId,
     ...(profile.label ? { label: profile.label } : {}),
@@ -22823,6 +22982,15 @@ function reconcileVcMeetingRestoredProfileMemberships(
   if (!listenerChatId) return { activations: [], pauses: [] };
   const unresolved: VcMeetingConsumerProfileConfig[] = [];
   const pauses: VcMeetingRuntimeSelectedAgent[] = [];
+  // Current on-disk disabled authority. A plain active entry (no removalPending
+  // marker) must also be excluded when its App is disabled-only: the marker
+  // only covers the failed-retirement subset. 'absent' defers to the registry;
+  // 'invalid' is an unknown authority and the resume gate leaves memberships
+  // untouched. Only a readable 'ok' snapshot yields a disabled fact here.
+  const currentSnapshot = readVcBotConfigSnapshot();
+  const disabledOnlyAppIds = currentSnapshot.status === 'ok'
+    ? currentSnapshot.disabledOnlyAppIds
+    : new Set<string>();
   session.selectedAgents = session.selectedAgents.map((selected) => {
     const profile = vcMeetingProfileFromRuntimeAgent(selected);
     const frozen = vcMeetingRuntimeAgentForProfile(profile, selected.status, {
@@ -22830,7 +22998,35 @@ function reconcileVcMeetingRestoredProfileMemberships(
       ...(selected.deliveryProfileHash
         ? { deliveryProfileHash: selected.deliveryProfileHash }
         : {}),
+      ...(selected.removalPending ? { removalPending: true } : {}),
+      ...(selected.retirementError ? { retirementError: selected.retirementError } : {}),
+      ...(selected.disabledFrozen ? { disabledFrozen: true } : {}),
     });
+    // A removal-pending entry had a failed durable retirement and its delivery
+    // epoch may already be abandoned. Never resurrect it to active on restart
+    // (which would fan out to stream_abandoned); keep it non-deliverable until
+    // retirement is retried/succeeds (#5463).
+    if (selected.removalPending) return frozen;
+    // The App is disabled-only in the current config. Even a plain active row
+    // with a matching active durable member must not be restored to a delivery
+    // reader. Freeze it non-active and do not enqueue activation/pause. The
+    // `disabledFrozen` marker keeps it visible to the close lifecycle (so a
+    // durable-close record is not discarded and its member can be settled /
+    // timeout-retired); injection still only takes `active`, so no fan-out.
+    // Durable member retirement/compensation is tracked with #5463.
+    if (disabledOnlyAppIds.has(selected.agentAppId)) {
+      // Preserve persisted operator/backpressure pause intent: a paused row is
+      // already non-delivering and stays in the close member set; collapsing it
+      // to failed would lose the distinction needed on re-enable.
+      if (selected.status === 'paused') return frozen;
+      return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+        activationError: '该 agent App 已停用，重启恢复时不恢复投递',
+        disabledFrozen: true,
+        ...(selected.deliveryProfileHash
+          ? { deliveryProfileHash: selected.deliveryProfileHash }
+          : {}),
+      });
+    }
     const member = vcMeetingLatestProfileMember(session, selected.memberId);
     if (member && vcMeetingProfileMemberSemanticsMatchRuntime(member, frozen, listenerChatId)) {
       // Runtime paused is the durable operator/backpressure intent. It is
@@ -22881,6 +23077,13 @@ async function resumeVcMeetingRestoredProfileMemberships(
   if (activations.length > 0 && session.consumerClosingRequested) return;
   const listenerChatId = session.listenerChatId ?? configuredVcMeetingListenerChatId(cfg);
   if (!listenerChatId) return;
+  // A malformed/unreadable config is an unknown authority: do not remove paused
+  // members or activate profiles (which could fail after a deletion). Leave the
+  // durable memberships untouched for a later retry once config is readable.
+  if (readVcBotConfigSnapshot().status === 'invalid') {
+    logger.warn('[vc-agent] skip restored profile membership resume: bots.json is unreadable');
+    return;
+  }
   session.consumerSelectionApplying = true;
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
   try {
@@ -22980,7 +23183,24 @@ async function applyVcMeetingConsumerProfileSelection(
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
   try {
     clearVcMeetingConsumerSelectionTimer(session);
-    const resolution = vcMeetingConsumerProfileResolutionForSession(session, cfg, selectedProfileIds);
+    const resolvedSelection = vcMeetingConsumerProfileResolutionForSession(session, cfg, selectedProfileIds);
+    // Pre-filter disabled-only / unreadable-config profiles BEFORE any state
+    // write. They must not be activated; dropping them from the requested set
+    // lets the existing removal loop retire their durable hub/receiver member,
+    // so we never leave runtime=failed alongside a still-active durable member.
+    const vcSnapshot = readVcBotConfigSnapshot();
+    // A malformed/unreadable config is an unknown authority: do NOT infer that
+    // every profile is disabled and tear down durable members. Abort before any
+    // state write/removal so runtime + durable selection stay unchanged.
+    if (vcSnapshot.status === 'invalid') {
+      return { ok: false, error: 'bots.json 无法解析，已拒绝变更 VC consumer 选择以避免误删成员' };
+    }
+    const resolution = {
+      ...resolvedSelection,
+      selectedProfiles: resolvedSelection.selectedProfiles.filter(
+        profile => !vcMeetingSelectionRejected(profile.agentAppId, vcSnapshot),
+      ),
+    };
     if (resolution.selectedProfiles.length === 0) {
       const removalFailures: string[] = [];
       for (const selected of session.selectedAgents) {
@@ -23022,10 +23242,44 @@ async function applyVcMeetingConsumerProfileSelection(
       }
     }
 
+    // A requested profile still carrying removalPending had its delivery epoch
+    // abandoned by the earlier failed retirement. Re-selecting it must retry that
+    // retirement BEFORE activation: otherwise ensureVcMeetingProfileMember reuses
+    // the still-active member/epoch (reuseEpoch when status !== 'removed') and
+    // fans out into the abandoned stream. On a retry failure keep the marker and
+    // skip activation so a restart cannot revive the entry to active either.
+    const pendingRetireFailed = new Map<string, string>();
+    for (const profile of requestedProfiles) {
+      const existing = existingByProfileId.get(profile.id);
+      if (!existing?.removalPending) continue;
+      try {
+        await removeVcMeetingProfileMember(session, existing);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        pendingRetireFailed.set(profile.id, message);
+        removalErrors.push(`${profile.id}: ${message}`);
+      }
+    }
+
     session.selectedAgents = [
       ...retainedAfterRemovalFailure,
       ...requestedProfiles.map((profile) => {
         const existing = existingByProfileId.get(profile.id);
+        const retryError = pendingRetireFailed.get(profile.id);
+        if (retryError !== undefined && existing) {
+          // Retirement retry failed again: stay non-deliverable with the marker.
+          // Do not write a marker-less activating entry (which would let the next
+          // restart reconcile resurrect it) nor activate onto the old epoch.
+          return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+            activationError: existing.activationError
+              ?? 'profile 的 App 重新选择后仍未完成停用退役',
+            removalPending: true,
+            retirementError: retryError,
+            ...(existing.deliveryProfileHash
+              ? { deliveryProfileHash: existing.deliveryProfileHash }
+              : {}),
+          });
+        }
         return vcMeetingRuntimeAgentForProfile(profile, 'activating', {
           ...(existing?.deliveryProfileHash
             ? { deliveryProfileHash: existing.deliveryProfileHash }
@@ -23041,6 +23295,10 @@ async function applyVcMeetingConsumerProfileSelection(
 
     const settled = await Promise.allSettled(
       requestedProfiles.map((profile) => {
+        // Blocked profiles already settled as failed+removalPending above; reject
+        // to keep index alignment without touching the abandoned epoch.
+        const retryError = pendingRetireFailed.get(profile.id);
+        if (retryError !== undefined) return Promise.reject(new Error(retryError));
         const existing = existingByProfileId.get(profile.id);
         return activateVcMeetingConsumerProfile(session, profile, listenerChatId, {
           ...(existing?.deliveryProfileHash
@@ -23049,9 +23307,122 @@ async function applyVcMeetingConsumerProfileSelection(
         });
       }),
     );
+    // TOCTOU reconciliation at settlement. A profile may be flipped to disabled
+    // while the pre-filter/removal/activation awaits — including one that
+    // activated successfully. Re-read the config at settlement; when it is
+    // readable and the app is disabled-only, retire its durable member regardless
+    // of fulfillment. A malformed (invalid) snapshot never triggers deletion.
+    // If retirement fails, preserve the real runtime outcome and report an
+    // explicit incomplete/removal error instead of settling as clean.
+    const finalSnapshot = readVcBotConfigSnapshot();
+    const lateDisabled = new Map<string, { retired: boolean; error?: string }>();
+    for (let index = 0; index < requestedProfiles.length; index++) {
+      const profile = requestedProfiles[index]!;
+      if (finalSnapshot.status !== 'ok' || !finalSnapshot.disabledOnlyAppIds.has(profile.agentAppId)) continue;
+      const result = settled[index]!;
+      const memberToRetire = result.status === 'fulfilled'
+        ? result.value
+        : existingByProfileId.get(profile.id);
+      // Classify the durable side for EVERY late-disabled settlement, not only
+      // the brand-new/no-runtime case: a rejected activation with an existing
+      // failed runtime row can equally leave a receiver-only active projection
+      // once the hub epoch is gone. The receiver read is strict so an
+      // unreadable/corrupt store fails closed instead of looking empty (#5477).
+      let hubLatest: VcMeetingHubMemberRecord | undefined;
+      let receiverLatest: ReturnType<typeof vcMeetingLatestReceiverProfileProjection>;
+      try {
+        hubLatest = vcMeetingLatestProfileMember(session, profile.id);
+        receiverLatest = vcMeetingLatestReceiverProfileProjection(session, profile.id, true);
+      } catch (err) {
+        const message = `durable projection 读取失败：${err instanceof Error ? err.message : String(err)}`;
+        removalErrors.push(`${profile.id}: ${message}`);
+        lateDisabled.set(profile.id, { retired: false, error: message });
+        continue;
+      }
+      const hubActive = !!hubLatest && hubLatest.status !== 'removed';
+      const receiverActive = !!receiverLatest && receiverLatest.status !== 'removed';
+      if (hubActive) {
+        try {
+          await removeVcMeetingProfileMember(
+            session,
+            memberToRetire ?? vcMeetingRuntimeAgentForProfile(profile, 'failed', {}),
+          );
+          lateDisabled.set(profile.id, { retired: true });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          removalErrors.push(`${profile.id}: ${message}`);
+          lateDisabled.set(profile.id, { retired: false, error: message });
+        }
+        continue;
+      }
+      if (receiverActive) {
+        // Receiver-only orphan: the hub removal path has no member to retire and
+        // cannot clear the receiver projection. Keep it removal-pending for the
+        // transaction-compensation work tracked in #5463; never claim retired.
+        const message = 'receiver projection 仍为 active，缺少可退役的 hub member';
+        removalErrors.push(`${profile.id}: ${message}`);
+        lateDisabled.set(profile.id, { retired: false, error: message });
+        continue;
+      }
+      // Neither durable side has a live projection: safe to settle as retired.
+      lateDisabled.set(profile.id, { retired: true });
+    }
     const activationErrors: string[] = [];
     const activated = settled.map((result, index) => {
       const profile = requestedProfiles[index]!;
+      const late = lateDisabled.get(profile.id);
+      if (late) {
+        const existing = existingByProfileId.get(profile.id);
+        if (late.retired) {
+          // Durable member retired; settle the runtime entry as disabled/failed
+          // so it cannot count as an active consumer.
+          const reason = result.status === 'rejected'
+            ? (result.reason instanceof Error ? result.reason.message : String(result.reason))
+            : 'profile 的 App 在激活后被停用，已退役成员';
+          activationErrors.push(`${profile.id}: ${reason}`);
+          return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+            activationError: reason,
+            ...(existing?.deliveryProfileHash
+              ? { deliveryProfileHash: existing.deliveryProfileHash }
+              : {}),
+          });
+        }
+        // Retirement failed: removeVcMeetingProfileMember already abandoned the
+        // delivery stream before its receiver/hub actions, so restoring an active
+        // runtime would fan out to stream_abandoned. Do NOT recover active and do
+        // NOT fan out. Persist a removal-pending marker (distinct from a ordinary
+        // recoverable activation failure) so restart reconciliation never
+        // resurrects it to active until retirement is retried/succeeds (#5463).
+        const activationMessage = result.status === 'rejected'
+          ? (result.reason instanceof Error ? result.reason.message : String(result.reason))
+          : 'profile 的 App 在激活后被停用';
+        activationErrors.push(`${profile.id}: 停用退役未完成（${late.error ?? 'unknown'}）；${activationMessage}`);
+        return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+          activationError: activationMessage,
+          removalPending: true,
+          retirementError: late.error ?? 'unknown',
+          ...(existing?.deliveryProfileHash
+            ? { deliveryProfileHash: existing.deliveryProfileHash }
+            : {}),
+        });
+      }
+      const retryError = pendingRetireFailed.get(profile.id);
+      if (retryError !== undefined && existingByProfileId.get(profile.id)?.removalPending) {
+        // The pre-activation retirement retry failed (and no later TOCTOU
+        // retirement superseded it): preserve the marker so restart cannot
+        // resurrect this entry and the next retry knows the epoch is suspect.
+        const existing = existingByProfileId.get(profile.id)!;
+        activationErrors.push(`${profile.id}: 停用退役重试仍未完成（${retryError}）`);
+        return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
+          activationError: existing.activationError
+            ?? 'profile 的 App 重新选择后仍未完成停用退役',
+          removalPending: true,
+          retirementError: retryError,
+          ...(existing.deliveryProfileHash
+            ? { deliveryProfileHash: existing.deliveryProfileHash }
+            : {}),
+        });
+      }
       if (result.status === 'fulfilled') return result.value;
       const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
       activationErrors.push(`${profile.id}: ${message}`);
@@ -23543,6 +23914,13 @@ async function resumeVcMeetingProfileFromNow(
   const profile = vcMeetingProfileFromRuntimeAgent(selected);
   if (!prior || !listenerChatId) {
     return { ok: false, error: '当前 profile 没有可恢复的 durable member' };
+  }
+  // Validate authority BEFORE the remove-then-recreate below. A malformed config
+  // (invalid) or a disabled-only App must not cause the old durable member to be
+  // deleted and then fail activation (delete-then-reject). absent config defers
+  // to the registry/online gates and is allowed.
+  if (vcMeetingSelectionRejected(profile.agentAppId)) {
+    return { ok: false, error: '该 agent App 已停用或配置不可读，未执行 resume' };
   }
   session.consumerSelectionApplying = true;
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
@@ -24099,7 +24477,9 @@ function vcMeetingSessionHasConsumerMembers(
   cfg: VcMeetingAgentConfig,
 ): boolean {
   return vcMeetingSessionUsesProfileMembers(session, cfg)
-    ? session.selectedAgents.some(selected => selected.status === 'active' || selected.status === 'paused')
+    ? session.selectedAgents.some(selected => selected.status === 'active'
+      || selected.status === 'paused'
+      || (selected.status === 'failed' && selected.disabledFrozen === true))
     : !!session.selectedAgentAppId;
 }
 
@@ -24110,7 +24490,8 @@ function vcMeetingSelectedProfileCloseMembers(
   return session.selectedAgents
     .filter(selected => selected.status === 'active'
       || selected.status === 'paused'
-      || selected.status === 'activating')
+      || selected.status === 'activating'
+      || (selected.status === 'failed' && selected.disabledFrozen === true))
     .filter((selected) => {
       if (seen.has(selected.memberId)) return false;
       seen.add(selected.memberId);
@@ -25813,6 +26194,55 @@ export const __vcMeetingAgentTest = {
     const cfg = effectiveVcMeetingAgentConfig(larkAppId);
     if (cfg) restoreVcMeetingRuntimeSessionsForBot(larkAppId, cfg);
   },
+  /** 测试用：在活会话上把某个 profile 条目标记为 late-disabled 退役未完成。 */
+  markRemovalPendingForTest: (
+    larkAppId: string,
+    meetingId: string,
+    profileId: string,
+    patch: { retirementError?: string; activationError?: string } = {},
+  ) => {
+    const session = vcMeetingSessions.get(vcMeetingSessionKey(larkAppId, meetingId));
+    if (!session) return false;
+    const idx = session.selectedAgents.findIndex(selected => selected.profileId === profileId);
+    if (idx < 0) return false;
+    session.selectedAgents[idx] = {
+      ...session.selectedAgents[idx],
+      status: 'failed',
+      removalPending: true,
+      retirementError: patch.retirementError ?? 'hub removal rejected: injected',
+      ...(patch.activationError !== undefined
+        ? { activationError: patch.activationError }
+        : { activationError: 'profile 的 App 在激活后被停用' }),
+    };
+    return true;
+  },
+  /** 测试用：从活会话移除某个 profile 的 runtime 行但保留 durable member，
+   *  模拟「新 profile 无既有 runtime、却已有孤儿 projection」。 */
+  forgetSelectedAgentForTest: (larkAppId: string, meetingId: string, profileId: string) => {
+    const session = vcMeetingSessions.get(vcMeetingSessionKey(larkAppId, meetingId));
+    if (!session) return false;
+    const before = session.selectedAgents.length;
+    session.selectedAgents = session.selectedAgents.filter(selected => selected.profileId !== profileId);
+    return session.selectedAgents.length < before;
+  },
+  /** 测试用：在同一进程直接对活会话重放一次 profile 选择 apply（真实退役/激活链）。 */
+  reapplyConsumerProfilesForTest: async (
+    larkAppId: string,
+    meetingId: string,
+    profileIds: readonly string[],
+  ) => {
+    const cfg = effectiveVcMeetingAgentConfig(larkAppId);
+    const key = vcMeetingSessionKey(larkAppId, meetingId);
+    const session = vcMeetingSessions.get(key);
+    if (!cfg || !session) return { ok: false as const, error: 'no vc meeting session' };
+    return applyVcMeetingConsumerProfileSelection(key, session, cfg, [...profileIds], { claimed: true });
+  },
+  /** 测试用：注入/清除下一次指定 memberId 的退役失败。 */
+  forceRemoveMemberFailureForTest: (memberId: string | null, message = 'injected removal failure') => {
+    vcMeetingForceRemoveMemberFailureForTest = memberId
+      ? { memberId, message }
+      : undefined;
+  },
   /** 测试用：读某个 bot 的有效 VC 配置（含共享目录绑定 + larkCliProfile 默认值）。 */
   effectiveConfig: (larkAppId: string) => effectiveVcMeetingAgentConfig(larkAppId),
   reset: () => {
@@ -25834,6 +26264,7 @@ export const __vcMeetingAgentTest = {
     vcMeetingAgentGlobalEnabledOverrideForTest = undefined;
     vcMeetingAgentGlobalListenerBotAppIdOverrideForTest = undefined;
     vcMeetingAllowCrossAppLocalReceiverForTest = false;
+    vcMeetingForceRemoveMemberFailureForTest = undefined;
     selfDaemonLarkAppId = undefined;
     vcMeetingConsumerPendingItemLimitOverrideForTest = undefined;
     vcMeetingConsumerDeliveryCapsOverrideForTest = undefined;
@@ -25842,6 +26273,7 @@ export const __vcMeetingAgentTest = {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     vcMeetingEagerJoinFailureNotified.clear();
   },
+  vcMeetingConsumerCandidates: (cfg: VcMeetingAgentConfig) => vcMeetingConsumerCandidates(cfg),
 };
 
 // ─── Event handling ──────────────────────────────────────────────────────────
@@ -30631,6 +31063,9 @@ async function startInitialPassthroughSession(args: {
     pendingRawInput: commandContent,
     pendingRawInputEnqueuedAt: now,
     pendingRawTurnId: messageId,
+    // Raw openings have no pendingTurnId. Retain their exact reply identity
+    // after prompt_ready dequeues pendingRawTurnId for the raw_input dispatch.
+    ...(scope === 'thread' ? { openingDisplayTurnId: messageId } : {}),
     pendingSender: (!pinnedWorkingDir || autoWt) ? initialPassthroughSender : undefined,
     ownerOpenId,
     currentTurnTitle: commandContent.substring(0, 50),
@@ -31349,6 +31784,11 @@ function noteInboundStopBeforeAdmission(
 }
 
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
+  // 结构防线：ask-only 无论在哪个上游失配，都不能成为新会话的首轮业务输入。
+  if (ctx.askTextReplyOnly) {
+    logger.info(`[ask-reply:${ctx.larkAppId}] refusing new-topic admission for ask-only msg=${ctx.messageId}`);
+    return;
+  }
   if (!ctx.completionProposalContinuation && !ctx.cascadeBodyReentry) {
     noteFailedTurnRecoveryInput(ctx.larkAppId, ctx.runtimeRoutingAnchor ?? ctx.anchor, ctx.messageId);
     noteInboundStopBeforeAdmission(data, ctx);
@@ -32664,6 +33104,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (quoteTargetId === marker.turnId) holds on session-group first turns.
     // Outside a birth replyAnchorId === messageId, so plain paths are unchanged.
     pendingTurnId: replyAnchorId,
+    ...(scope === 'thread' && replyAnchorId !== anchor ? { openingDisplayTurnId: replyAnchorId } : {}),
     pendingTrustedCaller: trustedCaller,
     pendingCodexAppText: codexAppVisibleText,
     pendingAcceptedInput: ctx.acceptedInput,
@@ -34345,7 +34786,9 @@ async function handlePrincipalLaneLiveMessage(
       || ctx.messageListener
       || ctx.promptOverride
       || ctx.substituteTrigger
-      || ctx.forwardSeedData) return false;
+      || ctx.forwardSeedData
+      // 这条消息只允许结算既有话题的待答卡；结算/丢弃之前不能先物化或路由独立 lane。
+      || ctx.askTextReplyOnly) return false;
 
   const sourceDs = activeSessions.get(sessionKey(ctx.anchor, ctx.larkAppId));
   if (!sourceDs || sourceDs.scope !== 'chat' || sourceDs.chatId !== ctx.chatId
@@ -34753,6 +35196,17 @@ async function handleThreadReplyAdmittedInner(
     parsed = parsedResult.parsed;
     resources = parsedResult.resources;
     followupMentions = parsed.mentions;
+  }
+
+  // dispatcher 的路由预览对 post 会忽略标题，而这里才是命令/控制面的权威正文。
+  // ask-only 在任何 callback / workflow / slash 副作用之前再判一次：标题藏多行
+  // /schedule 或 OAuth callback 时直接丢弃，既不执行控制面，也不把它误结算成答案。
+  if (ctx.askTextReplyOnly) {
+    const authoritativeCommandLane = stripLeadingMentions(parsed.content.trim(), parsed.mentions).trim();
+    if (authoritativeCommandLane.startsWith('/') || isCallbackUrl(authoritativeCommandLane)) {
+      logger.info(`[${anchor.substring(0, 12)}] dropping ask-only reply whose authoritative text is a command or callback`);
+      return;
+    }
   }
 
   // OAuth paste-back is control input, not conversation content. Intercept as
@@ -35354,7 +35808,9 @@ async function handleThreadReplyAdmittedInner(
     const notifyAmbiguous = async () => {
       if (ambiguityNotified) return;
       ambiguityNotified = true;
-      await sessionReply(anchor, tr('card.ask.async_ambiguous', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      // 只为作答放行的不 @ 回复没被收下会被丢弃（见下方 askTextReplyOnly），提示不能说「按普通输入继续处理」。
+      const ambiguousKey = ctx.askTextReplyOnly ? 'card.ask.async_ambiguous_reply_only' : 'card.ask.async_ambiguous';
+      await sessionReply(anchor, tr(ambiguousKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     };
     if ((nativeAmbiguous || (!ordinaryPending && initialHostChoices.length > 1)) && !quoted) {
       blockCrossPrincipalBusinessFallback = true;
@@ -35396,6 +35852,12 @@ async function handleThreadReplyAdmittedInner(
         logger.info(`[${anchor.substring(0, 12)}] ask custom reply not accepted (${outcome}); falling through to normal routing`);
       }
     }
+  }
+  if (ctx.askTextReplyOnly) {
+    // 群聊闸只为结算问题卡放行了这条不 @ 的话题回复；卡没收下（已结算、无权作答、
+    // 不收文字等）就按原 @ 策略丢弃，不当作新一轮输入进会话。
+    logger.info(`[${anchor.substring(0, 12)}] un-@ topic reply admitted only for a pending ask was not taken; dropping`);
+    return;
   }
 
   logger.info(`Reply in ${scope}-scope session ${anchor.substring(0, 12)}: ${redactTraeLoginCommand(content, stripLeadingMentions(parsed.content, parsed.mentions)).substring(0, 100)} (resources: ${resources.length})`);
@@ -36173,6 +36635,9 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
+        // This inbound replaces the empty placeholder as the durable opening,
+        // so the display identity must follow the same new turn id as dispatch.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingStructuredOpeningTurnId = parsed.messageId;
         ds.pendingTrustedCaller = turnTrustedCaller;
         ds.pendingCodexAppText = parsed.content;
@@ -36271,11 +36736,17 @@ async function handleThreadReplyAdmittedInner(
         // on its older id would fail provenance as soon as the follow-up moves
         // the durable pointer forward.
         ds.pendingRawTurnId = parsed.messageId;
+        // The surviving display identity must follow the same folded raw turn;
+        // executionDisplayTurnId still prefers live/persisted pending evidence.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingFollowUpTurnId = parsed.messageId;
       } else {
         // Mixed callers cannot share one durable turn pointer. Revoke the
         // entire batch rather than letting either identity borrow the other.
         ds.pendingRawTurnId = undefined;
+        // Do not retain a folded ID whose live authority was just revoked.
+        // Keep only the exact persisted fallback (or none) past the ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
         ds.pendingFollowUpTurnId = undefined;
       }
     } else if (ds.pendingTurnId) {
@@ -36285,8 +36756,14 @@ async function handleThreadReplyAdmittedInner(
       // letting either identity authorize the combined prompt.
       if (sameInitialCaller) {
         ds.pendingTurnId = parsed.messageId;
+        // The folded batch executes under the newest message id; keep the
+        // opening display identity aligned until beginNewTurn takes over.
+        ds.openingDisplayTurnId = parsed.messageId;
       } else {
         ds.pendingTurnId = undefined;
+        // Roll the survivor back to the fork's persisted fallback. Leaving the
+        // folded ID here would reappear after the queued activation ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
       }
     }
     if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
@@ -36494,6 +36971,9 @@ async function handleThreadReplyAdmittedInner(
       pendingPrompt: promptContent,
       pendingPromptEnqueuedAt: now,
       pendingTurnId: parsed.messageId,
+      // A thread reply that auto-creates the session is itself the opening
+      // turn; the thread root differs, so record the reply id for display.
+      ...(scope === 'thread' ? { openingDisplayTurnId: parsed.messageId } : {}),
       pendingCodexAppText: parsed.content,
       pendingAcceptedInput: autoCreateAcceptedInput,
       pendingCodexAppApplicationContext: codexAppApplicationContext,
@@ -39784,6 +40264,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   retainKeys: [...new Set([...(latest.allowedUsers ?? []), ...(latest.blockedUsers ?? [])])],
                 });
                 republishResolvedAllowedUsers(cfg.larkAppId, live.resolvedAllowedUsers);
+                restoreUserAuthorizationCards();
                 if (allowed.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved allowedUsers in degraded mode; scheduling retry`);
                   scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, allowed.applied.hasPermanentBatchError === true);
@@ -40340,7 +40821,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const enforceLiveSessionCap = coalesceSweepTriggers(async (source: 'session_change' | 'periodic'): Promise<void> => {
     try {
       const liveBotConfig = getBot(cfg.larkAppId).config;
-      const maxLiveWorkers = liveBotConfig.maxLiveWorkers;
       const idleTtlMs = typeof liveBotConfig.idleSuspendMinutes === 'number'
         && liveBotConfig.idleSuspendMinutes > 0
         ? liveBotConfig.idleSuspendMinutes * 60_000
@@ -40348,14 +40828,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const suspended = await sweepIdleWorkersAfterTurnDrain(
         cfg.larkAppId,
         activeSessions,
-        { maxLiveWorkers, idleTtlMs },
+        {
+          // A dashboard change can land while the sweep flushes a suspend claim.
+          get maxLiveWorkers() { return getBot(cfg.larkAppId).config.maxLiveWorkers; },
+          idleTtlMs,
+        },
       );
       if (suspended.length > 0) {
         const ttlCount = suspended.filter(entry => entry.reason === 'idle_ttl').length;
         logger.info(
           `[idle-worker-sweeper] suspended ${suspended.length} session(s) `
           + `[idle_ttl=${ttlCount}, live_worker_cap=${suspended.length - ttlCount}; `
-          + `cap-limit=${maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
+          + `cap-limit=${getBot(cfg.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS}] source=${source}`,
         );
         // Suspension is a cold boundary: cancel pending auto-compact arms at
         // once instead of letting a retry timer fire against a retired worker.
@@ -40705,6 +41189,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const record = scheduleAuthorityStore.getRecord(appId, taskId);
       return record?.state !== 'revoked' ? record?.task : undefined;
     },
+    loadScheduledReplayAuthority: (appId, taskId) => {
+      if (!scheduleAuthorityStore) throw new Error('schedule authority unavailable');
+      return scheduleAuthorityStore.getRecord(appId, taskId);
+    },
+    canAdmitScheduledCapacityReplay,
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
     onExternalAuthorizationRequested: async (ds, turnId) => {
       await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
@@ -42089,6 +42578,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       desc.resolvedAllowedUsers = bot.resolvedAllowedUsers.filter(u => u.startsWith('ou_'));
       try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
     }
+    const restoredAuthorizationCards = restoreUserAuthorizationCards();
+    if (restoredAuthorizationCards > 0) logger.info(`[user-oauth-card] restored ${restoredAuthorizationCards} durable card watcher(s)`);
     if (!cfg.apiOnly) startAdminUnionsPublisher(cfg.larkAppId);
 
     // Resolve blockedUsers 黑名单（P1c）。复用 allowedUsers 同一套解析器与同一

@@ -468,6 +468,8 @@ export interface CliAdapter {
      *  Set only for adapters declaring `sandboxSessionDir` and only when that
      *  sandbox is on; the adapter must point its CLI at it. */
     sandboxSessionDir?: string;
+    /** True when this launch runs inside the throwaway COW scratch sandbox. */
+    scratchMode?: boolean;
     /** True when this session runs under per-bot read isolation (the worker
      *  wraps the whole CLI process in a Seatbelt sandbox). Adapters use it for
      *  isolation-specific spawn tweaks only (e.g. Codex forwards its env to
@@ -480,6 +482,7 @@ export interface CliAdapter {
      *  instead of a drop-prone tmux paste. Both are set together or neither. */
     remoteWsUrl?: string;
     remoteThreadId?: string;
+    sharedThreadDefaults?: { model?: string; reasoningEffort?: string };
     /** TraeCode only: process-scoped PreToolUse command for native spawn_agent.
      *  The worker supplies this for every managed model-owning Trae process. */
     nativeSubagentRuntimeHookCommand?: string;
@@ -1400,13 +1403,23 @@ export interface CliAdapter {
   /** Absolute paths (files or dirs) this adapter needs visible READ-ONLY inside
    *  the file sandbox — distinct from `authPaths`, which are bound READ-WRITE.
    *  Use this for host state the CLI only READS (e.g. traex/coco's first-run
-   *  migration done-markers at the ~/.trae root): exposing them read-only lets
+   *  migration done-markers at the TRAE root): exposing them read-only lets
    *  the CLI see them without widening the writable surface to sibling
    *  hook/plugin/skill code. Wired into the fs-policy `readonlyRoots` channel
    *  (→ readOnly rule). `~`-expanded + existence-filtered by the worker, so
    *  listing a path absent on this host is a no-op. Missing/empty → nothing extra
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
+
+  /** One read-only DIRECTORY whose canonical identity must be revalidated after
+   *  realpath. Linux additionally opens that exact identity in the final launch
+   *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
+   *  window for PTY and persistent backends alike. macOS Seatbelt remains a
+   *  path policy: generation-side identity checks reject replacement during
+   *  canonicalization, but a same-user writer can still race the later spawn.
+   *  Missing → no grant; symlinks/non-directories and identity changes fail
+   *  closed. Keep this out of the ordinary realpath-based readonlyRoots channel. */
+  sandboxPinnedReadonlyPath?(env?: NodeJS.ProcessEnv): string | undefined;
 
   /** Single FILES (never directories) the CLI must be able to open read-write
    *  inside the oncall file sandbox even though their parent dir stays hidden
@@ -1689,7 +1702,7 @@ export interface StructuredBridgeSpec {
   readonly stateCommit?: 'drain' | 'ingest';
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
-    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string): string | undefined;
+    bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
   };

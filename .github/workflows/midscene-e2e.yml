@@ -340,9 +340,11 @@ jobs:
           fi
 
           export PATH="$HOME/.bun/bin:$HOME/.kimi-code/bin:$HOME/.grok/bin:$HOME/.local/bin:$PATH"
-          # OpenCode's first start downloads its model catalog and installs a
-          # plugin; a first message typed meanwhile was lost (submit_unconfirmed).
-          timeout 180 opencode models >/dev/null 2>&1 || true
+          # OpenCode's first start downloads its model catalog and initializes
+          # external plugins. Install the same ask plugin the worker uses BEFORE
+          # this warmup: otherwise every test session pays that cold-plugin cost
+          # with a blank TUI while its first --prompt waits to be consumed.
+          bun scripts/prewarm-opencode.ts || true
           opencode --version
           pi --version
           omp --version

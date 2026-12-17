@@ -246,6 +246,32 @@ export const BUN_ISOLATED_FILES = new Set([
   // BOTMUX_PROTECTED_LOOPBACK_INTEGRATION=1 and collects no real scan in the
   // regular bun shard, so it intentionally stays out of this list.
   'test/protected-provider-loopback.test.ts',
+  // Mutates the process-global `config.session.dataDir`, whose setter maps the
+  // write onto `process.env.SESSION_DATA_DIR` (src/config.ts). In a shared
+  // Bun batch the mkdtemp `duty-turn-lifecycle-*` value is visible to sibling
+  // fs-mocking files' import-time data-dir fence check, so a later file throws
+  // "refusing to run: data-dir fence not active". CI run 49920053283 shard
+  // 9/12 failed this way on both attempt 1 (job 153855943015) and the #339
+  // rerun (job 153866683498), naming the leaked duty-turn dir in
+  // SESSION_DATA_DIR; the file passes one-file-per-process. Keep its process
+  // boundary like the other global-config singleton suites.
+  'test/duty-turn-lifecycle.test.ts',
+  // Writes the process-global platform binding at `~/.botmux/platform.json`
+  // (src/platform/binding.ts PLATFORM_BINDING_PATH, HOME-shared within a Bun
+  // batch fence) via setPrimaryPlatformBinding/upsertPlatformBinding. In the
+  // shared 50-file batch its bind/clear window races sibling
+  // platform-team-store tests, whose listPlatformTeams defaults the owner to
+  // currentPrimaryOwner() and filters the ownerless snapshot out (rev still
+  // reads with an explicit undefined owner, so the failure is teams length 0).
+  // CI run 49920053283 shard 2/12 failed batch-only on both attempt 1 (job
+  // 153855943012) and the #339 rerun (job 153866683432); the file passes
+  // one-file-per-process. It is the only binding writer in that batch.
+  'test/platform-team-owner.test.ts',
+  // clearPlatformBinding leaves a revision tombstone in the shared HOME.
+  // Repro on master: bun test --randomize --seed 3 test/platform-multi-binding.test.ts
+  // test/team-bot-directory.test.ts (3 missing-roster failures, seed 1 passes).
+  // Isolate the writer, as above. CI 49999402406 shard 6 and 50003044393 shard 3.
+  'test/platform-multi-binding.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([
@@ -266,6 +292,27 @@ const PROCESS_MUTATING_CALLS = new Set([
   'chdir', 'umask', 'setuid', 'setgid', 'seteuid', 'setegid',
   'setUncaughtExceptionCaptureCallback', 'on', 'once', 'addListener',
   'prependListener', 'prependOnceListener',
+]);
+// Production entry points that mutate the PROCESS-GLOBAL platform binding
+// store anchored at ~/.botmux/platform.json + the monotonic
+// platform-binding-revision tombstone (paths are computed from homedir() at
+// module load, so every co-batched file in the shared fenced HOME observes the
+// result). A writer's cleanup deliberately keeps the revision tombstone, which
+// makes platform-team-store treat ownerless legacy snapshots in unrelated
+// sibling tests as explicitly unbound (issue #5471: platform-multi-binding
+// + team-bot-directory failed only inside one 38-file Bun batch). These calls
+// are real filesystem mutations with no mock/spy syntax, so the generic
+// MUTATING_CALL_NAMES rule cannot see them; name them explicitly. As with the
+// other conservative rules, a same-named local method only costs a process
+// boundary — it can never launder a failure into a false green.
+const GLOBAL_BINDING_MUTATOR_NAMES = new Set([
+  'clearPlatformBinding',
+  'removePlatformBinding',
+  'unbindPlatformAtomic',
+  'writePlatformBinding',
+  'upsertPlatformBinding',
+  'setPrimaryPlatformBinding',
+  'setPlatformTeams',
 ]);
 const GLOBAL_OBJECT_MUTATORS = new Set(['assign', 'defineProperty', 'defineProperties', 'set']);
 
@@ -336,6 +383,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
       const parts = path?.split('.') ?? [];
       const name = parts.at(-1);
       if (path && (MUTATING_CALL_NAMES.has(name)
+        || GLOBAL_BINDING_MUTATOR_NAMES.has(name)
         || path.endsWith('mock.module') || path === 'expect.extend'
         || (rootOf(path) === 'process' && PROCESS_MUTATING_CALLS.has(name)))) {
         calls.add(`${path}()`);

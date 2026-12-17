@@ -554,6 +554,12 @@ function darwinBaseline(h: string): FsRule[] {
     ...commonHomeBaseline(h),
     // System: dyld/frameworks/toolchain — broad readOnly + surgical deny holes.
     ro('/System'), ro('/usr'), ro('/bin'), ro('/sbin'), ro('/Library'), ro('/opt'),
+    // Apple Xcode bundle: on Macs where xcode-select points at Xcode instead of
+    // CommandLineTools, /usr/bin/{git,python3,clang,xcrun} shims load libraries
+    // under Contents/Developer and Contents/SharedFrameworks (e.g. libxcrun.dylib).
+    // Existence-filtered by the worker when Xcode is absent; /Applications itself
+    // receives only literal traversal metadata so sibling apps stay hidden.
+    ro('/Applications/Xcode.app'),
     ro('/private/etc'),
     ro('/private/var/select'),   // /var/select/sh
     ro('/private/var/db/timezone'),
@@ -2202,10 +2208,16 @@ export function canonicalizeUserAllowRules(
 export interface CompileBwrapOpts {
   /** 仅在启动器通过 seccomp 封堵嵌套 userns 时关闭原生选项。 */
   disableUserns?: boolean;
+  /** Whether to emit `--unshare-user`. Defaults to true. Set false for
+   * setuid-root bwrap, where forcing a user namespace can fail uid-map setup. */
+  unshareUser?: boolean;
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
    * needed for a missing descendant. Only read-only rules may project. */
   directoryProjections?: ReadonlyMap<string, readonly { name: string; symlinkTarget?: string }[]>;
+  /** Replace this exact readOnly rule's path source with an already-opened fd.
+   * The final launcher validates the fd identity before exec'ing bwrap. */
+  pinnedReadOnlyDirectory?: { path: string; fd: number };
   /** Top-level symlinks to replicate inside the tmpfs root (usrmerge /bin →
    *  usr/bin etc.). Resolved by the worker (impure readlink). */
   symlinks?: readonly { path: string; target: string }[];
@@ -2349,7 +2361,12 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
       continue;
     }
     const projection = opts.directoryProjections?.get(r.path);
-    if (projection) {
+    const pinned = opts.pinnedReadOnlyDirectory?.path === r.path ? opts.pinnedReadOnlyDirectory : undefined;
+    if (pinned && projection) throw new Error('pinned read-only directory cannot use a directory projection');
+    if (pinned) {
+      if (r.access !== 'readOnly') throw new Error('pinned bwrap source requires a readOnly rule');
+      a.push('--ro-bind-fd', String(pinned.fd), r.path);
+    } else if (projection) {
       if (r.access !== 'readOnly') throw new Error('private deny projection requires a read-only parent');
       a.push('--tmpfs', r.path);
       for (const child of projection) {
@@ -2377,7 +2394,8 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   // fine WITHOUT a new pid ns. skipPidNamespace is gated (sandbox.coreOnly
   // PidNamespaceDegrade) to core-only, where no sibling worker holds a secret
   // in env → dropping pid isolation exposes no /proc/<pid>/environ secret.
-  const unshares = ['--unshare-user'];
+  const unshares: string[] = [];
+  if (opts.unshareUser !== false) unshares.push('--unshare-user');
   if (!opts.skipPidNamespace) unshares.push('--unshare-pid');
   unshares.push('--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try');
   a.push(...unshares);

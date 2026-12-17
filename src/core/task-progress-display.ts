@@ -65,7 +65,7 @@ export function readRenderableSessionTaskProgress(opts: {
   cliSessionId?: string;
   cwd?: string;
   fresh?: boolean;
-  codexTurnReceivedAtMs?: number;
+  turnReceivedAtMs?: number;
   dataDir?: string;
 }): SessionTaskProgressSnapshot | undefined {
   const resolved = resolveBotTaskProgressConfig(opts.larkAppId);
@@ -90,7 +90,7 @@ export function readRenderableSessionTaskProgress(opts: {
     botDisplayName: appId => lookupCrossProcessBotDisplayName(appId, dataDir),
     brand: getBotBrand(opts.larkAppId),
     fresh: opts.fresh,
-    codexTurnReceivedAtMs: opts.codexTurnReceivedAtMs,
+    turnReceivedAtMs: opts.turnReceivedAtMs,
   });
   return shouldRenderTaskProgress(snapshot, resolved.minSteps) ? snapshot : undefined;
 }

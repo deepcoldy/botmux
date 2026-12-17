@@ -9,8 +9,7 @@ const namesSnapshot = vi.fn(async () => ({
 vi.mock('../src/dashboard/web/groups-api.js', () => ({ fetchGroupsNamesSnapshot: (...a: any[]) => namesSnapshot(...a) }));
 
 import { BotDefaultsCard, BotDefaultsPage } from '../src/dashboard/web/bot-defaults-page.js';
-import { BotRosterRow } from '../src/dashboard/web/bot-profile-ui.js';
-import { LoadingState } from '../src/dashboard/web/dashboard-components.js';
+import { DropdownMenu, LoadingState } from '../src/dashboard/web/dashboard-components.js';
 import { BOT_ONBOARDING_COMPLETED_EVENT } from '../src/dashboard/web/bot-onboarding-events.js';
 import { OverviewPage } from '../src/dashboard/web/overview-page.js';
 import { providerRosterSnapshot, publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
@@ -159,8 +158,10 @@ describe('bot configuration page requests', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
 
     expect(wecomApiCalls()).toBe(0);
-    const [row] = page.root.findAllByType(BotRosterRow);
-    expect(row!.props.subtitle).toBe('claude');
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    const larkOption = selector.props.options.find((option: { value: string }) => option.value === 'lark:cli_lark') as { detail?: string; hint?: string };
+    // 纯飞书部署：收起态触发器只显示 CLI，不带冗余平台前缀。
+    expect(larkOption?.detail).toBe('claude');
   });
 
   it('keeps polling and labels the platform once WeCom connections exist', async () => {
@@ -171,8 +172,9 @@ describe('bot configuration page requests', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
 
     expect(wecomListCalls()).toBeGreaterThan(1);
-    const larkRow = page.root.findAllByType(BotRosterRow).find(node => node.props.id === 'cli_lark');
-    expect(larkRow!.props.subtitle).toBe(`${t('provider.lark')} · claude`);
+    const selector = page.root.findAllByType(DropdownMenu).find(node => node.props.id === 'bd-bot-selector')!;
+    const larkOption = selector.props.options.find((option: { value: string }) => option.value === 'lark:cli_lark') as { hint?: string };
+    expect(larkOption?.hint).toContain(`${t('provider.lark')} · claude`);
   });
 
   it('shows the translated empty state when there is no bot at all', async () => {

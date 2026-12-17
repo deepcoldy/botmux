@@ -175,6 +175,12 @@ function completeTurn(request) {
     || behavior === 'start-response-last-goal' || behavior === 'async-user-input-early';
   if (!responseLast) respond(request.id, { turn: { id: turnId } });
   notify('turn/started', { threadId, turn: { id: turnId } });
+  if (process.env.FAKE_COMMENTARY === '1') {
+    const item = { id: 'update-1', type: 'agentMessage', phase: 'commentary' };
+    notify('item/started', { threadId, turnId, item });
+    notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: 'First finding.' });
+    notify('item/completed', { threadId, turnId, item: { ...item, text: 'First finding.' } });
+  }
   // Exercise duplicate pre-response lifecycle notifications: the runner must
   // buffer one edge and must not misclassify a duplicate as autonomous work.
   if (responseLast) notify('turn/started', { threadId, turn: { id: turnId } });

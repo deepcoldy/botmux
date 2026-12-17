@@ -17,16 +17,10 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
-const order = vi.hoisted(() => [] as string[]);
-const wp = vi.hoisted(() => ({
-  forkWorker: vi.fn((_ds: unknown, _prompt: unknown, turnId: unknown) => { order.push(`fork:${String(typeof turnId === 'object' ? (turnId as any).turnId : turnId)}`); return true; }),
-  sendWorkerInput: vi.fn((_ds: unknown, _payload: unknown, turnId: unknown) => { order.push(`send:${String(turnId)}`); return true; }),
-}));
-
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
-  forkWorker: wp.forkWorker,
-  sendWorkerInput: wp.sendWorkerInput,
+  forkWorker: vi.fn((_ds: unknown, _prompt: unknown, turnId: unknown) => { order.push(`fork:${String(typeof turnId === 'object' ? (turnId as any).turnId : turnId)}`); return true; }),
+  sendWorkerInput: vi.fn((_ds: unknown, _payload: unknown, turnId: unknown) => { order.push(`send:${String(turnId)}`); return true; }),
   getCurrentCliVersion: vi.fn(() => '1.0.0-test'),
   withActiveSessionKeyLock: vi.fn(async (_map: Map<string, any>, _key: string, action: () => any) => action()),
   setActiveSessionIfActive: vi.fn((map: Map<string, any>, key: string, ds: any) => {
@@ -64,7 +58,10 @@ vi.mock('../src/core/session-activity.js', () => ({
 import { launchInternalTaskSession } from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
+import { forkWorker, sendWorkerInput } from '../src/core/worker-pool.js';
 
+const order: string[] = [];
+const wp = { forkWorker: vi.mocked(forkWorker), sendWorkerInput: vi.mocked(sendWorkerInput) };
 
 const SESSION_ID = ['11111111', '1111', '5111', 'a111', '111111111111'].join('-');
 const binding = { sourceAppId: 'cli_remote', parentTaskId: 'parent', taskId: 'task', planRevision: 1, attempt: 1, eventId: 'offer_1' };

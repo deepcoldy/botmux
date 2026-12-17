@@ -76,7 +76,7 @@ export function scrubWorkflowWorkerEnv(env: NodeJS.ProcessEnv): void {
  * gateway's managed-core launcher starts (core/runtime-mode.ts decides from it).
  *
  * The service's workers inherit the family, and on the PTY backend so do its
- * CLI sessions — except the bot profile and the native gateway mark, which stop
+ * CLI sessions — except the bot profile and the native gateway flags, which stop
  * at the CLI boundary (REDACTED_CHILD_ENV_KEYS). A `botmux start/restart` typed
  * in such a session must not hand it to the fleet: every supervised daemon would
  * boot the core's fake apiOnly bot instead of its own Feishu bot (see
@@ -86,6 +86,7 @@ export const CORE_ONLY_SERVICE_ENV_KEYS = [
   'BOTMUX_CORE_ONLY',
   'BOTMUX_CORE_ONLY_DATA_DIR',
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'BOTMUX_CORE_BOT_CONFIG',
   'BOTMUX_API_ONLY_BOT',
   'BOTMUX_API_PORT',
@@ -423,6 +424,7 @@ export const REDACTED_CHILD_ENV_KEYS = [
   // from inside one of its CLI sessions (`botmux serve --api-only`) is a bare
   // core, with no gateway polling its asks.
   'BOTMUX_NATIVE_GATEWAY_CORE',
+  'BOTMUX_NATIVE_GATEWAY_MERGED_TURNS',
   'LARK_APP_ID',
   'LARK_APP_SECRET',
   'GITHUB_TOKEN',
@@ -845,6 +847,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_READ_ISOLATION',
   // Current hosted/direct transport verdict; tmux/zellij must not drop it.
   'BOTMUX_LARK_HOSTED',
+  // Optional non-secret loopback port range consumed by lark-tool-runner. This
+  // exact key is also the sole BOTMUX_* per-bot env exception (per-bot-env.ts):
+  // it carries no identity or routing authority and is strictly parsed before
+  // either listener starts. Listing it here delivers both daemon env and the
+  // bot overlay through tmux/zellij and removes stale shared-server values.
+  'BOTMUX_LARK_TOOL_PROXY_PORTS',
   'BOTMUX_API_ONLY',
   // Per-bot display preference for Context / Token usage
   // ('streaming' | 'footer' | 'off') and 5h/7d quota visibility ('true' | 'false').
@@ -924,6 +932,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // scrubbed for every other CLI and at each session boundary. A stale copy
   // would let another pane's startup proof release this spawn's first prompt.
   'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Per-session computed shell command string: the user's own statusLine
   // command that `botmux statusline` chains to after persisting the snapshot.
   // Not a credential — it is what the user already put in their settings.json.
@@ -981,6 +993,11 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // Kimi Code: emit OSC 7501 turn state inside a tmux pane (it skips the
   // support probe there). Set by the kimi adapter's spawnEnv.
   'PI_PROGRAM_STATUS',
+  // Antigravity capability hint for the public-progress-to-card path. Set by
+  // the worker's spawnEnv only when the card feature is live; without this
+  // entry the default tmux/zellij backend drops it and the hint never reaches
+  // the pane. Non-secret and per-spawn, so it needs no turn-marker entry.
+  'BOTMUX_ANTIGRAVITY_COMMENTARY_SUPPORTED',
 ] as const;
 
 /**
@@ -1082,6 +1099,10 @@ export const SESSION_TURN_MARKER_ENV_KEYS = [
   // scrubbed for every other CLI and at each session boundary. A stale copy
   // would let another pane's startup proof release this spawn's first prompt.
   'BOTMUX_PI_SUBMIT_READY_NONCE',
+  // Per-Pi-process active-session state file path written on `session_start`
+  // (startup, /new, /resume, /fork, /clone, /import) so the worker follows
+  // in-process transcript rotations cleanly across backends and sandboxes.
+  'BOTMUX_PI_SESSION_STATE_FILE',
   // Shadowed user statusLine command, resolved per session from the spawn cwd
   // + user settings (worker.ts); an inherited copy points at another project.
   'BOTMUX_STATUSLINE_CHAIN',

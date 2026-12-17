@@ -32,6 +32,7 @@ import {
 import { normalizeProtectedHttpEgressPolicy } from '../protected-http-egress.js';
 import { scanPluginBytedcliOperationPresets } from './bytedcli-operation-presets.js';
 import { parsePluginSubstituteIntentContribution } from './substitute-intent/protocol.js';
+import { PLUGIN_DASHBOARD_SUMMARY_ENDPOINT } from './dashboard-summary-contract.js';
 
 function isFile(path: string): boolean {
   try {
@@ -190,10 +191,24 @@ function scanMcp(runtimeDir: string, pluginId: string): ScannedPluginContributio
   return readMcpServer(JSON.parse(readFileSync(file, 'utf-8')), rel, runtimeDir, pluginId);
 }
 
-function scanDashboard(runtimeDir: string, pluginId: string): ScannedPluginContributions['dashboard'] {
+function scanDashboard(runtimeDir: string, pluginId: string, summaryOptIn: boolean): ScannedPluginContributions['dashboard'] {
   const entry = 'dashboard/index.js';
-  if (!isFile(join(runtimeDir, entry))) return undefined;
-  return [{ id: pluginId, route: `#/plugins/${pluginId}`, entry }];
+  const summaryPath = 'dashboard/summary.json';
+  const hasEntry = isFile(join(runtimeDir, entry));
+  if (!summaryOptIn) {
+    // summary.json may be an existing page-local static asset. File existence
+    // alone must never change the install/update contract of an old plugin.
+    return hasEntry ? [{ id: pluginId, route: `#/plugins/${pluginId}`, entry }] : undefined;
+  }
+  if (!hasEntry) throw new Error('plugin_dashboard_summary_entry_required');
+  if (!isFile(join(runtimeDir, summaryPath))) throw new Error('plugin_dashboard_summary_file_required');
+  const record = optionalRecord(JSON.parse(readFileSync(join(runtimeDir, summaryPath), 'utf-8')), 'dashboard_summary');
+  if (record.schemaVersion !== 1) throw new Error('invalid_plugin_dashboard_summary_schema');
+  if (record.endpoint !== undefined && record.endpoint !== PLUGIN_DASHBOARD_SUMMARY_ENDPOINT) {
+    throw new Error('invalid_plugin_dashboard_summary_endpoint');
+  }
+  const summary = { schemaVersion: 1 as const, endpoint: PLUGIN_DASHBOARD_SUMMARY_ENDPOINT };
+  return [{ id: pluginId, route: `#/plugins/${pluginId}`, entry, summary }];
 }
 
 function scanCli(runtimeDir: string): ScannedPluginContributions['cli'] {
@@ -284,7 +299,14 @@ const scanCardActions = (
   if (record.schemaVersion !== 1) throw new Error('invalid_plugin_card_actions_schema');
   const actions = readCardActionSelectors(record.actions, 'actions');
   const actionPrefixes = readCardActionSelectors(record.actionPrefixes, 'actionPrefixes');
-  if (!actions && !actionPrefixes) throw new Error('plugin_card_actions_selectors_required');
+  let microFeedback: true | undefined;
+  if (record.microFeedback !== undefined) {
+    if (typeof record.microFeedback !== 'boolean') {
+      throw new Error('invalid_plugin_card_actions_micro_feedback');
+    }
+    if (record.microFeedback) microFeedback = true;
+  }
+  if (!actions && !actionPrefixes && !microFeedback) throw new Error('plugin_card_actions_selectors_required');
   const endpoint = readCardActionEndpoint(record.endpoint);
   const contribution: PluginCardActionsContribution = {
     schemaVersion: 1,
@@ -292,6 +314,7 @@ const scanCardActions = (
   };
   if (actions) contribution.actions = actions;
   if (actionPrefixes) contribution.actionPrefixes = actionPrefixes;
+  if (microFeedback) contribution.microFeedback = true;
   return contribution;
 };
 
@@ -385,9 +408,12 @@ export function scanPluginContributions(runtimeDir: string, manifest: BotmuxPlug
   const bytedcliOperationPresets = scanPluginBytedcliOperationPresets(runtimeDir);
   const skills = scanSkills(runtimeDir, manifest.id);
   const mcp = scanMcp(runtimeDir, manifest.id);
-  const dashboard = scanDashboard(runtimeDir, manifest.id);
-  const cli = scanCli(runtimeDir);
   const service = scanService(runtimeDir, manifest.service?.mode);
+  const dashboard = scanDashboard(runtimeDir, manifest.id, manifest.dashboard?.summary === 1);
+  if (dashboard?.some(entry => entry.summary) && !service) {
+    throw new Error('plugin_dashboard_summary_service_required');
+  }
+  const cli = scanCli(runtimeDir);
   const cardActions = scanCardActions(runtimeDir, service);
   const commands = scanCommands(runtimeDir, service);
   const substituteIntentPath = join(runtimeDir, 'substitute-intent', 'index.json');

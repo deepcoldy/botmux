@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import {
   VITEST_ONLY_ALLOWLIST_ENV,
+  VITEST_RESOURCE_SPREAD_GROUPS,
   filterSpecsToAllowlist,
   isVitestAllowlistOnlyMode,
   loadShardTimings,
@@ -89,7 +90,9 @@ describe('duration-balanced unit shards', () => {
       for (const count of [3, 4]) {
         for (let index = 1; index <= count; index += 1) {
           const ctx = { config: { root: ROOT, shard: { index, count } } };
-          expect(await new Sequencer(ctx).shard(specs)).toEqual(selectShard(specs, ctx.config));
+          expect(await new Sequencer(ctx).shard(specs)).toEqual(
+            selectShard(specs, ctx.config, undefined, { spreadGroups: VITEST_RESOURCE_SPREAD_GROUPS }),
+          );
         }
       }
     } finally {
@@ -197,6 +200,48 @@ describe('duration-balanced unit shards', () => {
       expect(() => selectShard([spec('test/a.test.ts')], { root: ROOT, shard: { index, count: 4 } }, { files: {} })).toThrow();
     }
   });
+
+  it('spreads a correlated resource group evenly across shards', () => {
+    const group = Array.from({ length: 5 }, (_, i) => `test/race-${i}.test.ts`);
+    const fillers = Array.from({ length: 40 }, (_, i) => `test/normal-${i}.test.ts`);
+    const t = { files: Object.fromEntries([...group, ...fillers].map((file, i) => [file, i < 5 ? 80 - i * 5 : 1])) };
+    const plan = planShards([...group, ...fillers], t, 2, { spreadGroups: [group] });
+    const perShard = plan.map(shard => shard.files.filter(file => group.includes(file)));
+    // 5 members over 2 shards -> 3/2, never the 5/0 clustering the greedy
+    // duration balance produced for the real execution-capacity race group.
+    expect(perShard.map(members => members.length).sort()).toEqual([2, 3]);
+    expect(plan.flatMap(shard => shard.files)).toHaveLength(group.length + fillers.length);
+  });
+
+  it('keeps the spread plan independent of input order', () => {
+    const group = ['test/race-a.test.ts', 'test/race-b.test.ts', 'test/race-c.test.ts'];
+    const files = [...group, ...Array.from({ length: 20 }, (_, i) => `test/n-${i}.test.ts`)];
+    const t = { files: Object.fromEntries(files.map((file, i) => [file, i < 3 ? 50 : 2])) };
+    const reference = planShards(files, t, 2, { spreadGroups: [group] });
+    for (const seed of [1, 2, 3]) {
+      expect(planShards(shuffled(files, seed), t, 2, { spreadGroups: [group] })).toEqual(reference);
+    }
+  });
+
+  it('rejects a file listed in two spread groups', () => {
+    expect(() => planShards(['test/a.test.ts'], { files: {} }, 2, {
+      spreadGroups: [['test/a.test.ts'], ['test/a.test.ts']],
+    })).toThrow(/more than one spread group/);
+  });
+
+  it('splits the committed execution-capacity race group across both Vitest shards', () => {
+    // Regression for review P2: the refreshed 2026-12-17 table plus the
+    // 429->400 allowlist clustered all five real-receiver race probes in shard
+    // 1; both CI attempts failed exclusively in that shard on startup windows.
+    const allowlist = loadVitestOnlyAllowlist();
+    const table = loadShardTimings();
+    const plan = planShards(allowlist, table, 2, { spreadGroups: VITEST_RESOURCE_SPREAD_GROUPS });
+    const raceFiles = VITEST_RESOURCE_SPREAD_GROUPS[0]!;
+    const perShard = plan.map(shard => shard.files.filter(file => raceFiles.includes(file)));
+    expect(perShard.every(members => members.length > 0)).toBe(true);
+    expect(perShard.reduce((sum, members) => sum + members.length, 0)).toBe(raceFiles.length);
+    expect(Math.max(...perShard.map(members => members.length))).toBeLessThan(raceFiles.length);
+  });
 });
 
 describe('Vitest allowlist-only CI sharding and duration ordering', () => {
@@ -282,7 +327,13 @@ describe('Vitest allowlist-only CI sharding and duration ordering', () => {
 
     const allowSpecs = allowlist.map(file => spec(file));
     const sortedAllow = sortSpecsByRecordedDuration(allowSpecs, ROOT, table);
-    expect(sortedAllow[0]!.moduleId).toBe(join(ROOT, 'test/retired-runtime-worker-exit.integration.test.ts'));
+    // Timings keys are POSIX-style; normalize `relative()` on Windows or every
+    // lookup misses and the monotonic assertion below degenerates to all-zero.
+    const durations = sortedAllow.map(item => table.files[relative(ROOT, item.moduleId).split(sep).join('/')] ?? 0);
+    expect(durations).toHaveLength(allowlist.length);
+    expect(durations.every(value => value > 0)).toBe(true);
+    expect(durations).toEqual([...durations].sort((a, b) => b - a));
+    expect(durations[0]).toBe(Math.max(...durations));
   });
 });
 

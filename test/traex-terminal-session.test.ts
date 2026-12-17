@@ -209,6 +209,110 @@ describe('TRAE shared-daemon terminal identity', () => {
     expect(traexEmptyComposer({ ...idle('latest answer', 'Summarize recent commits'), cursor: { x: 26, y: 1 } })).toBe(false);
   });
 
+  it.each([
+    ['left', 'Context 79% left'],
+    ['used', 'Context 79% used'],
+    ['unused', 'Context 100% unused'],
+    ['em-dash', 'Context —'],
+    ['en-dash', 'Context –'],
+    ['hyphen', 'Context -'],
+  ])('recognizes the %s context cell in the cursor-verified empty composer', (_label, cell) => {
+    const state = {
+      viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
+      cursor: { x: 2, y: 1 },
+    };
+    expect(traexEmptyComposer(state)).toBe(true);
+  });
+
+  it('keeps a real draft blocked when the footer uses unused', async () => {
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const draftState = {
+      viewport: 'latest answer\n❯ my unsent draft\n▀▀▀▀▀\n  GPT-6 · ~/work · Context 100% unused\n  ? for shortcuts',
+      cursor: { x: 2, y: 1 },
+    };
+    expect(traexEmptyComposer(draftState)).toBe(false);
+    const t = terminal();
+    t.changeState(draftState);
+    expect(await refreshTraexTerminalSession(t.pty)).toEqual({ kind: 'unavailable' });
+    expect(t.sendText).not.toHaveBeenCalled();
+    expect(t.sendSpecialKeys).not.toHaveBeenCalled();
+  });
+
+  it('binds the native session through an unused Context footer while echoing /status', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const unusedIdle = (input = 'Implement {feature}') => ({
+      viewport: `latest answer\n❯ ${input}\n▀▀▀▀▀\n  GPT-6 · ~/work · Context 100% unused\n  ? for shortcuts`,
+      cursor: { x: 2, y: 1 },
+    });
+    let state = unusedIdle();
+    const pty: PtyHandle = {
+      cliPid: 43212, write: vi.fn(),
+      sendText: vi.fn((text: string) => { state = unusedIdle(text); }),
+      sendSpecialKeys: vi.fn((key: string) => {
+        state = key === 'Enter' ? panel(sid) : unusedIdle();
+      }),
+      captureInputState: () => state,
+    };
+    const request = refreshTraexTerminalSession(pty);
+    expect(await resolve(request)).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
+    expect(pty.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+    expect(pty.sendSpecialKeys.mock.calls).toEqual([['Enter'], ['Escape']]);
+  });
+
+  it('rejects an unused Context-like draft line between the composer and divider', () => {
+    const state = {
+      viewport: 'latest answer\n❯ Implement {feature}\n  Context 100% unused\n▀▀▀▀▀\n  GPT-6 · Context 100% unused\n  ? for shortcuts',
+      cursor: { x: 2, y: 1 },
+    };
+    // A non-empty line between cursor and divider violates the geometry even
+    // though both Context shapes use the new wording.
+    expect(traexEmptyComposer(state)).toBe(false);
+  });
+
+  it('does not accept glued suffixes on the Context cell probe', () => {
+    // The trailing word guard must reject prefix matches such as "leftish"
+    // or "unusedx", a dash glued to another letter, and a second dash glued
+    // to the marker (a doubled dash is a malformed cell, not the marker).
+    for (const cell of [
+      'Context 100% unusedx', 'Context 79% leftish', 'Context 0% usedx',
+      'Context —foo', 'Context -bar', 'Context –x',
+      'Context --', 'Context ——', 'Context ——foo', 'Context —–', 'Context –-', 'Context -—',
+    ]) {
+      const state = {
+        viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
+        cursor: { x: 2, y: 1 },
+      };
+      expect(traexEmptyComposer(state), cell).toBe(false);
+    }
+  });
+
+  it('keeps a single dash marker valid while rejecting doubled dashes at the /status gate', async () => {
+    vi.useFakeTimers();
+    vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
+    const stateFor = (cell: string) => ({
+      viewport: `latest answer\n❯ Implement {feature}\n▀▀▀▀▀\n  GPT-6 · ~/work · ${cell}\n  ? for shortcuts`,
+      cursor: { x: 2, y: 1 },
+    });
+
+    // Positive control at the real refresh entry: a single em-dash marker is
+    // the pre-usage empty-session shape and must still drive /status + Enter.
+    const ok = terminal();
+    ok.changeState(stateFor('Context —'));
+    const okRequest = refreshTraexTerminalSession(ok.pty);
+    expect(await resolve(okRequest)).toEqual({ kind: 'terminal', sessionId: sid, inputReleased: true });
+    expect(ok.sendText).toHaveBeenCalledExactlyOnceWith('/status');
+
+    // Negative: a doubled dash fails the probe before any /status write/Enter.
+    for (const cell of ['Context --', 'Context ——foo', 'Context —–']) {
+      const t = terminal();
+      t.changeState(stateFor(cell));
+      expect(await resolve(refreshTraexTerminalSession(t.pty)), cell).toEqual({ kind: 'unavailable' });
+      expect(t.sendText, cell).not.toHaveBeenCalled();
+      expect(t.sendSpecialKeys, cell).not.toHaveBeenCalled();
+    }
+  });
+
   it('never dismisses a status panel that overlaps any native active-turn label', async () => {
     vi.useFakeTimers(); vi.mocked(findTraexRolloutSetByPid).mockReturnValue(new Set());
     for (const label of TRAEX_SPINNER_LABELS) {

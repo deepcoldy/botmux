@@ -88,10 +88,13 @@ const recordTerminalFailureStrictMock = vi.fn(() => 'written_failed');
 const recordInterruptedStrictMock = vi.fn(() => 'written_failed');
 const lookupMock = vi.fn();
 const lookupStrictMock = vi.fn();
+const bindGatewayAbsorptionsStrictMock = vi.hoisted(() => vi.fn());
 vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/async-trigger-store.js')>();
+  bindGatewayAbsorptionsStrictMock.mockImplementation(actual.bindGatewayAbsorptionsStrict);
   return {
     ...actual,
+    bindGatewayAbsorptionsStrict: (...args: any[]) => bindGatewayAbsorptionsStrictMock(...args),
     recordCompleted: (...args: any[]) => recordCompletedMock(...args),
     recordCompletedStrict: (...args: any[]) => recordCompletedStrictMock(...args),
     recordTerminalFailureStrict: (...args: any[]) => recordTerminalFailureStrictMock(...args),
@@ -101,11 +104,17 @@ vi.mock('../src/services/async-trigger-store.js', async importOriginal => {
   };
 });
 
-import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { initWorkerPool, interruptExactWorkerTurn, cancelQueuedWorkerTurn, syncGatewayAbsorptions, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { resolveAsyncTriggerState } from '../src/services/async-trigger-state.js';
+import { absorbedHostForTurn, recordTurnAbsorption } from '../src/core/turn-absorption-state.js';
+import { NATIVE_GATEWAY_MERGED_TURNS_ENV } from '../src/core/runtime-mode.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { config } from '../src/config.js';
 
 function makeDs(): DaemonSession {
   const fakeWorker = new EventEmitter() as any;
@@ -236,6 +245,232 @@ describe('async-HTTP settle-on-terminal (daemon turn_terminal handler)', () => {
     );
     // Worker-exit convergence entry dropped (by triggerId) so a later graceful exit can't retro-fail it.
     expect(ds.idempotentAsyncTurns!.get('turn-silent')).toBeUndefined();
+  });
+
+  it('does not retire a live request from a previous gateway receipt without opt-in', () => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, undefined);
+    try {
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.chatId = ds.session.chatId = 'http_async_fixture';
+      ds.asyncTriggerResults = new Map([['trg_member', { status: 'pending', createdAt: 1 }]]);
+      recordTurnAbsorption(ds, 'trg_member', 'trg_host');
+      lookupMock.mockReturnValue({ ownerLarkAppId: ds.larkAppId,
+        result: { status: 'completed', completedAt: 2, absorbedTurnIds: ['trg_member'] } });
+      syncGatewayAbsorptions(ds, 'trg_host');
+      expect(ds.asyncTriggerResults.get('trg_member')?.status).toBe('pending');
+      expect(ds.settledHttpTerminalTurns?.has('trg_member')).toBeFalsy();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    'failed', 'cancelled', 'cold cancellation', 'ambiguous', 'disabled', 'failure notice', 'legacy notice first',
+    'write failure', 'notice write failure', 'cold read failure', 'retry cancellation',
+    'bind failure', 'bind retry cancellation', 'cold failure notice',
+  ] as const)(
+    'settles only definite gateway failures when all member IPCs are lost (%s)', async scenario => {
+      vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+      vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+      vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, scenario === 'disabled' ? undefined : '1');
+      const store = await vi.importActual<typeof import('../src/services/async-trigger-store.js')>('../src/services/async-trigger-store.js');
+      const previous = config.session.dataDir;
+      const dir = mkdtempSync(join(tmpdir(), 'gateway-terminal-'));
+      config.session.dataDir = dir;
+      const closeSession = vi.fn(async () => scenario !== 'retry cancellation' && scenario !== 'bind retry cancellation');
+      initWorkerPool({ sessionReply: sessionReplyMock, getSessionWorkingDir: () => dir, getActiveCount: () => 1, closeSession } as any);
+      try {
+        const ds = makeDs();
+        ds.session.cliId = 'codex';
+        ds.chatId = ds.session.chatId = 'http_async_fixture';
+        const sid = ds.session.sessionId;
+        const members = ['trg_a', 'trg_b'];
+        const ids = ['trg_host', ...members, 'trg_other'];
+        for (const id of ids) store.recordPending(sid, id, 1, ds.larkAppId);
+        ds.asyncTriggerResults = new Map(ids.map(id => [id, { status: 'pending', createdAt: 1 }]));
+        ds.idempotentAsyncTurns = new Map(ids.map(key => [key, {
+          key, kind: 'turn', ownerLarkAppId: ds.larkAppId, workerGeneration: 1,
+        }]));
+        lookupMock.mockImplementation(store.lookup);
+        const cold = scenario === 'cold cancellation' || scenario === 'cold read failure';
+        const coldFailureNotice = scenario === 'cold failure notice';
+        if (cold) ds.asyncTriggerResults.delete('trg_host');
+        if (coldFailureNotice) ds.asyncTriggerResults = new Map();
+        if (scenario === 'cold read failure') lookupStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        lookupStrictMock.mockImplementation(store.lookupStrict);
+        const bindError = scenario === 'bind failure' || scenario === 'bind retry cancellation';
+        if (bindError) bindGatewayAbsorptionsStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        if (scenario === 'legacy notice first') {
+          store.recordTerminalFailureStrict(sid, 'trg_host', 2, ds.larkAppId, 'worker_turn_failed');
+          ds.asyncTriggerResults.get('trg_host')!.status = 'failed';
+        }
+        const cancelled = scenario === 'cancelled' || cold || scenario === 'retry cancellation'
+          || scenario === 'bind retry cancellation';
+        const notice = scenario === 'failure notice' || scenario === 'notice write failure' || coldFailureNotice;
+        const writeError = scenario === 'write failure' || scenario === 'notice write failure';
+        if (scenario === 'retry cancellation') recordInterruptedStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        if (writeError) recordTerminalFailureStrictMock.mockImplementationOnce(() => { throw new Error('EIO'); });
+        else if (cancelled) recordInterruptedStrictMock.mockImplementationOnce(store.recordInterruptedStrict);
+        else recordTerminalFailureStrictMock.mockImplementationOnce(store.recordTerminalFailureStrict);
+        __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+        const status = cancelled ? 'cancelled' : scenario === 'ambiguous' ? 'ambiguous' : 'failed';
+        if (scenario === 'failed') {
+          store.recordTerminalFailureStrict(sid, 'trg_prior', 2, ds.larkAppId, 'own_failure');
+          ds.asyncTriggerResults.set('trg_prior', { status: 'failed', createdAt: 1, terminalErrorCode: 'own_failure' });
+        }
+        const emitHost = () => (ds.worker as any).emit('message', notice ? {
+          type: 'final_output', sessionId: sid, turnId: 'trg_host', lastUuid: 'trg_host', content: 'failure',
+          turnFailed: true, turnFailureCode: 'provider_error', gatewayMergedTurnIds: members,
+        } : terminalMsg('trg_host', { status, errorCode: 'provider_error',
+          absorbedTurnIds: scenario === 'failed' ? [...members, 'trg_prior'] : members }));
+        emitHost();
+        if (writeError || scenario === 'cold read failure' || scenario === 'retry cancellation' || bindError) {
+          await vi.waitFor(() => expect(closeSession).toHaveBeenCalledWith(ds));
+          expect([...ds.idempotentAsyncTurns.keys()]).toEqual(ids);
+          expect(store.lookupStrict(sid, 'trg_host')?.result.status).toBe('pending');
+          if (bindError) {
+            // A failed bind must not be followed by a host-only terminal write.
+            expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('pending');
+            expect(recordTerminalFailureStrictMock).not.toHaveBeenCalled();
+            expect(recordInterruptedStrictMock).not.toHaveBeenCalled();
+          }
+          if (scenario !== 'retry cancellation' && scenario !== 'bind retry cancellation') return;
+          emitHost();
+        }
+        await vi.waitFor(() => expect(ds.idempotentAsyncTurns!.has('trg_host')).toBe(false));
+        const expected = scenario === 'disabled' || scenario === 'ambiguous' ? 'pending'
+          : cancelled ? 'interrupted' : 'failed';
+        for (const id of members) {
+          const receipt = store.lookupStrict(sid, id)?.result;
+          expect(receipt?.status).toBe(expected);
+          if (expected === 'failed') expect(receipt?.terminalErrorCode).toBe(
+            scenario === 'legacy notice first' ? 'worker_turn_failed' : 'provider_error');
+          if (!coldFailureNotice) {
+            expect(ds.asyncTriggerResults.get(id)?.status).toBe(expected);
+            expect(ds.asyncTriggerResults.get(id)?.terminalErrorCode).toBe(receipt?.terminalErrorCode);
+          }
+          expect(ds.idempotentAsyncTurns.has(id)).toBe(expected === 'pending');
+        }
+        expect(store.lookupStrict(sid, 'trg_other')?.result.status).toBe('pending');
+        expect(ds.idempotentAsyncTurns.has('trg_other')).toBe(true);
+        if (coldFailureNotice) {
+          expect(bindGatewayAbsorptionsStrictMock).toHaveBeenCalledOnce();
+          expect(store.lookupStrict(sid, 'trg_host')?.result).toMatchObject({
+            status: 'failed', terminalErrorCode: 'provider_error', absorbedTurnIds: members,
+          });
+          expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('failed');
+        }
+        if (scenario === 'failed') {
+          // A delayed member event is the same shared failure, not a new
+          // provider error for the independently settled member.
+          (ds.worker as any).emit('message', terminalMsg('trg_prior', {
+            status, errorCode: 'provider_error', absorbedIntoTurnId: 'trg_host', absorbedCoverage: 'host_execution',
+          }));
+          await vi.waitFor(() => expect(ds.settledHttpTerminalTurns?.has('trg_prior')).toBe(true));
+          expect(ds.asyncTriggerResults.get('trg_prior')?.terminalErrorCode).toBe('own_failure');
+          expect(store.lookupStrict(sid, 'trg_prior')?.result.terminalErrorCode).toBe('own_failure');
+        }
+      } finally {
+        lookupStrictMock.mockReset();
+        recordTerminalFailureStrictMock.mockReset().mockReturnValue('written_failed');
+        recordInterruptedStrictMock.mockReset().mockReturnValue('written_failed');
+        config.session.dataDir = previous;
+        rmSync(dir, { recursive: true, force: true });
+        vi.unstubAllEnvs();
+      }
+    });
+
+  it.each(['transcript', 'late transcript', 'nothing_to_send', 'explicit_final_delivered', 'interrupted', 'failed', 'no opt-in'] as const)(
+    'only settles merged Codex members when the gateway opted in (%s)', async kind => {
+    vi.stubEnv('BOTMUX_CORE_ONLY', '1');
+    vi.stubEnv('BOTMUX_NATIVE_GATEWAY_CORE', '1');
+    vi.stubEnv(NATIVE_GATEWAY_MERGED_TURNS_ENV, kind === 'no opt-in' ? undefined : '1');
+    const store = await vi.importActual<typeof import('../src/services/async-trigger-store.js')>('../src/services/async-trigger-store.js');
+    const originalDir = config.session.dataDir;
+    const dir = mkdtempSync(join(tmpdir(), 'gateway-absorption-'));
+    config.session.dataDir = dir;
+    lookupMock.mockImplementation(store.lookup);
+    recordCompletedStrictMock.mockImplementation(store.recordCompletedStrict);
+    try {
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      ds.chatId = ds.session.chatId = 'http_async_fixture';
+      const ids = ['trg_member', 'trg_second', 'trg_host', 'trg_other'];
+      ids.forEach((id, i) => store.recordPending(ds.session.sessionId, id, i, ds.larkAppId));
+      ds.idempotentAsyncTurns = new Map(ids.map(key => [key, {
+        key, kind: 'turn', ownerLarkAppId: ds.larkAppId, workerGeneration: 1,
+      }]));
+      ds.asyncTriggerResults = new Map(ids.map(id => [id, { status: 'pending' as const, createdAt: Date.now() }]));
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const final = () => (ds.worker as any).emit('message', {
+        type: 'final_output', sessionId: ds.session.sessionId, turnId: 'trg_host', lastUuid: 'trg_host', content: 'only answer',
+        ...(kind === 'late transcript' ? {} : { gatewayMergedTurnIds: ids.slice(0, 2) }),
+      });
+      if (kind === 'interrupted' || kind === 'failed') {
+        if (kind === 'interrupted') store.recordInterruptedStrict(ds.session.sessionId, 'trg_host', Date.now(), ds.larkAppId);
+        else store.recordTerminalFailureStrict(ds.session.sessionId, 'trg_host', Date.now(), ds.larkAppId, 'worker_failed');
+        ds.asyncTriggerResults.get('trg_host')!.status = kind;
+        ds.idempotentAsyncTurns.delete('trg_host');
+        final();
+        await vi.waitFor(() => expect([...ds.idempotentAsyncTurns!.keys()]).toEqual(['trg_other']));
+        for (const id of ids.slice(0, 3)) {
+          expect(store.lookupStrict(ds.session.sessionId, id)?.result.status).toBe(kind);
+          expect(ds.asyncTriggerResults.get(id)?.status).toBe(kind);
+        }
+        return;
+      }
+      if (kind === 'transcript' || kind === 'no opt-in') {
+        final();
+        await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_host')?.status).toBe('completed'));
+        // A crash here loses the terminal. The answer alone must carry its
+        // group to disk and retire those exact worker-exit entries.
+        if (kind === 'transcript') {
+          for (const id of ids.slice(0, 2)) {
+            expect(store.lookupGatewayAbsorption(ds.session.sessionId, ds.larkAppId, id)?.output.content).toBe('only answer');
+            expect(ds.asyncTriggerResults.get(id)?.status).toBe('completed');
+          }
+          expect([...ds.idempotentAsyncTurns.keys()]).toEqual(['trg_other']);
+        }
+      }
+      (ds.worker as any).emit('message', terminalMsg('trg_host', {
+        absorbedTurnIds: ids.slice(0, 2),
+        ...(kind === 'nothing_to_send' || kind === 'explicit_final_delivered' ? { outputDisposition: kind } : {}),
+      }));
+      if (kind === 'no opt-in') {
+        // The normal live grouping still runs, even with a mixed-version
+        // worker. It must not close a different HTTP request on disk.
+        await vi.waitFor(() => expect(absorbedHostForTurn(ds, 'trg_member')?.hostTurnId).toBe('trg_host'));
+        expect(ds.asyncTriggerResults!.get('trg_member')?.status).toBe('pending');
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_member')?.result.status).toBe('pending');
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_host')?.result.absorbedTurnIds).toBeUndefined();
+        return;
+      }
+      if (kind === 'late transcript') {
+        await vi.waitFor(() => expect(store.lookupStrict(ds.session.sessionId, 'trg_host')?.result.absorbedTurnIds).toEqual(ids.slice(0, 2)));
+        expect(store.lookupStrict(ds.session.sessionId, 'trg_member')?.result.status).toBe('pending');
+        final();
+      }
+      await vi.waitFor(() => expect(ds.asyncTriggerResults!.get('trg_second')).toMatchObject({ status: 'completed', content: '' }));
+      expect(absorbedHostForTurn(ds, 'trg_member')?.hostTurnId).toBe('trg_host');
+      for (const id of ids.slice(0, 2)) {
+        expect(store.lookupStrict(ds.session.sessionId, id)?.result).toMatchObject({
+          status: 'completed', content: '', absorbedIntoTurnId: 'trg_host',
+        });
+        expect(store.lookupGatewayAbsorption(ds.session.sessionId, ds.larkAppId, id)).toEqual({
+          absorbedIntoTurnId: 'trg_host', output: { content: kind.includes('transcript') ? 'only answer' : '' },
+        });
+      }
+      expect(ds.asyncTriggerResults.get('trg_host')?.status).toBe('completed');
+      expect(ds.asyncTriggerResults.get('trg_other')?.status).toBe('pending');
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+    } finally {
+      config.session.dataDir = originalDir;
+      rmSync(dir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
+    }
   });
 
   it('does NOT settle on a bare completed terminal (no disposition) — the RPC-hydration-timeout case', async () => {
