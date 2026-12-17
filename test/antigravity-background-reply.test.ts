@@ -1691,6 +1691,37 @@ describe('Antigravity replies while background work is still running', () => {
     } finally { h.close(); }
   });
 
+  it('does not release the OSC working hold on interrupt when a type-ahead successor is still unstarted', () => {
+    // Regression: the interrupted settle must not drop a global working hold
+    // that may already belong to an admitted/type-ahead successor whose
+    // transcript turn has not started yet (the same early-OSC window).
+    const h = rig();
+    try {
+      const fireIdle = vi.fn();
+      h.scope.noteAntigravityWorkingOwner = loadWorkerFunction('noteAntigravityWorkingOwner', h.scope);
+      h.scope.idleDetector = {
+        programStatusBlock: () => null,
+        programStatusHeldWorking: () => true,
+        programStatusQuietMs: () => 500,
+        fireIdle,
+      };
+      h.queue.mark('om_cancel', 'Cancel me', Date.now());
+      h.append(user('Cancel me'));
+      h.scope.screen = 'Working...\r\nesc to cancel\r\n';
+      h.tick();
+
+      h.queue.mark('om_next', 'Next real task', Date.now() + 10);
+      const nextTurn = h.queue.peek().find((t: any) => t.turnId === 'om_next');
+      expect(nextTurn?.started).toBe(false);
+      expect(nextTurn?.finalText).toBeUndefined();
+
+      h.scope.screen = '⎿  Interrupted · What should Antigravity CLI do instead?\r\n────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+      h.tick();
+      expect(h.scope.emitReadyCodexTurns).toHaveBeenCalledTimes(1);
+      expect(fireIdle).not.toHaveBeenCalled();
+    } finally { h.close(); }
+  });
+
   it('emits an Antigravity predecessor confirmed by a successor USER_INPUT without waiting for prompt_ready', () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-predecessor-emit-'));
     const path = join(root, 'transcript.jsonl');

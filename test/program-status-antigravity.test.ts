@@ -26,6 +26,7 @@ import {
   refreshStructuredPreStartLeaseFromProgramStatus,
   shouldDeferAntigravityQuietFinalForProgramStatus,
   shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseHeldWorkingAfterAntigravityInterrupted,
   shouldReleaseStaleAntigravityWorkingForBusyProbe,
 } from '../src/core/program-status-gate.js';
 import {
@@ -1173,5 +1174,17 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasProvisionalFinal: true })).toBe(false);
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasPendingBackgroundWork: true })).toBe(false);
     expect(shouldReleaseStaleAntigravityWorkingForBusyProbe({ ...base, hasActiveStartedTurn: true })).toBe(false);
+  });
+
+  it('releases the interrupted-owner hold only when the abort settled it with no background work or unresolved successor', () => {
+    const ok = { ownerSettled: true, heldWorking: true, hasPendingBackgroundWork: false, hasUnresolvedTurn: false };
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted(ok)).toBe(true);
+    // Any unresolved successor — even one whose transcript turn is still
+    // unstarted (type-ahead + fresh early OSC working) — vetoes the release,
+    // because the global OSC hold cannot be attributed to the cancelled owner.
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasUnresolvedTurn: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingBackgroundWork: true })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, ownerSettled: false })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, heldWorking: false })).toBe(false);
   });
 });

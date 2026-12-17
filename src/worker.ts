@@ -1088,6 +1088,7 @@ import {
   refreshStructuredPreStartLeaseFromProgramStatus,
   shouldDeferAntigravityQuietFinalForProgramStatus,
   shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseHeldWorkingAfterAntigravityInterrupted,
   shouldReleaseStaleAntigravityWorkingForBusyProbe,
   startupIdleReportScreenAdmits,
 } from './core/program-status-gate.js';
@@ -28275,11 +28276,19 @@ function maybeFlushAntigravityTrailingFinalOnQuietTick(): void {
         : undefined);
     const interruptedHasLiveFooterTasks = !!interruptedFooterCounts
       && (interruptedFooterCounts.tasks > 0 || interruptedFooterCounts.subagents > 0);
-    if (shouldFireIdleAfterAntigravityQuietFlush({
-      flushedCandidateFinal: owner.finalText !== undefined,
+    // The queue guard is broader than `started`: a type-ahead successor can
+    // already own a fresh OSC `working` while its transcript turn is still
+    // unstarted (the same early-OSC window this PR targets). Dropping the
+    // global hold then would release that successor's turn identity. Such a
+    // successor recovers via its own terminal or the bounded 60s probe.
+    const hasUnresolvedSuccessorTurn = codexBridgeQueue.peek().some(
+      turn => turn.finalText === undefined && !turn.passedBySuccessor,
+    );
+    if (shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ownerSettled: owner.finalText !== undefined,
       heldWorking: idleDetector?.programStatusHeldWorking() === true,
-      hasPendingTasks: interruptedHasLiveFooterTasks,
-      hasActiveStartedTurn: codexBridgeQueue.peek().some(turn => turn.started && turn.finalText === undefined),
+      hasPendingBackgroundWork: interruptedHasLiveFooterTasks,
+      hasUnresolvedTurn: hasUnresolvedSuccessorTurn,
     })) {
       idleDetector?.fireIdle();
     }

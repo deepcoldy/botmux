@@ -154,6 +154,7 @@ import {
   decideFirstPromptTimeoutProgramStatus,
   programStatusHoldReasonForBusyProbe,
   shouldFireIdleAfterAntigravityQuietFlush,
+  shouldReleaseHeldWorkingAfterAntigravityInterrupted,
   shouldReleaseStaleAntigravityWorkingForBusyProbe,
 } from '../../src/core/program-status-gate.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs } from '../../src/core/argv-first-turn-gate.js';
@@ -788,6 +789,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'decideFirstPromptTimeoutProgramStatus') return decideFirstPromptTimeoutProgramStatus;
     if (key === 'programStatusHoldReasonForBusyProbe') return programStatusHoldReasonForBusyProbe;
     if (key === 'shouldFireIdleAfterAntigravityQuietFlush') return shouldFireIdleAfterAntigravityQuietFlush;
+    if (key === 'shouldReleaseHeldWorkingAfterAntigravityInterrupted') return shouldReleaseHeldWorkingAfterAntigravityInterrupted;
     if (key === 'shouldReleaseStaleAntigravityWorkingForBusyProbe') return shouldReleaseStaleAntigravityWorkingForBusyProbe;
     // Argv first-turn start gate: the extracted worker function delegates to
     // these pure state-machine helpers; wire the real implementations.

@@ -208,6 +208,38 @@ export function shouldFireIdleAfterAntigravityQuietFlush(
     && !input.hasActiveStartedTurn;
 }
 
+export interface AntigravityInterruptedSettleIdleInput {
+  /** The interrupted owner was precisely closed by this settle (its abort
+   *  ingest set `finalText`). A mismatched/unmatched abort must not release. */
+  ownerSettled: boolean;
+  /** OSC 7501 still holds a non-blocked `working` record. A `blocked` record
+   *  makes `programStatusHeldWorking()` false, so a human gate is covered. */
+  heldWorking: boolean;
+  /** Live footer/transcript background tasks or subagents still running. */
+  hasPendingBackgroundWork: boolean;
+  /** Any queue turn other than the settled owner is still unresolved: started
+   *  or not, type-ahead queued or merely admitted, unless passed by a
+   *  successor. The OSC 7501 stream is global and unattributed, so while such
+   *  a turn exists the held `working` may belong to the successor's fresh
+   *  report (the early-OSC window this PR fixes) rather than the cancelled
+   *  owner. Releasing it would drop the successor's turn identity. */
+  hasUnresolvedTurn: boolean;
+}
+
+/** Decide whether the explicit `antigravity_interrupted` settle may release a
+ *  lingering OSC 7501 `working` hold via `fireIdle()`. The interrupted screen
+ *  is authoritative terminal evidence for the owner, but the release stays
+ *  fail-closed against live background work and a successor that is not yet
+ *  `started` in the transcript (type-ahead / early OSC window). */
+export function shouldReleaseHeldWorkingAfterAntigravityInterrupted(
+  input: AntigravityInterruptedSettleIdleInput,
+): boolean {
+  return input.ownerSettled
+    && input.heldWorking
+    && !input.hasPendingBackgroundWork
+    && !input.hasUnresolvedTurn;
+}
+
 export interface ProgramStatusLeaseRefreshInput {
   cliId?: string;
   adoptMode?: boolean;
