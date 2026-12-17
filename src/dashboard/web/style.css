@@ -11416,11 +11416,17 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   height: 13px;
   font-size: 9px;
 }
-/* 胶囊内的轻量文字动作：不占整块按钮面积，hover/focus 才有淡底。 */
-.bd-meta-chip-action {
+/* 胶囊内的轻量文字动作：不占整块按钮面积，hover/focus 才有淡底。
+   选择器必须带 .bd-meta-chip 祖先：后置的通用 `.page :where(button:not(...))`
+   规则与单类 `.bd-meta-chip-action` 同为 (0,1,0) 且位置更靠后，会用
+   min-height/padding 把动作撑成 32px 通用按钮、把胶囊撑到 34px。提到 (0,2,0)
+   才能稳定压过它（真实浏览器 computed style 回归见
+   dashboard-meta-chip-geometry.e2e.ts）。 */
+.bd-meta-chip .bd-meta-chip-action {
   flex: 0 0 auto;
   margin: 0 -2px 0 1px;
   padding: 3px 7px;
+  min-height: 0;
   border: 0;
   border-radius: var(--radius-full);
   background: transparent;
@@ -11431,10 +11437,10 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   line-height: 1.2;
   cursor: pointer;
 }
-.bd-meta-chip-action:hover {
+.bd-meta-chip .bd-meta-chip-action:hover {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
-.bd-meta-chip-action:focus-visible {
+.bd-meta-chip .bd-meta-chip-action:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 1px;
 }
