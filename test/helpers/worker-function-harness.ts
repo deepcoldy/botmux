@@ -37,7 +37,7 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
 import { isUnsentInputReplayable, removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -617,6 +617,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
       return dependencies.get(key);
     }
     if (key === 'randomUUID') return randomUUID;
+    if (key === 'createHash') return createHash;
     if (key === 'join') return join;
     // workflowLarkBindingMode is a worker-module helper introduced alongside the
     // v3 ephemeral lark identity; extracted spawnCliBody references it as a free

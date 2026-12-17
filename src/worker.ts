@@ -4331,7 +4331,10 @@ function prepareIsolatedCodexRpcHome(
   const dataDir = process.env.SESSION_DATA_DIR;
   if (!dataDir) throw new Error('[codex-auth] isolated RPC requires SESSION_DATA_DIR');
   const botHome = botHomePath(dirname(dataDir), cfg.larkAppId);
-  const home = seedIsolatedCodexHome({ botHome, mode: 'isolated', log });
+  const envSbx = process.env.BOTMUX_SANDBOX;
+  const stripHostExtensions = envSbx === '1' || envSbx === 'oncall'
+    || (envSbx !== 'scratch' && (cfg.readIsolation === true || cfg.sandbox === true || cfg.sandbox === 'oncall'));
+  const home = seedIsolatedCodexHome({ botHome, mode: 'isolated', log, ...(stripHostExtensions ? { stripHostExtensions: true } : {}) });
   if (cfg.cliInstanceBinding && realpathSync(cfg.cliInstanceBinding.codexHome) !== home) {
     throw new Error('[codex-auth] isolated RPC home does not match the saved binding');
   }
@@ -4570,6 +4573,8 @@ function provisionIsolatedBotHome(
   qoderEnv?: Readonly<Record<string, string | undefined>>,
   /** Validated host Qoder root captured before redirect and outside managed BOT_HOMEs. */
   qoderSourceDir?: string,
+  /** Strip host personal MCP/plugin/hook/project/skill sections from Codex config.toml (oncall sandbox). */
+  stripHostCodexExtensions = false,
 ): void {
   try {
     if (isClaude) {
@@ -4660,7 +4665,7 @@ function provisionIsolatedBotHome(
       // config.toml / AGENTS.md: seed ONCE (they may carry per-bot customizations
       // afterwards). The Dashboard's "re-sync from host" is the explicit way to
       // refresh them later.
-      seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log });
+      seedIsolatedCodexHome({ botHome, mode: codexAuthSync, log, stripHostExtensions: stripHostCodexExtensions });
     }
   } catch (e) {
     if (cliId === 'atomcode') throw e;
@@ -48908,6 +48913,7 @@ async function spawnCliBody(
     sandboxRequested,
   });
   const willRedirectCliData = !scratchRequested && legacyHomePolicy && shouldRedirectCliData({
+    cliId: cfg.cliId,
     sandboxRequested,
     forcePerBotHome: isolatedCodexHomeRequested || credentialSourceHomeRequested,
     supportsReadIsolation: cliAdapter.supportsReadIsolation === true && qoderReadIsolationRedirectSupported(cfg.cliId, process.platform),
@@ -49161,6 +49167,7 @@ async function spawnCliBody(
         atomcodeHostSourceDir,
         qoderEffectiveEnv,
         qoderHostConfigDir,
+        sandboxRequested && !scratchRequested,
       );
       if (credentialSourceFiles && claudeDataDir) {
         // Refuse malformed source/state and every auth override BEFORE any
@@ -51717,6 +51724,151 @@ async function spawnCliBody(
   // rewrites spawnBin/spawnArgs; the sandbox builders below take it as their
   // command. Only the local pty/tmux/hc backends run a sandbox around a local
   // command; other backends keep ignoring the wrapper under a sandbox.
+  // Builds the wrapperCli launch from the current spawnBin/spawnArgs. Runs at
+  // this spot for an unsandboxed spawn; for a file / scratch sandbox it runs
+  // BEFORE the sandbox wrapping (see wrapperInsideSandbox) so the wrapper is
+  // the program executed INSIDE the sandbox, never outside it.
+  // `insideSandbox`: the launch is handed to a sandbox whose fresh root binds
+  // canonical paths only, so every handoff path the wrapper launch carries
+  // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
+  // be canonical. Unsandboxed launches keep their exact lexical form.
+  // Probe once per ttadk binary whether `--default-model` is supported when
+  // bot.model is unset, so newer ttadk uses its live catalog default instead of
+  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
+  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
+    ? await (() => {
+        const effectiveEnv = buildEffectiveChildEnv({
+          base: childEnv,
+          botEnv: perBotInjectEnv,
+          mojoEnv: effectiveBackendType === 'mojo'
+            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+            : undefined,
+        });
+        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
+        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
+        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
+      })()
+    : false;
+  if (spawnGeneration !== cliSpawnGeneration || closeRequested) throw new CliSpawnSupersededError();
+  const applyWrapperCliLaunch = (opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } => {
+    if (!cfg.wrapperCli) return { applied: false };
+    // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
+    // the child will really run with — not the daemon's own. `locateOnPath`
+    // reads this process's env, so an ambient install shadowed a per-bot one.
+    // The layering MUST come from the shared buildEffectiveChildEnv: this site
+    // previously merged only childEnv + bot env and omitted the
+    // highest-precedence `mojo.env`, so a wrapper pinned via `mojo.env.PATH`
+    // lost to a same-named binary on the bot-level PATH.
+    const effectiveChildEnv = buildEffectiveChildEnv({
+      base: childEnv,
+      botEnv: perBotInjectEnv,
+      mojoEnv: effectiveBackendType === 'mojo'
+        ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
+        : undefined,
+    });
+    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
+      // Only the matching, bundled runner should ever receive a TMates profile.
+      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
+      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
+      spawnBin = launch.command;
+      spawnArgs = launch.args;
+      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
+      return { applied: true };
+    }
+    let aidenCodexShimDir: string | undefined;
+    // Session identity has NO channel other than the shim: when trigger-user
+    // auth / Lark tool binding injects the non-prefixed identity keys
+    // (SESSION_DATA_DIR / ZDOTDIR / BASH_ENV / GIT_ASKPASS,
+    // BOTMUX_LARK_TOOL_BINDING), aiden replaces Aiden's env but Codex does not
+    // forward its process env to the shells it spawns. Losing the shim would
+    // silently run tool shells as the machine owner, so fail the launch
+    // explicitly instead of degrading. Plain aiden-codex sessions (BOTMUX_*
+    // collaboration vars only) keep the old best-effort WARN behavior.
+    const aidenCodexIdentityShellEnv = cfg.triggerUserAuth?.enabled || boundLark;
+    const wiring = wrapperLaunchWiring({
+      insideSandbox: !!opts.insideSandbox,
+      sessionDataDir: process.env.SESSION_DATA_DIR,
+      identityDataDir,
+      resolveBin: (b: string) => locateOnEffectiveChildPath(b, effectiveChildEnv) ?? b,
+      realCliBin: cliAdapter!.resolvedBin,
+    });
+    if (wrapperIdentityTokens(cfg.wrapperCli).slice(0, 3).join(' ') === 'aiden x codex') {
+      try {
+        accessSync(cliAdapter!.resolvedBin, fsConstants.X_OK);
+        if (!wiring.shimDataDir) throw new Error('SESSION_DATA_DIR is unavailable');
+        aidenCodexShimDir = installAidenCodexShim(
+          join(sessionIdentityBinDir(wiring.shimDataDir, cfg.sessionId), 'aiden-codex'),
+        );
+      } catch (e) {
+        if (aidenCodexIdentityShellEnv) {
+          throw new Error(
+            'aiden x codex launch refused: session identity (trigger-user auth / Lark tool '
+            + `binding) requires the PATH shim, but it could not be installed: ${(e as Error).message}`,
+          );
+        }
+        log(`[aiden-codex] WARN reasoning/shell-env shim unavailable; `
+          + `Aiden default effort and machine-owner shell identity: ${(e as Error).message}`);
+      }
+    }
+    const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
+      ttadkModel: cfg.model,
+      ttadkUseDefaultModelFlag,
+      childPath: effectiveChildEnv.PATH,
+      aidenCodexRealBin: wiring.aidenCodexRealBin,
+      aidenCodexShimDir,
+      // Gate the fail-closed behavior on the SAME condition that adds the
+      // non-prefixed identity keys (see identityShellEnv above): only then is
+      // the shim the sole channel for a credential-boundary value.
+      requireAidenCodexShim: aidenCodexIdentityShellEnv,
+      // Persist the Codex config overrides Aiden rejects from argv
+      // (shell_environment_policy.*, service_tier, tui.auto_recap, cwd trust); the PATH
+      // shim reads them back when Aiden execs the real codex. trigger-user
+      // identity / lark tool binding depend on these reaching codex's tool
+      // shells — stripping silently would run tools under the machine owner's
+      // identity.
+      writeAidenShellConfigs: (configs) => {
+        if (!aidenCodexShimDir) throw new Error('aiden codex shim dir is unavailable');
+        return writeAidenCodexShellConfigs(aidenCodexShimDir, configs);
+      },
+      pathDelimiter: delimiter,
+    });
+    if (launch.bin) {
+      configuredWrapperLaunch = { bin: launch.bin, args: [...launch.args] };
+      spawnBin = launch.bin;
+      spawnArgs = launch.args;
+      if (launch.env) Object.assign(childEnv as Record<string, string>, launch.env);
+      log(`Launch prefix: spawning ${spawnBin} ${spawnArgs.slice(0, 2).join(' ')} … (cliId=${cfg.cliId})`);
+      // ttadk runs its launched agent through a gateway that pops an interactive
+      // model-picker unless `-m <model>` is given. buildWrappedLaunch injects
+      // `-m <bot.model || glm-5.1> --skip-check` into the ttadk prefix above
+      // (CoCo excluded — it takes no -m). The model is sourced from the bot's
+      // `model` config (editable in the dashboard), NOT baked into wrapperCli.
+      if (ttadkGateway) {
+        const explicitModel = (cfg.model ?? '').trim();
+        log(explicitModel
+          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
+          : ttadkUseDefaultModelFlag
+            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
+            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
+      }
+      // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
+      // a model/session selector at startup plus terminal quirks that fight
+      // botmux's automated input (the selector eats the first prompt; the
+      // pre-render lag fragments multi-line messages; follow-ups can stick in
+      // the input box). cjadk's own botmux integration (`cjadk feishu`, see its
+      // botmux-wrapper-writer) sets CJADK_INTERACTIVE=0 to disable all of that.
+      // We mirror it here so a `cjadk <agent>` wrapperCli is driven the way
+      // cjadk intends — no selector, clean soft-newline input. The env set
+      // comes from wrapperLaunchEnv — the shared single source of truth also
+      // used by one-shot children (session-group AI titling).
+      const wrapperEnv = wrapperLaunchEnv(cfg.wrapperCli);
+      if (wrapperEnv) {
+        Object.assign(childEnv as Record<string, string>, wrapperEnv);
+        log(`wrapper launcher env applied: ${Object.keys(wrapperEnv).join(', ')} (mirrors the wrapper's own non-interactive integration)`);
+      }
+    }
+    return { applied: !!launch.bin, aidenCodexShimDir };
+  };
   const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
   const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
     && (effectiveBackendType === 'pty' || effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
@@ -53290,150 +53442,6 @@ async function spawnCliBody(
     (riffBackendConfig as EffectiveMojoConfig).extraCliArgs = [...spawnArgs];
     log(`mojo extra CLI args deferred to per-turn append: ${spawnArgs.join(' ')}`);
     spawnArgs = [];
-  }
-  // Builds the wrapperCli launch from the current spawnBin/spawnArgs. Runs at
-  // this spot for an unsandboxed spawn; for a file / scratch sandbox it runs
-  // BEFORE the sandbox wrapping (see wrapperInsideSandbox) so the wrapper is
-  // the program executed INSIDE the sandbox, never outside it.
-  // `insideSandbox`: the launch is handed to a sandbox whose fresh root binds
-  // canonical paths only, so every handoff path the wrapper launch carries
-  // (resolved wrapper binary, shim → wrapper, REAL_BIN, shim dir/config) must
-  // be canonical. Unsandboxed launches keep their exact lexical form.
-  // Probe once per ttadk binary whether `--default-model` is supported when
-  // bot.model is unset, so newer ttadk uses its live catalog default instead of
-  // pinning `-m glm-5.1` while older ttadk binaries keep the `-m` fallback.
-  const ttadkUseDefaultModelFlag = ttadkGateway && !(cfg.model ?? '').trim() && cfg.wrapperCli
-    ? await (() => {
-        const effectiveEnv = buildEffectiveChildEnv({
-          base: childEnv,
-          botEnv: perBotInjectEnv,
-          mojoEnv: effectiveBackendType === 'mojo'
-            ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
-            : undefined,
-        });
-        const binToken = parseWrapperCli(cfg.wrapperCli)[0] ?? 'ttadk';
-        const resolvedBin = locateOnEffectiveChildPath(binToken, effectiveEnv) ?? binToken;
-        return detectTtadkSupportsDefaultModel(resolvedBin, effectiveEnv);
-      })()
-    : false;
-  function applyWrapperCliLaunch(opts: { insideSandbox?: boolean } = {}): { applied: boolean; aidenCodexShimDir?: string } {
-    if (!cfg.wrapperCli) return { applied: false };
-    // Resolve wrapper binaries against the EFFECTIVE child PATH — the exact env
-    // the child will really run with — not the daemon's own. `locateOnPath`
-    // reads this process's env, so an ambient install shadowed a per-bot one.
-    // The layering MUST come from the shared buildEffectiveChildEnv: this site
-    // previously merged only childEnv + bot env and omitted the
-    // highest-precedence `mojo.env`, so a wrapper pinned via `mojo.env.PATH`
-    // lost to a same-named binary on the bot-level PATH.
-    const effectiveChildEnv = buildEffectiveChildEnv({
-      base: childEnv,
-      botEnv: perBotInjectEnv,
-      mojoEnv: effectiveBackendType === 'mojo'
-        ? (riffBackendConfig as EffectiveMojoConfig | undefined)?.env
-        : undefined,
-    });
-    if (isTMatesSelection(cfg.cliId, cfg.wrapperCli)) {
-      // Only the matching, bundled runner should ever receive a TMates profile.
-      readTMatesProfile(effectiveChildEnv.TMATES_BOT_PROFILE);
-      const launch = resolveCliSpawn(resolveRunnerPath('cli.js'), ['tmates-runner']);
-      spawnBin = launch.command;
-      spawnArgs = launch.args;
-      configuredWrapperLaunch = { bin: spawnBin, args: [...spawnArgs] };
-      return { applied: true };
-    }
-    let aidenCodexShimDir: string | undefined;
-    // Session identity has NO channel other than the shim: when trigger-user
-    // auth / Lark tool binding injects the non-prefixed identity keys
-    // (SESSION_DATA_DIR / ZDOTDIR / BASH_ENV / GIT_ASKPASS,
-    // BOTMUX_LARK_TOOL_BINDING), aiden replaces Aiden's env but Codex does not
-    // forward its process env to the shells it spawns. Losing the shim would
-    // silently run tool shells as the machine owner, so fail the launch
-    // explicitly instead of degrading. Plain aiden-codex sessions (BOTMUX_*
-    // collaboration vars only) keep the old best-effort WARN behavior.
-    const aidenCodexIdentityShellEnv = cfg.triggerUserAuth?.enabled || boundLark;
-    const wiring = wrapperLaunchWiring({
-      insideSandbox: !!opts.insideSandbox,
-      sessionDataDir: process.env.SESSION_DATA_DIR,
-      identityDataDir,
-      resolveBin: (b: string) => locateOnEffectiveChildPath(b, effectiveChildEnv) ?? b,
-      realCliBin: cliAdapter!.resolvedBin,
-    });
-    if (wrapperIdentityTokens(cfg.wrapperCli).slice(0, 3).join(' ') === 'aiden x codex') {
-      try {
-        accessSync(cliAdapter!.resolvedBin, fsConstants.X_OK);
-        if (!wiring.shimDataDir) throw new Error('SESSION_DATA_DIR is unavailable');
-        aidenCodexShimDir = installAidenCodexShim(
-          join(sessionIdentityBinDir(wiring.shimDataDir, cfg.sessionId), 'aiden-codex'),
-        );
-      } catch (e) {
-        if (aidenCodexIdentityShellEnv) {
-          throw new Error(
-            'aiden x codex launch refused: session identity (trigger-user auth / Lark tool '
-            + `binding) requires the PATH shim, but it could not be installed: ${(e as Error).message}`,
-          );
-        }
-        log(`[aiden-codex] WARN reasoning/shell-env shim unavailable; `
-          + `Aiden default effort and machine-owner shell identity: ${(e as Error).message}`);
-      }
-    }
-    const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, wiring.binResolver, {
-      ttadkModel: cfg.model,
-      ttadkUseDefaultModelFlag,
-      childPath: effectiveChildEnv.PATH,
-      aidenCodexRealBin: wiring.aidenCodexRealBin,
-      aidenCodexShimDir,
-      // Gate the fail-closed behavior on the SAME condition that adds the
-      // non-prefixed identity keys (see identityShellEnv above): only then is
-      // the shim the sole channel for a credential-boundary value.
-      requireAidenCodexShim: aidenCodexIdentityShellEnv,
-      // Persist the Codex config overrides Aiden rejects from argv
-      // (shell_environment_policy.*, service_tier, tui.auto_recap, cwd trust); the PATH
-      // shim reads them back when Aiden execs the real codex. trigger-user
-      // identity / lark tool binding depend on these reaching codex's tool
-      // shells — stripping silently would run tools under the machine owner's
-      // identity.
-      writeAidenShellConfigs: (configs) => {
-        if (!aidenCodexShimDir) throw new Error('aiden codex shim dir is unavailable');
-        return writeAidenCodexShellConfigs(aidenCodexShimDir, configs);
-      },
-      pathDelimiter: delimiter,
-    });
-    if (launch.bin) {
-      configuredWrapperLaunch = { bin: launch.bin, args: [...launch.args] };
-      spawnBin = launch.bin;
-      spawnArgs = launch.args;
-      if (launch.env) Object.assign(childEnv as Record<string, string>, launch.env);
-      log(`Launch prefix: spawning ${spawnBin} ${spawnArgs.slice(0, 2).join(' ')} … (cliId=${cfg.cliId})`);
-      // ttadk runs its launched agent through a gateway that pops an interactive
-      // model-picker unless `-m <model>` is given. buildWrappedLaunch injects
-      // `-m <bot.model || glm-5.1> --skip-check` into the ttadk prefix above
-      // (CoCo excluded — it takes no -m). The model is sourced from the bot's
-      // `model` config (editable in the dashboard), NOT baked into wrapperCli.
-      if (ttadkGateway) {
-        const explicitModel = (cfg.model ?? '').trim();
-        log(explicitModel
-          ? `ttadk launcher: model=${explicitModel} injected as -m, suppressed on underlying ${cfg.cliId}`
-          : ttadkUseDefaultModelFlag
-            ? `ttadk launcher: --default-model injected (TTADK catalog default), suppressed on underlying ${cfg.cliId}`
-            : `ttadk launcher: model=glm-5.1 (default) injected as -m, suppressed on underlying ${cfg.cliId}`);
-      }
-      // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
-      // a model/session selector at startup plus terminal quirks that fight
-      // botmux's automated input (the selector eats the first prompt; the
-      // pre-render lag fragments multi-line messages; follow-ups can stick in
-      // the input box). cjadk's own botmux integration (`cjadk feishu`, see its
-      // botmux-wrapper-writer) sets CJADK_INTERACTIVE=0 to disable all of that.
-      // We mirror it here so a `cjadk <agent>` wrapperCli is driven the way
-      // cjadk intends — no selector, clean soft-newline input. The env set
-      // comes from wrapperLaunchEnv — the shared single source of truth also
-      // used by one-shot children (session-group AI titling).
-      const wrapperEnv = wrapperLaunchEnv(cfg.wrapperCli);
-      if (wrapperEnv) {
-        Object.assign(childEnv as Record<string, string>, wrapperEnv);
-        log(`wrapper launcher env applied: ${Object.keys(wrapperEnv).join(', ')} (mirrors the wrapper's own non-interactive integration)`);
-      }
-    }
-    return { applied: !!launch.bin, aidenCodexShimDir };
   }
   if (wrapperCliConfigured && !wrapperInsideSandbox) {
     if (sandboxRequested) {
