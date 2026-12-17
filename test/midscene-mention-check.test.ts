@@ -9,6 +9,7 @@ import {
   focusUntilAccepted,
   holdsOnlyMention,
   inputHolds,
+  isClosedTargetError,
   isTopicReplyComposer,
   normalizeInput,
   openNativeTopicWith,
@@ -1028,5 +1029,85 @@ describe('Feishu E2E command reply wait', () => {
     const silent = chat({ staleView: true });
     await expect(awaitCommandReply(silent.deps, command, updated, 90_000)).resolves.toBeNull();
     expect(silent.calls.reopens).toBe(1);
+  });
+
+  it('rethrows the reopen failure when the page/context is closed instead of masking it', async () => {
+    const closedError = new Error(
+      'page.waitForFunction: Target page, context or browser has been closed',
+    );
+    let reopenFailed = false;
+    let readsAfterReopenFailure = 0;
+    let t = 0;
+    const deps = {
+      read: async () => {
+        if (reopenFailed) readsAfterReopenFailure += 1;
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => {
+        reopenFailed = true;
+        throw closedError;
+      },
+      isPageClosed: () => true,
+      now: () => t,
+      sleep: async () => {
+        t += 600;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps as any, command, updated, 1_000)).rejects.toBe(closedError);
+    // The failed reopen must terminate the loop; a later read would throw the
+    // generic closed-target error and hide the navigation root cause.
+    expect(readsAfterReopenFailure).toBe(0);
+  });
+
+  it('detects a closed target from the reopen error even without an isPageClosed probe', async () => {
+    const closedError = new Error('Target closed');
+    let t = 0;
+    const deps = {
+      read: async () => `${command} \n`,
+      nudge: async () => {},
+      reopen: async () => {
+        throw closedError;
+      },
+      now: () => t,
+      sleep: async () => {
+        t += 600;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps as any, command, updated, 1_000)).rejects.toBe(closedError);
+  });
+
+  it('throws a clear closed-page error on the final read when the context died after reopen', async () => {
+    let t = 0;
+    const deps = {
+      read: async () => `${command} \n`,
+      nudge: async () => {},
+      reopen: async () => {},
+      isPageClosed: () => true,
+      now: () => t,
+      sleep: async () => {
+        t += t === 0 ? 600 : 400;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps as any, command, updated, 1_000))
+      .rejects.toThrow(/page or context was closed/);
+  });
+
+  it.each([
+    'Target page, context or browser has been closed',
+    'Target closed',
+    'Browser closed',
+    'Page has been closed',
+    'page crashed',
+  ])('recognizes closed-target Playwright errors: %s', (message) => {
+    expect(isClosedTargetError(new Error(message))).toBe(true);
+  });
+
+  it('does not classify ordinary navigation/timeout errors as closed targets', () => {
+    expect(isClosedTargetError(new Error('Feishu Messenger chat list did not load'))).toBe(false);
+    expect(isClosedTargetError(new Error('page.waitForFunction: Timeout 30000ms exceeded'))).toBe(false);
   });
 });

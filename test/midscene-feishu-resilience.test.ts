@@ -4,7 +4,9 @@ import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
   closePageContextBounded,
   ensureMessengerVisionReady,
+  isFeishuLoginUrl,
   messengerShellReady,
+  MessengerNavigationError,
   navigateToMessenger,
   openThreadForMessage,
   revealNewMessages,
@@ -124,18 +126,25 @@ describe('Feishu Messenger shell readiness', () => {
 });
 
 describe('bounded Messenger loading', () => {
-  it('retries a rendering timeout and accepts the recovered shell', async () => {
+  it('relaxes the cold wait then reloads in the same context and accepts the recovered shell', async () => {
     process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
-    const timeout = new Error('page.waitForFunction: Timeout 30000ms exceeded');
+    const timeout = new Error('page.waitForFunction: Timeout 45000ms exceeded');
     timeout.name = 'TimeoutError';
     const close = vi.fn(async () => {});
+    const reload = vi.fn(async () => {});
     const page = {
       goto: vi.fn(async () => {}),
+      reload,
+      url: () => 'https://tenant.feishu.cn/next/messenger',
+      isClosed: () => false,
       waitForFunction: vi.fn().mockRejectedValueOnce(timeout).mockResolvedValueOnce(undefined),
       context: () => ({ close }),
     } as any;
     await expect(navigateToMessenger(page)).resolves.toBeUndefined();
-    expect(page.goto).toHaveBeenCalledTimes(2);
+    // First attempt is a goto; recovery reloads inside the SAME context rather
+    // than issuing a second goto and never destroys the lane context.
+    expect(page.goto).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
   });
 
@@ -200,18 +209,83 @@ describe('bounded Messenger loading', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it('closes a twice-blank context so the next case cannot inherit it', async () => {
+  it('keeps the lane context warm when the page is still loading after reload (slow cold sync)', async () => {
     process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
     const close = vi.fn(async () => {});
     const page = {
       goto: vi.fn(async () => {}),
-      waitForFunction: vi.fn(async () => { throw new Error('skeleton'); }),
+      reload: vi.fn(async () => {}),
+      // Classification sees skeleton/loading chrome, not a hard white screen.
+      evaluate: vi.fn(async () => false),
+      waitForFunction: vi.fn(async () => { throw new Error('skeleton still showing'); }),
       title: vi.fn(async () => 'Messenger'),
-      context: () => ({ close }),
       url: () => 'https://tenant.feishu.cn/next/messenger',
+      isClosed: () => false,
+      context: () => ({ close }),
     } as any;
-    await expect(navigateToMessenger(page)).rejects.toThrow(/lane context was closed/);
-    expect(page.goto).toHaveBeenCalledTimes(2);
+    const error = await navigateToMessenger(page).then(
+      () => { throw new Error('expected navigateToMessenger to reject'); },
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(MessengerNavigationError);
+    expect((error as MessengerNavigationError).contextDiscarded).toBe(false);
+    expect((error as Error).message).toMatch(/kept warm/);
+    expect(page.goto).toHaveBeenCalledOnce();
+    expect(page.reload).toHaveBeenCalledOnce();
+    // The avalanche fix: a slow-but-alive load must not destroy the shared
+    // context / IndexedDB cache.
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('closes the context only after a confirmed hard white screen', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      reload: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => true),
+      waitForFunction: vi.fn(async () => { throw new Error('timeout'); }),
+      title: vi.fn(async () => 'Messenger'),
+      url: () => 'https://tenant.feishu.cn/next/messenger',
+      isClosed: () => false,
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).rejects.toMatchObject({
+      name: 'MessengerNavigationError',
+      contextDiscarded: true,
+    });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('discards the context on a login redirect and labels the storage-state cause', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      reload: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => false),
+      waitForFunction: vi.fn(async () => { throw new Error('timeout'); }),
+      title: vi.fn(async () => 'Login'),
+      url: () => 'https://accounts.feishu.cn/accounts/page/login',
+      isClosed: () => false,
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).rejects.toThrow(/login/);
+    expect(close).toHaveBeenCalledOnce();
+    expect(isFeishuLoginUrl('https://accounts.feishu.cn/accounts/page/login')).toBe(true);
+    expect(isFeishuLoginUrl('https://tenant.feishu.cn/next/messenger')).toBe(false);
+  });
+
+  it('throws immediately when the page is already closed before loading', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const close = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      isClosed: () => true,
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).rejects.toMatchObject({ contextDiscarded: true });
+    expect(page.goto).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledOnce();
   });
 

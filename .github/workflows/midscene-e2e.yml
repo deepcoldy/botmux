@@ -367,6 +367,12 @@ jobs:
           BOTMUX_E2E_RECORD_VIDEO: "1"
           FEISHU_E2E_CASES: ${{ steps.feishu_config.outputs.cases }}
           FEISHU_E2E_CONCURRENCY: ${{ inputs.feishu_concurrency || '2' }}
+          # The 16 GiB runner already hosts Chromium + the mock LLM + a dozen
+          # test daemons; the production reserve (3.9 GiB here) false-blocked
+          # single mock-LLM workers (run 50034833484). Test daemons are
+          # lightweight, so the harness turns the gate off. Production defaults
+          # are unchanged; override with BOTMUX_WORKER_MIN_AVAILABLE_MEMORY_MIB.
+          BOTMUX_WORKER_MEMORY_ADMISSION_ENABLED: "false"
         run: bun run test:midscene:feishu
 
       - name: Upload Feishu Midscene data
