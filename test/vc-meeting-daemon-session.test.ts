@@ -452,6 +452,7 @@ import {
   completeVcMeetingDelivery,
   findVcMeetingDeliveryByKey,
   getVcMeetingMemberProjection,
+  listVcMeetingMemberProjections,
   markVcMeetingDeliveryDispatched,
   reconcileVcMeetingDeliveriesOnBoot,
 } from '../src/services/vc-meeting-delivery-store.js';
@@ -4547,6 +4548,122 @@ describe('VC meeting daemon session lifecycle', () => {
         .sort((a, b) => b.memberEpoch - a.memberEpoch)[0];
       // The orphan must be retired, not left active while the row is called retired.
       expect(memberAfter?.status).toBe('removed');
+    } finally {
+      if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = previousBotsConfig;
+      rmSync(cfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks a receiver-only orphan removal-pending instead of claiming retired', async () => {
+    const profileId = 'orphan_receiver_only';
+    const meetingId = 'm_joined_242424273';
+    registerConsumerAgentBot(AGENT_APP_ID, { name: 'Orphan Receiver Only' });
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        meetingConsumer: {
+          enabled: true,
+          defaultMode: 'listenOnly',
+          minBatchItems: 1,
+          consumerProfiles: [{
+            id: profileId,
+            agentAppId: AGENT_APP_ID,
+            role: profileId,
+            filter: { activityTypes: ['chat_received'] },
+            responseMode: 'silent',
+            capabilities: ['meeting.read'],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: 'vc.bot.meeting_invited_v1',
+      eventId: 'evt_invite_orphan_receiver_only',
+      meeting: { id: 'm_orphan_receiver_only_window', meetingNo: '242424273', topic: 'Orphan receiver only' },
+      raw: { event: { meeting: { id: 'm_orphan_receiver_only_window', meeting_no: '242424273' } } },
+    });
+    expect((await selectConsumerProfilesViaCard([profileId]))?.header?.title?.content)
+      .toBe('会议 agents 已启用');
+
+    const hubActiveBefore = listVcMeetingHubMembers(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+    }).find(member => member.memberId === profileId)!;
+    expect(hubActiveBefore.status).toBe('active');
+    // Receiver registration commits before the hub projection. Reproduce the
+    // crash window where the hub record is already removed but the receiver
+    // projection is still active: retire the hub epoch locally without touching
+    // the receiver side.
+    const hubRemoved = applyVcMeetingHubMemberProjection(config.session.dataDir, {
+      listenerAppId: APP_ID,
+      meetingId,
+      memberId: profileId,
+      memberEpoch: hubActiveBefore.memberEpoch,
+      ownerBootId: hubActiveBefore.ownerBootId,
+      ownerEpoch: hubActiveBefore.ownerEpoch,
+      agentAppId: hubActiveBefore.agentAppId,
+      role: hubActiveBefore.role,
+      ...(hubActiveBefore.instructions ? { instructions: hubActiveBefore.instructions } : {}),
+      deliveryProfileHash: hubActiveBefore.deliveryProfileHash,
+      membershipGeneration: hubActiveBefore.membershipGeneration + 1,
+      status: 'removed',
+      responseMode: hubActiveBefore.responseMode,
+      outputPlacement: hubActiveBefore.outputPlacement ?? 'auto',
+      ...(hubActiveBefore.filter ? { filter: hubActiveBefore.filter } : {}),
+      capabilities: hubActiveBefore.capabilities,
+      ownedSinks: hubActiveBefore.ownedSinks,
+      sinkOwnerGeneration: hubActiveBefore.sinkOwnerGeneration,
+      joinedAtIngestSeq: hubActiveBefore.joinedAtIngestSeq,
+      receiverSessionId: hubActiveBefore.receiverSessionId,
+      outputChatId: hubActiveBefore.outputChatId,
+    });
+    expect(hubRemoved).toMatchObject({ ok: true });
+    expect(__vcMeetingAgentTest.forgetSelectedAgentForTest(APP_ID, meetingId, profileId)).toBe(true);
+
+    const cfgDir = mkdtempSync(join(tmpdir(), 'p5477-recv-'));
+    const botsPath = join(cfgDir, 'bots.json');
+    writeFileSync(botsPath, JSON.stringify([
+      { larkAppId: AGENT_APP_ID, disabled: false, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+    ]));
+    const previousBotsConfig = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = botsPath;
+    try {
+      // Flip to disabled while activation is in flight (pin step) and reject it.
+      vi.mocked(setChatReplyMode).mockImplementationOnce(async () => {
+        writeFileSync(botsPath, JSON.stringify([
+          { larkAppId: AGENT_APP_ID, disabled: true, larkAppSecret: 's', cliId: 'claude-code', workingDir: cfgDir },
+        ]));
+        return { ok: false as const, reason: 'injected pin failure' };
+      });
+
+      const result = await __vcMeetingAgentTest.reapplyConsumerProfilesForTest(APP_ID, meetingId, [profileId]);
+      expect(result?.ok).toBe(true);
+      expect(result && 'error' in result ? result.error : undefined).toBeTruthy();
+
+      const restoredRuntime = runtimeStoreRecords.find(record => record.meeting.id === meetingId)!;
+      const row = restoredRuntime.selectedAgents?.find(selected => selected.profileId === profileId);
+      expect(row).toMatchObject({ status: 'failed', removalPending: true });
+      expect(row?.retirementError).toBeTruthy();
+
+      // The receiver-only projection is not force-removed by this PR; the
+      // transactional compensation stays tracked in #5463. It must remain
+      // observable rather than being silently claimed retired.
+      const receiverLatest = listVcMeetingMemberProjections(config.session.dataDir, {
+        listenerAppId: APP_ID,
+        meetingId,
+      })
+        .filter(member => member.memberId === profileId)
+        .sort((a, b) => b.memberEpoch - a.memberEpoch || b.membershipGeneration - a.membershipGeneration)[0];
+      expect(receiverLatest?.status).toBe('active');
     } finally {
       if (previousBotsConfig === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = previousBotsConfig;
