@@ -44,6 +44,7 @@ import {
   createSession,
   getSession,
   getSessionFresh,
+  peekLoadedSessions,
   listSessions,
   closeSession,
   updateSession,
@@ -58,6 +59,7 @@ import {
   listSessionsStrict,
   readSessionsByRoots,
   findActiveSessionIdByCliSessionId,
+  SessionStoreUnavailableError,
   SessionStoreSqliteUnavailableError,
   SessionStoreUnmigratedError,
 } from '../src/services/session-store.js';
@@ -256,6 +258,7 @@ describe('first-start JSON import', () => {
     seedJson('sessions-appA.json', { s1: row('s1') });
 
     init('appA', { owner: false });
+    expect(() => getSessionFresh('s1')).toThrow(SessionStoreUnavailableError);
     expect(() => listSessionsStrict()).toThrow(/尚未迁移到 SQLite|unmigrated|unavailable/i);
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(false);
     expect(JSON.parse(readFileSync(join(tempDir, 'sessions-appA.json'), 'utf-8')).s1.title).toBe('s1');
@@ -263,6 +266,45 @@ describe('first-start JSON import', () => {
     init('appA');
     expect(getSession('s1')?.title).toBe('s1');
     expect(existsSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'))).toBe(true);
+  });
+});
+
+describe('non-owning session store access', () => {
+  it('reads committed rows while another connection holds the WAL write transaction', () => {
+    seedJson('sessions-appA.json', { s1: row('s1', { title: 'committed' }) });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    init('appA', { owner: false });
+
+    const writer = new DatabaseSync(join(tempDir, 'session-stores', 'appA', 'sessions.db'));
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      writer.prepare('UPDATE sessions SET row = ? WHERE session_id = ?')
+        .run(JSON.stringify(row('s1', { title: 'next' })), 's1');
+
+      expect(getSessionFresh('s1')?.title).toBe('committed');
+      expect(getSession('s1')?.title).toBe('committed');
+      expect(peekLoadedSessions()).toBeUndefined();
+      expect(listSessionsStrict().map(session => session.title)).toEqual(['committed']);
+
+      writer.exec('COMMIT');
+      expect(getSessionFresh('s1')?.title).toBe('next');
+      expect(getSession('s1')?.title).toBe('next');
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('rejects writes from a worker even after reading an existing session', () => {
+    seedJson('sessions-appA.json', { s1: row('s1') });
+    init('appA');
+    expect(listSessionsStrict()).toHaveLength(1);
+    init('appA', { owner: false });
+
+    const session = getSessionFresh('s1')!;
+    expect(() => updateSession({ ...session, title: 'worker change' })).toThrow(SessionStoreUnavailableError);
+    expect(() => createSession('oc_chat', 'om_new', 'worker session')).toThrow(SessionStoreUnavailableError);
+    expect(getSessionFresh('s1')?.title).toBe('s1');
   });
 });
 
