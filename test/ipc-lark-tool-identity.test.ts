@@ -968,6 +968,29 @@ describe('session application identity route', () => {
     expect(response.status).toBe(409);
     expect(await response.text()).not.toContain('single-credential-must-not-leak');
   });
+  it('refuses personal credentials while a sticky identity decision conflict is unresolved on Darwin', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    // ABA: the worker reported proven while the bot binding was disabled, so
+    // the daemon recorded a conflict and normalized the stored model to single.
+    // Re-enabling the binding does not clear the sticky conflict until a live
+    // worker re-reports; the route must not drop back to key-only attestation.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: false,
+    } } as any);
+    workerPool.recordWorkerIdentityDecision(session, { pid: process.pid } as any, session.workerGeneration, {
+      model: 'proven', sandboxEngaged: false, loopbackShared: true,
+    });
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    expect(session.reportedIdentityModel.model).toBe('single');
+    // Operator re-enables the binding before the worker reports again.
+    vi.mocked(bots.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', backendType: 'pty', larkToolBinding: true,
+    } } as any);
+    expect(workerPool.identityDecisionConflict(session)).toBeTruthy();
+    const response = await request('user');
+    expect(response.status).not.toBe(200);
+    expect(await response.text()).not.toContain('bound-user-token');
+  });
   it.each([false, true])('runs the real tool process with only the selected application credentials (headless=%s)', async headless => {
     if (headless) {
       markHeadless();

@@ -6998,6 +6998,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       ...(larkBotDocumentDeliveryEnabled(bot) ? { documentDelivery: documentCurrent(), documentDeliveryRequired: true } : {}),
     });
   }
+  // F3 fail-closed: a sticky identity-decision conflict means the live worker's
+  // proven report is structurally impossible for the current session shape
+  // (e.g. the binding was toggled after spawn and the worker has not re-reported).
+  // Publication is withheld on both models until a current worker reports again.
+  // The Darwin key-only fallback must not turn that unresolved conflict into a
+  // personal-credential issuance bypass, so refuse here with a retryable conflict.
+  if (ds && identityDecisionConflict(ds)) {
+    return jsonRes(res, 409, { ok: false, error: 'identity_decision_conflict' });
+  }
   let peerProofRefusal: string | undefined;
   const executionInput = (ds && peer?.ok)
     ? { sessionId: params.sessionId, peer: peer.peer, findSession,
