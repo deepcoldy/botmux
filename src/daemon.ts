@@ -23196,18 +23196,18 @@ async function applyVcMeetingConsumerProfileSelection(
               : {}),
           });
         }
-        // Retirement failed: keep the actual runtime result so runtime and the
-        // still-present durable member stay consistent; the removal error makes
-        // the incomplete state explicit and retryable.
+        // Retirement failed: preserve the real runtime outcome so runtime and
+        // the still-present durable member stay consistent. A fulfilled result
+        // stays active; a rejected activation keeps the prior runtime agent
+        // (e.g. active) rather than rewriting it to failed while the member is
+        // still live. The removal error makes the incomplete state retryable.
         if (result.status === 'fulfilled') return result.value;
         const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
         activationErrors.push(`${profile.id}: ${message}`);
-        return vcMeetingRuntimeAgentForProfile(profile, 'failed', {
-          activationError: message,
-          ...(existing?.deliveryProfileHash
-            ? { deliveryProfileHash: existing.deliveryProfileHash }
-            : {}),
-        });
+        // existing is undefined here because the `if (existing) return` above
+        // already handled the defined case; fall back to a failed runtime entry.
+        if (existing) return existing;
+        return vcMeetingRuntimeAgentForProfile(profile, 'failed', { activationError: message });
       }
       if (result.status === 'fulfilled') return result.value;
       const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
@@ -23700,6 +23700,13 @@ async function resumeVcMeetingProfileFromNow(
   const profile = vcMeetingProfileFromRuntimeAgent(selected);
   if (!prior || !listenerChatId) {
     return { ok: false, error: '当前 profile 没有可恢复的 durable member' };
+  }
+  // Validate authority BEFORE the remove-then-recreate below. A malformed config
+  // (invalid) or a disabled-only App must not cause the old durable member to be
+  // deleted and then fail activation (delete-then-reject). absent config defers
+  // to the registry/online gates and is allowed.
+  if (vcMeetingSelectionRejected(profile.agentAppId)) {
+    return { ok: false, error: '该 agent App 已停用或配置不可读，未执行 resume' };
   }
   session.consumerSelectionApplying = true;
   const settleMembershipMutation = beginVcMeetingMembershipMutationBarrier(session);
