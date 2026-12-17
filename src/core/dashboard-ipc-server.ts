@@ -6601,7 +6601,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     }
   }
   let peerResolveDetail: string | undefined;
-  const peer = process.platform === 'linux'
+  const requiresPeerProof = () => process.platform === 'linux'
+    || (process.platform === 'darwin' && (ds?.reportedIdentityModel?.model === 'proven'
+      || ds?.lastPublishedIdentityModel === 'proven'));
+  const requirePeerProof = requiresPeerProof();
+  const peer = requirePeerProof
     ? (proxyPeer
       ? { ok: true as const, peer: proxyPeer }
       : await resolveLoopbackPeerProcesses({
@@ -6611,7 +6615,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           onRefusal: detail => { peerResolveDetail = detail; },
         }))
     : undefined;
-  const backgroundInput = peer?.ok ? { sessionDataDir: config.session.dataDir,
+  const backgroundInput = process.platform === 'linux' && peer?.ok ? { sessionDataDir: config.session.dataDir,
     sessionId: params.sessionId, peer: peer.peer } : undefined;
   const detachedScheduled = backgroundInput ? resolveRegisteredBackgroundContext(backgroundInput) : null;
   const targetLarkAppId = ds?.larkAppId ?? detachedScheduled?.larkAppId;
@@ -6648,7 +6652,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   catch { return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' }); }
   if (!ephemeralWorkflow && ds && (sessionStore.hasInternalTaskSessionBinding(ds.session) || ds.initConfig?.internalTaskExecution === true
     || ds.managedTurnOrigin?.turnId?.startsWith('trg_runas_internal_'))) {
-    const live = peer?.ok ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession }) : undefined;
+    const live = process.platform === 'linux' && peer?.ok
+      ? resolveDaemonCurrentExecution({ sessionId: params.sessionId, peer: peer.peer, findSession }) : undefined;
     if (!live) return jsonRes(res, 403, { ok: false, error: 'internal_identity_unverified' });
     const executor = { appId: ds.larkAppId, sessionId: params.sessionId, turnId: live.turnId, workerGeneration: live.workerGeneration };
     const authority = resolveRegisteredInternalTaskAuthority(executor);
@@ -6841,6 +6846,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     }
     if (body.as !== undefined) return jsonRes(res, 403, { ok: false, error: AS_UNAVAILABLE_NATIVE });
     if (body.machineCredential === true) {
+      // Darwin's proven path serves the turn's personal identity. The native
+      // machine-token bridge still has a Linux-specific runner contract.
+      if (process.platform !== 'linux') return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
       let machineProofRefusal: string | undefined;
       const machineExecutionInput = ds && peer?.ok
         ? { sessionId: params.sessionId, peer: peer.peer, findSession,
@@ -6999,7 +7007,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       allowScheduledToolActor: true,
       onRefusal: (reason: string) => { peerProofRefusal = reason; } } : undefined;
   const execution = executionInput ? attestCurrentExecutionLoopbackPeer(executionInput) : undefined;
-  const liveOrigin = (ds && (process.platform !== 'linux' || execution)) ? ds.managedTurnOrigin : undefined;
+  const liveOrigin = (ds && (!requirePeerProof || execution)) ? ds.managedTurnOrigin : undefined;
   const detachedForUser = !liveOrigin?.turnId ? detachedScheduled : null;
   if (detachedForUser?.runIdentity.ok) {
     noteSenderUnionId(detachedForUser.larkAppId, detachedForUser.runIdentity.openId, detachedForUser.runIdentity.unionId);
@@ -7015,15 +7023,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     ?? execution?.callerOpenId
     ?? scheduledToolActor?.openId
     ?? (detachedForUser?.runIdentity.ok ? detachedForUser.runIdentity.openId : undefined);
-  // Non-Linux bound-tool sessions have no kernel peer attestation. Their
-  // session access key already gates this route, so freeze the daemon-owned
+  // The session access key gates bound-tool sessions without required kernel
+  // peer attestation. Freeze the daemon-owned
   // exact-turn map entry and compare it again after every await.
   const usesBoundScheduledToolActor = !liveOrigin?.callerOpenId
     && !execution?.callerOpenId
     && scheduledToolActor !== undefined;
   const turnId = liveOrigin?.turnId ?? detachedForUser?.scheduledTurnId;
   if (!turnId) {
-    const peerUnverified = process.platform === 'linux' && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
+    const peerUnverified = requirePeerProof && (!!ds?.managedTurnOrigin?.turnId || !!ephemeralWorkflow) && !execution;
     if (typeof logOriginAuthRefusal === 'function') {
       if (peerUnverified) {
         const diag = describeLoopbackPeerRefusal({ peer, peerResolveDetail, proofRefusal: peerProofRefusal });
@@ -7054,7 +7062,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (!ephemeralWorkflow && !allowsPersonalIdentityForTurn(identityTurnId ?? turnId, bot.triggerUserAuth) && !ownerActorFallback) {
     return jsonRes(res, 403, { ok: false, error: 'unattended_turn' });
   }
-  if (process.platform === 'linux' && !execution && !detachedForUser) {
+  if (requirePeerProof && !execution && !detachedForUser) {
     return jsonRes(res, 403, { ok: false, error: 'current_execution_unverified' });
   }
   const delegated = detachedForUser ? undefined
@@ -7183,6 +7191,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   });
   const stableAfterAwait = () => liveOrigin?.turnId
     ? (!!ds && findSession(params.sessionId) === ds && ds.session.status === 'active'
+      && requirePeerProof === requiresPeerProof()
       && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
       && ds.managedTurnOrigin?.turnId === turnId
       && (usesBoundScheduledToolActor
