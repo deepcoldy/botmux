@@ -283,7 +283,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
     authPaths: [explicitHome ?? '~/.codex'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, shellSubprocessEnv, promptInjection }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection }) {
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
@@ -322,6 +322,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         // prepend its own -c, which Codex 0.156 can lose if another -c follows
         // `resume`; --no-alt-screen retains its original subcommand scope.
         return ['--remote', remoteWsUrl,
+          ...(sharedThreadDefaults?.model ? ['--model', sharedThreadDefaults.model] : []),
+          ...(sharedThreadDefaults?.reasoningEffort
+            ? ['-c', `model_reasoning_effort=${JSON.stringify(sharedThreadDefaults.reasoningEffort)}`] : []),
           '-c', 'check_for_update_on_startup=false',
           ...providerBaseUrlArgs,
           ...modelNudgeArgs,

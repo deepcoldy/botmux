@@ -491,8 +491,32 @@ describe('new topics on the existing shared server', () => {
       config: { model_reasoning_effort: 'medium' },
     });
     expect(ds.initConfig).toMatchObject({
+      sharedThreadDefaults: { model: 'gpt-5.4', reasoningEffort: 'medium' },
       cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
     });
+  });
+
+  it('retries an unacknowledged first attach and never replays defaults after a confirmed prompt', () => {
+    const ds = setup();
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
+    const threadId = 'retry-thread';
+    ds.session.cliSessionId = threadId;
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    Object.assign(ds.session.sharedThreadOpening!, { threadId, phase: 'created', pendingDefaults });
+    forkWorker(ds, 'retry', true);
+    expect(ds.initConfig?.sharedThreadDefaults).toEqual(pendingDefaults);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'prompt_ready' });
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: 'other-thread' });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toEqual(pendingDefaults);
+    worker.emit('message', { type: 'prompt_ready', sharedThreadAttached: threadId });
+    expect(ds.session.sharedThreadOpening?.pendingDefaults).toBeUndefined();
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
+    ds.worker = null;
+    ds.session.model = 'gpt-5.4';
+    forkWorker(ds, '', true);
+    expect(forkMock).toHaveBeenCalledTimes(2);
+    expect(ds.initConfig?.sharedThreadDefaults).toBeUndefined();
   });
 
   it('passes effective group effort and a one-turn model override before worker launch', async () => {
@@ -820,7 +844,9 @@ describe('new topics on the existing shared server', () => {
     const ds = setup();
     ds.initialStartClaimToken = 'opening-claim';
     const generationBefore = ds.session.workerGeneration;
+    const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
     sharedOpenMock.mockImplementation(async () => {
+      Object.assign(ds.session.sharedThreadOpening!, { threadId: 'native-test', phase: 'created', pendingDefaults });
       ds.session.cliSessionId = 'native-test';
       ds.session.existingAppServerEndpoint = 'unix:///tmp/shared-test.sock';
       return 'native-test';
@@ -836,13 +862,14 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initialStartPending).toBe(false);
     expect(ds.initialStartClaimToken).toBeUndefined();
 
+    ds.session.model = 'changed-while-retrying';
     forkMock.mockImplementation(() => makeFakeWorker());
     forkWorker(ds, ds.session.queuedActivationInput!, { resume: true, turnId: 'first-turn' });
     await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(2), { timeout: 5000 });
     expect(sharedOpenMock).toHaveBeenCalledOnce();
     expect(ds.initConfig).toMatchObject({
       cliSessionId: 'native-test', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
-      prompt: 'first', resume: true,
+      prompt: 'first', resume: true, sharedThreadDefaults: pendingDefaults,
     });
   });
 

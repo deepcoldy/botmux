@@ -30171,7 +30171,11 @@ function forkWorkerPrepared(
       !ds.session.adoptedFrom && !agentCfg.wrapperCli && !agentCfg.cliLaunchMode
         ? agentCfg.traexAutoModel : undefined,
     ),
-    ...(existingAppServerEndpoint ? { existingAppServerEndpoint } : {}),
+    ...(existingAppServerEndpoint ? {
+      existingAppServerEndpoint,
+      sharedThreadDefaults: ds.session.sharedThreadOpening?.threadId === ds.session.cliSessionId
+        ? ds.session.sharedThreadOpening?.pendingDefaults : undefined,
+    } : {}),
     codexAuthSync: effectiveInstanceBinding
       ? (effectiveInstanceBinding.authMode === 'isolated' ? 'isolated' : 'shared')
       : botCfg.codexAuthSync ?? 'shared',
@@ -35451,6 +35455,17 @@ function setupWorkerHandlers(
 
       case 'prompt_ready': {
         if (ds.worker !== worker || ds.workerGeneration !== workerGeneration) break;
+        const opening = ds.session.sharedThreadOpening;
+        if (msg.sharedThreadAttached && opening?.pendingDefaults
+          && opening.threadId === msg.sharedThreadAttached && ds.session.cliSessionId === opening.threadId) {
+          const id = ds.session.sessionId;
+          sessionStore.mutateOwnedSessionsAtomically([id], rows => {
+            const current = rows.get(id)?.sharedThreadOpening;
+            if (current && current.threadId === msg.sharedThreadAttached) delete current.pendingDefaults;
+          }, { sharedThreadOpeningWrite: true });
+          delete opening.pendingDefaults;
+          if (ds.initConfig) delete ds.initConfig.sharedThreadDefaults;
+        }
         if (msg.settledTurn?.turnId) {
           settlePromptReadyAcceptedInputTurn(ds, msg.settledTurn, workerGeneration, msg.displacedTurns);
         }

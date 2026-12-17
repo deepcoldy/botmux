@@ -39704,11 +39704,11 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   // normal authoritative first-ready even when the call is source-less
   // (transcript-final external / Herdr idle); timeout/gate forced paths cleared
   // it before calling, so they stay unconfirmed unless evidence/opts says so.
-  retireStartedCarryForConfirmedPrompt(
-    wasAwaitingFirstPrompt
-      || source !== undefined
-      || opts?.promptEvidenceConfirmed === true,
-  );
+  const confirmedPrompt = wasAwaitingFirstPrompt || source !== undefined || opts?.promptEvidenceConfirmed === true;
+  retireStartedCarryForConfirmedPrompt(confirmedPrompt);
+  const sharedThreadAttached = confirmedPrompt && lastInitConfig?.sharedThreadDefaults
+    ? lastInitConfig.cliSessionId : undefined;
+  if (sharedThreadAttached && lastInitConfig) delete lastInitConfig.sharedThreadDefaults;
   traexNativeContinuation.notePromptReady();
   // A published ready edge ends any busy-marker deferral episode it outlived.
   busyReadyDeferral.clear('prompt-ready');
@@ -39816,6 +39816,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: { promptEvidenceCon
   if (!minimaxCompactQueueSuppressesPromptReady(lastInitConfig?.cliId, pendingRawInputs)) {
     send({
       type: 'prompt_ready',
+      ...(sharedThreadAttached ? { sharedThreadAttached } : {}),
       cliGeneration: cliSpawnGeneration,
       episode: activeRestartEpisode,
       ...(settledPromptTurn ? { settledTurn: settledPromptTurn } : {}),
@@ -50979,6 +50980,7 @@ async function spawnCliBody(
     // RPC viewer branch actually triggers and never carries the bypass flags.
     remoteWsUrl,
     remoteThreadId,
+    sharedThreadDefaults: cfg.sharedThreadDefaults,
     // The remote TUI is only a viewer; its app-server received the same hook in
     // engageCodexRpc. Plain Trae TUI processes own the model and get it here.
     nativeSubagentRuntimeHookCommand: cfg.cliId === 'traex' && !remoteWsUrl
