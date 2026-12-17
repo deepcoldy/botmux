@@ -618,6 +618,16 @@ function isTransientStoreContentionError(err: unknown): boolean {
   return /database is locked|SQLITE_BUSY|SQLITE_LOCKED|file-lock timeout/i.test(message);
 }
 
+/** A shared `sessions.db` may already exist with only the contract tables:
+ *  SessionContractStore opens the same file and creates its schema before the
+ *  owning daemon has created the `sessions` table (controller-first startup).
+ *  For a read-only worker that state is equivalent to an empty store — there
+ *  are no session rows — and must not kill the worker. */
+function isMissingSessionsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table: sessions\b/i.test(message);
+}
+
 /** Run one owned-row write transaction, optionally borrowing busy_timeout=0.
  *
  * BEGIN intentionally sits outside the transaction-body try/finally: when
@@ -1823,6 +1833,13 @@ function load(): void {
       sessions = new Map(ref ? readStoreEntries(ref) : []);
     } catch (error) {
       if (isTransientStoreContentionError(error)) throw error;
+      if (isMissingSessionsTableError(error)) {
+        // Contract-only db (see isMissingSessionsTableError): zero session rows
+        // for now. Leave `loaded` false so a later load retries once the owning
+        // daemon creates the `sessions` table; the hot path reads fresh anyway.
+        sessions = new Map();
+        return;
+      }
       loadFailure = error instanceof Error ? error : new Error(String(error));
       logger.error(`Failed to read session store for ${currentAppId}: ${loadFailure.message}`);
       sessions = new Map();
@@ -2969,6 +2986,7 @@ export function getSessionFresh(sessionId: string): Session | undefined {
       const ref = resolveWorkerStore(currentAppId);
       return ref ? readStoreRowByKey(ref, sessionId) : undefined;
     } catch (error) {
+      if (isMissingSessionsTableError(error)) return undefined;
       if (error instanceof SessionStoreSqliteUnavailableError || isTransientStoreContentionError(error)) throw error;
       throw new SessionStoreUnavailableError(error instanceof Error ? error : new Error(String(error)));
     }

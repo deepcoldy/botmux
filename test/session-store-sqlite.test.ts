@@ -306,6 +306,19 @@ describe('non-owning session store access', () => {
     expect(() => createSession('oc_chat', 'om_new', 'worker session')).toThrow(SessionStoreUnavailableError);
     expect(getSessionFresh('s1')?.title).toBe('s1');
   });
+
+  it('reads a contract-only db as empty instead of fataling when the sessions table is absent', () => {
+    // SessionContractStore opens the SAME sessions.db and creates only contract
+    // tables. A controller-first startup can land that file before the owning
+    // daemon creates the `sessions` table; a read-only worker must treat that
+    // as an empty store rather than crash with "no such table: sessions".
+    new SessionContractStore(tempDir, 'appA').close();
+    init('appA', { owner: false });
+
+    expect(getSessionFresh('s1')).toBeUndefined();
+    expect(getSession('s1')).toBeUndefined();
+    expect(listSessionsStrict()).toEqual([]);
+  });
 });
 
 // ─── 导入之后：冻结 JSON 不再是 store ───────────────────────────────────────
