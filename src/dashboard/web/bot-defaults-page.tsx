@@ -1832,12 +1832,17 @@ export function OncallProfileChip(props: {
   // 旧 daemon 不报当前绑定数（null/undefined）：明细里省略这一行，不猜。
   const bound = typeof props.bot.oncallChatCount === 'number' ? props.bot.oncallChatCount : null;
   const since = props.bot.defaultOncall?.since ?? 0;
+  // since 在关闭 oncall 时会保留（供开关往返），所以不能拿 since>0 当「已启用」：
+  // 第三档文案必须看 enabled，否则关闭后仍显示「自动值班已启用」。
+  const oncallEnabled = props.bot.defaultOncall?.enabled === true;
   if (autobound <= 0 && !(bound !== null && bound > 0) && !(since > 0)) return null;
   const label = bound !== null && bound > 0
     ? tr('botDefaults.oncallChipBound', { count: bound })
     : autobound > 0
       ? tr('botDefaults.oncallChipAuto', { count: autobound })
-      : tr('botDefaults.oncallChipEnabled');
+      : oncallEnabled
+        ? tr('botDefaults.oncallChipEnabled')
+        : tr('botDefaults.oncallChipOff');
   // 明细同时作为 InfoTip 的无障碍名：关闭的浮层不进测试树，读 aria-label 即可证明
   // 三条明细都在；浮层内按行结构化渲染（.ui-info-pop 本身 pre-line）。
   const detailLines: string[] = [];
@@ -1886,7 +1891,9 @@ export function HostedTransportChip(props: {
       data-hosted-transport={pending ? 'pending' : 'hosted'}
     >
       <span className="bd-meta-chip-label">{tr(pending ? 'revertDirect.pendingChip' : 'revertDirect.hostedChip')}</span>
-      <InfoTip label={tr(titleKey)}>
+      {/* 与 OncallProfileChip 一致：把标题+说明放进触发器 aria-label，
+          屏幕阅读器不必展开浮层也能拿到完整说明。 */}
+      <InfoTip label={`${tr(titleKey)}\n${tr(descriptionKey)}`}>
         <span className="bd-meta-tip-body">
           <strong className="bd-meta-tip-title">{tr(titleKey)}</strong>
           <span className="bd-meta-tip-line">{tr(descriptionKey)}</span>

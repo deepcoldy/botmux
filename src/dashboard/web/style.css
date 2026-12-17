@@ -11444,14 +11444,20 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
   background: color-mix(in srgb, var(--accent) 8%, var(--surface));
   color: var(--accent-strong);
 }
-/* 恢复未完成：警示色胶囊，保证在 meta 行里不漏提醒。 */
+/* 恢复未完成：警示色胶囊，保证在 meta 行里不漏提醒。
+   浅色主题下 #b7791f 压在 12% 琥珀底上只有 ~3.2:1（小字不达 AA 4.5），
+   文字改用更深的 #8a5a00（~5.2:1）；深色主题沿用亮琥珀（~6.8:1）。 */
 .bd-hosted-chip.is-pending {
+  --bd-pending-ink: #8a5a00;
   border-color: color-mix(in srgb, var(--warning) 42%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 12%, var(--surface));
-  color: var(--warning);
+  color: var(--bd-pending-ink);
+}
+:root[data-theme="dark"] .bd-hosted-chip.is-pending {
+  --bd-pending-ink: var(--warning);
 }
 .bd-hosted-chip.is-pending .bd-meta-chip-action {
-  color: var(--warning);
+  color: var(--bd-pending-ink);
 }
 .bd-hosted-chip.is-pending .bd-meta-chip-action:hover {
   background: color-mix(in srgb, var(--warning) 14%, transparent);

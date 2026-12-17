@@ -359,7 +359,7 @@ describe('LarkToolBindingSection owner-fallback & TaskRoutingSection switches', 
   });
 });
 
-describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
+describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => {
   it('SharedBotSandboxAdvice renders accurately across browser/CLI/sandbox/wrapper/remote states', () => {
     const shared = {
       larkAppId: 'cli_demo', cliId: 'claude-code', sandboxMode: 'off',
@@ -514,6 +514,13 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     expect(label(sinceOnly)).toBe(zh('botDefaults.oncallChipEnabled'));
     expect(tipText(sinceOnly)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
 
+    // since 在关闭 oncall 后仍保留（开关往返会保留上次启用时间）：enabled=false
+    // 时不能声称「已启用」，主文案改为「值班已关闭」，tip 仍保留上次启用时间。
+    const sinceDisabled = render({ autoboundChatCount: 0, oncallChatCount: null, defaultOncall: { enabled: false, since } });
+    expect(label(sinceDisabled)).toBe(zh('botDefaults.oncallChipOff'));
+    expect(label(sinceDisabled)).not.toBe(zh('botDefaults.oncallChipEnabled'));
+    expect(tipText(sinceDisabled)).toBe(zh('botDefaults.oncallTipSince', { time: fmtSince(since) }));
+
     // 没有任何可展示信息时不渲染胶囊。
     expect(render({ autoboundChatCount: 0, oncallChatCount: 0 }).toJSON()).toBeNull();
     expect(render({ autoboundChatCount: 0, oncallChatCount: null }).toJSON()).toBeNull();
@@ -542,12 +549,17 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallChatCounts', () => {
     };
     const action = (r: TestRenderer.ReactTestRenderer) =>
       r.root.findAllByProps({ 'data-action': 'open-revert-direct' });
+    const tipLabel = (r: TestRenderer.ReactTestRenderer) =>
+      String(r.root.find(n => typeof n.props.className === 'string' && n.props.className.split(' ').includes('ui-info-tip')).props['aria-label'] ?? '');
 
     const hosted = render({ transportMode: 'hosted' }, () => {});
     expect(hosted.root.findByProps({ 'data-hosted-transport': 'hosted' })).toBeDefined();
     expect(hosted.root.findByProps({ className: 'bd-meta-chip-label' }).props.children).toBe(zh('revertDirect.hostedChip'));
     expect(action(hosted)).toHaveLength(1);
     expect(action(hosted)[0]!.props.children).toBe(zh('revertDirect.chipRevert'));
+    // 说明文字也要进无障碍名，不能只剩标题。
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedTitle'));
+    expect(tipLabel(hosted)).toContain(zh('revertDirect.hostedDescription'));
 
     const pending = render({ transportMode: 'direct', revertDirectPending: true }, () => {});
     expect(pending.root.findByProps({ 'data-hosted-transport': 'pending' })).toBeDefined();
