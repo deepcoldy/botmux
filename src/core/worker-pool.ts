@@ -117,7 +117,7 @@ import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
-import { sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
+import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
@@ -1255,7 +1255,7 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
 // Use the execution clock as the lifetime boundary. Neither the session nor
 // the reusable streaming card is an owner of a previous turn's narration.
 function commentaryExecution(ds: DaemonSession) {
-  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  const turnId = executionDisplayTurnId(ds);
   const source = sessionExecutionSource(ds);
   const high = ds.turnDispatchAttemptHighWater;
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
@@ -3739,7 +3739,7 @@ function localHeartbeatStart(ds: DaemonSession, now: number): number | undefined
     || effectiveCardRenderStatus(ds) !== 'working') return undefined;
   const execution = visibleCardExecutionActivity(ds, now);
   if (!execution || execution.cliId === 'traex') return undefined;
-  const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+  const turnId = executionDisplayTurnId(ds);
   if (streamingCardDisabled(ds, turnId) || hasPendingTriggerStreamingCard(ds, turnId)) return undefined;
   return execution.observed.startedAtMs;
 }
@@ -3777,7 +3777,7 @@ export function refreshElapsedCards(
       if (startedAt === undefined || now - Math.max(ds.localActivityPatchedAt ?? startedAt, startedAt) < WORKING_ELAPSED_TICK_MS) continue;
       // An existing usage/wait timer already paints this card every 12 seconds.
       if (ds.usageRefreshTimer && (usageRefreshShouldRun(ds) || waitingRefreshShouldRun(ds))) continue;
-      const turnId = ds.currentTurnId ?? ds.currentReplyTarget?.turnId ?? ds.session.rootMessageId;
+      const turnId = executionDisplayTurnId(ds);
       const owns = () => localHeartbeatStart(ds, Date.now()) === startedAt;
       if (scheduleCardPatch(ds, buildStreamingCardJson(ds), turnId, { owns, visibleStatus: 'working' })) {
         ds.localActivityPatchedAt = now;

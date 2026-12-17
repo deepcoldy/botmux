@@ -31042,6 +31042,9 @@ async function startInitialPassthroughSession(args: {
     pendingRawInput: commandContent,
     pendingRawInputEnqueuedAt: now,
     pendingRawTurnId: messageId,
+    // Raw openings have no pendingTurnId. Retain their exact reply identity
+    // after prompt_ready dequeues pendingRawTurnId for the raw_input dispatch.
+    ...(scope === 'thread' ? { openingDisplayTurnId: messageId } : {}),
     pendingSender: (!pinnedWorkingDir || autoWt) ? initialPassthroughSender : undefined,
     ownerOpenId,
     currentTurnTitle: commandContent.substring(0, 50),
@@ -33080,6 +33083,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (quoteTargetId === marker.turnId) holds on session-group first turns.
     // Outside a birth replyAnchorId === messageId, so plain paths are unchanged.
     pendingTurnId: replyAnchorId,
+    ...(scope === 'thread' && replyAnchorId !== anchor ? { openingDisplayTurnId: replyAnchorId } : {}),
     pendingTrustedCaller: trustedCaller,
     pendingCodexAppText: codexAppVisibleText,
     pendingAcceptedInput: ctx.acceptedInput,
@@ -36610,6 +36614,9 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
+        // This inbound replaces the empty placeholder as the durable opening,
+        // so the display identity must follow the same new turn id as dispatch.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingStructuredOpeningTurnId = parsed.messageId;
         ds.pendingTrustedCaller = turnTrustedCaller;
         ds.pendingCodexAppText = parsed.content;
@@ -36708,11 +36715,17 @@ async function handleThreadReplyAdmittedInner(
         // on its older id would fail provenance as soon as the follow-up moves
         // the durable pointer forward.
         ds.pendingRawTurnId = parsed.messageId;
+        // The surviving display identity must follow the same folded raw turn;
+        // executionDisplayTurnId still prefers live/persisted pending evidence.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingFollowUpTurnId = parsed.messageId;
       } else {
         // Mixed callers cannot share one durable turn pointer. Revoke the
         // entire batch rather than letting either identity borrow the other.
         ds.pendingRawTurnId = undefined;
+        // Do not retain a folded ID whose live authority was just revoked.
+        // Keep only the exact persisted fallback (or none) past the ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
         ds.pendingFollowUpTurnId = undefined;
       }
     } else if (ds.pendingTurnId) {
@@ -36722,8 +36735,14 @@ async function handleThreadReplyAdmittedInner(
       // letting either identity authorize the combined prompt.
       if (sameInitialCaller) {
         ds.pendingTurnId = parsed.messageId;
+        // The folded batch executes under the newest message id; keep the
+        // opening display identity aligned until beginNewTurn takes over.
+        ds.openingDisplayTurnId = parsed.messageId;
       } else {
         ds.pendingTurnId = undefined;
+        // Roll the survivor back to the fork's persisted fallback. Leaving the
+        // folded ID here would reappear after the queued activation ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
       }
     }
     if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
@@ -36931,6 +36950,9 @@ async function handleThreadReplyAdmittedInner(
       pendingPrompt: promptContent,
       pendingPromptEnqueuedAt: now,
       pendingTurnId: parsed.messageId,
+      // A thread reply that auto-creates the session is itself the opening
+      // turn; the thread root differs, so record the reply id for display.
+      ...(scope === 'thread' ? { openingDisplayTurnId: parsed.messageId } : {}),
       pendingCodexAppText: parsed.content,
       pendingAcceptedInput: autoCreateAcceptedInput,
       pendingCodexAppApplicationContext: codexAppApplicationContext,

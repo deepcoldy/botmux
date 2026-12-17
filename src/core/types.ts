@@ -984,6 +984,9 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** Display only. The opening @ may be a reply inside an existing thread.
+   * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
+  openingDisplayTurnId?: string;
   /** Exact user-typed terminal turn reported by this worker generation. Unlike
    *  currentTurnId, local-* turns advance this identity; permission cards use
    *  it to prevent a previous terminal turn's approval reaching the next one. */
