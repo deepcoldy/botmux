@@ -3929,6 +3929,122 @@ describe('automateOpenPlatformSetup', () => {
     expect(result).toBeTruthy();
   });
 
+  it('preserve mode fails closed when the post-switch event read omits eventMode', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: ['card.action.trigger'] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let eventReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/event/cli_x')) {
+        eventReads += 1;
+        if (eventReads === 3) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.eventMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-event-missing-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      eventUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.appEvents)).map(body => body.eventMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', eventUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode fails closed when callback reads omit callbackMode', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 4, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const missingModeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads >= 2) {
+          const response = await baseFetch(url, init);
+          const payload = await response.json() as { data: Record<string, unknown> };
+          delete payload.data.callbackMode;
+          return Response.json(payload);
+        }
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-missing-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: missingModeFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({ ok: false, reason: 'api_error', callbackUpdateModes: [], versionCreated: false });
+  });
+
+  it('preserve mode does not echo a stale callback mode when switch readback fails', async () => {
+    const sub = openPlatformSubscriptionMock('cli_x', {
+      eventSwitchApplies: true,
+      initial: { eventMode: 4, callbackMode: 2, callbacks: [] },
+    });
+    const calls: string[] = [];
+    const baseFetch = subscriptionFetchImpl(sub, calls);
+    let callbackReads = 0;
+    const failReadbackFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/developers/v1/callback/cli_x')) {
+        callbackReads += 1;
+        if (callbackReads === 3) return Response.json({ code: 500, msg: 'readback unavailable' });
+      }
+      if (href.endsWith('/developers/v1/callback/update/cli_x')) {
+        // callback/update is mode-bearing: apply it in the mock so a stale
+        // echoed mode has an observable effect on the final delivery state.
+        const body = JSON.parse(String(init?.body)) as { callbackMode: number };
+        sub.state.callbackMode = body.callbackMode;
+      }
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-review-callback-stale-mode-'));
+    const sessionFile = join(dir, 'feishu-session.json');
+    writeStoredCookiesToSessionFile(sessionFile, [cookie()]);
+    const result = await automateOpenPlatformSetup({
+      appId: 'cli_x', sessionFilePath: sessionFile, fetchImpl: failReadbackFetch,
+      scopeManifest: { scopes: { tenant: ['im:message'], user: [] } }, preserveExternalEventMode: true,
+    });
+    expect({
+      ok: result.ok,
+      reason: result.ok ? undefined : result.reason,
+      callbackUpdateModes: sub.updateBodies.filter(body => Array.isArray(body.callbacks)).map(body => body.callbackMode),
+      finalCallbackMode: sub.state.callbackMode,
+      versionCreated: calls.some(url => url.includes('/app_version/create/')),
+    }).toEqual({
+      ok: false,
+      reason: 'api_error',
+      callbackUpdateModes: [],
+      finalCallbackMode: 4,
+      versionCreated: false,
+    });
+  });
+
   it('is idempotent: already-subscribed apps get no event/callback update calls', async () => {
     const sub = openPlatformSubscriptionMock('cli_x', {
       initial: {

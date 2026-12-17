@@ -2409,6 +2409,9 @@ export async function automateOpenPlatformSetup(
     // 有缺失事件才进这一支，说明确实要发写请求补订阅——置 mutated。逐个补的
     // 兜底分支即使个别失败，也已经改过一部分，仍算改动过。
     mutated = true;
+    if (options.preserveExternalEventMode === true && eventState?.eventMode === undefined) {
+      return preservedReadFailureResult('事件', new Error('读取响应缺少 eventMode'));
+    }
     const eventMode = eventState?.eventMode ?? LONG_CONNECTION_EVENT_MODE;
     try {
       await addEvents(missingAppEvents, missingUserEvents, eventMode);
@@ -2472,18 +2475,28 @@ export async function automateOpenPlatformSetup(
     }
     // 回调接收模式不是长连接才需要切——发了 switch 写请求即算改动过。
     mutated = true;
+    let callbackSwitchSucceeded = false;
     try {
       await postJson(`/developers/v1/callback/switch/${options.appId}`, {
         clientId: options.appId,
         callbackMode: LONG_CONNECTION_EVENT_MODE,
       });
+      callbackSwitchSucceeded = true;
       callbackState = await readCallbackState();
     } catch (err: any) {
       eventWarnings.push(`切换回调长连接模式失败: ${safeErrorMessage(err)}`);
+      // A successful switch followed by a failed readback leaves callbackState
+      // at its pre-switch value. Never feed that stale mode to callback/update.
+      if (options.preserveExternalEventMode === true && callbackSwitchSucceeded) {
+        return preservedReadFailureResult('卡片回调', err);
+      }
     }
   }
   let missingCallbacks = BOT_BASELINE_CALLBACKS.filter(name => !callbackState?.callbacks.includes(name));
   if (missingCallbacks.length > 0) {
+    if (options.preserveExternalEventMode === true && callbackState?.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('读取响应缺少 callbackMode'));
+    }
     // 有缺失回调才补——发了 callback/update 写请求即算改动过。
     mutated = true;
     try {
