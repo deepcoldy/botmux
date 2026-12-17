@@ -3035,6 +3035,7 @@ export const messages: Record<string, string> = {
   'card.ask.async_not_delivered': '卡片答案未送达：会话已变更。请在当前会话重新发送答案。',
   'card.ask.async_ended': '异步提问已超时或失效，请重新发起提问。',
   'card.ask.async_ambiguous': '当前有多张待答卡片，请引用对应卡片回复文字答案，或点击其按钮。本条消息按普通输入继续处理。',
+  'card.ask.async_ambiguous_reply_only': '当前有多张待答卡片，请引用对应卡片回复文字答案，或点击其按钮。本条消息没有 @ 我，不会作为新消息处理。',
   'card.ask.async_reply_hint': '💬 请引用本卡片回复文字答案（多题请逐题注明答案）；只有一张待答卡时也可直接回复。',
   'card.ask.text_reply_hint': '💬 请直接在当前会话回复你的答案。',
   'card.ask.document_origin': '文档任务：{document} · 评论：{comment}',

@@ -2024,6 +2024,10 @@ export async function automateOpenPlatformSetup(
     };
   };
 
+  // A missing mode at the first read can be a genuinely unconfigured app.
+  // Once a mode was observed, losing it in a later read must stop the switch.
+  let preserveInitialEventModeKnown = false;
+  let preserveInitialCallbackModeKnown = false;
   // Background self-heal must prove the current delivery mode BEFORE the
   // unconditional robot/event switch below (and before any scope/redirect
   // write that could end in a publish). A failed read also stops the run:
@@ -2042,6 +2046,7 @@ export async function automateOpenPlatformSetup(
       console.warn(`[${options.appId}] ${message}`);
       return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
     }
+    preserveInitialEventModeKnown = protectedEventState.eventMode !== undefined;
     if (isExternalHttpDeliveryState({
       mode: protectedEventState.eventMode,
       requestUrl: protectedEventState.requestUrl,
@@ -2065,6 +2070,7 @@ export async function automateOpenPlatformSetup(
       console.warn(`[${options.appId}] ${message}`);
       return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
     }
+    preserveInitialCallbackModeKnown = protectedCallbackState.callbackMode !== undefined;
     if (isExternalHttpDeliveryState({
       mode: protectedCallbackState.callbackMode,
       requestUrl: protectedCallbackState.requestUrl,
@@ -2259,6 +2265,9 @@ export async function automateOpenPlatformSetup(
       const preSwitchEventState = extractOpenPlatformEventState(
         await postJson(`/developers/v1/event/${options.appId}`, { needEventDetail: true }),
       );
+      if (preserveInitialEventModeKnown && preSwitchEventState.eventMode === undefined) {
+        throw new Error('前置复查响应缺少 eventMode');
+      }
       if (isExternalHttpDeliveryState({
         mode: preSwitchEventState.eventMode,
         requestUrl: preSwitchEventState.requestUrl,
@@ -2380,11 +2389,26 @@ export async function automateOpenPlatformSetup(
     );
   };
 
+  // In preserve mode a later read failure must never be papered over with the
+  // long-connection default: the mode-bearing subscription update echoes the
+  // current mode, and assuming 4 could write back into an external-HTTP delivery
+  // that an intervening actor set. Fail closed and let the next self-heal retry.
+  const preservedReadFailureResult = (channel: string, err: unknown): OpenPlatformAutomationResult => {
+    const message =
+      `后台自愈在${channel}订阅补全前无法读取当前接收方式（${safeErrorMessage(err)}）。`
+      + '为避免把外部 HTTP 回调静默切换为长连接，本次已停止开放平台修改和版本发布；请稍后重试。';
+    console.warn(`[${options.appId}] ${message}`);
+    return { ok: false, reason: 'api_error', message, sessionFile, redirectConfigured };
+  };
+
   let eventState: OpenPlatformEventState | undefined;
   try {
     eventState = await readEventState();
   } catch (err: any) {
     eventWarnings.push(`读取当前事件订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('事件', err);
+    }
   }
   const hasEvent = (name: string) => Boolean(eventState?.events.includes(name));
   const wantedAppEvents = [...BOT_BASELINE_APP_EVENTS, ...BOT_OPTIONAL_APP_EVENTS, ...VC_MEETING_APP_EVENTS];
@@ -2394,6 +2418,9 @@ export async function automateOpenPlatformSetup(
     // 有缺失事件才进这一支，说明确实要发写请求补订阅——置 mutated。逐个补的
     // 兜底分支即使个别失败，也已经改过一部分，仍算改动过。
     mutated = true;
+    if (options.preserveExternalEventMode === true && eventState?.eventMode === undefined) {
+      return preservedReadFailureResult('事件', new Error('读取响应缺少 eventMode'));
+    }
     const eventMode = eventState?.eventMode ?? LONG_CONNECTION_EVENT_MODE;
     try {
       await addEvents(missingAppEvents, missingUserEvents, eventMode);
@@ -2441,8 +2468,14 @@ export async function automateOpenPlatformSetup(
     callbackState = await readCallbackState();
   } catch (err: any) {
     eventWarnings.push(`读取当前回调订阅失败: ${safeErrorMessage(err)}`);
+    if (options.preserveExternalEventMode === true) {
+      return preservedReadFailureResult('卡片回调', err);
+    }
   }
   if (callbackState && callbackState.callbackMode !== LONG_CONNECTION_EVENT_MODE) {
+    if (preserveInitialCallbackModeKnown && callbackState.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('后置复查响应缺少 callbackMode'));
+    }
     if (options.preserveExternalEventMode === true && isExternalHttpDeliveryState({
       mode: callbackState.callbackMode,
       requestUrl: callbackState.requestUrl,
@@ -2462,10 +2495,18 @@ export async function automateOpenPlatformSetup(
       callbackState = await readCallbackState();
     } catch (err: any) {
       eventWarnings.push(`切换回调长连接模式失败: ${safeErrorMessage(err)}`);
+      // A transport failure may arrive after the switch has committed. In
+      // preserve mode never feed the pre-switch mode to callback/update.
+      if (options.preserveExternalEventMode === true) {
+        return preservedReadFailureResult('卡片回调', err);
+      }
     }
   }
   let missingCallbacks = BOT_BASELINE_CALLBACKS.filter(name => !callbackState?.callbacks.includes(name));
   if (missingCallbacks.length > 0) {
+    if (options.preserveExternalEventMode === true && callbackState?.callbackMode === undefined) {
+      return preservedReadFailureResult('卡片回调', new Error('读取响应缺少 callbackMode'));
+    }
     // 有缺失回调才补——发了 callback/update 写请求即算改动过。
     mutated = true;
     try {

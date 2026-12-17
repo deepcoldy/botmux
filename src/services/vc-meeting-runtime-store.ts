@@ -52,6 +52,14 @@ export interface VcMeetingRuntimeSelectedAgent {
   /** Separate retirement (member removal) failure reason, kept distinct from
    *  activationError so the original activation cause is not truncated away. */
   retirementError?: string;
+  /**
+   * The App is currently disabled-only and this row was frozen to `failed` by
+   * restart reconciliation. It must never deliver (injection only takes
+   * `active`), but it remains a close-lifecycle member so a durable close can
+   * settle/timeout-retire its durable projection instead of the record being
+   * discarded as invalid. Cleared whenever the row is rebuilt by a new apply.
+   */
+  disabledFrozen?: boolean;
   filter?: VcMeetingConsumerProfileFilter;
   responseMode: VcMeetingConsumerResponseMode;
   listenerPlacement: VcMeetingListenerOutputPlacement;
@@ -372,6 +380,7 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
     'deliveryProfileHash',
     'removalPending',
     'retirementError',
+    'disabledFrozen',
   ]);
   if (Object.keys(agent).some(key => !allowedKeys.has(key))) return { ok: false };
   if (!isSafeRuntimeId(agent.profileId) || !isSafeRuntimeId(agent.memberId)) return { ok: false };
@@ -385,6 +394,7 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
   if (agent.removalPending !== undefined && typeof agent.removalPending !== 'boolean') return { ok: false };
   if (agent.retirementError !== undefined
     && (typeof agent.retirementError !== 'string' || !agent.retirementError.trim())) return { ok: false };
+  if (agent.disabledFrozen !== undefined && typeof agent.disabledFrozen !== 'boolean') return { ok: false };
   if (!(['activating', 'active', 'failed', 'paused'] as const).includes(
     agent.status as VcMeetingRuntimeSelectedAgentStatus,
   )) return { ok: false };
@@ -422,6 +432,7 @@ function normalizeSelectedAgent(value: unknown): NormalizeSelectedAgentResult {
       ...(typeof agent.retirementError === 'string'
         ? { retirementError: agent.retirementError.trim().slice(0, 500) }
         : {}),
+      ...(agent.disabledFrozen === true ? { disabledFrozen: true } : {}),
       ...(filter.filter ? { filter: filter.filter } : {}),
       responseMode: agent.responseMode,
       listenerPlacement: (agent.listenerPlacement ?? 'auto') as VcMeetingListenerOutputPlacement,
