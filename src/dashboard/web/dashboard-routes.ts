@@ -17,13 +17,6 @@ export interface DashboardRoute {
   load(): DashboardRouteLoadResult;
 }
 
-/** 从完整 URL（如 HashChangeEvent.oldURL）取出 hash 片段；没有 hash 时返回 null。 */
-export function hashFromFullUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const index = url.indexOf('#');
-  return index >= 0 ? url.slice(index) : null;
-}
-
 /** 当前 hash 路由上的查询参数（`#/page?key=value`）；无参数或非浏览器环境返回 null。 */
 export function hashQueryParam(name: string, hash = typeof location === 'undefined' ? '' : location.hash): string | null {
   const queryIndex = hash.indexOf('?');

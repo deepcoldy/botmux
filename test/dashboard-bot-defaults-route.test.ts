@@ -6,7 +6,7 @@ import {
   parseBotDefaultsHash,
   withBotDefaultsQuery,
 } from '../src/dashboard/web/bot-defaults-route.js';
-import { hashFromFullUrl } from '../src/dashboard/web/dashboard-routes.js';
+import { hashFromFullUrl } from '../src/dashboard/web/hash-url.js';
 
 describe('bot-defaults hash route helpers', () => {
   it('parses the selection and tab query', () => {

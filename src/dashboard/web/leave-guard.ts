@@ -1,5 +1,5 @@
 import { confirm } from './confirm-modal.js';
-import { hashFromFullUrl } from './dashboard-routes.js';
+import { hashFromFullUrl } from './hash-url.js';
 
 // A page holding unsaved edits registers a guard; the shell asks it before a
 // hash navigation tears the page down. With no guard registered (every page
