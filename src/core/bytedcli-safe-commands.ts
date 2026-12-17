@@ -1,5 +1,7 @@
 import { BYTEDCLI_EXEC_SCHEMA, type BytedcliExecResponse } from '../cli/bytedcli-exec-protocol.js';
-import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_OPERATION_CATALOG_VERSION } from './bytedcli-operation-policy.js';
+import { BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from './bytedcli-operation-policy.js';
+import { getBytedcliOperationCatalog } from './bytedcli-operation-catalog.js';
+import { withBytedcliRegistrySync } from './bytedcli-registry-context.js';
 import { BytedcliBrokerError } from './bytedcli-broker-process.js';
 import type { BytedcliLeaseResolver, BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { BytedcliExecutionRequest } from './bytedcli-executor.js';
@@ -23,11 +25,11 @@ export function projectBytedcliCustomCommands(policy?: BytedcliFrozenOperationPo
 
 /** Credential-free effective catalog; trusted status callers can reuse it. */
 export function projectBytedcliSafeCatalog(policy?: BytedcliFrozenOperationPolicy) {
-  return Object.freeze(BYTEDCLI_OPERATION_CATALOG.map(entry => {
+  return withBytedcliRegistrySync(policy?.registry,()=>Object.freeze(getBytedcliOperationCatalog().map(entry => {
     if (entry.effect !== 'read' && entry.effect !== 'write') return entry;
     const rule = resolveBytedcliOperationRule(entry.id, policy?.globalPolicy, policy?.botPolicy);
     return Object.freeze({ ...entry, enabled: rule.enabled, executionIdentity: rule.identity });
-  }));
+  })));
 }
 
 /** Host projection only. Never execute SDK help/device flows or serialize a
@@ -57,9 +59,12 @@ export async function runBytedcliSafeCommand(
   if (operation.effect === 'help') {
     const prefix = operation.id.slice('help.'.length);
     const projected = projectBytedcliSafeCatalog(authority.operationPolicy);
+    const requested=operation.argv.filter(a=>a!=='--help');
     const catalog = prefix === 'root' ? projected
-      : projected.filter(entry => entry.id === prefix || entry.id.startsWith(prefix + '.'));
-    return response({ auditedCliVersion: BYTEDCLI_AUDITED_RELEASE, catalogVersion: BYTEDCLI_OPERATION_CATALOG_VERSION,
+      : projected.filter(entry => entry.id === prefix || entry.id.startsWith(prefix + '.')
+        ||requested.length>0&&requested.length<=entry.path.length&&requested.every((word,i)=>word===entry.path[i]));
+    return response({ auditedCliVersion: authority.operationPolicy?.registry?.cliVersion??BYTEDCLI_AUDITED_RELEASE,
+      catalogVersion: authority.operationPolicy?.registry?.catalogVersion??BYTEDCLI_OPERATION_CATALOG_VERSION,
       versionScope: 'audited-contract-not-installed-version',
       ...(prefix === 'version' ? {} : { catalog,
         customCommands: projectBytedcliCustomCommands(authority.operationPolicy).filter(row => prefix === 'root'

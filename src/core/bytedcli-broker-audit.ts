@@ -21,6 +21,7 @@ export interface BytedcliAuditRecord {
   readonly accountUsername?: string; readonly accountEmail?: string;
   readonly command?: readonly string[]; readonly success?: boolean; readonly dispatched?: boolean;
   readonly resultRevision?: number;
+  readonly configRevision?: string;
 }
 export interface BytedcliAuditSink { append(record: BytedcliAuditRecord): Promise<void> }
 
@@ -53,7 +54,7 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
 const keys = ['phase', 'daemonBootId', 'botAppId', 'sessionId', 'turnId', 'identityTurnId', 'workerGeneration',
   'dispatchAttempt', 'policyFingerprint', 'requestId', 'operationId', 'catalogVersion', 'effect', 'accountFingerprint',
   'source', 'resources', 'inputDigest', 'timestamp', 'outcome', 'errorCode', 'durationMs', 'exitCode', 'upstreamRequestId', 'failureCode', 'upstream',
-  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'command', 'success', 'dispatched', 'resultRevision'];
+  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'command', 'success', 'dispatched', 'resultRevision','configRevision'];
 const resourceKeys = new Set(['repo', 'repoId', 'mr', 'mrId', 'spaceId', 'psm', 'head', 'base']);
 function safeRecord(record: BytedcliAuditRecord): string {
   if (!record || Reflect.ownKeys(record).some(key => typeof key !== 'string' || !keys.includes(key))) throw new Error('unsafe_audit_record');

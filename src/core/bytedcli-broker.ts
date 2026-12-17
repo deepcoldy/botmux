@@ -29,6 +29,8 @@ import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { discoverBytedcliCommand, BytedcliCommandDiscoveryError } from './bytedcli-command-discovery.js';
 import type { BytedcliCommandDiscovery } from './bytedcli-command-discovery-protocol.js';
 import { parseBytedcliCustomCommandPath } from './bytedcli-custom-commands.js';
+import { withBytedcliRegistry } from './bytedcli-registry-host-context.js';
+import { registryCustomPolicy } from './bytedcli-registry-migration.js';
 export interface BytedcliBrokerDependencies {
   readonly audit?: BytedcliAuditSink;
   readonly requestActorAuthorization?: (input: Pick<BytedcliExecutionRequest, 'authority' | 'signal'>) => Promise<{
@@ -109,17 +111,21 @@ export class BytedcliBroker {
     }
     finally {clearTimeout(timer); signal.removeEventListener('abort', abort); this.discoveries--; this.owners.delete(owner);}
   }
-  operationPolicyStatus(policy?: TriggerUserAuthConfig) {
+  operationPolicyStatus(policy?: TriggerUserAuthConfig,botAppId?:string) {
     // Only selected strict ByteCloud mode previews host rules. Disabling keeps
     // a dormant admin preview without applying policy to legacy execution.
     if (!policy || !bytecloudBrokerEnabled({ ...policy, enabled: true })) return undefined;
     const snapshot = this.deps.operationPolicy?.();
-    return snapshot ? projectBytedcliOperationPolicyStatus(snapshot, policy?.bytedcliOperationPolicy, bytecloudBrokerEnabled(policy)) : undefined;
+    if(!snapshot)return undefined;
+    const project=()=>projectBytedcliOperationPolicyStatus(snapshot,registryCustomPolicy(snapshot.registry,policy?.bytedcliOperationPolicy,botAppId),bytecloudBrokerEnabled(policy));
+    return snapshot.registry?withBytedcliRegistry(snapshot.registry,project):project();
   }
   handle(req:IncomingMessage,res:ServerResponse):Promise<void>{
     const owner:BytedcliRequestOwner={controller:new AbortController(),work:Promise.resolve()};
     this.owners.add(owner);
-    owner.work=this.handleRequest(req,res,owner);
+    const snapshot=this.deps.operationPolicy?.();
+    owner.work=snapshot?.errorCode?Promise.resolve(answer(res,403,refusal('operation_policy_invalid')))
+      :snapshot?.registry?withBytedcliRegistry(snapshot.registry,()=>this.handleRequest(req,res,owner,snapshot)):this.handleRequest(req,res,owner,snapshot);
     void owner.work.then(()=>this.owners.delete(owner),()=>this.owners.delete(owner));
     return owner.work;
   }
@@ -129,7 +135,7 @@ export class BytedcliBroker {
     if(owner.sessionId && this.retiring.has(retirementKey(owner.sessionId,generation))){owner.controller.abort();return false;}
     return true;
   }
-  private async handleRequest(req:IncomingMessage,res:ServerResponse,owner:BytedcliRequestOwner):Promise<void>{
+  private async handleRequest(req:IncomingMessage,res:ServerResponse,owner:BytedcliRequestOwner,snapshot?:BytedcliHostOperationPolicySnapshot):Promise<void>{
     if(this.closed)return answer(res,503,refusal('broker_disabled'));
     if(this.preauth>=Math.min(64,this.deps.maxPreauth??64)){res.setHeader('connection','close');return answer(res,503,refusal('busy'));}
     this.preauth++;let preauthHeld=true;
@@ -185,6 +191,7 @@ export class BytedcliBroker {
       // freezeGeneration runs synchronously from host proof, before identity
       // queries, so retirement owns these provider waits as well as execution.
       const result=await this.deps.authority(request.sessionId,peer.peer,operation,{signal:controller.signal,
+        operationPolicySnapshot:snapshot,
         freezeGeneration:generation=>this.freezeGeneration(owner,generation)});
       if(!result.ok)return answer(res,403,failed(result.errorCode));
       auditBase = bytedcliExecutionAuditBase({ requestId, operation, authority: result.authority, signal: controller.signal });
@@ -311,7 +318,7 @@ export function createProductionBytedcliBroker(host:Omit<import('./bytedcli-brok
       catch { return async () => { throw new BytedcliBrokerError('executor_unavailable'); }; }
     })();
     const mcpApi = createSkillMcpRunner(layout.mcpRuntime,layout.networkEnv);
-    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.id === 'skill-api.oncall.knowledge.search' ? mcpApi(input) : httpApi(input),hostGit:createGitPushHostRunner({git:layout.gitRuntime,networkEnv:layout.networkEnv}),audit,networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
+    executor=new BytedcliExecutor({privateRoot:layout.privateRoot,trustedCli,leases:{machine:r=>leases.machine(r),actor:r=>leases.actor(r),realm:createBytedcliGdprLeaseResolver(layout.gdprMachineFile)},hostApi: input => input.descriptor.url.startsWith('mcp://') ? mcpApi(input) : httpApi(input),hostGit:createGitPushHostRunner({git:layout.gitRuntime,networkEnv:layout.networkEnv}),audit,networkEnv:layout.networkEnv,dbRuntime:layout.dbRuntime,pythonRuntime:layout.pythonRuntime});
     if(closed)await executor.close();return executor;
   })();
   return new BytedcliBroker({audit,requestActorAuthorization:host.requestActorAuthorization,discoverCommand: (path, signal) => discoverBytedcliCommand(path, {

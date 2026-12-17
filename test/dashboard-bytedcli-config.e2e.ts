@@ -1,0 +1,154 @@
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { build } from 'esbuild';
+import { chromium } from 'playwright';
+import { expect, it } from 'vitest';
+import type { BytedcliCommandRegistry } from '../src/core/bytedcli-config-types.js';
+
+export function bytedcliConfigBrowserFixture(): BytedcliCommandRegistry {
+  return {
+    schema: 'botmux.bytedcli-command-registry.v3', cliVersion: '0.199.0', catalogVersion: 'fixture-2026.12',
+    grammar: { schema: 'botmux.bytedcli-operation-catalog.v1', cliVersion: '0.199.0', catalogVersion: 'fixture-2026.12',
+      validators: {}, commonFlags: [], entries: [{ id: 'base.status', path: ['base', 'status'], aliases: [], effect: 'read', flags: [] }] },
+    business: [{ id: 'slardar.web.data.get', path: ['slardar', 'web', 'data', 'get'], aliases: [], effect: 'read', execution: 'isolated-native',
+      flags: { '--ev-type': { type: 'string', enum: ['view'], minLength: 1, maxLength: 256 }, '--page-size': { type: 'integer', minimum: 1, maximum: 100 } },
+      required: ['--ev-type'], positional: [], condition: 'Fixture event query', inputFlags: [] }],
+    apis: [{ id: 'fixture.api.read', effect: 'read', realm: 'bytecloud', input: { type: 'object', properties: {}, additionalProperties: false }, request: {}, invocations: [] }],
+    custom: [{ id: 'custom.fixture.inspect', botAppId: 'cli_fixture', declaration: { path: ['fixture', 'inspect'], rule: 'actor', effect: 'unknown' } }],
+    unmatched: { effect: 'unknown', identity: 'actor' },
+  } as BytedcliCommandRegistry;
+}
+
+// 非文本断言：把真实 React 页面与 CSS 交给浏览器，验证宿主配置请求、草稿、冲突、导入导出和窄屏布局。
+it('edits all registry sources, preserves drafts on conflict, imports/exports and restores versions on desktop and mobile', async () => {
+  const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
+    import { renderBytedcliConfigPage } from './src/dashboard/web/bytedcli-config-page.tsx';
+    renderBytedcliConfigPage(document.getElementById('root'));
+  ` }, bundle: true, write: false, platform: 'browser', format: 'esm', jsx: 'automatic', loader: { '.css': 'empty' },
+    // 非文本断言：变异只改变交给浏览器的模块，仍由真实交互断言守卫行为；不改共享工作区。
+    plugins: process.env.BOTMUX_TEST_CONFIG_MUTATION === 'drop-validation' ? [{ name: 'config-save-mutation', setup(builder) {
+      builder.onLoad({ filter: /bytedcli-config-page\.tsx$/ }, args => ({ loader: 'tsx',
+        contents: readFileSync(args.path, 'utf8').replace('disabled={busy || !dirty || validation?.draft !== draft || !registry}',
+          'disabled={busy || !dirty || !registry}'), }));
+    } }] : [],
+  });
+  const css = readFileSync('src/dashboard/web/design-tokens.css', 'utf8') + readFileSync('src/dashboard/web/style.css', 'utf8')
+    + readFileSync('src/dashboard/web/bytedcli-config.css', 'utf8');
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'],
+    ...(process.env.BOTMUX_TEST_BROWSER_EXECUTABLE ? { executablePath: process.env.BOTMUX_TEST_BROWSER_EXECUTABLE } : {}) });
+  try {
+    for (const width of [1280, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce' });
+      await context.addInitScript(() => localStorage.setItem('botmux.dashboard.locale', 'zh'));
+      const original = bytedcliConfigBrowserFixture();
+      let registry = structuredClone(original), revision = 'revision-1', failedRead = true, conflict = true, forbidden = false;
+      const saved: any[] = [], restored: any[] = [];
+      const snapshot = () => ({ registry, revision, migration: { state: 'migrated' }, history: [
+        { revision, createdAt: '2026-12-17T08:00:00.000Z' }, { revision: 'revision-0', createdAt: '2026-12-16T08:00:00.000Z' },
+      ] });
+      await context.route('http://bytedcli-config.test/**', async route => {
+        const request = route.request(), path = new URL(request.url()).pathname;
+        if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<html lang="zh" data-theme="light"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/entry.js"></script></body></html>' });
+        if (path === '/entry.js') return route.fulfill({ contentType: 'application/javascript', body: bundle.outputFiles[0].text });
+        if (path === '/style.css') return route.fulfill({ contentType: 'text/css', body: css });
+        if (path === '/api/bytedcli-config/validate') {
+          const candidate = request.postDataJSON().registry;
+          return route.fulfill({ json: { valid: true, registry: candidate,
+            changes: JSON.stringify(candidate) === JSON.stringify(registry) ? [] : [{ kind: 'modified', id: 'slardar.web.data.get', detail: 'event values changed' }] } });
+        }
+        if (path === '/api/bytedcli-config/rollback') {
+          restored.push(request.postDataJSON()); registry = structuredClone(original); revision = 'revision-restored';
+          return route.fulfill({ json: snapshot() });
+        }
+        if (path === '/api/bytedcli-config') {
+          if (forbidden) return route.fulfill({ status: 403, json: { error: 'admin_required' } });
+          if (request.method() === 'PUT') {
+            saved.push(request.postDataJSON());
+            if (conflict) { conflict = false; revision = 'revision-2'; return route.fulfill({ status: 409, json: { error: 'config_changed' } }); }
+            registry = request.postDataJSON().registry; revision = 'revision-3';
+            return route.fulfill({ json: snapshot() });
+          }
+          if (failedRead) { failedRead = false; return route.fulfill({ status: 503, json: { error: 'fixture_unavailable' } }); }
+          return route.fulfill({ json: snapshot() });
+        }
+        return route.fulfill({ status: 404 });
+      });
+      const page = await context.newPage(), errors: string[] = [];
+      async function screenshot(name: string): Promise<void> {
+        if (!process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR) return;
+        mkdirSync(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, { recursive: true });
+        const height = await page.locator('.bytedcli-config-page').evaluate(element => element.scrollHeight);
+        await page.setViewportSize({ width, height: Math.ceil(height) + 30 });
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.screenshot({ path: join(process.env.BOTMUX_SCREENSHOT_OUTPUT_DIR, `${name}-${width}.png`), fullPage: true });
+        await page.setViewportSize({ width, height: 900 });
+      }
+      page.on('pageerror', error => errors.push(error.message));
+      await page.goto('http://bytedcli-config.test/#/bytedcli-config');
+      await page.getByRole('alert').waitFor();
+      await page.getByRole('button', { name: '重新读取', exact: true }).click();
+      await expect.poll(() => page.locator('tbody tr').count()).toBe(4);
+      expect(await page.locator('textarea:visible').count()).toBe(0);
+      expect(await page.locator('tbody tr[data-source="custom"]').innerText()).toContain('cli_fixture');
+      expect(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled()).toBe(true);
+      const geometry = await page.locator('.bytedcli-config-filters').evaluate(element => ({
+        width: document.documentElement.scrollWidth, viewport: innerWidth,
+        clipped: [...element.querySelectorAll('input,select')].some(field => field.getBoundingClientRect().right > innerWidth),
+      }));
+      expect(geometry.clipped).toBe(false); expect(geometry.width).toBeLessThanOrEqual(geometry.viewport);
+      await screenshot('bytedcli-config-list');
+      const downloadPromise = page.waitForEvent('download');
+      await page.getByRole('button', { name: '导出 JSON', exact: true }).click();
+      const download = await downloadPromise;
+      expect(JSON.parse(readFileSync((await download.path())!, 'utf8'))).toEqual(original);
+      await page.getByRole('button', { name: '查看 / 编辑: slardar.web.data.get', exact: true }).click();
+      const choices = page.getByLabel('--ev-type: 允许的值（逗号分隔，留空允许自由字符串）');
+      await choices.fill('view, http,');
+      expect(await choices.inputValue()).toBe('view, http,');
+      await choices.fill('');
+      await page.getByRole('button', { name: '校验并比较', exact: true }).click();
+      await page.getByText('校验通过', { exact: true }).waitFor();
+      expect(await page.getByRole('region', { name: '配置差异', exact: true }).innerText()).toContain('event values changed');
+      await screenshot('bytedcli-config-edit');
+      await page.getByRole('button', { name: '保存配置', exact: true }).click();
+      await page.getByRole('alert').waitFor();
+      expect(await choices.inputValue()).toBe('');
+      expect(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled()).toBe(true);
+      await page.getByRole('button', { name: '重新读取', exact: true }).click();
+      await page.getByText('已读取最新版本，保留了页面草稿。请重新校验差异。', { exact: true }).waitFor();
+      expect(await choices.inputValue()).toBe('');
+      await page.getByRole('button', { name: '校验并比较', exact: true }).click();
+      await page.getByText('校验通过', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '保存配置', exact: true }).click();
+      await page.getByText('配置已保存并生效。', { exact: true }).waitFor();
+      expect(saved).toHaveLength(2); expect(saved[1].expectedRevision).toBe('revision-2');
+      expect(saved[1].registry.business[0].flags['--ev-type']).toEqual({ type: 'string', minLength: 1, maxLength: 256 });
+      expect(saved[1].registry.apis).toEqual(original.apis); expect(saved[1].registry.custom).toEqual((original as any).custom);
+      await page.getByLabel('导入 JSON', { exact: true }).setInputFiles({ name: 'broken.json', mimeType: 'application/json', buffer: Buffer.from('{broken') });
+      await page.getByText('配置 JSON 无效，请修正后再校验。', { exact: true }).waitFor();
+      expect(await page.getByRole('button', { name: '校验并比较', exact: true }).isDisabled()).toBe(true);
+      const imported = structuredClone(original); (imported as any).business[0].effect = 'write';
+      await page.getByLabel('导入 JSON', { exact: true }).setInputFiles({ name: 'registry.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(imported)) });
+      await expect.poll(() => page.locator('tbody tr[data-command-id="slardar.web.data.get"]').innerText()).toContain('写入');
+      await page.getByRole('button', { name: '恢复此版本: revision-0', exact: true }).click();
+      await page.getByRole('button', { name: '确认恢复', exact: true }).click();
+      await page.getByText('历史版本已恢复。', { exact: true }).waitFor();
+      expect(restored).toEqual([{ revision: 'revision-0', expectedRevision: 'revision-3' }]);
+      await page.getByLabel('声明来源', { exact: true }).selectOption('custom');
+      await page.getByRole('button', { name: '新增命令', exact: true }).click();
+      await page.getByLabel('命令 ID', { exact: true }).fill('custom.new-inspect');
+      await page.getByLabel('命令路径', { exact: true }).fill('new-service inspect');
+      await page.getByRole('button', { name: '校验并比较', exact: true }).click();
+      await page.getByText('校验通过', { exact: true }).waitFor();
+      await page.getByRole('button', { name: '保存配置', exact: true }).click();
+      await page.getByText('配置已保存并生效。', { exact: true }).waitFor();
+      expect(saved[2].registry.custom[1]).toMatchObject({ id: 'custom.new-inspect', declaration: { path: ['new-service', 'inspect'], rule: 'actor', effect: 'unknown' } });
+      forbidden = true;
+      await page.getByRole('button', { name: '重新读取', exact: true }).click();
+      await page.getByRole('alert').waitFor();
+      expect(await page.locator('tbody tr').count()).toBe(0);
+      expect(await page.getByRole('button', { name: '导出 JSON', exact: true }).count()).toBe(0);
+      expect(errors).toEqual([]); await context.close();
+    }
+  } finally { await browser.close(); }
+}, 60_000);

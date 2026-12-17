@@ -1,4 +1,5 @@
 import { matchSkillApi } from './bytedcli-skill-api.js';
+import { withBytedcliRegistry } from './bytedcli-registry-host-context.js';
 import type { BytedcliHostApiRunner } from './bytedcli-skill-api-transport.js';
 import type { BytedcliTrustedPythonRuntime } from './bytedcli-python-runtime.js';
 import type { GitPushHostRunner, GitPushHostResult } from './git-push-host.js';
@@ -61,6 +62,7 @@ export function bytedcliExecutionAuditBase(request: BytedcliExecutionRequest, le
     workerGeneration: authority.workerGeneration, dispatchAttempt: authority.dispatchAttempt,
     policyFingerprint: bytedcliSafeFingerprint(authority.policyFingerprint), requestId: request.requestId,
     operationId: request.operation.id, catalogVersion: request.operation.catalogVersion, effect: request.operation.effect,
+    ...(authority.operationPolicy?.registryRevision?{configRevision:authority.operationPolicy.registryRevision}:{}),
     accountFingerprint: lease?.accountFingerprint ?? bytedcliSafeFingerprint('unresolved-account'),
     source: lease?.source ?? (executionIdentityOf(request) === 'machine' ? 'machine' : 'local'),
     executionMode: 'mixed', executionIdentity: lease?.kind ?? 'none', command: bytedcliAuditCommand(request.operation.argv),
@@ -217,6 +219,10 @@ export class BytedcliExecutor {
   private readonly waiters: Waiter[] = []; private readonly entries = new Map<string, Entry>();
   constructor(private readonly deps: BytedcliExecutorDependencies) {}
   async execute(raw: BytedcliExecutionRequest): Promise<BytedcliExecResponse> {
+    const registry=raw.authority.operationPolicy?.registry;
+    return registry?withBytedcliRegistry(registry,()=>this.executeConfigured(raw)):this.executeConfigured(raw);
+  }
+  private async executeConfigured(raw: BytedcliExecutionRequest): Promise<BytedcliExecResponse> {
     if (this.closed) return rejectResponse(raw, 'executor_unavailable');
     if (this.generationRetiring(raw.authority.sessionId, raw.authority.workerGeneration)) return rejectResponse(raw, 'execution_stale');
     if (this.admissions >= 80) return rejectResponse(raw, 'busy');

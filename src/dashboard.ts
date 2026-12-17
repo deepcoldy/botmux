@@ -197,6 +197,7 @@ import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
 import { handleFederationApi } from './dashboard/federation-api.js';
@@ -5721,6 +5722,11 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
       handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
       return;
+    }
+    if(url.pathname==='/api/bytedcli-config'||url.pathname.startsWith('/api/bytedcli-config/')) {
+      const hostAdmin=legacyAuthed&&requestIdentity?.kind==='legacy-dashboard';
+      if(hostAdmin&&req.method!=='GET'&&!enforceControlCsrf(req,res,requestIdentity!))return;
+      await handleBytedcliConfigApi(req,res,url,{hostAdmin,csrfValid:hostAdmin,readBody:readJsonBody});return;
     }
     if (url.pathname.startsWith('/api/feedback/extensions')) {
       if (!authed || !requestIdentity) return jsonRes(res, 403, { error: 'feedback_extension_forbidden' });

@@ -26,12 +26,13 @@ export interface BytedcliInvocationRecord {
   readonly command: readonly string[]; readonly executionMode: 'mixed' | 'user' | 'native';
   readonly executionIdentity: 'machine' | 'actor' | 'none'; readonly actorOpenId?: string; readonly actorUnionId?: string;
   readonly accountUsername?: string; readonly accountEmail?: string; readonly accountFingerprint?: string;
+  readonly configRevision?: string;
   readonly source?: string; readonly outcome?: string; readonly success?: boolean | null;
   readonly dispatched?: boolean; readonly exitCode?: number; readonly signal?: string; readonly durationMs?: number;
   readonly errorCode?: string;
 }
 const invocationKeys = new Set(['schema', 'phase', 'requestId', 'botAppId', 'sessionId', 'turnId', 'timestamp', 'command',
-  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint',
+  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint','configRevision',
   'source', 'outcome', 'success', 'dispatched', 'exitCode', 'signal', 'durationMs', 'errorCode']);
 function validInvocation(record: BytedcliInvocationRecord): boolean {
   return !!record && record.schema === 'botmux.bytedcli-invocation.v1'
@@ -123,7 +124,7 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
       command: record.command ?? [record.operationId], executionMode: 'mixed',
       executionIdentity: record.executionIdentity ?? (record.source === 'machine' ? 'machine' : 'actor'),
       actorOpenId: record.actorOpenId, actorUnionId: record.actorUnionId,
-      accountUsername: record.accountUsername, accountEmail: record.accountEmail, accountFingerprint: record.accountFingerprint,
+      accountUsername: record.accountUsername, accountEmail: record.accountEmail, accountFingerprint: record.accountFingerprint,configRevision:record.configRevision,
       source: record.source, outcome: record.outcome,
       success: record.phase === 'intent' || record.outcome === 'write_outcome_unknown' ? null
         : record.success ?? record.outcome === 'completed',
@@ -143,6 +144,7 @@ export function queryBytedcliInvocations(roots: readonly string[], query: Bytedc
       folded.set(key, { ...winner, execution: actual, row: { ...winner.row,
         accountUsername: winner.row.accountUsername ?? other.accountUsername,
         accountEmail: winner.row.accountEmail ?? other.accountEmail,
+        configRevision: winner.row.configRevision ?? other.configRevision,
         actorOpenId: winner.row.actorOpenId ?? other.actorOpenId, actorUnionId: winner.row.actorUnionId ?? other.actorUnionId,
         ...(winner.rank === 3 && actual ? { source: actual.row.source, dispatched: actual.row.dispatched,
           executionIdentity: actual.row.executionIdentity, accountFingerprint: actual.row.accountFingerprint } : {}) } });

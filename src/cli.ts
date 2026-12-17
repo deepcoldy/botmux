@@ -3695,6 +3695,7 @@ async function cmdStart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   if (allowEmpty) {
     const validation = validateBotConfigEntries(initialBots);
@@ -4214,6 +4215,7 @@ async function cmdRestart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   const initialValidation = validateBotConfigEntries(initialBots);
   if (!initialValidation.ok) {
@@ -26625,6 +26627,9 @@ if (managedOriginVerdict?.noTransport) {
   process.exit(2);
 }
 
+if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProcess()) {
+  (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
+}
 switch (command) {
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
@@ -26846,6 +26851,11 @@ switch (command) {
     const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
     process.exitCode = runBytedcliAuditCommand(process.argv.slice(3));
     break;
+  }
+  case 'bytedcli-config': {
+    if(isolatedCliProcess()||isSessionScopedCliProcess())throw new Error('bytedcli-config is available only from a trusted host shell');
+    const {runBytedcliConfigCommand}=await import('./cli/bytedcli-config.js');
+    process.exitCode=runBytedcliConfigCommand(process.argv.slice(3));break;
   }
   case 'status':  await cmdStatus(); break;
   case 'config-cas': {

@@ -1,4 +1,5 @@
 import { currentBotCliFailureMessages, type CurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
+import { bytedcliConfigZh, bytedcliConfigEn } from './bytedcli-config-messages.js';
 
 function currentBotCliErrorLabels(locale: 'zh' | 'en') {
   const entries = Object.entries(currentBotCliFailureMessages).map(([code, labels]) =>
@@ -13,6 +14,7 @@ type DashboardMessages = Record<string, string>;
 export const DASHBOARD_LOCALE_STORAGE_KEY = 'botmux.dashboard.locale';
 
 const zh = {
+  ...bytedcliConfigZh,
   ...currentBotCliErrorLabels('zh'),
   'authUsers.platformNotDeployed': '平台尚未部署授权人员接口。请先升级平台，再刷新查看个人授权；当前无法确认授权人数。',
   'authUsers.platformUnbound': '当前 Bot 使用平台凭据，但本机尚未绑定平台。绑定后再查询。',
@@ -4077,7 +4079,7 @@ const zh = {
   'botDefaults.bytedcliDiscovery.warning.default': '默认值仍由原生 CLI 应用；必填要求保守保留，分类时请考虑默认值。',
   'botDefaults.bytedcliDiscovery.warning.requirements': '命令含跨参数约束，未导入当前声明，由 CLI 检查。',
   'botDefaults.bytedcliDiscovery.warning.excluded_parameter': '此参数由宿主身份边界管理，未导入。',
-  'botDefaults.bytedcliRuleHelp': '输入未在内置列表中登记的命令路径，配置执行身份、参数校验和读写分类。保存后立即用于本 Bot 的混合模式调用；宿主明确限制始终优先。',
+  'botDefaults.bytedcliRuleHelp': '填写命令路径，配置执行身份、参数校验和读写分类。保存后立即用于本 Bot 的混合模式调用；宿主明确限制始终优先。',
   'botDefaults.bytedcliRulePath': '命令路径',
   'botDefaults.bytedcliRulePathPlaceholder': 'bytedcli new-service inspect',
   'botDefaults.bytedcliRulePathHelp': '可省略 bytedcli；只填命令词，不填参数、通配符或 shell 语句。规则匹配此路径开头的调用，包括后续参数和子命令；重叠规则按禁用 > 执行人 > 机器身份生效。',
@@ -4115,7 +4117,6 @@ const zh = {
   'botDefaults.bytedcliRuleDelete': '删除 Bot 规则',
   'botDefaults.bytedcliRuleUnsupported': '宿主尚不支持手动登记命令，请更新 daemon 后刷新。',
   'botDefaults.bytedcliRuleValidation.invalid': '请填写 1–8 个小写命令词，每词最多 64 个字符；身份管理命令、参数和 shell 语句不能配置。',
-  'botDefaults.bytedcliRuleValidation.registered': '此路径与内置命令重叠，请在下方列表中配置已有命令。',
   'botDefaults.bytedcliRuleValidation.duplicate': '此路径已有 Bot 规则，请在下方命令列表中编辑。',
   'botDefaults.bytedcliPolicyEffect.unknown': '未声明（按可能写入处理）',
   'botDefaults.bytedcliRuleSave': '保存命令配置',
@@ -7635,6 +7636,7 @@ const zh = {
 } satisfies DashboardMessages;
 
 const en: Record<keyof typeof zh, string> = {
+  ...bytedcliConfigEn,
   ...currentBotCliErrorLabels('en'),
   'authUsers.platformNotDeployed': 'The platform authorization roster API is not deployed. Upgrade the platform, then refresh. Authorization counts cannot be confirmed yet.',
   'authUsers.platformUnbound': 'This Bot uses platform credentials, but the machine is not bound. Bind it before checking.',
@@ -11694,7 +11696,7 @@ const en: Record<keyof typeof zh, string> = {
   'botDefaults.bytedcliDiscovery.warning.default': 'The native CLI applies defaults. Required arguments are conservatively retained. Consider defaults when classifying effects.',
   'botDefaults.bytedcliDiscovery.warning.requirements': 'Cross-argument requirements are not imported. The CLI enforces them.',
   'botDefaults.bytedcliDiscovery.warning.excluded_parameter': 'The host identity boundary controls this parameter; it is not imported.',
-  'botDefaults.bytedcliRuleHelp': 'Enter a command path absent from the built-in list and choose its identity. Saved rules immediately apply to mixed-mode calls for this Bot. Explicit host restrictions take precedence.',
+  'botDefaults.bytedcliRuleHelp': 'Enter a command path and configure its identity, parameters and effects. Saved rules immediately apply to mixed-mode calls for this Bot. Explicit host restrictions take precedence.',
   'botDefaults.bytedcliRulePath': 'Command path',
   'botDefaults.bytedcliRulePathPlaceholder': 'bytedcli new-service inspect',
   'botDefaults.bytedcliRulePathHelp': 'The bytedcli prefix is optional. Enter command words without arguments, wildcards or shell syntax. Rules match calls starting with this path, including later arguments and subcommands. Overlapping rules use deny > actor > machine.',
@@ -11732,7 +11734,6 @@ const en: Record<keyof typeof zh, string> = {
   'botDefaults.bytedcliRuleDelete': 'Delete Bot rule',
   'botDefaults.bytedcliRuleUnsupported': 'The host does not support custom commands yet. Update the daemon and refresh.',
   'botDefaults.bytedcliRuleValidation.invalid': 'Enter 1–8 lowercase command words, up to 64 characters each. Identity controls, arguments and shell syntax cannot be configured.',
-  'botDefaults.bytedcliRuleValidation.registered': 'This path overlaps a built-in command. Configure it in the table below.',
   'botDefaults.bytedcliRuleValidation.duplicate': 'This path already has a Bot rule. Edit it in the command table below.',
   'botDefaults.bytedcliPolicyEffect.unknown': 'Undeclared (write-like)',
   'botDefaults.bytedcliRuleSave': 'Save command rule',
