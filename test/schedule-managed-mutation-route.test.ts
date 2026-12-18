@@ -11,7 +11,7 @@ import { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } from '../src/co
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { isUntilDoneClosed, UNTIL_DONE_NOTE_MAX_CHARS } from '../src/services/schedule-until-done.js';
 import { readManagedScheduleUpdate } from '../src/core/schedule-managed-update.js';
-import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
+import { authorizeTalkerScheduleRun, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, originalTalkerGroupTurn, talkerAuthorityIdentityIntact, talkerSchedulePolicy } from '../src/core/schedule-talker.js';
 import { isSchedulePrivateDelivery } from '../src/core/schedule-result-targets.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 
@@ -61,7 +61,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
     isTrustedHostIpcRequest: () => false,
     getDashboardAdminOpenIds: () => ['ou_admin'],
     // Talker policy inputs (core/schedule-talker): off unless a test enables it.
-    isTalkerScheduledTask, talkerSchedulePolicy, isSchedulePrivateDelivery,
+    isTalkerScheduledTask, originalTalkerGroupTurn, talkerSchedulePolicy, isSchedulePrivateDelivery,
     getBot: () => ({ config: {} }),
     parseScheduledTurnId,
     scheduledTaskExecutionChatMatches,
@@ -96,6 +96,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
   scope.authorizeTalkerScheduleRun = authorizeTalkerScheduleRun;
   scope.talkerAuthorityIdentityIntact = talkerAuthorityIdentityIntact;
   scope.talkerScheduleRuntimeDeps = (appId: string, target: { chatId: string; chatType: 'group' | 'p2p'; openId?: string }) => ({
+    appId, knownPerson: () => undefined,
     policy: () => scope.talkerSchedulePolicyFor(appId, target),
     canTalk: (chatId: string, openId: string, unionId: string, chatType: 'group' | 'p2p') =>
       scope.evaluateTalk(appId, chatId, openId, undefined, unionId, chatType).allowed,
@@ -103,7 +104,7 @@ function harness(action = 'pause', turnId = 'om_human', id = 'a1b2c3d4') {
       const resolved = await scope.resolveTargetAppOpenId(appId, unionId);
       return resolved.status === 'resolved' ? resolved.openId : undefined;
     },
-    listChatMemberOpenIds: (chatId: string) => scope.listChatMemberOpenIds(appId, chatId),
+    isChatMember: async (chatId: string, openId: string) => (await scope.listChatMemberOpenIds(appId, chatId)).includes(openId),
   });
   const run = new Function('scope', `with (scope) { ${code}; return handler; }`)(scope);
   return { ds, record, scheduler, authorizeScheduleSelfManage, scope, run: () => run({}, {}) };
@@ -869,6 +870,28 @@ function talkerOwnerHarness(action: 'update' | 'remove' | 'pause' | 'resume' | '
 }
 
 describe('talker-owned schedule management', () => {
+  it.each(['unchanged', 'disabled', 'new destination', 'lost turn'])(
+    'rechecks group authority after the membership wait without Contact (%s)', async change => {
+      const h = talkerOwnerHarness('pause');
+      h.record.targetTurnId = 'om_create';
+      h.record.runtimeRootRepairProvenance = 'authority';
+      Object.assign(h.record.task, { larkAppId: 'cli_target', creatorLarkAppId: 'cli_target',
+        creatorChatId: 'oc_chat', chatType: 'group' });
+      h.scope.resolveTargetAppOpenId = vi.fn(async () => ({ status: 'definitive' }));
+      h.scope.listChatMemberOpenIds = vi.fn(async () => {
+        const fresh = { ...h.record, task: { ...h.record.task } };
+        if (change === 'disabled') h.scope.getBot = () => ({ config: {} });
+        if (change === 'new destination') fresh.task.resultDelivery = { users: [], chats: ['oc_other'] };
+        if (change === 'lost turn') delete fresh.targetTurnId;
+        h.scope.scheduleAuthorityStore.getRecord = () => fresh;
+        return ['ou_talker'];
+      });
+      expect((await h.run()).status).toBe(change === 'unchanged' ? 200 : 403);
+      expect(h.scheduler.disableTask).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      expect(h.scope.resolveTargetAppOpenId).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ['pause', 'disableTask'], ['resume', 'enableTask'], ['remove', 'removeTask'], ['run', 'runTaskNow'],
     ['update', 'updateTask'],
