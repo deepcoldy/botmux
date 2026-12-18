@@ -43621,7 +43621,12 @@ async function flushPending(): Promise<void> {
       });
       const cursorInputMarker = cursorWrite.marker;
       // A frozen RPC item can outlive a change of transport or injection policy.
-      const traexPaste = lastInitConfig?.cliId === 'traex'
+      // Gate on any `<role` block: the context rewriter also strips the internal
+      // compact_epoch attribute from ordinary roles. The cheap substring guard
+      // keeps role-less flush slices (and the VM function harness, which does not
+      // wire this imported rewriter) from evaluating an absent binding.
+      const traexPaste = cursorWrite.content.includes('<role')
+        && lastInitConfig?.cliId === 'traex'
         && (!writeRpcEngine || lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode)
         ? prepareTraexPasteContext(cursorWrite.content, lastInitConfig.cliSessionId,
           lastInitConfig.promptInjection === 'none' || lastInitConfig.adoptMode ? undefined : lastInitConfig.traexNativeContextReceipt)
