@@ -40,7 +40,7 @@ import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, repl
 import { readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
-  type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
+  type ReplyCardStage, type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey, type TurnReplyCardRecord,
 } from '../services/turn-reply-card.js';
 import type { OutputSink } from '../services/output-delivery-journal.js';
 import {
@@ -49,7 +49,8 @@ import {
 } from '../services/settled-reply-card-process.js';
 import { isSubstituteTurn, resolveReplyCardTargetMessageId } from './reply-target.js';
 import { hasProgressBridgeReplyMarker } from '../services/bridge-reply-marker.js';
-import { TurnSendLedger } from '../services/turn-send-ledger.js';
+import { finalBridgeSendMarkerCoversOwnThread } from '../services/bridge-fallback-gate.js';
+import { TurnSendLedger, type TurnSendLedgerRecord } from '../services/turn-send-ledger.js';
 import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
@@ -523,6 +524,7 @@ export async function settleTurnReplyPreparationStage(
   turnId: string | undefined,
   anchor: string,
   notice: string,
+  options: { phase?: 'failed' | 'ambiguous'; owns?: () => boolean } = {},
 ): Promise<boolean> {
   if (!turnId || !notice.trim()) return false;
   try {
@@ -534,9 +536,10 @@ export async function settleTurnReplyPreparationStage(
       return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
     };
     const delivered = await updateTurnReplyCard(ds, turnId, {
-      kind: 'terminal', phase: 'failed', notice,
+      kind: 'terminal', phase: options.phase ?? 'failed', notice,
     }, send, {
       dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+      owns: options.owns,
     });
     return delivered?.delivered === true;
   } catch (error) {
@@ -869,6 +872,33 @@ export async function settleTurnReplyCards(ds: DaemonSession): Promise<void> {
   ds.replyCardRunningTurnId = undefined;
 }
 
+/** Classify durable final evidence for recovery without crossing conversation
+ * or card identity. A detoured final cannot complete the source thread, and a
+ * separate final message cannot acknowledge an uncertain final on this card. */
+export function recoveryFinalDeliveryForRecord(
+  record: Pick<TurnReplyCardRecord, 'finalCard' | 'messageId' | 'sessionId' | 'chatId' | 'rootId'>,
+  final: TurnSendLedgerRecord['final'],
+): 'card' | 'external' | undefined {
+  if (!final) return undefined;
+  if (final.marker) {
+    const marker = {
+      ...final.marker,
+      messageId: final.messageId,
+      sentAtMs: final.sentAtMs ?? final.deliveredAtMs,
+      // The ledger row itself is already a final; older marker snapshots may
+      // omit responseKind without downgrading that durable fact.
+      responseKind: final.marker.responseKind ?? 'final' as const,
+    };
+    if (!finalBridgeSendMarkerCoversOwnThread({
+      sessionId: record.sessionId, chatId: record.chatId, rootMessageId: record.rootId,
+    }, marker)) return undefined;
+  }
+  if (record.finalCard) {
+    return final.messageId === record.messageId ? 'card' : undefined;
+  }
+  return 'external';
+}
+
 async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: import('../services/turn-reply-card.js').TurnReplyCardRecord, beforeMs?: number, workingDir?: string): Promise<void> {
   const beforeEffect = () => {
     if (getBot(record.larkAppId).config.apiOnly) throw new Error('Reply-card transport disabled');
@@ -883,7 +913,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       turnId: record.turnId,
       ...(record.dispatchAttempt !== undefined ? { dispatchAttempt: record.dispatchAttempt } : {}),
     });
-    if (final) finalDelivery = record.finalCard ? 'card' : 'external';
+    finalDelivery = recoveryFinalDeliveryForRecord(record, final);
   } catch { /* unreadable ledger leaves the interrupted state unchanged */ }
   // The accepted model card keeps its link fields on re-render (see updateTurnReplyCard).
   await replayVettedBody([record.finalCard], 'interactive', () => store.update(record, { kind: 'recover', beforeMs, ...(finalDelivery ? { finalDelivery } : {}) }, {

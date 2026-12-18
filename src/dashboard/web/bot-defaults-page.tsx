@@ -8181,6 +8181,14 @@ export function WorkingDirSection(props: {
           && confirmedNotify !== autoWorktreeNotify) {
           throw new Error(tr('botDefaults.autoWorktreeNotifyUnconfirmed'));
         }
+        const confirmedFailClosed = typeof body.defaultWorkingDirAutoWorktreeFailClosed === 'boolean'
+          ? body.defaultWorkingDirAutoWorktreeFailClosed : undefined;
+        // Fail-closed is a safety boundary, not cosmetic preference. An older
+        // daemon that ignored the new field must not produce a success receipt.
+        if (autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
+          && confirmedFailClosed !== autoWorktreeFailClosed) {
+          throw new Error(tr('botDefaults.autoWorktreeFailClosedUnconfirmed'));
+        }
         if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
           && body.traceBytedcli !== oncallTraceBytedcli) {
           throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
@@ -8190,7 +8198,7 @@ export function WorkingDirSection(props: {
           defaultWorkingDir: body.defaultWorkingDir ?? null,
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
-          defaultWorkingDirAutoWorktreeFailClosed: body.defaultWorkingDirAutoWorktreeFailClosed === true,
+          defaultWorkingDirAutoWorktreeFailClosed: confirmedFailClosed ?? (bot.defaultWorkingDirAutoWorktreeFailClosed === true),
         });
       },
     });

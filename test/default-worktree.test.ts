@@ -184,6 +184,17 @@ describe('maybeCreateDefaultWorktree', () => {
     })).rejects.toBeInstanceOf(mod.AutoWorktreeFailClosedError);
   });
 
+  it('refuses a Riff branch push failure under the bot fail-closed policy', async () => {
+    const repo = makeRepo('policy-push-failure');
+    await loadWithBot(repo, true, { cliId: 'riff', defaultWorkingDirAutoWorktreeFailClosed: true });
+    vi.spyOn(worktrees, 'pushWorktreeBranch').mockRejectedValueOnce(new Error('push denied'));
+    const error = await mod.maybeCreateDefaultWorktree('app_wt', repo, {
+      isBotDefaultDir: true, locale: 'zh', notify: vi.fn(),
+    }).catch(actual => actual);
+    expect(error).toBeInstanceOf(mod.AutoWorktreeFailClosedError);
+    expect(error).toMatchObject({ cause: 'bot_config', stage: 'push', reasonCode: 'git_failed', stderrSummary: 'push denied' });
+  });
+
   it('still reports a Riff branch push failure when normal notices are off', async () => {
     const repo = makeRepo('silent-push-failure');
     await loadWithBot(repo, true, { cliId: 'riff', defaultWorkingDirAutoWorktreeNotify: false });

@@ -1514,10 +1514,12 @@ export async function runAutoWorktreeCommit(deps: {
           try {
             const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
             const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
-            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage);
+            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
+              owns: () => ds.pendingRepo === true,
+            });
           } catch { cardSettled = false; }
         }
-        if (!cardSettled) {
+        if (!cardSettled && ds.pendingRepo) {
           await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
         }
       } catch { /* notices are best-effort — never mask the refusal */ }
@@ -1550,6 +1552,23 @@ export async function runAutoWorktreeCommit(deps: {
     // when the forced /tw flow never had a repo picker card.
     const error = e instanceof Error ? e.message : String(e);
     logger.error(`[${tag(ds)}] auto-worktree commit failed (session recoverable on next message): ${error}`);
+    const failureNotice = t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId));
+    let preparationSettled = false;
+    if (worktreeStageVisible && preparationTurnId) {
+      try {
+        // Forced /tw and commit failures use the SAME visible preparation card.
+        // The session remains recoverable, so close the stale stage as ambiguous
+        // rather than leaving "preparing" forever or blocking a later final.
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        preparationSettled = await settleTurnReplyPreparationStage(
+          ds,
+          preparationTurnId,
+          anchor,
+          scrubForAudience(failureNotice, baseDir, ...attachedWorktreePaths(e)),
+          { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
+        );
+      } catch { preparationSettled = false; }
+    }
     if (force && ds.pendingRepo) {
       // 显式 worktree（`/tw` 或头部 `/repo wt`）失败 fail closed：会话停在 pendingRepo，而这条
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
@@ -1558,10 +1577,12 @@ export async function runAutoWorktreeCommit(deps: {
         // Same known-path list as the fail-closed branch: baseDir (which may
         // contain spaces and appear verbatim in a raw git error) plus any paths
         // structurally attached to the error.
-        await notifyForAudience(
-          t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)),
-          baseDir, ...attachedWorktreePaths(e),
-        );
+        if (!preparationSettled) {
+          await notifyForAudience(
+            failureNotice,
+            baseDir, ...attachedWorktreePaths(e),
+          );
+        }
         await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }

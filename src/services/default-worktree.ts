@@ -374,7 +374,8 @@ export async function maybeCreateDefaultWorktree(
     logger.info(`[auto-worktree:${larkAppId}] ${baseDir} → ${creation.path} (branch ${creation.branch} from ${creation.baseRef})`);
     await recordCreatedWorktree(larkAppId, creation);
     // riff：远程沙箱从 origin 克隆，本地新分支必须先推送才能被任务钉住。
-    // 推送失败不阻塞（会话仍可用，riff 侧回退默认分支并在卡片注入告警）。
+    // fail-open 时推送失败仅告警（riff 侧回退默认分支并在卡片注入告警）；
+    // fail-closed 时上浮给外层，以 stage=push 拒绝启动。
     const botCfg = getBot(larkAppId).config;
     if (resolvePairedSpawnBackendType(
       botCfg.cliId,
@@ -386,6 +387,10 @@ export async function maybeCreateDefaultWorktree(
         await pushWorktreeBranch(creation.path, creation.branch);
       } catch (pe) {
         const perr = pe instanceof Error ? pe.message : String(pe);
+        if (failClosed) {
+          if (pe instanceof GitWorktreeCommandError) throw pe;
+          throw new GitWorktreeCommandError(perr, ['push'], perr);
+        }
         logger.warn(`[auto-worktree:${larkAppId}] riff branch push failed (${creation.branch}): ${perr}`);
         await notify(t('card.repo.riff_worktree_push_failed', {
           branch: creation.branch, error: scrubError(perr, creation.path, ...attachedWorktreePaths(pe)),
