@@ -41,6 +41,7 @@ import {
   getRuntimeTask,
   getScheduleAuthorityRecord,
   getRuntimeTaskRootAwaitingSession,
+  releaseUnsentDeferredTarget,
   scheduledWorkingDirSwapReason,
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -6295,6 +6296,26 @@ function disarmRefusedSilentScheduledTurn(ds: DaemonSession, turnId: string): vo
   sessionStore.updateSession(ds.session);
 }
 
+// beginReplyTargetTurn and rememberLastCliInput replace these fields before
+// persisting. A failed write must also unwind the live worker's replay cursor.
+function snapshotScheduledInput(ds: DaemonSession): () => void {
+  const shared = ['lastUserPrompt', 'lastCliInput', 'lastCliInputIsFollowUp', 'lastHookEnvelope',
+    'lastCliInputTurnId', 'lastCodexAppInput', 'replyThreadAliases', 'currentReplyTarget'] as const;
+  function capture<T extends object>(target: T, keys: (keyof T)[]) {
+    const prior = keys.map(key => [key, target[key]] as const);
+    return () => {
+      for (const [key, value] of prior) {
+        if (value === undefined) delete target[key];
+        else target[key] = value;
+      }
+    };
+  }
+  const restoreLive = capture(ds, [...shared, 'suppressRecoveryCard']);
+  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough',
+    'lastMessageAt', 'silentScheduleNextStep', 'lastAttachments', 'lastLocalImages']);
+  return () => { restoreLive(); restoreRow(); };
+}
+
 async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
@@ -7047,18 +7068,26 @@ export async function executeScheduledTask(
         // still-current reply across consecutive silent fires, never a stale one.
         const replyTurnId = silent ? currentNextStepTurnId(existing) : undefined;
         const activityAt = Date.now();
-        if (replyTurnId) {
-          // A missed final receipt can leave a marker between two quiet fires.
-          const prior = existing.session.silentScheduleNextStep;
-          const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
-          const replyStartedAt = nextStepReplyStartedAt(existing, replyTurnId);
-          existing.session.silentScheduleNextStep = { replyTurnId, replyStartedAt, scheduledTurnId, at: activityAt, since };
-        } else delete existing.session.silentScheduleNextStep;
-        // Persist the activity stamp and route together with the replay input.
-        // A restart must not pair the previous input with the next fire's owner.
-        existing.session.lastMessageAt = new Date(activityAt).toISOString();
-        freezeScheduledReplyTarget(existing);
-        rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        const restoreInput = snapshotScheduledInput(existing);
+        try {
+          if (replyTurnId) {
+            // A missed final receipt can leave a marker between two quiet fires.
+            const prior = existing.session.silentScheduleNextStep;
+            const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
+            const replyStartedAt = nextStepReplyStartedAt(existing, replyTurnId);
+            existing.session.silentScheduleNextStep = { replyTurnId, replyStartedAt, scheduledTurnId, at: activityAt, since };
+          } else delete existing.session.silentScheduleNextStep;
+          existing.session.lastMessageAt = new Date(activityAt).toISOString();
+          freezeScheduledReplyTarget(existing);
+          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        } catch (error) {
+          restoreInput();
+          // Never extend this catch across send/fork: a worker may then own the input.
+          if (!runtime?.runId || !runtime.onBeforeDispatch
+            || !releaseUnsentDeferredTarget(task.id, runtime.runId, task.chatId, scheduledTurnId, larkAppId)) throw error;
+          logger.warn(`[scheduler] Deferred unsent continuation ${task.id} after replay write failed: ${error}`);
+          return 'deferred';
+        }
         markSessionActivity(existing, activityAt);
         if (silent) armSilentScheduledTurn(existing, scheduledTurnId);
         if (existing.worker && !existing.worker.killed) {

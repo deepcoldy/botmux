@@ -1257,9 +1257,13 @@ function nextStepRevocationPath(sessionId: string): string {
   return join(dirname(getDbPath()), `next-step-${createHash('sha256').update(sessionId).digest('hex')}.revoked`);
 }
 
-function saveNextStepRevocations(session: Session): void {
-  if (!session.nextStepRevocations) return;
+export function saveNextStepRevocations(session: Session): void {
+  if (!session.nextStepRevocations || session.status !== 'active' || !sqliteBootstrapAllowed || !currentAppId
+    || (session.larkAppId && session.larkAppId !== currentAppId)) return;
   try {
+    // A second failed write may carry a snapshot older than the first failure.
+    // During load failure there is no in-memory store to merge it with.
+    recoverNextStepRevocation(session);
     atomicWriteFileSync(nextStepRevocationPath(session.sessionId), JSON.stringify(session.nextStepRevocations),
       { durable: true, followTargetSymlink: false, mode: 0o600 });
   } catch (error) {
@@ -2352,7 +2356,7 @@ function persistRow(session: Session, options: {
   initialEntryAgentHit?: SessionEntryAgentHit;
   promptInjectionWrite?: true;
   legacyCodexInstanceBindingRepair?: true;
-} = {}): void {
+} = {}): string {
   const { modelPinWrite, sharedThreadOpeningWrite, sessionTagWrite, promptInjectionWrite, executionCapacityWrite, legacyCodexInstanceBindingRepair } = options;
   if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
   if (!ownStore) {
@@ -2501,8 +2505,8 @@ function persistRow(session: Session, options: {
     }
   }
   const store = ownStore;
+  const json = JSON.stringify(session);
   const writeRow = (): void => {
-    const json = JSON.stringify(session);
     if (existing?.row === json) return;
     // Compare-and-set across the read/merge/write boundary. An offline writer
     // must not install a binding between our SELECT and an unconditional UPSERT.
@@ -2520,9 +2524,8 @@ function persistRow(session: Session, options: {
     );
     // Test hook: after the fenced row write, but still inside any outer transaction.
     testOnlyAfterChatCreationFence?.(session.sessionId);
-    return;
-  }
-  writeRow();
+  } else writeRow();
+  return json;
 }
 
 interface SessionCreationIntent {
@@ -3646,8 +3649,13 @@ export function clearSessionPidsIfUnchanged(
 }
 
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
-  loadForWrite();
-  try { persistRow(session, options); }
+  try { loadForWrite(); }
+  catch (error) {
+    saveNextStepRevocations(session);
+    throw error;
+  }
+  let committed: string;
+  try { committed = persistRow(session, options); }
   catch (error) {
     const cached = sessions.get(session.sessionId);
     reapplySilentNextStepRevocation(session, cached?.nextStepRevocations);
@@ -3663,18 +3671,14 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
     }
     throw error;
   }
-  const durable = ownStore?.selectRow.get(session.sessionId) as { row: string } | undefined;
-  if (durable) {
-    const row = JSON.parse(durable.row) as Session;
-    Object.assign(session, row);
-    // Object.assign does not remove a key the durable row lacks; drop an
-    // in-memory pin explicitly instead of leaving a lingering own `undefined`.
-    if (row.modelPin === undefined) delete session.modelPin;
-    else session.modelPin = row.modelPin;
-    if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
-    if (row.sessionTag === undefined) delete session.sessionTag;
-    else session.sessionTag = row.sessionTag;
-  }
+  // Use the exact CAS payload. A failed SELECT after commit would report a
+  // successful replay write as failed, releasing an already updated target.
+  const row = JSON.parse(committed) as Session;
+  Object.assign(session, row);
+  // Object.assign does not remove a key the durable row lacks.
+  if (row.modelPin === undefined) delete session.modelPin;
+  if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
+  if (row.sessionTag === undefined) delete session.sessionTag;
   sessions.set(session.sessionId, session);
 }
 

@@ -101,13 +101,22 @@ function invalidateScheduledNextStep(ds: DaemonSession, turnId?: string): boolea
   return true;
 }
 
+// Checking for a still-active row can itself fail before updateSession runs.
+function getSessionForTurnWrite(ds: DaemonSession) {
+  try { return sessionStore.getSession(ds.session.sessionId); }
+  catch (error) {
+    sessionStore.saveNextStepRevocations(ds.session);
+    throw error;
+  }
+}
+
 /** A final receipt or human takeover can precede terminal settlement indefinitely. */
 export function revokeScheduledNextStep(ds: DaemonSession, turnId?: string, directReplyId?: string): void {
   const revoked = directReplyId ? retireSilentNextStep(ds.session, directReplyId) : invalidateScheduledNextStep(ds, turnId);
   if (!revoked) return;
   const { sessionId, status } = ds.session;
   try {
-    if (status === 'active' && sessionStore.getSession(sessionId)?.status === 'active') {
+    if (status === 'active' && getSessionForTurnWrite(ds)?.status === 'active') {
       sessionStore.updateSession(ds.session);
     }
   } catch (error) {
@@ -160,7 +169,7 @@ function withTurnDeliveryBlock(
 function saveTurnDeliveryBlocks(ds: DaemonSession, previous: TurnDeliveryBlocks | undefined): boolean {
   const sessionId = ds.session.sessionId;
   try {
-    if (sessionStore.getSession(sessionId)?.status !== 'active') throw new Error('session is not active');
+    if (getSessionForTurnWrite(ds)?.status !== 'active') throw new Error('session is not active');
     sessionStore.updateSession(ds.session);
     dashboardEventBus.publish({
       type: 'session.update',
@@ -228,7 +237,7 @@ export function noteTurnBlocked(
   // Resolving a new blocker must not re-enable the pre-block suggestion,
   // even if the blocker belongs to the original reply itself.
   const held = ds.session.silentScheduleNextStep;
-  if (held && (turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(ds.session);
+  if (held && (turnId === held.replyTurnId || turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(ds.session);
   ds.session.turnDeliveryBlocks = next;
   let saved: boolean;
   if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
@@ -602,7 +611,7 @@ export function recoverTurnDeliveryBlocksFromMarkers(
       if (!differentAttempt && old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) continue;
       if (session.lastTurn?.turnId === turnId && session.lastTurn.dispatchAttempt !== undefined
         && marker.dispatchAttempt !== undefined && session.lastTurn.dispatchAttempt > marker.dispatchAttempt) continue;
-      if (held && (turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(session);
+      if (held && (turnId === held.replyTurnId || turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(session);
       const reason = marker.previewText?.replace(/\s+/g, ' ').trim().slice(0, 500);
       blocks = withTurnDeliveryBlock(blocks, turnId, {
         at, messageId,
@@ -670,7 +679,7 @@ function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
   const sessionId = ds.session.sessionId;
   // 等待期间会话可能已经关闭：用整行写回会把已关闭的行改回 active。
   let stored;
-  try { stored = sessionStore.getSession(sessionId); } catch { return false; }
+  try { stored = getSessionForTurnWrite(ds); } catch { return false; }
   if (ds.session.status !== 'active' || !stored || stored.status !== 'active') return false;
   const previous = ds.session.lastTurn;
   if (lastTurn.outcome !== 'no_output' || lastTurn.errorCode) invalidateScheduledNextStep(ds, lastTurn.turnId);

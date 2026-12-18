@@ -1545,33 +1545,73 @@ describe('editable next step after a silent schedule', () => {
     expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_turn', 'om_turn']);
   });
 
-  it.each(['result', 'human'])('does not revive a blocked reply after %s resolution', resolution => {
-    const at = Date.now() + 10;
+  it.each(['result', 'human', 'late result', 'late human'])('does not revive a blocked reply after %s resolution', resolution => {
+    const at = Date.now() + (resolution.startsWith('late') ? -10 : 10);
+    vi.setSystemTime(Date.now() + 20);
     expect(noteTurnBlockedAndSettle(ds, 'om_turn', 'om_block', at)).toBe(true);
     expect(currentNextStepTurnId(ds)).toBeUndefined();
-    if (resolution === 'human') {
-      expect(noteHumanTurnBlockResolved(ds, 'om_followup', at + 1, 'om_turn')).toBe(true);
+    if (resolution.endsWith('human')) {
+      expect(noteHumanTurnBlockResolved(ds, 'om_followup', Date.now(), 'om_turn')).toBe(true);
     } else {
       noteExplicitTaskReceipt(ds, { turnId: 'om_turn', taskDelivery: 'result',
-        responseKind: 'auxiliary', messageId: 'om_result', sentAtMs: at + 1 });
+        responseKind: 'auxiliary', messageId: 'om_result', sentAtMs: Date.now() });
     }
     expect(isTurnBlocked(ds, 'om_turn')).toBe(false);
     expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
   });
 
-  it('does not revive the held reply when recovering its blocker and result from markers', () => {
+  it.each([-10, 0])('does not revive the held reply when recovering its blocker at offset %i and result from markers', offset => {
     const dir = join(config.session.dataDir, 'turn-sends');
     mkdirSync(dir, { recursive: true });
     const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
     const marker = { turnId: 'om_turn', deliveryKind: 'current_session_send', responseKind: 'auxiliary' };
     writeFileSync(join(dir, `${session.sessionId}.jsonl`), [
-      JSON.stringify({ ...marker, messageId: 'om_block', taskDelivery: 'blocked', sentAtMs: Date.now() }),
+      JSON.stringify({ ...marker, messageId: 'om_block', taskDelivery: 'blocked', sentAtMs: Date.now() + offset }),
       JSON.stringify({ ...marker, messageId: 'om_result', taskDelivery: 'result', sentAtMs: Date.now() + 1 }),
     ].join('\n'));
     expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(true);
     expect(session.turnDeliveryBlocks?.om_turn?.resolvedBy).toBe('om_result');
     sessionStore.updateSession(session);
     expect(restoredOwner()).toBeUndefined();
+    sessionStore.init(APP);
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it.each(['get', 'write'] as const)('recovers a takeover when SQLite fails to load on %s', async stage => {
+    sessionStore.init(APP);
+    sessionStore.__testOnly_setSqliteUnavailable(true);
+    try {
+      if (stage === 'get') {
+        await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'offline' });
+      } else {
+        retireSilentNextStep(ds.session);
+        expect(() => sessionStore.updateSession(ds.session)).toThrow();
+      }
+      expect(currentNextStepTurnId(ds)).toBeUndefined();
+    } finally {
+      sessionStore.__testOnly_setSqliteUnavailable(false);
+      sessionStore.init(APP);
+    }
+    expect(restoredOwner(sessionStore.getOwnedSession(ds.session.sessionId)!)).toBeUndefined();
+  });
+
+  it('keeps the takeover when a stale snapshot also fails to load before restart', async () => {
+    const stale = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    retireSilentNextStep(stale, 'om_older');
+    sessionStore.init(APP);
+    sessionStore.__testOnly_setSqliteUnavailable(true);
+    try {
+      await worker.listeners('message')[0]({ type: 'direct_submit_started', directSubmitId: 'offline' });
+      expect(() => sessionStore.updateSession(stale)).toThrow();
+    } finally {
+      sessionStore.__testOnly_setSqliteUnavailable(false);
+      sessionStore.init(APP);
+    }
+    const recovered = sessionStore.getOwnedSession(ds.session.sessionId)!;
+    expect(restoredOwner(recovered)).toBeUndefined();
+    expect(recovered.nextStepRevocations?.replyIds).toContain('om_older');
   });
 
   it('keeps a revocation through another failed session write before storage recovers', () => {

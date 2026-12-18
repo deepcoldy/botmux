@@ -30,6 +30,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { updateSession } from '../src/services/session-store.js';
 import { setScheduleAuthorityStore, updateTask } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
@@ -2698,6 +2699,74 @@ describe('retained TRAE scheduling uses the actual session launch', () => {
     } finally {
       Object.assign(BOT.config, prior);
       rmSync(isolated, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])('retries the exact unsent TRAE turn after replay persistence fails (live=%s)', async live => {
+    vi.useFakeTimers();
+    const root = mkdtempSync(join(tmpdir(), 'botmux-unsent-'));
+    const previous = config.session.dataDir;
+    let authority = ScheduleAuthorityStore.open(root);
+    try {
+      config.session.dataDir = root;
+      authority.initializeApp(APP, []);
+      realScheduler.setScheduleAuthorityStore(authority);
+      realScheduler.setOwnerFilter(APP, true);
+      const task = realScheduler.addTask({
+        id: 'task0001', name: 'check', schedule: 'every 30m', prompt: 'poll', workingDir: root,
+        chatId: CHAT, larkAppId: APP, owner: { kind: 'ownerless' }, rootMessageId: ROOT,
+        scope: 'thread', executionPosition: 'topic', silent: true,
+      });
+      const runId = 'run-unsent';
+      const turnId = 'schedule:task0001:unsent';
+      authority.updateTask(APP, task.id, row => ({ ...row, lastRunId: runId, lastStatus: 'running' }));
+      const existing = retainedSession('/bin/true', live);
+      existing.session.larkAppId = APP;
+      rememberLastCliInput(existing, 'original', 'original', 'om_done');
+      existing.currentTurnId = existing.lastTurnTerminalTurnId = 'om_done';
+      existing.lastTurnTerminalStatus = 'completed';
+      const active = new Map([[sessionKey(ROOT, APP), existing]]);
+      const admit = () => realScheduler.markDeferredTargetDispatching(task.id, runId, CHAT, turnId, APP);
+      const first = executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, undefined, {
+        runId, turnId, onBeforeDispatch: () => {
+          expect(admit()).toBe(true);
+          vi.mocked(updateSession).mockImplementationOnce(row => {
+            expect(row.lastCliInputTurnId).toBe(turnId);
+            throw new Error('replay write failed');
+          });
+        },
+      });
+      await expect(first).resolves.toBe('deferred');
+      expect(sendWorkerInputMock).not.toHaveBeenCalled();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      expect([existing.lastCliInputTurnId, existing.session.lastCliInputTurnId]).toEqual(['om_done', 'om_done']);
+      expect(existing.session.turnReplyContexts?.[turnId]).toBeUndefined();
+      expect(existing.session.silentScheduleNextStep).toBeUndefined();
+      authority.close();
+      authority = ScheduleAuthorityStore.open(root);
+      realScheduler.setScheduleAuthorityStore(authority);
+      realScheduler.startScheduler();
+      const parked = realScheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+      expect(parked.targets[CHAT]).toBe('waiting');
+      expect(parked.targetTurnIds?.[CHAT]).toBe(turnId);
+      vi.setSystemTime(Date.parse(parked.retryAt!));
+      const retry = realScheduler.claimDeferredRunForDispatch(task.id, runId, APP);
+      if (!retry.ok) throw new Error(retry.error);
+      expect(await executeScheduledTask(retry.task, active, refreshCliVersion, undefined, {
+        runId, turnId, onBeforeDispatch: admit,
+      })).toBe('dispatched');
+      expect(sendWorkerInputMock).toHaveBeenCalledTimes(live ? 1 : 0);
+      expect(forkWorkerMock).toHaveBeenCalledTimes(live ? 0 : 1);
+      expect(existing.lastCliInputTurnId).toBe(turnId);
+      expect(realScheduler.markDeferredTargetAccepted(task.id, runId, CHAT, turnId, APP)).toBe(true);
+      expect(admit()).toBe(false);
+    } finally {
+      realScheduler.stopScheduler();
+      realScheduler.setScheduleAuthorityStore(null);
+      authority.close();
+      config.session.dataDir = previous;
+      vi.useRealTimers();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
