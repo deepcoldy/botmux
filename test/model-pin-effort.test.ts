@@ -12,7 +12,7 @@ import { getDaemonReplyCardUsageSnapshot, getDaemonStreamingCardUsageSnapshot, u
   initWorkerPool, setActiveSessionsRegistry, requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, __testOnly_setupWorkerHandlers, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { activeSessionKey } from '../src/core/types.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
-import { ModelPinBusyError } from '../src/core/model-pin.js';
+import { ModelPinBusyError, modelPinText } from '../src/core/model-pin.js';
 import { resolveSessionModelPinView } from '../src/core/session-model.js';
 import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
 const app = 'pin-effort-app';
@@ -994,7 +994,9 @@ it('downgrades the Codex App resume marker to model-only when a historical pinne
   expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBe('model');
   const pinView = resolveSessionModelPinView(ds, bot);
   expect(pinView?.effortDowngradeNote).toBeTruthy();
-  expect(pinView?.effortDowngradeNote).toContain('降级');
+  // The card renders the generated note verbatim; assert inclusion of the
+  // dynamic note rather than pinning its Chinese wording.
+  expect(modelPinText(pinView)).toContain(pinView!.effortDowngradeNote);
   // A keepable explicit effort still advertises model-effort.
   ds.session.modelPin = {
     model: 'gpt-5.6-luna', effort: 'high', source: 'command', setBy: 'owner', setAt: '2026-11-01T00:00:00Z',

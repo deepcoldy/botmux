@@ -140,6 +140,21 @@ export function codexAppResumeRestoresReasoningEffort(input: {
   return input.cliId === 'codex-app' && input.resume && !!input.cliSessionId;
 }
 
+/** Whether a Codex App resume overrides the thread's effort through the
+ * resume-pin settings/update path (the explicit model-effort marker). Such a
+ * resume does not purely restore the persisted triple, so it must run the same
+ * live-catalogue launch gate as a fresh launch; a model-only pin or no pin
+ * leaves the native effort untouched and keeps the historical skip. */
+export function codexAppResumeAppliesPinnedEffort(input: {
+  cliId: string | undefined;
+  resume: boolean;
+  cliSessionId: string | undefined;
+  codexAppResumePin?: 'model' | 'model-effort' | null;
+}): boolean {
+  return input.cliId === 'codex-app' && input.resume && !!input.cliSessionId
+    && input.codexAppResumePin === 'model-effort';
+}
+
 /** Backend variants are a TraeX launch capability, either local or delegated
  * through the provider-neutral Remote Runner start/resume contract. */
 export function isBackendVariantCliId(cliId: string | undefined): boolean {

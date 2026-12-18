@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CODEX_REASONING_EFFORTS,
   cliModelMayKeepReasoningEffort,
+  codexAppResumeAppliesPinnedEffort,
   codexAppResumeRestoresReasoningEffort,
   codexReasoningEffortDroppedNotice,
   codexReasoningEffortsForModel,
@@ -216,6 +217,31 @@ describe('launch-time gate', () => {
     expect(codexAppResumeRestoresReasoningEffort({
       cliId: 'codex', resume: true, cliSessionId: 'thread-1',
     })).toBe(false);
+  });
+
+  it('runs the live gate only for a codex-app resume that pins an effort', () => {
+    // The worker skip condition keys off this predicate: a model-effort resume
+    // override sends the level via settings/update and must be catalogue-gated.
+    const base = { cliId: 'codex-app', resume: true, cliSessionId: 'thread-1' } as const;
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: 'model-effort' })).toBe(true);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: 'model' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: undefined })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, codexAppResumePin: null })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, resume: false, codexAppResumePin: 'model-effort' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ ...base, cliSessionId: undefined, codexAppResumePin: 'model-effort' })).toBe(false);
+    expect(codexAppResumeAppliesPinnedEffort({ cliId: 'codex', resume: true, cliSessionId: 't', codexAppResumePin: 'model-effort' })).toBe(false);
+  });
+
+  it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
+    // R2 P2: the resume-pin path must run this gate. The keep-rule's non-direct
+    // verdict can still vouch for ultra on gpt-5.5, but the full capability
+    // table (and the live catalogue) only advertises the common four, so the
+    // launch resolver drops ultra rather than persisting it.
+    const decision = await resolveCodexLaunchReasoningEffort({
+      cliId: 'codex-app', model: 'gpt-5.5', effort: 'ultra', loadCatalog: undefined,
+    });
+    expect(decision.effort).toBeUndefined();
+    expect(decision.dropped).toMatchObject({ effort: 'ultra', supported: ['low', 'medium', 'high', 'xhigh'] });
   });
 
   it('passes the common four through without asking the catalogue', async () => {

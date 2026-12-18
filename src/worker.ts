@@ -443,7 +443,7 @@ import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.j
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
-import { cliModelSupportsReasoningEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { cliModelSupportsReasoningEffort, codexAppResumeAppliesPinnedEffort, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
@@ -51146,14 +51146,24 @@ async function spawnCliBody(
   // binary and env the service-tier check below also uses). A remote viewer
   // carries no level, and a reattach or adopted pane launches nothing. A
   // codex-app resume with a native thread id restores that thread's persisted
-  // effort and does not consume this argv level: skip the probe here. Its
-  // runner applies the same gate only if a missing thread forces a REAL fresh
-  // thread/start fallback.
+  // effort and does not consume this argv level: skip the probe there. The
+  // exception is an explicit model-effort resume pin, which the new
+  // thread/settings/update path DOES override the persisted level with — it
+  // must pass the same live gate so a level the catalogue rejects (e.g.
+  // gpt-5.5 + ultra) is dropped and notified instead of silently persisted.
   const codexAppResume = codexAppResumeRestoresReasoningEffort({
     cliId: cfg.cliId, resume: effectiveResume, cliSessionId: effectiveCliSessionId,
   });
+  // A model-effort resume pin overrides the persisted level via
+  // thread/settings/update, so it must pass the catalogue gate even though the
+  // thread is resumed. Model-only/no-pin resumes keep the native effort.
+  const codexAppResumePinsEffort = codexAppResumeAppliesPinnedEffort({
+    cliId: cfg.cliId, resume: effectiveResume, cliSessionId: effectiveCliSessionId,
+    codexAppResumePin: cfg.codexAppResumePin,
+  });
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
-      && !cfg.adoptMode && !willReattachPersistent && !codexAppResume
+      && !cfg.adoptMode && !willReattachPersistent
+      && !(codexAppResume && !codexAppResumePinsEffort)
     ? await codexLaunchReasoningEffort(
       cfg,
       cfg.cliId === 'codex' ? cliAdapter.resolvedBin : resolveCommandEntry(effectiveCliPathOverride ?? 'codex'),
@@ -51168,6 +51178,15 @@ async function spawnCliBody(
       }),
     )
     : cfg.reasoningEffort;
+  // If the live gate dropped the pinned effort, do not advertise
+  // model-effort to the runner: it would have no level to send. The model
+  // pin still applies (marker downgrades to model-only); the drop notice is
+  // emitted by codexLaunchReasoningEffort.
+  const codexAppResumePinForArgs = cfg.adoptMode || remoteWsUrl
+    ? undefined
+    : cfg.codexAppResumePin === 'model-effort' && !launchReasoningEffort
+      ? 'model' as const
+      : cfg.codexAppResumePin;
 
   // The oncall sandbox re-opens this directory for writes. The transcript
   // bridge must follow the same directory that the adapter receives.
@@ -51479,7 +51498,7 @@ async function spawnCliBody(
     turnTimeoutMs: cfg.turnTimeoutMs,
     // dsh runner only; other adapters ignore the field.
     dshProfile: cfg.dshProfile,
-    codexAppResumePin: cfg.adoptMode || remoteWsUrl ? undefined : cfg.codexAppResumePin,
+    codexAppResumePin: codexAppResumePinForArgs,
     reasoningEffort: launchReasoningEffort,
     qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,

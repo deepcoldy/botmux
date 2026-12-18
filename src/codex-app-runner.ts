@@ -2323,6 +2323,11 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
           if (isActiveWriterConflict(error)) {
             throw new CodexAppActiveWriterError(resumedThreadId, error);
           }
+          // Keep the startup-timeout type: main maps it to exit 2. Wrapping it
+          // in a plain Error makes the exit depend on the watchdog/timer order,
+          // which under Bun occasionally loses the race and exits 1. A timeout
+          // is not a missing thread, so it still never triggers fresh fallback.
+          if (error instanceof AppServerRequestTimeoutError) throw error;
           // A settings failure must never be treated as a missing thread.
           throw new Error('Could not apply Codex App session model pin', { cause: error });
         }

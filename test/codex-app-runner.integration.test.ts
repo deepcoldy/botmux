@@ -4233,6 +4233,45 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('exits 2 when the resume-pin settings update times out, deterministically under Bun', async () => {
+    // P2 regression: the settings timeout used to be wrapped as a plain Error,
+    // so the exit code depended on the watchdog/timer order and Bun sometimes
+    // exited 1. The typed timeout must survive to the main handler (exit 2).
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-settings-timeout-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(
+      fakeCodex,
+      dir,
+      logPath,
+      '0.153.4',
+      'hang-settings',
+      control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model-effort', '--reasoning-effort', 'medium'],
+        env: { BOTMUX_TEST_CODEX_APP_STARTUP_TIMEOUT_MS: '1200' },
+      },
+    );
+    try {
+      const exitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
+      const requests = readRequests(logPath);
+      expect(exitCode).toBe(2);
+      expect(requests.filter(request => request.method === 'thread/resume')).toHaveLength(1);
+      expect(requests.filter(request => request.method === 'thread/settings/update')).toHaveLength(1);
+      expect(requests.filter(request => ['thread/start', 'turn/start'].includes(request.method))).toEqual([]);
+      expect(control.finals).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves the full legacy prompt on codex < 0.135 even if the server ignores new fields', async () => {
     const result = await exerciseRunner({ version: '0.134.9' });
     const turns = result.requests.filter(request => request.method === 'turn/start');

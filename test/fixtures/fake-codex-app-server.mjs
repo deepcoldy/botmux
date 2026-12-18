@@ -790,8 +790,9 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/settings/update') {
+    if (behavior === 'hang-settings') return; // never responds: exercises the startup timeout path
     if (behavior === 'settings-active-writer') reject(request.id, -32600, `thread ${request.params.threadId} already has an active writer`);
-    if (behavior === 'effort-unsupported') reject(request.id, -32601, 'Method not found');
+    else if (behavior === 'effort-unsupported') reject(request.id, -32601, 'Method not found');
     else if (behavior === 'effort-thread-rejected') reject(request.id, -32600, 'turn settings updates require the step_model_switching feature');
     else respond(request.id, {});
     return;
