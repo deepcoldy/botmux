@@ -94,6 +94,8 @@ describe('protectedResultTools setup validation', () => {
     declarationWithDiagnostics({ names: { type: 'string[]', pattern: '[a-z]+', maxItems: 3,
       boundToRequestArgument: 'text', when: { field: 'missing', values: ['x'] } } }),
       declarationWithDiagnostics({ code: { type: 'string', pattern: '(a+)+' } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a+){2}' } }),
+      declarationWithDiagnostics({ code: { type: 'string', pattern: '(a|a){16}' } }),
       declarationWithDiagnostics({ names: { type: 'string[]', pattern: '(a|a)*', maxItems: 3,
         boundToRequestArgument: 'text' } }),
   ])('rejects malformed isolation configuration before daemon startup: %j', change => {

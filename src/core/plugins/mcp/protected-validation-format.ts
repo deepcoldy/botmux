@@ -100,12 +100,11 @@ const QUANTIFIER_SOURCE = /[*+?]|\{\d+(?:,\d*)?\}/y;
  * by an untrusted plugin. JavaScript regex execution is synchronous and has no
  * timeout, and capping the matched string length does not bound exponential
  * repetition (the `(a+)+` family stalls on a few dozen chars). This is a
- * conservative linear-safe subset gate: a quantified group whose subtree
- * contains another repetition quantifier is refused, as is an unbounded
- * quantified group containing an alternation (`(a|a)*`). Bounded disjoint
- * alternation such as `(foo|bar){2}` stays allowed. Built-in/declared patterns
- * use only fixed char-class quantifiers and pass; richer patterns must stay
- * linear-time or use a linear engine (RE2).
+ * conservative linear-safe subset gate: a group repeated more than once may not
+ * contain another repetition quantifier or an alternation. Bounded ambiguity is
+ * still exponential (`(a|a){16}`, `(a+){2}`), so finite outer bounds alone are
+ * not a safety proof. Optional groups (`?`, `{0,1}`, `{1}`) keep existing
+ * identifier patterns working; richer patterns must use a linear engine (RE2).
  */
 function assertLinearSafePattern(source: string): void {
   const n = source.length;
@@ -155,15 +154,8 @@ function assertLinearSafePattern(source: string): void {
       const frame = stack.pop();
       const quant = readQuantifier(i + 1);
       const quantified = quant !== null;
-      const outerUnbounded = quant === '*' || quant === '+' || /^\{\d+,\}$/.test(quant ?? '');
-      if (frame && quantified) {
-        // Exponential nesting needs an unbounded outer repetition multiplying a
-        // variable-length inner match (`(a+)+`). A bounded outer (`?`, `{2}`,
-        // finite `{n,m}`) keeps work polynomial on the length-capped value, so
-        // allow safe identifiers such as `name(?:\.[A-Za-z0-9_]{0,127})?`.
-        if (outerUnbounded && frame.hasQuantifier) invalid();
-        if (outerUnbounded && frame.hasAlternation) invalid();
-      }
+      const repeats = quantified && !['?', '{0,1}', '{1}', '{1,1}'].includes(quant!);
+      if (frame && repeats && (frame.hasQuantifier || frame.hasAlternation)) invalid();
       if (frame) {
         const parent = stack[stack.length - 1];
         if (parent) {
