@@ -10,7 +10,13 @@ import { isBotAdmin } from './grant-owner.js';
 import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot } from './event-dispatcher.js';
 import { stripLeadingMentions } from './message-parser.js';
 import { buildGrantCard } from './card-builder.js';
-import { markPendingDelivered, openPendingMulti } from './grant-pending.js';
+import {
+  beginGrantRequestPreparation,
+  finishGrantRequestPreparation,
+  markPendingDelivered,
+  openPendingMultiIfCurrent,
+  type GrantRequestPreparation,
+} from './grant-pending.js';
 import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup } from '../../services/grant-store.js';
 import { replyMessage, getUserProfile, findChatUserMember } from './client.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
@@ -42,55 +48,29 @@ function claimGrantCommand(larkAppId: string, messageId: string): boolean {
   return true;
 }
 
-type GrantExecution = { id: number; larkAppId: string; chatId: string; messageId: string; targetIds: string[] };
-type GrantTargetExecution = { latest: number; active: Set<number> };
+type GrantExecution = {
+  larkAppId: string;
+  messageId: string;
+  preparation: GrantRequestPreparation;
+};
 const grantCommandsInFlight = new Set<string>();
-const grantTargetExecutions = new Map<string, GrantTargetExecution>();
-let nextGrantExecutionId = 0;
 
-function grantTargetExecutionKey(larkAppId: string, chatId: string, openId: string): string {
-  return `${larkAppId}:${chatId}:${openId}`;
-}
-
-/** 同步占住消息并给每个目标发布最新代次；无 await，所以同消息/同目标不会交错注册。 */
+/** 同步占住消息，并在 grant-pending 的共享代次域登记所有目标；无 await。 */
 function beginGrantExecution(larkAppId: string, chatId: string, messageId: string, targetIds: string[]): GrantExecution | undefined {
   const messageKey = `${larkAppId}:${messageId}`;
   if (grantCommandsInFlight.has(messageKey)) return undefined;
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, targetIds);
   grantCommandsInFlight.add(messageKey);
-  const id = ++nextGrantExecutionId;
-  for (const openId of targetIds) {
-    const key = grantTargetExecutionKey(larkAppId, chatId, openId);
-    const entry = grantTargetExecutions.get(key) ?? { latest: 0, active: new Set<number>() };
-    entry.latest = id;
-    entry.active.add(id);
-    grantTargetExecutions.set(key, entry);
-  }
-  return { id, larkAppId, chatId, messageId, targetIds };
+  return { larkAppId, messageId, preparation };
 }
 
-function isLatestGrantExecution(execution: GrantExecution): boolean {
-  return execution.targetIds.every(openId => {
-    const entry = grantTargetExecutions.get(grantTargetExecutionKey(execution.larkAppId, execution.chatId, openId));
-    return entry?.latest === execution.id && entry.active.has(execution.id);
-  });
-}
-
-/** 清理活跃代次；有更早命令仍在解析时保留 latest 墓碑，直到最后一个旧命令退出。 */
 function finishGrantExecution(execution: GrantExecution): void {
   grantCommandsInFlight.delete(`${execution.larkAppId}:${execution.messageId}`);
-  for (const openId of execution.targetIds) {
-    const key = grantTargetExecutionKey(execution.larkAppId, execution.chatId, openId);
-    const entry = grantTargetExecutions.get(key);
-    if (!entry) continue;
-    entry.active.delete(execution.id);
-    if (entry.active.size === 0) grantTargetExecutions.delete(key);
-  }
+  finishGrantRequestPreparation(execution.preparation);
 }
 
 export function _resetGrantExecutionForTest(): void {
   grantCommandsInFlight.clear();
-  grantTargetExecutions.clear();
-  nextGrantExecutionId = 0;
 }
 
 /** 取所有非本 bot 的【授权目标】（可以是真人，也可以是另一个 bot——
@@ -103,13 +83,14 @@ export function _resetGrantExecutionForTest(): void {
  *  （实测 bug）。位置过滤仅在能拿到位置信息（text 形态的 key / post 的节点序）时生效；
  *  纯 mentions 的合成消息（无 content.text）退回历史「全部非本 bot」行为。
  *  实现在 mention-targets.ts（与 /invite 共享）。 */
-export function parseGrantTargets(message: any, botOpenId: string | undefined): Array<{ openId: string; name: string }> {
+export function parseGrantTargets(message: any, botOpenId: string | undefined): Array<{ openId: string; name: string; appId?: string }> {
   // /grant 只接受 open_id 主体（授权对象是人 / 群内 bot）。共享解析器现在也收
   // app_id-only 的 mention（/invite 拉群外 bot 用），但那种目标对授权无意义且过去
-  // 就被 mentionOpenId 直接 drop——过滤掉 openId 为空的项，保持 grant 行为 byte-parity。
+  // 就被 mentionOpenId 直接 drop——过滤掉 openId 为空的项，保持授权主体不变。
+  // 双 open_id+app_id 的 appId 是权威 bot 证据，只供卡片身份/observed 登记使用。
   return parseTargetsAfterCommand(message, botOpenId, GRANT_CMD_PATTERN)
     .filter(t => t.openId)
-    .map(t => ({ openId: t.openId, name: t.name }));
+    .map(t => ({ openId: t.openId, name: t.name, ...(t.appId ? { appId: t.appId } : {}) }));
 }
 
 /**
@@ -134,7 +115,7 @@ export function hasUnresolvedTargetMention(message: any, botOpenId: string | und
 }
 
 /** 取第一个非本 bot 的目标（单目标场景的便捷封装）。 */
-export function parseGrantTarget(message: any, botOpenId: string | undefined): { openId: string; name: string } | undefined {
+export function parseGrantTarget(message: any, botOpenId: string | undefined): { openId: string; name: string; appId?: string } | undefined {
   return parseGrantTargets(message, botOpenId)[0];
 }
 
@@ -170,7 +151,7 @@ export function isGrantTargetOnly(message: any, botOpenId: string | undefined, b
 async function resolveGrantTargetForCard(
   larkAppId: string,
   chatId: string,
-  target: { openId: string; name: string },
+  target: { openId: string; name: string; appId?: string },
 ): Promise<GrantTarget> {
   let observedName: string | undefined;
   let observed = false;
@@ -199,7 +180,7 @@ async function resolveGrantTargetForCard(
   try {
     knownPeer = isKnownPeerBot(config.session.dataDir, larkAppId, target.openId);
   } catch { /* best-effort identity/name resolution */ }
-  if (identity === 'unknown' && (observed || knownPeer)) {
+  if (identity === 'unknown' && (target.appId || observed || knownPeer)) {
     identity = 'bot';
   }
   return { openId: target.openId, ...(name ? { name } : {}), identity };
@@ -355,25 +336,18 @@ export async function tryHandleGrantCommand(
   const execution = beginGrantExecution(larkAppId, chatId, messageId, targetIds);
   if (!execution) return true;
   try {
-    // 只读解析期间不占 durable triggered；任一目标已有更新代次时整卡放弃，绝不静默缩减目标。
+    // 只读解析期间不占 durable triggered；共享代次覆盖 /grant、自助/ask 开卡及 approve/deny。
     const cardTargets = await Promise.all(targets.map(target => resolveGrantTargetForCard(larkAppId, chatId, target)));
-    if (!isLatestGrantExecution(execution)) {
-      // 记录「已被更新命令淘汰」，防止同一条旧消息在重启/重投后又变成最新申请。
-      claimGrantCommand(larkAppId, messageId);
-      return true;
-    }
-    // 从代次校验到 durable claim + openPending 均无 await，不允许旧命令在新拒绝后重新开卡。
+    // 代次检查、durable claim、openPending 在同一个无 await 区段；任一目标过期即整卡放弃。
+    // 被淘汰的旧消息保留 triggered 墓碑，防止重启/重投后又变成最新申请。
     if (!claimGrantCommand(larkAppId, messageId)) return true;
-
-    // /grant → 弹一张卡（owner 主动态），列出全部目标；owner 点一次范围按钮即对全部生效。额度（若有）对每个目标各自挂在 pending 上。
-    const nonce = openPendingMulti(
-      larkAppId,
-      chatId,
-      targetIds,
+    const nonce = openPendingMultiIfCurrent(
+      execution.preparation,
       quota,
       undefined,
       durationMs,
     );
+    if (!nonce) return true;
     const card = buildGrantCard(
       {
         ownerOpenId: senderOpenId ?? owner!,

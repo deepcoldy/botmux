@@ -63,6 +63,68 @@ type PersistedFile = { version: unknown; entries: Record<string, unknown> };
 
 /** larkAppId → (chat:target → Entry)。按 bot 分表，一个 bot 一个文件。 */
 const tables = new Map<string, Map<string, Entry>>();
+
+/**
+ * 同一 (bot, chat, target) 上所有授权申请准备共用的单调代次。
+ *
+ * `/grant` 需要先做远程身份解析，自助/ask 则会同步开 pending；两条路径都经过这里，
+ * 卡片 approve/deny/clear 也使旧准备失效。active 只用于让仍在 await 的旧调用看到自己的
+ * 失效墓碑；最后一个活跃调用退出后即删除，map 不随历史目标数增长。
+ */
+export interface GrantRequestPreparation {
+  larkAppId: string;
+  chatId: string;
+  targetIds: string[];
+  id: number;
+}
+type GrantGenerationEntry = { latest: number; active: Set<number> };
+const grantGenerations = new Map<string, GrantGenerationEntry>();
+let nextGrantGeneration = 0;
+const grantGenerationKey = (appId: string, chatId: string, target: string) => JSON.stringify([appId, chatId, target]);
+
+/** 同步发布一批目标的最新准备代次；同一 id 跨目标共享，支持整卡 all-or-nothing。 */
+export function beginGrantRequestPreparation(
+  larkAppId: string, chatId: string, targetIds: string[],
+): GrantRequestPreparation {
+  const id = ++nextGrantGeneration;
+  for (const target of targetIds) {
+    const k = grantGenerationKey(larkAppId, chatId, target);
+    const entry = grantGenerations.get(k) ?? { latest: 0, active: new Set<number>() };
+    entry.latest = id;
+    entry.active.add(id);
+    grantGenerations.set(k, entry);
+  }
+  return { larkAppId, chatId, targetIds: [...targetIds], id };
+}
+
+export function isGrantRequestPreparationCurrent(preparation: GrantRequestPreparation): boolean {
+  return preparation.targetIds.every(target => {
+    const entry = grantGenerations.get(grantGenerationKey(
+      preparation.larkAppId, preparation.chatId, target,
+    ));
+    return entry?.latest === preparation.id && entry.active.has(preparation.id);
+  });
+}
+
+export function finishGrantRequestPreparation(preparation: GrantRequestPreparation): void {
+  for (const target of preparation.targetIds) {
+    const k = grantGenerationKey(preparation.larkAppId, preparation.chatId, target);
+    const entry = grantGenerations.get(k);
+    if (!entry) continue;
+    entry.active.delete(preparation.id);
+    if (entry.active.size === 0) grantGenerations.delete(k);
+  }
+}
+
+/** approve/deny/clear/限制变更等权威写入使仍在解析的旧准备失效；无活跃准备时不留状态。 */
+function invalidateGrantRequestPreparations(larkAppId: string, chatId: string, targetIds: string[]): void {
+  const id = ++nextGrantGeneration;
+  for (const target of targetIds) {
+    const entry = grantGenerations.get(grantGenerationKey(larkAppId, chatId, target));
+    if (entry) entry.latest = id;
+  }
+}
+
 /** 核销既写不进也删不掉文件的 bot：盘上可能还留着已失效的 nonce（如新卡顶掉旧卡时没撤成功），
  *  在下一次 fsync 过的核销写 / 删文件成功之前，这个 bot 的任何核销都必须先落盘成功，哪怕处置的是
  *  未落盘的卡。普通的送达写不算：它没 fsync，掉电后旧文件（连同旧 nonce）可能回来。 */
@@ -284,6 +346,38 @@ export function openPendingMulti(
   messageData?: any,
   durationMs: number | undefined = DEFAULT_GRANT_DURATION_MS,
 ): string {
+  // 自助 / ask 等同步开卡也发布同一代次，使仍在身份解析的旧 /grant 立即失效。
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, targets);
+  try {
+    return writePendingMulti(larkAppId, chatId, targets, quota, messageData, durationMs);
+  } finally {
+    finishGrantRequestPreparation(preparation);
+  }
+}
+
+/** /grant 远程解析后的同步提交：任一目标已有更新发起/审批代次时整卡放弃。 */
+export function openPendingMultiIfCurrent(
+  preparation: GrantRequestPreparation,
+  quota: number | undefined = DEFAULT_GRANT_QUOTA,
+  messageData?: any,
+  durationMs: number | undefined = DEFAULT_GRANT_DURATION_MS,
+): string | undefined {
+  if (!isGrantRequestPreparationCurrent(preparation)) return undefined;
+  return writePendingMulti(
+    preparation.larkAppId, preparation.chatId, preparation.targetIds,
+    quota, messageData, durationMs,
+  );
+}
+
+/** 不写盘以外的同步状态写入；调用方负责选择/持有共享代次。 */
+function writePendingMulti(
+  larkAppId: string,
+  chatId: string,
+  targets: string[],
+  quota: number | undefined,
+  messageData: any,
+  durationMs: number | undefined,
+): string {
   const nonce = randomUUID();
   const ts = Date.now();
   const map = tableFor(larkAppId);
@@ -293,19 +387,41 @@ export function openPendingMulti(
   // 这里不回滚：能复活的只是同一批目标的旧授权卡 / 冷却，处置它仍需管理员，不会放大授权。
   // 顶掉的是还没处置的旧卡（如管理员没点卡、改发 /grant）时，旧卡的触发消息和暂存消息按到达顺序
   // 转挂到新卡上，批准新卡时照样重放，不随旧卡消失。
-  const newMessageId = messageData?.message?.message_id;
   let replacedPersisted = false;
   for (const target of targets) {
     const k = key(chatId, target);
     const prev = map.get(k);
     if (prev && isPersisted(prev)) replacedPersisted = true;
-    const carried = prev?.state === 'pending'
-      ? [prev.messageData, ...(prev.heldMessages ?? [])]
-        .filter(m => m && !(newMessageId && m.message?.message_id === newMessageId))
+    const previousMessages = prev?.state === 'pending'
+      ? [prev.messageData, ...(prev.heldMessages ?? [])].filter(Boolean)
       : [];
-    logHeldDrop(larkAppId, k, carried.slice(MAX_HELD_GRANT_MESSAGES), 'replaced by a new card, hold list full');
-    const heldMessages = carried.slice(0, MAX_HELD_GRANT_MESSAGES);
-    map.set(k, { state: 'pending', nonce, ts, quota, durationMs, messageData, ...(heldMessages.length ? { heldMessages } : {}) });
+    logHeldDrop(larkAppId, k, previousMessages.slice(MAX_HELD_GRANT_MESSAGES), 'replaced by a new card, hold list full');
+    const retained = previousMessages.slice(0, MAX_HELD_GRANT_MESSAGES);
+    if (messageData !== undefined) retained.push(messageData);
+    // 同一个 message_id 只保留第一次到达的位置；尤其是旧卡暂存消息又成为新卡 trigger 时，
+    // 不能把这条较旧消息挪到较新的消息后面。
+    const seen = new Set<string>();
+    const ordered = retained.filter(message => {
+      const id = message?.message?.message_id;
+      if (!id) return true;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    if (messageData === undefined) {
+      // owner /grant 没有可重放 trigger，沿用原结构：全部旧消息都在 held 中。
+      map.set(k, {
+        state: 'pending', nonce, ts, quota, durationMs, messageData,
+        ...(ordered.length ? { heldMessages: ordered.slice(0, MAX_HELD_GRANT_MESSAGES) } : {}),
+      });
+      continue;
+    }
+    const [firstMessage, ...heldMessages] = ordered;
+    map.set(k, {
+      state: 'pending', nonce, ts, quota, durationMs,
+      messageData: firstMessage,
+      ...(heldMessages.length ? { heldMessages: heldMessages.slice(0, MAX_HELD_GRANT_MESSAGES) } : {}),
+    });
   }
   // 盘上可能残留旧 nonce 时也趁这次写一遍，别等到处置时才撤（期间重启的话旧卡会复活）。
   if (replacedPersisted || unrevokedOnDisk.has(larkAppId)) persist(larkAppId, true);
@@ -373,6 +489,7 @@ export function updatePendingGrantLimits(
     });
     return 'unsaved';
   }
+  invalidateGrantRequestPreparations(larkAppId, chatId, targets);
   return 'ok';
 }
 
@@ -413,6 +530,8 @@ export function claimPendingGrant(
     keys.forEach((k, i) => map.set(k, claimed[i]!));
     return { ok: false, reason: 'unsaved' };
   }
+  // 批准是权威终态：即使 pending 已从 map 删除，也要让仍在远程解析的旧发起方失效。
+  invalidateGrantRequestPreparations(larkAppId, chatId, targets);
   const first = claimed[0]!;
   const heldMessages = claimed.flatMap(e => e.heldMessages ?? []);
   return {
@@ -466,17 +585,23 @@ export function checkNonce(larkAppId: string, chatId: string, target: string, no
   return !!e && e.state === 'pending' && e.nonce === nonce;
 }
 
-/** 撤掉一条 pending（发卡失败回滚等），允许将来重新申请。已落盘的条目撤不掉盘时回滚并返回 false。 */
-export function clearPending(larkAppId: string, chatId: string, target: string): boolean {
+/** 撤掉一条 pending（发卡失败回滚等），允许将来重新申请。已落盘的条目撤不掉盘时回滚并返回 false。
+ *  调用方带 expectedNonce 时只撤自己那张卡，旧请求的失败不能删掉较新的 pending/denied。 */
+export function clearPending(
+  larkAppId: string, chatId: string, target: string, expectedNonce?: string,
+): boolean {
   const map = tableFor(larkAppId);
   const k = key(chatId, target);
   const prev = map.get(k);
   if (!prev) return true;
+  if (expectedNonce !== undefined && (prev.state !== 'pending' || prev.nonce !== expectedNonce)) return true;
   map.delete(k);
   if (mustRevokeOnDisk(larkAppId, [prev]) && !persist(larkAppId, true)) {
     map.set(k, prev);
     return false;
   }
+  // nonce 限定的失败回滚只撤自己的状态；openPending 已淘汰更旧准备，不能再误伤较新的在途命令。
+  if (expectedNonce === undefined) invalidateGrantRequestPreparations(larkAppId, chatId, [target]);
   logHeldDrop(larkAppId, k, prev.heldMessages, 'withdrawn');
   return true;
 }
@@ -502,6 +627,7 @@ export function denyPending(larkAppId: string, chatId: string, targets: string[]
     return false;
   }
   keys.forEach((k, i) => logHeldDrop(larkAppId, k, prev[i]?.heldMessages, 'denied'));
+  invalidateGrantRequestPreparations(larkAppId, chatId, targets);
   return true;
 }
 
@@ -623,6 +749,8 @@ function pruneOwnerDmSent(now: number): void {
 /** 模拟 daemon 重启：丢掉全部内存状态，磁盘文件保留。 */
 export function _simulateRestartForTest(): void {
   tables.clear();
+  grantGenerations.clear();
+  nextGrantGeneration = 0;
   unrevokedOnDisk.clear();
   ownerDmSent.clear();
   throttleNoticeMarks.clear();

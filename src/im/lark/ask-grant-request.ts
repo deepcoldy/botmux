@@ -155,7 +155,7 @@ export function requestGrantForAskClicker(
         );
         await deliver(ask, cardJson);
       } catch (err) {
-        clear(larkAppId, chatId, clickerOpenId);
+        clear(larkAppId, chatId, clickerOpenId, nonce);
         logger.debug(`ask grant request card send failed: ${err}`);
         return;
       }

@@ -7,7 +7,7 @@
  * Run: bunx vitest run test/grant-request-dm-route.test.ts
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -42,12 +42,14 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
   };
 });
 
-import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import { registerBot, getBot, loadBotConfigs, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
-import { checkNonce, isThrottled, throttleReason, denyPending, OWNER_DM_MAX_PER_WINDOW, tryReserveOwnerDmSlot, _resetForTest as _resetGrantPending, _simulateRestartForTest } from '../src/im/lark/grant-pending.js';
+import { tryHandleGrantCommand } from '../src/im/lark/grant-command.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { checkNonce, isThrottled, throttleReason, OWNER_DM_MAX_PER_WINDOW, tryReserveOwnerDmSlot, _resetForTest as _resetGrantPending, _simulateRestartForTest } from '../src/im/lark/grant-pending.js';
 import { clearChatMemberCache } from '../src/im/lark/grant-owner.js';
 import { replyMessage, sendUserMessage, listChatMemberOpenIds, getChatName, getUserProfile, findChatUserMember } from '../src/im/lark/client.js';
-import { recordObservedBots } from '../src/services/observed-bots-store.js';
+import { listObservedBots, recordObservedBots } from '../src/services/observed-bots-store.js';
 
 const APP = 'dm_route_app';
 const OWNER = 'ou_owner';
@@ -56,14 +58,18 @@ const GROUP = 'oc_group_chat';
 const P2P = 'oc_p2p_chat';
 
 function registerRestrictedBot(extra: Record<string, unknown> = {}) {
-  const bot = registerBot({
+  process.env.BOTS_CONFIG = join(tempDir, 'bots.json');
+  writeFileSync(process.env.BOTS_CONFIG, JSON.stringify([{
     larkAppId: APP,
     larkAppSecret: 's',
     cliId: 'claude-code',
     allowedUsers: [OWNER],
     grantRequestToOwnerDm: true,
     ...extra,
-  });
+  }]));
+  loadBotConfigs().forEach(config => registerBot(config));
+  const bot = getBot(APP);
+  bot.botOpenId = 'ou_self_bot';
   bot.resolvedAllowedUsers = [OWNER];
   bot.resolvedBlockedUsers = [];
   return bot;
@@ -77,6 +83,46 @@ const requestEvent = (message: any, senderType: 'user' | 'app' | 'bot' = 'user')
   sender: { sender_id: { open_id: REQUESTER }, sender_type: senderType },
 });
 
+function grantCommandMessage(id: string, appId?: string) {
+  return {
+    message_id: id,
+    chat_id: GROUP,
+    chat_type: 'group',
+    content: JSON.stringify({ text: '@_user_1 /grant @_user_2' }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: 'ou_self_bot' }, name: 'SelfBot' },
+      { key: '@_user_2', id: { open_id: REQUESTER, ...(appId ? { app_id: appId } : {}) }, name: 'ExternalBot' },
+    ],
+  };
+}
+
+function findCardValue(card: any, action: string): any {
+  if (card?.value?.action === action) return card.value;
+  if (Array.isArray(card)) {
+    for (const child of card) {
+      const found = findCardValue(child, action);
+      if (found) return found;
+    }
+  } else if (card && typeof card === 'object') {
+    for (const child of Object.values(card)) {
+      const found = findCardValue(child, action);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+async function actOnLatestInChatCard(action: 'grant_chat' | 'grant_deny', replayGrantedMessage = vi.fn()) {
+  const calls = vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive');
+  const value = findCardValue(JSON.parse(calls.at(-1)![2] as string), action);
+  const response = await handleCardAction({
+    operator: { open_id: OWNER },
+    context: { open_message_id: 'om_grant_card' },
+    action: { value: { ...value, action } },
+  } as any, { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map(), replayGrantedMessage } as any, APP);
+  return { response, replayGrantedMessage, value };
+}
+
 describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', () => {
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'botmux-grant-dm-off-'));
@@ -89,7 +135,7 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     vi.mocked(getUserProfile).mockReset().mockResolvedValue({ name: '访客甲' } as any);
     vi.mocked(findChatUserMember).mockReset().mockResolvedValue(null);
   });
-  afterEach(() => { rmSync(tempDir, { recursive: true, force: true }); });
+  afterEach(() => { delete process.env.BOTS_CONFIG; rmSync(tempDir, { recursive: true, force: true }); });
 
   it('group without any admin → still the in-chat card @owner, no DM, no member lookup for a single admin', async () => {
     registerRestrictedBot({ grantRequestToOwnerDm: undefined });
@@ -141,44 +187,132 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     expect(isThrottled(APP, P2P, REQUESTER)).toBe(false);
   });
 
-  it('较早的慢身份解析晚于新卡拒绝完成时，不重开 pending、不发第二张卡', async () => {
+  it('旧 /grant 身份查询晚于自助新卡被拒绝时，共享代次阻止重开 pending 和旧卡', async () => {
     registerRestrictedBot({ grantRequestToOwnerDm: undefined });
     let releaseOld!: (v: null) => void;
     vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseOld = resolve; }));
-
-    const oldP = maybeSendGrantRequestCard(APP, groupMsg('om_stale_old'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_old')));
+    const oldCommand = tryHandleGrantCommand(APP, grantCommandMessage('om_cross_old_grant'), OWNER);
     await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
 
-    await maybeSendGrantRequestCard(APP, groupMsg('om_stale_new'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_new')));
-    expect(replyMessage).toHaveBeenCalledTimes(1);
-    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('pending');
-
-    // owner 在新卡上拒绝（denyPending 是回调通过 nonce/owner 校验后的同一状态写入）。
-    expect(denyPending(APP, GROUP, [REQUESTER])).toBe(true);
+    const message = groupMsg('om_cross_new_request');
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    await actOnLatestInChatCard('grant_deny');
     expect(throttleReason(APP, GROUP, REQUESTER)).toBe('denied');
 
     releaseOld(null);
-    await oldP;
+    await oldCommand;
 
     expect(throttleReason(APP, GROUP, REQUESTER)).toBe('denied');
     expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 
-  it('较早的慢解析晚于新卡 pending 时不重复发卡', async () => {
+  it('已有自助卡被批准时，正在身份解析的旧 /grant 不得再开卡', async () => {
     registerRestrictedBot({ grantRequestToOwnerDm: undefined });
-    let releaseOld!: (v: null) => void;
-    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseOld = resolve; }));
-
-    const oldP = maybeSendGrantRequestCard(APP, groupMsg('om_stale_old2'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_old2')));
+    const message = groupMsg('om_existing_approved_request');
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+    let releaseGrant!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseGrant = resolve; }));
+    const command = tryHandleGrantCommand(APP, grantCommandMessage('om_grant_during_existing_approval'), OWNER);
     await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
 
-    await maybeSendGrantRequestCard(APP, groupMsg('om_stale_new2'), GROUP, REQUESTER, requestEvent(groupMsg('om_stale_new2')));
-    expect(replyMessage).toHaveBeenCalledTimes(1);
+    const { response, replayGrantedMessage } = await actOnLatestInChatCard('grant_chat');
+    expect(response?.toast).toBeUndefined();
+    expect(replayGrantedMessage.mock.calls.map(call => call[0].message.message_id)).toEqual(['om_existing_approved_request']);
+    releaseGrant(null);
+    await command;
 
-    releaseOld(null);
-    await oldP;
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBeNull();
+    expect(replayGrantedMessage).toHaveBeenCalledTimes(1);
+  });
 
-    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('pending');
+  it('已有自助卡被拒绝时，正在身份解析的旧 /grant 不得覆盖 denied', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    const message = groupMsg('om_existing_denied_request');
+    await maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+    let releaseGrant!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseGrant = resolve; }));
+    const command = tryHandleGrantCommand(APP, grantCommandMessage('om_grant_during_existing_denial'), OWNER);
+    await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+
+    await actOnLatestInChatCard('grant_deny');
+    releaseGrant(null);
+    await command;
+
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBe('denied');
+  });
+
+  it('双 open_id+app_id 的首次 bot 授权保留 open_id 主体并自动登记真实 bot 名', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    vi.mocked(getUserProfile).mockResolvedValue(null);
+
+    await tryHandleGrantCommand(APP, grantCommandMessage('om_first_new_bot', 'cli_first_new_bot'), OWNER);
+    const { response, value } = await actOnLatestInChatCard('grant_chat');
+
+    expect(response?.toast).toBeUndefined();
+    expect(value.target_open_ids).toEqual([REQUESTER]);
+    expect(value.target_identities).toEqual(['bot']);
+    expect(listObservedBots(tempDir, APP, GROUP).map(entry => ({ openId: entry.openId, name: entry.name })))
+      .toEqual([{ openId: REQUESTER, name: 'ExternalBot' }]);
+  });
+
+  it('旧申请发卡失败只按 nonce 清理自己，不撤掉较新的 /grant pending', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let rejectOldSend!: (error: Error) => void;
+    vi.mocked(replyMessage).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOldSend = reject; }));
+    const message = groupMsg('om_old_send_failure');
+    const oldRequest = maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+    await vi.waitFor(() => expect(replyMessage).toHaveBeenCalledTimes(1));
+
+    await tryHandleGrantCommand(APP, grantCommandMessage('om_newer_grant_before_old_failure'), OWNER);
+    const newerNonce = findCardValue(JSON.parse(vi.mocked(replyMessage).mock.calls.at(-1)![2] as string), 'grant_chat').nonce;
+    rejectOldSend(new Error('old send failed'));
+
+    await expect(oldRequest).resolves.toBe('send_failed');
+    expect(checkNonce(APP, GROUP, REQUESTER, newerNonce)).toBe(true);
+  });
+
+  it('旧发送失败发生在较新 /grant 仍在查询时，也不得淘汰该准备或消费命令', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let rejectOldSend!: (error: Error) => void;
+    vi.mocked(replyMessage).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOldSend = reject; }));
+    const message = groupMsg('om_old_send_failure_during_prepare');
+    const oldRequest = maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+    await vi.waitFor(() => expect(replyMessage).toHaveBeenCalledTimes(1));
+    let releaseNewerProfile!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseNewerProfile = resolve; }));
+    const newerCommand = tryHandleGrantCommand(APP, grantCommandMessage('om_newer_grant_still_preparing'), OWNER);
+    await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+
+    rejectOldSend(new Error('old send failed'));
+    await expect(oldRequest).resolves.toBe('send_failed');
+    releaseNewerProfile(null);
+    await newerCommand;
+
+    const cards = vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards).toHaveLength(2); // 第一次是旧发送尝试，第二次才是新命令真正发卡。
+    expect(cards[1]![1]).toBe('om_newer_grant_still_preparing');
+    const nonce = findCardValue(JSON.parse(cards[1]![2] as string), 'grant_chat').nonce;
+    expect(checkNonce(APP, GROUP, REQUESTER, nonce)).toBe(true);
+  });
+
+  it('提前登记后的身份读取异常按 nonce 回滚，修复数据后可立即重试发卡', async () => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    const observedPath = join(tempDir, `observed-bots-${APP}-${GROUP}.json`);
+    writeFileSync(observedPath, JSON.stringify({ [REQUESTER]: null }));
+    const firstMessage = groupMsg('om_malformed_observed');
+    const first = requestEvent(firstMessage, 'app');
+
+    await expect(maybeSendGrantRequestCard(APP, firstMessage, GROUP, REQUESTER, first)).resolves.toBe('send_failed');
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBeNull();
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+
+    writeFileSync(observedPath, '{}');
+    const retryMessage = groupMsg('om_observed_retry');
+    await expect(maybeSendGrantRequestCard(APP, retryMessage, GROUP, REQUESTER, requestEvent(retryMessage, 'app')))
+      .resolves.toBe('card_sent');
     expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
   });
 });
@@ -196,7 +330,7 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     vi.mocked(getUserProfile).mockReset().mockResolvedValue({ name: '访客甲' } as any);
     vi.mocked(findChatUserMember).mockReset().mockResolvedValue(null);
   });
-  afterEach(() => { rmSync(tempDir, { recursive: true, force: true }); });
+  afterEach(() => { delete process.env.BOTS_CONFIG; rmSync(tempDir, { recursive: true, force: true }); });
 
   it('group with the owner present → in-chat card @owner, no DM (unchanged behavior)', async () => {
     registerRestrictedBot();
@@ -381,5 +515,46 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     await maybeSendGrantRequestCard(APP, groupMsg('om_g6'), GROUP, REQUESTER);
     const [, , card] = vi.mocked(sendUserMessage).mock.calls[0] as any[];
     expect(card).toContain(GROUP.slice(0, 10));
+  });
+
+  it('首条慢解析在首个 await 前登记，后续 bot 消息批准后仍按到达序重放', async () => {
+    registerRestrictedBot();
+    let releaseOldRoute!: (members: string[]) => void;
+    vi.mocked(listChatMemberOpenIds).mockImplementationOnce(() => new Promise(resolve => { releaseOldRoute = resolve; }));
+    const older = requestEvent(groupMsg('om_ordered_old'), 'app');
+    const newer = requestEvent(groupMsg('om_ordered_new'), 'app');
+
+    const oldRequest = maybeSendGrantRequestCard(APP, older.message, GROUP, REQUESTER, older);
+    await vi.waitFor(() => expect(listChatMemberOpenIds).toHaveBeenCalledTimes(1));
+    await expect(maybeSendGrantRequestCard(APP, newer.message, GROUP, REQUESTER, newer)).resolves.toBe('held');
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+
+    releaseOldRoute([OWNER, REQUESTER]);
+    await expect(oldRequest).resolves.toBe('card_sent');
+    const { response, replayGrantedMessage } = await actOnLatestInChatCard('grant_chat');
+
+    expect(response?.toast).toBeUndefined();
+    expect(replayGrantedMessage.mock.calls.map(call => call[0].message.message_id)).toEqual(['om_ordered_old', 'om_ordered_new']);
+  });
+
+  it('较新 /grant 已批准并重放旧消息后，旧自助解析恢复不得再开卡或重复重放', async () => {
+    registerRestrictedBot();
+    let releaseOldRoute!: (members: string[]) => void;
+    vi.mocked(listChatMemberOpenIds).mockImplementationOnce(() => new Promise(resolve => { releaseOldRoute = resolve; }));
+    const older = requestEvent(groupMsg('om_approved_old'), 'app');
+    const oldRequest = maybeSendGrantRequestCard(APP, older.message, GROUP, REQUESTER, older);
+    await vi.waitFor(() => expect(listChatMemberOpenIds).toHaveBeenCalledTimes(1));
+
+    await tryHandleGrantCommand(APP, grantCommandMessage('om_newer_approved_grant'), OWNER);
+    const { response, replayGrantedMessage } = await actOnLatestInChatCard('grant_chat');
+    expect(response?.toast).toBeUndefined();
+    expect(replayGrantedMessage.mock.calls.map(call => call[0].message.message_id)).toEqual(['om_approved_old']);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBeNull();
+
+    releaseOldRoute([OWNER, REQUESTER]);
+    await expect(oldRequest).resolves.toBe('held');
+    expect(vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(replayGrantedMessage.mock.calls).toHaveLength(1);
+    expect(throttleReason(APP, GROUP, REQUESTER)).toBeNull();
   });
 });

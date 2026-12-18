@@ -33,6 +33,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseGrantTarget, parseGrantTargets, parseGrantQuota, tryHandleGrantCommand, isGrantTargetOnly, _resetGrantExecutionForTest } from '../src/im/lark/grant-command.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { maybeSendGrantRequestCard } from '../src/im/lark/event-dispatcher.js';
 import { registerBot, getBot, loadBotConfigs } from '../src/bot-registry.js';
 import { addChatGrant, addAllowedChatGroup } from '../src/services/grant-store.js';
 import * as pending from '../src/im/lark/grant-pending.js';
@@ -400,6 +401,28 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     expect(hasTriggeredMessage('b1', 'om_older')).toBe(true);
   });
 
+  it('较新命令已开始解析时，旧命令即使先返回也不能抢发；最终由较新命令发卡', async () => {
+    let releaseOlder!: () => void;
+    let releaseNewer!: () => void;
+    getUserProfileMock
+      .mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseNewer = () => resolve(null); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_resolution_older' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_resolution_newer' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+
+    releaseOlder();
+    await older;
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+    releaseNewer();
+    await newer;
+
+    const cards = replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]![1]).toBe('om_resolution_newer');
+  });
+
   it('身份查询途中重启没有 durable 假执行记录，同消息重投可重新发卡', async () => {
     let releaseFirst!: () => void;
     getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseFirst = () => resolve(null); }));
@@ -514,6 +537,30 @@ describe('tryHandleGrantCommand multi-target (@bot /grant @a @b)', () => {
     // one shared nonce validates every target
     expect(pending.checkNonce('bm', 'oc_1', 'ou_a', grantChat.nonce)).toBe(true);
     expect(pending.checkNonce('bm', 'oc_1', 'ou_b', grantChat.nonce)).toBe(true);
+  });
+
+  it('多目标旧卡与任一目标的自助新拒绝相交时，整张旧卡放弃且不缩减目标', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('bm', multiGrantMsg(), 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+
+    const message = { message_id: 'om_overlap_self', chat_id: 'oc_1', chat_type: 'group' };
+    const event = { message, sender: { sender_id: { open_id: 'ou_a' }, sender_type: 'app' } };
+    await maybeSendGrantRequestCard('bm', message, 'oc_1', 'ou_a', event);
+    const card = replyMock.mock.calls.filter(call => call[3] === 'interactive').at(-1)!;
+    const value = findCardCallbackValue(JSON.parse(card[2]), 'grant_deny');
+    await handleCardAction({
+      operator: { open_id: 'ou_owner' }, action: { value: { ...value, action: 'grant_deny' } },
+    } as any, { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any, 'bm');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_a')).toBe('denied');
+
+    releaseOlder();
+    await older;
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_a')).toBe('denied');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_b')).toBeNull();
   });
 });
 
@@ -769,7 +816,7 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
     expect(getBot('btb').config.allowedChatGroups ?? []).toEqual([]);
   });
 
-  it('post placeholder: dual open_id+app_id target → grant card carries the open_id (appId ignored by grant)', async () => {
+  it('post placeholder: dual open_id+app_id target → open_id remains grant subject, appId confirms bot identity', async () => {
     const msg = {
       message_id: 'om_ppdual', chat_id: 'oc_1',
       content: JSON.stringify({ title: '', content: [[
@@ -786,6 +833,7 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
     const [, , content, msgType] = replyMock.mock.calls.at(-1)!;
     expect(msgType).toBe('interactive');
     expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_open_ids).toEqual(['ou_scoped']);
+    expect(findCardCallbackValue(JSON.parse(content), 'grant_chat').target_identities).toEqual(['bot']);
   });
 
   it('post placeholder: normalized top-level openId mention resolves to card (not false unresolved)', async () => {
