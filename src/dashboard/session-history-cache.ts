@@ -515,6 +515,17 @@ export class DaemonSessionHistoryCache {
   }
 }
 
-export const daemonSessionHistoryCache = new DaemonSessionHistoryCache({
-  directory: join(config.session.dataDir, 'dashboard-history-v1'),
-});
+let daemonSessionHistoryCacheInstance: DaemonSessionHistoryCache | undefined;
+
+// Lazily constructed on first use: reading `config.session.dataDir` at module
+// evaluation would run before test config mocks initialize their dataDir and
+// before config is ready in some import graphs (TDZ). Request time is always
+// after configuration is loaded.
+export function getDaemonSessionHistoryCache(): DaemonSessionHistoryCache {
+  if (!daemonSessionHistoryCacheInstance) {
+    daemonSessionHistoryCacheInstance = new DaemonSessionHistoryCache({
+      directory: join(config.session.dataDir, 'dashboard-history-v1'),
+    });
+  }
+  return daemonSessionHistoryCacheInstance;
+}

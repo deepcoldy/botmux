@@ -225,7 +225,7 @@ describe('session history SWR controller', () => {
     expect(api.historyState).toBeNull();
   });
 
-  it('lets an explicit earlier-page load cancel pending deferred-card hydration', async () => {
+  it('keeps the pending latest card pass when an earlier-page load starts and still runs it', async () => {
     vi.useFakeTimers();
     const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
     vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
@@ -242,12 +242,99 @@ describe('session history SWR controller', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1]?.url).toContain('limit=30');
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
-    expect(calls).toHaveLength(2);
+    // Pagination must not permanently cancel the unique latest card pass.
+    const latestCardPass = calls.find(call => call.url.includes('refresh=1') && call.url.includes('cardResolve=all'));
+    expect(latestCardPass).toBeDefined();
     await act(async () => {
       calls[1]!.resolve(response([{ messageId: 'm_older', content: 'older' }], { hasMore: false }));
     });
     await flush();
     expect(api.historyState?.messages.map(message => message.content)).toEqual(['older', 'latest']);
+    await act(async () => {
+      latestCardPass!.resolve(response([{ messageId: 'm_latest', content: 'latest-card' }], { deferredCardCount: 0 }));
+    });
+    await flush();
+    expect(api.historyState?.messages.find(m => m.messageId === 'm_latest')?.content).toBe('latest-card');
+  });
+
+  it('hydrates deferred cards of an earlier segment via a same-token cardResolve=all pass and patches by id', async () => {
+    vi.useFakeTimers();
+    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
+      calls.push({ url: String(url), resolve });
+    })));
+
+    await act(async () => api.openHistoryById('s-earlier-cards'));
+    await act(async () => {
+      calls[0]!.resolve(response([{ messageId: 'latest-1', content: 'latest' }], {
+        hasMore: true, pageToken: 'tok-older',
+      }));
+    });
+    await flush();
+
+    await act(async () => api.loadMoreSessionHistory());
+    expect(calls[1]!.url).toContain('pageToken=tok-older');
+    expect(calls[1]!.url).not.toContain('cardResolve=all');
+    await act(async () => {
+      calls[1]!.resolve(response(
+        Array.from({ length: 10 }, (_, index) => ({
+          messageId: `card-${index}`, msgType: 'interactive', content: `fallback-${index}`,
+        })),
+        { hasMore: false, deferredCardCount: 6 },
+      ));
+    });
+    await flush();
+    expect(api.historyState?.messages[0]?.content).toBe('fallback-0');
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    const cardPass = calls.find(call => (
+      call.url.includes('pageToken=tok-older') && call.url.includes('cardResolve=all')
+    ));
+    expect(cardPass).toBeDefined();
+
+    await act(async () => {
+      cardPass!.resolve(response([
+        { messageId: 'card-5', msgType: 'interactive', content: 'hydrated-5', card: { schema: '2.0', elements: [] } },
+      ], { hasMore: false, deferredCardCount: 0 }));
+    });
+    await flush();
+    const patched = api.historyState?.messages.find(message => message.messageId === 'card-5');
+    expect(patched?.content).toBe('hydrated-5');
+    expect(patched?.card).toBeDefined();
+    expect(api.historyState?.messages.find(message => message.messageId === 'card-0')?.content).toBe('fallback-0');
+  });
+
+  it('runs the latest all-card pass after a manual refresh within the delay still defers cards', async () => {
+    vi.useFakeTimers();
+    const calls: Array<{ url: string; resolve: (value: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: RequestInfo | URL) => new Promise<Response>(resolve => {
+      calls.push({ url: String(url), resolve });
+    })));
+
+    await act(async () => api.openHistoryById('s-refresh-cards'));
+    await act(async () => {
+      calls[0]!.resolve(response([{ messageId: 'm_a', content: 'a' }], { deferredCardCount: 2 }));
+    });
+    await flush();
+
+    // User refreshes well before the 250ms deferred pass would fire.
+    await act(async () => { void api.refreshHistoryModal('s-refresh-cards'); });
+    const refreshCall = calls[1]!;
+    expect(refreshCall.url).toContain('refresh=1');
+    expect(refreshCall.url).not.toContain('cardResolve=all');
+    await act(async () => {
+      refreshCall.resolve(response([{ messageId: 'm_a', content: 'a2' }], { deferredCardCount: 2 }));
+    });
+    await flush();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    const allPasses = calls.filter(call => call.url.includes('cardResolve=all'));
+    expect(allPasses).toHaveLength(1);
+    await act(async () => {
+      allPasses[0]!.resolve(response([{ messageId: 'm_a', content: 'hydrated' }], { deferredCardCount: 0 }));
+    });
+    await flush();
+    expect(api.historyState?.messages[0]?.content).toBe('hydrated');
   });
 
   it('hydrates the boundary-adjacent newest twelve of an earlier segment, not its oldest', async () => {

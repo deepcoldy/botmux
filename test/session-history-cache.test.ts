@@ -199,6 +199,24 @@ describe('daemon session-history memory and persistent cache', () => {
     expect(existsSync(misplaced)).toBe(false);
   });
 
+  it('rejects a scope mismatch and does not serve a memory entry across app bindings', async () => {
+    const directory = tempDirectory();
+    const thread = session('s-scope-mem');
+    const chatScoped = { ...thread, scope: 'chat' as const };
+    const scopeFile = writeSnapshot(directory, chatScoped, [text('om_scope')]);
+    const diskCache = new DaemonSessionHistoryCache({ directory });
+    // Same app/chat/root but thread vs chat scope must not match.
+    expect(await diskCache.read(thread, 'cli_history')).toBeUndefined();
+    expect(existsSync(scopeFile)).toBe(false);
+
+    // Memory path: a store under app A is served to app A but not app B.
+    const memCache = new DaemonSessionHistoryCache({ directory: tempDirectory(), writeDebounceMs: 60_000 });
+    memCache.store(thread, 'cli_history', { messages: [text('om_mem_a')] });
+    const own = await memCache.read(thread, 'cli_history');
+    expect((own?.messages as StructuredHistoryMessage[])[0]?.messageId).toBe('om_mem_a');
+    expect(await memCache.read(thread, 'cli_other_app')).toBeUndefined();
+  });
+
   it('does not let a late disk read overwrite a newer memory store', async () => {
     vi.useFakeTimers();
     const directory = tempDirectory();

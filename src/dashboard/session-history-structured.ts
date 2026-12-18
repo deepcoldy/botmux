@@ -43,7 +43,7 @@ import { REPLY_CARD_FOOTER_MARKER } from '../im/lark/reply-card-footer-signature
 import { enrichHistorySenders, type HistoryMessage } from './history-senders.js';
 import { seedSessionHistoryIdentity, type SessionHistorySelfIdentity } from './session-history-identity.js';
 import { deleteCardSnapshot, getCardSnapshotEntry, recordCardSnapshot, type CardSnapshotEntry } from './session-history-card-cache.js';
-import { daemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
+import { getDaemonSessionHistoryCache, type DaemonSessionHistoryCache } from './session-history-cache.js';
 
 // ─── Structured AST Types ────────────────────────────────────────────────────
 
@@ -1827,7 +1827,7 @@ export async function handleSessionHistoryGet(
   const forceRefresh = !pageToken && url.searchParams.get('refresh') === '1';
   const preload = url.searchParams.get('preload') === '1';
   const resolveAllCards = !preload && url.searchParams.get('cardResolve') === 'all';
-  const historyCache = deps.historyCache ?? daemonSessionHistoryCache;
+  const historyCache = deps.historyCache ?? getDaemonSessionHistoryCache();
 
   const listPage = deps.listSessionMessagesPage ?? listSessionMessagesPage;
   const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;

@@ -121,12 +121,16 @@ export class SessionHistoryRequestCoordinator {
     return this.fetchForeground(sessionId, params);
   }
 
-  earlier(sessionId: string, pageToken: string): Promise<HistoryFetchResult> {
+  earlier(sessionId: string, pageToken: string, options: { hydrateCards?: boolean } = {}): Promise<HistoryFetchResult> {
     this.invalidateInitialCache(sessionId);
-    return this.fetchForeground(sessionId, new URLSearchParams({
+    const params = new URLSearchParams({
       limit: String(SESSION_HISTORY_EARLIER_PAGE_LIMIT),
       pageToken,
-    }));
+    });
+    // A deferred-card follow-up re-requests the SAME segment with every cold
+    // card resolved; the caller patches cards by id instead of prepending.
+    if (options.hydrateCards) params.set('cardResolve', 'all');
+    return this.fetchForeground(sessionId, params);
   }
 
   private startInitial(sessionId: string, background: boolean): InitialEntry {
