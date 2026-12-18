@@ -1868,10 +1868,12 @@ export async function handleSessionHistoryGet(
     // Inspect snapshots first, invalidating any entry superseded by a newer update_time.
     const snapshots = new Map<string, CardSnapshotEntry>();
     const cardResolveIds: string[] = [];
+    const messageUpdateTimeById = new Map<string, number>();
     for (const rawMsg of page.messages) {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
       if (!msgId || rawMsg?.msg_type !== 'interactive' || rawMsg?.deleted === true) continue;
       const liveUpdateTime = Number(rawMsg?.update_time) || undefined;
+      if (liveUpdateTime !== undefined) messageUpdateTimeById.set(msgId, liveUpdateTime);
       const snap = getCardSnapshotEntry(msgId);
       if (snap && !isCardSnapshotStale(liveUpdateTime, snap)) {
         snapshots.set(msgId, snap);
@@ -1912,13 +1914,27 @@ export async function handleSessionHistoryGet(
           // Do not positively cache the upgrade placeholder (including its JSON
           // B-face): pinning it would suppress later real resolution. The
           // structural test keeps legitimate cards that merely quote the notice.
+          // Thread the message version so a stale concurrent resolution cannot
+          // roll back a newer snapshot (server-side version CAS).
           if (resolved?.structuredContent && !isUpgradeFallbackCardContent(resolved.structuredContent)) {
-            recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
+            recordCardSnapshot(mid, resolved.structuredContent, {
+              larkAppId: appId,
+              chatId: session.chatId,
+              ...(resolved.updateTime !== undefined
+                ? { messageUpdateTime: resolved.updateTime }
+                : messageUpdateTimeById.has(mid)
+                  ? { messageUpdateTime: messageUpdateTimeById.get(mid) }
+                  : {}),
+            });
           }
         }
       }));
     }
-    const deferredCardCount = cardResolveIds.filter(mid => !resolvedCards.get(mid)).length;
+    // Cold cards the first-paint pass did not fully resolve. The client hydrates
+    // exactly these ids via /cards — including Format A cards that already carry a
+    // partial `card` — so the `!card` scan alone cannot skip them.
+    const deferredCardIds = cardResolveIds.filter(mid => !resolvedCards.get(mid));
+    const deferredCardCount = deferredCardIds.length;
 
     const structured = page.messages.map((rawMsg: any) => {
       const msgId = typeof rawMsg?.message_id === 'string' ? rawMsg.message_id : '';
@@ -1960,7 +1976,7 @@ export async function handleSessionHistoryGet(
       messages,
       hasMore: page.hasMore,
       ...(page.hasMore && page.pageToken ? { pageToken: page.pageToken } : {}),
-      ...(deferredCardCount > 0 ? { deferredCardCount } : {}),
+      ...(deferredCardCount > 0 ? { deferredCardCount, deferredCardIds } : {}),
     };
     sendJson(res, 200, responseBody);
     if (!pageToken && (preferCache || forceRefresh)) {
@@ -2065,6 +2081,10 @@ export async function handleSessionHistoryCardsGet(
     return sendJson(res, 200, { ok: true, cardsByMessageId: {} });
   }
 
+  // Total budget starts before registry-miss verification so the ownership
+  // re-check cannot push resolution past the declared background deadline.
+  const deadline = Date.now() + CARD_RESOLVE_BACKGROUND_BUDGET_MS;
+
   const registry = deps.accessRegistry ?? sessionHistoryAccessRegistry;
   // Fast path: ids already verified/registered by the history reads.
   const authorizedIds = requestedIds.filter(mid => registry.hasMessage(session.sessionId, session.chatId, mid));
@@ -2095,7 +2115,6 @@ export async function handleSessionHistoryCardsGet(
 
   const resolveCard = deps.resolveMergedCardContent ?? resolveMergedCardContent;
   const cardsByMessageId: Record<string, { card: HistoryCardData; content: string }> = {};
-  const deadline = Date.now() + CARD_RESOLVE_BACKGROUND_BUDGET_MS;
   const workers = Math.min(CARD_RESOLVE_CONCURRENCY, authorizedIds.length);
   let cursor = 0;
   await Promise.all(Array.from({ length: workers }, async () => {
@@ -2115,7 +2134,11 @@ export async function handleSessionHistoryCardsGet(
       const parsed = tryParseCardJson(resolved.structuredContent);
       const card = parsed ? normalizeCardData(parsed, 'merged', resolved.text) : null;
       if (!card) continue;
-      recordCardSnapshot(mid, resolved.structuredContent, { larkAppId: appId, chatId: session.chatId });
+      recordCardSnapshot(mid, resolved.structuredContent, {
+        larkAppId: appId,
+        chatId: session.chatId,
+        ...(resolved.updateTime !== undefined ? { messageUpdateTime: resolved.updateTime } : {}),
+      });
       cardsByMessageId[mid] = { card, content: resolved.text };
     }
   }));

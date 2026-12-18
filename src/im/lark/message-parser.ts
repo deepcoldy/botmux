@@ -581,23 +581,26 @@ function isCanonicalUpgradeNoticeLine(line: string): boolean {
  */
 export function isUpgradeFallbackCardContent(content: string): boolean {
   if (typeof content !== 'string' || !content.includes(CARD_UPGRADE_FALLBACK)) return false;
+  // user_dsl wraps the real card JSON one level deep; classify the inner payload
+  // (tryParseCardJson unwraps the same way) so a wrapped placeholder is detected.
+  const candidate = unwrapUserDslContent(content) ?? content;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = JSON.parse(candidate);
   } catch {
-    return isCanonicalUpgradeNoticeLine(content.trim());
+    return isCanonicalUpgradeNoticeLine(candidate.trim());
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return isCanonicalUpgradeNoticeLine(content.trim());
+    return isCanonicalUpgradeNoticeLine(candidate.trim());
   }
-  const lines = extractCardContent(content)
+  const lines = extractCardContent(candidate)
     .split('\n')
     .map(line => line.trim())
     .filter(Boolean)
     // Alt-less media in the placeholder renders as a bare `[图片]` line; it is
     // zero-information and must not defeat the "only the notice" test.
     .filter(line => !BARE_MEDIA_PLACEHOLDER_LINE_RE.test(line));
-  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(content.trim());
+  if (lines.length === 0) return isCanonicalUpgradeNoticeLine(candidate.trim());
   return lines.every(isCanonicalUpgradeNoticeLine);
 }
 

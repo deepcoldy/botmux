@@ -16,8 +16,9 @@ export interface CardBaseVersion {
  * already rendered by a list page.
  *
  * Safety properties:
- * - Fill-only: a message that already carries a resolved `card` is never
- *   overwritten, so a slow batch cannot replace a newer resolved card.
+ * - Fill-only by default: a message that already carries a resolved `card` is
+ *   never overwritten. Ids explicitly reported as server-deferred (partial
+ *   Format A cards) may be replaced, still under the CAS version guard.
  * - Compare-and-swap on the content/updateTime the batch was built from: if a
  *   newer list refresh changed either (including a same-text card version bump),
  *   the stale batch is skipped entirely.
@@ -31,13 +32,16 @@ export function mergeHydratedCards(
   current: readonly HistoryMessageItem[],
   hydrated: Readonly<Record<string, HydratedCardEntry>>,
   baseVersionById?: ReadonlyMap<string, CardBaseVersion>,
+  replaceIds?: ReadonlySet<string>,
 ): HistoryMessageItem[] {
   let changed = false;
   const next = current.map((existing) => {
     const id = existing.messageId;
     if (!id) return existing;
     const incoming = hydrated[id];
-    if (!incoming?.card || existing.card) return existing;
+    if (!incoming?.card) return existing;
+    const forceReplace = replaceIds?.has(id) === true;
+    if (existing.card && !forceReplace) return existing;
     if (baseVersionById) {
       const base = baseVersionById.get(id);
       if (base && (existing.content !== base.content || existing.updateTime !== base.updateTime)) {

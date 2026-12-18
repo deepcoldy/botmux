@@ -43,6 +43,16 @@ interface StoredCardSnapshot {
   larkAppId?: string;
   chatId?: string;
   cardId?: string;
+  /** Authoritative card/message version (Lark update_time). Older resolutions
+   *  must not overwrite a newer snapshot during concurrent reads. */
+  messageUpdateTime?: number;
+}
+
+export interface CardSnapshotRecordMeta {
+  larkAppId?: string;
+  chatId?: string;
+  cardId?: string;
+  messageUpdateTime?: number;
 }
 
 export const DEFAULT_CARD_CACHE_MAX_ENTRIES = 400;
@@ -185,7 +195,7 @@ export class SessionHistoryCardCache {
   record(
     messageId: string,
     cardJson: string,
-    meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+    meta?: CardSnapshotRecordMeta,
   ): boolean {
     if (!messageId || typeof messageId !== 'string') return false;
     const parsed = parseCardJsonObject(cardJson);
@@ -194,13 +204,25 @@ export class SessionHistoryCardCache {
       this.removeInternal(messageId);
       return false;
     }
+    // Version compare-and-swap: an older message version must not roll back a
+    // newer snapshot written by a concurrent resolution.
+    if (meta?.messageUpdateTime !== undefined) {
+      const existing = this.entries.get(messageId);
+      if (
+        existing?.messageUpdateTime !== undefined
+        && Number.isFinite(meta.messageUpdateTime)
+        && meta.messageUpdateTime < existing.messageUpdateTime
+      ) {
+        return false;
+      }
+    }
     return this.storeObject(messageId, parsed, meta);
   }
 
   private storeObject(
     messageId: string,
     card: Record<string, unknown>,
-    meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+    meta?: CardSnapshotRecordMeta,
   ): boolean {
     let json: string;
     try {
@@ -231,6 +253,9 @@ export class SessionHistoryCardCache {
       ...(mergedAppId ? { larkAppId: mergedAppId } : {}),
       ...(mergedChatId ? { chatId: mergedChatId } : {}),
       ...(mergedCardId ? { cardId: mergedCardId } : {}),
+      ...(meta?.messageUpdateTime !== undefined && Number.isFinite(meta.messageUpdateTime)
+        ? { messageUpdateTime: meta.messageUpdateTime }
+        : {}),
     };
     this.entries.set(messageId, stored);
     this.totalBytes += bytes;
@@ -419,7 +444,7 @@ export const sessionHistoryCardCache = new SessionHistoryCardCache();
 export function recordCardSnapshot(
   messageId: string,
   cardJson: string,
-  meta?: { larkAppId?: string; chatId?: string; cardId?: string },
+  meta?: CardSnapshotRecordMeta,
 ): boolean {
   try {
     return sessionHistoryCardCache.record(messageId, cardJson, meta);

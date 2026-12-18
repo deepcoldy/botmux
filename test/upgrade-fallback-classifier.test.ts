@@ -17,6 +17,18 @@ describe('isUpgradeFallbackCardContent', () => {
     expect(isUpgradeFallbackCardContent(card)).toBe(true);
   });
 
+  it('recognizes a user_dsl-wrapped placeholder by unwrapping the inner card (R6-1)', () => {
+    const inner = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: marker }] } });
+    const wrapped = JSON.stringify({ user_dsl: inner });
+    expect(isUpgradeFallbackCardContent(wrapped)).toBe(true);
+    // A wrapped real card is still not a placeholder.
+    const realInner = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '发布步骤：构建、灰度' }] },
+    });
+    expect(isUpgradeFallbackCardContent(JSON.stringify({ user_dsl: realInner }))).toBe(false);
+  });
+
   it('recognizes the established fixed suffix template (repo fixtures)', () => {
     expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容')).toBe(true);
     expect(isUpgradeFallbackCardContent('请升级至最新版本客户端，以查看内容。')).toBe(true);

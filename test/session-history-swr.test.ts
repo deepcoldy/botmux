@@ -453,6 +453,34 @@ describe('session history SWR controller', () => {
     expect(msg?.card).toBeUndefined();
   });
 
+  it('hydrates a server-deferred Format A card that already has a partial card and replaces it', async () => {
+    vi.useFakeTimers();
+    const router = routedFetch();
+    vi.stubGlobal('fetch', router.fetchImpl);
+    await act(async () => api.openHistoryById('s-deferred-partial'));
+    const partialCard = { schema: '1.0', elements: [[{ tag: 'text', text: { content: 'simplified' } }]] };
+    await act(async () => {
+      router.history[0]!.resolve(response([
+        { messageId: 'om_deferred', msgType: 'interactive', content: 'format-a', card: partialCard as any },
+      ], { deferredCardCount: 1, deferredCardIds: ['om_deferred'] }));
+    });
+    await flush();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(router.cards).toHaveLength(1);
+    const ids = new URL(router.cards[0]!.url, 'http://x').searchParams.get('messageIds')?.split(',') ?? [];
+    expect(ids).toContain('om_deferred');
+
+    const fullCard = { schema: '2.0', elements: [{ tag: 'markdown', content: 'full-resolution' }] };
+    await act(async () => {
+      router.cards[0]!.resolve(cardsResponse({ om_deferred: { card: fullCard } }));
+    });
+    await flush();
+    const msg = api.historyState?.messages.find(m => m.messageId === 'om_deferred');
+    expect(msg?.card?.schema).toBe('2.0');
+    expect(msg?.card?.elements[0]).toMatchObject({ content: 'full-resolution' });
+  });
+
   it('skips deleted interactive messages when collecting card ids (P3)', async () => {
     vi.useFakeTimers();
     const router = routedFetch();
