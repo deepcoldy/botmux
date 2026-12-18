@@ -5990,7 +5990,9 @@ export function BotAgentSection(props: {
       // bare catalogue cannot speak for — the static table applies, as on save.
       const live = isTraex
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
-        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model) : undefined;
+        : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : selectedCliId === 'doubao' ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : undefined;
       if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
         ?? reasoningEffortsForCliModel(reasoningCatalogKey(cliKey), model);
@@ -11571,10 +11573,11 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
   const [cliNudge, setCliNudge] = useState(props.bot.noProgressNotify?.cliEnabled === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState<'clean-input' | 'browser' | 'browser-approval' | 'no-progress' | null>(null);
-  // 无进展提醒（#1162）：null 配置 = 默认（开启，90s）。UI 状态与 bot 配置同步，
+  // 无进展提醒（#1162）：null 配置使用对应平台的默认值。UI 状态与 bot 配置同步，
   // 两个控件独立保存但总是提交完整对象，避免 toggle 顺手丢掉已配置的阈值。
   const noProgress = props.bot.noProgressNotify ?? null;
   const isCodexApp = props.bot.cliId === 'codex-app';
+  const defaultNudgeSeconds = isCodexApp && isWecomSource(props.bot) ? 90 : 300;
   const nudgeOn = noProgress?.enabled !== false;
   const nudgeTimeoutSec = noProgress?.timeoutMs != null ? Math.round(noProgress.timeoutMs / 1000) : null;
   const nudgeLabel = useId();
@@ -11725,7 +11728,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           max={3600}
           step={1}
           data-input="no-progress-timeout-sec"
-          placeholder={isCodexApp ? '90' : '300'}
+          placeholder={String(defaultNudgeSeconds)}
           value={nudgeInput}
           disabled={busy !== null || (isCodexApp ? !nudgeOn : !cliNudge)}
           onChange={event => setNudgeInput(event.currentTarget.value)}
@@ -11737,7 +11740,7 @@ export function CodexAppDisplaySection(props: { bot: BotDefaultsRow; putCardPref
           {tr(isCodexApp ? copy.noProgressResetCodexApp : copy.noProgressResetCli)}
         </button>
       </div>
-      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: isCodexApp ? 90 : 300 })}</small>
+      <small className="bd-section-note">{tr(isCodexApp ? copy.noProgressTimeoutHelpCodexApp : copy.noProgressTimeoutHelpCli, { seconds: defaultNudgeSeconds })}</small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-codex-app-clean-input-status': '' }} />
       </div>
@@ -14265,6 +14268,10 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
+  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
+  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
+  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
+  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
@@ -14318,6 +14325,29 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
+
+  useEffect(() => {
+    if (!replyAsOwner) return;
+    const controller = new AbortController();
+    setBridgeStatus({ kind: 'checking', count: 0 });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
+        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
+        const body = await response.json().catch(() => null) as {
+          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
+        } | null;
+        if (controller.signal.aborted) return;
+        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
+          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
+        ).length : 0;
+        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
+      } catch {
+        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
+      }
+    })();
+    return () => controller.abort();
+  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -14403,6 +14433,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+    setReplyAsOwner(next?.replyAsOwner === true);
+    setReadOnlyTools(next?.readOnlyTools === true);
+    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14436,6 +14469,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
+        setReplyAsOwner(next?.replyAsOwner === true);
+        setReadOnlyTools(next?.readOnlyTools === true);
+        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
@@ -14523,7 +14559,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -14546,6 +14582,48 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
+      <ToggleRow
+        checked={replyAsOwner}
+        disabled={busy}
+        dataAction="toggle-substitute-reply-as-owner"
+        title={tr('botDefaults.substituteReplyAsOwner')}
+        help={tr('botDefaults.substituteReplyAsOwnerHelp')}
+        onChange={value => {
+          setReplyAsOwner(value);
+          if (value) setReadOnlyTools(true);
+        }}
+      />
+      {replyAsOwner && (
+        <div className="bd-row">
+          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
+            {bridgeStatus.kind === 'checking'
+              ? tr('botDefaults.substituteBridgeChecking')
+              : bridgeStatus.kind === 'ready'
+                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
+                : tr('botDefaults.substituteBridgeUnavailable')}
+          </p>
+          <label>
+            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
+            <textarea
+              data-input="substituteOwnerSendSignature"
+              rows={2}
+              maxLength={500}
+              value={ownerSendSignature}
+              disabled={busy}
+              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      )}
+      <ToggleRow
+        checked={readOnlyTools}
+        disabled={busy}
+        dataAction="toggle-substitute-read-only-tools"
+        title={tr('botDefaults.substituteReadOnlyTools')}
+        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
+        onChange={setReadOnlyTools}
+      />
+      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>

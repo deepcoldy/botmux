@@ -60,6 +60,7 @@ export interface CardClickTurnRuntimeDeps {
 
 export type CardClickTurnFailure =
   | 'invalid_prompt'
+  | 'stale_next_step'
   | 'bad_signature'
   | 'expired'
   | 'replayed'
@@ -153,7 +154,7 @@ export async function acceptCardClickTurn(
   const responseToTurnId = claims.responseToTurnId;
   let prompt = claims.prompt;
   if (responseToTurnId !== undefined) {
-    if (!session || deps.nextStepCurrent?.(session, responseToTurnId) !== true) return { ok: false, reason: 'expired' };
+    if (!session || deps.nextStepCurrent?.(session, responseToTurnId) !== true) return { ok: false, reason: 'stale_next_step' };
     const edited = typeof input.editedPrompt === 'string' ? input.editedPrompt.trim() : '';
     if (!edited || edited.length > CARD_CLICK_TURN_MAX_EDITED_PROMPT_CHARS || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(edited)) {
       return { ok: false, reason: 'invalid_prompt' };
@@ -216,7 +217,8 @@ export async function acceptCardClickTurn(
         // the session, so the same button may be clicked again.
         if (createdSession) await deps.discardCreatedSession(createdSession).catch(() => {});
         try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
-        return { ok: false, reason: started.reason === 'expired' ? 'expired' : 'delivery_failed' };
+        const reason = started.reason;
+        return { ok: false, reason: reason === 'stale_next_step' || reason === 'expired' ? reason : 'delivery_failed' };
       }
       return started;
     },

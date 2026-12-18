@@ -5751,7 +5751,9 @@ const server = createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
       if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
-      await wecom.handleConnectionsApi(req, res, url, { hostAdmin, csrfValid: hostAdmin, readBody: async () => await readJsonBody(req) as Record<string, unknown> });
+      await wecom.handleConnectionsApi(req, res, url, {
+        hostAdmin, csrfValid: hostAdmin, readBody: async maxBytes => await readJsonBody(req, maxBytes) as Record<string, unknown>,
+      });
       return;
     }
     if (url.pathname.startsWith('/api/feedback/storage')) {
