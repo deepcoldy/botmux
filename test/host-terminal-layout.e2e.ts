@@ -32,13 +32,13 @@ describe('management terminal layout', () => {
           ui.hostTerminal = true;
           renderTerminalPage(document.getElementById('root'));
           window.workspace = workspace;
-          window.createFixedView = async renderer => {
+          window.createFixedView = async (renderer, opts = {}) => {
             const view = new HostTerminalView({kind:'tmux',session:'bmx-test'}, () => workspace.notifyViewChange(view), () => {});
             view.attach(document.querySelector('.terminal-host'));
             workspace.views.push(view);
             workspace.activate(view.uid);
             view.setRenderer(renderer);
-            const info = {id:'native',target:view.target,label:'native',createdAt:0,cols:80,rows:50,clients:1,fixedSize:true};
+            const info = {id:'native',target:view.target,label:'native',createdAt:0,cols:opts.cols ?? 80,rows:opts.rows ?? 50,clients:1,fixedSize:true};
             view.bind(info);
             await Promise.resolve();
             window.socket.control({t:'hello',terminal:info});
@@ -289,6 +289,106 @@ describe('management terminal layout', () => {
       const binaryAfter = await tpage.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
       // 无溢出时外层不消费手势，必须回退 touchScroll → 鼠标模式下向 PTY 发滚轮字节。
       expect(binaryAfter).toBeGreaterThan(binaryBefore);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps the outer position when a top-boundary wheel is handed to the TUI', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    const output = '\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    // 手动回到顶部并同步跟随意图为「在读历史」。
+    await page.evaluate(() => {
+      const el = (window as any).view.element;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
+    const binaryBefore = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    const box = await page.evaluate(() => { const r = (window as any).view.element.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.move(box.x, box.y);
+    await page.mouse.wheel(0, -300); // 顶部继续向上：外层无法移动，交还 TUI
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      top: (window as any).view.element.scrollTop,
+      binary: (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length,
+    }));
+    // 事件确实到了 TUI（产生鼠标字节），但鼠标滚轮字节不得把外层强制拉回底部。
+    expect(state.binary).toBeGreaterThan(binaryBefore);
+    expect(state.top).toBeLessThan(5);
+  });
+
+  it('blocks Ctrl+wheel from reaching xterm on the real inner target without preventDefault', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    const output = '\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+    }, output);
+    const result = await page.evaluate(() => {
+      const view = (window as any).view;
+      // 用真实内部目标（xterm 挂 wheel 的节点）派发，事件会沿真实捕获/冒泡路径经过外层。
+      const target = view.element.querySelector('.xterm-screen') ?? view.element.querySelector('.xterm') ?? view.element;
+      const ev = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true });
+      target.dispatchEvent(ev);
+      return { prevented: ev.defaultPrevented, targetClass: target.className };
+    });
+    expect(result.prevented).toBe(false);
+    // 修饰滚轮不得进入 xterm → 不产生鼠标上报字节。
+    await page.waitForTimeout(150);
+    const binary = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    expect(binary).toBe(0);
+  });
+
+  it('pans horizontally on a diagonal touch with vertical drift', async () => {
+    const context = await browser.newContext({ hasTouch: true, viewport: { width: 1200, height: 1600 } });
+    const tpage = await context.newPage();
+    try {
+      await tpage.route('http://localhost/**', route => route.fulfill({
+        contentType: 'text/html',
+        body: '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
+          + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
+          + '<div class="workspace"><main id="root"></main></div></div></div>',
+      }));
+      await tpage.goto('http://localhost/');
+      await tpage.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
+      await tpage.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
+      await tpage.addScriptTag({ content: script });
+      await tpage.waitForFunction(() => (window as any).workspace.inventoryState === 'ready');
+      await tpage.evaluate(() => (window as any).createFixedView('dom', { cols: 200, rows: 5 }));
+      await tpage.evaluate(async () => {
+        (window as any).socket.output('\x1b[2J\x1b[H' + 'W'.repeat(199) + '\r\n'.repeat(4));
+        await (window as any).flush();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const geo = await tpage.evaluate(() => {
+        const el = (window as any).view.element;
+        return { overflowX: el.scrollWidth - el.clientWidth, overflowY: el.scrollHeight - el.clientHeight };
+      });
+      expect(geo.overflowX).toBeGreaterThan(100);
+      // 自然对角手势：横向 -100、纵向 +6 漂移。
+      await tpage.evaluate(() => {
+        const el = (window as any).view.element as HTMLElement;
+        const touch = (x: number, y: number) => new Touch({ identifier: 1, target: el, clientX: x, clientY: y });
+        const ev = (type: string, x: number, y: number) => new TouchEvent(type, {
+          touches: type === 'touchend' ? [] : [touch(x, y)],
+          targetTouches: type === 'touchend' ? [] : [touch(x, y)],
+          changedTouches: [touch(x, y)], bubbles: true, cancelable: true,
+        });
+        el.dispatchEvent(ev('touchstart', 600, 800));
+        el.dispatchEvent(ev('touchmove', 500, 806));
+        el.dispatchEvent(ev('touchend', 500, 806));
+      });
+      await tpage.waitForTimeout(200);
+      const left = await tpage.evaluate(() => (window as any).view.element.scrollLeft);
+      expect(left).toBeGreaterThan(50);
     } finally {
       await context.close();
     }

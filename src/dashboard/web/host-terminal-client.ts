@@ -351,7 +351,12 @@ export class HostTerminalView {
     // 时放行给 xterm/TUI（继续滚菜单），Ctrl/Cmd+wheel 一律放行（浏览器缩放 / 捏合）。
     this.element.addEventListener('wheel', (e) => {
       if (!this.info?.fixedSize) return;
-      if (e.ctrlKey || e.metaKey) return;
+      // Ctrl/Cmd+wheel 是浏览器缩放 / 触控板捏合：阻止事件继续进入 xterm（否则 xterm
+      // 会 preventDefault 吃掉缩放），但绝不调用 preventDefault，保留浏览器默认缩放。
+      if (e.ctrlKey || e.metaKey) {
+        e.stopPropagation();
+        return;
+      }
       const el = this.element;
       let dy = e.deltaY;
       let dx = e.deltaX;
@@ -385,10 +390,22 @@ export class HostTerminalView {
     if (IS_TOUCH) this.installTouchSupport();
   }
 
+  /**
+   * 鼠标上报序列：X10/常规跟踪为 ESC[M + 3 字节，SGR/URXVT 为 ESC[< … M/m。
+   * 键盘（含方向键）不会以这两个前缀开头。用于区分滚轮/点击手势与真正的键盘输入。
+   */
+  private static isMouseReport(data: string): boolean {
+    return data.startsWith('\x1b[M') || data.startsWith('\x1b[<');
+  }
+
   /** 用户输入：先接管尺寸再发字节（同一条 WS 上保序，PTY 先变尺寸再收到按键）。 */
   private sendInput(data: string): void {
-    this.fixedGridFollow = true;
-    this.followFixedGridBottom();
+    // 键盘输入表示要回到实时底部；滚轮/点击产生的鼠标上报是手势的延续（尤其边界交还
+    // 给 TUI 后 xterm 编码出的滚轮字节），不能把用户正在回看的外层网格强行拉回底部。
+    if (!HostTerminalView.isMouseReport(data)) {
+      this.fixedGridFollow = true;
+      this.followFixedGridBottom();
+    }
     this.claimSize(true);
     this.sendBytes(encoder.encode(data));
   }
@@ -528,20 +545,28 @@ export class HostTerminalView {
       if (this.touchY === null || e.touches.length !== 1) return;
       const t = e.touches[0];
       const dy = this.touchY - t.clientY;
-      if (Math.abs(dy) < 1) return;
+      const dx = this.touchX - t.clientX;
       this.touchY = t.clientY;
-      e.preventDefault();
-      // 固定原生网格：能滚动时单指滑动直接滚外层容器（与滚轮同一条分流）；若已到边界或
-      // 网格无溢出（滚动位置不变），不消费，回退到下面的 touchScroll 转发给 TUI。
+      this.touchX = t.clientX;
+      // 固定原生网格：按实际位移同时分流横 / 纵轴（自然对角手势带纵向漂移也能横向平移）。
+      // 任一轴的钳制位置确实变化就消费；两轴都到边界 / 无溢出则不消费，落到下面的
+      // touchScroll 把纵向手势交还 TUI。
       if (this.info?.fixedSize) {
-        const el = this.element;
         const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
         const nextTop = Math.min(maxTop, Math.max(0, el.scrollTop + dy));
-        if (nextTop !== el.scrollTop) {
-          el.scrollTop = nextTop;
+        const nextLeft = Math.min(maxLeft, Math.max(0, el.scrollLeft + dx));
+        const movedY = nextTop !== el.scrollTop;
+        const movedX = nextLeft !== el.scrollLeft;
+        if (movedY || movedX) {
+          e.preventDefault();
+          if (movedY) el.scrollTop = nextTop;
+          if (movedX) el.scrollLeft = nextLeft;
           return;
         }
       }
+      if (Math.abs(dy) < 1) return;
+      e.preventDefault();
       // 按行累积：一次滑动换算成整行滚轮，避免亚像素抖动刷屏。
       const cell = Math.max(8, this.element.clientHeight / Math.max(1, this.term.rows));
       this.touchCarry += dy;
