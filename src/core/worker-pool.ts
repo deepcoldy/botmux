@@ -12683,7 +12683,7 @@ export function latestPinEffortForRespawn(
       && !((ds.session.cliId ?? cfg.cliId) === 'antigravity' && fallback && fallback !== ds.initConfig?.reasoningEffort)) return {};
     const effort = resolveSessionLaunchEffort(ds, cfg, model, fallback);
     return {
-      ...((ds.session.cliId ?? cfg.cliId) === 'codex-app'
+      ...(isCodexAppCliId(ds.session.cliId ?? cfg.cliId)
         ? { codexAppResumePin: resolveSessionLaunchModelChoice(ds, cfg).codexAppResumePin ?? null } : {}),
       reasoningEffort: qoderEffort ? null : effort ?? null,
       ...(qoder ? {
