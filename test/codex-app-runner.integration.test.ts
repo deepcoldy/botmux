@@ -4214,7 +4214,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       '0.153.4',
       'settings-active-writer',
       control.bootstrap.path,
-      { threadId: 'thread-existing', extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'] },
+      { threadId: 'thread-existing', extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'] },
     );
     try {
       const exitCode = await new Promise<number | null>(resolvePromise => harness.child.once('exit', resolvePromise));
@@ -4236,7 +4236,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
 
   it.each([
     { pin: 'model-effort', level: ['--reasoning-effort', 'medium'] },
-    { pin: 'model', level: ['--resume-pin-dropped-effort', 'ultra'] },
+    { pin: 'model', level: ['--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'] },
   ])('exits 2 when the resume-pin settings update times out under Bun ($pin)', async ({ pin, level }) => {
     // P2 regression: the settings timeout used to be wrapped as a plain Error,
     // so the exit code depended on the watchdog/timer order and Bun sometimes
@@ -4297,7 +4297,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       control.bootstrap.path,
       {
         threadId: 'thread-existing',
-        extraArgs: ['--model', model, '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
+        extraArgs: ['--model', model, '--resume-pin', 'model', '--resume-pin-gate-drop', '{"effort":"ultra","supported":["low","medium","high","xhigh"],"catalog":false}'],
       },
     );
     try {
@@ -4318,11 +4318,15 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
-  it('reports the rejected pin effort when a dropped-effort resume falls back to a fresh thread', async () => {
-    // R4 P2 residual: the worker live gate stripped the rejected effort and
-    // forwarded it via --resume-pin-dropped-effort. If the resumed thread is
-    // missing and the runner commits a fresh thread/start, the user still needs
-    // the fresh-thread downgrade notice (launch_reasoning_dropped), not silence.
+  it.each([
+    { label: 'unsupported', drop: { effort: 'ultra', model: 'gpt-5.5', supported: ['low', 'medium', 'high', 'xhigh'], catalog: false }, unconfirmed: false },
+    { label: 'unconfirmed', drop: { effort: 'ultra', model: 'gpt-5.6-terra', supported: [], catalog: false, unconfirmed: true }, unconfirmed: true },
+  ])('honors the worker gate verdict on missing-thread fresh start ($label)', async ({ drop, unconfirmed }) => {
+    // The worker live gate rejected the pin effort and sent the structured
+    // verdict. If the resumed thread is missing and the runner commits a fresh
+    // thread/start, it must emit launch_reasoning_dropped with the FIRST gate's
+    // reason (including unconfirmed) and must NOT re-run a weaker gate that
+    // could re-apply ultra.
     const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-fresh-notice-'));
     const fakeCodex = join(dir, 'fake-codex');
     const logPath = join(dir, 'requests.jsonl');
@@ -4334,19 +4338,48 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       fakeCodex, dir, logPath, '0.153.4', 'resume-not-found', control.bootstrap.path,
       {
         threadId: 'thread-missing',
-        extraArgs: ['--model', 'gpt-5.5', '--resume-pin', 'model', '--resume-pin-dropped-effort', 'ultra'],
+        extraArgs: ['--model', drop.model, '--resume-pin', 'model', '--resume-pin-gate-drop', JSON.stringify(drop)],
       },
     );
     try {
       await waitFor(harness, () => control.states.some(state => state.busy === false));
       const dropped = control.markers.filter(m => m.kind === 'launch_reasoning_dropped').map(m => m.payload);
-      expect(dropped).toContainEqual(expect.objectContaining({ effort: 'ultra', model: 'gpt-5.5' }));
+      expect(dropped).toContainEqual(expect.objectContaining({
+        effort: 'ultra', model: drop.model, ...(unconfirmed ? { unconfirmed: true } : {}),
+      }));
       const requests = readRequests(logPath);
       const start = requests.filter(r => r.method === 'thread/start');
       expect(start).toHaveLength(1);
       expect(start[0].params.config?.model_reasoning_effort).toBeUndefined();
       // The resume-success-only marker must not fire on the fresh path.
       expect(control.markers.filter(m => m.kind === 'pin_effort_downgraded')).toEqual([]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates unconfirmed through the resume-success downgrade marker', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-runner-pin-unconfirmed-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const drop = { effort: 'ultra', model: 'gpt-5.6-terra', supported: [], catalog: false, unconfirmed: true };
+    const harness = startRunner(
+      fakeCodex, dir, logPath, '0.153.4', 'resume-preserves-effort', control.bootstrap.path,
+      {
+        threadId: 'thread-existing',
+        extraArgs: ['--model', 'gpt-5.6-terra', '--resume-pin', 'model', '--resume-pin-gate-drop', JSON.stringify(drop)],
+      },
+    );
+    try {
+      await waitFor(harness, () => control.markers.some(m => m.kind === 'pin_effort_downgraded'));
+      const marker = control.markers.find(m => m.kind === 'pin_effort_downgraded');
+      expect(marker?.payload).toMatchObject({ wanted: 'ultra', model: 'gpt-5.6-terra', actual: 'high', unconfirmed: true });
     } finally {
       await stopChild(harness.child);
       await control.close();

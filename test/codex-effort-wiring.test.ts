@@ -125,25 +125,26 @@ describe('codex-app adapter buildArgs — runner flags', () => {
     }
   });
 
-  it('forwards the gate-rejected effort only alongside an emitted resume-pin', () => {
+  it('forwards the structured gate verdict only alongside an emitted resume-pin', () => {
+    const gateDrop = { effort: 'ultra', model: 'gpt-5.5', supported: ['low', 'medium', 'high', 'xhigh'], catalog: false };
     const args = createCodexAppAdapter('/usr/bin/codex').buildArgs({
       ...BASE, resume: true, resumeSessionId: 'thread-existing-1',
-      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinDroppedEffort: 'ultra',
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
     });
-    const i = args.indexOf('--resume-pin-dropped-effort');
+    const i = args.indexOf('--resume-pin-gate-drop');
     expect(i).toBeGreaterThan(0);
-    expect(args[i + 1]).toBe('ultra');
+    expect(JSON.parse(args[i + 1])).toEqual(gateDrop);
     // Never on a fresh launch or fork (the resume-pin gate itself is absent).
     const fresh = createCodexAppAdapter('/usr/bin/codex').buildArgs({
-      ...BASE, model: 'gpt-5.5', codexAppResumePinDroppedEffort: 'ultra',
+      ...BASE, model: 'gpt-5.5', codexAppResumePinGateDrop: gateDrop,
     });
-    expect(fresh).not.toContain('--resume-pin-dropped-effort');
+    expect(fresh).not.toContain('--resume-pin-gate-drop');
     const fork = createCodexAppAdapter('/usr/bin/codex').buildArgs({
       ...BASE, resume: true, resumeSessionId: 't', forkSession: true,
-      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinDroppedEffort: 'ultra',
+      model: 'gpt-5.5', codexAppResumePin: 'model', codexAppResumePinGateDrop: gateDrop,
     });
     expect(fork).not.toContain('--resume-pin');
-    expect(fork).not.toContain('--resume-pin-dropped-effort');
+    expect(fork).not.toContain('--resume-pin-gate-drop');
   });
 
   it.each([

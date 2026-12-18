@@ -158,18 +158,34 @@ export function codexAppResumeAppliesPinnedEffort(input: {
     && !input.forkSession && input.codexAppResumePin === 'model-effort';
 }
 
+/** Structured verdict of the worker's authoritative launch gate for a
+ * resume-pin effort. Carried to the runner so the second, differently
+ * configured gate there can never reverse an `unconfirmed` drop. */
+export interface CodexAppPinGateDrop {
+  effort: string;
+  model?: string;
+  supported: readonly string[];
+  catalog: boolean;
+  unconfirmed?: boolean;
+}
+
 /** Resume-specific downgrade notice: the pinned level was rejected by the
- * catalogue and the resumed thread keeps its own persisted level (which may
- * differ from the CLI default). Unlike {@link codexReasoningEffortDroppedNotice}
- * this must only be shown AFTER a successful thread/resume. */
+ * catalogue (or could not be confirmed for a custom wrapper) and the resumed
+ * thread keeps its own persisted level (which may differ from the CLI
+ * default). Unlike {@link codexReasoningEffortDroppedNotice} this must only be
+ * shown AFTER a successful thread/resume. */
 export function codexAppResumeEffortPreservedNotice(input: {
   model?: string;
   wanted: string;
   actual?: string;
+  unconfirmed?: boolean;
 }): string {
   const name = input.model?.trim() || '当前模型';
   const actual = input.actual?.trim();
   const preserved = actual ? `保留线程原有的思考强度 ${actual}` : '保留线程原有的思考强度';
+  if (input.unconfirmed) {
+    return `启动器尚未确认 ${name} 支持思考强度 ${input.wanted}，本次恢复未应用该固定值，${preserved}；固定设置未改动。`;
+  }
   return `固定的思考强度 ${input.wanted} 不适用于 ${name}，本次恢复未应用该固定值，${preserved}；固定设置未改动。`;
 }
 

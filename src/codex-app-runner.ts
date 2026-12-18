@@ -51,6 +51,7 @@ import type { CodexServiceTier } from './services/codex-service-tier.js';
 import {
   isCodexReasoningEffort,
   resolveCodexLaunchReasoningEffort,
+  type CodexAppPinGateDrop,
 } from './services/codex-reasoning-effort.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { CodexAppCotCollector, prepareCodexAppCotMarker, prepareCodexCommentaryMarker } from './services/codex-app-cot.js';
@@ -80,9 +81,9 @@ interface Args {
   threadId?: string;
   strictResume?: boolean;
   resumePin?: 'model' | 'model-effort';
-  /** Pinned effort the worker live gate rejected; emitted in a post-resume
-   *  downgrade marker so the notice can name it and the preserved level. */
-  resumePinDroppedEffort?: string;
+  /** Worker authoritative gate verdict for a rejected pin effort; used for
+   *  notices only, never re-adjudicated by this runner's weaker gate. */
+  resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
   disableCliBypass?: boolean;
   botName?: string;
@@ -310,7 +311,22 @@ function parseArgs(argv: string[]): Args {
     else if (key === '--thread-id' && val !== undefined) { out.threadId = val; i++; }
     else if (key === '--fork-thread') out.forkThread = true;
     else if (key === '--resume-pin' && (val === 'model' || val === 'model-effort')) { out.resumePin = val; i++; }
-    else if (key === '--resume-pin-dropped-effort' && val !== undefined) { out.resumePinDroppedEffort = val; i++; }
+    else if (key === '--resume-pin-gate-drop' && val !== undefined) {
+      try {
+        const drop = JSON.parse(val) as Partial<CodexAppPinGateDrop>;
+        if (drop && typeof drop.effort === 'string' && Array.isArray(drop.supported)
+          && typeof drop.catalog === 'boolean') {
+          out.resumePinGateDrop = {
+            effort: drop.effort,
+            supported: drop.supported.filter((x): x is string => typeof x === 'string'),
+            catalog: drop.catalog,
+            ...(typeof drop.model === 'string' ? { model: drop.model } : {}),
+            ...(drop.unconfirmed === true ? { unconfirmed: true } : {}),
+          };
+        }
+      } catch { /* malformed verdict: data stays gated by args.reasoningEffort */ }
+      i++;
+    }
     else if (key === '--strict-resume') out.strictResume = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
@@ -2348,17 +2364,19 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       reportThreadRuntime(resumedThreadId, pinnedModel && effort ? { reasoningEffort: effort } : resumed);
       // The worker live gate rejected the pinned effort. Report only after a
       // successful resume so a failed resume cannot produce a false notice;
-      // include the thread's actual preserved level. One-shot (cleared for
-      // idle reconnects).
-      if (pinnedModel && args.resumePinDroppedEffort) {
+      // include the thread's actual preserved level and the gate reason.
+      // One-shot (cleared for idle reconnects).
+      if (pinnedModel && args.resumePinGateDrop) {
+        const drop = args.resumePinGateDrop;
         emitMarker('pin_effort_downgraded', {
           threadId: resumedThreadId,
-          wanted: args.resumePinDroppedEffort,
+          wanted: drop.effort,
           // resumed.model predates the successful settings/update above.
           model: pinnedModel,
           ...(typeof resumed.reasoningEffort === 'string' ? { actual: resumed.reasoningEffort } : {}),
+          ...(drop.unconfirmed ? { unconfirmed: true } : {}),
         });
-        args.resumePinDroppedEffort = undefined;
+        args.resumePinGateDrop = undefined;
       }
       return resumedThreadId;
     } catch (err: any) {
@@ -2371,15 +2389,11 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
       writeLine(`[codex-app] resume failed, starting a fresh thread: ${err?.message ?? err}`);
       threadId = undefined;
       threadReady = false;
-      // The worker ran the launch gate for a model-effort resume pin and, on
-      // rejection, stripped the level from argv and forwarded the wanted value
-      // via --resume-pin-dropped-effort. This is a REAL fresh start now, so
-      // feed that wanted level into the fallback gate: it emits the
-      // fresh-thread downgrade notice (launch_reasoning_dropped) and clears the
-      // level when unsupported, instead of starting silently without it.
-      if (!args.reasoningEffort && args.resumePinDroppedEffort) {
-        args.reasoningEffort = args.resumePinDroppedEffort;
-      }
+      // Judge any level still present in argv through the fallback gate. The
+      // resume-pin drop verdict (args.resumePinGateDrop) is NOT re-fed here:
+      // the worker's authoritative gate already rejected it, and this
+      // runner's differently-configured gate must not reverse an `unconfirmed`
+      // drop. The descriptor notice is emitted after thread/start commits.
       await gateMissingThreadFallbackReasoningEffort();
     }
   }
@@ -2413,11 +2427,25 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   threadId = startedThreadId;
   currentModel = started.model;
   args.resumePin = undefined;
-  args.resumePinDroppedEffort = undefined;
   threadReady = true;
   pendingThreadTitle = { threadId: startedThreadId, attempts: 0 };
   emitMarker('thread', { threadId: startedThreadId });
   reportThreadRuntime(startedThreadId, started);
+  // A worker gate verdict for a resume-pin effort survived the missing-thread
+  // fallback. Emit the fresh-thread notice only after thread/start committed,
+  // using the FIRST gate's reason (including unconfirmed) — never re-adjudicate
+  // through this runner's weaker gate. One-shot.
+  if (args.resumePinGateDrop) {
+    const drop = args.resumePinGateDrop;
+    emitMarker('launch_reasoning_dropped', {
+      model: drop.model ?? args.model ?? '',
+      effort: drop.effort,
+      supported: [...drop.supported],
+      catalog: drop.catalog,
+      ...(drop.unconfirmed ? { unconfirmed: true } : {}),
+    });
+    args.resumePinGateDrop = undefined;
+  }
   return startedThreadId;
 }
 

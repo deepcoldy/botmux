@@ -413,10 +413,17 @@ export interface CliAdapter {
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
     codexAppResumePin?: 'model' | 'model-effort';
-    /** Codex App only: the pinned effort the live launch gate rejected for the
-     *  model. The runner reports it in a post-resume downgrade marker so the
-     *  notice can name the wanted level and the thread's preserved level. */
-    codexAppResumePinDroppedEffort?: string;
+    /** Codex App only: the worker's authoritative live-gate verdict for the
+     *  rejected pin effort. Serialized to the runner so its fallback gate never
+     *  re-adjudicates (and reverses an `unconfirmed` drop) and notices keep the
+     *  right reason. */
+    codexAppResumePinGateDrop?: {
+      effort: string;
+      model?: string;
+      supported: readonly string[];
+      catalog: boolean;
+      unconfirmed?: boolean;
+    };
     /** Claude Code only: this session's live-card Advisor choice
      *  (services/claude-advisor-session.ts). Other adapters ignore it. */
     claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;

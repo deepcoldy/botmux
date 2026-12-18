@@ -261,6 +261,14 @@ describe('launch-time gate', () => {
     }
   });
 
+  it('wordings differ between confirmed-unsupported and unconfirmed resume drops', () => {
+    const unsupported = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high' });
+    expect(unsupported).toContain('不适用');
+    const unconfirmed = codexAppResumeEffortPreservedNotice({ model: 'gpt-5.6-terra', wanted: 'ultra', actual: 'high', unconfirmed: true });
+    expect(unconfirmed).toContain('尚未确认');
+    expect(unconfirmed).not.toContain('不适用');
+  });
+
   it('drops ultra for gpt-5.5 at the launch gate even though the keep-rule is permissive', async () => {
     // R2 P2: the resume-pin path must run this gate. The keep-rule's non-direct
     // verdict can still vouch for ultra on gpt-5.5, but the full capability

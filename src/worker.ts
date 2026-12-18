@@ -443,7 +443,7 @@ import { DSH_TUI_RESUME_ENV_KEYS, dshTuiResumeScope } from './core/dsh-tui-env.j
 import { envPolicyRequiresColdStart, readEnvPolicyStamp, writeEnvPolicyStamp } from './services/env-policy-stamp.js';
 import { writeSessionEnvStamp } from './services/session-env-stamp.js';
 import { resumeFallbackNotice } from './services/resume-fallback-notice.js';
-import { cliModelSupportsReasoningEffort, codexAppResumeAppliesPinnedEffort, codexAppResumeEffortPreservedNotice, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort } from './services/codex-reasoning-effort.js';
+import { cliModelSupportsReasoningEffort, codexAppResumeAppliesPinnedEffort, codexAppResumeEffortPreservedNotice, codexAppResumeRestoresReasoningEffort, codexReasoningEffortDroppedNotice, isCodexReasoningEffort, resolveCodexLaunchReasoningEffort, type CodexAppPinGateDrop } from './services/codex-reasoning-effort.js';
 import { isQoderReasoningEffort } from './services/qoder-model-catalog.js';
 import { normalizeExistingAppServerEndpoint } from './core/existing-app-server.js';
 import { resolveChildBotsConfig } from './core/config-dir.js';
@@ -2239,7 +2239,7 @@ async function codexLaunchReasoningEffort(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
   cliBin: string,
   env: NodeJS.ProcessEnv,
-  opts: { notify?: boolean } = {},
+  opts: { notify?: boolean; onDrop?: (drop: import('./services/codex-reasoning-effort.js').CodexReasoningEffortDrop) => void } = {},
 ): Promise<Extract<DaemonToWorker, { type: 'init' }>['reasoningEffort']> {
   const customWrapper = cfg.wrapperCli && selectionKeyForBot(cfg.cliId, cfg.wrapperCli) === cfg.cliId;
   const ttadkCodex = cfg.cliId === 'codex' && !cfg.codexProfile && !isRemoteBackendType(cfg.backendType)
@@ -2263,6 +2263,7 @@ async function codexLaunchReasoningEffort(
     log(`Codex reasoning effort ${decision.dropped.effort} is not supported by model=${model}`
       + ` per the ${decision.dropped.catalog ? 'live catalog' : 'static table'}`
       + ` (supported: ${decision.dropped.supported.join('/') || 'none'}); launching without it`);
+    opts.onDrop?.(decision.dropped);
     // The saved setting is kept, so say why this launch does not honour it.
     // The codex-app resume-pin path suppresses this pre-resume notice: the
     // runner emits an accurate, post-success resume-specific notice instead.
@@ -36492,7 +36493,10 @@ async function handleTrustedCodexAppMarker(
       || !isCodexReasoningEffort(payload.effort)
       || !Array.isArray(supported) || supported.length > 6 || !supported.every(isCodexReasoningEffort)
       || typeof payload.catalog !== 'boolean') return false;
-    const dropped = { effort: payload.effort, supported, catalog: payload.catalog };
+    const dropped = {
+      effort: payload.effort, supported, catalog: payload.catalog,
+      ...(payload.unconfirmed === true ? { unconfirmed: true as const } : {}),
+    };
     const model = payload.model.trim() || '(CLI default)';
     log(`Codex App fresh fallback reasoning effort ${dropped.effort} is not supported by model=${model}`
       + ` per the ${dropped.catalog ? 'live catalog' : 'static table'}`
@@ -36512,7 +36516,8 @@ async function handleTrustedCodexAppMarker(
     if (typeof payload.wanted !== 'string' || !isCodexReasoningEffort(payload.wanted)) return false;
     if (payload.model !== undefined && (typeof payload.model !== 'string' || payload.model.length > 256)) return false;
     if (payload.actual !== undefined && (typeof payload.actual !== 'string' || payload.actual.length > 32)) return false;
-    log(`Codex App resume pin effort ${payload.wanted} not supported by model=${String(payload.model ?? '')}; preserved thread effort=${String(payload.actual ?? 'native')}`);
+    const unconfirmed = payload.unconfirmed === true;
+    log(`Codex App resume pin effort ${payload.wanted} ${unconfirmed ? 'unconfirmed' : 'unsupported'} by model=${String(payload.model ?? '')}; preserved thread effort=${String(payload.actual ?? 'native')}`);
     send({
       type: 'user_notify',
       turnId: currentBotmuxTurnId,
@@ -36520,6 +36525,7 @@ async function handleTrustedCodexAppMarker(
         model: typeof payload.model === 'string' ? payload.model : undefined,
         wanted: payload.wanted,
         actual: typeof payload.actual === 'string' ? payload.actual : undefined,
+        ...(unconfirmed ? { unconfirmed: true } : {}),
       }),
     });
     return true;
@@ -51185,6 +51191,10 @@ async function spawnCliBody(
     forkSession: cfg.forkSession,
     codexAppResumePin: cfg.codexAppResumePin,
   });
+  // Structured verdict of the authoritative first gate, carried to the runner
+  // so its weaker/differently-configured fallback gate cannot reverse an
+  // `unconfirmed` drop.
+  let codexAppPinGateDrop: CodexAppPinGateDrop | undefined;
   const launchReasoningEffort = isCodexFamilyCliId(cfg.cliId) && cfg.reasoningEffort && !remoteWsUrl
       && !cfg.adoptMode && !willReattachPersistent
       && !(codexAppResume && !codexAppResumePinsEffort)
@@ -51202,18 +51212,27 @@ async function spawnCliBody(
       }),
       // For a resume-pin the generic pre-resume "CLI default" notice is wrong
       // (the thread keeps its own level) and would fire before resume succeeds;
-      // the runner emits the accurate notice after a successful resume.
-      { notify: !codexAppResumePinsEffort },
+      // the runner emits the accurate notice after a successful commit.
+      {
+        notify: !codexAppResumePinsEffort,
+        onDrop: (drop) => {
+          if (!codexAppResumePinsEffort) return;
+          codexAppPinGateDrop = {
+            effort: drop.effort,
+            ...(cfg.model?.trim() ? { model: cfg.model.trim() } : {}),
+            supported: [...drop.supported],
+            catalog: drop.catalog,
+            ...(drop.unconfirmed ? { unconfirmed: true } : {}),
+          };
+        },
+      },
     )
     : cfg.reasoningEffort;
   // If the live gate dropped the pinned effort, do not advertise
   // model-effort to the runner: it would have no level to send. The model
-  // pin still applies (marker downgrades to model-only). The rejected wanted
-  // level is forwarded so the runner can report it after resume with the
-  // thread's actual preserved level.
-  const codexAppResumePinDroppedEffort = codexAppResumePinsEffort && cfg.reasoningEffort && !launchReasoningEffort
-    ? cfg.reasoningEffort
-    : undefined;
+  // pin still applies (marker downgrades to model-only). The structured gate
+  // verdict is forwarded so the runner reports the right reason without
+  // re-adjudicating the level through a weaker second gate.
   const codexAppResumePinForArgs = cfg.adoptMode || remoteWsUrl
     ? undefined
     : cfg.codexAppResumePin === 'model-effort' && !launchReasoningEffort
@@ -51531,7 +51550,7 @@ async function spawnCliBody(
     // dsh runner only; other adapters ignore the field.
     dshProfile: cfg.dshProfile,
     codexAppResumePin: codexAppResumePinForArgs,
-    codexAppResumePinDroppedEffort: codexAppResumePinDroppedEffort,
+    codexAppResumePinGateDrop: codexAppPinGateDrop,
     reasoningEffort: launchReasoningEffort,
     qoderReasoningEffort: cfg.qoderReasoningEffort,
     reasoningEffortOptional: cfg.reasoningEffortOptional,
