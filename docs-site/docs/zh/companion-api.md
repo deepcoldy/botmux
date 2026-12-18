@@ -142,7 +142,7 @@ console.log(await call('GET', '/__companion/v1/health'));
 
 - 读到的是 `{role, injectMode, revision: null}`。这里的角色就是 [角色与团队](/roles) 里的「默认角色」，和 `/role team set`、Dashboard 的「默认角色」编辑器是同一份。
 - `role`：Markdown 文本，最大 32 KiB（UTF-8 字节）；传空字符串 `""` 表示清除。
-- `injectMode`：`every`（每轮都注入）或 `once`（只在首轮注入）。
+- `injectMode` 可选 `every`（默认，每轮注入）、`once`（仅首轮）或 `compact`（[首轮及会话压缩后发送](/roles#群级开关)）。
 
 ```js
 await call('PUT', '/__companion/v1/role', {

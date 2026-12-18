@@ -11,6 +11,17 @@ import {
 
 export type ZeroPromptSandboxValue = boolean | 'off' | 'oncall' | 'scratch';
 
+export interface DoubaoTransportCapabilityOpts {
+  /** Explicit transport resolved from the frozen session environment. */
+  doubaoTransport?: 'terminal' | 'acp';
+  /** Bot/session env overlay, used when no explicit transport field is supplied. */
+  env?: Record<string, string>;
+}
+
+function doubaoAcpFinalChannel(opts?: DoubaoTransportCapabilityOpts): boolean {
+  return (opts?.doubaoTransport ?? (opts?.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal')) === 'acp';
+}
+
 /** Whether a spawn runs in the full-root COW scratch sandbox (as opposed to
  *  the deny-by-default oncall bwrap). Scratch bind-mounts a merged overlay as
  *  the container root and does NOT honor the adapter authPaths directory
@@ -41,19 +52,20 @@ export function isScratchSandbox(opts?: {
  * the REAL host directories, so the daemon tails the same files the CLI
  * writes (this also keeps cursor's store.db fcntl locks working).
  *
- * The full-root COW `sandbox: 'scratch'` mode is rejected for these three for
- * now: it bind-mounts a merged overlay as / and ignores authPaths, so their
- * transcripts land in the upper tree the host-side structured bridge does not
- * resolve yet (the existing structured bridges codex/grok have the same open
- * gap). Fail loudly here rather than silently dropping every reply.
+ * The full-root COW `sandbox: 'scratch'` mode is rejected for these three
+ * host-file bridges for now: it bind-mounts a merged overlay as / and ignores
+ * authPaths, so their transcripts land in the upper/merged tree. Doubao ACP is
+ * the explicit exception: its runner final uses OSC control frames instead of
+ * a host-side transcript and remains available there.
  *
- * doubao is rejected under scratch despite being an ALWAYS-bridge CLI:
+ * terminal doubao is rejected under scratch despite being an ALWAYS-bridge CLI:
  * #2828 made transcript its DEFAULT reply mode, and its
  * `agent_mode/<uid>/workspace/.sessions` tree has no scratch host-view
  * mapping (only codex/trae get an env redirect and claude a data-dir remap),
  * so under scratch both the first-turn id capture and transcript harvest
  * resolve nothing — the reply-delivery capability gate rejects the same
- * combination independently.
+ * combination independently. ACP's authoritative runner final does not read
+ * that tree, so only the terminal transport has this restriction.
  *
  * This capability predicate only sees the CONFIG/session value, so the
  * machine-wide `BOTMUX_SANDBOX=scratch` switch (which is not materialised into
@@ -75,7 +87,7 @@ export type ZeroPromptUnsupportedReason =
   | 'oncall_unsupported_for_cli'
   | 'zmx_unsupported_for_antigravity';
 
-export interface ZeroPromptSupportOpts {
+export interface ZeroPromptSupportOpts extends DoubaoTransportCapabilityOpts {
   backendType?: string; codexRpcInput?: boolean;
   sandbox?: ZeroPromptSandboxValue;
   readIsolation?: boolean;
@@ -95,14 +107,14 @@ export function zeroPromptInjectionUnsupportedReason(
     && !ZERO_PROMPT_LOCAL_BACKENDS.includes(opts.backendType as typeof ZERO_PROMPT_LOCAL_BACKENDS[number])) {
     return 'backend_unsupported';
   }
-  if ((cliId === 'cursor' || cliId === 'antigravity' || cliId === 'doubao') && isScratchSandbox(opts)) {
+  if ((cliId === 'cursor' || cliId === 'antigravity' || (cliId === 'doubao' && !doubaoAcpFinalChannel(opts))) && isScratchSandbox(opts)) {
     return 'scratch_unsupported_for_cli';
   }
   if ((opts?.sandbox === true || opts?.sandbox === 'oncall') && !ZERO_PROMPT_ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) {
     return 'oncall_unsupported_for_cli';
   }
-  if (cliId === 'antigravity' && opts?.backendType === 'zmx') {
-    return 'zmx_unsupported_for_antigravity';
+  if ((cliId === 'antigravity' || (cliId === 'doubao' && doubaoAcpFinalChannel(opts))) && opts?.backendType === 'zmx') {
+    return cliId === 'antigravity' ? 'zmx_unsupported_for_antigravity' : 'backend_unsupported';
   }
   return null;
 }
@@ -117,7 +129,7 @@ export function supportsZeroPromptInjection(cliId: string | undefined, opts?: Ze
  *  exact same predicate without closing an import cycle back through
  *  core/reply-delivery → bot-registry (a cycle bun rejects at module link
  *  time: "Export named 'resolveReplyDelivery' not found"). */
-export interface TranscriptDeliveryCapabilityOpts {
+export interface TranscriptDeliveryCapabilityOpts extends DoubaoTransportCapabilityOpts {
   sandbox?: ZeroPromptSandboxValue;
   /** Effective CLI-child XDG plus the HOST HOME used for oncall mount aliases. */
   xdgDataHome?: string;
@@ -171,10 +183,12 @@ function oncallOpenCodeDataRootIsHostMounted(
  *  configuration.
  *
  *  Full-root COW scratch: only codex/trae get an env redirect to the merged
- *  host view and claude a data-dir remap. Every other transcript CLI's files
- *  (cursor's agent-transcript mirror, doubao's `agent_mode/<uid>/workspace/
- *  .sessions` tree, grok/pi/omp/ebsd/coco/hermes/mtr session stores) live in
- *  the merged overlay the host-side bridge cannot read. Enabling the
+ *  host view and claude a data-dir remap. Other host-file transcript CLIs
+ *  (cursor's agent-transcript mirror, terminal doubao's
+ *  `agent_mode/<uid>/workspace/.sessions` tree, grok/pi/omp/ebsd/coco/hermes/mtr
+ *  session stores) live in the merged overlay the host-side bridge cannot read.
+ *  Doubao ACP is transport-aware and exempt because its final arrives over the
+ *  runner control channel rather than through any of those files. Enabling the
  *  transcript envelope there would steer the model away from `botmux send`
  *  while harvest produced nothing — a fully silent turn — so they fall back to
  *  `send` (see SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS). The oncall bwrap has the
@@ -188,7 +202,9 @@ export function supportsTranscriptReplyDeliveryForBot(
   opts?: TranscriptDeliveryCapabilityOpts,
 ): boolean {
   if (!supportsTranscriptReplyDelivery(cliId)) return false;
-  if (isScratchSandbox(opts) && !SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) return false;
+  // ACP runner finals arrive over its control channel, not a host-side file.
+  if (isScratchSandbox(opts) && !(cliId === 'doubao' && doubaoAcpFinalChannel(opts))
+    && !SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) return false;
   if ((opts?.sandbox === true || opts?.sandbox === 'oncall') && !ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS.has(cliId!)) return false;
   if ((opts?.sandbox === true || opts?.sandbox === 'oncall')
     && !oncallOpenCodeDataRootIsHostMounted(cliId!, opts)) return false;
@@ -219,8 +235,9 @@ const ZERO_PROMPT_ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new
  *  host view, the claude bridge receives the remapped data dir, and AtomCode /
  *  Qoder CLI deliver their authoritative per-turn final over the runner PTY
  *  OSC stream rather than host-side file tailing (independent of host
- *  filesystem COW overlays). Every other transcript CLI (cursor, doubao, grok,
- *  pi, oh-my-pi, ebsd, coco, hermes, mtr) locates its files from the real host
+ *  filesystem COW overlays). Doubao ACP has the same runner-channel property
+ *  and is admitted by the explicit transport check above. Other transcript
+ *  CLIs (cursor, terminal doubao, grok, pi, oh-my-pi, ebsd, coco, hermes, mtr) locates its files from the real host
  *  home, which never sees the overlay's writes — a transcript prompt there
  *  would tell the model not to send while nothing is harvested. An allowlist,
  *  so a newly added transcript CLI starts out falling back to `send` under
@@ -234,6 +251,6 @@ export const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set
  *  that {@link supportsTranscriptReplyDeliveryForBot} now also rules out under
  *  scratch fall back to `send` at runtime instead — refusing them at write time
  *  would lock every later edit of an existing bots.json entry of that shape. */
-export function scratchRefusesExplicitTranscript(cliId: string | undefined): boolean {
-  return cliId === 'cursor' || cliId === 'doubao';
+export function scratchRefusesExplicitTranscript(cliId: string | undefined, opts?: DoubaoTransportCapabilityOpts): boolean {
+  return cliId === 'cursor' || (cliId === 'doubao' && !doubaoAcpFinalChannel(opts));
 }

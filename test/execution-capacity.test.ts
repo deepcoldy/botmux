@@ -1210,11 +1210,14 @@ describe('execution capacity redesign E2E', () => {
           beforeEffect: () => store.attempting(record.intentId, record.claim!),
         },
       };
-      __testOnly_deliverFinalOutput(first, msg, 'capacity-handoff', 0, undefined, () => true,
-        undefined, undefined, undefined, { omitImages: false }, handoff);
-      // The real handoff pipeline includes asynchronous publication steps;
-      // wait for the durable final itself rather than assuming it is immediate.
-      await vi.advanceTimersByTimeAsync(5_000);
+      const delivered = new Promise<boolean>(resolve => {
+        __testOnly_deliverFinalOutput(first, msg, 'capacity-handoff', 0, resolve, () => true,
+          undefined, undefined, undefined, { omitImages: false }, handoff);
+      });
+      // Start the first delivery. Advancing fake time cannot flush real async
+      // publication work, so wait for completion before reading the ledger.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await delivered).toBe(true);
       const ledger = new TurnSendLedger(dataDir);
       try {
         expect(ledger.readFinalForAttempt({ larkAppId: APP, sessionId: first.session.sessionId,

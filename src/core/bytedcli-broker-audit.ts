@@ -10,12 +10,18 @@ export interface BytedcliAuditRecord {
   readonly sessionId: string; readonly turnId: string; readonly identityTurnId: string;
   readonly workerGeneration: number; readonly dispatchAttempt: number; readonly policyFingerprint: string;
   readonly requestId: string; readonly operationId: string; readonly catalogVersion: string;
-  readonly effect: 'read' | 'write' | 'unknown'; readonly accountFingerprint: string;
+  readonly effect: 'read' | 'write' | 'unknown' | 'help' | 'auth'; readonly accountFingerprint: string;
   readonly source: 'machine' | 'local' | 'platform'; readonly resources: Readonly<Record<string, string>>;
   readonly inputDigest: string; readonly timestamp: string;
   readonly outcome?: BytedcliExecOutcome; readonly errorCode?: BytedcliExecErrorCode;
   readonly durationMs?: number; readonly exitCode?: number; readonly upstreamRequestId?: string;
   readonly failureCode?: BytedcliExecErrorCode; readonly upstream?: BytedcliUpstreamDiagnostics;
+  readonly executionMode?: 'mixed'; readonly executionIdentity?: 'machine' | 'actor' | 'none';
+  readonly actorOpenId?: string; readonly actorUnionId?: string;
+  readonly accountUsername?: string; readonly accountEmail?: string;
+  readonly command?: readonly string[]; readonly success?: boolean; readonly dispatched?: boolean;
+  readonly resultRevision?: number;
+  readonly configRevision?: string;
 }
 export interface BytedcliAuditSink { append(record: BytedcliAuditRecord): Promise<void> }
 
@@ -47,13 +53,21 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
 
 const keys = ['phase', 'daemonBootId', 'botAppId', 'sessionId', 'turnId', 'identityTurnId', 'workerGeneration',
   'dispatchAttempt', 'policyFingerprint', 'requestId', 'operationId', 'catalogVersion', 'effect', 'accountFingerprint',
-  'source', 'resources', 'inputDigest', 'timestamp', 'outcome', 'errorCode', 'durationMs', 'exitCode', 'upstreamRequestId', 'failureCode', 'upstream'];
+  'source', 'resources', 'inputDigest', 'timestamp', 'outcome', 'errorCode', 'durationMs', 'exitCode', 'upstreamRequestId', 'failureCode', 'upstream',
+  'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'command', 'success', 'dispatched', 'resultRevision','configRevision'];
 const resourceKeys = new Set(['repo', 'repoId', 'mr', 'mrId', 'spaceId', 'psm', 'head', 'base']);
 function safeRecord(record: BytedcliAuditRecord): string {
   if (!record || Reflect.ownKeys(record).some(key => typeof key !== 'string' || !keys.includes(key))) throw new Error('unsafe_audit_record');
   if (record.failureCode !== undefined && !(BYTEDCLI_EXEC_ERROR_CODES as readonly unknown[]).includes(record.failureCode)) throw new Error('unsafe_audit_record');
   if (record.upstream !== undefined) parseBytedcliUpstreamDiagnostics(record.upstream);
-  if (!['intent', 'result'].includes(record.phase) || !['read', 'write', 'unknown'].includes(record.effect)
+  if (record.executionMode !== undefined && record.executionMode !== 'mixed'
+    || record.executionIdentity !== undefined && !['machine', 'actor', 'none'].includes(record.executionIdentity)
+    || record.success !== undefined && typeof record.success !== 'boolean'
+    || record.dispatched !== undefined && typeof record.dispatched !== 'boolean'
+    || record.resultRevision !== undefined && (!Number.isSafeInteger(record.resultRevision) || record.resultRevision < 1)
+    || record.command !== undefined && (!Array.isArray(record.command) || record.command.length > 32
+      || record.command.some(value => typeof value !== 'string' || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)))) throw new Error('unsafe_audit_record');
+  if (!['intent', 'result'].includes(record.phase) || !['read', 'write', 'unknown', 'help', 'auth'].includes(record.effect)
     || !['machine', 'local', 'platform'].includes(record.source)
     || !/^sha256:[A-Za-z0-9_-]+$/.test(record.accountFingerprint) || !/^sha256:[A-Za-z0-9_-]+$/.test(record.inputDigest)
     || !Number.isSafeInteger(record.workerGeneration) || !Number.isSafeInteger(record.dispatchAttempt)) throw new Error('unsafe_audit_record');

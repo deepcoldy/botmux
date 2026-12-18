@@ -21,6 +21,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
+import { normalizeTraceGroupSettings, validateTraceGroupNameRegex } from '../utils/trace-group-regex.js';
 import { expandHomePath } from '../utils/working-dir.js';
 
 // ─── Manual binding ───────────────────────────────────────────────────────
@@ -190,6 +191,7 @@ export async function updateBotDefaultOncall(
     const traceThreadFollowup = normalizeTraceFollowup(prior?.traceThreadFollowup);
     const traceChatFollowup = normalizeTraceFollowup(prior?.traceChatFollowup);
     next = {
+      ...normalizeTraceGroupSettings(prior),
       ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
       ...(traceChatFollowup ? { traceChatFollowup } : {}),
       enabled: !!patch.enabled,
@@ -239,8 +241,9 @@ export async function setWorkingDirMode(
   autoWorktreeNotify?: boolean,
   traceDir?: string,
   traceBytedcli?: boolean,
+  autoWorktreeFailClosed?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
@@ -249,6 +252,9 @@ export async function setWorkingDirMode(
   if (autoWorktreeNotify !== undefined && typeof autoWorktreeNotify !== 'boolean') {
     return { ok: false, reason: 'invalid_auto_worktree_notify' };
   }
+  if (autoWorktreeFailClosed !== undefined && typeof autoWorktreeFailClosed !== 'boolean') {
+    return { ok: false, reason: 'invalid_auto_worktree_fail_closed' };
+  }
 
   const dir = (workingDir ?? '').trim();
   // The toggle only rides along with 'default' mode; force it off otherwise.
@@ -256,12 +262,14 @@ export async function setWorkingDirMode(
   let nextOncall: BotDefaultOncall | null = null;
   let nextWorkingDir: string | null = null;
   let nextAutoWorktreeNotify = true;
+  let nextAutoWorktreeFailClosed = false;
   let removedAutoboundChats: string[] = [];
 
   const r = await rmwBotEntry<{
     nextOncall: BotDefaultOncall;
     nextWorkingDir: string | null;
     nextAutoWorktreeNotify: boolean;
+    nextAutoWorktreeFailClosed: boolean;
     removedAutoboundChats: string[];
   }>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
@@ -274,6 +282,7 @@ export async function setWorkingDirMode(
       nextWorkingDir = mode === 'default' ? dir : null;
     }
     const nextTraceDir = (mode === 'oncall' ? traceDir ?? prior?.traceDir : prior?.traceDir)?.trim();
+    Object.assign(nextOncall, normalizeTraceGroupSettings(prior));
     if (nextTraceDir) nextOncall.traceDir = nextTraceDir;
     if (nextTraceDir && nextTraceDir === prior?.traceDir && prior.traceRetentionDays) nextOncall.traceRetentionDays = prior.traceRetentionDays;
     // Explicit Dashboard value wins; an omitted value (older callers) keeps the
@@ -322,7 +331,12 @@ export async function setWorkingDirMode(
     if (autoWorktreeNotify === false) entry.defaultWorkingDirAutoWorktreeNotify = false;
     else if (autoWorktreeNotify === true) delete entry.defaultWorkingDirAutoWorktreeNotify;
     nextAutoWorktreeNotify = entry.defaultWorkingDirAutoWorktreeNotify !== false;
-    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, removedAutoboundChats } };
+    // Fail-closed defaults off: persist only the explicit true (equal-to-default
+    // false is deleted) so bots.json stays clean. Omitted value preserves prior.
+    if (autoWorktreeFailClosed === true) entry.defaultWorkingDirAutoWorktreeFailClosed = true;
+    else if (autoWorktreeFailClosed === false) delete entry.defaultWorkingDirAutoWorktreeFailClosed;
+    nextAutoWorktreeFailClosed = entry.defaultWorkingDirAutoWorktreeFailClosed === true;
+    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats } };
   }, {
     onCommitted: () => {
       // Publish after rename while still holding the write lock. Lock teardown
@@ -332,6 +346,7 @@ export async function setWorkingDirMode(
       bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
       bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
       bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
+      bot.config.defaultWorkingDirAutoWorktreeFailClosed = nextAutoWorktreeFailClosed || undefined;
       if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
         bot.config.oncallChats = bot.config.oncallChats.filter(
           c => !removedAutoboundChats.includes(c.chatId),
@@ -348,7 +363,7 @@ export async function setWorkingDirMode(
       ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
       : ''),
   );
-  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify };
+  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed };
 }
 
 /**
@@ -464,15 +479,34 @@ export function _readRawConfigSyncForTesting(path: string): any[] {
 
 /** Saving trace preferences must never advance the auto-bind cutoff. */
 export async function setOncallTraceSettings(appId: string, traceDir: string, days: number, current: () => boolean,
-  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown) {
+  traceBytedcli?: boolean, traceThreadFollowup?: unknown, traceChatFollowup?: unknown,
+  traceGroupNameRegex?: string, traceGroupNameRegexEnabled?: boolean) {
   const bot = getBot(appId);
+  traceDir = traceDir.trim();
   if (![0, 7, 30, 90].includes(days) || (!traceDir && days)) throw new Error('invalid_trace_retention');
   const check = () => { if (!current()) throw new Error('owner_required'); };
   let next: BotDefaultOncall;
   const result = await rmwBotEntry(appId, entry => {
     check();
-    if (entry.defaultOncall?.enabled !== true) throw new Error('oncall_required');
-    next = { ...entry.defaultOncall };
+    const prior: BotDefaultOncall | undefined = entry.defaultOncall;
+    const workingDir = typeof prior?.workingDir === 'string' ? prior.workingDir : '';
+    next = {
+      ...prior, enabled: prior?.enabled === true && !!workingDir, workingDir,
+      since: prior ? prior.since ?? 0 : Date.now(),
+    };
+    if (traceGroupNameRegexEnabled !== undefined) {
+      if (typeof traceGroupNameRegexEnabled !== 'boolean') throw new Error('invalid_trace_group_regex');
+      next.traceGroupNameRegexEnabled = traceGroupNameRegexEnabled;
+    }
+    if (traceGroupNameRegex !== undefined) {
+      if (typeof traceGroupNameRegex !== 'string') throw new Error('invalid_trace_group_regex');
+      const pattern = traceGroupNameRegex.trim();
+      if (pattern && !validateTraceGroupNameRegex(pattern)) throw new Error('invalid_trace_group_regex');
+      if (pattern) next.traceGroupNameRegex = pattern;
+      else delete next.traceGroupNameRegex;
+    }
+    if (next.traceGroupNameRegexEnabled === true && (traceDir || traceGroupNameRegex !== undefined)
+      && !validateTraceGroupNameRegex(next.traceGroupNameRegex)) throw new Error('invalid_trace_group_regex');
     const followup = traceThreadFollowup === undefined
       ? normalizeTraceFollowup(next.traceThreadFollowup) : parseTraceFollowup(traceThreadFollowup);
     if (followup) next.traceThreadFollowup = followup;

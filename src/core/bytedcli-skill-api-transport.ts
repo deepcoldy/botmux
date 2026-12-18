@@ -282,7 +282,7 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
           }
           const httpOk = !!response.statusCode && response.statusCode >= 200 && response.statusCode < 300;
           const chunks: Buffer[] = []; let size = 0;
-          const sse = httpOk && api.id === 'skill-api.mindai.tasks.events';
+          const sse = httpOk && api.responseMode === 'sse';
           let sseTimer: ReturnType<typeof setTimeout> | undefined;
           let errorBodyTimer: ReturnType<typeof setTimeout> | undefined;
           const clearErrorBodyTimer = () => { if (errorBodyTimer) { clearTimeout(errorBodyTimer); errorBodyTimer = undefined; } };

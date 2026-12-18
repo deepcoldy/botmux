@@ -106,6 +106,8 @@ export const dashboardRoutes: DashboardRoute[] = [
   pageRoute('settings', '#/settings', () => import('./settings-page.js'), 'renderSettingsPage'),
   pageRoute('bot-defaults', '#/bot-defaults', () => import('./bot-defaults-page.js'), 'renderBotDefaultsPage', false, { syncQueryInPlace: true }),
   pageRoute('authorizations', '#/authorizations', () => import('./trigger-user-auth-page.js'), 'renderTriggerUserAuthPage'),
+  pageRoute('bytedcli-audit', '#/bytedcli-audit', () => import('./bytedcli-audit-page.js'), 'renderBytedcliAuditPage'),
+  pageRoute('bytedcli-config', '#/bytedcli-config', () => import('./bytedcli-config-page.js'), 'renderBytedcliConfigPage'),
   // `#/agents`（复数）：`#/agent` 会被 startsWith 匹配吞掉 `#/agent-workbench`。
   pageRoute('agents', '#/agents', () => import('./agents-page.js'), 'renderAgentsPage'),
   pageRoute('skills', '#/skills', () => import('./skills-page.js'), 'renderSkillsPage'),

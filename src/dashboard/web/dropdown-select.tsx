@@ -5,6 +5,7 @@ import {
   commitDropdownChoice,
   DEFAULT_POPUP_PLACEMENT,
   DropdownOptionContent,
+  dropdownItemClassName,
   dropdownPopupPlacement,
   dropdownRootClassName,
   DropdownTriggerValue,
@@ -68,7 +69,7 @@ export default function DropdownSelect(props: DropdownMenuProps<string>): React.
               {props.options.map(option => (
                 <Select.Item
                   key={option.value}
-                  className="sect-sort-item"
+                  className={dropdownItemClassName(option)}
                   value={option.value}
                   disabled={option.disabled}
                   label={typeof option.label === 'string' ? option.label : undefined}

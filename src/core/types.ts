@@ -503,6 +503,20 @@ export interface DaemonSession {
    *  chat metadata this is trusted routing context and cannot be reconstructed
    *  from group text. In-memory only; cleared with the opening buffers. */
   pendingGroupJoinContext?: GroupJoinContext;
+  groupJoinStatusCard?: {
+    turnId: string;
+    /** Durable intent identity, used to fence retries and receipt cleanup. */
+    uuid?: string;
+    /** First observed terminal outcome; retained even if its SQLite write fails. */
+    outcome?: 'completed' | 'incomplete';
+    delivery?: Promise<string | undefined>;
+    /** The terminal PATCH is currently in flight; a failure releases this. */
+    settlement?: Promise<void>;
+    retryTimer?: ReturnType<typeof setTimeout>;
+    retryAttempts?: number;
+    /** Set only after a confirmed terminal write, or to veto pre-publication. */
+    settled?: true;
+  };
   /** Exact host-signed caller paired with pendingGroupJoinContext while repo or
    *  worktree setup delays the first fork. Never persisted or reconstructed. */
   pendingTrustedCaller?: TrustedCaller;
@@ -526,6 +540,7 @@ export interface DaemonSession {
    *  the next turn instead of being dropped. In-memory only, like
    *  pendingRawInput. */
   pendingFollowUpInput?: {
+    compactRole?: CliTurnPayload['compactRole'];
     displayText?: string;
     userPrompt: string;
     cliInput: string;
@@ -710,6 +725,8 @@ export interface DaemonSession {
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
   turnReceivedAtMs?: Map<string, number>;
+  /** Dispatch observations only. Prompt builders never consult outstanding turns. */
+  compactRoleObservations?: Map<string, NonNullable<CliTurnPayload['compactRole']>>;
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;

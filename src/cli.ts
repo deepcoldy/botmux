@@ -3729,6 +3729,7 @@ async function cmdStart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   if (allowEmpty) {
     const validation = validateBotConfigEntries(initialBots);
@@ -4251,6 +4252,7 @@ async function cmdRestart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   const initialValidation = validateBotConfigEntries(initialBots);
   if (!initialValidation.ok) {
@@ -7495,6 +7497,87 @@ async function cmdDelete(): Promise<void> {
   }
   console.log(`\n已关闭 ${closed} 个会话${offline ? `（${offline} 个离线收口）` : ''}${failed ? `，${failed} 个失败` : ''}${residual ? `，${residual} 个有残留需人工清理` : ''}`);
   if (failed > 0) process.exitCode = 1;
+}
+
+/**
+ * `botmux protected-topic enable|rollback|check` — migrate ONE existing topic
+ * to the generic protected-result plugin-slot delivery, or roll one committed
+ * migration back. Host-only; the owning bot must be stopped (the store must not
+ * be held). See services/protected-topic-migration.ts.
+ */
+async function cmdProtectedTopic(argv: string[]): Promise<void> {
+  const usage = [
+    '用法:',
+    '  botmux protected-topic check    --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic enable   --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic rollback --bot <appId> --session <完整会话ID> --migration <迁移编号>',
+    '  会话所属机器人必须已停止（botmux stop-bot），一次只处理一个话题。',
+    '  注意：enable 只改变该话题迁移之后的结果投递，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容；rollback 仅还原策略字段。',
+  ].join('\n');
+  const sub = argv[0];
+  const flag = (name: string): string | undefined => {
+    const i = argv.indexOf(name);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const appId = flag('--bot');
+  const sessionId = flag('--session');
+  const migrationId = flag('--migration');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (!['check', 'enable', 'rollback'].includes(sub ?? '') || !appId || !sessionId || !uuid.test(sessionId)
+      || (sub === 'rollback' && !migrationId)) {
+    console.error(usage);
+    process.exit(1);
+  }
+  if (isolatedCliProcess()) {
+    console.error(`❌ ${ISOLATED_CLI_OFFLINE_ERROR}`);
+    process.exit(1);
+  }
+  const migration = await import('./services/protected-topic-migration.js');
+  const { readFleetStatus, fleetCommandPath, resolveFleetBotByAppId } = await import('./core/fleet-runtime.js');
+  const { readFleetCommands } = await import('./core/fleet-command-queue.js');
+  const { readSessionRowSnapshot } = await import('./services/session-store.js');
+  const { getLoadedConfigPath } = await import('./bot-registry.js');
+  const dataDir = resolveDataDir();
+  const loadConfig = (): import('./services/protected-topic-migration.js').ProtectedTopicConfig => ({
+    bot: loadBotConfigs().find(b => b.larkAppId === appId) as import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined,
+  });
+  // Resolve once to learn which bots config file is authoritative; the real
+  // read happens again inside the stop window.
+  loadConfig();
+  const window = migration.fleetStopWindow({
+    fleetLockTarget: PM2_FLEET_MUTATION_LOCK_TARGET,
+    configLockTargets: [getLoadedConfigPath() ?? BOTS_JSON_FILE, globalConfigPath()],
+    member: { appId: appId!, name: resolveFleetBotByAppId(appId!)?.name },
+    readStatus: () => readFleetStatus(),
+    readCommands: () => readFleetCommands(fleetCommandPath()),
+  });
+  const report = (r: { outcome: string } & Record<string, unknown>): never => {
+    const ok = r.outcome === 'applied' || r.outcome === 'rolled_back' || r.outcome === 'eligible';
+    console.log(JSON.stringify(r));
+    process.exit(ok ? 0 : 2);
+  };
+  // The operator-facing warning must not live only in --help/PR text: this
+  // migration changes future delivery only and can never retroactively isolate
+  // or remove history already in the model transcript.
+  if (sub === 'enable' || sub === 'rollback') {
+    console.error('⚠ 该操作只改变此话题之后的受保护结果投递策略，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容。');
+  }
+  if (sub === 'check') {
+    // Read-only: no locks, no schema bootstrap, no lease claim.
+    const read = readSessionRowSnapshot({ sessionId: sessionId!, larkAppId: appId! }, dataDir);
+    if (read.outcome !== 'ok') report(read);
+    const cfg = loadConfig();
+    const reasons = [
+      ...window.refusals(),
+      ...migration.protectedBotRefusals(cfg),
+      ...migration.protectedRowRefusals((read as { row: import('./types.js').Session }).row, cfg.bot),
+    ];
+    report(reasons.length ? { outcome: 'refused', reasons } : { outcome: 'eligible' });
+  }
+  if (sub === 'enable') {
+    report(migration.enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, window, loadConfig }) as { outcome: string });
+  }
+  report(migration.rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir, window }) as { outcome: string });
 }
 
 /**
@@ -25630,6 +25713,8 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
+  else if (__entrySubcommand === 'linbo-runner') await import('./linbo-runner.js');
+  else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
@@ -25643,6 +25728,9 @@ if (__entrySubcommand) {
   }
   else if (__entrySubcommand === 'bytedcli-exec-runner') {
     process.exit(await (await import('./cli/bytedcli-exec.js')).runBytedcliExecEntry(process.argv.slice(3)));
+  }
+  else if (__entrySubcommand === 'bytedcli-audit-runner') {
+    process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
   }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
@@ -26797,6 +26885,9 @@ if (managedOriginVerdict?.noTransport) {
   process.exit(2);
 }
 
+if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProcess()) {
+  (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
+}
 switch (command) {
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
@@ -26900,9 +26991,10 @@ switch (command) {
       break;
     }
     try {
-      const { ipcPort, sessionId } = resolveBotmuxAncestorContext();
+      const { ipcPort, fallbackIpcPort, sessionId } = resolveBotmuxAncestorContext();
       const actor = await resolveCurrentActor({
         ipcPort,
+        fallbackIpcPort,
         sessionId,
       });
       process.stdout.write(`${JSON.stringify(actor)}\n`);
@@ -27014,6 +27106,16 @@ switch (command) {
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
   case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
   case 'logs':    await cmdLogs(); break;
+  case 'bytedcli-audit': {
+    const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
+    process.exitCode = runBytedcliAuditCommand(process.argv.slice(3));
+    break;
+  }
+  case 'bytedcli-config': {
+    if(isolatedCliProcess()||isSessionScopedCliProcess())throw new Error('bytedcli-config is available only from a trusted host shell');
+    const {runBytedcliConfigCommand}=await import('./cli/bytedcli-config.js');
+    process.exitCode=runBytedcliConfigCommand(process.argv.slice(3));break;
+  }
   case 'status':  await cmdStatus(); break;
   case 'config-cas': {
     try {
@@ -27201,6 +27303,7 @@ switch (command) {
   case 'rm':      await cmdDelete(); break;
   case 'resume':  await cmdResume(); break;
   case 'suspend': await cmdSuspend(); break;
+  case 'protected-topic': await cmdProtectedTopic(process.argv.slice(3)); break;
   case 'maintenance': await cmdMaintenance(process.argv.slice(3)); break;
   case 'slash':   await cmdSlash(); break;
   case 'cd': {
