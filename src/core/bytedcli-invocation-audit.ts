@@ -31,6 +31,12 @@ export interface BytedcliInvocationRecord {
   readonly dispatched?: boolean; readonly exitCode?: number; readonly signal?: string; readonly durationMs?: number;
   readonly errorCode?: string;
 }
+export interface BytedcliInvocationIo {
+  readonly writeFileSync: typeof writeFileSync;
+  readonly fsyncSync: typeof fsyncSync;
+}
+const nodeInvocationIo: BytedcliInvocationIo = { writeFileSync, fsyncSync };
+
 const invocationKeys = new Set(['schema', 'phase', 'requestId', 'botAppId', 'sessionId', 'turnId', 'timestamp', 'command',
   'executionMode', 'executionIdentity', 'actorOpenId', 'actorUnionId', 'accountUsername', 'accountEmail', 'accountFingerprint','configRevision',
   'source', 'outcome', 'success', 'dispatched', 'exitCode', 'signal', 'durationMs', 'errorCode']);
@@ -49,7 +55,7 @@ function validInvocation(record: BytedcliInvocationRecord): boolean {
 }
 /** The launcher already creates and syncs the physical root before sandboxing.
  * An in-session append only needs access to that private root and its records. */
-function ensureInvocationDirectory(path: string, syncParent = false): void {
+function ensureInvocationDirectory(path: string, syncParent = false, sync: typeof fsyncSync = fsyncSync): void {
   if (!isAbsolute(path)) throw new Error('unsafe_audit_root');
   let created = false;
   try { mkdirSync(path, { mode: 0o700 }); created = true; }
@@ -59,24 +65,24 @@ function ensureInvocationDirectory(path: string, syncParent = false): void {
     || process.getuid && stat.uid !== process.getuid()) throw new Error('unsafe_audit_root');
   if (created || syncParent) {
     const parent = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { fsyncSync(parent); } finally { closeSync(parent); }
+    try { sync(parent); } finally { closeSync(parent); }
   }
 }
 
 /** Session-local observation, distinct from the broker's host-authority journal. */
-export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord): void {
+export function appendBytedcliInvocation(root: string, record: BytedcliInvocationRecord, io: BytedcliInvocationIo = nodeInvocationIo): void {
   if (!validInvocation(record)) throw new Error('unsafe_audit_record');
   const bytes = JSON.stringify(record) + '\n';
   if (Buffer.byteLength(bytes) > 16 * 1024) throw new Error('audit_record_limit');
-  ensureInvocationDirectory(root);
+  ensureInvocationDirectory(root, false, io.fsyncSync);
   const records = join(root, 'records');
-  ensureInvocationDirectory(records, true);
+  ensureInvocationDirectory(records, true, io.fsyncSync);
   const id = randomUUID(), pending = join(records, id + '.pending');
   const fd = openSync(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { writeFileSync(fd, bytes); fsyncSync(fd); renameSync(pending, join(records, id + '.json')); }
+  try { io.writeFileSync(fd, bytes); io.fsyncSync(fd); renameSync(pending, join(records, id + '.json')); }
   finally { closeSync(fd); }
   const directory = openSync(records, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { fsyncSync(directory); } finally { closeSync(directory); }
+  try { io.fsyncSync(directory); } finally { closeSync(directory); }
 }
 
 function readRecords(root: string): unknown[] {

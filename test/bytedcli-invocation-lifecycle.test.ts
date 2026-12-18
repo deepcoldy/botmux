@@ -1,12 +1,12 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, watch } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync, rmSync, watch, fsyncSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { BytedcliBroker } from '../src/core/bytedcli-broker.js';
 import { BytedcliBrokerAudit } from '../src/core/bytedcli-broker-audit.js';
-import { queryBytedcliInvocations, bytedcliInvocationRoot } from '../src/core/bytedcli-invocation-audit.js';
+import { queryBytedcliInvocations, bytedcliInvocationRoot, type BytedcliInvocationIo } from '../src/core/bytedcli-invocation-audit.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { BYTEDCLI_EXEC_SCHEMA } from '../src/cli/bytedcli-exec-protocol.js';
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -15,20 +15,8 @@ import { prepareTriggerUserCliEnv, publishActiveTurn, writeSessionIdentity } fro
 import { readDashboardBytedcliAudit } from '../src/dashboard/bytedcli-audit-api.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
-const fault = vi.hoisted(() => ({ root: '', resultFd: -1, resultFail: false }));
-vi.mock('node:fs', async importOriginal => {
-  const fs = await importOriginal<typeof import('node:fs')>();
-  return { ...fs, writeFileSync: (file: any, data: any, options: any) => {
-    fs.writeFileSync(file, data, options);
-    if (typeof file === 'number' && fault.resultFail && String(data).includes('"phase":"result"')
-      && fs.readlinkSync('/proc/self/fd/' + file).startsWith(fault.root)) fault.resultFd = file;
-  }, fsyncSync: (fd: number) => {
-    if (fault.resultFail && fd === fault.resultFd) throw Object.assign(new Error('fixture disk full on result fsync'), { code: 'ENOSPC' });
-    fs.fsyncSync(fd);
-  } };
-});
 const roots: string[] = []; const executors: BytedcliExecutor[] = []; const servers: IpcServerHandle[] = [];
-afterEach(async () => { fault.resultFail = false; fault.resultFd = -1; vi.useRealTimers(); vi.restoreAllMocks();
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks();
   for (const server of servers.splice(0)) await server.close();
   for (const exe of executors.splice(0)) await exe.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -138,9 +126,21 @@ describe('bytedcli invocation lifecycle', () => {
   });
   it('preserves native execution and reports unknown when result write fails after intent commit', async () => {
     vi.useFakeTimers({ toFake: ['Date'] }); const root = temp(), auditRoot = join(root, 'audit'), cli = join(root, 'cli');
-    writeFileSync(cli, '#!/bin/sh\nexit 0\n', { mode: 0o755 }); fault.root = auditRoot; fault.resultFail = true;
+    writeFileSync(cli, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    let resultFd = -1;
+    const io: BytedcliInvocationIo = {
+      writeFileSync: (file: any, data: any, options: any) => {
+        writeFileSync(file, data, options);
+        if (typeof file === 'number' && String(data).includes('"phase":"result"')
+          && readlinkSync('/proc/self/fd/' + file).startsWith(auditRoot)) resultFd = file;
+      },
+      fsyncSync: fd => {
+        if (fd === resultFd) throw Object.assign(new Error('fixture disk full on result fsync'), { code: 'ENOSPC' });
+        fsyncSync(fd);
+      },
+    };
     const error = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    expect(await runBytedcliAuditRunner([auditRoot, 'native-probe', 'cli_probe', 'native', cli, 'codebase', 'repo', 'list'])).toBe(0);
+    expect(await runBytedcliAuditRunner([auditRoot, 'native-probe', 'cli_probe', 'native', cli, 'codebase', 'repo', 'list'], io)).toBe(0);
     const rows = queryBytedcliInvocations([auditRoot]); expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ success: null, outcome: 'unknown' });
     expect(readdirSync(join(auditRoot, 'records')).some(name => name.endsWith('.pending'))).toBe(true);
     expect(error).toHaveBeenCalledWith('bytedcli: invocation audit result unavailable; intent retained\n');

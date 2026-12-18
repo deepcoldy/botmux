@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BytedcliRegistryStore } from '../src/core/bytedcli-registry-store.js';
+import { BytedcliRegistryStore, type BytedcliRegistryStoreIo } from '../src/core/bytedcli-registry-store.js';
 import { createBytedcliRegistrySeed } from '../src/core/bytedcli-registry-seed.js';
 import { parseBytedcliCommandRegistry } from '../src/core/bytedcli-command-registry.js';
 import { createBytedcliHostOperationPolicyReader } from '../src/core/bytedcli-host-operation-policy.js';
@@ -15,21 +15,24 @@ import { withBytedcliRegistry } from '../src/core/bytedcli-registry-host-context
 import type { BytedcliCommandRegistry } from '../src/core/bytedcli-config-types.js';
 import type { BytedcliCredentialLease } from '../src/core/bytedcli-broker-credentials.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { withFileLockSync } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
-const hooks = vi.hoisted(() => ({
+const hooks = {
   beforeOpen: undefined as ((path: unknown) => void) | undefined,
   beforeRename: undefined as ((from: unknown, to: unknown) => void) | undefined,
   beforeUnlink: undefined as ((path: unknown) => void) | undefined,
-}));
-vi.mock('node:fs', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual,
-    openSync: (...args: Parameters<typeof fs.openSync>) => { hooks.beforeOpen?.(args[0]); return actual.openSync(...args); },
-    renameSync: (...args: Parameters<typeof fs.renameSync>) => { hooks.beforeRename?.(...args); return actual.renameSync(...args); },
-    unlinkSync: (...args: Parameters<typeof fs.unlinkSync>) => { hooks.beforeUnlink?.(args[0]); return actual.unlinkSync(...args); },
-  };
-});
+};
+const storeIo: Partial<BytedcliRegistryStoreIo> = {
+  openSync: (...args: Parameters<typeof fs.openSync>) => { hooks.beforeOpen?.(args[0]); return fs.openSync(...args); },
+  renameSync: (...args: Parameters<typeof fs.renameSync>) => { hooks.beforeRename?.(...args); return fs.renameSync(...args); },
+  unlinkSync: (...args: Parameters<typeof fs.unlinkSync>) => { hooks.beforeUnlink?.(args[0]); return fs.unlinkSync(...args); },
+  withFileLockSync: (target, work, options) => {
+    hooks.beforeOpen?.(target + '.lock');
+    return withFileLockSync(target, work, options);
+  },
+};
+const makeStore = (directory: string, seed: () => BytedcliCommandRegistry) => new BytedcliRegistryStore(directory, seed, storeIo);
 
 const roots: string[] = [], children = new Set<ChildProcess>(), executors: BytedcliExecutor[] = [];
 afterEach(async () => {
@@ -49,7 +52,7 @@ const denyUnmatched = (registry: BytedcliCommandRegistry): BytedcliCommandRegist
 const pointer = (file: string): { revision: string } => JSON.parse(fs.readFileSync(file, 'utf8'));
 function fixture() {
   const directory = root(), seed = createBytedcliRegistrySeed();
-  const store = new BytedcliRegistryStore(directory, () => seed);
+  const store = makeStore(directory, () => seed);
   return { directory, seed, store };
 }
 function deferred() {
@@ -62,7 +65,7 @@ describe('registry publication and reconstruction', () => {
   it('keeps activation identity across reconstruction and advances it through rollback to the same content', () => {
     const { directory, seed, store } = fixture(), initial = store.read();
     const changed = store.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision);
-    const restarted = new BytedcliRegistryStore(directory, () => { throw new Error('seed_must_not_run'); });
+    const restarted = makeStore(directory, () => { throw new Error('seed_must_not_run'); });
     expect(restarted.read().activationRevision).toBe(changed.activationRevision);
     const restored = restarted.rollback(initial.revision, changed.revision, undefined, changed.activationRevision);
     expect(restored.registry).toEqual(initial.registry);
@@ -97,7 +100,7 @@ describe('registry publication and reconstruction', () => {
     hooks.beforeRename = (_from, to) => { if (to === store.active) throw new Error('injected_pointer_failure'); };
     expect(() => store.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision)).toThrow('injected_pointer_failure');
     hooks.beforeRename = undefined;
-    const restarted = new BytedcliRegistryStore(directory, () => { throw new Error('seed_must_not_run'); });
+    const restarted = makeStore(directory, () => { throw new Error('seed_must_not_run'); });
     expect(restarted.read().activationRevision).toBe(initial.activationRevision);
     const changed = restarted.apply(denyUnmatched(seed), initial.revision, undefined, initial.activationRevision);
     expect(changed.activationGeneration).toBeGreaterThan(initial.activationGeneration);
@@ -118,7 +121,7 @@ describe('registry publication and reconstruction', () => {
 
   it.each(['version', 'pointer'] as const)('reconstructs a first migration interrupted before publishing its %s', stage => {
     const { directory, seed, store } = fixture(), seeded = vi.fn(() => seed);
-    const initial = new BytedcliRegistryStore(directory, seeded), journal = join(store.directory, 'bootstrap.json');
+    const initial = makeStore(directory, seeded), journal = join(store.directory, 'bootstrap.json');
     hooks.beforeRename = (_from, to) => {
       if (stage === 'pointer' ? to === store.active : String(to).startsWith(store.versions + '/')) throw new Error('injected_publish_failure');
     };
@@ -126,11 +129,11 @@ describe('registry publication and reconstruction', () => {
     expect(fs.existsSync(journal)).toBe(true);
     hooks.beforeRename = undefined;
     const changedSeed = vi.fn(() => denyUnmatched(seed));
-    const recovered = new BytedcliRegistryStore(directory, changedSeed).read();
+    const recovered = makeStore(directory, changedSeed).read();
     expect(recovered.registry.unmatched.identity).toBe('actor');
     expect(seeded).toHaveBeenCalledTimes(1); expect(changedSeed).not.toHaveBeenCalled();
     expect(fs.existsSync(journal)).toBe(false);
-    expect(new BytedcliRegistryStore(directory, changedSeed).read().revision).toBe(recovered.revision);
+    expect(makeStore(directory, changedSeed).read().revision).toBe(recovered.revision);
     expect(changedSeed).not.toHaveBeenCalled();
   });
 
@@ -141,7 +144,7 @@ describe('registry publication and reconstruction', () => {
     const migrated = pointer(store.active).revision;
     expect(fs.existsSync(journal)).toBe(true);
     hooks.beforeUnlink = undefined;
-    const restarted = new BytedcliRegistryStore(directory, () => seed);
+    const restarted = makeStore(directory, () => seed);
     if (action === 'read') expect(restarted.read().revision).toBe(migrated);
     if (action === 'apply') restarted.apply(denyUnmatched(seed), migrated);
     if (action === 'rollback') expect(restarted.rollback(migrated, migrated).revision).toBe(migrated);
@@ -235,23 +238,23 @@ async function waitForFile(file: string): Promise<void> {
 function spawnWriter(directory: string, role: 'A' | 'B', expectedRevision: string) {
   const storeModule = new URL('../src/core/bytedcli-registry-store.ts', import.meta.url).href;
   const seedModule = new URL('../src/core/bytedcli-registry-seed.ts', import.meta.url).href;
+  const lockModule = new URL('../src/utils/file-lock.ts', import.meta.url).href;
   const source = `
-    import { createRequire, syncBuiltinESMExports } from 'node:module';
     import { join } from 'node:path';
-    const fs = createRequire(import.meta.url)('node:fs'), actual = {...fs};
+    import * as actual from 'node:fs';
     const directory=${JSON.stringify(directory)}, role=${JSON.stringify(role)}, expected=${JSON.stringify(expectedRevision)};
-    const active=join(directory,'registry','active.json'), versions=join(directory,'registry','versions')+'/';
+    const versions=join(directory,'registry','versions')+'/';
     function wait(file) { const deadline=Date.now()+8000; while(!actual.existsSync(file)) { if(Date.now()>deadline) throw new Error('child_rendezvous_timeout'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5); } }
-    const wrappers={
-      openSync:(path,...args)=>{if(role==='B'&&String(path)===active+'.lock')actual.writeFileSync(join(directory,'b-attempt'),'ready');return actual.openSync(path,...args);},
-      renameSync:(from,to)=>{if(role==='A'&&String(to).startsWith(versions)){actual.writeFileSync(join(directory,'a-candidate'),'ready');wait(join(directory,'release-a'));}return actual.renameSync(from,to);}
+    const {BytedcliRegistryStore}=await import(${JSON.stringify(storeModule)});
+    const {createBytedcliRegistrySeed}=await import(${JSON.stringify(seedModule)});
+    const {withFileLockSync}=await import(${JSON.stringify(lockModule)});
+    const io={
+      renameSync:(from,to)=>{if(role==='A'&&String(to).startsWith(versions)){actual.writeFileSync(join(directory,'a-candidate'),'ready');wait(join(directory,'release-a'));}return actual.renameSync(from,to);},
+      withFileLockSync:(target,work,options)=>{if(role==='B')actual.writeFileSync(join(directory,'b-attempt'),'ready');return withFileLockSync(target,work,options);},
     };
-    if(typeof Bun!=='undefined') { const {mock}=await import('bun:test');mock.module('node:fs',()=>({...actual,...wrappers})); }
-    else { Object.assign(fs,wrappers);syncBuiltinESMExports(); }
-    const {BytedcliRegistryStore}=await import(${JSON.stringify(storeModule)}), {createBytedcliRegistrySeed}=await import(${JSON.stringify(seedModule)});
     const seed=createBytedcliRegistrySeed();
     const candidate=role==='A'?{...seed,unmatched:{effect:'unknown',identity:'deny'}}:{...seed,catalogVersion:seed.catalogVersion+'-candidate',grammar:{...seed.grammar,catalogVersion:seed.catalogVersion+'-candidate'}};
-    try { const result=new BytedcliRegistryStore(directory,()=>seed).apply(candidate,expected);console.log(JSON.stringify({ok:true,revision:result.revision})); }
+    try { const result=new BytedcliRegistryStore(directory,()=>seed,io).apply(candidate,expected);console.log(JSON.stringify({ok:true,revision:result.revision})); }
     catch(error) { console.log(JSON.stringify({ok:false,error:error.message})); }
   `;
   const child = spawnTsEvalWithRepoImports(source, { stdio: ['ignore', 'pipe', 'pipe'] }); children.add(child);
@@ -282,7 +285,7 @@ it('serializes two real processes after one passes CAS but before its candidate 
 async function runtimeFixture() {
   const directory = root(), privateRoot = join(directory, 'private'), bots = join(directory, 'bots.json');
   fs.writeFileSync(bots, '[]'); vi.stubEnv('BOTS_CONFIG', bots);
-  const reader = createBytedcliHostOperationPolicyReader(privateRoot), store = new BytedcliRegistryStore(privateRoot, createBytedcliRegistrySeed);
+  const reader = createBytedcliHostOperationPolicyReader(privateRoot), store = makeStore(privateRoot, createBytedcliRegistrySeed);
   expect(reader().errorCode).toBeUndefined();
   const start = readProcessStartIdentity(process.pid)!;
   const ds: any = { session: { sessionId: 'registry-runtime', status: 'active', backendType: 'pty' }, larkAppId: 'cli_registry_runtime', chatId: 'oc_registry_runtime', workerGeneration: 1,

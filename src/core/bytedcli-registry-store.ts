@@ -19,6 +19,16 @@ export interface BytedcliRegistrySnapshot extends BytedcliRegistryVersion {
 interface Version extends BytedcliRegistryVersion { readonly schema:'botmux.bytedcli-registry-version.v1' }
 interface Active { schema:'botmux.bytedcli-registry-active.v1';revision:string;generation?:number }
 interface ActiveSnapshot { revision:string;generation:number;activationRevision:string }
+/** Instance-scoped synchronous IO makes crash interleavings testable without module mocks. */
+export interface BytedcliRegistryStoreIo {
+  readonly openSync: typeof openSync;
+  readonly writeFileSync: typeof writeFileSync;
+  readonly fsyncSync: typeof fsyncSync;
+  readonly renameSync: typeof renameSync;
+  readonly unlinkSync: typeof unlinkSync;
+  readonly withFileLockSync: typeof withFileLockSync;
+}
+const nodeRegistryStoreIo: BytedcliRegistryStoreIo = { openSync, writeFileSync, fsyncSync, renameSync, unlinkSync, withFileLockSync };
 const hash=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const validRevision=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 function statOwned(path:string,maxBytes:number) {
@@ -27,9 +37,9 @@ function statOwned(path:string,maxBytes:number) {
     ||process.getuid&&stat.uid!==process.getuid()||stat.size>maxBytes)throw new Error('unsafe_registry_file');
   return stat;
 }
-function readPrivate(path:string,maxBytes:number,captureIdentity?:(identity:string)=>void):unknown {
+function readPrivate(path:string,maxBytes:number,io:BytedcliRegistryStoreIo,captureIdentity?:(identity:string)=>void):unknown {
   const observed=statOwned(path,maxBytes);
-  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+  const fd=io.openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before=fstatSync(fd); if(!before.isFile()||before.size>maxBytes||before.nlink!==1||(before.mode&0o777)!==0o600
       ||process.getuid&&before.uid!==process.getuid()||before.ino!==observed.ino||before.dev!==observed.dev)throw new Error('unsafe_registry_file');
@@ -39,25 +49,31 @@ function readPrivate(path:string,maxBytes:number,captureIdentity?:(identity:stri
     return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
   }finally{closeSync(fd);}
 }
-function syncDirectory(path:string) {const fd=openSync(path,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);try{fsyncSync(fd);}finally{closeSync(fd);}}
-function writePrivate(path:string,value:unknown) {
+function syncDirectory(path:string,io:BytedcliRegistryStoreIo) {const fd=io.openSync(path,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);try{io.fsyncSync(fd);}finally{closeSync(fd);}}
+function writePrivate(path:string,value:unknown,io:BytedcliRegistryStoreIo) {
   const pending=join(dirname(path),'.'+randomUUID()+'.pending');
-  const fd=openSync(pending,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
-  try{writeFileSync(fd,JSON.stringify(value)+'\n');fsyncSync(fd);}finally{closeSync(fd);}
-  renameSync(pending,path);syncDirectory(dirname(path));
+  const fd=io.openSync(pending,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
+  try{io.writeFileSync(fd,JSON.stringify(value)+'\n');io.fsyncSync(fd);}finally{closeSync(fd);}
+  io.renameSync(pending,path);syncDirectory(dirname(path),io);
 }
 /** Candidates and active pointer share a private root; a committed pointer is last. */
 export class BytedcliRegistryStore {
   private readonly cache=new Map<string,{identity:string;version:Version}>();
   readonly directory:string; readonly versions:string;readonly active:string;
-  constructor(readonly privateRoot:string,readonly seed:()=>BytedcliCommandRegistry) {
+  private readonly io:BytedcliRegistryStoreIo;
+  constructor(readonly privateRoot:string,readonly seed:()=>BytedcliCommandRegistry,io:Partial<BytedcliRegistryStoreIo>={}) {
+    this.io={...nodeRegistryStoreIo,...io};
     if(!isAbsolute(privateRoot)||resolve(privateRoot)!==privateRoot)throw new Error('unsafe_registry_root');
     this.directory=join(privateRoot,'registry');this.versions=join(this.directory,'versions');this.active=join(this.directory,'active.json');
   }
-  private prepare() {ensureBytedcliPrivateDirectory(this.privateRoot);ensureBytedcliPrivateDirectory(this.directory);ensureBytedcliPrivateDirectory(this.versions);}
+  private prepare() {
+    ensureBytedcliPrivateDirectory(this.privateRoot,this.io.fsyncSync);
+    ensureBytedcliPrivateDirectory(this.directory,this.io.fsyncSync);
+    ensureBytedcliPrivateDirectory(this.versions,this.io.fsyncSync);
+  }
   private locked<T>(work:()=>T):T {
     this.prepare();const before=lstatSync(this.directory),versions=lstatSync(this.versions);
-    return withFileLockSync(this.active,()=>{
+    return this.io.withFileLockSync(this.active,()=>{
       this.prepare();const after=lstatSync(this.directory),currentVersions=lstatSync(this.versions);
       if(before.dev!==after.dev||before.ino!==after.ino||versions.dev!==currentVersions.dev||versions.ino!==currentVersions.ino)throw new Error('registry_changed');
       return work();
@@ -65,7 +81,7 @@ export class BytedcliRegistryStore {
   }
   private activeState():ActiveSnapshot|undefined {
     try{
-      let identity='';const p=readPrivate(this.active,4096,value=>identity=value) as Active;
+      let identity='';const p=readPrivate(this.active,4096,this.io,value=>identity=value) as Active;
       const generation=p.generation===undefined?0:p.generation;
       if(p.schema!=='botmux.bytedcli-registry-active.v1'||!validRevision(p.revision)
         ||!Number.isSafeInteger(generation)||generation<0)throw new Error('invalid_registry_pointer');
@@ -81,7 +97,7 @@ export class BytedcliRegistryStore {
   private activate(revision:string,current?:ActiveSnapshot):ActiveSnapshot {
     const generation=(current?.generation??0)+1;
     if(!Number.isSafeInteger(generation))throw new Error('invalid_registry_pointer');
-    writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision,generation});
+    writePrivate(this.active,{schema:'botmux.bytedcli-registry-active.v1',revision,generation},this.io);
     const published=this.activeState();
     if(!published||published.revision!==revision||published.generation!==generation)throw new Error('registry_changed');
     return published;
@@ -92,17 +108,17 @@ export class BytedcliRegistryStore {
   private consumeCommittedBootstrap():void {
     const journal=join(this.directory,'bootstrap.json');
     if(!existsSync(journal)||!this.activeState())return;
-    const row=readPrivate(journal,BYTEDCLI_REGISTRY_MAX_BYTES+4096) as Version;
+    const row=readPrivate(journal,BYTEDCLI_REGISTRY_MAX_BYTES+4096,this.io) as Version;
     if(row.schema!=='botmux.bytedcli-registry-version.v1'||row.migration?.state!=='migrated'
       ||row.revision!==hash(parseBytedcliCommandRegistry(row.registry)))throw new Error('invalid_registry_bootstrap');
-    unlinkSync(journal);syncDirectory(this.directory);
+    this.io.unlinkSync(journal);syncDirectory(this.directory,this.io);
   }
   private version(revision:string):Version {
     if(!validRevision(revision))throw new Error('invalid_registry_revision');
     const file=join(this.versions,revision+'.json'),stat=statOwned(file,BYTEDCLI_REGISTRY_MAX_BYTES+4096);
     const identity=[stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':');
     const cached=this.cache.get(revision);if(cached?.identity===identity)return cached.version;
-    const raw=readPrivate(file,BYTEDCLI_REGISTRY_MAX_BYTES+4096) as Version;
+    const raw=readPrivate(file,BYTEDCLI_REGISTRY_MAX_BYTES+4096,this.io) as Version;
     if(raw.schema!=='botmux.bytedcli-registry-version.v1'||raw.revision!==revision||typeof raw.createdAt!=='string'
       ||!['migrated','configured'].includes(raw.migration?.state))throw new Error('invalid_registry_version');
     const registry=parseBytedcliCommandRegistry(raw.registry);
@@ -118,7 +134,7 @@ export class BytedcliRegistryStore {
         const journal=join(this.directory,'bootstrap.json');
         let version:Version;
         if(existsSync(journal)){
-          version=readPrivate(journal,BYTEDCLI_REGISTRY_MAX_BYTES+4096) as Version;
+          version=readPrivate(journal,BYTEDCLI_REGISTRY_MAX_BYTES+4096,this.io) as Version;
           const registry=parseBytedcliCommandRegistry(version.registry);
           if(version.schema!=='botmux.bytedcli-registry-version.v1'||version.revision!==hash(registry)||version.migration?.state!=='migrated')throw new Error('invalid_registry_bootstrap');
           version={...version,registry};
@@ -128,11 +144,11 @@ export class BytedcliRegistryStore {
           const registry=parseBytedcliCommandRegistry(this.seed());
           version={schema:'botmux.bytedcli-registry-version.v1',registry,revision:hash(registry),createdAt:new Date().toISOString(),
             migration:{state:'migrated',source:'legacy-equivalent'}};
-          writePrivate(journal,version);
+          writePrivate(journal,version,this.io);
         }
-        writePrivate(join(this.versions,version.revision+'.json'),version);
+        writePrivate(join(this.versions,version.revision+'.json'),version,this.io);
         active=this.activate(version.revision);
-        unlinkSync(journal);syncDirectory(this.directory);
+        this.io.unlinkSync(journal);syncDirectory(this.directory,this.io);
       });
     }
     return this.snapshot(active!);
@@ -149,7 +165,7 @@ export class BytedcliRegistryStore {
         ||expectedActivationRevision!==undefined&&current.activationRevision!==expectedActivationRevision)throw new Error('config_changed');
       const revision=hash(registry);if(revision===current.revision){beforeActivate?.();this.assertActiveUnchanged(current);return this.snapshot(current);}
       const version:Version={schema:'botmux.bytedcli-registry-version.v1',registry,revision,createdAt:new Date().toISOString(),migration:{state:'configured'}};
-      const file=join(this.versions,revision+'.json');if(!existsSync(file))writePrivate(file,version);else this.version(revision);
+      const file=join(this.versions,revision+'.json');if(!existsSync(file))writePrivate(file,version,this.io);else this.version(revision);
       beforeActivate?.();
       this.assertActiveUnchanged(current);
       return this.snapshot(this.activate(revision,current));

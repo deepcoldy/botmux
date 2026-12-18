@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:os';
-import { appendBytedcliInvocation, type BytedcliInvocationRecord } from '../core/bytedcli-invocation-audit.js';
+import { appendBytedcliInvocation, type BytedcliInvocationIo, type BytedcliInvocationRecord } from '../core/bytedcli-invocation-audit.js';
 import { bytedcliAuditCommand } from '../core/bytedcli-audit-command.js';
 
 /** Observe a generated identity wrapper without taking over its identity decisions. */
-export async function runBytedcliAuditRunner(args: readonly string[]): Promise<number> {
+export async function runBytedcliAuditRunner(args: readonly string[], io?: BytedcliInvocationIo): Promise<number> {
   const [root, sessionId, botAppId, mode, executable, ...argv] = args;
   if (!root || !sessionId || !executable || !['user', 'native'].includes(mode ?? '')) return 77;
   const started = Date.now();
@@ -14,7 +14,7 @@ export async function runBytedcliAuditRunner(args: readonly string[]): Promise<n
     sessionId, botAppId: botAppId ?? '', timestamp: new Date().toISOString(), command: bytedcliAuditCommand(argv),
     executionMode: mode as 'user' | 'native', executionIdentity: mode === 'native' ? 'machine' : 'none',
   };
-  try { appendBytedcliInvocation(root, base); }
+  try { appendBytedcliInvocation(root, base, io); }
   catch { process.stderr.write('bytedcli: invocation audit unavailable; command was not executed\n'); return 77; }
   let identity = base.executionIdentity, actorOpenId: string | undefined, turnId: string | undefined;
   let dispatched = mode === 'native';
@@ -57,7 +57,7 @@ export async function runBytedcliAuditRunner(args: readonly string[]): Promise<n
       executionIdentity: identity, ...(actorOpenId ? { actorOpenId } : {}), ...(turnId ? { turnId } : {}),
       dispatched: dispatched && !spawnError, outcome: result.signal ? 'unknown' : exitCode === 0 ? 'completed' : spawnError || !dispatched ? 'rejected' : 'failed',
       success: result.signal ? null : exitCode === 0, exitCode, ...(result.signal ? { signal: result.signal } : {}),
-      durationMs: Date.now() - started });
+      durationMs: Date.now() - started }, io);
   } catch { process.stderr.write('bytedcli: invocation audit result unavailable; intent retained\n'); }
   return exitCode;
 }
