@@ -232,6 +232,8 @@ export interface AutoWorktreeResult {
 
 export interface MaybeCreateWorktreeCtx {
   isBotDefaultDir: boolean;
+  /** A caller-supplied seed for independent jobs that share a title. */
+  slug?: string;
   title?: string;
   prompt?: string;
   locale: Locale;
@@ -360,7 +362,7 @@ export async function maybeCreateDefaultWorktree(
 
   if (notifyProgress && !ctx.suppressCreatingNotice) await notify(t('worktree.auto_creating', undefined, ctx.locale));
   try {
-    const slug = ctx.branch ? undefined : await worktreeSlugFromContextAI(ctx.title, ctx.prompt);
+    const slug = ctx.branch ? undefined : ctx.slug ?? await worktreeSlugFromContextAI(ctx.title, ctx.prompt);
     const createOpts = {
       slug,
       branch: ctx.branch,

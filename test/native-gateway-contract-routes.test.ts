@@ -27,6 +27,7 @@ import {
   nativeGatewayInterruptPath,
   nativeGatewayProgressPath,
   nativeGatewayReminderStatePath,
+  nativeGatewayScheduleRegistrationPath,
   nativeGatewaySessionActionPath,
   nativeGatewaySlashPath,
   nativeGatewaySourceIdentityPath,
@@ -44,6 +45,7 @@ const SESSION_ACTIONS: NativeGatewaySessionAction[] = ['close', 'prune', 'restar
 
 const GATEWAY_REQUESTS: ReadonlyArray<[method: 'GET' | 'POST', path: string]> = [
   ['POST', NATIVE_GATEWAY_TRIGGER_PATH],
+  ['GET', nativeGatewayScheduleRegistrationPath(TRIGGER)],
   ['GET', nativeGatewayTriggerResultPath(SESSION, TRIGGER)],
   ['POST', nativeGatewayInterruptPath(SESSION, TRIGGER)],
   ['POST', nativeGatewaySlashPath(SESSION)],

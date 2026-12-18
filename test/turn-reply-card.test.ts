@@ -75,6 +75,19 @@ describe('one reply card per turn', () => {
   });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+  it('only repaints a live card on quiet transitions, never creates or reopens one', async () => {
+    const quiet = { kind: 'phase', phase: 'waiting', existingOnly: true } as const;
+    await store.update(key, quiet, io);
+    expect(io.send).not.toHaveBeenCalled();
+    await store.update(key, { kind: 'start' }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('waiting');
+    expect((await store.update(key, { ...quiet, phase: 'working' }, io)).record.phase).toBe('working');
+    expect(io.patch).toHaveBeenCalledTimes(2);
+    await store.update(key, { kind: 'phase', phase: 'stopping' }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('stopping');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
   // Native thinking that the barrier confirmed live carries passive progress.
   // 'legacy' = an older daemon/CLI barrier that resolves without a visibility answer.
   const nativeTurn = async (turnId: string, liveThinking: boolean | 'legacy' = true) => {
@@ -96,6 +109,20 @@ describe('one reply card per turn', () => {
     const card = JSON.parse(buildTurnReplyCard(record, presentation));
     return card.body.elements.find((element: any) => element.tag === 'collapsible_panel').elements[0].content as string;
   };
+
+  it('keeps active questions visible and allows quiet updates after an answer', async () => {
+    const quiet = { kind: 'phase', phase: 'waiting', existingOnly: true } as const;
+    const entry = nativeAsk('question');
+    await store.update(key, { kind: 'start' }, io);
+    await store.update(key, { kind: 'ask', entry }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('working');
+    await store.update(key, { kind: 'ask', entry: { ...entry, result: {
+      kind: 'answered', answers: [['yes']], by: 'ou_user', comment: null, timedOut: false,
+    } } }, io);
+    expect((await store.update(key, quiet, io)).record.phase).toBe('waiting');
+    await store.update(key, { kind: 'ask', entry: nativeAsk('next') }, io);
+    expect((await store.update(key, { ...quiet, phase: 'working' }, io)).record.phase).toBe('working');
+  });
 
   // Assert branch selection through the i18n key and card structure rather
   // than pinning user-facing wording.
