@@ -108,12 +108,13 @@ it('delivers a signed Dashboard schedule on the original group socket and waits 
     const created = await dashboard.schedule(bot.connectionId, create);
     if (!created.ok || !created.task) throw Error('missing created task');
     const id = created.task.id;
-    expect(await dashboard.schedule(bot.connectionId, { action: 'run', id })).toMatchObject({ ok: true });
+    const run = { action: 'run' as const, id, expectedRevision: created.task.revision };
+    expect(await dashboard.schedule(bot.connectionId, run)).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(socket.deliveries).toHaveLength(1), { timeout: 10_000 });
     const [delivery] = socket.deliveries;
     expect(delivery.body).toMatchObject({ chatid: chatId, markdown: { content: 'fixture-output' } });
     expect((await dashboard.listSchedules()).bots[0].tasks).toMatchObject([{ id, lastStatus: 'running' }]);
-    expect(await dashboard.schedule(bot.connectionId, { action: 'run', id }))
+    expect(await dashboard.schedule(bot.connectionId, run))
       .toMatchObject({ ok: false, error: 'wecom_schedule_already_running' });
     socket.frame({ headers: delivery.headers, errcode: 0 });
     await vi.waitFor(async () => {

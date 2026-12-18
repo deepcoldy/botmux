@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { WecomScheduleBot, WecomScheduleRequest } from '../../im/wecom/contract/gateway-control.js';
+import type { WecomScheduleBot, WecomScheduleRequest, WecomScheduleTask } from '../../im/wecom/contract/gateway-control.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { useProviderRoster } from './provider-roster.js';
 import { ui, t } from './ui.js';
@@ -32,6 +32,7 @@ export function wecomScheduleError(error: string): string {
     case 'invalid_request':
     case 'invalid_time':
     case 'group_unavailable':
+    case 'stale':
     case 'already_running':
     case 'not_found':
     case 'unavailable':
@@ -49,6 +50,14 @@ interface Snapshot {
   unavailableCount: number;
 }
 
+function isScheduleTask(value: unknown): value is WecomScheduleTask {
+  const task = value as Partial<WecomScheduleTask> | null;
+  return typeof task?.id === 'string' && typeof task.revision === 'string'
+    && typeof task.name === 'string' && typeof task.prompt === 'string'
+    && typeof task.schedule === 'string' && typeof task.chatId === 'string'
+    && typeof task.enabled === 'boolean' && typeof task.parsed?.kind === 'string';
+}
+
 /** The gateway owns these rows. Never inject them into the Lark SSE store:
  * its reconciliation and its action routes both identify tasks by bare id. */
 export function useWecomSchedules() {
@@ -58,6 +67,24 @@ export function useWecomSchedules() {
   const [failed, setFailed] = useState(false);
   const request = useRef<AbortController | null>(null);
   const active = useRef(false);
+
+  // Close the editor on the acknowledged definition, without waiting for all
+  // gateways to refresh. A late reply cannot replace a newer edit or deletion.
+  function applySave(connectionId: string, task: unknown, previous?: { taskId: string; revision: string }) {
+    if (!active.current || !isScheduleTask(task) || (previous && previous.taskId !== task.id)) return;
+    setSnapshot(current => {
+      if (!current) return current;
+      const bots = current.bots.map(bot => {
+        if (bot.connectionId !== connectionId) return bot;
+        const index = bot.tasks.findIndex(row => row.id === task.id);
+        if (previous ? bot.tasks[index]?.revision !== previous.revision : index !== -1) return bot;
+        const tasks = [...bot.tasks];
+        tasks[index === -1 ? tasks.length : index] = task;
+        return { ...bot, tasks };
+      });
+      return { ...current, bots };
+    });
+  }
 
   const refresh = useCallback(async () => {
     if (!active.current) return;
@@ -70,7 +97,8 @@ export function useWecomSchedules() {
       if (controller.signal.aborted) return;
       if (!data || !Array.isArray(data.bots) || !data.bots.every(bot =>
         typeof bot?.connectionId === 'string' && typeof bot.name === 'string'
-        && typeof bot.timeZone === 'string' && Array.isArray(bot.groups) && Array.isArray(bot.tasks))) {
+        && typeof bot.timeZone === 'string' && Array.isArray(bot.groups)
+        && Array.isArray(bot.tasks) && bot.tasks.every(isScheduleTask))) {
         throw new Error('invalid_response');
       }
       setSnapshot(data);
@@ -108,6 +136,7 @@ export function useWecomSchedules() {
     bots: enabled && snapshot ? snapshot.bots : emptyBots,
     loading: enabled && !snapshot && !failed,
     unavailable: enabled && (failed || Boolean(snapshot?.unavailableCount)),
+    applySave,
     refresh,
   };
 }

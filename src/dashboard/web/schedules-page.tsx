@@ -107,8 +107,11 @@ type ScheduleBotOption = {
 type ScheduleAction = 'run' | 'pause' | 'resume';
 type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 
-function changeSchedule(s: ScheduleRow, action: ScheduleAction | 'delete'): Promise<Response> {
-  if (s.wecom) return postWecomSchedule(s.wecom.connectionId, { action, id: s.wecom.taskId });
+function changeSchedule(s: ScheduleRow, action: ScheduleAction | 'delete', confirmRunId?: string): Promise<Response> {
+  if (s.wecom) return postWecomSchedule(s.wecom.connectionId, {
+    action, id: s.wecom.taskId,
+    ...(action === 'run' ? { expectedRevision: s.wecom.revision, confirmRunId } : {}),
+  });
   const path = `/api/schedules/${encodeURIComponent(s.id)}`;
   return action === 'delete' ? fetch(path, { method: 'DELETE' }) : fetch(`${path}/${action}`, { method: 'POST' });
 }
@@ -1615,10 +1618,10 @@ export function SchedulesPage() {
   const wecom = useWecomSchedules();
   const scheduleRows = useMemo<ScheduleRow[]>(() => [
     ...larkRows,
-    ...wecom.bots.flatMap(bot => bot.tasks.map(task => ({
+    ...wecom.bots.flatMap(bot => bot.tasks.map(({ revision, lastRunId, ...task }) => ({
       ...task,
       id: `wecom:${bot.connectionId}:${task.id}`,
-      wecom: { connectionId: bot.connectionId, taskId: task.id, timeZone: bot.timeZone },
+      wecom: { connectionId: bot.connectionId, taskId: task.id, timeZone: bot.timeZone, revision, lastRunId },
       botName: `${tr('provider.wecom')} · ${bot.name}`,
       chatDisplayName: bot.groups.find(group => group.chatId === task.chatId)?.name,
     }))),
@@ -1753,7 +1756,13 @@ export function SchedulesPage() {
   }
 
   async function runAction(s: ScheduleRow, op: ScheduleAction): Promise<void> {
+    let confirmRunId: string | undefined;
     if (s.wecom && op === 'run' && s.lastError === 'wecom_schedule_delivery_uncertain') {
+      if (!s.wecom.lastRunId) {
+        toast(tr('schedules.wecom.delivery_uncertain'), { kind: 'warning' });
+        void wecom.refresh();
+        return;
+      }
       const accepted = await confirm({
         title: `${tr('schedules.runNow')} · ${s.name}`,
         message: tr('schedules.wecom.delivery_uncertain'),
@@ -1762,13 +1771,16 @@ export function SchedulesPage() {
         danger: true,
       });
       if (!accepted) return;
+      // A later uncertain run needs a new confirmation, even if the page
+      // refreshed while the dialog was open.
+      confirmRunId = s.wecom.lastRunId;
     }
     const key = `${s.id}:${op}`;
     const startedAt = performance.now();
     let nextFeedback: ActionFeedback = 'success';
     setPending(key);
     try {
-      const r = await changeSchedule(s, op);
+      const r = await changeSchedule(s, op, confirmRunId);
       const receipt = await readScheduleMutationReceipt(r);
       if (receipt.kind === 'rejected') {
         nextFeedback = 'error';
@@ -1940,6 +1952,7 @@ export function SchedulesPage() {
       : null;
 
   async function handleSubmit(data: ScheduleFormData | WecomScheduleDefinition): Promise<void> {
+    if (!('connectionId' in data) && !schedulesReady) return;
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
@@ -1955,7 +1968,9 @@ export function SchedulesPage() {
         const { connectionId, ...fields } = data;
         if (!isEditSubmit) return postWecomSchedule(connectionId, { action: 'create', ...fields });
         if (editing.wecom?.connectionId !== connectionId) throw new Error('wecom_schedule_connection_not_found');
-        return postWecomSchedule(connectionId, { action: 'update', id: editing.wecom.taskId, ...fields });
+        return postWecomSchedule(connectionId, {
+          action: 'update', id: editing.wecom.taskId, expectedRevision: editing.wecom.revision, ...fields,
+        });
       }
       const url = isEditSubmit ? `/api/schedules/${encodeURIComponent(editing.id)}` : '/api/schedules';
       const method = isEditSubmit ? 'PATCH' : 'POST';
@@ -2059,7 +2074,10 @@ export function SchedulesPage() {
       // Install the server's composed row before reopening the editor. In
       // particular, definition edits invalidate consent and change its taskKey;
       // keeping the pre-save row would strand the next panel in a stale state.
-      if (receipt.task && !('connectionId' in data)) store.upsertSchedule(receipt.task, responseVersion);
+      if (receipt.task) {
+        if ('connectionId' in data) wecom.applySave(data.connectionId, receipt.task, editing?.wecom);
+        else store.upsertSchedule(receipt.task, responseVersion);
+      }
       if (isCurrentGeneration) closeForm();
       toast(
         isEditSubmit
@@ -2271,7 +2289,7 @@ export function SchedulesPage() {
         cloning={cloning}
         saving={savingScheduleIds.has(activeSaveKey)}
         error={formError}
-        bots={bots}
+        bots={schedulesReady ? bots : []}
         wecomBots={wecom.bots}
         onReloadWecom={() => void wecom.refresh()}
         scheduleTimeZone={scheduleTimeZone}

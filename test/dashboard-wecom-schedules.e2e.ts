@@ -11,6 +11,7 @@ const second = 'b'.repeat(64);
 const definition = { name: '每日构建检查', prompt: '汇总今天的构建结果。', schedule: '0 9 * * *', chatId: 'group-build' };
 const task = {
   ...definition, id: 'shared-id', enabled: true, parsed: { kind: 'cron', display: definition.schedule },
+  revision: '1'.repeat(64), createdAt: '2029-12-01T01:00:00.000Z', lastRunId: 'run-1',
   nextRunAt: '2030-01-02T01:00:00.000Z', lastRunAt: '2030-01-01T01:00:00.000Z',
 };
 const run = {
@@ -23,6 +24,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   let browser: Browser;
   let page: Page;
   let bundle: string;
+  let current: typeof task | undefined;
+  let uncertain: boolean;
   const requests: { path: string; csrf?: string; data: WecomScheduleRequest }[] = [];
   const unexpected: string[] = [];
 
@@ -32,21 +35,26 @@ describe('Dashboard WeCom schedules in Chromium', () => {
         import { createElement } from 'react';
         import { createRoot } from 'react-dom/client';
         import { ConfirmModalRoot } from './src/dashboard/web/confirm-modal.tsx';
+        import { ToastStack } from './src/dashboard/web/toast.tsx';
         import { publishProviderRosters } from './src/dashboard/web/provider-roster.ts';
         import { renderSchedulesPage } from './src/dashboard/web/schedules-page.tsx';
         import { store } from './src/dashboard/web/store.ts';
         import { ui } from './src/dashboard/web/ui.ts';
-        const mixed = location.search === '?mixed';
+        const mixed = location.search === '?mixed' || location.search === '?pending';
         ui.authed = true;
         ui.hostTerminal = location.search !== '?guest';
         publishProviderRosters({ wecom: 2, lark: mixed ? 1 : 0 });
-        store.replaceSnapshot([], mixed ? [{
+        if (location.search === '?pending') {
+          store.replaceSessionsSnapshot([]);
+          window.finishLarkLoad = () => store.replaceSchedulesSnapshot([], 'Asia/Shanghai');
+        } else store.replaceSnapshot([], mixed ? [{
           id: 'shared-id', name: '依赖更新检查', larkAppId: 'cli_example', botName: '飞书助手',
           chatId: 'oc_example', enabled: true, prompt: '检查项目依赖是否有新版本。',
           schedule: 'every 1d', parsed: { kind: 'interval', display: 'every 1d' }, nextRunAt: '2030-01-01T06:00:00.000Z',
         }] : [], 'UTC');
         renderSchedulesPage(document.querySelector('#root'));
         createRoot(document.querySelector('#feedback')).render(createElement(ConfirmModalRoot));
+        createRoot(document.querySelector('#toasts')).render(createElement(ToastStack));
       ` },
       bundle: true, write: false, platform: 'browser', format: 'esm', target: 'es2022', loader: { '.css': 'empty' },
     });
@@ -58,7 +66,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
 
   beforeEach(async () => {
     requests.length = unexpected.length = 0;
-    let current: typeof task | undefined;
+    current = undefined;
+    uncertain = true;
     let mixed = false;
     page = await browser.newPage({ viewport: { width: 1280, height: 920 }, timezoneId: 'America/Los_Angeles', locale: 'zh-CN' });
     page.setDefaultTimeout(5000);
@@ -74,7 +83,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
         if (mixed) current = { ...task };
         return route.fulfill({
           contentType: 'text/html; charset=utf-8',
-          body: '<!doctype html><html data-theme="light"><meta name="botmux-csrf" content="test-token"><link rel="stylesheet" href="/style.css"><div class="workspace"><main id="root"></main></div><div id="feedback"></div><script type="module" src="/entry.js"></script></html>',
+          body: '<!doctype html><html data-theme="light"><meta name="botmux-csrf" content="test-token"><link rel="stylesheet" href="/style.css"><div class="workspace"><main id="root"></main></div><div id="feedback"></div><div id="toasts"></div><script type="module" src="/entry.js"></script></html>',
         });
       }
       if (path === '/entry.js') return route.fulfill({ contentType: 'text/javascript', body: bundle });
@@ -88,8 +97,9 @@ describe('Dashboard WeCom schedules in Chromium', () => {
           { connectionId: first, name: '测试助手', timeZone: 'UTC', groups: [{ name: 'group-test', chatId: 'group-test' }],
             tasks: mixed ? [{ ...task, name: '每日测试检查', prompt: '列出当前失败的测试用例。', chatId: 'group-test',
               parsed: { kind: 'cron', display: '0 1 * * *' }, schedule: '0 1 * * *', lastStatus: 'ok' }] : [] },
-          { connectionId: second, name: '构建助手', timeZone: 'Asia/Shanghai', groups: [{ name: 'group-build', chatId: 'group-build' }],
-            tasks: current ? [{ ...current, lastError: run.error, lastStatus: 'error' }] : [] },
+          { connectionId: second, name: '构建助手', timeZone: 'Asia/Shanghai',
+            groups: [definition.chatId, 'group-alt'].map(chatId => ({ name: chatId, chatId })),
+            tasks: current ? [uncertain ? { ...current, lastError: run.error, lastStatus: 'error' } : { ...current, lastStatus: 'ok' }] : [] },
         ] } });
       }
       if (path.startsWith(endpoint + '/') && request.method() === 'POST') {
@@ -104,10 +114,23 @@ describe('Dashboard WeCom schedules in Chromium', () => {
           return route.fulfill({ json: { ok: true, logs, total: logs.length, hasMore: false } });
         }
         if (data.action === 'create') current = { ...task };
-        if (data.action === 'update' && current && data.name) current.name = data.name;
+        if (data.action === 'update' && current && data.name && data.chatId) {
+          if (data.expectedRevision !== current.revision) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
+          }
+          current = { ...current, name: data.name, chatId: data.chatId, revision: '2'.repeat(64) };
+        }
+        if (data.action === 'run' && current) {
+          if (data.expectedRevision !== current.revision) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
+          }
+          if (uncertain && data.confirmRunId !== current.lastRunId) {
+            return route.fulfill({ status: 409, json: { ok: false, error: run.error } });
+          }
+        }
         if (data.action === 'delete') current = undefined;
         if ((data.action === 'pause' || data.action === 'resume') && current) current.enabled = data.action === 'resume';
-        return route.fulfill({ json: { ok: true, task: current } });
+        return route.fulfill({ json: { ok: true, task: current && uncertain ? { ...current, lastError: run.error, lastStatus: 'error' } : current } });
       }
       if (request.method() !== 'GET') unexpected.push(path);
       return route.fulfill({ json: { bots: [], chats: [], calendars: [], logs: [], total: 0 } });
@@ -172,12 +195,125 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     const writes = requests.filter(r => r.data.action !== 'logs');
     expect(writes.map(r => r.data.action)).toEqual(['create', 'update', 'pause', 'resume', 'run', 'delete']);
     expect(writes[0].data).toMatchObject(definition);
-    expect(writes[1].data).toMatchObject({ ...definition, name: '构建结果' });
+    expect(writes[1].data).toMatchObject({ ...definition, name: '构建结果', expectedRevision: task.revision });
+    expect(writes[4].data).toMatchObject({ expectedRevision: '2'.repeat(64), confirmRunId: run.id });
     for (const request of requests) {
       expect(request.path).toBe(`${endpoint}/${second}`);
       expect(request.csrf).toBe('test-token');
       if (request.data.action !== 'create') expect(request.data.id).toBe(task.id);
     }
+  });
+
+  it('reopens the acknowledged group and revision even when the refresh after saving stalls', async () => {
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    const group = dialog.locator('select[name=wecomChatId]');
+    await row.locator('.schedule-edit-button').click();
+    await group.selectOption('group-alt');
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    await page.route(origin + endpoint, async route => { await blocked; await route.fallback(); }, { times: 1 });
+    try {
+      await Promise.all([page.waitForRequest(origin + endpoint), dialog.locator('.schedule-form-submit').click()]);
+      await dialog.waitFor({ state: 'hidden' });
+      await row.locator('.schedule-edit-button').click();
+      expect(await group.inputValue()).toBe('group-alt');
+    } finally {
+      release();
+    }
+    await dialog.locator('input[name=name]').fill('重命名');
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(current).toMatchObject({ name: '重命名', chatId: 'group-alt' });
+  });
+
+  it('uses the original revision of an open draft when another editor changes the group', async () => {
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    await row.locator('.schedule-edit-button').click();
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    await dialog.locator('input[name=name]').fill('另一份修改');
+    current = { ...task, chatId: 'group-alt', revision: '3'.repeat(64) };
+    await dialog.locator('.schedule-form-help .schedule-action-button').click();
+    await row.locator('.schedule-chat-chip').filter({ hasText: 'group-alt' }).waitFor({ state: 'attached' });
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.locator('.schedule-form-error').waitFor();
+    expect(requests.filter(r => r.data.action === 'update').map(r => r.data.expectedRevision)).toEqual([task.revision]);
+    expect(current).toMatchObject({ name: definition.name, chatId: 'group-alt' });
+  });
+
+  it('refreshes a rejected manual run and binds each confirmation to the run the user saw', async () => {
+    uncertain = false;
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    const trigger = row.locator('[data-op=run]');
+    const confirmButton = page.locator('.confirm-modal-dialog[open] .btn-danger');
+    const attempts = () => requests.filter(r => r.data.action === 'run').map(r => r.data.confirmRunId);
+    await trigger.waitFor();
+    uncertain = true;
+    current = { ...task, lastRunId: 'run-2' };
+    await trigger.click();
+    await page.locator('.toast-item-error').waitFor();
+    await row.locator('.schedule-state.error').waitFor();
+    expect(attempts()).toEqual([undefined]);
+    await trigger.click();
+    await confirmButton.waitFor();
+    current = { ...task, lastRunId: 'run-3' };
+    await Promise.all([page.waitForResponse(origin + endpoint), confirmButton.click()]);
+    await trigger.click();
+    await confirmButton.waitFor();
+    expect(attempts()).toEqual([undefined, 'run-2']);
+    await confirmButton.click();
+    await expect.poll(attempts).toEqual([undefined, 'run-2', 'run-3']);
+  });
+
+  it('does not redirect a confirmed manual run when another editor changes the group', async () => {
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    await row.locator('[data-op=run]').click();
+    const confirmButton = page.locator('.confirm-modal-dialog[open] .btn-danger');
+    await confirmButton.waitFor();
+    current = { ...task, chatId: 'group-alt', revision: '3'.repeat(64) };
+    await confirmButton.click();
+    await page.locator('.toast-item-error').waitFor();
+    await row.locator('.schedule-chat-chip').filter({ hasText: 'group-alt' }).waitFor();
+    expect(requests.filter(r => r.data.action === 'run').map(r => r.data)).toEqual([
+      { action: 'run', id: task.id, expectedRevision: task.revision, confirmRunId: run.id },
+    ]);
+  });
+
+  it('allows WeCom creation while Lark is still waiting for its schedule time zone', async () => {
+    await page.route(origin + '/api/bots', route => route.fulfill({ json: {
+      bots: [{ larkAppId: 'cli_example', botName: '飞书助手' }],
+    } }));
+    await page.goto(`${origin}/?pending`, { waitUntil: 'networkidle' });
+    await page.locator('[data-action=create-schedule]').click();
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    const group = dialog.locator('select[name=wecomChatId]');
+    await group.selectOption('group-test');
+    await dialog.locator('#schedule-form-bot-picker').click();
+    const larkOption = page.getByRole('option').filter({ hasText: '飞书助手' });
+    expect(await larkOption.count()).toBe(0);
+    await page.getByRole('option').filter({ hasText: '构建助手' }).click();
+    await group.selectOption(definition.chatId);
+    await dialog.locator('input[name=name]').fill(definition.name);
+    await dialog.locator('input[aria-describedby]').fill(definition.schedule);
+    await dialog.locator('.schedule-prompt-textarea').fill(definition.prompt);
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(requests.filter(r => r.data.action === 'create')).toEqual([
+      expect.objectContaining({ path: endpoint + '/' + second, data: { action: 'create', ...definition } }),
+    ]);
+    await page.locator('[data-action=create-schedule]').click();
+    await dialog.locator('#schedule-form-bot-picker').click();
+    await page.evaluate(() => (window as any).finishLarkLoad());
+    await larkOption.click();
+    await dialog.locator('input[type=text][aria-describedby]').fill(definition.schedule);
+    const nextRun = await page.evaluate(iso => new Date(iso).toLocaleString(undefined, {
+      timeZone: 'Asia/Shanghai', timeZoneName: 'short',
+    }), task.nextRunAt);
+    expect(await dialog.locator('.schedule-form-preview').innerText()).toContain(nextRun);
   });
 
   it('keeps equal task ids from different connections and Lark separate in batch actions', async () => {

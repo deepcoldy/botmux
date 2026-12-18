@@ -3,7 +3,7 @@
  * existing instance lock. The managed core is only the executor. In particular
  * its bot id, JSON files and Lark scheduler cannot authorize these deliveries.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as scheduler from '../../../core/scheduler.js';
 import { ScheduleAuthorityStore } from '../../../services/schedule-authority-store.js';
 import { appendScheduleRunLog, queryScheduleRunLogs } from '../../../services/schedule-run-log-store.js';
@@ -25,15 +25,26 @@ const invalidTime = { ok: false, error: 'wecom_schedule_invalid_time' } as const
 const missing = { ok: false, error: 'wecom_schedule_not_found' } as const;
 const noGroup = { ok: false, error: 'wecom_schedule_group_unavailable' } as const;
 const running = { ok: false, error: 'wecom_schedule_already_running' } as const;
+const stale = { ok: false, error: 'wecom_schedule_stale' } as const;
 const uncertain = 'wecom_schedule_delivery_uncertain';
 // The native scheduler owns one set of process-wide callbacks and storage.
 // A second connection must never replace the first one's running callbacks.
 let active = false;
 
-function publicTask(task: ScheduledTask): WecomScheduleTask {
+/** Editing replaces the whole definition. Ignore runtime changes such as
+ * ticks and pauses. A revocation invalidates an open editor even when the
+ * same group is granted again before that editor saves. */
+function definitionRevision(task: ScheduledTask, liveGrant: string | undefined): string {
+  return createHash('sha256').update(JSON.stringify([
+    task.larkAppId, task.id, task.name, task.prompt, task.schedule, task.chatId, task.nativeGroupRevision, liveGrant,
+  ])).digest('hex');
+}
+
+function publicTask(task: ScheduledTask, liveGrant: string | undefined): WecomScheduleTask {
   const { id, name, prompt, schedule, parsed, enabled, chatId, createdAt, nextRunAt,
     lastStatus, lastRunAt, lastError, disabledReason, runStats } = task;
   return { id, name, prompt, schedule, parsed, enabled, chatId, createdAt,
+    revision: definitionRevision(task, liveGrant), lastRunId: task.lastRunId,
     onceFinished: parsed.kind === 'once' && !nextRunAt,
     nextRunAt: enabled ? nextRunAt : undefined, lastStatus, lastRunAt, lastError, disabledReason, runStats };
 }
@@ -129,12 +140,19 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
     if (!usable()) return unavailable;
     if (!isWecomScheduleRequest(input)) return invalid;
     const { action, id } = input;
+    const targets = bridge.scheduleGroups();
+    const grants = new Map(targets.map(group => [group.chatId, group.revision]));
+    const snapshot = (task: ScheduledTask) => publicTask(task, grants.get(task.chatId));
     if (action === 'list') {
-      const groups = bridge.scheduleGroups().map(({ chatId, name }) => ({ chatId, name }));
-      return { ok: true, tasks: authority.listTasks(scope).map(publicTask), groups, timeZone: scheduleTimeZone() };
+      const groups = targets.map(({ chatId, name }) => ({ chatId, name }));
+      return { ok: true, tasks: authority.listTasks(scope).map(snapshot), groups, timeZone: scheduleTimeZone() };
     }
     const task = id && scheduler.getRuntimeTask(id, scope);
     if (action !== 'create' && !task) return missing;
+    // The gateway is the sole writer for its scope. Keep the live checks
+    // and the corresponding update or claim synchronous, with no await.
+    if (task && (action === 'update' || action === 'run')
+      && input.expectedRevision !== definitionRevision(task, grants.get(task.chatId))) return stale;
     if (action === 'create' || action === 'update') {
       if (task && task.lastStatus === 'running') return running;
       const name = input.name?.trim();
@@ -142,11 +160,11 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
       const schedule = input.schedule?.trim();
       if (!name || name.length > 100 || /[\x00-\x1f]/.test(name) || !prompt || prompt.length > 8000
         || prompt.includes('\0') || !schedule || schedule.length > 128 || !input.chatId) return invalid;
-      const group = bridge.scheduleGroups().find(g => g.chatId === input.chatId);
-      if (!group) return noGroup;
+      const grant = grants.get(input.chatId);
+      if (!grant) return noGroup;
       if ((!task || schedule !== task.schedule) && !validTime(schedule)) return invalidTime;
-      const fields = { name, prompt, schedule, chatId: group.chatId };
-      const binding = { nativeGroupRevision: group.revision };
+      const fields = { name, prompt, schedule, chatId: input.chatId };
+      const binding = { nativeGroupRevision: grant };
       if (!task) {
         const workingDir = bridge.policy().workingDirectory;
         if (!workingDir) return unavailable;
@@ -154,7 +172,7 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
           ...fields, id: 'wc_' + randomUUID().replaceAll('-', ''), workingDir,
           larkAppId: scope, chatType: 'group', owner: { kind: 'ownerless' },
         }, binding);
-        return { ok: true, task: publicTask(created) };
+        return { ok: true, task: snapshot(created) };
       }
       if (!scheduler.updateTask(task.id, fields, binding).ok) return invalidTime;
     } else {
@@ -172,16 +190,22 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
         scheduler.setEnabled(task.id, false);
       } else {
         if (task.lastStatus === 'running') return running;
-        if (!bridge.scheduleGroups().some(g =>
-          g.chatId === task.chatId && g.revision === task.nativeGroupRevision)) return noGroup;
+        if (!task.nativeGroupRevision || grants.get(task.chatId) !== task.nativeGroupRevision) return noGroup;
         // A manual run consumes a one-shot too, even if the task was paused.
         if (task.parsed.kind === 'once' && (!task.nextRunAt || Date.parse(task.nextRunAt) <= Date.now())) return invalidTime;
+        if (action === 'run') {
+          // A stale tab may not yet know that the last send lost its ACK.
+          // A confirmation cannot be reused after a later run has settled.
+          if (task.lastError === uncertain) {
+            if (!task.lastRunId || input.confirmRunId !== task.lastRunId) return { ok: false, error: uncertain };
+          } else if (input.confirmRunId !== undefined) return stale;
+        }
         const result = action === 'run' ? scheduler.runNow(task.id) : scheduler.setEnabled(task.id, true);
         if (!result.ok) return unavailable;
       }
     }
     const current = id && scheduler.getRuntimeTask(id, scope);
-    return current ? { ok: true, task: publicTask(current) } : missing;
+    return current ? { ok: true, task: snapshot(current) } : missing;
   }
 
   function stop(): void {

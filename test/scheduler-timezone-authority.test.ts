@@ -30,19 +30,21 @@ it('uses realigned cron times in the very tick that notices a timezone change', 
       chatId: 'oc_example', larkAppId: app, owner: { kind: 'ownerless' },
     });
     const cron = add('0 9 * * *');
+    const hourly = add('0 * * * *');
     const fixed = add('2026-07-01T01:00:00Z');
     scheduler.startScheduler();
 
-    // The old cron time becomes due between ticks. A fixed instant still fires.
+    // 01:00 UTC is on the hour in both zones, but only 09:00 in Shanghai.
     process.env.BOTMUX_SCHEDULE_TIMEZONE = 'UTC';
     vi.setSystemTime(new Date('2026-07-01T01:00:05Z'));
     await scheduler.runSchedulerTickNow();
-    expect(fired).toEqual([fixed.id]);
+    expect([...fired].sort()).toEqual([fixed.id, hourly.id].sort());
+    expect(authority.getRecord(app, hourly.id)?.task.nextRunAt).toBe('2026-07-01T02:00:00.000Z');
     expect(authority.getRecord(app, cron.id)?.task.nextRunAt).toBe('2026-07-01T09:00:00.000Z');
 
     vi.setSystemTime(new Date('2026-07-01T09:00:00Z'));
     await scheduler.runSchedulerTickNow();
-    expect(fired).toEqual([fixed.id, cron.id]);
+    expect(fired.slice(2)).toEqual([cron.id]);
   } finally {
     scheduler.stopScheduler();
     scheduler.setExecuteCallback(async () => undefined);

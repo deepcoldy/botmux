@@ -11,7 +11,7 @@ export type ScheduleRowBase = Record<string, any> & {
   chatIds?: string[];
   chatDisplayName?: string;
   larkAppId?: string;
-  wecom?: { connectionId: string; taskId: string; timeZone: string };
+  wecom?: { connectionId: string; taskId: string; timeZone: string; revision: string; lastRunId?: string };
   botName?: string;
   enabled?: boolean;
   nextRunAt?: string;

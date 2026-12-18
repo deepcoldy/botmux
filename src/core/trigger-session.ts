@@ -54,6 +54,7 @@ import { markSessionActivity } from './session-activity.js';
 import { excludedTurnActivityAt } from './turn-outcome.js';
 import {
   closeSessionForBackgroundCleanup,
+  freezeSessionSandboxDecision,
   forkWorker,
   getCurrentCliVersion,
   getDaemonBootId,
@@ -64,7 +65,7 @@ import {
   type ForkWorkerOptions,
 } from './worker-pool.js';
 import { armTriggerFinalSuppression, disarmTriggerFinalSuppression, inheritTriggerReplyAnchor } from './trigger-final-suppression.js';
-import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
+import { botAutoWorktreeEnabled, maybeCreateDefaultWorktree } from '../services/default-worktree.js';
 import { currentDeviceIsolationFreezeLease } from './device-isolation-activation.js';
 import * as messageQueue from '../services/message-queue.js';
 import type { DaemonSession } from './types.js';
@@ -74,7 +75,7 @@ import { triggerEnvDigest } from '../services/trigger-env.js';
 import { computeInputHash } from '../utils/canonical-input-hash.js';
 import { logger } from '../utils/logger.js';
 import type { CliTurnPayload, LarkAttachment } from '../types.js';
-import { withBotTurnAdmission } from './bot-turn-mutation-gate.js';
+import { runDetachedBotTurnMutation, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { stagePendingRepoSetup } from './pending-repo-journal.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
@@ -179,7 +180,13 @@ function triggerTitle(req: TriggerRequest): string {
  * legacy event envelope still travels as hidden untrusted context. */
 export function buildExternalEventVisibleText(req: TriggerRequest, larkAppId?: string): string {
   if (req.source.type === 'headless') return req.instruction?.trim() || 'Headless task';
-  void req;
+  // A native schedule is a fresh, instruction-only turn. With injection off
+  // the RPC adapter omits application context, so the visible input must
+  // carry the task itself. Never promote arbitrary event payloads here.
+  if (req.source.type === 'schedule' && !req.target.sessionId && req.options?.asyncReturnSessionId
+    && req.instruction && isNativeGatewayCoreProcess() && zeroPromptInjectionForBot(larkAppId)) {
+    return req.instruction;
+  }
   return t('trigger.external_event_clean', undefined, larkAppId ? localeForBot(larkAppId) : undefined);
 }
 
@@ -1179,6 +1186,45 @@ function watchAsyncForkAdmission(
     };
   }
   return { options, get response() { return response; } };
+}
+
+/** Keep Git off the HTTP request and bot-wide mutation gate. The first turn
+ * already owns its async receipt and (for keyed requests) its dispatch lease. */
+async function startInScheduledWorktree(
+  ds: DaemonSession,
+  deps: TriggerSessionDeps,
+  triggerId: string,
+  baseDir: string,
+  start: () => void,
+): Promise<void> {
+  const { larkAppId, session } = ds;
+  const key = activeSessionKey(ds);
+  const generation = ds.workerGeneration;
+  freezeSessionSandboxDecision(ds, getBot(larkAppId).config);
+  const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
+    // Simultaneous schedules can have identical titles. Give each session
+    // its own branch seed before Git checks for available worktree paths.
+    isBotDefaultDir: true, slug: `schedule-${session.sessionId}`, locale: localeForBot(larkAppId), force: true,
+  });
+  // A close, interrupt, or replacement daemon may have won while Git ran.
+  // Check both the live owner and the durable turn, then commit and fork with
+  // no await in between. Never degrade a scheduled run to the shared checkout.
+  await runDetachedBotTurnMutation(larkAppId, () => {
+    if (deps.activeSessions.get(key) !== ds || ds.session !== session || session.status !== 'active'
+      || ds.asyncTriggerResults?.get(triggerId)?.status !== 'pending') return;
+    const receipt = asyncTriggerStore.lookupStrict(session.sessionId, triggerId);
+    if (receipt?.ownerLarkAppId !== larkAppId || receipt.result.status !== 'pending'
+      || !ds.initialStartPending || ds.workerGeneration !== generation || (ds.worker && !ds.worker.killed)) {
+      throw new Error('scheduled worktree launch superseded');
+    }
+    const dir = validateWorkingDir(wt.dir);
+    if (!dir.ok || realpathSync(dir.resolvedPath) === realpathSync(baseDir)) {
+      throw new Error('scheduled worktree unavailable');
+    }
+    ds.workingDir = session.workingDir = dir.resolvedPath;
+    sessionStore.updateSession(session);
+    start();
+  });
 }
 
 function asyncAdmissionPostResponse(
@@ -2731,11 +2777,18 @@ async function dispatchSessionTurn(
   const plainWebhookTurn = !httpVirtual
     && !req.options?.waitForFinalOutput
     && !req.options?.asyncReturnSessionId;
-  const useAutoWt = (nativeGatewayAutoWt || plainWebhookTurn)
+  const wantsAutoWt = (nativeGatewayAutoWt || plainWebhookTurn)
     && !stableTurnId
     && runAs === undefined
     && wd.fromBotDefault
     && botAutoWorktreeEnabled(larkAppId);
+  // A gateway schedule needs the async receipt and at-most-once lease before
+  // returning queued. Do not put its input into the interactive pendingRepo
+  // journal, which can fold in other messages or replay after a restart.
+  const nativeSchedule = nativeGatewayAutoWt
+    && req.source.type === 'schedule' && req.options?.asyncReturnSessionId === true;
+  const scheduleWorktree = wantsAutoWt && nativeSchedule;
+  const usePendingRepo = wantsAutoWt && !scheduleWorktree;
 
   // Internal continuations have no topic seed. Finish the roster probe before
   // checking membership or publishing a reservation that can admit followers.
@@ -2865,7 +2918,7 @@ async function dispatchSessionTurn(
     newDs.pendingCodexAppText = codexAppText;
     newDs.pendingCodexAppApplicationContext = codexAppApplicationContext || undefined;
     newDs.pendingCodexAppMessageContext = codexAppMessageContext;
-    if (useAutoWt) {
+    if (usePendingRepo) {
       newDs.pendingRepo = true;
       try {
         stagePendingRepoSetup(newDs, {
@@ -2996,12 +3049,12 @@ async function dispatchSessionTurn(
     }
     if (deps.activeSessions.get(key) !== newDs
       || newDs.session.status !== 'active'
-      || (useAutoWt ? !newDs.pendingRepo : !newDs.initialStartPending)) {
+      || (usePendingRepo ? !newDs.pendingRepo : !newDs.initialStartPending)) {
       return handleLostFirstOwnerReservation();
     }
   }
 
-  if (useAutoWt) {
+  if (usePendingRepo) {
     // The key-lock claim registered pendingRepo before this dynamic import;
     // repo commit and inbound routing therefore see the same reservation.
     // Stamp the trigger turn id so commitRepoSelection's deferred fork carries it
@@ -3371,8 +3424,36 @@ async function dispatchSessionTurn(
         ? triggerId
         : { turnId: triggerId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}), ...(atMostOnce ? { atMostOnce: true } : {}) };
       const admission = watchAsyncForkAdmission(newDs, triggerId, deps.activeSessions, httpVirtual);
-      forkWorker(newDs, promptInput, forkArg, admission.options);
-      releaseInitialReservation();
+      const start = () => {
+        // A refusal can be a false return or a (possibly delayed) rejection
+        // callback. Neither produces a worker exit to settle the schedule.
+        const options: ForkWorkerOptions = nativeSchedule ? {
+          ...admission.options,
+          onAdmission(value) {
+            admission.options.onAdmission?.(value);
+            if (value === 'rejected') admission.options.onDeferredLaunchFailed?.(triggerId);
+          },
+        } : admission.options;
+        const accepted = forkWorker(newDs, promptInput, forkArg, options);
+        if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
+      };
+      if (scheduleWorktree) {
+        // Git may outlive the gateway HTTP request. Keep the first-owner
+        // reservation and let same-key retries observe an in-flight admission.
+        admission.options.onAdmission?.('deferred');
+        newDs.worktreeCreating = true;
+        void startInScheduledWorktree(newDs, deps, triggerId, wd.workingDir, start).catch(error => {
+          logger.warn(`[trigger] scheduled worktree launch failed for ${session.sessionId}: ${String(error)}`);
+          admission.options.onDeferredLaunchFailed?.(triggerId, error);
+        }).finally(() => {
+          if (newDs.session !== session) return;
+          newDs.worktreeCreating = false;
+          if (newDs.initialStartPending) releaseInitialReservation();
+        });
+      } else {
+        start();
+        releaseInitialReservation();
+      }
       if (admission.response) {
         return asyncAdmissionPostResponse(admission.response, idempotencyKey ? { idempotencyKey, idempotent: false } : undefined);
       }

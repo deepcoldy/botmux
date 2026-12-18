@@ -2411,8 +2411,17 @@ async function tick(): Promise<void> {
   // Re-align to a changed effective timezone before the fire loop.
   const tz = scheduleTimeZone();
   if (lastTickTz !== null && lastTickTz !== tz) {
-    applyCronRealign(planCronRealign(tasks,
-      task => taskBelongsToThisDaemon(task) && !(durableScheduleGate && finiteRepeatTimes(task))));
+    applyCronRealign(planCronRealign(tasks, task => {
+      if (!taskBelongsToThisDaemon(task) || (durableScheduleGate && finiteRepeatTimes(task))) return false;
+      // An occurrence due in both zones still belongs to the catch-up loop
+      // below. Recomputing from now would silently skip it and its ledger entry.
+      if (!task.nextRunAt || Date.parse(task.nextRunAt) > now || !task.parsed.expr) return true;
+      try {
+        return !new Cron(task.parsed.expr, { timezone: tz }).match(task.nextRunAt);
+      } catch {
+        return false; // A malformed legacy cron must not block other tasks.
+      }
+    }));
     // Authority writes do not mutate the snapshots already read. A cron time
     // due in the old zone must not fire in this tick after we moved it.
     tasks = runtimeTasks();

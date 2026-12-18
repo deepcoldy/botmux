@@ -41,7 +41,10 @@ export function wecomScheduleConnectionId(configId: string, botId: string, coreI
 
 export type WecomScheduleTask = Pick<ScheduledTask,
   'id' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'enabled' | 'chatId' | 'createdAt'
-  | 'nextRunAt' | 'lastStatus' | 'lastRunAt' | 'lastError' | 'disabledReason' | 'runStats'> & { onceFinished?: boolean };
+  | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastRunAt' | 'lastError' | 'disabledReason' | 'runStats'> & {
+    revision: string;
+    onceFinished?: boolean;
+  };
 
 export interface WecomScheduleBot {
   connectionId: string;
@@ -58,6 +61,10 @@ export interface WecomScheduleRequest {
   schedule?: string;
   prompt?: string;
   chatId?: string;
+  /** Definition seen when opening the editor or requesting a manual run. */
+  expectedRevision?: string;
+  /** Only sent after the operator confirms a possibly delivered run. */
+  confirmRunId?: string;
   limit?: number;
   offset?: number;
 }
@@ -70,9 +77,13 @@ export function isWecomScheduleRequest(value: unknown): value is WecomScheduleRe
     return false;
   }
   if (action !== 'list' && action !== 'create' && (typeof id !== 'string' || !id)) return false;
+  const needsRevision = action === 'update' || action === 'run';
+  if (needsRevision && !Object.hasOwn(value, 'expectedRevision')) return false;
   return Object.entries(value).every(([key, field]) => {
     if (key === 'action') return true;
     if (key === 'id') return action !== 'list' && action !== 'create' && typeof field === 'string';
+    if (key === 'expectedRevision') return needsRevision && typeof field === 'string' && /^[a-f0-9]{64}$/.test(field);
+    if (key === 'confirmRunId') return action === 'run' && typeof field === 'string' && field.length > 0 && field.length <= 128;
     if (key === 'limit' || key === 'offset') return action === 'logs' && Number.isSafeInteger(field) && field >= 0;
     return (action === 'create' || action === 'update')
       && ['name', 'schedule', 'prompt', 'chatId'].includes(key) && typeof field === 'string';

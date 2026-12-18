@@ -49,6 +49,7 @@ function request(input: WecomScheduleRequest) {
 
 const create = (schedule = definition.schedule) => request({ action: 'create', ...definition, schedule }).task!;
 const list = () => request({ action: 'list' }).tasks!;
+const runNow = (id: string) => ({ action: 'run' as const, id, expectedRevision: list().find(t => t.id === id)!.revision });
 const logs = (id: string) => request({ action: 'logs', id }).logs!;
 async function advance(ms: number) {
   await vi.advanceTimersByTimeAsync(ms);
@@ -82,13 +83,13 @@ it('creates, edits, pauses and resumes in the native zone, delivers only to the 
   expect(request({ action: 'list' })).toMatchObject({
     timeZone: 'Asia/Shanghai', groups: [{ chatId: 'room-a', name: 'room-a' }],
   });
-  const { id, nextRunAt } = create();
+  const { id, nextRunAt, revision } = create();
   expect(nextRunAt).toBe('2026-08-07T01:00:00.000Z');
   request({ action: 'pause', id });
   await advance(minute);
   expect(trigger).not.toHaveBeenCalled();
   await message('2', 'room-b');
-  request({ action: 'update', id, ...definition, name: '巡检', chatId: 'room-b', schedule: '1 9 * * *', prompt: '检查构建' });
+  request({ action: 'update', id, expectedRevision: revision, ...definition, name: '巡检', chatId: 'room-b', schedule: '1 9 * * *', prompt: '检查构建' });
   expect(list()[0]).toMatchObject({ id, name: '巡检', enabled: false, chatId: 'room-b' });
   request({ action: 'resume', id });
   // A forged JSON projection can neither move the task nor add a runnable one.
@@ -111,30 +112,93 @@ it('creates, edits, pauses and resumes in the native zone, delivers only to the 
   expect(runtime.request({ action: 'logs', id }).ok).toBe(false);
 });
 
+it('rejects a stale editor even after restart and sends to the newly selected group', async () => {
+  await message('2', 'room-b');
+  const { id, revision } = create();
+  const oldEditor = { action: 'update' as const, id, expectedRevision: revision, ...definition };
+  const edited = request({ ...oldEditor, chatId: 'room-b' }).task!;
+  runtime.stop();
+  boot();
+  expect(runtime.request({ ...oldEditor, name: '改名' })).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  expect(runtime.request({ action: 'update', id, ...definition }).ok).toBe(false);
+  const current = { ...oldEditor, expectedRevision: edited.revision, chatId: 'room-b' };
+  request({ ...current, name: '改名' });
+  expect(runtime.request({ ...current, prompt: '另一个草稿' }).ok).toBe(false);
+  await advance(minute);
+  expect(send.mock.calls).toEqual([['room-b', '测试结果']]);
+  expect(list()[0]).toMatchObject({ name: '改名', chatId: 'room-b', prompt: definition.prompt });
+});
+
+it('requires confirmation of the exact uncertain run and rejects replay of a consumed confirmation', async () => {
+  const { id } = create('every 1h');
+  const run = runNow(id);
+  send.mockRejectedValueOnce(new WecomDeliveryUncertainError('lost ACK'));
+  await advance(60 * minute);
+  const first = list()[0];
+  expect(first.lastError).toBe('wecom_schedule_delivery_uncertain');
+  const denied = { ok: false, error: 'wecom_schedule_delivery_uncertain' };
+  expect(runtime.request(run)).toEqual(denied);
+  expect(send).toHaveBeenCalledTimes(1);
+  const confirmation = { ...run, confirmRunId: first.lastRunId };
+  send.mockRejectedValueOnce(new WecomDeliveryUncertainError('second lost ACK'));
+  request(confirmation);
+  await advance(0);
+  runtime.stop();
+  boot();
+  expect(runtime.request(confirmation)).toEqual(denied);
+  expect(send).toHaveBeenCalledTimes(2);
+  const next = { ...run, confirmRunId: list()[0].lastRunId };
+  request(next);
+  await advance(0);
+  expect(list()[0].lastStatus).toBe('ok');
+  expect(runtime.request(next).ok).toBe(false);
+  await advance(0);
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(logs(id)).toHaveLength(3);
+});
+
+it('cannot apply a previous confirmation to a newly edited recipient', async () => {
+  await message('2', 'room-b');
+  const { id, revision } = create();
+  send.mockRejectedValueOnce(new WecomDeliveryUncertainError('lost ACK'));
+  await advance(minute);
+  const confirmed = { ...runNow(id), confirmRunId: list()[0].lastRunId };
+  request({ action: 'update', id, expectedRevision: revision, ...definition, chatId: 'room-b' });
+  expect(runtime.request(confirmed)).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  await advance(0);
+  expect(send.mock.calls).toEqual([['room-a', '测试结果']]);
+});
+
 it('rejects missing groups, invalid instants, forged fields, foreign tasks and grants replaced after a revoke', async () => {
   for (const fields of [{ chatId: 'foreign' }, { schedule: '2026-08-07T09:00' }, { schedule: '2026-08-07T00:58:59Z' },
     { schedule: 'every 0m' }, { prompt: ' ' }, { ownerOpenId: 'forged' }]) {
     expect(runtime.request({ action: 'create', ...definition, ...fields }).ok).toBe(false);
   }
   expect(list()).toHaveLength(0);
-  const { id } = create();
+  const { id, revision } = create();
   runtime.stop();
   boot('other-bot');
   await message('other', 'room-a');
   expect(list()).toHaveLength(0);
   for (const action of ['logs', 'delete', 'pause', 'run'] as const) {
-    expect(runtime.request({ action, id }).ok).toBe(false);
+    expect(runtime.request({ action, id, ...(action === 'run' ? { expectedRevision: revision } : {}) }).ok).toBe(false);
   }
   runtime.stop();
   boot();
   await message('2', 'room-a', '/revoke');
   await message('3', 'room-a');
-  expect(runtime.request({ action: 'run', id }).ok).toBe(false);
+  expect(runtime.request(runNow(id))).toEqual({ ok: false, error: 'wecom_schedule_group_unavailable' });
+  expect(runtime.request({ action: 'update', id, expectedRevision: revision, ...definition, name: '改名' }))
+    .toEqual({ ok: false, error: 'wecom_schedule_stale' });
   await advance(minute);
   expect(trigger).not.toHaveBeenCalled();
   expect(list()[0]).toMatchObject({ lastStatus: 'error', lastError: 'wecom_schedule_group_unavailable' });
-  request({ action: 'update', id, ...definition });
-  request({ action: 'run', id });
+  const rebind = { action: 'update' as const, id, expectedRevision: list()[0].revision, ...definition };
+  request(rebind);
+  // Saving the same fields changed the persisted binding. An editor opened
+  // while the old grant was still bound may not overwrite that decision.
+  expect(runtime.request({ ...rebind, name: '旧草稿' })).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  request(runNow(id));
   await advance(0);
   expect(send).toHaveBeenCalledTimes(1);
 });
@@ -148,15 +212,16 @@ it('does not overlap a slow turn or send after pause, and never recreates delete
   result.mockImplementationOnce(hold);
   await advance(3 * minute + 30_000);
   expect(trigger).toHaveBeenCalledTimes(1);
-  expect(runtime.request({ action: 'run', id }).ok).toBe(false);
-  expect(runtime.request({ action: 'update', id, ...definition, schedule: 'every 1m', prompt: '新内容' }).ok).toBe(false);
+  expect(runtime.request(runNow(id)).ok).toBe(false);
+  expect(runtime.request({ action: 'update', id, expectedRevision: list()[0].revision, ...definition, schedule: 'every 1m', prompt: '新内容' }))
+    .toEqual({ ok: false, error: 'wecom_schedule_already_running' });
   request({ action: 'pause', id });
   expect(runtime.request({ action: 'resume', id }).ok).toBe(false);
   release();
   await advance(0);
   expect(list()[0]).toMatchObject({ enabled: false, lastStatus: 'error', lastError: 'wecom_schedule_cancelled' });
   result.mockImplementationOnce(hold);
-  request({ action: 'run', id });
+  request(runNow(id));
   await advance(0);
   expect(trigger).toHaveBeenCalledTimes(2);
   writeFileSync(scheduleFilePathFor(getScheduleScope()!), '{malformed');
@@ -183,7 +248,7 @@ it.each([
   expect(logs(id)).toMatchObject([{ outcome: 'error', errorCode: code }]);
   expect(JSON.stringify(logs(id))).not.toContain('raw upstream');
   expect(runtime.request({ action: 'resume', id }).ok).toBe(false);
-  expect(runtime.request({ action: 'run', id }).ok).toBe(false);
+  expect(runtime.request(runNow(id)).ok).toBe(false);
 });
 
 it('fails closed before execution if the durable claim cannot commit', async () => {
@@ -191,7 +256,7 @@ it('fails closed before execution if the durable claim cannot commit', async () 
   const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(root));
   try {
     db.exec("CREATE TRIGGER fail_write BEFORE UPDATE ON schedule_authority_tasks BEGIN SELECT RAISE(ABORT, 'simulated I/O'); END");
-    expect(() => request({ action: 'run', id })).toThrow(/simulated I\/O/);
+    expect(() => request(runNow(id))).toThrow(/simulated I\/O/);
     db.exec('DROP TRIGGER fail_write');
   } finally {
     db.close();
@@ -207,7 +272,7 @@ it.each([false, true])('recovers a claimed run after a crash without replay, pri
   const { id } = create('every 1h');
   let finish!: () => void;
   send.mockImplementationOnce(() => new Promise<void>(done => { finish = done; }));
-  request({ action: 'run', id });
+  request(runNow(id));
   await advance(0);
   expect(send).toHaveBeenCalledTimes(1);
   const { lastRunId, lastRunAt } = scheduler.getRuntimeTask(id)!;
@@ -270,7 +335,7 @@ it.each(['dashboard', 'scheduler'] as const)('retries only settlement after SQLi
     db.exec(`CREATE TRIGGER block_ack BEFORE UPDATE ON schedule_authority_tasks
       WHEN json_extract(NEW.task_json, '$.lastStatus')='ok'
       BEGIN SELECT RAISE(ABORT, 'simulated I/O'); END`);
-    if (source === 'dashboard') request({ action: 'run', id });
+    if (source === 'dashboard') request(runNow(id));
     await advance(source === 'dashboard' ? 0 : 5 * minute);
     expect(send).toHaveBeenCalledTimes(1);
     expect(list()[0].lastStatus).toBe('running');
@@ -292,15 +357,35 @@ it.each(['dashboard', 'scheduler'] as const)('retries only settlement after SQLi
 it('can schedule a new occurrence after a paused one-shot was run manually', async () => {
   const { id } = create('10m');
   request({ action: 'pause', id });
-  request({ action: 'run', id });
+  request(runNow(id));
   await advance(0);
   expect(list()[0].onceFinished).toBe(true);
   expect(runtime.request({ action: 'resume', id }).ok).toBe(false);
-  request({ action: 'update', id, ...definition, schedule: '3m' });
+  request({ action: 'update', id, expectedRevision: list()[0].revision, ...definition, schedule: '3m' });
   expect(list()[0].onceFinished).toBe(false);
   request({ action: 'resume', id });
   await advance(3 * minute + 30_000);
   expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('keeps catch-up and missed-run accounting for cron occurrences still due after a live timezone change', async () => {
+  const daily = create('0 9 * * *');
+  const hourly = create('0 * * * *');
+  const minutely = create('* * * * *');
+  // All three were due at 01:00 UTC in Shanghai. Only the hourly occurrence
+  // still matches UTC and is inside its catch-up window five minutes later.
+  vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'UTC');
+  vi.setSystemTime(new Date('2026-08-07T01:05:00Z'));
+  await scheduler.runSchedulerTickNow();
+  await advance(0);
+  await scheduler.runSchedulerTickNow();
+  await advance(0);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(logs(hourly.id)).toMatchObject([{ outcome: 'model_dispatched', trigger: 'scheduler' }]);
+  const tasks = list();
+  expect(tasks.find(t => t.id === hourly.id)?.nextRunAt).toBe('2026-08-07T02:00:00.000Z');
+  expect(tasks.find(t => t.id === daily.id)?.nextRunAt).toBe('2026-08-07T09:00:00.000Z');
+  expect(tasks.find(t => t.id === minutely.id)?.runStats?.missed).toBe(1);
 });
 
 it.each(['UTC', 'Asia/Shanghai'])('on restart catches up a recent occurrence only in the current zone (%s)', async zone => {

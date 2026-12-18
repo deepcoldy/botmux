@@ -94,7 +94,7 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     expect((await call(undefined, {}, false)).status).toBe(403);
     expect((await call(guessed, { action: 'run' }, true, false)).status).toBe(403);
     expect((await call(guessed, { action: 'run' }, false)).status).toBe(403);
-    expect((await call(guessed, { action: 'run', id: 'task' })).status).toBe(409);
+    expect((await call(guessed, { action: 'run', id: 'task', expectedRevision: guessed })).status).toBe(409);
     expect(a.schedules).not.toHaveBeenCalled();
     const list = await call();
     expect(list.cache).toBe('no-store');
@@ -117,9 +117,27 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     expect((await call(id, logs)).status).toBe(200);
     expect(a.schedules).toHaveBeenLastCalledWith(logs);
     a.schedules.mockImplementationOnce(() => { throw new Error('private credential'); });
-    const failed = await call(id, { action: 'run', id: 'task' });
+    const failed = await call(id, { action: 'run', id: 'task', expectedRevision: guessed });
     expect(failed).toMatchObject({ status: 409, body: { ok: false, error: 'wecom_schedule_unavailable' } });
     expect(a.schedules).toHaveBeenCalledTimes(4);
+  });
+
+  it('passes edit revisions and delivery confirmations only to their intended gateway operations', async () => {
+    const { sources: [source], call } = await fixture();
+    const id = (await call()).body.bots[0].connectionId;
+    const update = { action: 'update', id: 'task', name: 'Example', chatId: 'group-0', schedule: 'every 1h', prompt: 'check' };
+    const edit = { ...update, expectedRevision: 'e'.repeat(64) };
+    const run = { action: 'run', id: update.id, expectedRevision: edit.expectedRevision, confirmRunId: 'previous-run' };
+    for (const bad of [update, { ...edit, expectedRevision: 42 }, { ...edit, confirmRunId: 'run' },
+      { ...run, confirmRunId: '' }, { action: 'run', id: update.id }, { ...run, action: 'pause' }]) {
+      expect((await call(id, bad)).status).toBe(400);
+    }
+    expect(source.schedules).toHaveBeenCalledTimes(1); // list only
+    for (const [request, error] of [[edit, 'wecom_schedule_stale'], [run, 'wecom_schedule_delivery_uncertain']] as const) {
+      source.schedules.mockReturnValueOnce({ ok: false, error });
+      expect(await call(id, request)).toMatchObject({ status: 409, body: { ok: false, error } });
+      expect(source.schedules).toHaveBeenLastCalledWith(request);
+    }
   });
 
   it('isolates offline or replaced sources and rejects a stale editor after bot replacement', async () => {
