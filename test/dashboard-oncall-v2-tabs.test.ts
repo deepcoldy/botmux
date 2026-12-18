@@ -39,3 +39,14 @@ it.each([
     }
   } finally { vi.unstubAllGlobals(); }
 });
+
+it.each(['working-dir', 'oncall-traces'])('maps the legacy regex switch deep link from %s to scope', sectionId => {
+  try {
+    vi.stubGlobal('location', {
+      hash: `#/bot-defaults?tab=common&section=${sectionId}&field=ocTrace.groupRegexEnabled`,
+    });
+    expect(readBotDefaultsDeepLink()).toMatchObject({
+      tab: 'oncall', section: { id: 'oncall-traces' }, field: 'ocTrace.scope',
+    });
+  } finally { vi.unstubAllGlobals(); }
+});

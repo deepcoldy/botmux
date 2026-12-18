@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { resolveOncallTraceMode } from '../src/services/oncall-trace.js';
 import {
   DEFAULT_TRACE_GROUP_NAME_REGEX, applyTraceScopePatch, hasConflictingTraceScope, hasExplicitOncallMetaMarker,
   hasInvalidTraceScope, hasTraceRecordingConfigured, inspectTraceScope, isTraceDisplayMode, isTraceScope,
@@ -49,12 +50,29 @@ describe('group-name trace filter', () => {
     expect(resolveEffectiveTraceScope({ traceScope: 'group_regex' })).toBe('group_regex');
     expect(normalizeTraceGroupSettings({ enabled: false, workingDir: '', since: 1, traceScope: 'all_chats', traceIncludePrivate: true }))
       .toEqual({ traceScope: 'all_chats', traceIncludePrivate: true });
+    const invalidPrivate = { enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'all_chats', traceIncludePrivate: 'yes' as any };
+    expect(inspectTraceScope(invalidPrivate)).toMatchObject({
+      scope: 'oncall_only', valid: false, diagnostic: 'invalid_trace_include_private',
+    });
+    expect(hasInvalidTraceScope(invalidPrivate)).toBe(true);
+    expect(normalizeTraceGroupSettings(invalidPrivate)).toEqual({ traceScopeInvalid: true });
+    const unrepaired: any = { enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScopeInvalid: true };
+    expect(applyTraceScopePatch({ ...unrepaired }, unrepaired, {
+      requireRegexIfGroupScope: false,
+      rejectUnrepairedInvalidPrior: true,
+    })).toEqual({ ok: false, error: 'invalid_trace_scope' });
+    const repaired: any = { ...unrepaired };
+    expect(applyTraceScopePatch(repaired, unrepaired, {
+      traceScope: 'oncall_only', traceIncludePrivate: false,
+      requireRegexIfGroupScope: false, rejectUnrepairedInvalidPrior: true,
+    })).toEqual({ ok: true });
+    expect(repaired).not.toHaveProperty('traceScopeInvalid');
     const diagnostics: Array<[string, unknown]> = [];
     expect(normalizeTraceGroupSettings(
       { enabled: false, workingDir: '', since: 1, traceScope: 'bogus' as any, traceIncludePrivate: 'yes' as any, traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops' },
       (diag, raw) => diagnostics.push([diag, raw]),
     )).toEqual({ traceGroupNameRegex: '^ops', traceScopeInvalid: true });
-    expect(diagnostics).toEqual([['invalid_trace_scope', 'bogus']]);
+    expect(diagnostics).toEqual([['invalid_trace_scope', 'bogus'], ['invalid_trace_include_private', 'yes']]);
     expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'all_chats' })).toBe(true);
     expect(hasTraceRecordingConfigured({ enabled: false, workingDir: '', since: 1, traceDir: '/trace', traceScope: 'oncall_only', traceIncludePrivate: true })).toBe(false);
     // group_regex without a valid regex must fail closed even when traceIncludePrivate is true.
@@ -84,11 +102,15 @@ describe('group-name trace filter', () => {
     expect(hasConflictingTraceScope('group_regex', true)).toBe(false);
 
     // Legacy client toggling on all_chats must narrow rather than silently keep all_chats.
-    const narrowedToRegex: any = { enabled: false, workingDir: '', since: 1, traceScope: 'all_chats' };
+    const narrowedToRegex: any = { enabled: false, workingDir: '', since: 1, traceScope: 'all_chats', traceIncludePrivate: true };
     expect(applyTraceScopePatch(narrowedToRegex, { ...narrowedToRegex }, {
       traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops', requireRegexIfGroupScope: true,
     })).toEqual({ ok: true });
     expect(narrowedToRegex).toMatchObject({ traceScope: 'group_regex', traceGroupNameRegexEnabled: true, traceGroupNameRegex: '^ops' });
+    expect(narrowedToRegex).not.toHaveProperty('traceIncludePrivate');
+    expect(resolveOncallTraceMode({
+      larkAppId: 'cli_legacy', defaultOncall: { ...narrowedToRegex, traceDir: '/trace' },
+    } as any, { chatId: 'oc_dm', chatType: 'p2p' })).toBeUndefined();
 
     const narrowedToOncall: any = { enabled: false, workingDir: '', since: 1, traceScope: 'all_chats' };
     expect(applyTraceScopePatch(narrowedToOncall, { ...narrowedToOncall }, {

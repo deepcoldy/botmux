@@ -96,6 +96,7 @@ const STATUS_FILTER_KEY = {
   '': 'ocTrace.statusAll',
   active: 'ocTrace.statusActive',
   closed: 'ocTrace.statusClosed',
+  unknown: 'ocTrace.statusUnknown',
 } as const;
 type TraceError = 'owner' | 'unavailable';
 const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', unavailable: 'ocTrace.unavailable' };
@@ -284,23 +285,36 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const suggestedWorkingDir = settings.workingDir || bot.defaultWorkingDir || '';
   const [dir, setDir] = useState(settings.traceDir || suggestOncallTraceDir(suggestedWorkingDir));
   // Only a fresh recording defaults to group_regex. A dormant Oncall directory alone must not expand capture.
-  const initialScope: TraceScope = settings.traceScopeInvalid === true
-    ? 'oncall_only'
-    : isTraceScopeValue(settings.traceScope)
-      ? settings.traceScope
-      : settings.traceScope !== undefined
-        ? 'oncall_only'
-        : settings.traceGroupNameRegexEnabled !== undefined
-          ? (settings.traceGroupNameRegexEnabled ? 'group_regex' : 'oncall_only')
-          : (!settings.enabled && !settings.traceDir?.trim() ? 'group_regex' : 'oncall_only');
-  const initialRegex = settings.traceGroupNameRegex ?? (effectiveTraceScope(settings) === 'group_regex' ? '' : DEFAULT_TRACE_GROUP_NAME_REGEX);
-  const initialIncludePrivate = settings.traceIncludePrivate === true;
+  const initialRef = useRef({
+    scope: (settings.traceScopeInvalid === true
+      ? 'oncall_only'
+      : isTraceScopeValue(settings.traceScope)
+        ? settings.traceScope
+        : settings.traceScope !== undefined
+          ? 'oncall_only'
+          : settings.traceGroupNameRegexEnabled !== undefined
+            ? (settings.traceGroupNameRegexEnabled ? 'group_regex' : 'oncall_only')
+            : (!settings.enabled && !settings.traceDir?.trim() ? 'group_regex' : 'oncall_only')) as TraceScope,
+    regex: settings.traceGroupNameRegex
+      ?? (effectiveTraceScope(settings) === 'group_regex' ? '' : DEFAULT_TRACE_GROUP_NAME_REGEX),
+    includePrivate: settings.traceIncludePrivate === true,
+    scopeInvalid: settings.traceScopeInvalid === true,
+    hadTraceDir: !!settings.traceDir?.trim(),
+  });
+  const {
+    scope: initialScope,
+    regex: initialRegex,
+    includePrivate: initialIncludePrivate,
+    scopeInvalid: initialScopeInvalid,
+    hadTraceDir,
+  } = initialRef.current;
   const [scope, setScope] = useState<TraceScope>(initialScope);
   const [regex, setRegex] = useState(initialRegex);
   const [includePrivate, setIncludePrivate] = useState(initialIncludePrivate);
   const regexEnabled = scope === 'group_regex';
   const invalidRegex = enabled && regexEnabled && !validGroupRegex(regex.trim());
-  const scopeChanged = settings.traceScopeInvalid === true
+  const scopeChanged = (enabled && !hadTraceDir)
+    || initialScopeInvalid
     || scope !== initialScope
     || (regexEnabled && regex.trim() !== initialRegex)
     || (scope !== 'oncall_only' && includePrivate !== initialIncludePrivate);
@@ -332,7 +346,7 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
         ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
         ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
         // Leave the saved rule intact when stopping recording, even if the draft is invalid.
-        ...(enabled ? {
+        ...(enabled && scopeChanged ? {
           traceScope: scope,
           traceIncludePrivate: scope === 'oncall_only' ? false : includePrivate,
           traceGroupNameRegexEnabled: regexEnabled,
@@ -349,6 +363,12 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
       }
       if (enabled && bytedcli !== (settings.traceBytedcli === true) && body.traceBytedcli !== bytedcli) {
         setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
+        return;
+      }
+      const expectedIncludePrivate = scope === 'oncall_only' ? false : includePrivate;
+      if (enabled && scopeChanged && (body.defaultOncall.traceScope !== scope
+        || body.defaultOncall.traceIncludePrivate !== expectedIncludePrivate)) {
+        setNotice(tr('botDefaults.oncallTraceScopeUnconfirmed'));
         return;
       }
       props.saved(body.defaultOncall);
@@ -649,7 +669,7 @@ export function TraceViewer(props: Props & {
   const [group, setGroup] = useState('');
   const [range, setRange] = useState('0');
   const [modeFilter, setModeFilter] = useState<'all' | TraceDisplayMode>('all');
-  const [statusFilter, setStatusFilter] = useState<'' | 'active' | 'closed'>('');
+  const [statusFilter, setStatusFilter] = useState<'' | 'active' | 'closed' | 'unknown'>('');
   const [skillFilter, setSkillFilter] = useState('');
   const [search, setSearch] = useState('');
   useEffect(() => {
@@ -681,9 +701,10 @@ export function TraceViewer(props: Props & {
   const query = search.trim().toLowerCase();
   const filtered = rows.filter(r => {
     if (group && r.chatId !== group) return false;
-    if (Date.parse(r.createdAt) < cutoff) return false;
+    const createdMs = Date.parse(r.createdAt);
+    if (cutoff && (!Number.isFinite(createdMs) || createdMs < cutoff)) return false;
     if (modeFilter !== 'all' && (r.traceMode ?? 'unknown') !== modeFilter) return false;
-    if (statusFilter && (r.status ?? 'active') !== statusFilter) return false;
+    if (statusFilter && (r.status ?? 'unknown') !== statusFilter) return false;
     if (skillFilter && (r.restricted || !(r.skills ?? []).includes(skillFilter))) return false;
     if (query) {
       const haystack = [
@@ -754,7 +775,7 @@ export function TraceViewer(props: Props & {
           options={(['all', 'oncall', 'general', 'unknown'] as const).map(value => ({ value, label: tr(MODE_FILTER_KEY[value]) }))}
           onChange={value => { setModeFilter(value); resetPage(); }} />
         <DropdownField dataInput="traceStatus" ariaLabel={tr('ocTrace.status')} value={statusFilter}
-          options={(['', 'active', 'closed'] as const).map(value => ({ value, label: tr(STATUS_FILTER_KEY[value]) }))}
+          options={(['', 'active', 'closed', 'unknown'] as const).map(value => ({ value, label: tr(STATUS_FILTER_KEY[value]) }))}
           onChange={value => { setStatusFilter(value); resetPage(); }} />
         <DropdownField dataInput="traceSkill" ariaLabel={tr('ocTrace.skill')} value={skillFilter} searchable={skills.length > 6}
           options={[{ value: '', label: tr('ocTrace.skillsAll') }, ...skills.map(value => ({ value, label: value }))]}

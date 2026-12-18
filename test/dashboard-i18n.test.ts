@@ -27,7 +27,8 @@ describe('dashboard i18n helpers', () => {
       'ocTrace.scopeHelpOncallOnly', 'ocTrace.scopeHelpGroupRegex', 'ocTrace.scopeHelpAllChats',
       'ocTrace.scopeInvalid', 'ocTrace.includePrivate', 'ocTrace.includePrivateHelp', 'ocTrace.privateChat',
       'ocTrace.mode', 'ocTrace.modeAll', 'ocTrace.modeGeneral', 'ocTrace.modeUnknown',
-      'ocTrace.status', 'ocTrace.statusAll', 'ocTrace.statusActive', 'ocTrace.statusClosed',
+      'ocTrace.status', 'ocTrace.statusAll', 'ocTrace.statusActive', 'ocTrace.statusClosed', 'ocTrace.statusUnknown',
+      'botDefaults.oncallTraceScopeUnconfirmed',
       'ocTrace.skillsAll', 'ocTrace.search',
     ]) {
       expect(zh(key)).not.toBe(key);

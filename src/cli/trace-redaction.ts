@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { scrubSecrets } from '../services/insight/scrub.js';
 import { isTraceSecretKey, scrubTraceArtifactText } from '../services/oncall-trace-scrub.js';
 
@@ -232,7 +233,7 @@ export interface TraceRedactor {
 export interface ExportRedactionBase {
   pseudonymizeId(raw: string): string;
   scrubBaseText(raw: string): string;
-  forTrace(dirBasename?: string, hasMetaChatName?: boolean): TraceRedactor;
+  forTrace(dirBasename?: string, hasMetaChatName?: boolean, traceMeta?: Record<string, unknown>): TraceRedactor;
 }
 
 function escapeRegExp(value: string): string {
@@ -244,7 +245,7 @@ function buildPrefixPathRegex(prefix: string | undefined): RegExp | null {
   const trimmed = prefix.replace(/[/\\]+$/, '');
   if (!trimmed || trimmed.length <= 1) return null;
   return new RegExp(
-    `(?<![A-Za-z0-9_./\\\\])(?:file:\\/\\/)?${escapeRegExp(trimmed)}(?:[/\\\\]${PATH_TAIL})?`,
+    `(?<![A-Za-z0-9_./\\\\])(?:file:\\/\\/)?${escapeRegExp(trimmed)}(?:[/\\\\]${PATH_TAIL}|(?=$|[${PATH_DELIM_CLASS}]))`,
     'g',
   );
 }
@@ -502,9 +503,25 @@ function processEmbeddedJsonIdentityFields(
   keepNames: boolean,
   onName: (kind: 'person' | 'chat', raw: string) => void,
   replace: boolean,
+  onOverflow?: (kind: 'person' | 'chat') => void,
 ): string {
-  if (!text.includes('"') || text.length > MAX_NESTED_JSON_CHARS) return text;
+  if (!text.includes('"')) return text;
   const keyScan = /(\\{0,7})"([A-Za-z_][A-Za-z0-9_]{1,40})(\\{0,7})"\s*:/g;
+  if (text.length > MAX_NESTED_JSON_CHARS) {
+    if (onOverflow) {
+      const overflowKeyScan = new RegExp(keyScan.source, keyScan.flags);
+      let match: RegExpExecArray | null;
+      while ((match = overflowKeyScan.exec(text)) !== null) {
+        const key = match[2]!;
+        if (PERSON_NAME_KEYS.has(key) || PERSON_NAME_ARRAY_KEYS.has(key) || key === 'name') {
+          onOverflow('person');
+        } else if (!keepNames && CHAT_NAME_KEYS.has(key)) {
+          onOverflow('chat');
+        }
+      }
+    }
+    return text;
+  }
   let out = '';
   let cursor = 0;
   let match: RegExpExecArray | null;
@@ -550,6 +567,9 @@ function processEmbeddedJsonIdentityFields(
         pos = skipWs(text, str.valueEnd);
         if (!str.terminated) break;
         if (text[pos] === ',') pos = skipWs(text, pos + 1);
+      }
+      if (items >= MAX_NAME_ARRAY_ITEMS && !terminated && pos < text.length && text[pos] !== ']') {
+        onOverflow?.('person');
       }
       if (replace && replacements.length > 0) {
         out += text.slice(cursor, valStart);
@@ -762,9 +782,48 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
     return text;
   };
 
-  const forTrace = (dirBasename?: string, hasMetaChatName = false): TraceRedactor => {
+  const forTrace = (dirBasename?: string, hasMetaChatName = false, traceMeta?: Record<string, unknown>): TraceRedactor => {
+    const tracePrefixRegexes: RegExp[] = [];
+    const seenTracePrefixes = new Set<string>();
+    const addTracePrefix = (raw: unknown) => {
+      if (typeof raw !== 'string') return;
+      const prefix = raw.trim();
+      if (!prefix || prefix.length > 4096 || !looksLikeHostPath(prefix)) return;
+      const candidates = [prefix];
+      if (/^file:\/\//i.test(prefix)) {
+        try {
+          const asPath = fileURLToPath(prefix);
+          if (asPath !== prefix) candidates.push(asPath);
+        } catch { /* Keep the URL spelling when it cannot be converted. */ }
+      }
+      for (const candidate of [...candidates]) {
+        try {
+          const real = realpathSync(candidate);
+          if (real !== candidate) candidates.push(real);
+        } catch { /* Ignore unresolved trace-local prefix. */ }
+      }
+      for (const candidate of candidates) {
+        if (seenTracePrefixes.has(candidate)) continue;
+        seenTracePrefixes.add(candidate);
+        const re = buildPrefixPathRegex(candidate);
+        if (re) tracePrefixRegexes.push(re);
+      }
+    };
+    if (traceMeta) {
+      for (const key of [...ALWAYS_REDACT_PATH_KEYS, ...PATH_VALUE_KEYS]) addTracePrefix(traceMeta[key]);
+    }
+    const scrubTraceBaseText = (raw: string): string => {
+      let text = scrubBaseText(raw);
+      for (const re of tracePrefixRegexes) {
+        re.lastIndex = 0;
+        text = text.replace(re, '<workspace>');
+      }
+      return text;
+    };
+
     const personNames = new Set<string>();
     const chatNames = new Set<string>();
+    const incompleteKinds = new Set<'person_name' | 'chat_name'>();
     let dirty = true;
     let personRe: RegExp | null = null;
     let personEscRe: RegExp | null = null;
@@ -774,20 +833,23 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
     const addName = (kind: 'person' | 'chat', raw: string, includeSegments = false) => {
       if (kind === 'chat' && keepNames) return;
       const target = kind === 'chat' ? chatNames : personNames;
-      if (target.size >= MAX_COLLECTED_NAMES) return;
-      const trimmed = raw.trim();
-      if (isCollectibleName(trimmed, kind, kind === 'person')) {
-        target.add(trimmed);
+      const overflowKind = kind === 'chat' ? 'chat_name' as const : 'person_name' as const;
+      const addOne = (value: string, allowShortAscii: boolean): void => {
+        const cleaned = value.trim();
+        if (!isCollectibleName(cleaned, kind, allowShortAscii) || target.has(cleaned)) return;
+        if (target.size >= MAX_COLLECTED_NAMES) {
+          incompleteKinds.add(overflowKind);
+          return;
+        }
+        target.add(cleaned);
         dirty = true;
-      }
+      };
+      const trimmed = raw.trim();
+      addOne(trimmed, kind === 'person');
       if (includeSegments) {
         for (const seg of trimmed.split(/[-_/|｜、，,\s()（）【】[\]]+/)) {
-          if (target.size >= MAX_COLLECTED_NAMES) break;
-          const cleaned = seg.trim();
-          if (isCollectibleName(cleaned, kind, false)) {
-            target.add(cleaned);
-            dirty = true;
-          }
+          if (incompleteKinds.has(overflowKind)) break;
+          addOne(seg, false);
         }
       }
     };
@@ -825,7 +887,8 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
           return;
         }
       }
-      processEmbeddedJsonIdentityFields(value, keepNames, (kind, raw) => addName(kind, raw, kind === 'chat'), false);
+      processEmbeddedJsonIdentityFields(value, keepNames, (kind, raw) => addName(kind, raw, kind === 'chat'), false,
+        kind => incompleteKinds.add(kind === 'chat' ? 'chat_name' : 'person_name'));
       processIdentityTags(value, keepNames, (kind, raw) => addName(kind, raw, kind === 'chat'), false);
     };
 
@@ -880,14 +943,15 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
     };
 
     const scrubText = (raw: string): string => {
-      let text = processEmbeddedJsonIdentityFields(raw, keepNames, (kind, val) => addName(kind, val, kind === 'chat'), true);
+      let text = processEmbeddedJsonIdentityFields(raw, keepNames, (kind, val) => addName(kind, val, kind === 'chat'), true,
+        kind => incompleteKinds.add(kind === 'chat' ? 'chat_name' : 'person_name'));
       text = processIdentityTags(text, keepNames, (kind, val) => addName(kind, val, kind === 'chat'), true);
-      text = scrubBaseText(text);
+      text = scrubTraceBaseText(text);
       text = replaceKnownNames(text);
       return text;
     };
 
-    const scrubSkillOrToolName = (raw: string): string => scrubBaseText(raw);
+    const scrubSkillOrToolName = (raw: string): string => scrubTraceBaseText(raw);
 
     const sanitizeObjectKey = (entryKey: string, preserveProtocolKey: boolean): string => {
       if (preserveProtocolKey && PROTOCOL_KEYS.has(entryKey)) return entryKey;
@@ -1064,6 +1128,8 @@ export function createExportRedactionBase(salt: Buffer, keepNames: boolean, sour
 
     const assertNoLeak = (target: unknown): void => {
       ensureCompiled();
+      if (incompleteKinds.has('person_name')) throw new TraceRedactionLeakError('person_name');
+      if (incompleteKinds.has('chat_name')) throw new TraceRedactionLeakError('chat_name');
       if (typeof target === 'string') {
         const parsed = tryParseJsonContainer(target.trim());
         if (parsed !== undefined) {

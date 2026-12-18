@@ -23,16 +23,12 @@ import {
   hasPemKeyLeak,
 } from '../src/cli/trace-redaction.js';
 import {
-  MAX_BUNDLE_BYTES,
   MAX_EVENTS_SCAN_BYTES,
   MAX_EXPORTED_EVENTS_PER_TRACE,
-  MAX_HUB_RECORDS,
-  MAX_INDEX_BYTES,
   TRACE_BUNDLE_FORMAT,
   TRACE_BUNDLE_SCHEMA_VERSION,
   TRACE_SESSION_BLOCKED_ERROR,
   TraceRedactionLeakError,
-  canonicalJson,
   computeBundleEnvelopeSha256,
   computeTracesSha256,
   parseTraceCommandArgs,
@@ -496,8 +492,9 @@ describe('import verification, deduplication, tar.gz and stats', () => {
     expect((await captureRun(['export', '--dir', root, '--out', `${root}/../o.json`])).code).toBe(1);
     expect((await captureRun(['import', '--in', `${root}/../good.json`, '--dir', hubDir])).code).toBe(1);
 
-    // Canonical JSON is key-order independent
-    expect(canonicalJson({ b: 1, a: [2, { d: 3, c: 4 }] })).toBe(canonicalJson({ a: [2, { c: 4, d: 3 }], b: 1 }));
+    // Envelope hashing is key-order independent.
+    expect(computeBundleEnvelopeSha256({ b: 1, a: [2, { d: 3, c: 4 }] }))
+      .toBe(computeBundleEnvelopeSha256({ a: [2, { c: 4, d: 3 }], b: 1 }));
     // None of the rejected bundles created records in hubDir
     expect(existsSync(join(hubDir, 'records'))).toBe(false);
   });
@@ -849,9 +846,6 @@ describe('P0/P1/P2 R1b regressions', () => {
 
   it('enforces envelopeSha256 and --verify semantics, size budgets, symlink ancestor checks, and split event scan flags', async () => {
     const root = makeTempDir();
-    expect(MAX_BUNDLE_BYTES).toBeGreaterThanOrEqual(MAX_INDEX_BYTES);
-    expect(MAX_BUNDLE_BYTES).toBe(128 * 1024 * 1024);
-    expect(MAX_INDEX_BYTES).toBe(64 * 1024 * 1024);
 
     // P1-10 & P2-5: envelopeSha256 and --verify.
     const rec = {
@@ -866,9 +860,9 @@ describe('P0/P1/P2 R1b regressions', () => {
       contributor: 'alice', redacted: true, traceCount: 1, traces,
     };
     const sha256 = computeTracesSha256(traces);
-    expect(sha256).toBe(createHash('sha256').update(canonicalJson(traces)).digest('hex'));
+    expect(sha256).toBe('153307116cf2b07bd5865f0eeef08465c3b1ea0bb509d9502713a1032a6e6777');
     const envelopeSha256 = computeBundleEnvelopeSha256(base);
-    expect(envelopeSha256).toBe(createHash('sha256').update(canonicalJson(base)).digest('hex'));
+    expect(envelopeSha256).toBe('e8b5e4181af3b3d804b4489c68c46641f3d6fbb0512b7f84740bf73451743e64');
 
     const legacyPath = join(root, 'legacy.json');
     writeFileSync(legacyPath, JSON.stringify({ ...base, sha256 }));
@@ -1265,7 +1259,6 @@ describe('R1b-2 P0/P1/P2 regressions', () => {
   });
 
   it('P1-C: refuses to prune hub index.jsonl or silently undercount stats when disk records exceed the Hub scan limit', async () => {
-    expect(MAX_HUB_RECORDS).toBe(20_000);
     const root = makeTempDir();
     const hubDir = join(root, 'hub');
     const makeRec = (traceId: string, createdAt: string) => ({
@@ -1727,5 +1720,207 @@ describe('R1b-3 boundary regressions', () => {
     );
     expect(statsAtCap.code).toBe(0);
     expect(JSON.parse(statsAtCap.stdout[0]!)).toMatchObject({ ok: true, totalTraces: 3 });
+  });
+});
+
+describe('independent review safety regressions', () => {
+  it('detects protected markers with legal whitespace, malformed JSON and arbitrary chunk-spanning whitespace', async () => {
+    const root = makeTempDir();
+    const runCase = async (
+      name: string,
+      lines: string[],
+      limits?: TraceCommandRunOptions['limits'],
+    ) => {
+      const traceRoot = join(root, name);
+      const dir = writeRawTrace(traceRoot, '2026-12-19', 'case', {
+        sessionId: `${name}-session`, chatId: `oc_${name}`, traceMode: 'general',
+        createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 2,
+      });
+      writeFileSync(join(dir, 'events.jsonl'), lines.join('\n') + '\n');
+      const out = join(root, `${name}.json`);
+      const result = await captureRun(['export', '--dir', traceRoot, '--out', out, '--no-redact', '--json'], { limits });
+      expect(result.code, name).toBe(0);
+      expect(JSON.parse(result.stdout[0]!), name).toMatchObject({ traceCount: 0, skippedProtected: 1 });
+      expect(readFileSync(out, 'utf8'), name).not.toContain(`sensitive-${name}`);
+    };
+
+    const sensitive = (name: string) => JSON.stringify({ type: 'turn', note: `sensitive-${name}` });
+    await runCase('oversized-whitespace', [
+      sensitive('oversized-whitespace'),
+      `{"type"${' '.repeat(9)}:${' '.repeat(9)}"turn_redacted","reason":"protected_results","pad":"${'x'.repeat(270 * 1024)}"}`,
+    ]);
+    await runCase('malformed-marker', [
+      '{"type":"turn_redacted","reason":"protected_results",}',
+      sensitive('malformed-marker'),
+    ]);
+
+    const prefix = sensitive('long-whitespace-tail');
+    await runCase('long-whitespace-tail', [
+      prefix,
+      `{"type"${' '.repeat(70 * 1024)}:\t"turn_redacted","reason":"protected_results"}`,
+    ], { maxEventsScanBytes: Buffer.byteLength(prefix) + 1 });
+
+    const unicodeMarker = String.raw`{"\u0074ype":"turn\u005fredacted","reason":"protected_results"}`;
+    expect(JSON.parse(unicodeMarker).type).toBe('turn_redacted');
+    const unicodePrefix = sensitive('unicode-tail');
+    await runCase('unicode-tail', [unicodePrefix, unicodeMarker], {
+      maxEventsScanBytes: Buffer.byteLength(unicodePrefix) + 1,
+    });
+    await runCase('malformed-unicode-marker', [
+      sensitive('malformed-unicode-marker'),
+      String.raw`{"\u0074ype":"turn\u005fredacted","reason":"protected_results",}`,
+    ]);
+    await runCase('semantic-parse-overflow', [
+      sensitive('semantic-parse-overflow'),
+      JSON.stringify({ type: 'turn', pad: 'x'.repeat(2 * 1024 * 1024) }),
+    ]);
+  });
+
+  it('preserves valid nested marker-shaped payloads and explicit non-protection reasons', async () => {
+    const root = makeTempDir();
+    const traceRoot = join(root, 'traces');
+    writeRawTrace(traceRoot, '2026-12-19', 'valid-semantics', {
+      sessionId: 'valid-semantics', chatId: 'oc_valid', traceMode: 'general',
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 3,
+    }, [
+      { type: 'turn', note: 'ordinary business payload', payload: { type: 'turn_redacted', reason: 'protected_results' } },
+      { type: 'turn_redacted', reason: 'user_suppressed', note: 'explicitly not protected_results' },
+      { type: 'turn', note: 'documented example {"type":"turn_redacted"} remains prose' },
+    ]);
+    const out = join(root, 'valid.json');
+    const result = await captureRun(['export', '--dir', traceRoot, '--out', out, '--no-redact', '--json']);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout[0]!)).toMatchObject({ traceCount: 1, skippedProtected: 0 });
+    const bundle = JSON.parse(readFileSync(out, 'utf8')) as TraceBundleV1;
+    expect(bundle.traces[0]!.events).toHaveLength(3);
+    expect(bundle.traces[0]!.events[0]).toMatchObject({ note: 'ordinary business payload' });
+    expect(bundle.traces[0]!.events[1]).toMatchObject({ reason: 'user_suppressed' });
+  });
+
+  it('fails closed on identity collection overflow and redacts trace-local workspace prefixes', async () => {
+    const root = makeTempDir();
+    const names = Array.from({ length: 513 }, (_, i) => `Person${String(i).padStart(3, '0')}`);
+    const manyRoot = join(root, 'many-names');
+    writeRawTrace(manyRoot, '2026-12-19', 'many', {
+      sessionId: 'many-names', chatId: 'oc_many', traceMode: 'general',
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 513,
+    }, names.map((senderName, i) => ({
+      type: 'turn', senderName, note: i === 512 ? `private attribution to ${senderName}` : `message from ${senderName}`,
+    })));
+    const manyOut = join(root, 'many-names.json');
+    const many = await captureRun(['export', '--dir', manyRoot, '--out', manyOut, '--json']);
+    expect(many.code).toBe(1);
+    expect(JSON.parse(many.stdout[0]!).error).toContain('redaction leak check failed');
+    expect(many.stdout[0]).not.toContain('Person512');
+    expect(existsSync(manyOut)).toBe(false);
+
+    const withinRoot = join(root, 'within-name-budget');
+    writeRawTrace(withinRoot, '2026-12-19', 'within', {
+      sessionId: 'within-name-budget', chatId: 'oc_within', traceMode: 'general',
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 512,
+    }, names.slice(0, 512).map(senderName => ({ type: 'turn', senderName })));
+    expect((await captureRun([
+      'export', '--dir', withinRoot, '--out', join(root, 'within.json'), '--json',
+    ])).code).toBe(0);
+
+    const arrayRoot = join(root, 'array-overflow');
+    const arrayNames = Array.from({ length: 65 }, (_, i) => `ArrayPerson${String(i).padStart(3, '0')}`);
+    writeRawTrace(arrayRoot, '2026-12-19', 'array', {
+      sessionId: 'array-overflow', chatId: 'oc_array', traceMode: 'general',
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 1,
+    }, [{ type: 'turn', text: `truncated prose {"from_user":[${arrayNames.map(name => JSON.stringify(name)).join(',')}` }]);
+    const arrayOut = join(root, 'array.json');
+    const arrayResult = await captureRun(['export', '--dir', arrayRoot, '--out', arrayOut, '--json']);
+    expect(arrayResult.code).toBe(1);
+    expect(arrayResult.stdout[0]).not.toContain('ArrayPerson064');
+    expect(existsSync(arrayOut)).toBe(false);
+
+    const oversizeRoot = join(root, 'oversize-array');
+    const oversizeNames = Array.from({ length: 65 }, (_, i) => `OversizePerson${String(i).padStart(3, '0')}`);
+    const oversizeText = `truncated prose {"from_user":[${oversizeNames.map(name => JSON.stringify(name)).join(',')}],"pad":"${'x'.repeat(512 * 1024)}`;
+    writeRawTrace(oversizeRoot, '2026-12-19', 'oversize', {
+      sessionId: 'oversize-array', chatId: 'oc_oversize', traceMode: 'general', customText: oversizeText,
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 1,
+    });
+    const oversizeOut = join(root, 'oversize.json');
+    const oversizeResult = await captureRun(['export', '--dir', oversizeRoot, '--out', oversizeOut, '--json']);
+    expect(oversizeResult.code).toBe(1);
+    expect(oversizeResult.stdout[0]).not.toContain('OversizePerson064');
+    expect(existsSync(oversizeOut)).toBe(false);
+
+    const workspace = '/data00/worktrees/acme/private-repo';
+    for (const [label, workingDir] of [['plain', workspace], ['file-url', `file://${workspace}`]] as const) {
+      const pathRoot = join(root, `workspace-path-${label}`);
+      writeRawTrace(pathRoot, '2026-12-19', 'path', {
+        sessionId: `workspace-path-${label}`, chatId: `oc_path_${label}`, traceMode: 'general', workingDir,
+        createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:01.000Z', turnCount: 1,
+      }, [{ type: 'turn', note: `inside=${workspace}/file.ts url=file://${workspace}/file.ts sibling=${workspace}-other/b.ts` }]);
+      const pathOut = join(root, `path-${label}.json`);
+      expect((await captureRun(['export', '--dir', pathRoot, '--out', pathOut, '--json'])).code).toBe(0);
+      const pathRecord = (JSON.parse(readFileSync(pathOut, 'utf8')) as TraceBundleV1).traces[0]!;
+      expect(pathRecord.meta.workingDir).toBe('<workspace>');
+      expect(pathRecord.events[0]!.note).toBe(
+        `inside=<workspace> url=<workspace> sibling=${workspace}-other/b.ts`,
+      );
+      expect(readFileSync(pathOut, 'utf8')).toContain(`${workspace}-other/b.ts`);
+    }
+  });
+
+  it('rejects terminal controls at import and neutralizes legacy index output', async () => {
+    const root = makeTempDir();
+    const esc = String.fromCharCode(27);
+    const bel = String.fromCharCode(7);
+    const record = {
+      traceId: 'terminal-control', sessionId: 'terminal-control', mode: 'general' as const, scope: 'chat' as const,
+      status: `closed${esc}]52;c;probe${bel}`, chatRef: 'c_1234567890ab',
+      createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:00.000Z', closedAt: '2026-12-19T00:00:00.000Z',
+      turnCount: 1, loadedSkills: [], meta: {}, events: [], metrics: { toolCallCount: 0, errorCount: 0 },
+    };
+    const base = {
+      schemaVersion: 1 as const, format: TRACE_BUNDLE_FORMAT, exportedAt: '2026-12-19T00:00:00.000Z',
+      contributor: 'team', redacted: true, traceCount: 1, traces: [record],
+    };
+    const input = join(root, 'control.json');
+    writeFileSync(input, JSON.stringify({
+      ...base, sha256: computeTracesSha256([record]), envelopeSha256: computeBundleEnvelopeSha256(base),
+    }));
+    const hub = join(root, 'hub');
+    expect((await captureRun(['import', '--in', input, '--dir', hub, '--verify', '--json'])).code).toBe(1);
+    expect(existsSync(join(hub, 'records', 'terminal-control.json'))).toBe(false);
+
+    // Pre-existing hubs predate import validation; text output must still be inert.
+    const legacyHub = join(root, 'legacy-hub');
+    mkdirSync(legacyHub, { recursive: true });
+    writeFileSync(join(legacyHub, 'index.jsonl'), JSON.stringify({ ...record, contributor: 'legacy' }) + '\n');
+    const stats = await captureRun(['stats', '--dir', legacyHub]);
+    expect(stats.code).toBe(0);
+    expect(stats.stdout[0]).not.toContain(esc);
+    expect(stats.stdout[0]).not.toContain(bel);
+    expect(stats.stdout[0]).toContain('invalid=1');
+  });
+
+  it('rejects incomplete export and stats above the trace discovery budget but allows exact capacity', async () => {
+    const root = makeTempDir();
+    const traceRoot = join(root, 'traces');
+    for (let i = 0; i < 3; i += 1) {
+      writeRawTrace(traceRoot, '2026-12-19', `trace-${i}`, {
+        sessionId: `trace-${i}`, chatId: `oc_${i}`, traceMode: 'general',
+        createdAt: '2026-12-19T00:00:00.000Z', updatedAt: '2026-12-19T00:00:00.000Z', turnCount: 0,
+      });
+    }
+    const out = join(root, 'limited.json');
+    const limited = { maxTraceScan: 2 };
+    expect((await captureRun(['export', '--dir', traceRoot, '--out', out, '--json'], { limits: limited })).code).toBe(1);
+    expect(existsSync(out)).toBe(false);
+    expect((await captureRun(['stats', '--dir', traceRoot, '--json'], { limits: limited })).code).toBe(1);
+
+    const exact = { maxTraceScan: 3 };
+    const exactOut = join(root, 'exact.json');
+    const exported = await captureRun(['export', '--dir', traceRoot, '--out', exactOut, '--json'], { limits: exact });
+    expect(exported.code).toBe(0);
+    expect(JSON.parse(exported.stdout[0]!).traceCount).toBe(3);
+    const stats = await captureRun(['stats', '--dir', traceRoot, '--json'], { limits: exact });
+    expect(stats.code).toBe(0);
+    expect(JSON.parse(stats.stdout[0]!).totalTraces).toBe(3);
   });
 });

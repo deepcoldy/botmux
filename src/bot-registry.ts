@@ -5230,12 +5230,13 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const traceChatFollowup = normalizeTraceFollowup(rawDefault.traceChatFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
-        ...normalizeTraceGroupSettings(rawDefault, (_diagnostic, rawValue) => {
+        ...normalizeTraceGroupSettings(rawDefault, (diagnostic, rawValue) => {
           const shown = JSON.stringify(rawValue)?.slice(0, 80);
-          const key = `${entry.larkAppId}\0${shown}`;
+          const field = diagnostic === 'invalid_trace_include_private' ? 'traceIncludePrivate' : 'traceScope';
+          const key = `${entry.larkAppId}\0${field}\0${shown}`;
           if (warnedInvalidTraceScopes.has(key)) return;
           warnedInvalidTraceScopes.add(key);
-          logger.warn(`[oncall-trace:${entry.larkAppId}] invalid traceScope ${shown}; failing closed to oncall_only`);
+          logger.warn(`[oncall-trace:${entry.larkAppId}] invalid ${field} ${shown}; failing closed to oncall_only`);
         }),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
         ...(traceThreadFollowup ? { traceThreadFollowup } : {}),

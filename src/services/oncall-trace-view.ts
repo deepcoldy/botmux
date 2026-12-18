@@ -23,7 +23,7 @@ export interface TraceRow {
   chatType?: 'group' | 'p2p';
   chatName: string;
   traceMode?: TraceDisplayMode;
-  status?: 'active' | 'closed';
+  status?: 'active' | 'closed' | 'unknown';
   skills?: string[];
   topic?: string;
   signal?: string;
@@ -209,7 +209,7 @@ export async function readOncallTraces(
           chatType: meta.chatType === 'p2p' || meta.chatType === 'group' ? meta.chatType : session.chatType,
           chatName: label(meta.chatName || session.chatDisplayName) || session.chatId,
           traceMode,
-          status: meta.status === 'closed' ? 'closed' : 'active',
+          status: meta.status === 'closed' ? 'closed' : meta.status === 'active' ? 'active' : 'unknown',
           ...(skills?.length ? { skills } : {}),
           topic: hidden ? undefined : topicName(session), createdAt: meta.createdAt,
           restricted: hidden, turnCount: meta.turnCount,

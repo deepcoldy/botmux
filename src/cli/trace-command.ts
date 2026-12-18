@@ -49,16 +49,17 @@ export const MAX_EXPORTED_EVENTS_PER_TRACE = 2000;
 export const MAX_EXPORTED_EVENTS_BYTES_PER_TRACE = 2 * 1024 * 1024;
 export const TRACE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
-export const MAX_INDEX_BYTES = 64 * 1024 * 1024;
-export const MAX_BUNDLE_BYTES = 128 * 1024 * 1024;
+const MAX_INDEX_BYTES = 64 * 1024 * 1024;
+const MAX_BUNDLE_BYTES = 128 * 1024 * 1024;
 export const MAX_EVENTS_SCAN_BYTES = 32 * 1024 * 1024;
-export const MAX_HUB_RECORDS = 20_000;
+const MAX_HUB_RECORDS = 20_000;
 const MAX_PATH_CHARS = 4096;
 const MAX_TAG_CHARS = 128;
 const MAX_META_BYTES = 1024 * 1024;
 const MAX_REPORT_BYTES = 512 * 1024;
 const MAX_BOTS_CONFIG_BYTES = 8 * 1024 * 1024;
 const MAX_EVENT_LINE_BYTES = 256 * 1024;
+const MAX_PROTECTION_EVENT_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_TRACES_SCAN = MAX_HUB_RECORDS;
 const MAX_JSON_DEPTH = MAX_BUNDLE_JSON_DEPTH;
 const MAX_SKILLS_PER_TRACE = 128;
@@ -67,12 +68,9 @@ const EVENT_READ_CHUNK_BYTES = 64 * 1024;
 const TAR_BLOCK_BYTES = 512;
 const TYPE_KEY_NEEDLE = Buffer.from('"type"', 'utf8');
 const TURN_REDACTED_VALUE_NEEDLE = Buffer.from('"turn_redacted"', 'utf8');
-const MAX_TYPE_MARKER_WS = 8;
-// Max length of `"type"<0..8 ws>:<0..8 ws>"turn_redacted"` plus 1 preceding byte
-// for escaped-quote detection (`\"type\"`): 6 + 8 + 1 + 8 + 15 + 1 = 39 <= 40.
-const TURN_REDACTED_OVERLAP_BYTES = 40;
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+const CONTROL_CHAR_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const DAY_DIR_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TOOL_FILES_INDEX_RE = /^tools\/[\w-]{1,80}-index-[a-f0-9]{32}\.json$/;
 const SAFE_APP_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -201,6 +199,7 @@ export interface TraceCommandLimits {
   maxIndexBytes?: number;
   maxEventsScanBytes?: number;
   maxHubRecords?: number;
+  maxTraceScan?: number;
 }
 
 export interface TraceCommandRunOptions {
@@ -417,31 +416,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
-    return JSON.stringify(value);
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? JSON.stringify(value) : 'null';
-  }
-  if (Array.isArray(value)) {
-    return '[' + value.map(item => (item === undefined || typeof item === 'function' || typeof item === 'symbol'
-      ? 'null' : canonicalJson(item))).join(',') + ']';
-  }
-  if (typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort(compareAscii);
-    const parts: string[] = [];
-    for (const key of keys) {
-      const item = record[key];
-      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue;
-      parts.push(`${JSON.stringify(key)}:${canonicalJson(item)}`);
-    }
-    return '{' + parts.join(',') + '}';
-  }
-  return 'null';
 }
 
 function updateCanonicalJsonHash(hash: Hash, value: unknown): void {
@@ -1010,23 +984,25 @@ function createHostProtectionContext(
   };
 }
 
-function discoverRawTraceDirs(root: string): string[] {
+function discoverRawTraceDirs(root: string, maxScan: number): { dirs: string[]; truncated: boolean } {
   const found: string[] = [];
-  const checkCandidate = (dirPath: string): boolean => {
+  let truncated = false;
+  const checkCandidate = (dirPath: string): void => {
     const stat = tryLstat(dirPath);
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return;
     const canonical = realpathSync(dirPath);
-    if (!isInsideRoot(canonical, root)) return false;
+    if (!isInsideRoot(canonical, root)) return;
     const metaStat = tryLstat(join(canonical, 'meta.json'));
-    if (metaStat && !metaStat.isSymbolicLink() && metaStat.isFile()) {
-      found.push(canonical);
-      return true;
+    if (!metaStat || metaStat.isSymbolicLink() || !metaStat.isFile()) return;
+    if (found.length >= maxScan) {
+      truncated = true;
+      return;
     }
-    return false;
+    found.push(canonical);
   };
   const topEntries = readdirSync(root, { withFileTypes: true }).sort((a, b) => compareAscii(a.name, b.name));
   for (const entry of topEntries) {
-    if (found.length >= MAX_TRACES_SCAN) break;
+    if (truncated) break;
     if (SKIPPED_SCAN_DIRS.has(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const first = join(root, entry.name);
     if (DAY_DIR_RE.test(entry.name)) {
@@ -1034,7 +1010,7 @@ function discoverRawTraceDirs(root: string): string[] {
       if (!isInsideRoot(canonicalDay, root)) continue;
       const children = readdirSync(canonicalDay, { withFileTypes: true }).sort((a, b) => compareAscii(a.name, b.name));
       for (const child of children) {
-        if (found.length >= MAX_TRACES_SCAN) break;
+        if (truncated) break;
         if (SKIPPED_SCAN_DIRS.has(child.name) || child.isSymbolicLink() || !child.isDirectory()) continue;
         checkCandidate(join(canonicalDay, child.name));
       }
@@ -1042,7 +1018,7 @@ function discoverRawTraceDirs(root: string): string[] {
       checkCandidate(first);
     }
   }
-  return found;
+  return { dirs: found, truncated };
 }
 
 function nonNegInt(value: unknown): number | undefined {
@@ -1084,42 +1060,73 @@ function isProtectedRedactionEvent(event: Record<string, unknown>): boolean {
     && (event.reason === undefined || event.reason === 'protected_results');
 }
 
-function isAsciiHorizontalWs(byte: number): boolean {
-  return byte === 0x20 || byte === 0x09;
+function isJsonWhitespaceByte(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
 }
 
 /**
- * Linear, backtrack-free detector for `"type"<0..8 ws>:<0..8 ws>"turn_redacted"`
- * in raw UTF-8 JSONL chunks, ignoring escaped quotes (`\"type\"`) inside string values.
+ * Linear, constant-state fallback for `"type" <JSON ws> : <JSON ws> "turn_redacted"`.
+ * Used only after JSON.parse fails. Backslash parity prevents escaped JSON-string
+ * examples matching; valid events always use decoded, top-level JSON semantics.
  */
-function hasTurnRedactedTypeMarker(buf: Buffer): boolean {
-  const minLen = TYPE_KEY_NEEDLE.length + 1 + TURN_REDACTED_VALUE_NEEDLE.length;
-  if (buf.length < minLen) return false;
-  let searchFrom = 0;
-  while (searchFrom <= buf.length - minLen) {
-    const pos = buf.indexOf(TYPE_KEY_NEEDLE, searchFrom);
-    if (pos === -1) return false;
-    searchFrom = pos + 1;
-    if (pos > 0 && buf[pos - 1] === 0x5c) continue;
-    let cursor = pos + TYPE_KEY_NEEDLE.length;
-    let wsCount = 0;
-    while (cursor < buf.length && wsCount < MAX_TYPE_MARKER_WS && isAsciiHorizontalWs(buf[cursor]!)) {
-      cursor += 1;
-      wsCount += 1;
-    }
-    if (cursor >= buf.length || buf[cursor] !== 0x3a) continue;
-    cursor += 1;
-    wsCount = 0;
-    while (cursor < buf.length && wsCount < MAX_TYPE_MARKER_WS && isAsciiHorizontalWs(buf[cursor]!)) {
-      cursor += 1;
-      wsCount += 1;
-    }
-    if (cursor + TURN_REDACTED_VALUE_NEEDLE.length > buf.length) continue;
-    if (buf.subarray(cursor, cursor + TURN_REDACTED_VALUE_NEEDLE.length).equals(TURN_REDACTED_VALUE_NEEDLE)) {
-      return true;
-    }
+class TurnRedactedMarkerScanner {
+  private state: 'search' | 'type' | 'beforeColon' | 'afterColon' | 'value' = 'search';
+  private matched = 0;
+  private backslashRun = 0;
+  private found = false;
+
+  push(buf: Buffer): boolean {
+    for (let i = 0; i < buf.length && !this.found; i += 1) this.consume(buf[i]!);
+    return this.found;
   }
-  return false;
+
+  private restart(byte: number): void {
+    this.state = 'search';
+    this.matched = 0;
+    this.backslashRun = 0;
+    this.consumeSearch(byte);
+  }
+
+  private consumeSearch(byte: number): void {
+    if (byte === 0x22 && this.backslashRun % 2 === 0) {
+      this.state = 'type';
+      this.matched = 1;
+      this.backslashRun = 0;
+      return;
+    }
+    this.backslashRun = byte === 0x5c ? this.backslashRun + 1 : 0;
+  }
+
+  private consume(byte: number): void {
+    if (this.state === 'search') {
+      this.consumeSearch(byte);
+      return;
+    }
+    if (this.state === 'type' || this.state === 'value') {
+      const needle = this.state === 'type' ? TYPE_KEY_NEEDLE : TURN_REDACTED_VALUE_NEEDLE;
+      if (byte === needle[this.matched]) {
+        this.matched += 1;
+        if (this.matched === needle.length) {
+          if (this.state === 'value') this.found = true;
+          else this.state = 'beforeColon';
+        }
+      } else {
+        this.restart(byte);
+      }
+      return;
+    }
+    if (isJsonWhitespaceByte(byte)) return;
+    if (this.state === 'beforeColon' && byte === 0x3a) {
+      this.state = 'afterColon';
+      return;
+    }
+    if (this.state === 'afterColon' && byte === TURN_REDACTED_VALUE_NEEDLE[0]) {
+      this.state = 'value';
+      this.matched = 1;
+      return;
+    }
+    this.restart(byte);
+  }
 }
 
 function readTraceEventsAndMetrics(
@@ -1179,30 +1186,43 @@ function readTraceEventsAndMetrics(
   const { fd, stat } = opened;
   const maxRawBufferBytes = MAX_EXPORTED_EVENTS_BYTES_PER_TRACE * 2;
 
-  const processLine = (lineBuf: Buffer) => {
+  const processLine = (lineBuf: Buffer, protectionOnly = false) => {
     if (lineBuf.length === 0) return;
-    if (lineBuf.length > MAX_EVENT_LINE_BYTES) {
-      if (hasTurnRedactedTypeMarker(lineBuf)) hasProtectedEvent = true;
+    const overExportLimit = lineBuf.length > MAX_EVENT_LINE_BYTES;
+    if (overExportLimit && !protectionOnly) {
       eventsTruncated = true;
       metricsPartial = true;
+    }
+    if (lineBuf.length > MAX_PROTECTION_EVENT_LINE_BYTES) {
+      // A line too large for semantic parsing is not provably unprotected.
+      hasProtectedEvent = true;
       return;
     }
     let parsed: unknown;
+    const text = lineBuf.toString('utf8');
     try {
-      parsed = JSON.parse(lineBuf.toString('utf8'));
+      parsed = JSON.parse(text);
     } catch {
-      invalidEventCount += 1;
-      metricsPartial = true;
+      // Only malformed lines need a raw fallback. Valid nested payloads and
+      // explicit non-protection reasons never take this substring path.
+      if (new TurnRedactedMarkerScanner().push(lineBuf) || /\\u/i.test(text)) hasProtectedEvent = true;
+      if (!protectionOnly) {
+        invalidEventCount += 1;
+        metricsPartial = true;
+      }
       return;
     }
     if (!isPlainObject(parsed)) {
-      invalidEventCount += 1;
-      metricsPartial = true;
+      if (!protectionOnly) {
+        invalidEventCount += 1;
+        metricsPartial = true;
+      }
       return;
     }
     if (isProtectedRedactionEvent(parsed)) {
       hasProtectedEvent = true;
     }
+    if (protectionOnly || overExportLimit) return;
     if (redactor) {
       redactor.collect(parsed);
     }
@@ -1265,9 +1285,6 @@ function readTraceEventsAndMetrics(
         const nl = combined.indexOf(10, start);
         if (nl === -1) break;
         if (skippingLine) {
-          if (!hasProtectedEvent && hasTurnRedactedTypeMarker(combined.subarray(start, nl))) {
-            hasProtectedEvent = true;
-          }
           skippingLine = false;
         } else {
           const end = nl > start && combined[nl - 1] === 13 ? nl - 1 : nl;
@@ -1276,22 +1293,15 @@ function readTraceEventsAndMetrics(
         start = nl + 1;
       }
       if (skippingLine) {
-        if (!hasProtectedEvent && hasTurnRedactedTypeMarker(combined.subarray(start))) {
-          hasProtectedEvent = true;
-        }
-        const keepTail = Math.min(combined.length - start, TURN_REDACTED_OVERLAP_BYTES);
-        remainder = keepTail > 0 ? Buffer.from(combined.subarray(combined.length - keepTail)) : Buffer.alloc(0);
+        remainder = Buffer.alloc(0);
       } else {
         remainder = Buffer.from(combined.subarray(start));
-        if (remainder.length > MAX_EVENT_LINE_BYTES + 1) {
-          if (!hasProtectedEvent && hasTurnRedactedTypeMarker(remainder)) {
-            hasProtectedEvent = true;
-          }
+        if (remainder.length > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
           eventsTruncated = true;
           metricsPartial = true;
+          hasProtectedEvent = true;
           skippingLine = true;
-          const keepTail = Math.min(remainder.length, TURN_REDACTED_OVERLAP_BYTES);
-          remainder = keepTail > 0 ? Buffer.from(remainder.subarray(remainder.length - keepTail)) : Buffer.alloc(0);
+          remainder = Buffer.alloc(0);
         }
       }
       if (totalRead >= maxEventsScanBytes && totalRead < stat.size) {
@@ -1305,31 +1315,38 @@ function readTraceEventsAndMetrics(
       const end = remainder[remainder.length - 1] === 13 ? remainder.length - 1 : remainder.length;
       processLine(remainder.subarray(0, end));
     } else if (scanLimitReached && !hasProtectedEvent) {
-      // Decouple historical protection-marker detection from the 32 MiB metrics
-      // scan budget: stream remaining bytes in a fixed 64 KiB + overlap window
-      // without JSON.parse so turn_redacted markers past 32 MiB are never missed.
-      if (remainder.length > 0 && hasTurnRedactedTypeMarker(remainder)) {
-        hasProtectedEvent = true;
-      } else {
-        const overlapLen = TURN_REDACTED_OVERLAP_BYTES;
-        const scanBuf = Buffer.allocUnsafe(overlapLen + EVENT_READ_CHUNK_BYTES);
-        let carryLen = Math.min(remainder.length, overlapLen);
-        if (carryLen > 0) {
-          remainder.copy(scanBuf, 0, remainder.length - carryLen, remainder.length);
-        }
+      // Continue protection-only parsing by complete JSONL lines after the
+      // metrics budget. Valid JSON gets full Unicode and top-level semantics;
+      // malformed/oversized lines use the conservative fallback above.
+      let tailRemainder = remainder;
+      const scanBuf = Buffer.allocUnsafe(EVENT_READ_CHUNK_BYTES);
+      for (;;) {
+        const count = readSync(fd, scanBuf, 0, EVENT_READ_CHUNK_BYTES, null);
+        if (count <= 0) break;
+        const combined = tailRemainder.length > 0
+          ? Buffer.concat([tailRemainder, scanBuf.subarray(0, count)])
+          : scanBuf.subarray(0, count);
+        let start = 0;
         for (;;) {
-          const count = readSync(fd, scanBuf, carryLen, EVENT_READ_CHUNK_BYTES, null);
-          if (count <= 0) break;
-          const total = carryLen + count;
-          if (hasTurnRedactedTypeMarker(scanBuf.subarray(0, total))) {
-            hasProtectedEvent = true;
-            break;
-          }
-          carryLen = Math.min(total, overlapLen);
-          if (carryLen > 0) {
-            scanBuf.copyWithin(0, total - carryLen, total);
-          }
+          const nl = combined.indexOf(10, start);
+          if (nl === -1) break;
+          const end = nl > start && combined[nl - 1] === 13 ? nl - 1 : nl;
+          processLine(combined.subarray(start, end), true);
+          if (hasProtectedEvent) break;
+          start = nl + 1;
         }
+        if (hasProtectedEvent) break;
+        tailRemainder = Buffer.from(combined.subarray(start));
+        if (tailRemainder.length > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
+          hasProtectedEvent = true;
+          break;
+        }
+      }
+      if (!hasProtectedEvent && tailRemainder.length > 0) {
+        const end = tailRemainder[tailRemainder.length - 1] === 13
+          ? tailRemainder.length - 1
+          : tailRemainder.length;
+        processLine(tailRemainder.subarray(0, end), true);
       }
     }
   } finally {
@@ -1457,13 +1474,18 @@ function loadRawTrace(
   const rawChatId = typeof rawMeta.chatId === 'string' ? rawMeta.chatId.trim() : '';
   const rawChatName = typeof rawMeta.chatName === 'string' ? rawMeta.chatName.trim() : '';
   const scope = deriveTraceScope(rawMeta);
-  const rawStatus = typeof rawMeta.status === 'string' && rawMeta.status.trim() ? rawMeta.status.trim().slice(0, 64) : 'active';
+  const rawStatusCandidate = typeof rawMeta.status === 'string' && rawMeta.status.trim()
+    ? rawMeta.status.trim().slice(0, 64)
+    : 'active';
+  const rawStatus = CONTROL_CHAR_RE.test(rawStatusCandidate) ? 'invalid' : rawStatusCandidate;
   const rawCliId = typeof rawMeta.cliId === 'string' && rawMeta.cliId.trim() ? rawMeta.cliId.trim().slice(0, 64) : undefined;
   const rawClosedAt = typeof rawMeta.closedAt === 'string' ? rawMeta.closedAt : null;
   const turnCount = nonNegInt(rawMeta.turnCount) ?? 0;
   const rawLoadedSkills = extractSkillNames(rawMeta.loadedSkills);
 
-  const redactor = collectFull && redactionBase ? redactionBase.forTrace(basename(traceDir), Boolean(rawChatName)) : undefined;
+  const redactor = collectFull && redactionBase
+    ? redactionBase.forTrace(basename(traceDir), Boolean(rawChatName), rawMeta)
+    : undefined;
   if (redactor) redactor.collect(rawMeta);
 
   const eventScan = readTraceEventsAndMetrics(traceDir, root, redactor, collectFull, maxEventsScanBytes);
@@ -1726,14 +1748,17 @@ function validateBundle(
     if (typeof record.sessionId !== 'string' || !record.sessionId) throw new Error(`trace[${i}] missing sessionId`);
     if (record.mode !== 'oncall' && record.mode !== 'general' && record.mode !== 'unknown') throw new Error(`trace[${i}] invalid mode`);
     if (record.scope !== 'chat' && record.scope !== 'thread' && record.scope !== 'p2p') throw new Error(`trace[${i}] invalid scope`);
-    if (typeof record.status !== 'string' || !record.status) throw new Error(`trace[${i}] invalid status`);
+    if (typeof record.status !== 'string' || !record.status || record.status.length > 64 || CONTROL_CHAR_RE.test(record.status)) {
+      throw new Error(`trace[${i}] invalid status`);
+    }
     if (typeof record.chatRef !== 'string') throw new Error(`trace[${i}] invalid chatRef`);
     if (typeof record.createdAt !== 'string' || !record.createdAt) throw new Error(`trace[${i}] invalid createdAt`);
     if (typeof record.updatedAt !== 'string' || !record.updatedAt) throw new Error(`trace[${i}] invalid updatedAt`);
     if (typeof record.turnCount !== 'number' || !Number.isFinite(record.turnCount) || record.turnCount < 0) {
       throw new Error(`trace[${i}] invalid turnCount`);
     }
-    if (!Array.isArray(record.loadedSkills) || !record.loadedSkills.every(s => typeof s === 'string')) {
+    if (!Array.isArray(record.loadedSkills) || record.loadedSkills.length > MAX_SKILLS_PER_TRACE
+      || !record.loadedSkills.every(s => typeof s === 'string' && s.length <= 128 && !CONTROL_CHAR_RE.test(s))) {
       throw new Error(`trace[${i}] invalid loadedSkills`);
     }
     if (!isPlainObject(record.meta)) throw new Error(`trace[${i}] invalid meta`);
@@ -2033,6 +2058,7 @@ function resolveLimits(limits?: TraceCommandLimits): {
   maxIndexBytes: number;
   maxEventsScanBytes: number;
   maxHubRecords: number;
+  maxTraceScan: number;
 } {
   const positive = (value: number | undefined, fallback: number) =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
@@ -2041,6 +2067,7 @@ function resolveLimits(limits?: TraceCommandLimits): {
     maxIndexBytes: positive(limits?.maxIndexBytes, MAX_INDEX_BYTES),
     maxEventsScanBytes: positive(limits?.maxEventsScanBytes, MAX_EVENTS_SCAN_BYTES),
     maxHubRecords: positive(limits?.maxHubRecords, MAX_HUB_RECORDS),
+    maxTraceScan: positive(limits?.maxTraceScan, MAX_TRACES_SCAN),
   };
 }
 
@@ -2049,7 +2076,7 @@ function runExport(
   now: Date,
   opts?: Pick<TraceCommandRunOptions, 'salt' | 'dataDir' | 'botsConfigPath' | 'limits'>,
 ): TraceCommandExecutionResult {
-  const { maxBundleBytes, maxEventsScanBytes } = resolveLimits(opts?.limits);
+  const { maxBundleBytes, maxEventsScanBytes, maxTraceScan } = resolveLimits(opts?.limits);
   const sourceRoot = ensureSafeDirectory(command.dir, '--dir', false);
   const outPath = prepareSafeOutputFile(command.out);
   const protection = createHostProtectionContext(command.dataDir ?? opts?.dataDir, opts?.botsConfigPath);
@@ -2057,7 +2084,11 @@ function runExport(
     ? createExportRedactionBase(opts?.salt ?? randomBytes(32), command.keepNames, sourceRoot)
     : undefined;
   const contributor = redactionBase ? (redactionBase.scrubBaseText(command.contributor) || 'anonymous') : command.contributor;
-  const traceDirs = discoverRawTraceDirs(sourceRoot);
+  const discovery = discoverRawTraceDirs(sourceRoot, maxTraceScan);
+  if (discovery.truncated) {
+    throw new Error(`trace directory count exceeds scan limit (${maxTraceScan}); refusing incomplete export`);
+  }
+  const traceDirs = discovery.dirs;
   const byId = new Map<string, ExportedTraceRecord>();
   const byIdBytes = new Map<string, number>();
   const byIdProtection = new Map<string, TraceProtectionState>();
@@ -2316,10 +2347,23 @@ function runImport(
   return { exitCode: 0, data, output: command.json ? JSON.stringify(data) : text, stream: 'stdout' };
 }
 
+function normalizeStatsText(value: unknown, fallback: string, maxChars: number): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (CONTROL_CHAR_RE.test(trimmed)) return 'invalid';
+  return trimmed.slice(0, maxChars);
+}
+
+function terminalSafeText(value: string, maxChars: number): string {
+  return value.slice(0, maxChars).replace(CONTROL_CHAR_GLOBAL_RE, ch =>
+    `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
 function sampleFromRecordLike(raw: Record<string, unknown>, defaultContributor: string): StatsSample {
   const mode: TraceRecordMode = raw.mode === 'general' ? 'general' : raw.mode === 'oncall' ? 'oncall' : 'unknown';
-  const status = typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'active';
-  const contributor = typeof raw.contributor === 'string' && raw.contributor.trim() ? raw.contributor.trim() : defaultContributor;
+  const status = normalizeStatsText(raw.status, 'active', 64);
+  const contributor = normalizeStatsText(raw.contributor, defaultContributor, MAX_TAG_CHARS);
   const metrics = isPlainObject(raw.metrics) ? raw.metrics : {};
   const invalidCount = nonNegInt(raw.invalidEventCount) ?? 0;
   return {
@@ -2337,14 +2381,14 @@ function sampleFromRecordLike(raw: Record<string, unknown>, defaultContributor: 
 
 function formatStatsOutput(stats: TraceStatsResult): string {
   const lines = [
-    `Trace stats (${stats.sourceKind}): ${stats.dir}`,
+    `Trace stats (${stats.sourceKind}): ${terminalSafeText(stats.dir, MAX_PATH_CHARS)}`,
     `Total: ${stats.totalTraces} (oncall=${stats.byMode.oncall}, general=${stats.byMode.general}, unknown=${stats.byMode.unknown})`,
-    `Status: ${Object.entries(stats.byStatus).map(([k, v]) => `${k}=${v}`).join(', ') || '(none)'}`,
-    `Contributors: ${Object.entries(stats.byContributor).map(([k, v]) => `${k}=${v}`).join(', ') || '(none)'}`,
+    `Status: ${Object.entries(stats.byStatus).map(([k, v]) => `${terminalSafeText(k, 64)}=${v}`).join(', ') || '(none)'}`,
+    `Contributors: ${Object.entries(stats.byContributor).map(([k, v]) => `${terminalSafeText(k, MAX_TAG_CHARS)}=${v}`).join(', ') || '(none)'}`,
     `Averages: turns=${stats.avgTurns}, tools=${stats.avgTools}, errors=${stats.avgErrors}`,
     `Completeness: truncated=${stats.truncatedTraceCount}, partial=${stats.partialTraceCount}`,
     `Protection: protected=${stats.protectedTraceCount}, unverified=${stats.unverifiedProtectionCount}${stats.protectionStatus ? `, status=${stats.protectionStatus}` : ''}`,
-    `Top skills: ${stats.topSkills.map(item => `${item.skill}(${item.count})`).join(', ') || '(none)'}`,
+    `Top skills: ${stats.topSkills.map(item => `${terminalSafeText(item.skill, 128)}(${item.count})`).join(', ') || '(none)'}`,
   ];
   return lines.join('\n');
 }
@@ -2353,7 +2397,7 @@ function runStats(
   command: Extract<TraceCommand, { action: 'stats' }>,
   opts?: Pick<TraceCommandRunOptions, 'dataDir' | 'botsConfigPath' | 'limits'>,
 ): TraceCommandExecutionResult {
-  const { maxBundleBytes, maxIndexBytes, maxEventsScanBytes, maxHubRecords } = resolveLimits(opts?.limits);
+  const { maxBundleBytes, maxIndexBytes, maxEventsScanBytes, maxHubRecords, maxTraceScan } = resolveLimits(opts?.limits);
   const root = ensureSafeDirectory(command.dir, '--dir', false);
   const indexStat = tryLstat(join(root, 'index.jsonl'));
   const recordsStat = tryLstat(join(root, 'records'));
@@ -2389,8 +2433,12 @@ function runStats(
       }
     }
   } else {
+    const discovery = discoverRawTraceDirs(root, maxTraceScan);
+    if (discovery.truncated) {
+      throw new Error(`trace directory count exceeds scan limit (${maxTraceScan}); cannot compute complete trace stats`);
+    }
     const protection = createHostProtectionContext(command.dataDir ?? opts?.dataDir, opts?.botsConfigPath);
-    for (const traceDir of discoverRawTraceDirs(root)) {
+    for (const traceDir of discovery.dirs) {
       try {
         const loaded = loadRawTrace(traceDir, root, undefined, false, false, protection, maxEventsScanBytes);
         if (loaded.kind !== 'ok') continue;
