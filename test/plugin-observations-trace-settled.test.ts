@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,9 +13,19 @@ import { PluginObservationDispatcher } from '../src/core/plugins/observations/di
 import { buildTraceSettledObservation } from '../src/core/plugins/observations/emitters.js';
 import { parsePluginObservationsContribution } from '../src/core/plugins/observations/protocol.js';
 import type { InstalledPluginRecord, PluginObservationsContribution } from '../src/core/plugins/types.js';
-import { ensureSessionOncallTraceDir, recordOncallTraceClosed } from '../src/services/oncall-trace.js';
+import { queueOncallTraceClose } from '../src/core/worker-pool.js';
+import { ensureSessionOncallTraceDir, recordOncallTraceClosed, withStoredOncallTrace } from '../src/services/oncall-trace.js';
 import { recordTraceOrigin, traceReportRequest, type Signal } from '../src/services/oncall-trace-report.js';
-import { notifyOncallTraceSettled, setTraceSettledObserver } from '../src/services/oncall-trace-runtime.js';
+import {
+  drainPendingTraceSettledNotifications,
+  hasTraceSettledObserver,
+  notifyOncallTraceSettled,
+  resolveTraceSettledMode,
+  scheduleTraceSettledNotification,
+  setTraceSettledObserver,
+  trackTraceSettledTask,
+} from '../src/services/oncall-trace-runtime.js';
+import * as sessions from '../src/services/session-store.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import type { Session } from '../src/types.js';
 
@@ -462,5 +472,222 @@ describe('trace.settled plugin observation source', () => {
     });
     await dispatcher.waitForIdle();
     expect(delivered).toHaveLength(0);
+  });
+
+  it('resolves PR-B traceMode with fallback to mode, p2p chatType, bound oncall group, and unknown', () => {
+    expect(resolveTraceSettledMode({ traceMode: 'general', mode: 'oncall' }, true)).toBe('general');
+    expect(resolveTraceSettledMode({ traceMode: 'oncall', mode: 'general' }, false)).toBe('oncall');
+    expect(resolveTraceSettledMode({ traceMode: 'unknown' }, true)).toBe('unknown');
+    expect(resolveTraceSettledMode({ traceMode: 'future_mode' }, true)).toBe('unknown');
+    expect(resolveTraceSettledMode({ traceMode: '  ', mode: 'general' }, true)).toBe('general');
+    expect(resolveTraceSettledMode({ mode: 'oncall' }, false)).toBe('oncall');
+    expect(resolveTraceSettledMode({ mode: 'bogus' }, true)).toBe('unknown');
+    expect(resolveTraceSettledMode({ traceMode: 42 }, true)).toBe('unknown');
+    expect(resolveTraceSettledMode({ chatType: 'p2p' }, false)).toBe('general');
+    expect(resolveTraceSettledMode({ chatType: 'group' }, true)).toBe('oncall');
+    expect(resolveTraceSettledMode({ chatType: 'group' }, false)).toBe('unknown');
+    expect(resolveTraceSettledMode({}, false)).toBe('unknown');
+
+    // buildTraceSettledObservation preserves 'general' / 'oncall' and maps other values to 'unknown'.
+    expect(buildTraceSettledObservation({
+      sessionId: 's', traceDir: '/tmp/t', mode: 'unknown', status: 'closed', turnCount: 0, hasSummary: false, loadedSkillCount: 0,
+    }).meta?.mode).toBe('unknown');
+    expect(buildTraceSettledObservation({
+      sessionId: 's', traceDir: '/tmp/t', mode: 'other' as 'unknown', status: 'closed', turnCount: 0, hasSummary: false, loadedSkillCount: 0,
+    }).meta?.mode).toBe('unknown');
+
+    // Direct disk meta.json in PR-B format (`traceMode: 'general'` / `'unknown'` / `'oncall'`).
+    const metaPath = join(traceDir, 'meta.json');
+    const original = JSON.parse(readFileSync(metaPath, 'utf8'));
+    const observedModes: string[] = [];
+    setTraceSettledObserver((_appId, resolve) => {
+      const input = resolve();
+      if (input) observedModes.push(input.mode);
+    });
+    for (const patch of [
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: 'general' },
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: 'oncall' },
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: 'unknown' },
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: 'custom_x' },
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: undefined, mode: undefined, chatType: 'p2p' },
+      { status: 'closed', closedAt: '2026-12-19T01:30:00.000Z', traceMode: undefined, mode: undefined, chatType: 'group' },
+    ]) {
+      writeFileSync(metaPath, JSON.stringify({ ...original, ...patch }, null, 2) + '\n');
+      notifyOncallTraceSettled(bot, session, 'closed', { protection });
+    }
+    expect(observedModes).toEqual(['general', 'oncall', 'unknown', 'unknown', 'general', 'oncall']);
+
+    // Unbound legacy group without traceMode/mode resolves to 'unknown' (never silently 'oncall').
+    const unboundObserved: string[] = [];
+    setTraceSettledObserver((_appId, resolve) => {
+      const input = resolve();
+      if (input) unboundObserved.push(input.mode);
+    });
+    const unboundBot = { ...bot, oncallChats: [] };
+    __testOnly_resetBotRegistry();
+    registerBot(unboundBot);
+    writeFileSync(metaPath, JSON.stringify({
+      ...original,
+      status: 'closed',
+      closedAt: '2026-12-19T01:30:00.000Z',
+    }, null, 2) + '\n');
+    notifyOncallTraceSettled(unboundBot, session, 'closed', { protection });
+    expect(unboundObserved).toEqual(['unknown']);
+  });
+
+  it('strips all six raw Feishu ID prefixes from textPreview while preserving raw channelRef routing', () => {
+    const evt = buildTraceSettledObservation({
+      sessionId: 'sess-raw-1',
+      chatId: 'oc_fixture_route',
+      traceDir: '/srv/traces/2026-12-19/sess-raw-1',
+      mode: 'oncall',
+      status: 'updated',
+      turnCount: 1,
+      hasSummary: true,
+      loadedSkillCount: 0,
+      summarySignal: [
+        'app=cli_fixture_app',
+        'user=ou_fixture_user',
+        'chat=oc_fixture_other',
+        'union=on_fixture_union',
+        'msg=om_1',
+        'thread=omt_fixture-thread_9',
+        'split=ou_\u200bfixture_split',
+        'keep=foo_ou_123',
+        'keep2=action_on_click',
+      ].join(' '),
+    });
+    expect(evt.channelRef).toEqual({ chatId: 'oc_fixture_route', sessionId: 'sess-raw-1' });
+    expect(evt.textPreview).toBe(
+      'app=<im_id> user=<im_id> chat=<im_id> union=<im_id> msg=<im_id> thread=<im_id> split=<im_id> keep=foo_ou_123 keep2=action_on_click',
+    );
+  });
+
+  it('skips context lookup when no observer or subscriber exists, schedules asynchronously, and bounds shutdown drain', async () => {
+    expect(hasTraceSettledObserver()).toBe(false);
+    let loads = 0;
+    scheduleTraceSettledNotification(bot.larkAppId, 'updated', () => {
+      loads += 1;
+      return { bot, session };
+    }, { protection });
+    await drainPendingTraceSettledNotifications(500);
+    expect(loads).toBe(0);
+
+    // Observer installed via dispatcher with NO trace.settled subscriber -> still zero loads!
+    const dispatcher = new PluginObservationDispatcher({
+      readRegistry: () => ({
+        schemaVersion: 1,
+        plugins: {
+          'im-only': makePlugin('im-only', { schemaVersion: 1, endpoint: '/obs', sources: ['im.message'] }),
+        },
+      }),
+      loadBots: () => [],
+      readGlobalConfig: () => ({}),
+    });
+    setTraceSettledObserver((appId, resolve) => {
+      dispatcher.emitLazy(appId, 'trace.settled', () => {
+        const input = resolve();
+        return input ? buildTraceSettledObservation(input) : undefined;
+      });
+    });
+    expect(hasTraceSettledObserver()).toBe(true);
+    scheduleTraceSettledNotification(bot.larkAppId, 'updated', () => {
+      loads += 1;
+      return { bot, session };
+    }, { protection });
+    await drainPendingTraceSettledNotifications(500);
+    expect(loads).toBe(0);
+
+    // Runs asynchronously via setImmediate (after synchronous caller returns) when subscribed.
+    const order: string[] = [];
+    setTraceSettledObserver((_appId, resolve) => {
+      order.push('observer');
+      resolve();
+    });
+    scheduleTraceSettledNotification(bot.larkAppId, 'updated', () => {
+      order.push('load');
+      return { bot, session };
+    }, { protection });
+    order.push('after-schedule');
+    expect(order).toEqual(['after-schedule']);
+    const drained = await drainPendingTraceSettledNotifications(500);
+    expect(drained).toEqual({ drained: true, pending: 0 });
+    expect(order).toEqual(['after-schedule', 'observer', 'load']);
+
+    // Hanging task does not block drain past timeoutMs.
+    let releaseHang!: () => void;
+    trackTraceSettledTask(new Promise<void>(resolve => { releaseHang = resolve; }));
+    const timed = await drainPendingTraceSettledNotifications(25);
+    expect(timed.drained).toBe(false);
+    expect(timed.pending).toBe(1);
+    releaseHang();
+    expect(await drainPendingTraceSettledNotifications(500)).toEqual({ drained: true, pending: 0 });
+  });
+
+  it('emits trace.settled from real queueOncallTraceClose and from reconcileAppend recovered session_closed', async () => {
+    sessions.init(bot.larkAppId);
+    try {
+      // 1. Real worker-pool queueOncallTraceClose path.
+      const realSession = sessions.createSession('oc_fixture_trace', 'om_fixture_root_wp', 'WP Close', 'group', 'thread');
+      const realTraceDir = ensureSessionOncallTraceDir({ bot, session: realSession, protection })!;
+      realSession.oncallTraceDir = realTraceDir;
+      realSession.oncallTraceRoot = dirname(dirname(realTraceDir));
+      realSession.status = 'closed';
+      realSession.closedAt = '2026-12-19T01:40:00.000Z';
+      sessions.updateSession(realSession);
+
+      const events: Array<{ sessionId: string; status: string }> = [];
+      setTraceSettledObserver((_appId, resolve) => {
+        const input = resolve();
+        if (input) events.push({ sessionId: input.sessionId, status: input.status });
+      });
+      queueOncallTraceClose(bot.larkAppId, realSession);
+      const drainRes = await drainPendingTraceSettledNotifications(2_000);
+      expect(drainRes).toEqual({ drained: true, pending: 0 });
+      expect(events).toEqual([{ sessionId: realSession.sessionId, status: 'closed' }]);
+
+      // 2. Real reconcileAppend recovering a crashed session_closed pendingAppend.
+      events.length = 0;
+      const recSession = sessions.createSession('oc_fixture_trace', 'om_fixture_root_rec', 'Rec Close', 'group', 'thread');
+      const recTraceDir = ensureSessionOncallTraceDir({ bot, session: recSession, protection })!;
+      recSession.oncallTraceDir = recTraceDir;
+      recSession.oncallTraceRoot = dirname(dirname(recTraceDir));
+      recSession.status = 'closed';
+      recSession.closedAt = '2026-12-19T01:45:00.000Z';
+      sessions.updateSession(recSession);
+
+      const closeLine = `${JSON.stringify({ type: 'session_closed', at: '2026-12-19T01:45:00.000Z', reason: 'closed' })}\n`;
+      const eventsPath = join(recTraceDir, 'events.jsonl');
+      appendFileSync(eventsPath, closeLine, 'utf8');
+      const lineBuf = Buffer.from(closeLine, 'utf8');
+      const recMetaPath = join(recTraceDir, 'meta.json');
+      const recMeta = JSON.parse(readFileSync(recMetaPath, 'utf8'));
+      const offset = readFileSync(eventsPath).length - lineBuf.length;
+      recMeta.pendingAppend = {
+        offset,
+        bytes: lineBuf.length,
+        sha256: createHash('sha256').update(lineBuf).digest('hex'),
+        progress: {
+          status: 'closed',
+          closedAt: '2026-12-19T01:45:00.000Z',
+          updatedAt: '2026-12-19T01:45:00.000Z',
+          turnCount: recMeta.turnCount ?? 0,
+          recordedTurnIds: recMeta.recordedTurnIds ?? [],
+          cliId: recMeta.cliId,
+        },
+        cleared: [],
+      };
+      writeFileSync(recMetaPath, JSON.stringify(recMeta, null, 2) + '\n');
+
+      // Trigger reconcileAppend via withStoredOncallTrace(..., expire = true) returning false (do not expire).
+      withStoredOncallTrace(bot, recSession, recSession.oncallTraceRoot, (_files, meta) => {
+        expect(meta.status).toBe('closed');
+        return false;
+      }, true);
+      await drainPendingTraceSettledNotifications(2_000);
+      expect(events).toEqual([{ sessionId: recSession.sessionId, status: 'closed' }]);
+    } finally {
+      sessions.init(bot.larkAppId, { owner: false });
+    }
   });
 });

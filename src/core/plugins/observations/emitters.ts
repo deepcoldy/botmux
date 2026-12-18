@@ -319,13 +319,15 @@ export function buildAsyncTriggerSettledObservation(input: {
   };
 }
 
+export type TraceSettledMode = 'oncall' | 'general' | 'unknown';
+
 export interface TraceSettledObservationInput {
   sessionId: string;
   chatId?: string;
   traceDir: string;
   /** Optional parent archive root; also stripped if echoed inside `summarySignal`. */
   traceRoot?: string;
-  mode: 'oncall' | 'general';
+  mode: TraceSettledMode;
   status: 'updated' | 'closed' | 'failed';
   updatedAt?: string;
   turnCount: number;
@@ -345,6 +347,7 @@ const TRACE_PREVIEW_SCRUB_LIMIT = 65_536;
 const STRIP_PREVIEW_INVISIBLE_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 const PREVIEW_WHITESPACE_RE = /[\r\n\t]+/g;
 const AUTH_SCHEME_SECRET_RE = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/gi;
+const RAW_FEISHU_ID_RE = /(?<![A-Za-z0-9_-])(?:cli|ou|oc|on|om|omt)_[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g;
 
 function collectTracePathTokens(traceDir: string, traceRoot?: string): string[] {
   const tokens = new Set<string>();
@@ -377,8 +380,15 @@ function collectTracePathTokens(traceDir: string, traceRoot?: string): string[] 
 
 /**
  * Normalize a settled trace update/close event into a read-only observation.
- * Never exposes the raw host `traceDir` path (only `sha256(traceDir).slice(0, 16)`)
- * or callback/token secrets.
+ * Never exposes the raw host `traceDir` path (only `sha256(traceDir).slice(0, 16)`),
+ * callback/token secrets, or raw Feishu IDs inside `textPreview` (while keeping
+ * `channelRef.chatId` / `sessionId` raw for routing per Contract §2.1).
+ *
+ * Delivery semantics: `trace.settled` is a best-effort wakeup notification with
+ * a deterministic `eventId` for downstream idempotent deduplication. Durable
+ * completeness is guaranteed by downstream incremental cursor scanning of the
+ * trace archive directory (graceful daemon shutdown performs a bounded drain;
+ * abrupt process exits cannot await in-flight async emissions).
  */
 export function buildTraceSettledObservation(
   input: TraceSettledObservationInput,
@@ -396,7 +406,11 @@ export function buildTraceSettledObservation(
     ? Math.floor(input.loadedSkillCount)
     : 0;
   const hasSummary = input.hasSummary === true;
-  const mode: 'oncall' | 'general' = input.mode === 'general' ? 'general' : 'oncall';
+  const mode: TraceSettledMode = input.mode === 'general'
+    ? 'general'
+    : input.mode === 'oncall'
+      ? 'oncall'
+      : 'unknown';
   const state: PluginObservationState = input.status === 'failed'
     ? 'failed'
     : input.status === 'closed'
@@ -431,6 +445,7 @@ export function buildTraceSettledObservation(
       for (const token of collectTracePathTokens(input.traceDir, input.traceRoot)) {
         if (pathSafe.includes(token)) pathSafe = pathSafe.split(token).join('<trace>');
       }
+      pathSafe = pathSafe.replace(RAW_FEISHU_ID_RE, '<im_id>');
       const sanitized = sanitizeObservationTextPreview(pathSafe);
       if (sanitized !== undefined && !containsSensitiveCallbackSecret(sanitized)) {
         textPreview = sanitized;

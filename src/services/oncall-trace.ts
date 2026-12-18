@@ -745,6 +745,20 @@ function canScanFirstArtifactWindow(meta: TraceCursors): boolean {
     && !meta.protectedGap && !meta.messageCursor;
 }
 
+export type RecoveredTraceCloseInfo = {
+  larkAppId: string;
+  sessionId: string;
+  chatId: string;
+  traceDir: string;
+};
+
+let recoveredTraceCloseHook: ((info: RecoveredTraceCloseInfo) => void) | undefined;
+
+/** Register a non-blocking hook invoked when `reconcileAppend` recovers an interrupted `session_closed` entry. */
+export function setRecoveredTraceCloseHook(hook: ((info: RecoveredTraceCloseInfo) => void) | undefined): void {
+  recoveredTraceCloseHook = hook;
+}
+
 function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMeta {
   const { pendingAppend: pending, ...previous } = meta;
   if (!pending) return meta;
@@ -785,6 +799,9 @@ function reconcileAppend(files: TraceFiles, fd: number, meta: DiskMeta): DiskMet
   }
   fsyncSync(fd);
   writeMeta(files, recovered);
+  if (previous.status === 'active' && recovered.status === 'closed' && recoveredTraceCloseHook) {
+    try { recoveredTraceCloseHook({ larkAppId: recovered.larkAppId, sessionId: recovered.sessionId, chatId: recovered.chatId, traceDir: files.path }); } catch { /* best effort */ }
+  }
   return recovered;
 }
 
