@@ -204,6 +204,7 @@ const BOT = {
   config: { larkAppId: 'cli_app_test', cliId: 'claude-code', cliPathOverride: undefined, defaultWorkingDir: '/tmp', topicUnavailablePolicy: 'legacy' as 'legacy' | 'stop' },
   botName: 'TestBot',
   botOpenId: 'ou_bot',
+  resolvedAllowedUsers: ['ou_owner'],
 };
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => BOT),
@@ -237,6 +238,10 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
+import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
+import { nextStepIo } from '../src/core/next-step-io.js';
+import { markSessionActivity } from '../src/core/session-activity.js';
+import { noteTurnBlockedAndSettle, noteTurnInputActivity, recordTurnOutcome } from '../src/core/turn-outcome.js';
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
 import { executeScheduledTaskWithPrecondition } from '../src/services/schedule-precondition-gate.js';
 import { recordDispatchInputCommit, foldableChatSessionAppIds } from '../src/core/dispatch.js';
@@ -1354,6 +1359,111 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(sessionStoreCloseMock).not.toHaveBeenCalled();
     expect(sendWorkerInputMock).not.toHaveBeenCalled();
     expect(forkWorkerMock).not.toHaveBeenCalled();
+  });
+
+  function scheduledNextStep(scope: 'chat' | 'thread' = 'thread') {
+    const ds = liveSession('idle');
+    const anchor = scope === 'chat' ? CHAT : ROOT;
+    ds.session.rootMessageId = anchor;
+    ds.scope = ds.session.scope = scope;
+    ds.session.larkAppId = APP;
+    ds.session.cliId = 'codex-app';
+    ds.lastTurnTerminalTurnId = ds.currentTurnId = 'om_done';
+    ds.lastTurnTerminalStatus = 'completed';
+    ds.session.lastTurn = { turnId: 'om_done', outcome: 'delivered', startedAt: 900, at: 1000 };
+    rememberLastCliInput(ds, 'original', 'original', 'om_done');
+    const activeSessions = new Map([[sessionKey(anchor, APP), ds]]);
+    const token = nextStepIo.issue(ds, 'continue', 'om_done')!;
+    const binder = createCardClickTurnBinder({
+      activeSessions, dataDir: () => config.session.dataDir, noteTurnReceived: async () => {}, beginNewTurn: vi.fn(),
+      trustedCallerForInboundTurn: async (app, openId) => ({ senderType: 'user', requestUserOpenId: openId, requestLarkAppId: app }),
+    });
+    const fire = (runId: string, silent = true, admit = true) => executeScheduledTask(
+      baseTask({ rootMessageId: scope === 'chat' ? undefined : ROOT, scope, silent }), activeSessions, refreshCliVersion, undefined,
+      { runId, onBeforeDispatch: () => admit });
+    const accept = () => binder.accept({ larkAppId: APP, operatorOpenId: 'ou_owner', ...token, editedPrompt: 'continue' });
+    const finish = (turnId: string, delivered = false) => recordTurnOutcome(ds, { turnId, status: 'completed' },
+      { recoveryHandled: false, isFinalDelivered: () => delivered });
+    return { ds, activeSessions, fire, finish, accept };
+  }
+
+  it.each(['live', 'restart', 'refused then retried'] as const)('keeps the editable next step across quiet fires (%s)', async mode => {
+    const { ds, activeSessions, fire, finish, accept } = scheduledNextStep(mode === 'live' ? 'chat' : 'thread');
+    if (mode === 'refused then retried') {
+      expect(await fire('first', true, false)).toBe('deferred');
+      expect(ds.session.lastCliInputTurnId).toBe('om_done');
+      expect(sendWorkerInputMock).not.toHaveBeenCalled();
+    }
+    for (const id of ['first', 'second']) {
+      await fire(id);
+      const last = sendWorkerInputMock.mock.calls.at(-1)![2];
+      expect(ds.session.lastCliInputTurnId).toBe(last);
+      await finish(last);
+    }
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(2);
+    if (mode === 'restart') {
+      const session = structuredClone(ds.session);
+      activeSessions.set(sessionKey(ROOT, APP), { ...liveSession('idle'), session,
+        lastMessageAt: Date.parse(session.lastMessageAt!), lastCliInputTurnId: session.lastCliInputTurnId });
+    }
+    const result = await accept();
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) return;
+    expect(await result.run()).toMatchObject({ ok: true });
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['new input', 'pending input', 'new route', 'new activity', 'loud', 'blocked reply', 'early blocker',
+    'terminal input', 'failed terminal', 'lost silence'] as const)('does not revive an obsolete next step after a schedule (%s)', async mode => {
+    const { ds, fire, accept } = scheduledNextStep();
+    if (mode === 'blocked reply') expect(noteTurnBlockedAndSettle(ds, 'om_done', 'om_blocked')).toBe(true);
+    if (mode === 'pending input') {
+      noteTurnInputActivity(ds, 'om_new');
+      markSessionActivity(ds, Date.now(), { human: true });
+    }
+    await fire('first', mode !== 'loud');
+    if (mode === 'new input') rememberLastCliInput(ds, 'new', 'new', 'om_new');
+    await fire('second');
+    const last = ds.session.lastCliInputTurnId!;
+    if (mode === 'early blocker') expect(noteTurnBlockedAndSettle(ds, last, 'om_alarm')).toBe(true);
+    if (mode === 'new activity') ds.lastMessageAt++;
+    if (mode === 'terminal input') ds.lastDirectTerminalInputAt = ds.lastMessageAt + 1;
+    if (mode === 'new route') ds.currentReplyTarget = { turnId: 'om_new', rootMessageId: ROOT, updatedAt: new Date().toISOString() };
+    if (mode === 'failed terminal') ds.lastTurnTerminalStatus = 'failed';
+    if (mode === 'lost silence') ds.session.scheduledRuns![last].silent = false;
+    expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['blocked', 'delivered'])('does not revive the button when a quiet fire overwrites a late %s outcome', async outcome => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { ds, fire, finish, accept } = scheduledNextStep();
+      await fire('first');
+      const first = ds.session.lastCliInputTurnId!;
+      vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+      await fire('second');
+      const second = ds.session.lastCliInputTurnId!;
+      vi.setSystemTime(Date.now() + 10);
+      if (outcome === 'blocked') expect(noteTurnBlockedAndSettle(ds, first, 'om_alarm')).toBe(true);
+      await finish(first, outcome === 'delivered');
+      await finish(second);
+      expect(ds.session.lastTurn).toMatchObject({ turnId: second, outcome: 'no_output' });
+      expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rechecks the next step after acknowledgement when a user takes over a silent fire', async () => {
+    const { ds, fire, accept } = scheduledNextStep();
+    await fire('first');
+    const result = await accept();
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) return;
+    ds.currentTurnId = 'om_new';
+    expect(await result.run()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+    expect(sendWorkerInputMock).toHaveBeenCalledTimes(1);
   });
 
   it('idle session: injects with the exact scheduled turn armed, no banner', async () => {

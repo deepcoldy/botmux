@@ -2161,6 +2161,7 @@ export const messages: Record<string, string> = {
   'card.click_turn.assistant_group': 'Assistant mode works only in a group whose one person is its owner; this button cannot run here now',
   'card.click_turn.rejected': 'This button is invalid or has been tampered with',
   'card.click_turn.expired': 'This button has expired',
+  'card.next_step.stale': 'The conversation has changed. Check the latest reply before sending.',
   'card.click_turn.replayed': 'This button has already been used',
   'card.click_turn.no_identity': 'The clicker could not be identified',
   'card.click_turn.bot_or_app': 'An app or bot cannot start a turn with this button',

@@ -2159,6 +2159,7 @@ export const messages: Record<string, string> = {
   'card.click_turn.assistant_group': '助理模式只在只有主人一个人的群里工作，这个按钮现在不能用',
   'card.click_turn.rejected': '按钮无效或已被篡改',
   'card.click_turn.expired': '按钮已过期',
+  'card.next_step.stale': '会话已更新，请查看最新回复后再发送。',
   'card.click_turn.replayed': '这个按钮已经用过了',
   'card.click_turn.no_identity': '无法确认点击者身份',
   'card.click_turn.bot_or_app': '应用或机器人不能用这个按钮发起对话',

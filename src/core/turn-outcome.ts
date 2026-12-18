@@ -26,6 +26,7 @@ import {
 } from './session-task-status.js';
 import { emitSessionTaskEvent } from './session-task-events.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
+import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import type { DaemonSession } from './types.js';
 
 /** 等本轮 daemon 兜底最终回复投递完成的上限，覆盖现有 0/5/15 秒重试序列。 */
@@ -90,7 +91,17 @@ function remember<V>(store: WeakMap<DaemonSession, Map<string, V>>, ds: DaemonSe
   while (map.size > FINAL_TEXT_MEMORY) map.delete(map.keys().next().value!);
 }
 
+// Overlapping silent fires can settle out of order. Once one has notified
+// the user, a later no-output terminal must not revive the old button.
+function invalidateScheduledNextStep(ds: DaemonSession, turnId: string): void {
+  const held = ds.session.silentScheduleNextStep;
+  if (held && turnId !== held.replyTurnId && isSilentScheduledTurn(ds, turnId)) {
+    delete ds.session.silentScheduleNextStep;
+  }
+}
+
 function noteAnswered(ds: DaemonSession, turnId: string): void {
+  invalidateScheduledNextStep(ds, turnId);
   if (turnId && !isTurnBlocked(ds, turnId)) remember(finalKinds, ds, turnId, { kind: 'answer' });
 }
 
@@ -199,6 +210,7 @@ export function noteTurnBlocked(
     ...(terminalStatus ? { terminalStatus } : {}),
   };
   const next = withTurnDeliveryBlock(previous, turnId, block);
+  invalidateScheduledNextStep(ds, turnId);
   ds.session.turnDeliveryBlocks = next;
   let saved: boolean;
   if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
@@ -627,6 +639,7 @@ function commitLastTurn(ds: DaemonSession, lastTurn: SessionLastTurn): boolean {
   try { stored = sessionStore.getSession(sessionId); } catch { return false; }
   if (ds.session.status !== 'active' || !stored || stored.status !== 'active') return false;
   const previous = ds.session.lastTurn;
+  if (lastTurn.outcome !== 'no_output' || lastTurn.errorCode) invalidateScheduledNextStep(ds, lastTurn.turnId);
   ds.session.lastTurn = lastTurn;
   try {
     sessionStore.updateSession(ds.session);
