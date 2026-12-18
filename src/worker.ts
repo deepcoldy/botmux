@@ -827,6 +827,7 @@ import type {
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
 import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
+import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
 import { normalizeQoderCotMarker } from './services/qoder-cot.js';
@@ -17868,7 +17869,7 @@ const THINKING_EMIT_INTERVAL_MS = 1_500;
  *  size; past the cap the timeline just ends with a「…」node. */
 const THINKING_ACCUMULATED_CAP = 60_000;
 let thinkingTurnKey: string | undefined;
-let thinkingTurn: { turnId: string; dispatchAttempt?: number } | undefined;
+let thinkingTurn: { turnId: string; dispatchAttempt?: number; compact?: CompactCodexProgress } | undefined;
 /** Thinking paragraphs, interim assistant narration and tool calls/results
  *  in transcript order — each becomes its own node in the native CoT message.
  *  Append-only within a turn, except zero-length tool completion markers may
@@ -17940,7 +17941,7 @@ function cotEntryWithoutSentinel(entry: CotEntry): CotEntry | null {
   return stripped === entry.text ? entry : { kind: 'text', text: stripped };
 }
 
-function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string; dispatchAttempt?: number }): void {
+function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string; dispatchAttempt?: number }, exitCode?: CodexBridgeEvent['cotExitCode']): void {
   // Malformed entries are dropped before anything reads them: counting one would
   // throw out of the transcript drain and lose the rest of the turn's activity,
   // and the progress signal below reads the last entry's kind. A batch with no
@@ -17980,10 +17981,27 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     flushThinkingUpdate(true);
     thinkingTurnKey = key;
     thinkingTurn = { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt };
+    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex') && lastInitConfig.codexAppProgress !== 'detailed'
+        && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
+      thinkingTurn.compact = new CompactCodexProgress(THINKING_ACCUMULATED_CAP, cotEntryChars, lastInitConfig.cliId);
+    }
     thinkingEntries = [];
     thinkingTotalChars = 0;
     thinkingCapNoted = false;
   }
+  if (thinkingTurn?.compact) {
+    appendThinkingEntries(thinkingTurn.compact.project(kept, exitCode));
+  } else if (exitCode !== undefined && lastInitConfig?.codexAppProgress === 'detailed'
+      && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
+    appendThinkingEntries(kept.map(entry => entry.kind === 'tool_result' && cotToolExitCode(exitCode, entry.id)
+      ? { ...entry, failed: true as const } : entry));
+  } else {
+    appendThinkingEntries(kept);
+  }
+}
+
+function appendThinkingEntries(kept: readonly CotEntry[]): void {
+  if (!kept.length) return;
   // Once the timeline has ended with a「…」node it never reopens for text or
   // new tool calls. The sole exception is a zero-length completion marker for
   // an already-displayed tool call: its real result may arrive after the cap,
@@ -18064,7 +18082,11 @@ function completeCotToolResultsAfterCap(entries: readonly CotEntry[]): boolean {
   let changed = false;
   for (const entry of entries) {
     if (entry.kind !== 'tool_result' || !open.delete(entry.id)) continue;
-    thinkingEntries.splice(thinkingEntries.length - 1, 0, { kind: 'tool_result', id: entry.id, result: '' });
+    thinkingEntries.splice(thinkingEntries.length - 1, 0, {
+      kind: 'tool_result', id: entry.id, result: '',
+      ...(entry.failed ? { failed: true as const } : {}),
+      ...(entry.compactStatus ? { compactStatus: entry.compactStatus } : {}),
+    });
     changed = true;
   }
   return changed;
@@ -18471,6 +18493,7 @@ function scheduleThinkingEmit(): void {
  * A final flush settles such calls first, guaranteeing the ellipsis and every
  * completion are emitted before the turn's terminal IPC. */
 function flushThinkingUpdate(finalForTurn = false): void {
+  if (finalForTurn && thinkingTurn?.compact) appendThinkingEntries(thinkingTurn.compact.finish());
   if (finalForTurn && settleCappedThinkingTools()) scheduleThinkingEmit();
   if (!thinkingEmitTimer) return;
   clearTimeout(thinkingEmitTimer);
@@ -18578,12 +18601,12 @@ const doubaoTurnTools = new DoubaoTurnTools();
 // the same thinking channel as Claude's transcript attribution. The observer
 // is inert for bridges without 'cot' events. Local (adopt) turns are skipped for the same reason as
 // Claude's: no Lark turn to anchor the bubble to.
-codexBridgeQueue.setCotObserver((entries, turn) => {
+codexBridgeQueue.setCotObserver((entries, turn, exitCode) => {
   if (lastInitConfig?.cliId === 'doubao') {
     doubaoTurnTools.observe(turn, entries);
   }
   if (turn.isLocal) return;
-  observeCotEntries(entries, turn);
+  observeCotEntries(entries, turn, exitCode);
 });
 // Same evidence for the structured bridges (Pi, TraeX, Grok, …): the turn's
 // own user record is in the CLI's transcript.

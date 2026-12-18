@@ -2906,6 +2906,7 @@ type DaemonToWorkerBase =
 
 
     & { traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig;
+      codexAppProgress?: 'compact' | 'detailed';
       traexModelLoadCache?: true;
       codexModelPinApply?: import('./services/codex-model-selection.js').CodexModelPinApply }
     & {
@@ -3141,13 +3142,15 @@ export type CotEntry =
   | { kind: 'text'; text: string }
   | {
     kind: 'tool_call'; id: string; name: string; args: string;
+    /** Worker-only display projection, never accepted from signed runner input. */
+    compact?: true;
     /** 转写层从**未截断**的完整 input 提取的单行主题（command / file_path /
      *  …），气泡工具节点标题的首选载体：args 会被截到 600 字符，长命令 /
      *  大 content 的 Write 一截就解析不出主题。缺省时（旧世代 worker）渲染层
      *  回退解析 args。已折叠为单行、≤1000 字符（超长带 `…`）。 */
     subject?: string;
   }
-  | { kind: 'tool_result'; id: string; result: string };
+  | { kind: 'tool_result'; id: string; result: string; failed?: true; compactStatus?: 'succeeded' | 'failed' | 'unknown' };
 
 /** A Claude model switch that is still in effect: Claude Code fell back off the
  *  configured model and every later reply is served by `fallbackModel` until the

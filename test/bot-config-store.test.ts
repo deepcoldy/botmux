@@ -2024,6 +2024,21 @@ describe('bot-config store', () => {
     expect(readConfig().cotEnabled).toBeUndefined();
   });
 
+  it('switches Codex App progress detail without changing existing tool visibility preferences', async () => {
+    const { registry, store } = await loaded({ thinkingCardToolResult: false, replyCardShowTools: false });
+    const spec = store.findConfigField('codexAppProgress')!;
+    expect(store.coerceConfigValue(spec, 'verbose').ok).toBe(false);
+    expect(store.coerceConfigValue(spec, 'compact')).toMatchObject({ ok: true, value: 'compact' });
+    expect(await store.applyConfigField('app_default', spec, 'detailed')).toMatchObject({ ok: true, oldText: 'compact' });
+    expect(readConfig()).toMatchObject({ codexAppProgress: 'detailed', thinkingCardToolResult: false, replyCardShowTools: false });
+    expect(registry.getBot('app_default').config.codexAppProgress).toBe('detailed');
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBe('detailed');
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true, newText: 'compact' });
+    expect(readConfig().codexAppProgress).toBeUndefined();
+    writeConfig({ codexAppProgress: 'invalid' });
+    expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
+  });
+
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('replyCardShowTools')!;
