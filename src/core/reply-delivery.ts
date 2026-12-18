@@ -82,11 +82,12 @@ export function effectiveReplyDelivery(
   let configured: ReplyDelivery | undefined;
   let sandbox: ZeroPromptSandboxValue | undefined;
   let openCodeEnv: ReturnType<typeof openCodeTranscriptEnvironment>;
+  let transportEnv: Record<string, string> | undefined;
   try {
     const cfg = getBot(larkAppId).config;
-    openCodeEnv = opts?.sessionEnv
-      ? openCodeTranscriptEnvironment(process.env, opts.sessionEnv)
-      : openCodeTranscriptEnvironmentForBot(cfg);
+    const sessionEnv = opts?.sessionEnv ?? resolveSessionEnv({ bot: cfg, backendType: cfg.backendType ?? 'pty' });
+    transportEnv = sessionEnv.env;
+    openCodeEnv = openCodeTranscriptEnvironment(process.env, sessionEnv);
     configured = resolveReplyDelivery(larkAppId);
     if (opts?.sessionSandbox !== undefined) {
       // 冻结值是该会话 spawn 时的 config 侧决策，但 worker 实际跑的沙盒还要
@@ -124,11 +125,11 @@ export function effectiveReplyDelivery(
   } catch { return 'send'; }
   // 零注入强制 transcript，但仍受同一宿主采集能力约束；否则 Hermes oncall
   // 会绕过下面的运行时回落，再次形成「提示不 send、宿主也采不到」的静默轮。
-  if (zeroPrompt) return supportsZeroPromptInjection(cliId, { sandbox }) ? 'transcript' : 'send';
+  if (zeroPrompt) return supportsZeroPromptInjection(cliId, { sandbox, env: transportEnv }) ? 'transcript' : 'send';
   const wanted: ReplyDelivery = configured
     ?? (opts?.legacyDefault ? legacyDefaultReplyDeliveryFor(cliId) : defaultReplyDeliveryFor(cliId));
   if (wanted !== 'transcript') return 'send';
-  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox, ...openCodeEnv })) return 'transcript';
+  if (supportsTranscriptReplyDeliveryForBot(cliId, { sandbox, env: transportEnv, ...openCodeEnv })) return 'transcript';
   // 缺省值回落是预期内的（如 scratch 沙盒下的 cursor / doubao），不告警；只有使用者
   // 显式写了 transcript 却用不上时才提示一次。
   if (configured !== 'transcript') return 'send';

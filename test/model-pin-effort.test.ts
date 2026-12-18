@@ -12,7 +12,7 @@ import { getDaemonReplyCardUsageSnapshot, getDaemonStreamingCardUsageSnapshot, u
   initWorkerPool, setActiveSessionsRegistry, requestSessionRestart, __testOnly_resetRestartCoordinator, __testOnly_sessionAgentConfig, __testOnly_setupWorkerHandlers, latestPinEffortForRespawn } from '../src/core/worker-pool.js';
 import { activeSessionKey } from '../src/core/types.js';
 import { clearModelPins } from '../src/core/model-pin-store.js';
-import { ModelPinBusyError } from '../src/core/model-pin.js';
+import { ModelPinBusyError, modelPinText } from '../src/core/model-pin.js';
 import { resolveSessionModelPinView } from '../src/core/session-model.js';
 import { applyWorkerLaunchModel } from '../src/core/worker-launch-model.js';
 const app = 'pin-effort-app';
@@ -960,4 +960,47 @@ it('preserves a live Antigravity observation that follows a different-value seed
   await vi.waitFor(() => expect(ds.workerReady).toBe(true));
   expect(ds.activeReasoningEffort).toBe('medium');
   expect(sessionReasoningControl(ds)).toMatchObject({ selected: 'low', pending: true });
+});
+
+it('distinguishes a Codex App pin from defaults on cold launch, restart and unpin', () => {
+  const { ds, worker } = fixture('codex-app');
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model-effort');
+  requestSessionRestart(ds, { source: 'card', notify: async () => {} });
+  expect(worker.send.mock.calls.at(-1)?.[0]).toMatchObject({ type: 'restart', codexAppResumePin: 'model-effort' });
+  __testOnly_resetRestartCoordinator();
+  ds.spawnModelOverride = model;
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBeNull();
+  delete ds.spawnModelOverride;
+  writeSessionModelPin(ds, undefined);
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBeNull();
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBeUndefined();
+});
+
+it('downgrades the Codex App resume marker to model-only when a historical pinned effort is unsupported', () => {
+  // P2 regression: a persisted pin whose effort the resolved model cannot keep
+  // (e.g. older state) must not advertise model-effort while the effective
+  // launch effort is dropped. The model still applies on resume; the native
+  // effort is preserved and the pin view carries the downgrade note.
+  const { ds } = fixture('codex-app');
+  // Simulate a legacy/upgrade row that current write validation would reject:
+  // persist it straight to the store so config resolution reloads it.
+  ds.session.modelPin = {
+    model: 'gpt-5.6-luna', effort: 'ultra', source: 'command', setBy: 'owner', setAt: '2026-11-01T00:00:00Z',
+  };
+  ds.session.reasoningEffort = undefined;
+  if (ds.initConfig) ds.initConfig.reasoningEffort = undefined;
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model');
+  expect(latestPinEffortForRespawn(ds).codexAppResumePin).toBe('model');
+  const pinView = resolveSessionModelPinView(ds, bot);
+  expect(pinView?.effortDowngradeNote).toBeTruthy();
+  // The card renders the generated note verbatim; assert inclusion of the
+  // dynamic note rather than pinning its Chinese wording.
+  expect(modelPinText(pinView)).toContain(pinView!.effortDowngradeNote);
+  // A keepable explicit effort still advertises model-effort.
+  ds.session.modelPin = {
+    model: 'gpt-5.6-luna', effort: 'high', source: 'command', setBy: 'owner', setAt: '2026-11-01T00:00:00Z',
+  };
+  store.updateSession(ds.session, { modelPinWrite: true });
+  expect(__testOnly_sessionAgentConfig(ds, bot).codexAppResumePin).toBe('model-effort');
 });

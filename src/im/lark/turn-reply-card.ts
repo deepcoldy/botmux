@@ -17,7 +17,7 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
@@ -32,6 +32,7 @@ export interface TurnReplyCardPresentation {
   showLiveUsage?: boolean;
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
+  codexSummary?: boolean;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -47,11 +48,14 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
       tools.set(entry.id, {
         id: entry.id, name: entry.name,
         subject: entry.subject || subjectFromArgsString(entry.args),
+        ...(entry.compact ? { compactStatus: 'pending' } : {}),
       });
     } else if (entry.kind === 'tool_result') {
       const tool = tools.get(entry.id);
       if (tool) {
         tool.completed = true;
+        if (tool.compactStatus) tool.compactStatus = entry.compactStatus ?? 'done';
+        else if (entry.failed) tool.failed = true;
         if (showResults) tool.result = entry.result;
       }
     }
@@ -126,8 +130,16 @@ function toolIcon(name: string): string {
   return '🔧';
 }
 
-function toolLine(tool: ReplyCardTool, subjectLimit = Infinity): string {
-  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.completed ? ' ✓' : ''}`
+function toolLine(tool: ReplyCardTool, subjectLimit = Infinity, locale?: 'zh' | 'en'): string {
+  if (tool.compactStatus) {
+    const label = tool.name === 'apply_patch' ? t('cot.tool.write', {}, locale) : tool.name;
+    const title = tool.name === 'shell' && tool.subject ? tool.subject : label;
+    const subject = tool.name !== 'shell' && tool.subject ? (tool.name === 'apply_patch' ? ' · ' : ' ') + publicText(tool.subject) : '';
+    const status = tool.compactStatus === 'failed' ? ' ✗' : tool.compactStatus === 'succeeded' ? ' ✓'
+      : tool.compactStatus === 'unknown' ? ' · ' + t('cot.compact.unknown', {}, locale) : '';
+    return `${toolIcon(tool.name)} **${publicText(title)}**${status}${subject}`;
+  }
+  return `${toolIcon(tool.name)} **${bounded(publicText(tool.name), 120)}**${tool.failed ? ' ✗' : tool.completed ? ' ✓' : ''}`
     + (tool.subject ? ` · ${publicText(bounded(tool.subject, subjectLimit))}` : '');
 }
 
@@ -307,8 +319,15 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         : terminal && record.phase === 'superseded' ? ''
         : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
           : (en ? 'Working on your request…' : '正在处理你的请求…');
-    card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
-      .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    const summary = presentation.codexSummary && !terminal && presentation.showProcess
+      && !presentation.taskProgress?.todos && record.progress.length > 1
+      ? codexProgressSummary(null, record.progress, en) : undefined;
+    if (summary) {
+      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: summary } });
+    } else {
+      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+        .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    }
   }
   if (terminal && (record.phase === 'failed' || record.phase === 'ambiguous')
     && typeof record.unprocessedQueuedCount === 'number' && record.unprocessedQueuedCount > 0
@@ -340,7 +359,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     }
     if (!terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
-        toolLine(tool, 300),
+        toolLine(tool, 300, presentation.locale),
       ).join('\n')) });
     }
   }
@@ -361,8 +380,14 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
     } else if (presentation.showProcess && presentation.showTools !== false && item.kind === 'tool') {
       const tool = record.tools.find(tool => tool.id === item.id);
-      if (tool) process.push({ kind: 'tool', label: toolLine({ ...tool, subject: '' }), content: toolLine(tool)
-        + (presentation.showToolResults && tool.result ? `\n${publicText(tool.result)}` : '') });
+      if (tool) {
+        const line = toolLine(tool, Infinity, presentation.locale);
+        const result = presentation.showToolResults && tool.result ? publicText(tool.result) : '';
+        process.push({
+          kind: 'tool', label: tool.compactStatus ? line : toolLine({ ...tool, subject: '' }),
+          content: line + (tool.compactStatus ? result.replace(/^[✓✗]/, '') : result ? '\n' + result : ''),
+        });
+      }
     }
   }
   // settledReplyCardProcess=strip/recall 处理过的卡：到点后整块「执行过程」去掉，之后重绘也保持去掉。
@@ -384,9 +409,13 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       elements: [{ tag: 'markdown', content: '' }],
     };
     setProcessPreview = preview => {
+      const compact = record.tools.some(tool => tool.compactStatus);
+      const unit = compact ? '条工具记录' : '次工具调用';
+      const noun = compact ? 'entry' : 'call';
+      const tools = `${toolCount} tool ${toolCount === 1 ? noun : compact ? 'entries' : 'calls'}`;
       const toolCountLabel = preview.shownTools < toolCount
-        ? (en ? `${preview.shownTools} of ${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'} shown` : `已展示 ${preview.shownTools} / ${toolCount} 次工具调用`)
-        : (en ? `${toolCount} tool ${toolCount === 1 ? 'call' : 'calls'}` : `${toolCount} 次工具调用`);
+        ? (en ? `${preview.shownTools} of ${tools} shown` : `已展示 ${preview.shownTools} / ${toolCount} ${unit}`)
+        : (en ? tools : `${toolCount} ${unit}`);
       panel.header.title.content = toolCount
         ? (en ? `📋 Activity (${toolCountLabel})` : `📋 执行过程（${toolCountLabel}）`)
         : presentation.showProcess ? (en ? '📋 Activity' : '📋 执行过程') : (en ? '📋 Turn record' : '📋 本轮记录');
@@ -493,6 +522,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const planElements = buildTaskProgressElements(presentation.taskProgress, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: autoCollapse,
+      codexSummary: presentation.codexSummary && !terminal && !record.finalCard,
       includeLeadingDivider: !autoCollapse && insertAt > 0,
       locale: presentation.locale,
     });

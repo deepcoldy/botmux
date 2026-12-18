@@ -45,6 +45,7 @@ export const DURABLE_COORDINATION_PROVIDER_METHODS = [
   'readControlOperation',
   'commitControlOperationCanonical',
   'readCoordinationQueueStats',
+  'pruneTerminalCoordinationRecords',
   'close',
 ] as const;
 
@@ -452,6 +453,13 @@ export function validateDurableCoordinationProviderResult(
         && integer(controlOps.ambiguous)
         && integer(controlOps.completed)
         && (controlOps.oldestAmbiguousAt === undefined || integer(controlOps.oldestAmbiguousAt));
+      break;
+    }
+    case 'pruneTerminalCoordinationRecords': {
+      const item = oneOfKinds(value, ['pruned', 'stale_lease']);
+      valid = !!item && (item.kind === 'stale_lease'
+        || (integer(item.inboxDeleted)
+          && typeof item.hasMore === 'boolean'));
       break;
     }
     case 'close':

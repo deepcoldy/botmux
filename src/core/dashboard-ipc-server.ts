@@ -29,6 +29,7 @@ import { nativeGatewayAskSnapshots, nativeGatewayAskDecision, nativeGatewaySettl
 import {
   EXPECTED_CORE_BOOT_HEADER,
   NATIVE_GATEWAY_CORE_PROOF_HEADER,
+  NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS,
   signNativeGatewayCoreProof,
   NATIVE_GATEWAY_CAPABILITIES,
   NATIVE_GATEWAY_EXCLUSIVE_ROUTE_PATTERNS,
@@ -261,7 +262,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
-import { zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
+import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
 import * as backendTypeStore from '../services/backend-type-store.js';
 import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
@@ -423,7 +424,7 @@ import { groupContextSettingsStorePath } from '../services/group-context-setting
 import { buildSafeInsightConversation, buildSafeInsightOverview, buildSafeInsightReport, buildSafeInsightTurnDetail } from '../services/insight/report.js';
 import type { InsightConversationRole, InsightDetail, InsightSeverity, SafeSpanTag } from '../services/insight/types.js';
 import { parseSessionTurnsPage, readSessionTurns } from '../services/session-turns.js';
-import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry } from '../services/config-store.js';
+import { readRawConfig, findEntryIndex, requireConfigPath, rmwBotEntry, currentBotConfigInvariantContext } from '../services/config-store.js';
 import {
   findQuotaFallbackCycle,
   normalizeQuotaFallbackBotConfig,
@@ -615,6 +616,7 @@ import {
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
 import {
+  lookupNativeScheduleRegistration,
   settleAsyncDeferredLaunchFailure,
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
@@ -11402,6 +11404,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/react-as-user', async (req, res, para
   });
 });
 
+// A lost HTTP response does not authorize another trigger. Only the original
+// gateway can locate its still-live disposable session on this same core boot.
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration, async (_req, res, params) => {
+  const missing = () => jsonRes(res, 404, { ok: false, error: 'not_found' });
+  const activeSessions = getActiveSessionsRegistry();
+  if (!isNativeGatewayCoreProcess() || !nativeGatewayResponseProofs.has(res)
+    || !cachedLarkAppId || !activeSessions) return missing();
+  const registration = await lookupNativeScheduleRegistration({ larkAppId: cachedLarkAppId, activeSessions }, params.key);
+  return registration ? jsonRes(res, 200, registration) : missing();
+});
+
 // Authenticated host API; deliberately outside the core-only public allowlist.
 ipcRoute('GET', '/api/sessions/:sessionId/trigger-registration', (req, res, params) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
@@ -13760,8 +13773,14 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     }
     // Keep environment values out of the request used to build prompts and audit events.
     const request = triggerEnv ? { ...valid.request, options } : valid.request;
+    // The gateway can lose both the POST and its follow-up lookup while a
+    // mutation holds the bot gate. Bound admission by the signed POST time
+    // (seconds, rounded down), even if socket close has not been observed yet.
+    const gateway = request.source.type === 'schedule' ? nativeGatewayResponseProofs.get(res) : undefined;
     const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
+      nativeScheduleAdmissionOpen: gateway ? () => !req.aborted && !res.destroyed
+        && Date.now() < Number(gateway.ts) * 1000 + NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS : undefined,
       triggerEnv,
       externalRequest: isExternallySubmittedTriggerSource(valid.request.source),
       verifiedUserWebhook: webhookUser,
@@ -15815,6 +15834,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     replyDeliveryDefault = defaultReplyDeliveryFor(cfg.cliId);
     replyDeliverySupported = supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
       sandbox: cfg.sandbox,
+      env: cfg.env,
       ...openCodeTranscriptEnvironmentForBot(cfg),
     });
   } catch { /* default send */ }
@@ -16028,6 +16048,9 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     wrapperCli,
     localLauncherConfigSupported: true,
     antigravityTransport: currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+    doubaoTransport: doubaoTransportForEntry(currentBotConfig, {
+      globalSessionEnv: currentBotConfigInvariantContext().globalSessionEnv,
+    }),
     cliLaunchMode,
     model,
     modelBackendVariant,
@@ -16305,9 +16328,11 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
       cachedLarkAppId,
       undefined,
       false,
-      // The Dashboard defaults list must match the adapter capability set for
-      // the bot's configured Antigravity transport (ACP has no TUI modal lists).
-      getBot(cachedLarkAppId).config.env?.AGY_BOTMUX_TRANSPORT === 'acp' ? 'acp' : 'terminal',
+      // The Dashboard defaults list must match the configured CLI's transport
+      // (ACP has no TUI modal lists).
+      currentBotConfig.cliId === 'antigravity' && currentBotConfig.env?.AGY_BOTMUX_TRANSPORT === 'acp'
+        || currentBotConfig.cliId === 'doubao' && currentBotConfig.env?.DOUBAO_BOTMUX_TRANSPORT === 'acp'
+        ? 'acp' : 'terminal',
     )],
     customPassthroughCommands,
     disabledPassthroughCommands,
@@ -17427,7 +17452,9 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
       // executable). Otherwise preserve the server's locked launch configuration,
       // including wrappers that have no registered Dashboard selection key.
       selected = resolveAgentSaveSelection(entry, key, body);
-      const backendError = zeroPromptBackendChangeError(entry, selected.cliId, entry.backendType, config.daemon.backendType);
+      const backendError = zeroPromptBackendChangeError(
+        entry, selected.cliId, entry.backendType, config.daemon.backendType, currentBotConfigInvariantContext(),
+      );
       if (backendError) return { write: false, result: { error: backendError } };
       // TMates binds one Feishu/Lark human principal. apiOnly entries are local
       // bots or WeCom-managed bots (WeCom records set apiOnly), which have no

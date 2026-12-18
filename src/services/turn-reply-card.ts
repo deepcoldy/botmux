@@ -45,7 +45,11 @@ export interface ReplyCardDeliveryEvidence {
 }
 
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
-export interface ReplyCardTool { id: string; name: string; subject: string; completed?: boolean; result?: string }
+export interface ReplyCardTool {
+  id: string; name: string; subject: string; completed?: boolean; failed?: true; result?: string;
+  /** Compact summaries can represent several calls. Preserve the outcome even with result bodies off. */
+  compactStatus?: 'pending' | 'done' | 'succeeded' | 'failed' | 'unknown';
+}
 export type ReplyCardActivity =
   | { kind: 'thinking' | 'progress'; id: string; text: string }
   | { kind: 'tool' | 'ask'; id: string };
@@ -154,7 +158,7 @@ export type TurnReplyCardEvent =
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string }
-  | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
+  | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping'; existingOnly?: boolean }
   | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
   | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
   | { kind: 'refresh' }
@@ -372,6 +376,14 @@ export class TurnReplyCardStore {
       if (!record) throw new Error('Reply-card turn was not prepared by the daemon');
       await io.beforeEffect();
       let event = typeof inputEvent === 'function' ? inputEvent() : inputEvent;
+      // Quiet-window ticks may only repaint an existing live message. Check
+      // inside the writer lock so a racing terminal or Ask always wins.
+      if (event.kind === 'phase' && event.existingOnly && (!record.messageId || record.withdrawn
+        || (record.phase !== 'working' && record.phase !== 'waiting') || record.finalCard
+        || (event.phase === 'waiting' && record.asks?.some(a => !a.result && !a.ask.settled))
+        || record.phase === event.phase)) {
+        return { messageId: record.messageId, delivered: false, record };
+      }
       const recovering = event.kind === 'recover';
       let hideUndeliveredFinal = false;
       if (record.withdrawn && event.kind === 'recover') return { messageId: record.messageId, delivered: false, record };

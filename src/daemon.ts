@@ -695,6 +695,7 @@ import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
+import { doubaoTransport } from './services/doubao-transport.js';
 import {
   initWorkerPool,
   setActiveSessionsRegistry,
@@ -1042,6 +1043,7 @@ import {
 } from './services/durable-primary-turn-admission.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
 import { matchingScheduleBotGrant, botScheduleAuthority, assertScheduleBotGrantActive } from './core/schedule-bot-grant.js';
+import { isBotAuthoredTurnCaller, matchingScheduleBotTurnFollowUpGrant, scheduleBotTurnFollowUpGrantId, validateScheduleBotTurnFollowUp, type ScheduleBotTurnFollowUpDecision } from './core/schedule-bot-turn-follow-up.js';
 import { authorizeDelegatedScheduleRun, authorizeScheduleSelfManage } from './core/schedule-delegated-runtime.js';
 import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedulePolicy, isTalkerScheduledTask, talkerAuthorityIdentityIntact, talkerScheduleChatType, talkerSchedulePolicy, talkerScheduleScopeError } from './core/schedule-talker.js';
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
@@ -3993,10 +3995,13 @@ function resolveVcMeetingReceiverSession(sessionId: string): VcMeetingReceiverSe
         const agyTransport = cliId.toLowerCase() === 'antigravity'
           ? antigravityTransport(sessionEnv)
           : undefined;
+        const dbTransport = cliId.toLowerCase() === 'doubao'
+          ? doubaoTransport(sessionEnv)
+          : undefined;
         const adapter = createCliAdapterSync(
           cliId,
           cliPathOverride,
-          agyTransport ? { antigravityTransport: agyTransport } : undefined,
+          agyTransport || dbTransport ? { antigravityTransport: agyTransport, doubaoTransport: dbTransport } : undefined,
         );
         reliableTurnTerminal = adapter.reliableTurnTerminal === true;
       }
@@ -12802,6 +12807,8 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   let scheduledChildParent: import('./services/schedule-authority-store.js').ScheduleAuthorityRecord | undefined;
   let scheduledChildParsed: ReturnType<typeof scheduler.parseSchedule> | undefined;
   let scheduledChildMaxTasksPerTurn: number | undefined;
+  let botTurnFollowUp: { grantId: string; maxTasksPerTurn: number;
+    decide: () => ScheduleBotTurnFollowUpDecision } | undefined;
   const caller = scheduleCallerForTurn(ds, turnId);
   const directHuman = caller?.senderType === 'user'
     && !caller.source && caller.requestLarkAppId === ds.larkAppId;
@@ -12814,10 +12821,27 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
   const direct = directHuman || providerActor;
   const scheduledParentTaskId = parseScheduledTurnId(turnId);
   const capability = ds.managedTurnOrigin.capability;
+  // A host-registered follow-up grant for this very bot (core/schedule-bot-turn-
+  // follow-up). Considered only for a live turn an authenticated bot message
+  // opened: never a person, a scheduled turn, a recovery or an unknown sender.
+  const botTurnFollowUpGrant = !direct && !scheduledParentTaskId && isBotAuthoredTurnCaller(caller, ds.larkAppId)
+    ? matchingScheduleBotTurnFollowUpGrant(readGlobalConfig().scheduleDelegation, ds.larkAppId)
+    : undefined;
   // A direct human who is not a bot administrator but may talk here, admitted
   // under the bot's scheduleCreateByTalkers policy (core/schedule-talker).
   let talkerOwner = false;
   try {
+    // A turn that also carries a signed dispatch capability keeps the existing
+    // cross-bot delegation rules; the follow-up grant only fills the gap where
+    // no capability exists. Without a matching grant nothing is looked up here.
+    const botTurnHasDispatchCapability = !!botTurnFollowUpGrant
+      && readGlobalConfig().scheduleDelegation?.createEnabled === true
+      && await (async () => {
+        const delegation = await dispatchUserForTurn(ds, turnId);
+        return delegation?.domain === 'botmux.dispatch-user.v2'
+          && scheduleCreateCapabilities(delegation.authority).some(item => item.action === 'schedule:create'
+            && item.targetAppId === ds.larkAppId && item.targetChatId === ds.chatId);
+      })();
     if (directHuman) {
       controlOpenId = caller!.requestUserOpenId;
       controlUnionId = caller!.requestUserUnionId
@@ -12917,6 +12941,44 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       grantId = `schedule-child:${ds.larkAppId}:${scheduledParentTaskId}:${turnId}`;
       sourceMessageId = turnId;
       sourceSessionId = sessionId;
+    } else if (botTurnFollowUpGrant && !botTurnHasDispatchCapability) {
+      // Native mode publishes a delegated task's controller as the run's
+      // current actor; a follow-up must stay as anonymous as the bot turn that
+      // asked for it, so it exists only under managed identity isolation.
+      if (configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_managed_only' });
+      }
+      let parsed: ReturnType<typeof scheduler.parseSchedule>;
+      try { parsed = scheduler.parseSchedule(task.schedule); }
+      catch {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_requires_once' });
+      }
+      // Re-runnable with a fresh policy and session directory, so the decision
+      // is repeated right before commit.
+      const decide = () => {
+        const rawWorkingDir = ds.workingDir ?? ds.session.workingDir;
+        let sessionWorkingDir = '';
+        try { sessionWorkingDir = rawWorkingDir ? realpathSync(rawWorkingDir) : ''; }
+        catch { /* an unresolvable session directory matches nothing */ }
+        return validateScheduleBotTurnFollowUp({
+          policy: readGlobalConfig().scheduleDelegation, task, parsed,
+          larkAppId: ds.larkAppId, chatId: ds.chatId, rootMessageId: expectedRoot,
+          workingDir: sessionWorkingDir, nowMs: Date.now(),
+        });
+      };
+      const decision = decide();
+      if (!decision.ok) return jsonRes(res, 403, { ok: false, error: decision.error });
+      const resolved = await resolveTargetAppOpenId(ds.larkAppId, decision.value.grant.controllerUnionId);
+      if (resolved.status !== 'resolved') {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_identity_unresolved' });
+      }
+      botTurnFollowUp = { grantId: decision.value.grant.id, maxTasksPerTurn: decision.value.maxTasksPerTurn, decide };
+      controlOpenId = resolved.openId;
+      controlUnionId = decision.value.grant.controllerUnionId;
+      credentialOpenId = resolved.openId;
+      grantId = scheduleBotTurnFollowUpGrantId(decision.value.grant.id, sessionId, turnId);
+      sourceMessageId = turnId;
+      sourceSessionId = sessionId;
     } else {
       if (readGlobalConfig().scheduleDelegation?.createEnabled !== true) {
         return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_disabled' });
@@ -13008,8 +13070,8 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       // chat the bot happens to be in unless the operator is a member there.
       || ((ds.chatType === 'group' || (!trustedHost && !privateTask && task.chatId !== ds.chatId))
         && !(await listChatMemberOpenIds(ds.larkAppId, authorizationChatId)).includes(controlOpenId))) {
-      return jsonRes(res, 403, { ok: false, error: talkerOwner
-        ? 'schedule_talker_operator_denied' : 'schedule_delegation_operator_denied' });
+      return jsonRes(res, 403, { ok: false, error: talkerOwner ? 'schedule_talker_operator_denied'
+        : botTurnFollowUp ? 'schedule_bot_turn_follow_up_controller_denied' : 'schedule_delegation_operator_denied' });
     }
     // Re-read after the identity/membership lookups: a switch or talk grant
     // revoked meanwhile commits nothing.
@@ -13056,6 +13118,30 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
         return jsonRes(res, 403, { ok: false, error: childDecision.error });
       }
       scheduledChildMaxTasksPerTurn = childDecision.value.maxTasksPerTurn;
+    }
+    if (botTurnFollowUp) {
+      // The native-mode refusal above ran before the identity/membership
+      // awaits; re-check the live mode here so a switch to full native while
+      // those lookups were in flight cannot persist a follow-up whose run
+      // would publish the controller as its actor. No await sits between this
+      // check and the synchronous commit.
+      if (configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_managed_only' });
+      }
+      // Decide again after the identity and membership lookups: a grant that
+      // was revoked, re-pointed or switched off meanwhile commits nothing.
+      const again = botTurnFollowUp.decide();
+      if (!again.ok) return jsonRes(res, 403, { ok: false, error: again.error });
+      if (again.value.grant.id !== botTurnFollowUp.grantId
+        || again.value.grant.controllerUnionId !== controlUnionId) {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_revoked' });
+      }
+      // The administrator check above ran before the membership lookup; a
+      // controller demoted meanwhile would leave a task no run could admit.
+      if (!controlOpenId || !getDashboardAdminOpenIds(ds.larkAppId).includes(controlOpenId)) {
+        return jsonRes(res, 403, { ok: false, error: 'schedule_bot_turn_follow_up_controller_denied' });
+      }
+      botTurnFollowUp.maxTasksPerTurn = again.value.maxTasksPerTurn;
     }
     if (!direct && !providerActor && !delegatedCliExecutionAllowed(getBot(ds.larkAppId).config)) {
       return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_target_identity_isolation_required' });
@@ -13143,18 +13229,26 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       targetTurnId: turnId,
       targetGeneration: generation,
       maxTasksPerTurn: scheduledChildMaxTasksPerTurn
+        ?? botTurnFollowUp?.maxTasksPerTurn
         ?? readGlobalConfig().scheduleDelegation?.maxTasksPerTurn
         ?? SCHEDULE_DELEGATION_DEFAULT_MAX_TASKS_PER_TURN,
       controllerBoundToolIdentity: scheduledChildParent !== undefined,
     });
     if (!result.ok) {
-      const error = scheduledChildParent && result.error === 'grant_task_limit'
-        ? 'schedule_child_one_shot_task_limit'
-        : result.error;
+      const error = result.error !== 'grant_task_limit' ? result.error
+        : scheduledChildParent ? 'schedule_child_one_shot_task_limit'
+          : botTurnFollowUp ? 'schedule_bot_turn_follow_up_task_limit'
+            : result.error;
       return jsonRes(res, result.error === 'grant_task_limit' ? 403 : 409, {
         ok: false,
         error,
       });
+    }
+    if (botTurnFollowUp && !result.replay) {
+      // Every use of the host grant is traceable to the bot that opened the turn.
+      logger.info(`[schedule-delegation:audit] bot-turn follow-up grant=${botTurnFollowUp.grantId} `
+        + `target=${ds.larkAppId} chat=${ds.chatId} turn=${turnId} sender=${caller?.requestUserOpenId ?? '-'} `
+        + `controller=${controlUnionId} task=${result.task.id}`);
     }
     return jsonRes(res, result.replay ? 200 : 201, { ok: true, task: result.task, replay: result.replay });
   } catch (error) {
@@ -30393,20 +30487,18 @@ function coldStartPassthroughCommands(larkAppId: string, cliId?: string): Readon
   return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId, cliId).filter(c => !disabled.has(c)));
 }
 
-/** Transport governing the Antigravity modal guards for a routing/delivery
- *  decision: the live session's frozen spawn env wins (the ACP/TUI protocol
- *  cannot switch under a surviving pane — see verifyAntigravityTransport), then
- *  the bot's current env. Invalid values fail safe to terminal so the
- *  modal-wedge protection stays on. Non-Antigravity CLIs return 'terminal'
- *  unused by the classifier. */
-function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'terminal' | 'acp' {
+/** Transport governing modal guards for a routing/delivery decision: the live
+ * session's frozen spawn env wins, then the bot's current env. Invalid values
+ * fail safe to terminal. Doubao ACP has no native TUI modal surface either. */
+function guardRoutingTransport(botCfg: BotConfig, ds?: DaemonSession): 'terminal' | 'acp' {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  if (cliId !== 'antigravity') return 'terminal';
   try {
-    return antigravityTransport(ds?.initConfig?.env ?? botCfg.env);
+    if (cliId === 'antigravity') return antigravityTransport(ds?.initConfig?.env ?? botCfg.env);
+    if (cliId === 'doubao') return doubaoTransport(ds?.initConfig?.env ?? botCfg.env);
   } catch {
     return 'terminal';
   }
+  return 'terminal';
 }
 
 /**
@@ -30421,14 +30513,14 @@ function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'term
  * commands reach cold start. Without a snapshot the bot env does apply, so
  * the raw botCfg.env resolution stays correct.
  */
-function resolveOpeningAntigravityTransport(
+function resolveOpeningSessionTransport(
   botCfg: BotConfig,
   cliLaunchSnapshot: Session['cliLaunchSnapshot'],
   existingDs?: DaemonSession,
 ): 'terminal' | 'acp' {
-  if (existingDs) return guardAntigravityTransport(botCfg, existingDs);
+  if (existingDs) return guardRoutingTransport(botCfg, existingDs);
   const cliId = cliLaunchSnapshot?.cliId ?? botCfg.cliId;
-  if (cliId !== 'antigravity') return 'terminal';
+  if (cliId !== 'antigravity' && cliId !== 'doubao') return 'terminal';
   try {
     if (cliLaunchSnapshot) {
       const resolved = resolveSessionEnv({
@@ -30437,9 +30529,9 @@ function resolveOpeningAntigravityTransport(
         skipBotSet: true,
         facts: {},
       });
-      return antigravityTransport(resolved.env);
+      return cliId === 'antigravity' ? antigravityTransport(resolved.env) : doubaoTransport(resolved.env);
     }
-    return antigravityTransport(botCfg.env);
+    return cliId === 'antigravity' ? antigravityTransport(botCfg.env) : doubaoTransport(botCfg.env);
   } catch {
     return 'terminal';
   }
@@ -30452,7 +30544,7 @@ function blockedPassthroughCommandReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -30465,7 +30557,7 @@ function passthroughRequiresArgsReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -30480,7 +30572,7 @@ function blockedLeadingTextReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyBlockedLeadingInvocation(text, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -31741,7 +31833,7 @@ function noteInboundStopBeforeAdmission(
     const teamTrustUnionId = (isBotSenderType || isForeignBot) ? senderUnionId : undefined;
     const teamTrustAppId = isBotSenderType ? (data?.sender?.sender_id?.app_id as string | undefined) : undefined;
     const effectiveChatId = ds.chatId ?? ctx.chatId ?? data?.message?.chat_id;
-    const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, undefined, ds);
+    const passthroughTransport = resolveOpeningSessionTransport(botCfg, undefined, ds);
     const slashDecision = classifySlash({
       cliId: effectiveCliId,
       text: cmdContent,
@@ -33454,7 +33546,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // Routing guards must classify Antigravity commands with the transport the
   // prospective opening will actually launch on (entry snapshots skip the bot
   // env set), not the raw bot config env.
-  const openingTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot);
+  const openingTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot);
   // 分类交给纯函数路由器（core/command-router.ts，设计 R1）：bot 门、parse、前置特判、
   // 透传闸、DAEMON_COMMANDS 与会话政策全在 schema 驱动的一处判定里；下面只按决策执行。
   const slashDecision = classifySlash({
@@ -38235,7 +38327,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // Transport is frozen per session (Antigravity ACP vs terminal TUI); for a
   // fresh opening with an entry snapshot it must match the launch env contract
   // (bot env set skipped), so resolve it the same way the spawn will.
-  const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot, existingDs);
+  const passthroughTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot, existingDs);
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
