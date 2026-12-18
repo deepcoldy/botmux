@@ -1408,6 +1408,10 @@ export interface Session {
   lastHookEnvelope?: string;
   /** Exact dispatch turn that owns lastCliInput; absent inputs cannot be replayed automatically. */
   lastCliInputTurnId?: string;
+  /** Reply still eligible for an editable next step before this silent fire took over the replay input. */
+  silentScheduleNextStep?: { replyTurnId: string; replyStartedAt?: number; scheduledTurnId: string; at: number; since: number };
+  /** Recent replies superseded by terminal input or a non-quiet scheduled turn. */
+  nextStepRevocations?: { revision: number; replyIds: string[] };
   /** Structured companion for lastCliInput so retry_last_task can preserve a
    * clean Codex App turn. The legacy string remains authoritative fallback. */
   lastCodexAppInput?: CodexAppTurnInput;
@@ -2376,6 +2380,17 @@ export interface ScheduledTask {
   /** Primary execution chat retained for backward compatibility. For a
    *  multi-chat task this is always the first entry of `chatIds`. */
   chatId: string;
+  /** Native gateway grant pinned by the host when choosing a group. Revoking
+   * and reopening the group must not re-authorize an old task. */
+  nativeGroupRevision?: string;
+  /** Persisted with native task edits and enable/disable transitions so an
+   * old request cannot regain validity when the settings are changed back. */
+  nativeControlRevision?: string;
+  /** For recovery when a native delivery was interrupted before logging. */
+  nativeRunTrigger?: 'scheduler' | 'dashboard';
+  /** Bounded fallback for native receipts while the per-task history is unavailable.
+   * Only the gateway's SQLite authority may supply these records for recovery. */
+  nativePendingLogs?: Array<import('./services/schedule-run-log-store.js').ScheduleRunLogEntry & { runNumber: number }>;
   /** All execution chats in deterministic dispatch order. Persisted only
    *  when more than one chat is configured; absent means `[chatId]`. */
   chatIds?: string[];
@@ -2451,6 +2466,12 @@ export interface ScheduledTask {
   createdAt: string;
   lastRunAt?: string;
   nextRunAt?: string;
+  /** Zone used when computing nextRunAt. A wall clock gap may shift a cron
+   *  instant off the normal grid. Absent on pre-upgrade tasks. */
+  nextRunTimeZone?: string;
+  /** Second passes of wall times already claimed before a clock rollback.
+   *  Only pending duplicates are kept, independently of manual runs. */
+  cronFoldClaims?: Array<{ timeZone: string; at: number }>;
   /** Durable state of the most recently claimed run. `running` is written
    *  before asynchronous dispatch and settled only by the matching run id.
    *  `deferred` means the run could not start because an incompatible managed
@@ -2936,7 +2957,7 @@ type DaemonToWorkerBase =
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
    *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate
    *  disambiguation in the worker's written-input ledger (raw first). */
-  | { type: 'prompt_submitted'; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
+  | { type: 'prompt_submitted'; at?: number; fingerprint?: string; prefix?: string; keyCandidates?: Array<{ fingerprint: string; prefix?: string }>; nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number } }
   /** Kill the CLI and respawn it with --resume. `updateWorkingDir`（可选）
    *  用于角色切换的 cwd-move respawn：respawn 前把 worker 侧 lastInitConfig
    *  收敛到新目录，让 CLI 在新 cwd 冷启动（新 CLAUDE.md/记忆索引开场注入）
@@ -3411,7 +3432,7 @@ export type WorkerToDaemonBase =
    *  targets): it opens the daemon's live-work episode without depending on a
    *  ready→working screen edge, so a later working frame is never mistaken for
    *  stale residue. Carries no status and never repaints the card by itself. */
-  | { type: 'direct_submit_started'; directSubmitId?: string }
+  | { type: 'direct_submit_started'; directSubmitId?: string; at?: number }
   /** A live native terminal turn in a zero-injection session. Freeze its
    * reply destination before newer IM inputs can replace the sender. */
   | { type: 'terminal_turn_started'; turnId: string; startedAtMs: number; replyContextTurnId?: string }
@@ -3720,6 +3741,10 @@ export type WorkerToDaemonBase =
        *  keep-alive also clears the turn id but never sets this, so it cannot
        *  flip a settled card back to working. Omitted everywhere else. */
       directSubmit?: boolean;
+      /** Same physical submission as direct_submit_started, even if its working frame arrives late. */
+      directSubmitId?: string;
+      /** Direct submission time, independent of when this frame arrives. */
+      at?: number;
       /** The main turn has ended but this many background tasks it launched are
        *  still running (card: 「主回合已结束 · 后台子任务运行中（N）」). Omitted
        *  otherwise. Never changes the reported status; the card shows it and the
@@ -3762,6 +3787,7 @@ export type WorkerToDaemonBase =
   | { type: 'codex_commentary'; turnId: string; dispatchAttempt?: number; text: string }
   /** Redacted execution observation for the daemon notification clock only. */
   | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage }
+  | { type: 'codex_app_activity'; turnId: string; dispatchAttempt?: number; event: 'progress' | 'disconnected' | 'reconnected' }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
    * `entries` is the FULL cumulative list so far (not a delta) — each entry
    * renders as its own node in the native CoT message: thinking paragraphs,
@@ -3852,9 +3878,7 @@ export type WorkerToDaemonBase =
         /** Worker-side reports awaiting daemon settlement for this option. */
         pendingKeys: string[];
       } }
-  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; launchEpoch?: number; /** Identifies the Codex App no-progress nudge so the daemon can apply the
-      * per-bot `noProgressNotify.enabled` mute against the LIVE registry (an
-      * already-stalled turn is silenced immediately, no worker round-trip). */
+  | { type: 'user_notify'; message: string; turnId?: string; dispatchAttempt?: number; launchEpoch?: number; /** App stall edge for the dashboard hook only. The daemon owns IM notifications. */
       kind?: 'codex_app_no_progress'
         /** The turn's input was held or given up before submission. The daemon
          *  re-renders the status card from its current state: a single

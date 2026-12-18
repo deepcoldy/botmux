@@ -1,7 +1,7 @@
 import { checkAskFormValues, hasAskForm, type AskFormProblem } from '../../core/ask-form.js';
 import { buildDiffCard, parseUnifiedDiff } from './md-card.js';
 import { capChars } from './ask-option-descriptions.js';
-import { renderAskFormBody } from './ask-form-elements.js';
+import { ASK_FORM_CANCEL_ACTION, readDropdownFormButton, renderAskFormBody } from './ask-form-elements.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ import type {
   PendingAsk,
 } from '../../core/ask-types.js';
 import { AskDispatchError, hasAskCardShell, isNativeAsyncAskOrigin } from '../../core/ask-types.js';
-import { applyAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
+import { applyAskForm, cancelAskForm, getAskSnapshot, isPermissionAskOriginCurrent, submitAsk, submitAskChoices, submitAskForm, toggleAsk, tryResolveAsk } from '../../core/ask-broker.js';
 import { sanitizeAskAnswererLabel } from '../../core/ask-args.js';
 import { askChoiceProblem } from '../../core/ask-choice.js';
 import { logger } from '../../utils/logger.js';
@@ -77,6 +77,7 @@ export interface AskCardActionData {
   open_message_id?: string;
   operator?: { open_id?: string };
   action?: {
+    name?: string;
     value?: Record<string, unknown>;
     form_value?: Record<string, unknown>;
   };
@@ -399,9 +400,10 @@ export async function handleAskCardAction(
   data: AskCardActionData,
   deps: AskCardActionDeps = {},
 ): Promise<{ toast: { type: string; content: string } } | Record<string, unknown> | undefined> {
-  const value = data.action?.value;
+  const named = readDropdownFormButton(data.action?.name);
+  const value: Record<string, unknown> | undefined = named ?? data.action?.value;
   const action = asString(value?.action);
-  if (!isAskCardAction(action)) return undefined;
+  if (action !== ASK_FORM_CANCEL_ACTION && !isAskCardAction(action)) return undefined;
 
   if (action === PERMISSION_AUTO_APPROVE_DISABLE_ACTION) {
     return handleDisablePermissionAutoApproveAction(data, deps);
@@ -417,6 +419,7 @@ export async function handleAskCardAction(
     return staleToast(locale);
   }
   const pending = getAskSnapshot(askId);
+  if ((named && pending?.layout !== 'dropdown') || (!named && action === ASK_FORM_CANCEL_ACTION)) return staleToast(locale);
   if (deps.larkAppId && pending && pending.larkAppId !== deps.larkAppId) return staleToast(locale);
   if (pending?.replyCardTarget && !replyCardAskCanAct(pending, data.context?.open_message_id ?? data.open_message_id)) return staleToast(locale);
 
@@ -432,6 +435,13 @@ export async function handleAskCardAction(
     }
     return escalateUnauthorized(askId, nonce, by, locale, deps);
   };
+
+  if (action === ASK_FORM_CANCEL_ACTION) {
+    const outcome = cancelAskForm({ askId, nonce, by });
+    if (outcome !== 'accepted') return outcomeResponse(outcome);
+    const result = getAskSnapshot(askId)?.result;
+    return result ? settledCardResponse(askId, result) : undefined;
+  }
 
   if (action === ASK_FORM_ACTION) {
     const read = pending && hasAskForm(pending.questions) ? inputFormValues(pending, data.action?.form_value) : undefined;
@@ -752,7 +762,8 @@ export function renderAskCard(
   type Rendered = { json: string; promptTruncated: boolean; descriptionsTruncated: boolean; fits: boolean };
   const withinElements = (json: string) => countCardElements(JSON.parse(json)) <= ASK_CARD_ELEMENT_LIMIT;
   let last: Rendered | undefined;
-  for (const density of ASK_DENSITIES) {
+  const densities = !result && ask.layout === 'dropdown' ? (['dropdown'] as const) : ASK_DENSITIES;
+  for (const density of densities) {
     const render = (promptCap: number, descriptionCap: number) => renderAskCardWithCap(ask, result, opts, promptCap, descriptionCap, density, preview?.elements);
     const fitBytes = (): Rendered => {
       const full = render(Infinity, Infinity);
@@ -767,11 +778,11 @@ export function renderAskCard(
     };
     // Cutting text never removes an element (a cut prompt may add its notice line), so an
     // uncut render over the element limit rules this density out before any byte fitting.
-    if (density !== ASK_DENSITIES.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
+    if (density !== densities.at(-1) && !withinElements(render(Infinity, Infinity).json)) continue;
     last = fitBytes();
-    if (density === ASK_DENSITIES.at(-1) || (last.fits && withinElements(last.json))) break;
+    if (density === densities.at(-1) || (last.fits && withinElements(last.json))) break;
   }
-  const base: AskCardRenderResult = { ...last!, fits: last!.fits && (!preview || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
+  const base: AskCardRenderResult = { ...last!, fits: last!.fits && ((!preview && ask.layout !== 'dropdown') || withinElements(last!.json)), diffTruncated: !!preview?.truncated };
   // A settled card must always PATCH into its terminal state: the answer is already
   // accepted, so an over-budget card (large diff preview + long answer text) must be
   // degraded here rather than rejected by Feishu and left showing controls.
