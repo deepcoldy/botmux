@@ -156,6 +156,31 @@ export function readProcessStartIdentity(
   timeoutMs: number = DEFAULT_PROCESS_IDENTITY_TIMEOUT_MS,
 ): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  // The current process's birth time cannot change, but many call sites ask for
+  // it on every operation. On macOS each uncached read is a synchronous
+  // `ps` spawn on the main thread, which endpoint-security software can stall.
+  const isSelf = pid === process.pid;
+  const platform = process.platform;
+  if (isSelf && selfStartIdentity?.pid === pid && selfStartIdentity.platform === platform) {
+    return selfStartIdentity.value;
+  }
+  const value = readProcessStartIdentityUncached(pid, timeoutMs);
+  // Only successful reads are cached so a transient failure is retried next time.
+  if (isSelf && value) selfStartIdentity = { pid, platform, value };
+  return value;
+}
+
+let selfStartIdentity: { pid: number; platform: NodeJS.Platform; value: string } | undefined;
+
+/** Test isolation hook: forget the cached start identity of the current process. */
+export function _resetSelfStartIdentityCacheForTest(): void {
+  selfStartIdentity = undefined;
+}
+
+function readProcessStartIdentityUncached(
+  pid: number,
+  timeoutMs: number,
+): string | undefined {
   if (process.platform === 'linux') {
     try {
       return procStatStartTime(readFileSync(`/proc/${pid}/stat`, 'utf8'));
