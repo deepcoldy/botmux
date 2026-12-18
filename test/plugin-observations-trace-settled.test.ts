@@ -542,8 +542,14 @@ describe('trace.settled plugin observation source', () => {
     const unboundBot = { ...bot, oncallChats: [] };
     __testOnly_resetBotRegistry();
     registerBot(unboundBot);
+    // #5599 persists an explicit traceMode into freshly recorded meta. This
+    // case exercises a true legacy meta without any mode field, so strip the
+    // mode the bound fixture setup wrote; an explicit historical mode is
+    // authoritative and would correctly resolve to 'oncall' even if unbound now.
     writeFileSync(metaPath, JSON.stringify({
       ...original,
+      traceMode: undefined,
+      mode: undefined,
       status: 'closed',
       closedAt: '2026-12-19T01:30:00.000Z',
     }, null, 2) + '\n');
