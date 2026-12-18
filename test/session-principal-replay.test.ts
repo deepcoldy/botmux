@@ -16,7 +16,8 @@ import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
 import { config } from '../src/config.js';
 import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js';
-import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
+import { __setPlatformCredentialDepsForTest, noteSenderUnionId } from '../src/core/platform-credential-source.js';
+import * as teamStore from '../src/services/platform-team-store.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
@@ -31,8 +32,8 @@ const BOB = 'ou_bobby';
 const OWNER = 'ou_owner';
 const SOURCE_BOT = 'ou_sourcebot';
 
-const cloudJwt = (who: string, kind = 'cloud') =>
-  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600, who, kind })).toString('base64url')}.fixture`;
+const cloudJwt = (who: string, kind = 'cloud', email?: string) =>
+  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
 
 let ipc: IpcServerHandle | undefined;
 let dataDir: string;
@@ -327,6 +328,69 @@ describe('lark-cli --as user outside the live turn', () => {
     expect(response.status).toBe(403);
     expect(response.body.ok).toBe(false);
     expect(JSON.stringify(response.body)).not.toContain('uat-on_bobby');
+    expect(grants).toEqual([]);
+  });
+});
+
+describe('a person the bot only lets talk', () => {
+  const CAROL = 'ou_carol';
+
+  async function actor() {
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-actor`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: SID }),
+    });
+    return { status: response.status, body: await response.json() as any };
+  }
+
+  beforeEach(() => {
+    botConfig.allowedUsers = [ALICE, BOB, OWNER];
+    ds.session.identityPrincipalOpenId = CAROL;
+    ds.managedTurnOrigin = undefined;
+    // The bot's contact range does not include them (41050).
+    vi.spyOn(identities, 'resolveVerifiedUserIdentity').mockResolvedValue(null);
+  });
+
+  // talkonly-01: a member of a chat-wide talk grant; neither the bot's nor the platform's directory can read them.
+  it('commits on a hosted bot as a chat-admitted speaker, with the email from their own cloud JWT (talkonly-01)', async () => {
+    botConfig.larkTransport = { mode: 'hosted' };
+    botConfig.allowedChatGroups = ['oc_replay'];
+    platformGrants = req => ({ ok: true, value: {
+      tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 3_600_000,
+      variables: { BYTEDCLI_USER_CLOUD_JWT: cloudJwt(req.unionId, 'cloud', 'carol@example.com') },
+    } });
+    const response = await actor();
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ actor: { email: 'carol@example.com' }, turnId: `session:${CAROL}` });
+    const identity = await bytedcliIdentity();
+    expect(identity.status).toBe(200);
+    expect(identity.body).toMatchObject({ status: 'verified', identityTurnId: `session:${CAROL}` });
+  });
+
+  // talkonly-02: a platform team member's Stop hook calls bytedcli after the turn ended.
+  it('serves a platform team member of a hosted bot after the turn (talkonly-02)', async () => {
+    botConfig.larkTransport = { mode: 'hosted' };
+    noteSenderUnionId(APP, CAROL, 'on_carol');
+    vi.spyOn(teamStore, 'isPlatformTeamMember').mockImplementation((_dir, app, union) => app === APP && union === 'on_carol');
+    const response = await bytedcliIdentity();
+    expect(response.status).toBe(200);
+    expect(response.body.env).toContain(cloudJwt('on_carol'));
+  });
+
+  it('refuses them on a bot that is not hosted, with zero grant', async () => {
+    botConfig.allowedChatGroups = ['oc_replay'];
+    const identity = await bytedcliIdentity();
+    expect(identity.status).toBe(403);
+    expect((await actor()).status).toBe(403);
+    expect(grants).toEqual([]);
+  });
+
+  it('refuses a blocked person on a hosted bot, with zero grant', async () => {
+    botConfig.larkTransport = { mode: 'hosted' };
+    botConfig.allowedChatGroups = ['oc_replay'];
+    vi.mocked(registry.getBot).mockImplementation(() => ({
+      config: botConfig, resolvedAllowedUsers: [ALICE, BOB, OWNER], resolvedBlockedUsers: [CAROL],
+    }) as any);
+    expect((await bytedcliIdentity()).status).toBe(403);
     expect(grants).toEqual([]);
   });
 });

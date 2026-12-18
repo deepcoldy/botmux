@@ -3,7 +3,8 @@
  * turn: a background job, a detached script, a notification turn nobody sent,
  * a scheduled run without a registered executor. It is the latest person a
  * turn of this session ran as, else the bot owner. Every use re-checks the
- * person's live operate admission. `BOTMUX_AS` still requires a live-turn speaker proof.
+ * person's live admission: operate, or on a hosted bot talk in the session's
+ * chat. `BOTMUX_AS` still requires a live-turn speaker proof.
  *
  * Credentials are published under the pseudo turn `session:<open_id>` in the
  * proven store, the same way a registered background job publishes its own.
@@ -13,7 +14,8 @@ import { getBot, getOwnerOpenId, type BotConfig } from '../bot-registry.js';
 import { normalizeActorEmail } from '../cli/current-actor.js';
 import { localeForBot } from '../i18n/index.js';
 import { resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
-import { canOperate } from '../im/lark/event-dispatcher.js';
+import { canOperate, canTalk, type ChatKind } from '../im/lark/event-dispatcher.js';
+import { personOf } from '../services/person-directory.js';
 import * as sessionStore from '../services/session-store.js';
 import { credentialSourceOf, type IdentityRouteTool } from '../services/trigger-user-auth.js';
 import type { Session } from '../types.js';
@@ -42,17 +44,23 @@ function configuredSessionPrincipalOpenId(
   return session.identityPrincipalOpenId ?? getOwnerOpenId(larkAppId);
 }
 
-function sessionPrincipalAdmission(larkAppId: string, chatId: string | undefined, openId: string): boolean {
-  try { return canOperate(larkAppId, chatId, openId); }
-  catch { return false; }
+function sessionPrincipalAdmission(
+  larkAppId: string, chatId: string | undefined, openId: string, chatType: ChatKind | undefined,
+): boolean {
+  try {
+    if (canOperate(larkAppId, chatId, openId)) return true;
+    if (getBot(larkAppId).config.larkTransport?.mode !== 'hosted') return false;
+    const person = personOf(openId);
+    return canTalk(larkAppId, chatId, openId, undefined, person?.appId === larkAppId ? person.unionId : undefined, chatType);
+  } catch { return false; }
 }
 
-/** The latest session principal only while that person still passes the bot's live operate gate. */
+/** The latest session principal only while that person still passes the bot's live admission gate. */
 export function sessionPrincipalOpenId(
-  session: Pick<Session, 'identityPrincipalOpenId' | 'chatId'>, larkAppId: string, chatId = session.chatId,
+  session: Pick<Session, 'identityPrincipalOpenId' | 'chatId' | 'chatType'>, larkAppId: string, chatId = session.chatId,
 ): string | undefined {
   const openId = configuredSessionPrincipalOpenId(session, larkAppId);
-  return openId && sessionPrincipalAdmission(larkAppId, chatId, openId) ? openId : undefined;
+  return openId && sessionPrincipalAdmission(larkAppId, chatId, openId, session.chatType) ? openId : undefined;
 }
 
 interface SessionPrincipalContext {
@@ -81,7 +89,7 @@ function sessionPrincipalContext(sessionDataDir: string, sessionId: string, as?:
   if ((ds?.reportedIdentityModel ? identityStorageModelForDaemonSession(ds) : readIdentityLayout(sessionDataDir, sessionId)) !== 'proven') return null;
   const chatId = ds?.chatId ?? session.chatId;
   const openId = as ?? configuredSessionPrincipalOpenId(session, larkAppId);
-  if (!openId?.startsWith('ou_') || !sessionPrincipalAdmission(larkAppId, chatId, openId)) return null;
+  if (!openId?.startsWith('ou_') || !sessionPrincipalAdmission(larkAppId, chatId, openId, ds?.chatType ?? session.chatType)) return null;
   return { ds, session, larkAppId, botConfig, openId, turnId: sessionPrincipalTurnId(openId) };
 }
 
