@@ -159,16 +159,23 @@ interface TextStreamState {
   emitted: number;
 }
 
-function readyTextBoundary(text: string): number {
+function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   const paragraph = text.lastIndexOf('\n');
   if (paragraph >= 0) return paragraph + 1;
   for (let index = text.length - 1; index >= 0; index--) {
     if ('。！？!?'.includes(text[index])) return index + 1;
-    if (text[index] === '.' && (index + 1 === text.length || /\s/.test(text[index + 1]))) return index + 1;
+    if (text[index] !== '.') continue;
+    // A delta ending in "3." may continue with "79.0". Wait for more text
+    // or item completion, unless the delta already supplied a word break.
+    if (index + 1 === text.length && !trailingWhitespace && /\d/.test(text[index - 1])) continue;
+    if (index + 1 === text.length || /\s/.test(text[index + 1])) return index + 1;
   }
   if (text.length < STREAM_CHUNK_TARGET_CHARS) return 0;
   const space = text.lastIndexOf(' ', STREAM_CHUNK_TARGET_CHARS);
-  return space > STREAM_CHUNK_TARGET_CHARS / 2 ? space + 1 : STREAM_CHUNK_TARGET_CHARS;
+  if (space > STREAM_CHUNK_TARGET_CHARS / 2) return space + 1;
+  // In unspaced prose, move the cut before a number that could still grow.
+  const numberStart = text.slice(0, STREAM_CHUNK_TARGET_CHARS).search(/\d[\d.]*$/);
+  return numberStart > 0 ? numberStart : STREAM_CHUNK_TARGET_CHARS;
 }
 
 /**
@@ -207,7 +214,7 @@ export class CodexAppCotCollector {
   private streamReady(key: string, kind: 'thinking' | 'text', delta: string): CotEntry[] {
     const state = this.appendStream(key, delta);
     const pending = state.full.slice(state.emitted);
-    const boundary = readyTextBoundary(pending);
+    const boundary = readyTextBoundary(pending, /\s$/.test(delta));
     if (boundary === 0) return [];
     const text = pending.slice(0, boundary).trim();
     state.emitted += boundary;

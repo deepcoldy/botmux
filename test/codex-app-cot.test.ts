@@ -44,6 +44,39 @@ describe('CodexAppCotCollector', () => {
     })).toEqual([{ kind: 'text', text: '后续处理' }]);
   });
 
+  it.each(['3.79.0', '0.25', '127.0.0.1'])('keeps %s intact when a commentary delta ends at a dot', value => {
+    const collector = new CodexAppCotCollector();
+    const item = { type: 'agentMessage', phase: 'commentary', id: 'm' };
+    collector.observe('item/started', { item });
+    const text = `当前值是 ${value}，继续检查。`;
+    const entries = text.split(/(?<=\.)/).flatMap(delta =>
+      collector.observe('item/agentMessage/delta', { itemId: item.id, delta }));
+    expect(entries).toEqual([{ kind: 'text', text }]);
+    expect(collector.observe('item/completed', { item: { ...item, text } })).toEqual([]);
+  });
+
+  it('keeps a version together across long unspaced progress chunks', () => {
+    for (let length = 1; length < 200; length++) {
+      const collector = new CodexAppCotCollector();
+      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+      const prefix = '长'.repeat(length);
+      const entries = [...send(prefix + '3.79.0'), ...send('已安装。')];
+      expect(entries).toContainEqual({ kind: 'thinking', text: expect.stringContaining('3.79.0') });
+    }
+  });
+
+  it('streams complete sentences and flushes a final numeric period exactly once', () => {
+    const collector = new CodexAppCotCollector();
+    const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(send('Ready.')).toEqual([{ kind: 'thinking', text: 'Ready.' }]);
+    expect(send(' Step 1.')).toEqual([]);
+    expect(send(' ')).toEqual([{ kind: 'thinking', text: 'Step 1.' }]);
+    expect(send('Step 2.')).toEqual([]);
+    expect(collector.observe('item/completed', {
+      item: { type: 'reasoning', id: 'r', summary: ['Ready. Step 1. Step 2.'] },
+    })).toEqual([{ kind: 'thinking', text: 'Step 2.' }]);
+  });
+
   it('maps commentary and tool lifecycle notifications in display order', () => {
     const collector = new CodexAppCotCollector();
     expect(collector.observe('item/completed', {
