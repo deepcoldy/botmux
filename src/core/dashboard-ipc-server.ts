@@ -915,7 +915,7 @@ import {
 } from './detached-scheduled-identity.js';
 import { noteSenderUnionId, platformEmailFor } from './platform-credential-source.js';
 import { resolveSessionPrincipalActor, resolveSessionPrincipalIdentity, resolveSessionPrincipalLarkUser } from './session-principal.js';
-import { larkToolBindingPath, readLarkToolBinding } from './lark-tool-binding.js';
+import { larkToolBindingPath, larkToolIdentityEnabled, readLarkToolBinding } from './lark-tool-binding.js';
 import { validateLarkToolProxyRequest, executeHostedLarkToolRequest } from './lark-tool-proxy.js';
 import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.js';
 import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
@@ -2641,19 +2641,20 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     return jsonRes(res, 400, blocked('invalid_request'));
   }
   const requestedAs = record?.as as string | undefined;
+  const arrivalGeneration = findActiveBySessionId(sessionId)?.workerGeneration;
   const strictExport = () => tool !== 'lark-cli' && strictBytecloudExportRefused(sessionId);
   if (strictExport()) return jsonRes(res, 403, blocked('broker_export_disabled'));
   // A call that cannot be tied to a live turn runs as the session's principal,
-  // but only after its independent session-process or registered-job proof.
+  // but only after its independent session-process, session-key or registered-job proof.
   const sessionFallback = async (reason: string, detail?: string, options: {
     notFound?: boolean; attestedSpeaker?: string | undefined;
   } = {}) => {
-    const sessionProcess = () => peer.ok && peer.current?.() !== false
-      ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
+    const member = sessionMembership(req, sessionId, arrivalGeneration, () => peer.ok && peer.current?.() !== false
+      ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null);
     // An earlier live-turn proof does not exempt a later fallback. Every such
-    // response must still belong to the current session process, before and
-    // after any provider/contact wait.
-    if (!sessionProcess()) {
+    // response must still belong to the current session, before and after any
+    // provider/contact wait.
+    if (!member) {
       logIdentityRouteRefusal(sessionId, tool, reason, detail);
       return jsonRes(res, 403, blocked(reason));
     }
@@ -2663,7 +2664,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
     });
     // Provider/contact waits must not turn a revoked or replaced session root
     // into a late credential response.
-    if (fallback && !sessionProcess()) {
+    if (fallback && !member()) {
       logIdentityRouteRefusal(sessionId, tool, reason, 'session process changed during fallback');
       return jsonRes(res, 403, blocked(reason));
     }
@@ -2689,6 +2690,7 @@ ipcRoute('POST', CURRENT_EXECUTION_IDENTITY_ROUTE, async (req, res) => {
       : peerResolveDetail && peerResolveDetail !== peer.reason
         ? `${peer.reason}: ${peerResolveDetail}`
         : peer.reason;
+    if (requestedAs === undefined) return sessionFallback('peer_unresolved', detail);
     logIdentityRouteRefusal(sessionId, tool, 'peer_unresolved', detail);
     return jsonRes(res, 403, blocked('peer_unresolved'));
   }
@@ -3021,6 +3023,7 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
       error: 'current_actor_unverified',
     });
   }
+  const arrivalGeneration = findActiveBySessionId(sessionId)?.workerGeneration;
   const peer = await resolveProtectedExecutionPeer(req, rawBody, sessionId, 'current-actor', findActiveBySessionId);
   const result = !peer.ok || peer.current?.() === false
     ? { ok: false as const, error: 'current_actor_unverified' }
@@ -3051,14 +3054,15 @@ ipcRoute('POST', CURRENT_ACTOR_ROUTE, async (req, res) => {
     });
   if (result.ok) return jsonRes(res, 200, result.document);
   // Exact scheduled-control queries cannot be answered by a different session
-  // principal. Other actor fallbacks still require a live session-process proof.
-  const sessionProcess = !expectedScheduledTurnId && peer.ok && peer.current?.() !== false
-    ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null;
-  const principal = sessionProcess
+  // principal. Other actor fallbacks still require a live session-process proof
+  // or the session access key.
+  const member = expectedScheduledTurnId ? null
+    : sessionMembership(req, sessionId, arrivalGeneration, () => peer.ok && peer.current?.() !== false
+      ? attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) : null);
+  const principal = member
     ? await resolveSessionPrincipalActor(config.session.dataDir, sessionId)
     : { error: 'session process unverified' };
-  if ('email' in principal && peer.ok && peer.current?.() !== false
-    && attestSessionProcessLoopbackPeer({ sessionId, peer: peer.peer, findSession: findActiveBySessionId }) === sessionProcess) {
+  if ('email' in principal && member?.()) {
     return jsonRes(res, 200, {
       schema: CURRENT_ACTOR_SCHEMA, status: 'verified', actor: { email: principal.email },
       chatId: principal.chatId, turnId: principal.turnId,
@@ -6538,6 +6542,32 @@ function boundLarkToolRequest(req: IncomingMessage, sessionId: string, appId?: s
   } catch { return false; }
 }
 
+/**
+ * Membership of a live session for its principal fallback: the kernel proof
+ * that the caller descends from the session root, else the bound-session
+ * access key. The key covers callers the kernel cannot trace to the root (an
+ * orphaned background job, a reparented subthread, an unresolved peer); it
+ * selects only the session principal, never a speaker. Membership holds only
+ * in the worker generation the request arrived in, and every answer after an
+ * await calls the returned check again.
+ */
+function sessionMembership(req: IncomingMessage, sessionId: string, arrivalGeneration: number | undefined,
+  kernelProof: () => DaemonSession | null,
+  findSession: (sessionId: string) => DaemonSession | undefined = findActiveBySessionId): (() => boolean) | null {
+  const keyHolder = (): DaemonSession | null => {
+    const ds = findSession(sessionId);
+    return ds && ds.session.sessionId === sessionId && ds.session.status === 'active'
+      && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })
+      && boundLarkToolRequest(req, sessionId, ds.larkAppId) ? ds : null;
+  };
+  const member = () => {
+    const ds = kernelProof() ?? keyHolder();
+    return ds && ds.workerGeneration === arrivalGeneration ? ds : null;
+  };
+  const admitted = member();
+  return admitted ? () => member() === admitted : null;
+}
+
 /** The daemon-side facts the owner fallback needs about one live turn
  *  (core/lark-user-owner-fallback). Any lookup that fails answers "unknown". */
 function ownerFallbackLookups(ds: DaemonSession, appId: string, turnId: string): OwnerFallbackLookups {
@@ -6624,6 +6654,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   const ordinarySession = findActiveBySessionId(params.sessionId);
   const ephemeralWorkflow = ordinarySession ? undefined : findV3EphemeralLarkIdentity(params.sessionId);
   const ds = ordinarySession ?? ephemeralWorkflow;
+  const arrivalGeneration = ds?.workerGeneration;
   // All post-await stability checks in this route must accept the exact same
   // registered ephemeral object as the initial admission, never a chat-store row.
   const findSession = (sessionId: string): DaemonSession | undefined =>
@@ -7092,22 +7123,22 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (ds && identityDecisionConflict(ds, bot)) {
     return jsonRes(res, 409, { ok: false, error: 'identity_decision_conflict' });
   }
-  // A call that cannot be tied to a live turn runs as the session's principal,
-  // but never from an unresolved peer or an unrelated process. The bound-session
-  // access key remains necessary on every platform; on Darwin's key-only model it
-  // is the capability, while a required kernel proof must reach the session root.
+  // A call that cannot be tied to a live turn runs as the session's principal
+  // once it proves membership of the still-live session (sessionMembership).
+  // The bound-session access key remains necessary on every platform; on
+  // Darwin's key-only model it is the capability.
   const sessionPrincipalLarkUser = async (): Promise<[number, Record<string, unknown>] | null> => {
     if (body.as !== undefined) return null;
-    const sessionProcess = () => peer?.ok
-      ? attestSessionProcessLoopbackPeer({ sessionId: params.sessionId, peer: peer.peer, findSession }) : null;
+    const member = sessionMembership(req, params.sessionId, arrivalGeneration, () => peer?.ok
+      ? attestSessionProcessLoopbackPeer({ sessionId: params.sessionId, peer: peer.peer, findSession }) : null, findSession);
     const fallbackStillAllowed = () => {
       // A registered detached executor may use its own still-valid authority.
-      // Once revoked, only a fresh current session-process proof can switch the
-      // call to the ordinary session principal. An earlier live-turn proof is
-      // never an exemption from this re-check.
+      // Once revoked, only a current session member can switch the call to the
+      // ordinary session principal. An earlier live-turn proof is never an
+      // exemption from this re-check.
       const detachedValid = !!(detachedForUser && backgroundInput
         && backgroundContextStillValid(backgroundInput, detachedForUser));
-      return detachedValid || !requirePeerProof || !!sessionProcess();
+      return detachedValid || !requirePeerProof || !!member?.();
     };
     if (!fallbackStillAllowed()) return null;
     const resolved = await resolveSessionPrincipalLarkUser({

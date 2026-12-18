@@ -107,9 +107,14 @@ function callerOutsideLiveTurn(): void {
   vi.spyOn(attestation, 'attestCurrentExecutionLoopbackPeer').mockReturnValue(null as any);
 }
 
-async function bytedcliIdentity(fields: Record<string, unknown> = {}, tool = 'bytedcli') {
+/** The session access key a process of this session holds through its binding. */
+function sessionAccessKey(): string {
+  return prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId: SID, appId: APP }).accessKey;
+}
+
+async function bytedcliIdentity(fields: Record<string, unknown> = {}, tool = 'bytedcli', key?: string) {
   const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json', ...(key ? { 'x-botmux-lark-session': key } : {}) },
     body: JSON.stringify({ sessionId: SID, tool, ...fields }),
   });
   return { status: response.status, body: await response.json() as any };
@@ -155,6 +160,29 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
     expect(response.body).toMatchObject({ status: 'blocked', reason });
     expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
     expect(grants).toEqual([]);
+  });
+
+  it.each([
+    // lineage-01/02/08: a nohup or setsid job, or a Codex collab subthread, was reparented outside the session tree.
+    ['the caller left the session process tree (lineage-01, lineage-08)', () => {
+      callerOutsideLiveTurn();
+      vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockReturnValue(null);
+    }, 'lineage_unproven'],
+    // lineage-09: the /proc scan could not resolve the loopback peer.
+    ['the peer process could not be resolved (lineage-09)', () => {
+      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    }, 'peer_unresolved'],
+  ])('runs as the session principal with the session access key when %s', async (_label, arrange, reason) => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    arrange();
+    const key = sessionAccessKey();
+    const granted = await bytedcliIdentity({}, 'bytedcli', key);
+    expect(granted.status).toBe(200);
+    expect(granted.body).toMatchObject({ status: 'verified', identityTurnId: `session:${ALICE}` });
+    expect(granted.body.env).toContain(cloudJwt('on_alice'));
+    expect(await bytedcliIdentity({}, 'bytedcli', 'f'.repeat(64))).toMatchObject({ status: 403, body: { reason } });
+    expect((await bytedcliIdentity({ as: BOB }, 'bytedcli', key)).status).toBe(403);
+    expect(grants.map(grant => grant.unionId)).toEqual(['on_alice']);
   });
 
   it.each([
@@ -234,9 +262,10 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
 });
 
 describe('git author (botmux actor current)', () => {
-  async function actor() {
+  async function actor(key?: string) {
     const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-actor`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: SID }),
+      method: 'POST', headers: { 'content-type': 'application/json', ...(key ? { 'x-botmux-lark-session': key } : {}) },
+      body: JSON.stringify({ sessionId: SID }),
     });
     return { status: response.status, body: await response.json() as any };
   }
@@ -274,6 +303,22 @@ describe('git author (botmux actor current)', () => {
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ actor: { email: 'alice@example.com' }, chatId: 'oc_replay' });
   });
+
+  it.each([
+    ['left the session process tree (lineage-01)', () => {
+      vi.spyOn(attestation, 'attestSessionProcessLoopbackPeer').mockReturnValue(null);
+    }],
+    ['could not be resolved to a process (lineage-09)', () => {
+      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    }],
+  ])('commits as the session principal with the session access key when the caller %s', async (_label, arrange) => {
+    ds.managedTurnOrigin = undefined;
+    ds.session.identityPrincipalOpenId = ALICE;
+    arrange();
+    expect((await actor()).status).toBe(403);
+    expect((await actor('f'.repeat(64))).status).toBe(403);
+    expect(await actor(sessionAccessKey())).toMatchObject({ status: 200, body: { actor: { email: 'alice@example.com' } } });
+  });
 });
 
 describe('lark-cli --as user outside the live turn', () => {
@@ -295,6 +340,10 @@ describe('lark-cli --as user outside the live turn', () => {
   it.each([
     // bgnotify-01/05, lineage-02/04: the call came after a notification turn took over or from a nohup lane.
     ['no live turn is left (bgnotify-01, lineage-02)', () => { ds.managedTurnOrigin = undefined; }],
+    // lineage-02/09: a nohup lane outside the session process tree, during a live turn.
+    ['the caller cannot be traced to the session (lineage-02, lineage-09)', () => {
+      vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    }],
     // bgnotify-11, platformturn-03/07, identity-04: a scheduled or retry turn with nobody behind it.
     ['the live turn has no sender (bgnotify-11, identity-04)', () => {
       ds.managedTurnOrigin = { ...ds.managedTurnOrigin, turnId: 'schedule:abcdef12:12345678-1234-1234-1234-123456789abc', callerOpenId: undefined };

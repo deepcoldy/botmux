@@ -117,23 +117,27 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  async function call(route: Route, fields: Record<string, unknown> = {}) {
+  const sessionKey = () => ({
+    'x-botmux-lark-session': prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId: SID, appId: APP }).accessKey,
+  });
+
+  async function call(route: Route, fields: Record<string, unknown> = {}, withKey = false) {
     if (route === 'actor') {
       const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-actor`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: SID, ...fields }),
+        method: 'POST', headers: { 'content-type': 'application/json', ...(withKey ? sessionKey() : {}) },
+        body: JSON.stringify({ sessionId: SID, ...fields }),
       });
       return { status: response.status, body: await response.json() as any };
     }
     if (route === 'lark') {
-      const binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId: SID, appId: APP });
       const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/${SID}/lark-tool-identity`, {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        method: 'POST', headers: { 'content-type': 'application/json', ...sessionKey() },
         body: JSON.stringify({ mode: 'user', ...fields }),
       });
       return { status: response.status, body: await response.json() as any };
     }
     const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', ...(withKey ? sessionKey() : {}) },
       body: JSON.stringify({ sessionId: SID, tool: 'bytedcli', ...fields }),
     });
     return { status: response.status, body: await response.json() as any };
@@ -146,11 +150,26 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
     ds.managedTurnOrigin = undefined;
   }
 
-  it.each(routes)('refuses %s without session lineage and makes no grant', async route => {
+  it.each(['identity', 'actor'] as const)('refuses %s without session lineage or the session access key and makes no grant', async route => {
     const response = await call(route);
     expect(response.status).toBe(403);
     expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
-    expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
+    expect(grants).toEqual([]);
+  });
+
+  it.each(routes)('serves %s outside session lineage as the session principal with the session access key', async route => {
+    const response = await call(route, {}, true);
+    expect(response.status).toBe(200);
+    if (route === 'identity') expect(response.body.env).toContain(cloudJwt('on_alice'));
+    if (route === 'actor') expect(response.body).toMatchObject({ actor: { email: 'alice@example.test' } });
+    if (route === 'lark') expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_alice' });
+    expect(grants.every(grant => grant.unionId === 'on_alice')).toBe(true);
+  });
+
+  it('refuses an arbitrary as principal with the session access key but without live-turn speaker proof', async () => {
+    const response = await call('identity', { as: BOB }, true);
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_bobby'));
     expect(grants).toEqual([]);
   });
 
