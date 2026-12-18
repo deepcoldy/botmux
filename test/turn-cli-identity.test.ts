@@ -719,9 +719,10 @@ describe('target daemon consumes signed message authority', () => {
       },
       publishTurnCliIdentity, trackTurnIdentityPublication, noteSenderUnionId, localeForBot: () => 'en',
       clearRestoredLapses, unattendedTask, isUnattendedIdentityTurnId, allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId,
-      // This harness never configures an ownerOpenId; non-owner turns do not
-      // evaluate the owner-only fence, and an owner fixture would be unresolved.
+      // Non-owner turns do not evaluate the owner-only fence. Ownerless
+      // schedule tests opt into a current bot owner explicitly below.
       getStrictOwnerOpenId: () => undefined,
+      getOwnerOpenId: vi.fn((): string | undefined => undefined),
       logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
       // A session whose worker has not reported yet publishes under the
       // fail-closed single default; tests set ds.reportedModel to stage that.
@@ -755,7 +756,8 @@ describe('target daemon consumes signed message authority', () => {
       isAssistantOwnerOfChat: vi.fn((_app: string, _chat: string, _type: string, _openId?: string): boolean => false),
       talkerScheduleRuntimeDeps: undefined as any,
       noteScheduledIdentityRestored: vi.fn(),
-      // No bot owner is configured here: the principal is whoever a turn recorded.
+      // Session fallback for non-scheduled turns. Ownerless schedules use only
+      // getOwnerOpenId + canOperate and must never consult this function.
       sessionPrincipalOpenId: (session: { identityPrincipalOpenId?: string }, appId: string, chatId: string) => {
         const openId = session.identityPrincipalOpenId;
         return openId && scopeValues.canOperate(appId, chatId, openId) ? openId : undefined;
@@ -1072,30 +1074,36 @@ describe('target daemon consumes signed message authority', () => {
     expect(h.scopeValues.canOperate).toHaveBeenCalledWith(APP, 'oc_chat', ALICE, 'on_alice');
   });
 
-  it('runs an ownerless scheduled turn as the currently admitted session principal', async () => {
+  it('runs an ownerless scheduled turn as the bot owner, never the talk-only session principal', async () => {
     const h = await targetHarness();
+    h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    bytedcliJwts.set(ALICE, { cloudJwt: 'principal-alice' });
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
+    h.scopeValues.sessionPrincipalOpenId = principal;
+    bytedcliJwts.set(ALICE, { cloudJwt: 'schedule-bot-owner' });
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-last-speaker' });
     await h.run(firstScheduledTurn);
-    expect(identityBody('bytedcli', firstScheduledTurn)).toContain("BOTMUX_IDENTITY_MODE='denied'");
-    h.ds.session.identityPrincipalOpenId = ALICE;
-    await h.run(nextScheduledTurn);
-    expect(identityBody('bytedcli', nextScheduledTurn)).toContain('principal-alice');
+    const env = identityBody('bytedcli', firstScheduledTurn);
+    expect(env).toContain('schedule-bot-owner');
+    expect(env).not.toContain('talk-only-last-speaker');
+    expect(principal).not.toHaveBeenCalled();
+    expect(h.scopeValues.canOperate).toHaveBeenCalledWith(APP, 'oc_chat', ALICE);
     expect(h.scopeValues.noteScheduledIdentityRestored).not.toHaveBeenCalled();
   });
 
-  it('uses the active chat type for an ownerless scheduled principal fallback', async () => {
+  it('withholds an ownerless schedule with no bot owner instead of using the talk-only principal', async () => {
     const h = await targetHarness();
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    h.ds.chatType = 'p2p';
-    h.ds.session.chatType = undefined;
-    h.ds.session.identityPrincipalOpenId = ALICE;
-    bytedcliJwts.set(ALICE, { cloudJwt: 'principal-active-chat-type' });
-    const original = h.scopeValues.sessionPrincipalOpenId;
-    const principal = vi.fn((session: any, app: string, chat: string, _chatType?: string) => original(session, app, chat));
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
     h.scopeValues.sessionPrincipalOpenId = principal;
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-without-owner' });
     await h.run(firstScheduledTurn);
-    expect(principal).toHaveBeenCalledWith(h.ds.session, APP, 'oc_chat', 'p2p');
+    const env = identityBody('bytedcli', firstScheduledTurn);
+    expect(env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+    expect(env).not.toContain('talk-only-without-owner');
+    expect(principal).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1103,8 +1111,13 @@ describe('target daemon consumes signed message authority', () => {
     ['no-sender', 'bgnotify-principal-revocation'],
   ] as const)('withholds a %s fallback when admission is lost before the credential write', async (kind, turnId) => {
     const h = await targetHarness();
-    if (kind === 'schedule') directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    h.ds.session.identityPrincipalOpenId = ALICE;
+    if (kind === 'schedule') {
+      h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
+      directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+      h.ds.session.identityPrincipalOpenId = BOB;
+    } else {
+      h.ds.session.identityPrincipalOpenId = ALICE;
+    }
     bytedcliJwts.set(ALICE, { cloudJwt: `revoked-${kind}-before-write` });
     let checks = 0;
     h.scopeValues.canOperate.mockImplementation(() => ++checks < 3);
@@ -1113,16 +1126,33 @@ describe('target daemon consumes signed message authority', () => {
     expect(checks).toBeGreaterThanOrEqual(3);
   });
 
-  it('withholds an ownerless schedule fallback when the session principal lost operate access', async () => {
+  it('withholds an ownerless schedule if the bot owner changes during publication', async () => {
     const h = await targetHarness();
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
-    h.ds.session.identityPrincipalOpenId = ALICE;
+    bytedcliJwts.set(ALICE, { cloudJwt: 'replaced-schedule-owner' });
+    let checks = 0;
+    h.scopeValues.getOwnerOpenId.mockImplementation(() => ++checks < 3 ? ALICE : BOB);
+    await h.run(firstScheduledTurn);
+    expect(published('bytedcli', firstScheduledTurn)).toBe(false);
+    expect(checks).toBeGreaterThanOrEqual(3);
+  });
+
+  it('withholds an ownerless schedule when the bot owner loses operate, never falling to a talk-only principal', async () => {
+    const h = await targetHarness();
+    h.scopeValues.getOwnerOpenId.mockReturnValue(ALICE);
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.ds.session.identityPrincipalOpenId = BOB;
+    const principal = vi.fn(() => BOB);
+    h.scopeValues.sessionPrincipalOpenId = principal;
     h.scopeValues.canOperate.mockReturnValue(false);
-    bytedcliJwts.set(ALICE, { cloudJwt: 'revoked-principal-alice' });
+    bytedcliJwts.set(ALICE, { cloudJwt: 'revoked-schedule-owner' });
+    bytedcliJwts.set(BOB, { cloudJwt: 'talk-only-after-owner-revoked' });
     await h.run(firstScheduledTurn);
     const env = identityBody('bytedcli', firstScheduledTurn);
     expect(env).toContain("BOTMUX_IDENTITY_MODE='denied'");
-    expect(env).not.toContain('revoked-principal-alice');
+    expect(env).not.toContain('revoked-schedule-owner');
+    expect(env).not.toContain('talk-only-after-owner-revoked');
+    expect(principal).not.toHaveBeenCalled();
   });
 
   it.each([
