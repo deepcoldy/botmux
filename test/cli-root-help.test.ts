@@ -144,7 +144,8 @@ describe('botmux root help workflow surface', () => {
       expect(stdout).toContain('--image-mode <mode>');
       expect(stdout).toContain('--video-covers <path>');
       expect(stdout).toContain('--schedule-remove-self');
-      expect(stdout).toContain('@ 硬门：每条回复须三选一');
+      expect(stdout).toContain('--mention-back');
+      expect(stdout).toContain('--no-mention');
       expect(stdout).not.toContain('没有内容可发送');
     } finally {
       rmSync(home, { recursive: true, force: true });
