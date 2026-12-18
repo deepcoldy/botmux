@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, unlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { ALL_CLI_IDS, createCliAdapterSync } from '../../adapters/cli/registry.js';
@@ -961,7 +961,7 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
     const written: AppliedWikiInboxNote[] = [...latest.wikiInbox.notes];
     const duplicates: SkippedDuplicateWikiInboxNote[] = [...(latest.wikiInbox.duplicates ?? [])];
     const byDigest = new Map(written.map(item => [item.digest, item]));
-    const dupByDigest = new Set(duplicates.map(item => item.digest));
+    const dupByDigest = new Map(duplicates.map(item => [item.digest, item]));
     let pinnedRoot = latest.wikiInbox.root ?? latest.wikiRoot;
     let pinnedIdentity: { dev: number; ino: number } | undefined;
     const persist = (status: WikiInboxApplyResult['status'], error?: string): void => {
@@ -1006,6 +1006,44 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
     }
     const createdAt = createdDate.toISOString();
     const datePrefix = createdAt.slice(0, 10);
+    const initialTarget = validateWikiInboxTarget(options.wikiInbox?.());
+    if (!initialTarget.ok) {
+      persist(written.length > 0 ? 'partial' : 'skipped', initialTarget.error);
+      return;
+    }
+    if (pinnedRoot && !sameCanonicalWikiPath(initialTarget.canonicalRoot, pinnedRoot)) {
+      persist(written.length > 0 ? 'partial' : 'skipped', 'wiki_root_changed');
+      return;
+    }
+    if (!pinnedRoot) {
+      pinnedRoot = initialTarget.canonicalRoot;
+      persist('pending');
+    }
+    pinnedIdentity ??= { dev: initialTarget.dev, ino: initialTarget.ino };
+    // The per-store lock cannot serialize different bots that share one Wiki.
+    // Use one canonical-root lock below the shared dataDir, always acquired after
+    // the store lock, so their scan + publish sequences cannot interleave.
+    const sharedRootLock = join(options.dataDir, 'oncall-wiki-inbox-locks', sha256(initialTarget.canonicalRoot));
+    mkdirSync(dirname(sharedRootLock), { recursive: true, mode: 0o700 });
+    withFileLockSync(sharedRootLock, () => {
+    const scanNote = (note: ImprovementWikiNote, target: { canonicalRoot: string; dev: number; ino: number }) => {
+      const { digest, factDigest, input: noteInput } = buildWikiInboxNoteInput(latest.id, createdAt, note);
+      const rendered = renderWikiInboxNote(noteInput);
+      const parsedExpected = rendered.truncated ? parseInboxNoteMarkdown(rendered.content) : undefined;
+      const scan = scanInboxForNote(
+        target.canonicalRoot,
+        { dev: target.dev, ino: target.ino },
+        datePrefix,
+        latest.id,
+        digest,
+        factDigest,
+        rendered.sha256,
+        parsedExpected && parsedExpected.kind && parsedExpected.entity && parsedExpected.title
+          ? { kind: parsedExpected.kind, entity: parsedExpected.entity, title: parsedExpected.title, body: parsedExpected.body }
+          : undefined,
+      );
+      return { digest, factDigest, noteInput, rendered, scan };
+    };
     for (const note of wikiNotes) {
       const currentRow = options.store.read().proposals.find(p => p.id === id);
       if (!currentRow || currentRow.state !== expectedState || currentRow.wikiInbox?.status !== 'pending') {
@@ -1035,28 +1073,46 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
       }
       pinnedIdentity ??= { dev: target.dev, ino: target.ino };
 
-      const { digest, factDigest, input: noteInput } = buildWikiInboxNoteInput(latest.id, createdAt, note);
-      if (byDigest.has(digest) || dupByDigest.has(digest)) continue;
-      let rendered;
+      let scanned;
       try {
-        rendered = renderWikiInboxNote(noteInput);
+        scanned = scanNote(note, target);
       } catch {
         persist(written.length > 0 ? 'partial' : 'failed', 'wiki_inbox_write_failed');
         return;
       }
-      const parsedExpected = rendered.truncated ? parseInboxNoteMarkdown(rendered.content) : undefined;
-      const scan = scanInboxForNote(
-        target.canonicalRoot,
-        { dev: target.dev, ino: target.ino },
-        datePrefix,
-        latest.id,
-        digest,
-        factDigest,
-        rendered.sha256,
-        parsedExpected && parsedExpected.kind && parsedExpected.entity && parsedExpected.title
-          ? { kind: parsedExpected.kind, entity: parsedExpected.entity, title: parsedExpected.title, body: parsedExpected.body }
-          : undefined,
-      );
+      const { digest, factDigest, noteInput, rendered, scan } = scanned;
+      const previousWritten = byDigest.get(digest);
+      const previousDuplicate = dupByDigest.get(digest);
+      if (previousWritten) {
+        if (scan.kind === 'matched'
+          && (!previousWritten.contentSha256 || previousWritten.contentSha256 === scan.contentSha256)) {
+          const record = {
+            ...previousWritten,
+            contentSha256: scan.contentSha256,
+            filename: scan.filename,
+          };
+          const index = written.findIndex(item => item.digest === digest);
+          written[index] = record;
+          byDigest.set(digest, record);
+          persist('pending');
+          continue;
+        }
+        // A previously persisted write is an execution fact, not permission to
+        // assume the file still exists unchanged. Never rewrite or settle over
+        // a missing/tampered note without surfacing the conflict.
+        persist('partial', scan.kind === 'read_error' ? scan.error : 'wiki_inbox_content_conflict');
+        return;
+      }
+      if (previousDuplicate) {
+        if (scan.kind === 'duplicate_fact') {
+          previousDuplicate.existingFilename = scan.filename;
+          persist('pending');
+          continue;
+        }
+        persist(written.length > 0 ? 'partial' : 'failed',
+          scan.kind === 'read_error' ? scan.error : 'wiki_inbox_content_conflict');
+        return;
+      }
       if (scan.kind === 'matched') {
         const record: AppliedWikiInboxNote = {
           digest,
@@ -1093,7 +1149,7 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
           existingFilename: duplicateFilename,
           evidenceIds: note.evidenceIds,
         });
-        dupByDigest.add(digest);
+        dupByDigest.set(digest, duplicates.at(-1)!);
         persist('pending');
         continue;
       }
@@ -1128,11 +1184,53 @@ function applyProposalWikiNotes(options: ApplyOptions, id: string, wikiNotes: Im
       persist('pending');
       options.afterWikiNoteWrite?.(written.length - 1, result.filename);
     }
+    const finalIntegrityError = (): string | undefined => {
+      const finalTarget = validateWikiInboxTarget(options.wikiInbox?.());
+      if (!finalTarget.ok) return finalTarget.error;
+      if (!pinnedRoot || !sameCanonicalWikiPath(finalTarget.canonicalRoot, pinnedRoot)
+        || !pinnedIdentity || finalTarget.dev !== pinnedIdentity.dev || finalTarget.ino !== pinnedIdentity.ino) {
+        return 'wiki_root_changed';
+      }
+      const notesByDigest = new Map(wikiNotes.map(note => [wikiNoteDigest(latest.id, note), note] as const));
+      for (const record of written) {
+        const note = notesByDigest.get(record.digest);
+        if (!note) return 'wiki_inbox_content_conflict';
+        try {
+          const checked = scanNote(note, finalTarget);
+          if (checked.scan.kind === 'read_error') return checked.scan.error;
+          if (checked.scan.kind !== 'matched'
+            || (record.contentSha256 && record.contentSha256 !== checked.scan.contentSha256)) {
+            return 'wiki_inbox_content_conflict';
+          }
+          record.filename = checked.scan.filename;
+          record.contentSha256 = checked.scan.contentSha256;
+        } catch { return 'wiki_inbox_write_failed'; }
+      }
+      for (const duplicate of duplicates) {
+        const note = notesByDigest.get(duplicate.digest);
+        if (!note) return 'wiki_inbox_content_conflict';
+        try {
+          const checked = scanNote(note, finalTarget);
+          if (checked.scan.kind === 'read_error') return checked.scan.error;
+          if (checked.scan.kind !== 'duplicate_fact' || duplicate.factDigest !== checked.factDigest) {
+            return 'wiki_inbox_content_conflict';
+          }
+          duplicate.existingFilename = checked.scan.filename;
+        } catch { return 'wiki_inbox_write_failed'; }
+      }
+      return undefined;
+    };
+    const finalError = finalIntegrityError();
+    if (finalError) {
+      persist(written.length > 0 ? 'partial' : 'failed', finalError);
+      return;
+    }
     if (written.length === 0 && duplicates.length > 0) {
       persist('skipped', 'duplicate_fact');
       return;
     }
     persist('applied');
+    }, { maxWaitMs: 0 });
   }, { maxWaitMs: 0 });
 }
 

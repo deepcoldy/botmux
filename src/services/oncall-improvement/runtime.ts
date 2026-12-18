@@ -782,13 +782,41 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } finally { if (checking === entry) checking = undefined; }
   }
 
+  const wikiCardRefreshInFlight = new Set<string>();
   async function refreshCard(id: string): Promise<void> {
+    if (wikiCardRefreshInFlight.has(id)) return;
+    wikiCardRefreshInFlight.add(id);
     try {
       if (closed || !eligible(deps.bot())) return;
       const proposal = store.readProposal(id);
-      if (!proposal || !proposal.notification.messageId || deps.owner() !== proposal.owner || proposal.state === 'pending') return;
+      if (!proposal || deps.owner() !== proposal.owner) return;
+      const clearWikiRefresh = () => {
+        if (!proposal.wikiCardRefreshPending) return;
+        store.transaction(state => {
+          const current = state.proposals.find(item => item.id === id);
+          if (!current?.wikiCardRefreshPending || current.state !== proposal.state
+            || current.version !== proposal.version
+            || JSON.stringify(current.wikiInbox) !== JSON.stringify(proposal.wikiInbox)) {
+            return { value: undefined, changed: false };
+          }
+          delete current.wikiCardRefreshPending;
+          return { value: undefined };
+        });
+      };
+      if (proposal.state === 'pending' || !proposal.notification.messageId) {
+        clearWikiRefresh();
+        return;
+      }
       await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
+      clearWikiRefresh();
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
+    finally { wikiCardRefreshInFlight.delete(id); }
+  }
+
+  function refreshSettledWikiCards(): void {
+    for (const proposal of store.read().proposals) {
+      if (proposal.wikiCardRefreshPending) void refreshCard(proposal.id);
+    }
   }
 
   type Start = { status: string; id?: string };
@@ -806,6 +834,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       void withFileLock(store.path + '.run', async () => {
         const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+        refreshSettledWikiCards();
         if (!eligible(deps.bot()) || !recovery.settled || recovery.deferredWiki) { respond({ status: 'paused' }); return; }
         const initial = reconcile();
         controller = cancel;
@@ -1121,9 +1150,13 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
   }
 
   function processApplies(): void {
-    const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
-    if (!recovery.settled || !eligible(deps.bot())) return;
-    processApproved(store.read().proposals);
+    try {
+      const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+      if (!recovery.settled || !eligible(deps.bot())) return;
+      processApproved(store.read().proposals);
+    } finally {
+      refreshSettledWikiCards();
+    }
   }
 
   function status(owner: string, before?: string) {
@@ -1316,34 +1349,38 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     },
     async tick() {
       if (closed) return;
-      const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
-      if (!recovery.settled || !eligible(deps.bot())) return;
-      const ctx = reconcile();
-      if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
-      migratePendingFailure(ctx);
-      migratePendingProposals(ctx.state);
-      void deliverResults().catch(() => {});
-      if (ctx.available && ctx.owner && ctx.config?.enabled) {
-        const due = improvementWindow(ctx.config, deps.now());
-        const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
-          && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
-        const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
-          || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
-            || !isDeepStrictEqual(checkedGroups, deps.groups()));
-        const needsWikiAuthorityProbe = hasPendingWikiContinuation(ctx.state.proposals)
-          && !canContinueWikiApply()
-          && (!readiness || readinessEpoch !== ctx.state.configEpoch
-            || (!REVOKED_AUTHORITY_STATES.has(readiness.state) && readiness.state !== 'temporarily_unavailable'));
-        if (canRun && !recovery.deferredWiki && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
-        else if (!running && !checking && (refreshDue || needsWikiAuthorityProbe)) {
-          await permission(ctx, AbortSignal.timeout(28_000));
+      try {
+        const recovery = recoverInterrupted(applyOptions, { allowWikiContinuation: canContinueWikiApply() });
+        if (!recovery.settled || !eligible(deps.bot())) return;
+        const ctx = reconcile();
+        if (!ctx.config && !ctx.state.proposals.length && !ctx.state.resultNotices?.length) return;
+        migratePendingFailure(ctx);
+        migratePendingProposals(ctx.state);
+        void deliverResults().catch(() => {});
+        if (ctx.available && ctx.owner && ctx.config?.enabled) {
+          const due = improvementWindow(ctx.config, deps.now());
+          const canRun = ctx.state.run?.state === 'running' || (due.dueAt !== undefined && due.dueAt <= deps.now()
+            && due.dueAt > (ctx.state.scheduleSince ?? 0) && ctx.state.daily[due.date] === undefined);
+          const refreshDue = !readiness || deps.now() - readiness.checkedAt >= 120_000
+            || waitingForGroups(readiness) && ((canRun && due.dueAt !== undefined && readiness.checkedAt < due.dueAt)
+              || !isDeepStrictEqual(checkedGroups, deps.groups()));
+          const needsWikiAuthorityProbe = hasPendingWikiContinuation(ctx.state.proposals)
+            && !canContinueWikiApply()
+            && (!readiness || readinessEpoch !== ctx.state.configEpoch
+              || (!REVOKED_AUTHORITY_STATES.has(readiness.state) && readiness.state !== 'temporarily_unavailable'));
+          if (canRun && !recovery.deferredWiki && (ctx.state.run?.state === 'running' || !waitingForGroups(readiness) || refreshDue)) void launch();
+          else if (!running && !checking && (refreshDue || needsWikiAuthorityProbe)) {
+            await permission(ctx, AbortSignal.timeout(28_000));
+          }
         }
+        if (closed) return;
+        // Run against fresh store proposals after any probe started above so a
+        // pending authority transition (or revocation) cannot race an approval or
+        // wiki-only continuation into writing.
+        processApproved(store.read().proposals);
+      } finally {
+        refreshSettledWikiCards();
       }
-      if (closed) return;
-      // Run against fresh store proposals after any probe started above so a
-      // pending authority transition (or revocation) cannot race an approval or
-      // wiki-only continuation into writing.
-      processApproved(store.read().proposals);
     },
   };
 }

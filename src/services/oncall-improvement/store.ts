@@ -123,6 +123,8 @@ export interface ImprovementProposal {
   /** Canonical wiki root pinned at proposal creation so approval cannot be retargeted. */
   wikiRoot?: string;
   wikiInbox?: WikiInboxApplyResult;
+  /** A terminal Wiki result still needs a successful Feishu card refresh. */
+  wikiCardRefreshPending?: true;
   selected?: string[];
   coverage: ImprovementCoverage;
   evidence: EvidenceRef[];
@@ -396,6 +398,7 @@ export class ImprovementStore {
       const prev = priorStates.get(item.id);
       const settledPublication = publishing.has(item.id) && !item.publications?.some(publicationPending);
       const settledWiki = pendingWiki.has(item.id) && item.wikiInbox?.status !== 'pending';
+      if (settledWiki) item.wikiCardRefreshPending = true;
       if (prev === undefined || prev !== item.state || typeof item.terminalSeq !== 'number' || settledPublication || settledWiki) {
         item.terminalSeq = this.nextTerminalSeq(state);
       }

@@ -294,6 +294,22 @@ describe('trace.settled plugin observation source', () => {
       summarySignal: 'See http://127.0.0.1:9000/oauth/callback?to\u0080ken=LEAKED',
     });
     expect(splitCallback.textPreview).toBeUndefined();
+
+    // The configured path itself may legally contain invisible characters.
+    // Normalize path tokens exactly like the preview before matching them.
+    const invisibleHostPath = '/srv/private\u200btenant/trace/2026-12-19/session';
+    const invisiblePathEvent = buildTraceSettledObservation({
+      sessionId: 'sess-invisible-path',
+      traceDir: invisibleHostPath,
+      mode: 'oncall',
+      status: 'updated',
+      turnCount: 1,
+      hasSummary: true,
+      loadedSkillCount: 0,
+      summarySignal: `Inspect ${invisibleHostPath}`,
+    });
+    expect(invisiblePathEvent.textPreview).toBe('Inspect <trace>');
+    expect(JSON.stringify(invisiblePathEvent)).not.toContain('/srv/privatetenant/trace');
   });
 
   it('incurs zero bot/global config reads and skips resolver when no plugin subscribes to trace.settled', () => {

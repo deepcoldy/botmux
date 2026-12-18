@@ -497,22 +497,6 @@ export function validateImprovementOutput(raw: string, targets: ImprovementTarge
   return validateModelEdits(parseModelEdits(raw), targets, evidence, dropped);
 }
 
-/**
- * Parse and strictly validate optional `wikiNotes` from a dual-track analyzer response.
- * Without `dropped`, any invalid note or excess count throws; with `dropped`, invalid
- * items are recorded under targetId `'wiki-note'` while valid items remain.
- */
-export function validateImprovementWikiNotes(
-  raw: string,
-  evidence: Evidence[],
-  dropped?: DroppedEdit[],
-  existingFactDigests?: ReadonlySet<string>,
-): ImprovementWikiNote[] {
-  const parsed = parseModelOutput(raw, true);
-  if (!parsed.wikiNotes?.length) return [];
-  return validateModelWikiNotes(parsed.wikiNotes, evidence, dropped, new Set(), MAX_WIKI_NOTES_PER_REVIEW, existingFactDigests);
-}
-
 const singleLineControl = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const multilineControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
 const authSchemeSecret = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/i;

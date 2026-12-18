@@ -349,6 +349,10 @@ const PREVIEW_WHITESPACE_RE = /[\r\n\t]+/g;
 const AUTH_SCHEME_SECRET_RE = /\b(?:bearer\s+|authorization\s*:\s*(?:basic|token)\s+)[A-Za-z0-9._~+/=-]+/gi;
 const RAW_FEISHU_ID_RE = /(?<![A-Za-z0-9_-])(?:cli|ou|oc|on|om|omt)_[A-Za-z0-9_-]+(?![A-Za-z0-9_-])/g;
 
+function normalizeTracePreviewText(value: string): string {
+  return value.replace(STRIP_PREVIEW_INVISIBLE_RE, '').replace(PREVIEW_WHITESPACE_RE, ' ');
+}
+
 function collectTracePathTokens(traceDir: string, traceRoot?: string): string[] {
   const tokens = new Set<string>();
   const add = (raw: string | undefined, requireDepth: boolean): void => {
@@ -438,12 +442,15 @@ export function buildTraceSettledObservation(
     // Strip control/invisible characters BEFORE secret and path redaction so
     // C0/C1/Cf-split tokens or paths cannot reassemble during final sanitization.
     const bounded = input.summarySignal.slice(0, TRACE_PREVIEW_SCRUB_LIMIT);
-    const stripped = bounded.replace(STRIP_PREVIEW_INVISIBLE_RE, '').replace(PREVIEW_WHITESPACE_RE, ' ');
+    const stripped = normalizeTracePreviewText(bounded);
     if (!containsSensitiveCallbackSecret(bounded) && !containsSensitiveCallbackSecret(stripped)) {
       let pathSafe = scrubSecrets(scrubTraceArtifactText(stripped))
         .replace(AUTH_SCHEME_SECRET_RE, '<redacted>');
       for (const token of collectTracePathTokens(input.traceDir, input.traceRoot)) {
-        if (pathSafe.includes(token)) pathSafe = pathSafe.split(token).join('<trace>');
+        const normalizedToken = normalizeTracePreviewText(token);
+        if (normalizedToken && pathSafe.includes(normalizedToken)) {
+          pathSafe = pathSafe.split(normalizedToken).join('<trace>');
+        }
       }
       pathSafe = pathSafe.replace(RAW_FEISHU_ID_RE, '<im_id>');
       const sanitized = sanitizeObservationTextPreview(pathSafe);
