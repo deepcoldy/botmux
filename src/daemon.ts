@@ -695,6 +695,7 @@ import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
+import { doubaoTransport } from './services/doubao-transport.js';
 import {
   initWorkerPool,
   setActiveSessionsRegistry,
@@ -3994,10 +3995,13 @@ function resolveVcMeetingReceiverSession(sessionId: string): VcMeetingReceiverSe
         const agyTransport = cliId.toLowerCase() === 'antigravity'
           ? antigravityTransport(sessionEnv)
           : undefined;
+        const dbTransport = cliId.toLowerCase() === 'doubao'
+          ? doubaoTransport(sessionEnv)
+          : undefined;
         const adapter = createCliAdapterSync(
           cliId,
           cliPathOverride,
-          agyTransport ? { antigravityTransport: agyTransport } : undefined,
+          agyTransport || dbTransport ? { antigravityTransport: agyTransport, doubaoTransport: dbTransport } : undefined,
         );
         reliableTurnTerminal = adapter.reliableTurnTerminal === true;
       }
@@ -30483,20 +30487,18 @@ function coldStartPassthroughCommands(larkAppId: string, cliId?: string): Readon
   return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId, cliId).filter(c => !disabled.has(c)));
 }
 
-/** Transport governing the Antigravity modal guards for a routing/delivery
- *  decision: the live session's frozen spawn env wins (the ACP/TUI protocol
- *  cannot switch under a surviving pane — see verifyAntigravityTransport), then
- *  the bot's current env. Invalid values fail safe to terminal so the
- *  modal-wedge protection stays on. Non-Antigravity CLIs return 'terminal'
- *  unused by the classifier. */
-function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'terminal' | 'acp' {
+/** Transport governing modal guards for a routing/delivery decision: the live
+ * session's frozen spawn env wins, then the bot's current env. Invalid values
+ * fail safe to terminal. Doubao ACP has no native TUI modal surface either. */
+function guardRoutingTransport(botCfg: BotConfig, ds?: DaemonSession): 'terminal' | 'acp' {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  if (cliId !== 'antigravity') return 'terminal';
   try {
-    return antigravityTransport(ds?.initConfig?.env ?? botCfg.env);
+    if (cliId === 'antigravity') return antigravityTransport(ds?.initConfig?.env ?? botCfg.env);
+    if (cliId === 'doubao') return doubaoTransport(ds?.initConfig?.env ?? botCfg.env);
   } catch {
     return 'terminal';
   }
+  return 'terminal';
 }
 
 /**
@@ -30511,14 +30513,14 @@ function guardAntigravityTransport(botCfg: BotConfig, ds?: DaemonSession): 'term
  * commands reach cold start. Without a snapshot the bot env does apply, so
  * the raw botCfg.env resolution stays correct.
  */
-function resolveOpeningAntigravityTransport(
+function resolveOpeningSessionTransport(
   botCfg: BotConfig,
   cliLaunchSnapshot: Session['cliLaunchSnapshot'],
   existingDs?: DaemonSession,
 ): 'terminal' | 'acp' {
-  if (existingDs) return guardAntigravityTransport(botCfg, existingDs);
+  if (existingDs) return guardRoutingTransport(botCfg, existingDs);
   const cliId = cliLaunchSnapshot?.cliId ?? botCfg.cliId;
-  if (cliId !== 'antigravity') return 'terminal';
+  if (cliId !== 'antigravity' && cliId !== 'doubao') return 'terminal';
   try {
     if (cliLaunchSnapshot) {
       const resolved = resolveSessionEnv({
@@ -30527,9 +30529,9 @@ function resolveOpeningAntigravityTransport(
         skipBotSet: true,
         facts: {},
       });
-      return antigravityTransport(resolved.env);
+      return cliId === 'antigravity' ? antigravityTransport(resolved.env) : doubaoTransport(resolved.env);
     }
-    return antigravityTransport(botCfg.env);
+    return cliId === 'antigravity' ? antigravityTransport(botCfg.env) : doubaoTransport(botCfg.env);
   } catch {
     return 'terminal';
   }
@@ -30542,7 +30544,7 @@ function blockedPassthroughCommandReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyBlockedPassthroughCommand(cmd, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -30555,7 +30557,7 @@ function passthroughRequiresArgsReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyPassthroughRequiresArgs(cmd, content, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -30570,7 +30572,7 @@ function blockedLeadingTextReply(
   transportOverride?: 'terminal' | 'acp',
 ): string | undefined {
   const cliId = ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? botCfg.cliId;
-  const transport = transportOverride ?? guardAntigravityTransport(botCfg, ds);
+  const transport = transportOverride ?? guardRoutingTransport(botCfg, ds);
   const blocked = classifyBlockedLeadingInvocation(text, botCfg.larkAppId, cliId, transport);
   return blocked ? formatBlockedPassthroughReply(blocked, localeForBot(botCfg.larkAppId)) : undefined;
 }
@@ -31831,7 +31833,7 @@ function noteInboundStopBeforeAdmission(
     const teamTrustUnionId = (isBotSenderType || isForeignBot) ? senderUnionId : undefined;
     const teamTrustAppId = isBotSenderType ? (data?.sender?.sender_id?.app_id as string | undefined) : undefined;
     const effectiveChatId = ds.chatId ?? ctx.chatId ?? data?.message?.chat_id;
-    const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, undefined, ds);
+    const passthroughTransport = resolveOpeningSessionTransport(botCfg, undefined, ds);
     const slashDecision = classifySlash({
       cliId: effectiveCliId,
       text: cmdContent,
@@ -33544,7 +33546,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
   // Routing guards must classify Antigravity commands with the transport the
   // prospective opening will actually launch on (entry snapshots skip the bot
   // env set), not the raw bot config env.
-  const openingTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot);
+  const openingTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot);
   // 分类交给纯函数路由器（core/command-router.ts，设计 R1）：bot 门、parse、前置特判、
   // 透传闸、DAEMON_COMMANDS 与会话政策全在 schema 驱动的一处判定里；下面只按决策执行。
   const slashDecision = classifySlash({
@@ -38325,7 +38327,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // Transport is frozen per session (Antigravity ACP vs terminal TUI); for a
   // fresh opening with an entry snapshot it must match the launch env contract
   // (bot env set skipped), so resolve it the same way the spawn will.
-  const passthroughTransport = resolveOpeningAntigravityTransport(botCfg, cliLaunchSnapshot, existingDs);
+  const passthroughTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot, existingDs);
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。

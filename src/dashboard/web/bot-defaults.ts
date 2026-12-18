@@ -653,6 +653,7 @@ export type BotDefaultsRow = {
   wrapperCli?: string | null;
   localLauncherConfigSupported?: boolean;
   antigravityTransport?: 'terminal' | 'acp';
+  doubaoTransport?: 'terminal' | 'acp';
   cliLaunchMode?: 'forge-traex' | null;
   model?: string;
   traexAutoModel?: TraexAutoModelConfig;
