@@ -11702,6 +11702,17 @@ function flushCardPatch(ds: DaemonSession): void {
       patchSucceeded = true;
     })
     .catch(err => {
+      // A repaint can retry a transient failure, but cannot deliver a button
+      // to a withdrawn or expired card. It may even own the first button.
+      const takeDetailsToken = (lostCard: boolean) => {
+        const queued = ds.pendingCardId === cardId;
+        if (!writeStarted || (queued && !lostCard)) return;
+        const pending = pendingDetailsButton.get(ds);
+        if (!pending || pending.cardId !== cardId || !pending.owns()) return;
+        if (pending !== details && !(queued && pendingStreamingCardPatchFence.get(ds)?.())) return;
+        pendingDetailsButton.delete(ds);
+        return pending.token;
+      };
       if (err instanceof MessageWithdrawnError
         || err instanceof MessageUpdateExpiredError
         || isStreamingCardTargetBlockedError(err)) {
@@ -11720,24 +11731,22 @@ function flushCardPatch(ds: DaemonSession): void {
         // forget the live new card and trigger a duplicate POST on the next
         // screen_update.
         if (writeFence?.() && ds.streamCardId === cardId && !isStreamingCardParkedOrPending(ds)) {
+          const token = reason === 'topic-blocked' ? undefined : takeDetailsToken(true);
           logger.warn(`[${tag(ds)}] Stream card ${reason}, clearing reference`);
           clearDedupReconcileRetryTimer(ds, cardId);
           invalidateTurnStreamingCardPostSlot(ds);
           ds.streamCardId = undefined;
           if (visibleStreamingCardStatus.get(ds)?.cardId === cardId) visibleStreamingCardStatus.delete(ds);
           persistStreamCardState(ds);
+          if (token) openCodexAppDetails(ds, token);
         } else {
           logger.debug(`[${tag(ds)}] Stale card ${cardId.substring(0, 12)} ${reason} (current: ${ds.streamCardId?.substring(0, 12) ?? 'none'})`);
         }
         return;
       }
-      // Let a queued repaint carrying the same button try first. Preflight
-      // refusals, obsolete cards and withdrawn messages never open a bubble.
-      if (details && details.cardId === cardId && pendingDetailsButton.get(ds) === details
-        && writeStarted && ds.pendingCardId !== cardId && writeFence?.() && details.owns()
-        && !isStreamingCardParkedOrPending(ds)) {
-        pendingDetailsButton.delete(ds);
-        openCodexAppDetails(ds, details.token);
+      if (details && writeFence?.() && !isStreamingCardParkedOrPending(ds)) {
+        const token = takeDetailsToken(false);
+        if (token) openCodexAppDetails(ds, token);
       }
       const response = typeof err === 'object' && err !== null
         ? (err as { response?: { status?: unknown; data?: { code?: unknown; msg?: unknown; log_id?: unknown; logId?: unknown } } }).response

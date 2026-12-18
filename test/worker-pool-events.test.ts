@@ -126,6 +126,7 @@ import {
   getDaemonStreamingCardUsageSnapshot as detailsSnapshot,
   setActiveSessionsRegistry,
   refreshStreamingCardUsage,
+  scheduleCardPatch,
   postTurnStartingCard,
   initWorkerPool,
   notePublicCommentary,
@@ -134,7 +135,7 @@ import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/co
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
 import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
-import { updateMessage } from '../src/im/lark/client.js';
+import { MessageUpdateExpiredError, MessageWithdrawnError, updateMessage } from '../src/im/lark/client.js';
 import { getBotClient } from '../src/bot-registry.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { trackStartingCardPublication } from '../src/core/starting-card-publication.js';
@@ -664,7 +665,23 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(detailsSnapshot(h.ds, 'codex-app').executionDetails?.count).toBe(1);
   });
 
-  it.each(['current', 'replaced', 'hidden', 'preflight', 'repainted'] as const)('handles a rejected details PATCH with the card %s', async state => {
+  it.each([
+    ['current', 'generic', true],
+    ['replaced', 'generic', false],
+    ['hidden', 'generic', false],
+    ['preflight', 'generic', false],
+    ['repainted', 'generic', false],
+    ['current', 'withdrawn', true],
+    ['current', 'expired', true],
+    ['repainted', 'expired', true],
+    ['queued', 'withdrawn', true],
+    ['queued-stale', 'expired', false],
+    ['replaced', 'withdrawn', false],
+    ['hidden', 'expired', false],
+    ['preflight', 'withdrawn', false],
+    ['parked', 'expired', false],
+    ['current', 'topic-blocked', false],
+  ] as const)('handles a rejected details PATCH with the card %s (%s)', async (state, failure, expectFallback) => {
     const h = setup('p2p', 'codex-app', false, false, {
       currentTurnId: 'om_turn', streamCardNonce: 'abc', streamCardId: 'om_card', workerReady: true,
     });
@@ -677,15 +694,26 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       let rejectPatch!: () => void;
       vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
         if (state !== 'preflight') opts!.beforeWrite!();
-        await new Promise<void>((_, reject) => { rejectPatch = () => reject(new Error('PATCH failed')); });
+        const error = failure === 'withdrawn' ? new MessageWithdrawnError('om_card')
+          : failure === 'expired' ? new MessageUpdateExpiredError('om_card')
+          : failure === 'topic-blocked' ? Object.assign(new Error(), { name: 'TopicSendError', code: 'TOPIC_SEND_BLOCKED' })
+          : new Error('PATCH failed');
+        await new Promise<void>((_, reject) => { rejectPatch = () => reject(error); });
       });
+      // The first button can be queued behind an unrelated in-flight PATCH.
+      if (state === 'queued' || state === 'queued-stale') refreshStreamingCardUsage(h.ds, { stateChange: true });
       for (const n of [1, 2]) {
         h.worker.emit('message', { type: 'thinking_update', sessionId: 'sid-notice', turnId: 'om_turn',
           entries: Array.from({ length: n }, (_, i) => ({ kind: 'tool_call', id: String(i), name: 'shell', args: '{}' })) });
       }
       expect(request).not.toHaveBeenCalled();
+      if (state === 'queued-stale') {
+        let owns = true;
+        expect(scheduleCardPatch(h.ds, h.ds.pendingCardJson!, 'om_turn', { owns: () => owns })).toBe(true);
+        owns = false;
+      }
       if (state === 'repainted') refreshStreamingCardUsage(h.ds, { stateChange: true });
-      if (state === 'current') {
+      if (state === 'current' && failure === 'generic') {
         vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _card, opts) => {
           opts!.beforeWrite!();
           throw new Error('PATCH failed again');
@@ -694,9 +722,13 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       }
       if (state === 'replaced') h.ds.streamCardId = 'om_other';
       if (state === 'hidden') h.ds.session.hiddenThinkingTurns = ['om_turn'];
+      if (state === 'parked') h.ds.parkedStreamCardNonce = h.ds.streamCardNonce;
       rejectPatch();
       await vi.waitFor(() => expect(h.ds.cardPatchInFlight).toBe(false));
-      if (state !== 'current') {
+      if (state === 'replaced') expect(h.ds.streamCardId).toBe('om_other');
+      else if (state === 'parked') expect(h.ds.streamCardId).toBe('om_card');
+      else if (failure !== 'generic') expect(h.ds.streamCardId).toBeUndefined();
+      if (!expectFallback) {
         if (state === 'repainted') expect(updateMessage).toHaveBeenCalledTimes(2);
         expect(request).not.toHaveBeenCalled();
         return;
