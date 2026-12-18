@@ -17854,7 +17854,7 @@ function cotEntryWithoutSentinel(entry: CotEntry): CotEntry | null {
   return stripped === entry.text ? entry : { kind: 'text', text: stripped };
 }
 
-function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string; dispatchAttempt?: number }, exitCode?: number): void {
+function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string; dispatchAttempt?: number }, exitCode?: CodexBridgeEvent['cotExitCode']): void {
   // Malformed entries are dropped before anything reads them: counting one would
   // throw out of the transcript drain and lose the rest of the turn's activity,
   // and the progress signal below reads the last entry's kind. A batch with no
@@ -17892,7 +17892,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     flushThinkingUpdate(true);
     thinkingTurnKey = key;
     thinkingTurn = { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt };
-    if (isCodexFamilyCliId(lastInitConfig?.cliId) && lastInitConfig.codexAppProgress !== 'detailed'
+    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex') && lastInitConfig.codexAppProgress !== 'detailed'
         && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
       thinkingTurn.compact = new CompactCodexProgress(THINKING_ACCUMULATED_CAP, cotEntryChars, lastInitConfig.cliId);
     }

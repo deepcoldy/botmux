@@ -35,13 +35,13 @@ function child() {
   });
   return worker;
 }
-function fixture() {
+function fixture(cliId = 'codex') {
   const row = store.createSession('chat-review', 'root-review', 'existing', 'group', 'thread');
-  Object.assign(row, { cliId: 'codex', cliSessionId: 'native-original', promptInjection: 'default', workingDir: dataDir, backendType: 'tmux', sandbox: false });
+  Object.assign(row, { cliId, cliSessionId: 'native-original', promptInjection: 'default', workingDir: dataDir, backendType: 'tmux', sandbox: false });
   store.updateSession(row);
   const ds = { session: row, larkAppId: appId, chatId: row.chatId, chatType: 'group', workingDir: dataDir,
     worker: child(), workerGeneration: 1, workerReady: true, cliReady: true, lastScreenStatus: 'idle',
-    initConfig: { backendType: 'tmux', cliId: 'codex', promptInjection: 'default' },
+    initConfig: { backendType: 'tmux', cliId, promptInjection: 'default' },
   } as unknown as DaemonSession;
   pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
   return { row, ds };
@@ -67,19 +67,20 @@ afterEach(() => {
 });
 
 describe('bulk mode update through the real worker pool', () => {
-  it.each(['resume', 'adopt'])('forwards the detailed progress preference to a Codex CLI worker on %s', async mode => {
-    registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId: 'codex', backendType: 'tmux',
+  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt']])(
+    'forwards the detailed progress preference to a %s worker on %s', async (cliId, mode) => {
+    registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId, backendType: 'tmux',
       sandbox: false, defaultWorkingDir: dataDir, codexAppProgress: 'detailed' });
-    const { ds } = fixture();
+    const { ds } = fixture(cliId);
     if (mode === 'adopt') {
       ds.worker = null;
-      ds.adoptedFrom = { cwd: dataDir, source: 'tmux', tmuxTarget: 'review-only:0.0', sessionId: 'native-original', cliId: 'codex' } as any;
+      ds.adoptedFrom = { cwd: dataDir, source: 'tmux', tmuxTarget: 'review-only:0.0', sessionId: 'native-original', cliId } as any;
       expect(pool.forkAdoptWorker(ds, { restoredFromMetadata: true })).toBe('accepted');
     } else {
       await pool.updateExistingSessionPromptInjection(appId, 'none');
       await tick();
     }
-    expect(initMessages()[0]).toMatchObject({ cliId: 'codex', codexAppProgress: 'detailed', cliSessionId: 'native-original' });
+    expect(initMessages()[0]).toMatchObject({ cliId, codexAppProgress: 'detailed', cliSessionId: 'native-original' });
   });
 
   it('cold-suspends once and launches the requested mode with the same native conversation', async () => {

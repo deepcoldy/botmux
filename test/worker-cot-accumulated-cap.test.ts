@@ -254,7 +254,31 @@ describe('Codex progress before the shared cap', () => {
     expect(w.send.mock.calls.filter(([m]: any[]) => m.type === 'turn_progress')).toHaveLength(2);
   });
 
-  it.each(['codex-app', 'codex'])('keeps %s raw on core-only and virtual transports', cliId => {
+  it('compacts parallel TraeX calls without applying a sibling’s failure to a successful tool', () => {
+    const w = app();
+    w.lastInitConfig = { cliId: 'traex' };
+    const calls = [
+      ['check', 'Bash', { command: 'npm test --private' }],
+      ['compile', 'exec', { command: ['bash', '-lc', 'bun run build'] }],
+      ['file', 'Write', { file_path: '/private/main.ts', content: 'private' }],
+      ['lookup', 'Read', { file_path: '/private/data' }],
+    ].map(([id, name, args]) => ({ kind: 'tool_call', id, name, args: JSON.stringify(args) }));
+    w.observeCotEntries(calls, turn);
+    w.observeCotEntries([result('lookup'), result('compile', '✗ private'), result('check', 'Error: broken'),
+      result('file', '✓ private')], turn, { compile: 0, check: 1, lookup: 0 });
+    w.observeCotEntries([{ kind: 'text', text: 'next stage' }], turn);
+    w.flushThinkingUpdate(true);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([
+      { id: 'check', compactStatus: 'failed', result: expect.stringContaining('broken') },
+      { id: 'compile', compactStatus: 'succeeded' },
+      { id: 'file', subject: 'main.ts', compactStatus: 'unknown' },
+      { subject: '× 1' },
+    ]);
+    expect(w.thinkingEntries.at(-1).text).toBe('next stage');
+    expect(JSON.stringify(w.thinkingEntries)).not.toContain('private');
+  });
+
+  it.each(['codex-app', 'codex', 'traex'])('keeps %s raw on core-only and virtual transports', cliId => {
     for (const config of [{ apiOnly: true }, { chatId: 'http_wait_test' }]) {
       const w = app('compact');
       Object.assign(w.lastInitConfig, { cliId }, config);
@@ -272,7 +296,7 @@ describe('Codex progress before the shared cap', () => {
     expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
   });
 
-  it.each([['codex-app', 'detailed'], ['codex', 'detailed'], ['traex', undefined], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
+  it.each([['codex-app', 'detailed'], ['codex', 'detailed'], ['traex', 'detailed'], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
     const w = app(mode);
     w.lastInitConfig.cliId = cliId;
     const entries = [call('debug'), result('debug')];

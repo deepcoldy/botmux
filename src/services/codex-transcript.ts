@@ -421,8 +421,8 @@ export interface CodexBridgeEvent {
   cursorInputMarker?: { value: string; userUuid: string; jsonlPath: string; userOffset: number };
   /** For kind 'cot': the thinking / tool-call entries parsed from this line. */
   cotEntries?: CodexCotEntry[];
-  /** Only for a single command completion. Keep status out of raw tool output. */
-  cotExitCode?: number;
+  /** TraeX can complete several tools on one line. Keep status out of raw output. */
+  cotExitCode?: number | Readonly<Record<string, number>>;
   /** For kind 'async_question': a non-blocking question the model asked. The
    *  TUI has no JSON-RPC channel for it; it never starts or closes a turn. */
   asyncQuestion?: CodexAsyncQuestionRecord;

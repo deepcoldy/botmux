@@ -16,9 +16,9 @@ This adds an optional body-verbosity preference to the single-switch design
 introduced in #1477. It intentionally keeps the master switch, defaults and tool
 completion events unchanged, at the cost of one additional bot preference.
 
-## Codex CLI and Codex App progress on Feishu
+## Codex CLI, Codex App and TraeX progress on Feishu
 
-Codex CLI and Codex App share the original setting `codexAppProgress` and
+Codex CLI, Codex App and TraeX share the original setting `codexAppProgress` and
 default to `compact`. Existing configurations need no migration. To inspect
 command arguments and output during debugging,
 run `/botconfig set codexAppProgress detailed`. Use
@@ -29,7 +29,8 @@ Compact mode groups routine activity in batches of up to ten, flushing at
 progress messages, milestones, failures and the end of each attempt. It shows
 file names or a file count, recognizes common build and test commands, and
 keeps status and elapsed time when available. Failures can include one short
-line from the output. Codex CLI uses recorded command exit codes, so a check
+line from the output. TraeX matches completion events by turn and tool call,
+including parallel results. Both CLIs use recorded status, so a check
 mark printed by a tool cannot turn a failed command into a success. Milestones
 with no confirmed outcome show an unknown status. This display preference
 does not redact secrets.

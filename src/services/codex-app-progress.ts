@@ -1,7 +1,9 @@
 import { t } from '../i18n/index.js';
 import type { CotEntry } from '../types.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
+import type { CodexBridgeEvent } from './codex-transcript.js';
 
+type ProgressCli = 'codex' | 'codex-app' | 'traex';
 type ToolCall = Extract<CotEntry, { kind: 'tool_call' }>;
 
 // Best-effort labels for common launchers. Unrecognized commands stay in
@@ -17,15 +19,19 @@ function commandStage(command: string): string | undefined {
   }
 }
 
-function milestone(call: ToolCall, cli: boolean): ToolCall | undefined {
-  if (call.name !== 'apply_patch' && call.name !== 'shell' && !(cli && call.name === 'exec_command')) return;
+function milestone(call: ToolCall, cliId: ProgressCli): ToolCall | undefined {
+  const cli = cliId !== 'codex-app';
+  const edit = call.name === 'apply_patch' || (cliId === 'traex' && ['Write', 'Edit', 'MultiEdit'].includes(call.name));
+  if (!edit && call.name !== 'shell' && !(cli && call.name === 'exec_command')
+      && !(cliId === 'traex' && (call.name === 'Bash' || call.name === 'exec'))) return;
   // The runner bounds JSON arguments by bytes. Never fall back to displaying
   // the raw command or path if a truncated payload no longer parses.
-  let args: { command?: unknown; cmd?: unknown; path?: unknown } | undefined;
+  let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown } | undefined;
   try { args = JSON.parse(call.args); } catch { /* retain a generic edit */ }
   let subject: string | undefined;
-  if (call.name === 'apply_patch') {
-    const path = typeof args?.path === 'string' ? args.path
+  if (edit) {
+    const file = args?.path ?? args?.file_path;
+    const path = typeof file === 'string' ? file
       : cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
     // fileChangeArgs puts the count before the paths, even if the tail was cut.
     const count = /^\{"path":"(\d{1,10}) files: /.exec(call.args)?.[1];
@@ -37,7 +43,7 @@ function milestone(call: ToolCall, cli: boolean): ToolCall | undefined {
     subject = typeof script === 'string' ? commandStage(script) : undefined;
     if (!subject) return;
   }
-  return { kind: 'tool_call', id: call.id, name: call.name === 'apply_patch' ? 'apply_patch' : 'shell', args: '', subject, compact: true };
+  return { kind: 'tool_call', id: call.id, name: edit ? 'apply_patch' : 'shell', args: '', subject, compact: true };
 }
 
 function failureSummary(result: string): string {
@@ -57,9 +63,9 @@ export class CompactCodexProgress {
   private used = 0;
 
   constructor(private readonly cap: number, private readonly chars: (entry: CotEntry) => number,
-    private readonly cliId: 'codex' | 'codex-app') {}
+    private readonly cliId: ProgressCli) {}
 
-  project(entries: readonly CotEntry[], exitCode?: number): CotEntry[] {
+  project(entries: readonly CotEntry[], codes?: CodexBridgeEvent['cotExitCode']): CotEntry[] {
     const out: CotEntry[] = [];
     for (const entry of entries) {
       if (entry.kind === 'text' || entry.kind === 'thinking') {
@@ -71,14 +77,16 @@ export class CompactCodexProgress {
           this.count(out, entry.id);
           continue;
         }
-        const call = milestone(entry, this.cliId === 'codex');
+        const call = milestone(entry, this.cliId);
         if (!call) continue;
         this.flushGroup(out);
         if (this.append(out, call)) this.open.add(call.id);
       } else {
         const displayed = this.open.delete(entry.id);
         // CLI stdout is arbitrary text. Only the App collector owns the ✓/✗ prefix.
-        const cli = this.cliId === 'codex';
+        const cli = this.cliId !== 'codex-app';
+        const exitCode = typeof codes === 'number' ? codes
+          : codes && Object.hasOwn(codes, entry.id) ? codes[entry.id] : undefined;
         const failed = cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
         if (!displayed && !failed) {
           this.count(out, entry.id);
