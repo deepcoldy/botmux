@@ -344,6 +344,42 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('plain   fresh', since, [root])).toBe(SID);
   });
 
+  it('treats an exact-200-char last line as the whole line, not a truncation suffix', () => {
+    const since = Date.now() - 1000;
+    const full200 = 'A'.repeat(200);
+
+    let root = makeSessionsRoot();
+    writeAssignment(root, OTHER_SID, `prefix-${full200}`, since + 100);
+    // The source line is exactly 200 chars (not truncated); a peer that only has
+    // the candidate as a suffix with a prefix must not bind.
+    expect(findDoubaoSessionForSubmit(full200, since, [root])).toBeUndefined();
+
+    root = makeSessionsRoot();
+    writeAssignment(root, SID, full200, since + 100);
+    expect(findDoubaoSessionForSubmit(full200, since, [root])).toBe(SID);
+
+    // A genuinely >200 line is truncated to its last 200 chars, so a prefix is
+    // allowed for the suffix window.
+    const longLine = 'P'.repeat(50) + full200;
+    root = makeSessionsRoot();
+    writeAssignment(root, SID, longLine, since + 100);
+    expect(findDoubaoSessionForSubmit(longLine, since, [root])).toBe(SID);
+  });
+
+  it('matches a fingerprint against assignment lines with NBSP / ideographic-space trailing padding', () => {
+    const since = Date.now() - 1000;
+    for (const trailing of ['\u00A0', '\u3000']) {
+      const root = makeSessionsRoot();
+      writeAssignment(root, SID, `plain fresh${trailing}`, since + 100);
+      expect(findDoubaoSessionForSubmit('plain fresh', since, [root])).toBe(SID);
+    }
+    // Truncated (>200) suffix path must also trim Unicode trailing padding.
+    const longLine = 'L'.repeat(220) + 'tail-marker';
+    const root = makeSessionsRoot();
+    writeAssignment(root, SID, `${longLine}\u3000`, since + 100);
+    expect(findDoubaoSessionForSubmit(longLine, since, [root])).toBe(SID);
+  });
+
   it('parses the owning botmux session id from the prompt envelope', () => {
     expect(doubaoSessionMarkerFromContent('<session_id>bmx-first</session_id>\n正文')).toBe('bmx-first');
     expect(doubaoSessionMarkerFromContent('plain prompt without envelope')).toBeUndefined();

@@ -98,12 +98,17 @@ function readTail(path: string, maxBytes: number, size: number): string {
   return buf.toString('utf-8');
 }
 
+/** Last non-empty line of a submitted prompt, whitespace-trimmed. */
+export function doubaoSubmitLastLine(content: string): string | undefined {
+  const lines = content.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim()).filter(Boolean);
+  return lines.at(-1);
+}
+
 /** Last non-empty line of a submitted prompt — the fingerprint looked up in the
  *  native per-turn log. Bounded so a huge envelope stays a cheap substring test. */
 export const DOUBAO_FINGERPRINT_MAX_CHARS = 200;
 export function doubaoSubmitFingerprint(content: string): string | undefined {
-  const lines = content.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim()).filter(Boolean);
-  const last = lines.at(-1);
+  const last = doubaoSubmitLastLine(content);
   return last ? last.slice(-DOUBAO_FINGERPRINT_MAX_CHARS) : undefined;
 }
 
@@ -248,24 +253,29 @@ export function findDoubaoSessionForSubmit(
     });
     return complete && matches.size === 1 ? [...matches][0] : undefined;
   }
-  const fingerprint = doubaoSubmitFingerprint(content);
-  if (!fingerprint) return undefined;
   // `content` is the EXACT bytes this submission was delivered as (the caller
   // passes the Tab-expanded body for the literal path and the raw body for the
   // paste path), so we match only that one form — never a candidate that was not
-  // actually written. The fingerprint is the last ≤200 chars of the submitted
-  // last line; it must reach the END of an assignment line (trailing horizontal
-  // whitespace tolerated), not occur mid-line inside a longer peer line. For a
-  // short prompt the fingerprint is the whole line, so require exact equality
-  // after trimming surrounding whitespace rather than a suffix with a prefix.
+  // actually written.
+  const sourceLastLine = doubaoSubmitLastLine(content);
+  if (!sourceLastLine) return undefined;
+  // Only a line LONGER than the cap was actually truncated to a 200-char suffix.
+  // An exact-200 line is the whole line and must be matched whole, not treated
+  // as a suffix that permits a prefix (otherwise `prefix + <200 chars>` peers bind).
+  const truncated = sourceLastLine.length > DOUBAO_FINGERPRINT_MAX_CHARS;
+  const fingerprint = sourceLastLine.slice(-DOUBAO_FINGERPRINT_MAX_CHARS);
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
     const tail = readTail(assignment, window, st.size);
     if (tail.split('\n').some(rawLine => {
-      const line = rawLine.replace(/[ \t\r]+$/, '');
-      if (!line.endsWith(fingerprint)) return false;
-      return fingerprint.length >= DOUBAO_FINGERPRINT_MAX_CHARS
-        || line.trimStart() === fingerprint;
+      if (truncated) {
+        // Suffix window may start mid-line; it must reach the line end. trimEnd
+        // uses JS whitespace semantics so NBSP/U+3000 trailing padding counts.
+        return rawLine.trimEnd().endsWith(fingerprint);
+      }
+      // Whole short line: exact equality after trimming both ends (same trim
+      // semantics as the source), rejecting any prefix/suffix.
+      return rawLine.trim() === sourceLastLine;
     })) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;
