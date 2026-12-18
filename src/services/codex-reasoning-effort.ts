@@ -45,6 +45,8 @@ const MINIMAX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medi
 /** AtomCode's ACP reasoning_effort select accepts off (unset), high, and max. */
 export const ATOMCODE_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['high', 'max'];
 export const ONLYLOOPS_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high'];
+/** Linbo's `--thinking` parses off|minimal|low|medium|high|xhigh|max; BotMux's shared enum intersects at these five. */
+export const LINBO_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** CodeBuddy Code `--effort` levels shared with botmux's vocabulary (its own
  *  `minimal` has no botmux name; botmux's `ultra` has no CodeBuddy level). */
 export const CODEBUDDY_REASONING_EFFORTS: readonly CodexReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -202,7 +204,7 @@ export function isConfigurableReasoningCliId(cliId: string | undefined): boolean
     // differ per model (grok-4.6 tops out at xhigh, GLM/Opus go to max, MiMo is
     // a switch). The launch path resolves the closest supported level, so the
     // whole vocabulary is offered here instead of a per-model subset.
-    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops';
+    || cliId === 'zcode' || cliId === 'antigravity' || cliId === 'pi' || cliId === 'onlyloops' || cliId === 'linbo';
 }
 
 export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
@@ -496,6 +498,7 @@ export function reasoningEffortsForCliModel(
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
+  if (cliId === 'linbo') return LINBO_REASONING_EFFORTS;
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return doubaoReasoningEffortsForModel(model, catalog);

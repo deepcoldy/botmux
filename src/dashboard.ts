@@ -197,6 +197,8 @@ import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard
 import { createUsageAnalytics } from './services/usage-analytics.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
+import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
+import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
 import { handleFederationApi } from './dashboard/federation-api.js';
@@ -530,6 +532,7 @@ import {
   handleClusterObservabilityApi,
   handleReplicaReadinessProbe,
 } from './dashboard/cluster-observability-api.js';
+import { handleCognitionObservabilityApi } from './dashboard/cognition-observability-api.js';
 import { createReplicaReadinessProbe } from './services/durable-cluster-observability.js';
 import {
   createDurableReplicaPoolRegistry,
@@ -575,7 +578,7 @@ import { materializePlugin } from './core/plugins/materializer.js';
 import { resolveEffectivePluginIds, updateBotPluginOverride } from './core/plugins/effective.js';
 import { assertPluginBindingTransition, describePluginDependencyError } from './core/plugins/dependencies.js';
 import { inspectGatewayEntry } from './core/plugins/mcp/gateway-installer.js';
-import { readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
+import { readPluginCognitionTelemetryToken, readPluginWebhookToken } from './core/plugins/card-actions/auth.js';
 import { resolveRunningPluginServiceTarget } from './core/plugins/webhooks/service-target.js';
 import type { InstalledPluginRecord, PluginDashboardEntry } from './core/plugins/types.js';
 import { createPluginWebhookRouteHandler, earlyGuardPluginProxyRequest } from './dashboard/plugin-webhook-routes.js';
@@ -5781,6 +5784,15 @@ const server = createServer(async (req, res) => {
       await handleFeedbackStorageApi(req, res, url, { dataDir: config.session.dataDir, isHostAdmin: true, csrfValid: true });
       return;
     }
+    if (req.method === 'GET' && url.pathname === '/api/bytedcli-audit') {
+      handleBytedcliAuditApi(res, url, config.session.dataDir, legacyAuthed && requestIdentity?.kind === 'legacy-dashboard');
+      return;
+    }
+    if(url.pathname==='/api/bytedcli-config'||url.pathname.startsWith('/api/bytedcli-config/')) {
+      const hostAdmin=legacyAuthed&&requestIdentity?.kind==='legacy-dashboard';
+      if(hostAdmin&&req.method!=='GET'&&!enforceControlCsrf(req,res,requestIdentity!))return;
+      await handleBytedcliConfigApi(req,res,url,{hostAdmin,csrfValid:hostAdmin,readBody:readJsonBody});return;
+    }
     if (url.pathname.startsWith('/api/feedback/extensions')) {
       if (!authed || !requestIdentity) return jsonRes(res, 403, { error: 'feedback_extension_forbidden' });
       if (req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity)) return;
@@ -6065,6 +6077,18 @@ const server = createServer(async (req, res) => {
       isAuthorized: () => authed,
       jsonRes,
       onWarn: message => logger.warn(`[cluster-observability] ${message}`),
+    })) {
+      return;
+    }
+
+    if (await handleCognitionObservabilityApi(req, res, url, {
+      isAuthorized: () => authed,
+      resolveTarget: pluginId => resolveRunningPluginServiceTarget(pluginId, {
+        readToken: readPluginCognitionTelemetryToken,
+        forbiddenPorts: pluginProxyForbiddenPorts,
+      }),
+      jsonRes,
+      onWarn: message => logger.warn(`[cognition-observability] ${message}`),
     })) {
       return;
     }

@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { lstatSync, realpathSync } from 'node:fs';
 import { readSecureHostFileSync } from '../platform/secure-host-file.js';
 import { isLoopback } from './daemon-internal-auth.js';
-import type { RoleInjectMode } from '../core/role-resolver.js';
+import { isRoleInjectMode, type RoleInjectMode } from '../core/role-inject-mode.js';
 import { cliModelSupportsReasoningEffort, isCodexReasoningEffort } from '../services/codex-reasoning-effort.js';
 
 export const COMPANION_API_VERSION = 'botmux.companion.v1';
@@ -160,7 +160,7 @@ export function createCompanionApi(config: CompanionApiConfig) {
     if (operation === 'role-write') {
       if (!exactKeys(parsed, ['requestId', 'role', 'injectMode']) || typeof parsed.role !== 'string'
         || Buffer.byteLength(parsed.role, 'utf8') > 32 * 1024
-        || (parsed.injectMode !== 'every' && parsed.injectMode !== 'once')) {
+        || !isRoleInjectMode(parsed.injectMode)) {
         json(res, 400, { ok: false, error: 'invalid_body' }); return true;
       }
       const role = parsed.role;

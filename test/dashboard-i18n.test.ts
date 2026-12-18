@@ -18,6 +18,29 @@ function expectCliListed(text: string, cliId: string): void {
 }
 
 describe('dashboard i18n helpers', () => {
+  it('localizes dynamically selected trace labels in Chinese and English', () => {
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    for (const key of [
+      'ocTrace.empty', 'ocTrace.emptyHint', 'ocTrace.off', 'ocTrace.offHint',
+      'ocTrace.scope', 'ocTrace.scopeOncallOnly', 'ocTrace.scopeGroupRegex', 'ocTrace.scopeAllChats',
+      'ocTrace.scopeHelpOncallOnly', 'ocTrace.scopeHelpGroupRegex', 'ocTrace.scopeHelpAllChats',
+      'ocTrace.scopeInvalid', 'ocTrace.includePrivate', 'ocTrace.includePrivateHelp', 'ocTrace.privateChat',
+      'ocTrace.mode', 'ocTrace.modeAll', 'ocTrace.modeGeneral', 'ocTrace.modeUnknown',
+      'ocTrace.status', 'ocTrace.statusAll', 'ocTrace.statusActive', 'ocTrace.statusClosed', 'ocTrace.statusUnknown',
+      'botDefaults.oncallTraceScopeUnconfirmed',
+      'ocTrace.skillsAll', 'ocTrace.search',
+    ]) {
+      expect(zh(key)).not.toBe(key);
+      expect(en(key)).not.toBe(key);
+      expect(zh(key)).not.toBe(en(key));
+    }
+    for (const shared of ['ocTrace.modeOncall', 'ocTrace.skill']) {
+      expect(zh(shared)).not.toBe(shared);
+      expect(en(shared)).not.toBe(shared);
+    }
+  });
+
   it('defines every literal tr() key used by the Dashboard UI', () => {
     const root = fileURLToPath(new URL('../src/dashboard/web/', import.meta.url));
     const keys = new Set<string>();

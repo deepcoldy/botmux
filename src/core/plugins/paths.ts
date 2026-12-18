@@ -51,6 +51,10 @@ export function pluginObservationsTokenPath(pluginId: string): string {
   return join(pluginPrivateDir(pluginId), 'observations.token');
 }
 
+export function pluginCognitionTelemetryTokenPath(pluginId: string): string {
+  return join(pluginPrivateDir(pluginId), 'cognition-telemetry.token');
+}
+
 export function pluginConfigPath(pluginId: string): string {
   return join(pluginHome(pluginId), 'config.json');
 }

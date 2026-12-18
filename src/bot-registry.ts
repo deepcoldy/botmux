@@ -77,6 +77,7 @@ import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/la
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
+import { normalizeTraceGroupSettings, type TraceScope } from './utils/trace-group-regex.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
@@ -1407,6 +1408,12 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceGroupNameRegex?: string;
+  traceGroupNameRegexEnabled?: boolean;
+  traceScope?: TraceScope;
+  /** Set fail-closed when a persisted config contained a non-empty invalid traceScope. */
+  traceScopeInvalid?: true;
+  traceIncludePrivate?: boolean;
   traceRetentionDays?: number;
   traceBytedcli?: true;
   traceThreadFollowup?: TraceFollowupSettings;
@@ -4912,6 +4919,7 @@ export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): re
 // Uncached config loads re-parse bots.json several times per turn; warn once
 // per bot and value for the life of the process.
 const warnedInvalidSubstituteAppIds = new Set<string>();
+const warnedInvalidTraceScopes = new Set<string>();
 
 export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
   let parsed: unknown;
@@ -5222,6 +5230,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       const traceChatFollowup = normalizeTraceFollowup(rawDefault.traceChatFollowup);
       defaultOncall = {
         enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...normalizeTraceGroupSettings(rawDefault, (diagnostic, rawValue) => {
+          const shown = JSON.stringify(rawValue)?.slice(0, 80);
+          const field = diagnostic === 'invalid_trace_include_private' ? 'traceIncludePrivate' : 'traceScope';
+          const key = `${entry.larkAppId}\0${field}\0${shown}`;
+          if (warnedInvalidTraceScopes.has(key)) return;
+          warnedInvalidTraceScopes.add(key);
+          logger.warn(`[oncall-trace:${entry.larkAppId}] invalid ${field} ${shown}; failing closed to oncall_only`);
+        }),
         ...(traceDir && [7, 30, 90].includes(days) ? { traceRetentionDays: days } : {}),
         ...(traceThreadFollowup ? { traceThreadFollowup } : {}),
         ...(traceChatFollowup ? { traceChatFollowup } : {}),

@@ -1083,7 +1083,7 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from './core/bot-turn-mutation-gate.js';
-import { claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
 import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
 import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js';
@@ -1197,7 +1197,11 @@ import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { ZellijBackend } from './adapters/backend/zellij-backend.js';
 import { ZmxBackend } from './adapters/backend/zmx-backend.js';
 import { probeHcAvailability } from './setup/ensure-hc.js';
-import { createOncallTraceFollowupSweeper } from './services/oncall-trace-runtime.js';
+import {
+  createOncallTraceFollowupSweeper,
+  drainPendingTraceSettledNotifications,
+  setTraceSettledObserver,
+} from './services/oncall-trace-runtime.js';
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
@@ -1540,6 +1544,7 @@ import {
 import {
   buildAsyncTriggerSettledObservation,
   buildImMessageObservation,
+  buildTraceSettledObservation,
   buildVcActivityObservation,
   buildVcTranscriptObservation,
 } from './core/plugins/observations/emitters.js';
@@ -1591,7 +1596,9 @@ import { handleProtectedToolObjects, hasExplicitOwnerTransferRequest, type Prote
 import { ensureProtectedObjectReader } from './services/protected-object-reader.js';
 import { deliverProtectedObjectLink } from './services/protected-object-link.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
-import { oncallReportHint, stageOncallOrigin } from './im/lark/oncall-trace-origin.js';
+import { canRememberOncallOrigin, oncallReportHint, stageOncallOrigin } from './im/lark/oncall-trace-origin.js';
+import { shouldResolveGroupChatNameForTrace } from './services/oncall-trace.js';
+import { needsGroupNameForTraceScope } from './utils/trace-group-regex.js';
 import { PROTECTED_TOOL_CHALLENGE_HEADER, PROTECTED_TOOL_RESPONSE_HEADER, validProtectedToolChallenge, signProtectedToolResponse } from './services/protected-tool-confirmation-auth.js';
 import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
@@ -5185,15 +5192,14 @@ async function resolveGroupChatNameForNativeTitle(
   }
 }
 /**
- * The group's name for an oncall chat whose sessions are traced: the trace
- * directory is named after it, so it should not depend on whether the native
- * title lookup above happened to run. Bounded like that lookup.
+ * Resolve the group name before trace admission, independent of CLI title
+ * generation. A name filter needs the lookup even for an unbound group.
  */
 async function resolveGroupChatNameForOncallTrace(
   larkAppId: string, chatId: string, chatType: 'group' | 'p2p' | undefined,
 ): Promise<string | undefined> {
-  if (chatType !== 'group' || !chatId || !getBot(larkAppId).config.defaultOncall?.traceDir
-    || !findOncallChat(larkAppId, chatId)) return undefined;
+  if (chatType !== 'group' || !chatId) return undefined;
+  if (!shouldResolveGroupChatNameForTrace(getBot(larkAppId).config, chatId, chatType)) return undefined;
   let timer: number | undefined;
   const timeout = new Promise<undefined>(resolve => { timer = setTimeout(resolve, NATIVE_TITLE_CHAT_NAME_TIMEOUT_MS); });
   try {
@@ -5324,7 +5330,7 @@ function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): st
 }
 
 function rememberOncallOrigin(ds: DaemonSession, data: Parameters<typeof parseEventMessage>[0], ctx: RoutingContext) {
-  if (ds.chatType !== 'group' || ctx.crossChatThreadFollowUp || ctx.completionProposalContinuation || ctx.oncallPrivateIntake) return;
+  if (!canRememberOncallOrigin(ds.chatType, ctx)) return;
   const bot = getBot(ds.larkAppId).config;
   if (!bot.defaultOncall?.traceDir) return;
   stageOncallOrigin(ds, { bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir) },
@@ -5984,9 +5990,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. An ownerless/legacy task may use the session principal
-  // only while that person passes the live operate gate. A revoked creator or
-  // claimant receives a denial; their access loss never promotes another person.
+  // open_id is app-scoped. An ownerless/legacy task falls back only to the
+  // current bot owner while that owner can operate; the latest talk-only
+  // session speaker never acquires a scheduled identity here. A revoked
+  // creator or claimant receives a denial; their access loss never promotes
+  // another person.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -6009,8 +6017,10 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   if (ds.session.failedTurnRecovery?.scheduleReplay) {
     assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
   }
-  const senderOpenId = identity.ok ? identity.openId
-    : identity.reason === 'no_creator' ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId) : undefined;
+  const principalFallback = !identity.ok && identity.reason === 'no_creator';
+  const ownerOpenId = principalFallback ? getOwnerOpenId(ds.larkAppId) : undefined;
+  const ownerFallback = ownerOpenId && canOperate(ds.larkAppId, ds.chatId, ownerOpenId) ? ownerOpenId : undefined;
+  const senderOpenId = identity.ok ? identity.openId : ownerFallback;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
@@ -6034,6 +6044,11 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     turnId,
     storageModel: identityModelForPublication(ds),
     privateChat: ds.chatType === 'p2p',
+    ...(ownerFallback ? { validateBeforeWrite: () =>
+      ds.workerGeneration === principalWorkerGeneration
+      && getOwnerOpenId(ds.larkAppId) === ownerFallback
+      && canOperate(ds.larkAppId, ds.chatId, ownerFallback),
+    } : {}),
   });
   if (senderOpenId) clearRestoredLapses({ appId: ds.larkAppId, taskId, openId: senderOpenId, outcomes });
   if (isTalkerScheduledTask(task)) {
@@ -6416,18 +6431,26 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
     // A notification turn without a caller does not erase the latest human principal.
     return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
   });
+  const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
+    ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
+  const fallbackValidation = fallbackSenderOpenId ? () =>
+    ds.workerGeneration === principalWorkerGeneration
+    && sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) === fallbackSenderOpenId
+    : undefined;
+  const publicationValidation = validateBeforeWrite || fallbackValidation
+    ? () => (validateBeforeWrite?.() ?? true) && (fallbackValidation?.() ?? true) : undefined;
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId)),
+    senderOpenId: turnSenderOpenId ?? fallbackSenderOpenId,
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,
     storageModel,
     privateChat: ds.chatType === 'p2p',
-    ...(validateBeforeWrite ? { validateBeforeWrite } : {}),
+    ...(publicationValidation ? { validateBeforeWrite: publicationValidation } : {}),
   });
   if (validateBeforeWrite && !validateBeforeWrite()) {
     // The write fence already removed any partial publication. Clear its
@@ -26941,6 +26964,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
+  ds.pendingFollowUpTurnId = undefined;
   ds.pendingFollowUpTurnIds = undefined;
   ds.pendingStructuredOpeningTurnId = undefined;
   ds.pendingCodexAppFollowUps = undefined;
@@ -28434,6 +28458,7 @@ async function driveNextXpiSharedCwdTurn(
 
 export const __testOnly_driveNextXpiSharedCwdTurn = driveNextXpiSharedCwdTurn;
 export const __testOnly_forkReservedInitialSession = forkReservedInitialSession;
+export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSession;
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
@@ -30378,28 +30403,8 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
     const bufferedCodexAppInputAccepted = bufferedGateDecisions.length > 0
       ? bufferedGateDecisions.every(Boolean)
       : codexAppCleanInputAcceptedForSession(ds);
-    ds.pendingFollowUpInput = {
-      userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-        ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-        : ds.pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-      cliInput: input.content,
-      ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-        && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-        ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-        : {}),
-      // 会话生效 CLI 用与 sessionCliId 同样的 snapshot → session.cliId → bot 优先级。曾经是
-      // session.cliId 与 bot.cliId「任一为 codex-app」的 OR：`/cli codex-app` 之后、首次 fork 之前
-      // （snapshot pending、session.cliId 为空）而 bot 默认不是 codex-app 时，OR 恒为 false，
-      // 把 bufferedCodexAppInputAccepted 已放行的 sidecar 又丢掉。
-      ...(isCodexAppCliId(ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId)
-        && bufferedCodexAppInputAccepted
-        && input.codexAppInput
-        ? { codexAppInput: input.codexAppInput }
-        : {}),
-      ...(input.displayText ? { displayText: input.displayText } : {}),
-      ...(input.localImages?.length ? { localImages: input.localImages } : {}),
-      codexAppInputGateFrozen: true,
-    };
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    ds.pendingFollowUpInput = buildPendingRawFollowUp(ds, input, isCodexAppCliId(cliId) && bufferedCodexAppInputAccepted);
   }
   const rawInput = ds.pendingRawInput ?? '';
   rememberLastCliInput(ds, rawInput, rawInput, ds.pendingRawTurnId ?? ds.pendingTurnId);
@@ -32945,8 +32950,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const codexAppQuoteContext = tmatesOpening || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId));
+  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const codexAppApplicationContext = vcMeetingApplicationContext(ctx)
-    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType))
+    + (zeroPromptInjectionForBot(larkAppId) || ctx.oncallPrivateIntake ? '' : oncallReportHint(botCfg, chatId, chatType,
+      false, needsGroupNameForTraceScope(botCfg.defaultOncall) ? await traceChatNamePromise : undefined))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
     + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
@@ -32978,7 +32985,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.content,
     parsed.mentions,
   );
-  const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, chatId, chatType);
   const newTopicSender = await resolveSender(larkAppId, senderOpenId, parsed.senderType, { messageId });
 
   refreshCliVersion(botCfg);
@@ -35560,9 +35566,13 @@ async function handleThreadReplyAdmittedInner(
     localeForBot(larkAppId),
   );
   const reportHint = zeroInjection ? '' : buildReportReplyContext(inputSession?.session.reportReplyReferences);
+  const openingTraceName = !inputSession && ctxChatId && ctxChatType === 'group' && !ctx.crossChatThreadFollowUp
+    && needsGroupNameForTraceScope(getBot(larkAppId).config.defaultOncall)
+    ? resolveGroupChatNameForOncallTrace(larkAppId, ctxChatId, ctxChatType) : undefined;
   const initialCodexAppApplicationContext = vcMeetingApplicationContext(ctx)
     + (zeroInjection || !ctxChatId || ctx.crossChatThreadFollowUp || ctx.oncallPrivateIntake || inputSession?.session.protectedResults
-      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession))
+      ? '' : oncallReportHint(getBot(larkAppId).config, ctxChatId, ctxChatType, !!inputSession,
+        inputSession?.session.chatDisplayName ?? (openingTraceName && await openingTraceName)))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
     + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, data, zeroInjection);
@@ -36984,7 +36994,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       parsed.mentions,
     );
-    const traceChatNamePromise = resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
+    const traceChatNamePromise = openingTraceName ?? resolveGroupChatNameForOncallTrace(larkAppId, autoCreateChatId, autoCreateChatType);
     logger.info(`No active session for ${scope}-scope ${anchor}, auto-creating new session...`);
     refreshCliVersion(botCfg);
     const senderOId = data.sender?.sender_id?.open_id;
@@ -37905,6 +37915,9 @@ async function handleThreadReplyAdmittedInner(
     // 不能无条件先跑 buildRefork——它现在有副作用（写 follow-up sidecar），opening 时
     // 结果会被 buildNewTopicCliInput 覆盖丢弃，但 sidecar 已写入 opening 的 turnId，
     // opening 的 hook 会领到这份从没发出去的 speculative reminder → 双注入。
+    const reforkTurnId = queuedHasDurableTail
+      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
+      : parsed.messageId;
     let wrappedInput: CliTurnPayload;
     if (openingTurn) {
       const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId;
@@ -37961,7 +37974,7 @@ async function handleThreadReplyAdmittedInner(
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,
         codexAppMessageContext: reforkCodexApp.messageContext,
-        turnId: parsed.messageId,
+        turnId: reforkTurnId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),
       });
@@ -38000,9 +38013,6 @@ async function handleThreadReplyAdmittedInner(
       driveNextPrincipalLaneTurn(ds);
       return;
     }
-    const reforkTurnId = queuedHasDurableTail
-      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
-      : parsed.messageId;
     let reforkAccepted = true;
     let xpiAdmission: XpiSharedCwdTurnAdmission = { kind: 'unmanaged' };
     let xpiAdmissionAcquired = false;
@@ -40030,6 +40040,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // live Lark session too. The rejection is logged loudly at error level — this
   // is a backstop for the next missed `.catch`, not permission to omit them.
   installDaemonRejectionGuard(logger);
+
+  // Initialize the bytedcli command registry AFTER the rejection guard is in
+  // place: the wiring test requires no `await` before the guard, and registry
+  // initialization must remain strict (fail closed) for the daemon.
+  if(!isCoreOnlyProcess())(await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
 
   // Optional provider-neutral coordination process. `shadow` proves the
   // configured provider speaks the public contract without replacing the live
@@ -42385,6 +42400,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         content: settled.content,
         errorCode: settled.errorCode,
       });
+    });
+  });
+  setTraceSettledObserver((larkAppId, resolve) => {
+    emitPluginObservationLazy(larkAppId, 'trace.settled', () => {
+      const input = resolve();
+      return input ? buildTraceSettledObservation(input) : undefined;
     });
   });
   // NOTE: the core-only ready line + readiness release (setCoreOnlyReady) are
@@ -46685,7 +46706,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       logger.warn(`[scheduler] durable settlement flush failed during shutdown: ${String(error)}`);
     });
     scheduler.setDurableScheduleGate(null);
+    await drainPendingTraceSettledNotifications(Math.min(2_000, remainingBudget())).catch(() => {});
     setAsyncTriggerSettlementObserver(undefined);
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     for (const watcher of durableConfigReloadWatchers) {
@@ -46789,6 +46812,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     setAsyncTriggerSettlementObserver(undefined);
+    // `process.on('exit')` is strictly synchronous so async drain cannot run here;
+    // graceful `shutdown` awaits `drainPendingTraceSettledNotifications` above, and
+    // abrupt exits rely on downstream cursor scanning plus `reconcileAppend`.
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);

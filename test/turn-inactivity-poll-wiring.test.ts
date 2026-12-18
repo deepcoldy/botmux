@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { TurnInactivityWatchdog, type TurnInactivityTimeoutEvent } from '../src/services/turn-inactivity-watchdog.js';
+import { TurnInactivityWatchdog, normalizeTurnInactivityTimeoutMs, type TurnInactivityTimeoutEvent } from '../src/services/turn-inactivity-watchdog.js';
 import { ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
 import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -270,5 +270,41 @@ describe('turn inactivity worker lifecycle wiring', () => {
     expect(handleTermAction).toHaveBeenCalledExactlyOnceWith('ctrlc');
     expect(watchdog.size()).toBe(1);
     expect(watchdog.snapshot('om_ipc_timeout', 3)?.lastStage).toBe(event.lastStage);
+  });
+});
+
+describe('turnInactivityWatchdogForConfig native-timeout CLI exclusion', () => {
+  function loadConfig(cliId: string, existingWatchdog?: unknown) {
+    const clear = vi.fn();
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { cliId, turnInactivityTimeoutMs: 60_000, backendType: 'pty' },
+      normalizeTurnInactivityTimeoutMs,
+      TurnInactivityWatchdog,
+      turnInactivityWatchdog: existingWatchdog === undefined ? undefined : existingWatchdog,
+      turnInactivityConfiguredMs: undefined,
+    };
+    const fn = loadWorkerFunction<() => TurnInactivityWatchdog | undefined>(
+      'turnInactivityWatchdogForConfig', scope,
+    );
+    return { fn, clear };
+  }
+
+  it('excludes Linbo because its runner owns the native turn timeout', () => {
+    const clear = vi.fn();
+    const { fn } = loadConfig('linbo', { clear });
+    expect(fn()).toBeUndefined();
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the existing native-timeout CLI (onlyloops) excluded', () => {
+    const { fn } = loadConfig('onlyloops');
+    expect(fn()).toBeUndefined();
+  });
+
+  it('arms the local quiet watchdog for a non-native CLI (claude-code)', () => {
+    const { fn } = loadConfig('claude-code');
+    const watchdog = fn();
+    expect(watchdog).toBeInstanceOf(TurnInactivityWatchdog);
+    watchdog?.clear();
   });
 });

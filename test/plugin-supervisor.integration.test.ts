@@ -485,7 +485,7 @@ describe('plugin services on the built-in supervisor', () => {
     }
   }, 30_000);
 
-  it.skipIf(process.platform !== 'linux')('does not treat a real zombie host result as alive', async () => {
+  async function withZombie(check: (pid: number, processStart: string) => Promise<void>) {
     // A direct Bun child can be reaped independently of this test's blocked JS
     // thread. Give the observed process a separate fixture parent instead: that
     // parent publishes the child PID, then blocks without waitpid, keeping a real
@@ -514,12 +514,42 @@ describe('plugin services on the built-in supervisor', () => {
       const processStart = readFleetDurableProcessIdentity(zombiePid);
       expect(processStart).toBeTruthy();
       await until(() => isLinuxZombie(zombiePid), 'real fixture zombie', 5_000);
-      expect(pluginSupervisorAlive({ revision: 'stopped', pid: zombiePid, processStart: processStart! })).toBe(false);
+      await check(zombiePid, processStart!);
     } finally {
       if (fixtureParent.exitCode === null && fixtureParent.signalCode === null) fixtureParent.kill('SIGKILL');
       await parentExited;
     }
+  }
+
+  it.skipIf(process.platform !== 'linux')('does not treat a real zombie host result as alive', async () => {
+    await withZombie(async (pid, processStart) => {
+      expect(pluginSupervisorAlive({ revision: 'stopped', pid, processStart })).toBe(false);
+    });
   });
+
+  it.skipIf(process.platform !== 'linux')('recovers stop --all while an orphan is still a zombie', async () => {
+    const id = 'zombie-orphan';
+    const { record } = fixture(id, { envInheritance: 'system' });
+    const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    await withZombie(async (pid, processStart) => {
+      mkdirSync(pluginSupervisorDir(), { recursive: true });
+      writeFileSync(pluginSupervisorDesiredPath(), JSON.stringify({
+        revision: 'before-crash', target: id, services: { [id]: { spec, running: true } },
+      }));
+      const startedAt = new Date().toISOString();
+      writeFileSync(pluginSupervisorStatePath(), JSON.stringify({
+        supervisorPid: 0, supervisorStartedAt: startedAt,
+        procs: [{ name: spec.name, appId: '', pid, processStart, generation: 1, status: 'online',
+          restarts: 0, lastExitCode: null, startedAt }],
+      }));
+
+      await stopPluginServices(undefined, { shutdownSupervisor: true });
+      expect(isLinuxZombie(pid)).toBe(true);
+      expect(readPluginSupervisorDesired().services[id].running).toBe(false);
+      expect(readFleetState(pluginSupervisorStatePath())!.procs.some(p => p.pid > 1)).toBe(false);
+      expect(readyPid(id)).toBeUndefined();
+    });
+  }, 30_000);
 
   it('recovers stop --all after a live supervisor loses its result', async () => {
     fixture('stop-missing-result', { envInheritance: 'system' });

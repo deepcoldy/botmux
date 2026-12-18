@@ -59,7 +59,7 @@ it('returns an SSE continuation when the host deliberately closes the bounded st
  }, response => { callback(response); response.once('data', () => received()); });
  const runner = createBytedcliHostApiRunner({}, () => true, transport);
  try {
-  const running = runner({ descriptor: { id: 'skill-api.mindai.tasks.events', effect: 'read', realm: 'bytecloud', method: 'GET', url: 'https://api.example.test/events', headers: {} },
+  const running = runner({ descriptor: { id: 'skill-api.custom.events', effect: 'read', realm: 'bytecloud', method: 'GET', url: 'https://api.example.test/events', headers: {}, responseMode: 'sse' },
    lease: { jwt: 'lease-secret', realm: 'bytecloud' } as any, signal: new AbortController().signal,
    outputLimitBytes: 4096, reserveOutput: () => true, onDispatch: () => {} });
   const finished = running.then(result => ({ result: JSON.parse(result.stdout.toString('utf8')) }), error => ({ error }));

@@ -8,6 +8,7 @@ import {
   Remediator,
 } from '../src/services/bugfix-bot/remediator.js';
 import { RestartNotAllowedError } from '../src/services/bugfix-bot/remediation-policy.js';
+import { acquireFileLockSync } from '../src/utils/file-lock.js';
 import type { BugfixIncident } from '../src/services/bugfix-bot/protocol.js';
 
 const H5_PREFIX = 'BOTMUX_DASHBOARD_FEISHU_H5_';
@@ -276,6 +277,51 @@ describe('index-supervisor automatic restart serialization', () => {
     expect(drainCalls).toHaveLength(2);
   });
 
+  it('does not spend restart budget when the fleet lock is never acquired', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-supervisor-lock-budget-'));
+    const fleetLockTarget = join(home, '.botmux', 'pm2-fleet-mutation');
+    mkdirSync(join(home, '.botmux'), { recursive: true });
+    const drainCalls: unknown[][] = [];
+    boundary.drainCommands = commands => { drainCalls.push(commands); return Promise.resolve(); };
+    vi.stubEnv('HOME', home);
+    const restartBot = await bootRestartCallback();
+    const lease = acquireFileLockSync(fleetLockTarget);
+    const state = emptyRemediationState();
+    const remediator = new Remediator({
+      now: () => Date.parse('2026-12-10T09:00:00Z'),
+      log: () => undefined,
+      restartBot: bot => restartBot(bot, () => undefined),
+      runCodeFix: async () => { throw new Error('not used'); },
+    }, DEFAULT_REMEDIATOR_LIMITS, new AbortController().signal);
+    const incident = (id: string): BugfixIncident => ({
+      id, category: 'daemon_stalled', disposition: 'notify', ruleId: 'daemon-stalled',
+      source: 'supervisor-liveness', botAppId: 'cli_stuck', firstSeenAt: '2026-12-10T09:00:00Z',
+      lastSeenAt: '2026-12-10T09:00:00Z', count: 1, samples: ['stalled'],
+    });
+    try {
+      vi.useFakeTimers();
+      expect(remediator.start(state, { action: 'restart_bot', reason: '' }, incident('lock-00000001'), 'sig-lock-1', Date.parse('2026-12-10T09:00:00Z'))).toEqual({ started: true });
+      expect(remediator.start(state, { action: 'restart_bot', reason: '' }, incident('lock-00000002'), 'sig-lock-2', Date.parse('2026-12-10T09:00:00Z'))).toEqual({ started: true });
+      expect(state.restarts).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(6_000);
+      await remediator.settle();
+      // Both attempts failed before entering the supervisor queue. Neither may
+      // consume the two-per-bot circuit-breaker slots.
+      expect(drainCalls).toHaveLength(0);
+      expect(state.restarts).toHaveLength(0);
+
+      lease.release();
+      const third = remediator.start(state, { action: 'restart_bot', reason: '' }, incident('lock-00000003'), 'sig-lock-3', Date.parse('2026-12-10T09:00:00Z'));
+      await remediator.settle();
+      expect(third).toEqual({ started: true });
+      expect(drainCalls).toHaveLength(1);
+      expect(state.restarts).toHaveLength(1);
+    } finally {
+      lease.release();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('does not release the fleet queue when only the caller-facing 120s wait times out', async () => {
     const drainCalls: unknown[][] = [];
     let releaseFirst!: () => void;
@@ -292,8 +338,7 @@ describe('index-supervisor automatic restart serialization', () => {
       () => ({ status: 'resolved' as const }),
       (error: unknown) => ({ status: 'rejected' as const, error }),
     );
-    await vi.advanceTimersByTimeAsync(0);
-    expect(drainCalls).toHaveLength(1);
+    await vi.waitFor(() => expect(drainCalls).toHaveLength(1));
     await vi.advanceTimersByTimeAsync(120_000);
     expect(await firstOutcome).toMatchObject({
       status: 'rejected',

@@ -142,7 +142,7 @@ Success responses look like `{"ok": true, ...}`. `health` returns the protocol v
 
 - A read returns `{role, injectMode, revision: null}`. This role is the "default role" from [Roles & Teams](/en/roles), the same one written by `/role team set` and the Dashboard's default-role editor.
 - `role`: Markdown text, up to 32 KiB (UTF-8 bytes); an empty string `""` clears it.
-- `injectMode`: `every` (inject every turn) or `once` (first turn only).
+- `injectMode` accepts `every` (every turn, the default), `once` (first turn only) or `compact` ([first turn and after compaction](/en/roles#per-group-switches)).
 
 ```js
 await call('PUT', '/__companion/v1/role', {
