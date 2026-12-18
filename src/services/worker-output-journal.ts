@@ -19,7 +19,15 @@ export class WorkerOutputJournal {
     if (!isOutputJournalAppId(appId) || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sessionId)) return false;
     const directory = join(dataDir, 'worker-final-outputs', appId, sessionId);
     const seen = emptyDirectoryStamps.get(directory);
-    return seen !== undefined && seen === directoryStamp(directory)?.key;
+    if (!seen) return false;
+    // A backward wall-clock step can make a new entry reuse the same coarse
+    // timestamp key. Fail closed and re-read instead of trusting the match.
+    if (journalClock() < seen.scannedAt) return false;
+    // Timestamp keys are only a change hint: never trust one indefinitely.
+    // The monotonic cap bounds a false-negative to one revalidation window even
+    // if the wall clock recovers past scannedAt (e.g. after a rollback).
+    if (journalMonotonicClock() - seen.cachedAt > EMPTY_STAMP_MAX_AGE_MS) return false;
+    return seen.key === directoryStamp(directory)?.key;
   }
   readonly directory: string;
   constructor(dataDir: string, readonly appId: string, readonly sessionId: string) {
@@ -77,7 +85,11 @@ export class WorkerOutputJournal {
     // remember stamps that were already settled when we listed the directory,
     // so any later change necessarily lands on a newer timestamp.
     if (entries === 0 && stamp !== undefined && scannedAt - stamp.mtimeMs > EMPTY_STAMP_SETTLE_MS) {
-      emptyDirectoryStamps.set(this.directory, stamp.key);
+      emptyDirectoryStamps.set(this.directory, {
+        key: stamp.key,
+        scannedAt,
+        cachedAt: journalMonotonicClock(),
+      });
     }
     else emptyDirectoryStamps.delete(this.directory);
     return pending.sort((a, b) => a.createdAt - b.createdAt);
@@ -89,9 +101,22 @@ export class WorkerOutputJournal {
   }
 }
 
-const emptyDirectoryStamps = new Map<string, string>();
+interface EmptyStampEntry {
+  key: string;
+  /** Wall-clock ms when the caching read ran; a backward step invalidates trust. */
+  scannedAt: number;
+  /** Monotonic ms when the caching read ran; bounds how long one key is trusted. */
+  cachedAt: number;
+}
+
+const emptyDirectoryStamps = new Map<string, EmptyStampEntry>();
 const EMPTY_STAMP_SETTLE_MS = 2_000;
+// Safety bound for the timestamp-key hint: even with a stable clock, re-read an
+// empty journal at least this often so a key reuse can never skip recovery
+// indefinitely. The 5s pump keeps the lstat-only fast path for most ticks.
+const EMPTY_STAMP_MAX_AGE_MS = 60_000;
 let journalClock: () => number = Date.now;
+let journalMonotonicClock: () => number = () => performance.now();
 
 function directoryStamp(directory: string): { key: string; mtimeMs: number } | undefined {
   try {
@@ -106,8 +131,12 @@ function directoryStamp(directory: string): { key: string; mtimeMs: number } | u
   }
 }
 
-/** Test hook: forget every remembered empty-journal stamp. */
-export function _resetWorkerOutputJournalEmptyCacheForTest(clock: () => number = Date.now): void {
+/** Test hook: forget every remembered empty-journal stamp and reset clocks. */
+export function _resetWorkerOutputJournalEmptyCacheForTest(
+  clock: () => number = Date.now,
+  monotonicClock: () => number = () => performance.now(),
+): void {
   emptyDirectoryStamps.clear();
   journalClock = clock;
+  journalMonotonicClock = monotonicClock;
 }

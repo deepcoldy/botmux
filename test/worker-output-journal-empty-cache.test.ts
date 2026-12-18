@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkerOutputJournal, _resetWorkerOutputJournalEmptyCacheForTest } from '../src/services/worker-output-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 
 const app = 'cli_cold_scan';
@@ -107,5 +108,65 @@ describe('recoverColdImReplies empty-journal fast path', () => {
     const t = run({ knownEmpty: false, unsettled: false });
     await t.recover();
     expect(t.constructed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('empty-stamp cache clock safety (clock rollback)', () => {
+  let dir: string;
+  let wall: number;
+  let mono: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'cold-journal-clock-'));
+    // Wall clock starts a minute ahead of the real filesystem stamp so the
+    // settle condition accepts the cache entry without waiting 2s.
+    wall = Date.now() + 60_000;
+    mono = 1_000_000;
+    _resetWorkerOutputJournalEmptyCacheForTest(() => wall, () => mono);
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); _resetWorkerOutputJournalEmptyCacheForTest(); });
+
+  it('fails closed when the wall clock steps backward past the cached scan time', () => {
+    const journal = new WorkerOutputJournal(dir, app, sid);
+    journal.readPending();
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(true);
+    // Roll the wall clock back well before scannedAt; the directory key is
+    // still identical (no mutation), exactly the post-rollback collision state.
+    wall -= 120_000;
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(false);
+  });
+
+  it('recovers a published record after the rollback forces a full read', () => {
+    const journal = new WorkerOutputJournal(dir, app, sid);
+    journal.readPending();
+    wall -= 120_000;
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(false);
+    const snapshot = outputSnapshot(app, {
+      sessionId: sid, turnId: 'rollback-turn', lastUuid: 'rollback-uuid', content: 'final', kind: 'im',
+    } as never);
+    journal.save(snapshot);
+    // The caller's full readPending must surface the record and drop the cache.
+    const pending = journal.readPending();
+    expect(pending.map(item => item.id)).toContain(snapshot.id);
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(false);
+  });
+
+  it('keeps trusting a fresh stamp within the monotonic age cap', () => {
+    const journal = new WorkerOutputJournal(dir, app, sid);
+    journal.readPending();
+    mono += 30_000;
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(true);
+  });
+
+  it('revalidates after the monotonic age cap even if wall clock recovered', () => {
+    const journal = new WorkerOutputJournal(dir, app, sid);
+    journal.readPending();
+    const armedWall = wall;
+    // Roll back then let the wall clock advance past scannedAt again (the
+    // 5s-pump phase where a wall-only guard stops firing), while monotonic
+    // time runs past the bounded trust window.
+    wall = armedWall - 120_000;
+    wall = armedWall + 10_000;
+    mono += 120_000;
+    expect(WorkerOutputJournal.knownEmpty(dir, app, sid)).toBe(false);
   });
 });
