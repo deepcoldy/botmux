@@ -12467,7 +12467,10 @@ function currentGatewayTrustedTurnIdentity(): GatewayTrustedTurnIdentity {
         turnId: internalContext.turnId, workerGeneration: internalContext.workerGeneration } } : {}),
     } : {}),
     protectedMcpContainmentActiveCapabilityIds: [
-      ...(protectedExecutionActive ? localProtectedMcpContainmentActiveCapabilityIds : []),
+      ...(protectedExecutionActive && (!lastInitConfig?.protectedHttpEgressPolicy
+        || sessionProtectedHttpEgressHost?.isLive() === true
+          && sessionProtectedHttpEgressHost.policyDigest === lastInitConfig.protectedHttpEgressPolicy.policyDigest)
+        ? localProtectedMcpContainmentActiveCapabilityIds : []),
     ],
     ...(sessionOrigin ? { sessionOrigin } : {}),
     ...(currentBotmuxLinkRefMode ? { linkRefMode: currentBotmuxLinkRefMode } : {}),
@@ -53570,7 +53573,7 @@ async function spawnCliBody(
           mcpSocketMounted: !!sessionMcpGatewayHost?.socketPath,
           egressSocketMounted: !!sessionMcpGatewayHost?.socketPath
             && !!sessionProtectedHttpEgressHost?.socketPath,
-          guardLive: !!sessionProtectedHttpEgressHost,
+          guardLive: sessionProtectedHttpEgressHost?.isLive() === true,
           expectedPolicyDigest: cfg.protectedHttpEgressPolicy?.policyDigest,
           guardPolicyDigest: sessionProtectedHttpEgressHost?.policyDigest,
           pidNamespaceRetained: !coreOnlyPidNamespaceDegrade({

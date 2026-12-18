@@ -224,6 +224,15 @@ describe('session protected HTTP egress host', () => {
     expect(existsSync(authPath)).toBe(false);
   });
 
+  it('revokes its live proof as soon as close begins or another socket replaces it', async () => {
+    const {host}=await start();
+    expect(host.isLive()).toBe(true);
+    const closing=host.close();expect(host.isLive()).toBe(false);await closing;
+    const next=await start();expect(next.host.isLive()).toBe(true);
+    renameSync(next.host.socketPath,join(next.socketDir,'old.sock'));
+    expect(next.host.isLive()).toBe(false);
+  });
+
   it('preserves authentication already rotated by a successor', async () => {
     const { host } = await start();
     const authPath = protectedHttpEgressAuthTokenPath(host.socketPath);
