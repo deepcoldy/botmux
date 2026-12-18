@@ -10273,7 +10273,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
-        markTurnExecutionStart(msg.turnId, undefined);
+        markTurnExecutionStart(msg.turnId, undefined, { ownWriteBusy: true });
         stampMojoTurnMark(msg.turnId, undefined); // a passthrough IS a mojo turn
         writeCliPidMarker();
         publishSandboxRelayCapability();
@@ -32167,7 +32167,7 @@ async function writeAdoptMessage(
     // Same anchor rule as flushPending: the execution window opens at the
     // literal adopt write, inside the submission transaction, so a refused
     // write never leaves a start armed for work that never began.
-    markTurnExecutionStart(turnId, dispatchAttempt);
+    markTurnExecutionStart(turnId, dispatchAttempt, { ownWriteBusy: true });
     beginCliWriteCycle();
     if (bridgeJsonlPath) {
       try { bridgeIngest(); } catch { /* best effort */ }
@@ -34730,7 +34730,7 @@ function prepareTraexNativeAnswer(): boolean {
   publishSandboxRelayCapability();
   const turnId = codexBridgeMarkPendingTurn(input.content, input.turnId, input.dispatchAttempt, Date.now(), input.linkRefMode);
   if (turnId) codexBridgeQueue.beginSubmitVerification(turnId, undefined, input.dispatchAttempt);
-  markTurnExecutionStart(input.turnId, input.dispatchAttempt);
+  markTurnExecutionStart(input.turnId, input.dispatchAttempt, { ownWriteBusy: true });
   traexAutoModelTurnReplayForbidden = true;
   submission.prepared = true;
   return true;
@@ -43873,6 +43873,7 @@ async function flushPending(): Promise<void> {
         // here also keeps queueing time out of the span.
         if (!reuseCodexRpcPreparation) markTurnExecutionStart(item.turnId, item.dispatchAttempt, {
           evidenceAlreadyStarted: !!preAssignedEvidenceTurnId,
+          ownWriteBusy: true,
         });
         if (claudeBridgeActive && idleDetector) {
           const start = !isTypeAhead ? currentClaudePtyStartEvidence() : undefined;
@@ -62092,14 +62093,19 @@ let pendingTurnExecutionStart: { turnId: string; dispatchAttempt?: number; start
 function markTurnExecutionStart(
   turnId: string | undefined,
   dispatchAttempt?: number,
-  opts?: { evidenceAlreadyStarted?: boolean },
+  opts?: { evidenceAlreadyStarted?: boolean; ownWriteBusy?: boolean },
 ): void {
   workerSessionEventScope?.recordSubmission(turnId, dispatchAttempt);
   const startedAtMs = Date.now();
   turnExecutionClock.start(turnId, dispatchAttempt, startedAtMs);
   if (typeof turnInactivityWatchdogForConfig === 'function') {
     const inactivity = turnInactivityWatchdogForConfig();
-    inactivity?.start(turnId, dispatchAttempt, startedAtMs, 'submitting', isPromptReady);
+    // A literal write is exact-turn busy evidence even when revoke happened
+    // before this arm. Never grant it across identities: a type-ahead write
+    // armed under its predecessor must retain the conservative readiness path.
+    const ownWriteBusy = opts?.ownWriteBusy === true
+      && turnId === currentBotmuxTurnId && dispatchAttempt === currentBotmuxDispatchAttempt;
+    inactivity?.start(turnId, dispatchAttempt, startedAtMs, 'submitting', isPromptReady, ownWriteBusy);
     if (inactivity?.enabled) {
       lastObservedPtyForInactivity = lastPtyProgressAtMs;
       ensureTurnInactivityPollTimer();

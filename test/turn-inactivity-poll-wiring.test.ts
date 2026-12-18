@@ -6,6 +6,20 @@ import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 // 结构护栏(K1)：poll/terminal 闭包在 worker.ts，无法直接 import；经 AST 抽取真实函数
 // 注入作用域，守的是 readiness 归属与 watchdog episode 在异常路径上的生命周期。
+function executionScope(watchdog: TurnInactivityWatchdog, currentTurnId: string): Record<string, unknown> {
+  return {
+    currentBotmuxTurnId: currentTurnId, currentBotmuxDispatchAttempt: undefined,
+    turnInactivityWatchdogForConfig: () => watchdog,
+    isPromptReady: false, lastPtyProgressAtMs: 0, lastObservedPtyForInactivity: 0,
+    ensureTurnInactivityPollTimer: vi.fn(), inputDeliveryEvidence: { start: vi.fn() },
+    turnExecutionClock: { start: vi.fn() },
+    workerSessionEventScope: {
+      recordSubmission: vi.fn(), contextBinding: () => ({}), currentBinding: () => ({}),
+    },
+    send: vi.fn(),
+  };
+}
+
 describe('turn inactivity worker lifecycle wiring', () => {
   it('keeps a freshly armed episode alive on a stale ready latch, then settles after busy + ready', () => {
     const watchdog = new TurnInactivityWatchdog(60_000);
@@ -82,6 +96,43 @@ describe('turn inactivity worker lifecycle wiring', () => {
     scope.isPromptReady = true;
     poll();
     expect(watchdog.size()).toBe(0);
+  });
+
+  it('settles a PTY-only successor when revoke precedes the literal write', () => {
+    const watchdog = new TurnInactivityWatchdog(60_000);
+    const scope = executionScope(watchdog, 'om_successor');
+    scope.promptReadinessRevision = 0;
+    const observe = loadWorkerFunction<(ready: boolean) => void>('observeTurnInactivityPromptReady', scope);
+    scope.observeTurnInactivityPromptReady = observe;
+    scope.invalidatePromptReadinessEvidence = loadWorkerFunction('invalidatePromptReadinessEvidence', scope);
+    const revoke = loadWorkerFunction<() => void>('revokePromptReadiness', scope);
+    const markStart = loadWorkerFunction<(turnId: string, attempt?: number, opts?: { ownWriteBusy?: boolean }) => void>('markTurnExecutionStart', scope);
+
+    // Promotion's level sample arrives before the literal-write episode exists.
+    observe(true);
+    expect(watchdog.size()).toBe(0);
+    revoke();
+    markStart('om_successor', undefined, { ownWriteBusy: true });
+    expect(watchdog.snapshot('om_successor')).toMatchObject({ lastPromptReady: false, seenBusy: true });
+
+    // Only unattributed PTY activity follows; the literal write already proves busy.
+    watchdog.notePtyActivity('om_successor', undefined, 123);
+    observe(true);
+    expect(watchdog.size()).toBe(0);
+    expect(watchdog.poll(60_000)).toEqual([]);
+  });
+
+  it('does not grant own-write busy evidence across turn identities', () => {
+    const watchdog = new TurnInactivityWatchdog(60_000);
+    const scope = executionScope(watchdog, 'om_predecessor');
+    const markStart = loadWorkerFunction<(turnId: string, attempt?: number, opts?: { ownWriteBusy?: boolean }) => void>('markTurnExecutionStart', scope);
+    const observe = loadWorkerFunction<(ready: boolean) => void>('observeTurnInactivityPromptReady', scope);
+
+    // The arm names a successor, but the current capture is still the predecessor.
+    markStart('om_successor', undefined, { ownWriteBusy: true });
+    expect(watchdog.snapshot('om_successor')).toMatchObject({ seenBusy: false });
+    observe(true);
+    expect(watchdog.size()).toBe(1);
   });
 
   it.each(['advanceQueuedTypeAheadTurn', 'promoteOnlyLoopsQueuedTurn'] as const)('re-samples readiness under the promoted successor identity (%s)', promotion => {

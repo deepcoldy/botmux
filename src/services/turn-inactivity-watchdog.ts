@@ -35,10 +35,10 @@ interface Episode {
   lastActivityAtMs: number;
   lastStage: TurnInactivityStage;
   warned: boolean;
-  /** True once the episode observed post-arm evidence that the turn actually
-   *  left the idle prompt (real activity, or a ready→busy transition after arm).
-   *  Without this, a stale prompt-ready latch from BEFORE arming could settle
-   *  the episode on its first tick and silently disable the watchdog. */
+  /** True once the episode observed evidence that the turn actually left the
+   *  idle prompt: an exact-turn literal write, real activity, or a ready→busy
+   *  transition after arm. Without this, a stale prompt-ready latch from BEFORE
+   *  arming could settle the episode on its first tick and silently disable it. */
   seenBusy: boolean;
   /** Last readiness level observed by this episode. An episode armed while its
    *  predecessor is busy must not count that pre-existing busy level as its own. */
@@ -94,6 +94,7 @@ export class TurnInactivityWatchdog {
     nowMs: number = Date.now(),
     stage: TurnInactivityStage = 'submitting',
     promptReadyAtArm?: boolean,
+    ownWriteBusy = false,
   ): void {
     if (!turnId || !this.enabled) return;
     const key = episodeKey(turnId, dispatchAttempt);
@@ -104,7 +105,7 @@ export class TurnInactivityWatchdog {
       lastActivityAtMs: nowMs,
       lastStage: stage,
       warned: false,
-      seenBusy: false,
+      seenBusy: ownWriteBusy,
       lastPromptReady: promptReadyAtArm,
       ptyCanProveBusy: promptReadyAtArm !== false,
     });
