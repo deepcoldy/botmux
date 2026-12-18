@@ -401,6 +401,7 @@ import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
   recordOncallTraceClosedBestEffort, recordOncallTraceTurnBestEffort,
 } from '../services/oncall-trace.js';
+import { notifyOncallTraceSettled } from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
@@ -2010,14 +2011,22 @@ function queueOncallTraceClose(larkAppId: string | undefined, session?: Session)
   const now = new Date();
   setImmediate(() => {
     try {
+      const bot = getBot(larkAppId).config;
       void recordOncallTraceClosedBestEffort({
-        bot: getBot(larkAppId).config, session, reason: 'closed', now,
+        bot, session, reason: 'closed', now,
         onFollowupDue: async () => {
           const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
           await collectOncallTraceFollowup(larkAppId, session.sessionId);
         },
         stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
-      });
+      }).then(() => {
+        let freshBot: ReturnType<typeof getBot>['config'];
+        try { freshBot = getBot(larkAppId).config; } catch { return; }
+        const latest = sessionStore.getSessionFresh(session.sessionId);
+        if (!latest || latest.status === 'active' || latest.protectedResults
+          || latest.oncallTraceDir !== session.oncallTraceDir) return;
+        notifyOncallTraceSettled(freshBot, latest, 'closed');
+      }).catch(() => {});
     } catch {
       logger.warn('[oncall-trace] WARN resolve closed session context');
     }

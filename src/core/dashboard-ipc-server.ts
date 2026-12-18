@@ -251,6 +251,7 @@ import { createGroupWithBots, transferGroupOwner } from '../services/group-creat
 import * as oncallStore from '../services/oncall-store.js';
 import { readOncallTraces } from '../services/oncall-trace-view.js';
 import { traceReportRequest } from '../services/oncall-trace-report.js';
+import { notifyOncallTraceSettled } from '../services/oncall-trace-runtime.js';
 import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
 import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
 import { maxArtifactBytes } from '../services/oncall-trace-artifact.js';
@@ -3720,7 +3721,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, param
           && getBot(ds.larkAppId).config === bot;
       },
     }, body);
-    if (result) return jsonRes(res, result.ok ? 200 : 400, result);
+    if (result) {
+      if (result.ok && body.operation === 'report') {
+        try {
+          const freshBot = getBot(ds.larkAppId).config;
+          const freshSession = sessionStore.getSessionFresh(params.sessionId);
+          if (freshSession && !freshSession.protectedResults
+            && freshSession.oncallTraceDir === ds.session.oncallTraceDir) {
+            notifyOncallTraceSettled(freshBot, freshSession, 'updated');
+          }
+        } catch { /* Fail closed if bot was unregistered during the await. */ }
+      }
+      return jsonRes(res, result.ok ? 200 : 400, result);
+    }
   } catch { /* Invalid archive or revoked access. */ }
   return jsonRes(res, 403, { ok: false, error: 'trace_unavailable' });
 });
