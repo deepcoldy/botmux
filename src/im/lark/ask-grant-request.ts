@@ -34,6 +34,7 @@ import {
   finishGrantRequestPreparation,
   openPendingMultiIfCurrent,
   clearPending,
+  checkNonce,
   markPendingDelivered,
   openPending,
   throttleReason,
@@ -172,6 +173,8 @@ export function requestGrantForAskClicker(
           },
           localeForBot(larkAppId),
         );
+        // 异步准备可能已被较新申请替换；交付前拒绝陈旧 nonce，且不能误清新卡。
+        if (preparation && !checkNonce(larkAppId, chatId, clickerOpenId, nonce)) return;
         await deliver(ask, cardJson);
       } catch (err) {
         clear(larkAppId, chatId, clickerOpenId, nonce);

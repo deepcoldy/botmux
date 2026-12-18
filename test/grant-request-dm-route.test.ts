@@ -480,6 +480,115 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm off (default)', ()
     const nonce = findCardValue(JSON.parse(cards[0]![2] as string), 'grant_chat').nonce;
     expect(checkNonce(APP, GROUP, REQUESTER, nonce)).toBe(true);
   });
+
+  it.each(['self', 'ask'] as const)('三层 %s 中间层恢复原 nonce，较新 owner 失败不会吞掉全部申请', async mode => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let releaseOldestProfile!: (v: null) => void;
+    vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseOldestProfile = resolve; }));
+    const oldest = tryHandleGrantCommand(APP, grantCommandMessage(`om_three_layer_oldest_${mode}`), OWNER);
+    await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(1));
+
+    let releaseMiddle!: () => void;
+    let middle: Promise<unknown>;
+    let middleAskDelivered = 0;
+    let deliveredAskNonce = '';
+    if (mode === 'self') {
+      vi.mocked(getUserProfile).mockImplementationOnce(() => new Promise<null>(resolve => { releaseMiddle = () => resolve(null); }));
+      const message = groupMsg('om_three_layer_middle_self');
+      middle = maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message));
+      await vi.waitFor(() => expect(getUserProfile).toHaveBeenCalledTimes(2));
+    } else {
+      expect(requestGrantForAskClicker({
+        larkAppId: APP, chatId: GROUP, cardMessageId: 'om_three_layer_middle_ask', rootMessageId: null,
+      }, REQUESTER, {
+        resolveTargetName: () => new Promise<string>(resolve => { releaseMiddle = () => resolve('中间层'); }),
+        resolveGrantApprover: async () => OWNER,
+        deliverCard: async (_target, cardJson) => {
+          middleAskDelivered++;
+          deliveredAskNonce = findCardValue(JSON.parse(cardJson), 'grant_chat').nonce;
+        },
+      })).toBe('sent');
+      middle = Promise.resolve();
+    }
+
+    vi.mocked(replyMessage).mockRejectedValueOnce(new Error('newer owner send failed'));
+    const newer = tryHandleGrantCommand(APP, grantCommandMessage(`om_three_layer_newer_${mode}`), OWNER);
+    await newer;
+    releaseOldestProfile(null);
+    await new Promise(resolve => setImmediate(resolve));
+    releaseMiddle();
+    await Promise.all([oldest, newer, middle]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const cards = vi.mocked(replyMessage).mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards.some(call => call[1] === `om_three_layer_oldest_${mode}`)).toBe(false);
+    expect(cards).toHaveLength(mode === 'self' ? 2 : 1);
+    const recoveredNonce = mode === 'self'
+      ? findCardValue(JSON.parse(cards.at(-1)![2] as string), 'grant_chat').nonce
+      : deliveredAskNonce;
+    expect(recoveredNonce).toBeTruthy();
+    expect(checkNonce(APP, GROUP, REQUESTER, recoveredNonce)).toBe(true);
+    expect(middleAskDelivered).toBe(mode === 'ask' ? 1 : 0);
+  });
+
+  it.each([
+    { mode: 'self', order: 'newer-fails-first' },
+    { mode: 'self', order: 'older-succeeds-first' },
+    { mode: 'ask', order: 'newer-fails-first' },
+    { mode: 'ask', order: 'older-succeeds-first' },
+  ] as const)('在途 $mode 被替换后，新 owner 失败保留原 nonce（$order）', async ({ mode, order }) => {
+    registerRestrictedBot({ grantRequestToOwnerDm: undefined });
+    let finishOlder!: () => void;
+    let older: Promise<unknown>;
+    let olderNonce = '';
+    if (mode === 'self') {
+      vi.mocked(replyMessage).mockImplementationOnce(() => new Promise<string>(resolve => { finishOlder = () => resolve('om_older_self_sent'); }));
+      const message = groupMsg(`om_inflight_self_${order}`);
+      older = maybeSendGrantRequestCard(APP, message, GROUP, REQUESTER, requestEvent(message, 'app'));
+      await vi.waitFor(() => expect(replyMessage).toHaveBeenCalledTimes(1));
+      olderNonce = findCardValue(JSON.parse(vi.mocked(replyMessage).mock.calls[0]![2] as string), 'grant_chat').nonce;
+    } else {
+      let deliveryStarted = false;
+      expect(requestGrantForAskClicker({
+        larkAppId: APP, chatId: GROUP, cardMessageId: `om_inflight_ask_${order}`, rootMessageId: null,
+      }, REQUESTER, {
+        resolveTargetName: async () => undefined,
+        resolveGrantApprover: async () => OWNER,
+        deliverCard: (_target, cardJson) => {
+          deliveryStarted = true;
+          olderNonce = findCardValue(JSON.parse(cardJson), 'grant_chat').nonce;
+          return new Promise<void>(resolve => { finishOlder = resolve; });
+        },
+      })).toBe('sent');
+      older = Promise.resolve();
+      await vi.waitFor(() => expect(deliveryStarted).toBe(true));
+    }
+
+    let rejectNewer!: (error: Error) => void;
+    vi.mocked(replyMessage).mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { rejectNewer = reject; }));
+    const newer = tryHandleGrantCommand(APP, grantCommandMessage(`om_inflight_owner_${mode}_${order}`), OWNER);
+    await vi.waitFor(() => expect(replyMessage).toHaveBeenCalledTimes(mode === 'self' ? 2 : 1));
+    const newerNonce = findCardValue(JSON.parse(vi.mocked(replyMessage).mock.calls.at(-1)![2] as string), 'grant_chat').nonce;
+
+    if (order === 'newer-fails-first') {
+      rejectNewer(new Error('newer owner failed first'));
+      await newer;
+      finishOlder();
+      await older;
+    } else {
+      finishOlder();
+      await older;
+      await new Promise(resolve => setImmediate(resolve));
+      rejectNewer(new Error('newer owner failed after older delivery'));
+      await newer;
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(checkNonce(APP, GROUP, REQUESTER, olderNonce)).toBe(true);
+    expect(checkNonce(APP, GROUP, REQUESTER, newerNonce)).toBe(false);
+    _simulateRestartForTest();
+    expect(checkNonce(APP, GROUP, REQUESTER, olderNonce)).toBe(true);
+  });
 });
 
 describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {

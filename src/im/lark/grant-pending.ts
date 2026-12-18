@@ -60,6 +60,8 @@ type Entry = {
   shownToRequester?: boolean;
   /** 仅内存：该 pending 属于哪个发起代次，用于自身失败后的栅栏回滚；持久化/重启不保留。 */
   requestGeneration?: number;
+  /** 仅内存：被新卡替换的最近可恢复 pending 链；用于新卡失败时恢复原 nonce，不重复发卡。 */
+  superseded?: Entry;
 };
 type PersistedFile = { version: unknown; entries: Record<string, unknown> };
 
@@ -78,10 +80,14 @@ export interface GrantRequestPreparation {
   chatId: string;
   targetIds: string[];
   id: number;
+  /** /grant 可在等待后重新提交；self/ask 被替换后只能退休。 */
+  recoverable: boolean;
 }
 type GrantGenerationEntry = {
   latest: number;
   active: Set<number>;
+  /** active 中具备 standby 重提交能力的 /grant 准备；self/ask 不在此集合。 */
+  recoverable: Set<number>;
   waiters: Set<() => void>;
   /** 已送达/权威处置形成的永久退休线；只有没有任何活跃准备时才随条目一起回收。 */
   retiredThrough: number;
@@ -103,19 +109,25 @@ function notifyGrantRequestPreparationWaiters(larkAppId: string, chatId: string,
 /** 同步发布一批目标的最新准备代次；同一 id 跨目标共享，支持整卡 all-or-nothing。 */
 export function beginGrantRequestPreparation(
   larkAppId: string, chatId: string, targetIds: string[],
+  options: { recoverable?: boolean } = {},
 ): GrantRequestPreparation {
   const id = ++nextGrantGeneration;
   for (const target of targetIds) {
     const k = grantGenerationKey(larkAppId, chatId, target);
     const entry = grantGenerations.get(k) ?? {
-      latest: 0, active: new Set<number>(), waiters: new Set<() => void>(), retiredThrough: 0,
+      latest: 0,
+      active: new Set<number>(),
+      recoverable: new Set<number>(),
+      waiters: new Set<() => void>(),
+      retiredThrough: 0,
     };
     entry.latest = id;
     entry.active.add(id);
+    if (options.recoverable === true) entry.recoverable.add(id);
     grantGenerations.set(k, entry);
   }
   notifyGrantRequestPreparationWaiters(larkAppId, chatId, targetIds);
-  return { larkAppId, chatId, targetIds: [...targetIds], id };
+  return { larkAppId, chatId, targetIds: [...targetIds], id, recoverable: options.recoverable === true };
 }
 
 export function isGrantRequestPreparationCurrent(preparation: GrantRequestPreparation): boolean {
@@ -164,6 +176,7 @@ export function finishGrantRequestPreparation(preparation: GrantRequestPreparati
     const entry = grantGenerations.get(k);
     if (!entry) continue;
     entry.active.delete(preparation.id);
+    entry.recoverable.delete(preparation.id);
     notifyGrantRequestPreparationWaiters(preparation.larkAppId, preparation.chatId, [target]);
     if (entry.active.size === 0) grantGenerations.delete(k);
   }
@@ -182,15 +195,46 @@ function invalidateGrantRequestPreparations(larkAppId: string, chatId: string, t
   notifyGrantRequestPreparationWaiters(larkAppId, chatId, targetIds);
 }
 
+/** 找最近一个仍在准备/交付、或已经实际送达的被替换 pending；已退出且未送达的快照不可恢复。 */
+function findRestorableSupersededEntry(
+  entry: Entry | undefined, generation: GrantGenerationEntry | undefined,
+): Entry | undefined {
+  for (let candidate = entry; candidate; candidate = candidate.superseded) {
+    if (candidate.state !== 'pending') continue;
+    const id = candidate.requestGeneration;
+    if (candidate.delivered === true || (id !== undefined && generation?.active.has(id))) return candidate;
+  }
+  return undefined;
+}
+
 /** 发起方自身失败且仍是 latest 时，把栅栏交还给最新仍存活的旧准备；权威终态不会经过这里。 */
 function rollbackFailedGrantRequestPreparation(
-  larkAppId: string, chatId: string, target: string, failedGeneration: number | undefined,
+  larkAppId: string, chatId: string, target: string, failedEntry: Entry,
 ): void {
+  const failedGeneration = failedEntry.requestGeneration;
   if (failedGeneration === undefined) return;
   const k = grantGenerationKey(larkAppId, chatId, target);
   const entry = grantGenerations.get(k);
   if (!entry || entry.latest !== failedGeneration) return;
-  const surviving = [...entry.active].filter(id => id !== failedGeneration && id > entry.retiredThrough);
+
+  // 优先恢复被替换时仍在发送、或后来已确认送达的原卡，让迟到的 markDelivered 使用原 nonce。
+  const restored = findRestorableSupersededEntry(failedEntry.superseded, entry);
+  if (restored) {
+    tableFor(larkAppId).set(key(chatId, target), restored);
+    if (restored.requestGeneration !== undefined) {
+      entry.latest = restored.requestGeneration;
+      if (restored.delivered === true) {
+        entry.retiredThrough = Math.max(entry.retiredThrough, restored.requestGeneration);
+      }
+    }
+    persist(larkAppId, false);
+    notifyGrantRequestPreparationWaiters(larkAppId, chatId, [target]);
+    if (entry.active.size === 0) grantGenerations.delete(k);
+    return;
+  }
+
+  const surviving = [...entry.active].filter(id =>
+    id !== failedGeneration && id > entry.retiredThrough && entry.recoverable.has(id));
   // 没有合格后继时停在退休高水位，绝不能跨过此前的送达/审批去复活更老命令。
   entry.latest = surviving.length ? Math.max(...surviving) : entry.retiredThrough;
   notifyGrantRequestPreparationWaiters(larkAppId, chatId, [target]);
@@ -468,6 +512,9 @@ function writePendingMulti(
     const previousMessages = prev?.state === 'pending'
       ? [prev.messageData, ...(prev.heldMessages ?? [])].filter(Boolean)
       : [];
+    const superseded = findRestorableSupersededEntry(
+      prev, grantGenerations.get(grantGenerationKey(larkAppId, chatId, target)),
+    );
     logHeldDrop(larkAppId, k, previousMessages.slice(MAX_HELD_GRANT_MESSAGES), 'replaced by a new card, hold list full');
     const retained = previousMessages.slice(0, MAX_HELD_GRANT_MESSAGES);
     if (messageData !== undefined) retained.push(messageData);
@@ -485,6 +532,7 @@ function writePendingMulti(
       // owner /grant 没有可重放 trigger，沿用原结构：全部旧消息都在 held 中。
       map.set(k, {
         state: 'pending', nonce, ts, quota, durationMs, messageData, requestGeneration,
+        ...(superseded ? { superseded } : {}),
         ...(ordered.length ? { heldMessages: ordered.slice(0, MAX_HELD_GRANT_MESSAGES) } : {}),
       });
       continue;
@@ -492,6 +540,7 @@ function writePendingMulti(
     const [firstMessage, ...heldMessages] = ordered;
     map.set(k, {
       state: 'pending', nonce, ts, quota, durationMs, requestGeneration,
+      ...(superseded ? { superseded } : {}),
       messageData: firstMessage,
       ...(heldMessages.length ? { heldMessages: heldMessages.slice(0, MAX_HELD_GRANT_MESSAGES) } : {}),
     });
@@ -519,6 +568,16 @@ export function markPendingDelivered(
       }
       if (opts.shownToRequester) e.shownToRequester = true;
       changed = true;
+    } else if (e?.state === 'pending') {
+      // 旧卡可能在新卡发送期间实际送达；只标记其内存快照，不提前替换当前 pending。
+      for (let snapshot = e.superseded; snapshot; snapshot = snapshot.superseded) {
+        if (snapshot.nonce !== nonce) continue;
+        if (!snapshot.delivered) {
+          snapshot.delivered = true;
+          if (opts.shownToRequester) snapshot.shownToRequester = true;
+        }
+        break;
+      }
     }
   }
   if (changed) {
@@ -697,7 +756,7 @@ export function clearPending(
   // 已送达卡、nonce 不匹配及 approve/deny 终态都在上方/此处被排除，不允许借失败清理复活旧命令。
   if (expectedNonce === undefined) invalidateGrantRequestPreparations(larkAppId, chatId, [target]);
   else {
-    rollbackFailedGrantRequestPreparation(larkAppId, chatId, target, prev.requestGeneration);
+    rollbackFailedGrantRequestPreparation(larkAppId, chatId, target, prev);
   }
   logHeldDrop(larkAppId, k, prev.heldMessages, 'withdrawn');
   return true;

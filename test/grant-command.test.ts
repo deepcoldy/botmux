@@ -423,6 +423,57 @@ describe('tryHandleGrantCommand (@bot /grant @user)', () => {
     expect(cards[0]![1]).toBe('om_resolution_newer');
   });
 
+  it('较新 /grant 发卡失败会按 nonce 回滚并唤醒旧 standby 补发', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_standby_before_send_failure' }, 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(1));
+    replyMock.mockRejectedValueOnce(new Error('newer grant send failed'));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_newer_grant_send_failure' }, 'ou_owner');
+    await newer;
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+
+    releaseOlder();
+    await older;
+
+    const cards = replyMock.mock.calls.filter(call => call[3] === 'interactive');
+    expect(cards).toHaveLength(2);
+    expect(cards[1]![1]).toBe('om_standby_before_send_failure');
+    const nonce = findCardCallbackValue(JSON.parse(cards[1]![2]), 'grant_chat').nonce;
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', nonce)).toBe(true);
+  });
+
+  it.each(['newer-fails-first', 'older-succeeds-first'] as const)('双 deferred 发送中旧 owner 被替换后，新 owner 失败恢复旧 nonce（%s）', async order => {
+    let resolveOlderSend!: () => void;
+    replyMock.mockImplementationOnce(() => new Promise<string>(resolve => { resolveOlderSend = () => resolve('om_old_send'); }));
+    const older = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_older_sending' }, 'ou_owner');
+    await vi.waitFor(() => expect(replyMock).toHaveBeenCalledTimes(1));
+    const olderNonce = findCardCallbackValue(JSON.parse(replyMock.mock.calls[0]![2]), 'grant_chat').nonce;
+    let rejectNewer!: (error: Error) => void;
+    replyMock.mockImplementationOnce(() => new Promise<string>((_resolve, reject) => { rejectNewer = reject; }));
+    const newer = tryHandleGrantCommand('b1', { ...grantMessage(), message_id: 'om_newer_sending_fails' }, 'ou_owner');
+    await vi.waitFor(() => expect(replyMock).toHaveBeenCalledTimes(2));
+    const newerNonce = findCardCallbackValue(JSON.parse(replyMock.mock.calls[1]![2]), 'grant_chat').nonce;
+
+    if (order === 'newer-fails-first') {
+      rejectNewer(new Error('newer send failed'));
+      await newer;
+      resolveOlderSend();
+      await older;
+    } else {
+      resolveOlderSend();
+      await older;
+      rejectNewer(new Error('newer send failed after older delivery'));
+      await newer;
+    }
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(2);
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', olderNonce)).toBe(true);
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', newerNonce)).toBe(false);
+    pending._simulateRestartForTest();
+    expect(pending.checkNonce('b1', 'oc_1', 'ou_z', olderNonce)).toBe(true);
+  });
+
   it('身份查询途中重启没有 durable 假执行记录，同消息重投可重新发卡', async () => {
     let releaseFirst!: () => void;
     getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseFirst = () => resolve(null); }));
@@ -560,6 +611,25 @@ describe('tryHandleGrantCommand multi-target (@bot /grant @a @b)', () => {
 
     expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
     expect(pending.throttleReason('bm', 'oc_1', 'ou_a')).toBe('denied');
+    expect(pending.throttleReason('bm', 'oc_1', 'ou_b')).toBeNull();
+  });
+
+  it('较新单目标自助卡送达使批次退休时，明确回执仍未覆盖的其它目标', async () => {
+    let releaseOlder!: () => void;
+    getUserProfileMock.mockImplementationOnce(() => new Promise(resolve => { releaseOlder = () => resolve(null); }));
+    const older = tryHandleGrantCommand('bm', multiGrantMsg(), 'ou_owner');
+    await vi.waitFor(() => expect(getUserProfileMock).toHaveBeenCalledTimes(2));
+    const message = { message_id: 'om_overlap_self_delivered', chat_id: 'oc_1', chat_type: 'group' };
+    const event = { message, sender: { sender_id: { open_id: 'ou_a' }, sender_type: 'app' } };
+    await maybeSendGrantRequestCard('bm', message, 'oc_1', 'ou_a', event);
+
+    releaseOlder();
+    await older;
+
+    expect(replyMock.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(1);
+    const warning = replyMock.mock.calls.find(call => call[1] === 'om_m' && call[3] !== 'interactive');
+    expect(warning).toBeTruthy();
+    expect(String(warning?.[2])).toContain('李四');
     expect(pending.throttleReason('bm', 'oc_1', 'ou_b')).toBeNull();
   });
 });

@@ -21,7 +21,7 @@ import {
   requestGrantForAskClicker,
   type AskGrantRequestDeps,
 } from '../src/im/lark/ask-grant-request.js';
-import { _resetForTest as _resetPending, _simulateRestartForTest, checkNonce, isThrottled, markDenied } from '../src/im/lark/grant-pending.js';
+import { _resetForTest as _resetPending, _simulateRestartForTest, openPending, checkNonce, isThrottled, markDenied } from '../src/im/lark/grant-pending.js';
 import { DEFAULT_GRANT_QUOTA, DEFAULT_GRANT_DURATION_MS } from '../src/services/grant-policy.js';
 
 const ASK = {
@@ -262,6 +262,22 @@ describe('ask 卡片点击：unauthorized → 授权卡', () => {
       expect.objectContaining({ larkAppId: 'cli_ask', chatId: 'oc_chat', rootMessageId: 'om_frozen_topic', cardMessageId: 'om_topic_card' }),
       'ou_pm',
     );
+  });
+
+  it('后台交付前 nonce 已被较新申请替换时，不发送旧卡也不清掉新 pending', async () => {
+    let releaseName!: (name: string) => void;
+    const deliverCard = vi.fn(async () => {});
+    expect(requestGrantForAskClicker(ASK, 'ou_pm', okDeps({
+      resolveTargetName: () => new Promise<string>(resolve => { releaseName = resolve; }),
+      deliverCard,
+    }))).toBe('sent');
+    const newerNonce = openPending('cli_ask', 'oc_chat', 'ou_pm');
+
+    releaseName('产品负责人');
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(deliverCard).not.toHaveBeenCalled();
+    expect(checkNonce('cli_ask', 'oc_chat', 'ou_pm', newerNonce)).toBe(true);
   });
 
   it('重复点击（已在申请中）→ toast 说等 owner 处理，不重复发卡', async () => {

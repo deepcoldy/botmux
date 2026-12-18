@@ -7,7 +7,7 @@
 import { getOwnerOpenId, getBotOpenId, getBot } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { isBotAdmin } from './grant-owner.js';
-import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot } from './event-dispatcher.js';
+import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot, evaluateTalk } from './event-dispatcher.js';
 import { stripLeadingMentions } from './message-parser.js';
 import { buildGrantCard } from './card-builder.js';
 import {
@@ -17,6 +17,8 @@ import {
   isGrantRequestPreparationCurrent,
   waitForGrantRequestPreparationChange,
   markPendingDelivered,
+  clearPending,
+  throttleReason,
   openPendingMultiIfCurrent,
   type GrantRequestPreparation,
 } from './grant-pending.js';
@@ -62,7 +64,7 @@ const grantCommandsInFlight = new Set<string>();
 function beginGrantExecution(larkAppId: string, chatId: string, messageId: string, targetIds: string[]): GrantExecution | undefined {
   const messageKey = `${larkAppId}:${messageId}`;
   if (grantCommandsInFlight.has(messageKey)) return undefined;
-  const preparation = beginGrantRequestPreparation(larkAppId, chatId, targetIds);
+  const preparation = beginGrantRequestPreparation(larkAppId, chatId, targetIds, { recoverable: true });
   grantCommandsInFlight.add(messageKey);
   return { larkAppId, messageId, preparation };
 }
@@ -345,7 +347,17 @@ export async function tryHandleGrantCommand(
     // 新卡失败会把代次交还并唤醒，成功送达/处置则这里退休并写 durable 墓碑。
     while (!isGrantRequestPreparationCurrent(execution.preparation)) {
       if (!hasNewerActiveGrantRequestPreparation(execution.preparation)) {
-        claimGrantCommand(larkAppId, messageId);
+        if (!claimGrantCommand(larkAppId, messageId)) return true;
+        // 多目标批次被较新的单目标卡覆盖时仍不自动拆卡，但必须点名仍未授权、也没有新卡的目标。
+        const uncoveredNames = cardTargets
+          .filter(target => !evaluateTalk(larkAppId, chatId, target.openId).allowed
+            && throttleReason(larkAppId, chatId, target.openId) === null)
+          .map(target => target.name ?? target.openId);
+        if (uncoveredNames.length > 0) {
+          await replyMessage(larkAppId, messageId, t('cmd.grant.superseded_unfinished', {
+            names: uncoveredNames.join('、'),
+          }, loc)).catch(err => logger.debug(`grant superseded warning failed: ${err}`));
+        }
         return true;
       }
       await waitForGrantRequestPreparationChange(execution.preparation);
@@ -375,7 +387,11 @@ export async function tryHandleGrantCommand(
     await replyMessage(larkAppId, messageId, card, 'interactive')
       // 卡已送达才落盘：daemon 重启后 owner 照样能点这张卡；若发送期间被更新卡淘汰，nonce 不匹配不会复活旧 pending。
       .then(() => markPendingDelivered(larkAppId, chatId, targetIds, nonce))
-      .catch(err => logger.debug(`grant card reply failed: ${err}`));
+      .catch(err => {
+        // owner 发卡失败也必须走 nonce 回滚，唤醒被它压制的旧 standby；不能只记录日志。
+        for (const target of targetIds) clearPending(larkAppId, chatId, target, nonce);
+        logger.debug(`grant card reply failed: ${err}`);
+      });
     logger.info(`[grant:${larkAppId}] owner /grant card for ${targets.length} target(s) in ${chatId}`);
     return true;
   } finally {

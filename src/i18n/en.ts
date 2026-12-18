@@ -581,6 +581,7 @@ export const messages: Record<string, string> = {
   'cmd.grant.chat_done': '✅ Everyone in this chat can now talk to me (just @-mention me). Sensitive ops still limited to allowedUsers.',
   'cmd.grant.chat_already': 'ℹ️ This chat is already open to talk; nothing to do.',
   'cmd.grant.chat_failed': '⚠️ Grant failed: {reason}',
+  'cmd.grant.superseded_unfinished': '⚠️ This batch was superseded by a newer access request. Still unauthorized with no pending card: {names}. Check and issue /grant again.',
   'cmd.revoke.owner_only': 'Only a bot admin can use /revoke.',
   'cmd.revoke.usage': 'Usage: @bot /revoke @someone (revoke their talk access in this chat — you can @ several people/bots at once) | @bot /revoke (revoke the whole-chat talk grant).',
   'cmd.revoke.chat_done': '✅ Revoked the whole-chat talk grant for this chat.',
