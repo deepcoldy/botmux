@@ -5,6 +5,7 @@
  * attachments (`-a`), emitting structured BotMux OSC control markers.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -141,6 +142,11 @@ class LinboRunnerClient {
       let timedOut = false;
       let stdoutBuf = '';
       let stderr = '';
+      // A multibyte character can be split across two pipe chunks; per-chunk
+      // toString('utf8') would replace the halves with U+FFFD and corrupt
+      // non-ASCII replies. Stream the decode like mira-runner/dsh-runner.
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
 
       const accumulator = new LinboStreamAccumulator({
         onChatId: chatId => {
@@ -167,7 +173,7 @@ class LinboRunnerClient {
       timer.unref();
 
       child.stdout.on('data', chunk => {
-        stdoutBuf += chunk.toString('utf8');
+        stdoutBuf += stdoutDecoder.write(chunk as Buffer);
         let nl: number;
         while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
           const line = stdoutBuf.slice(0, nl);
@@ -177,7 +183,7 @@ class LinboRunnerClient {
       });
 
       child.stderr.on('data', chunk => {
-        stderr += chunk.toString('utf8');
+        stderr += stderrDecoder.write(chunk as Buffer);
       });
 
       child.on('error', err => {
@@ -190,6 +196,8 @@ class LinboRunnerClient {
         closed = true;
         clearTimeout(timer);
         if (this.activeChild === child) this.activeChild = null;
+        stdoutBuf += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         if (stdoutBuf.trim()) {
           accumulator.pushLine(stdoutBuf);
           stdoutBuf = '';

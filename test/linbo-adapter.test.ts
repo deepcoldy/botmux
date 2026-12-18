@@ -479,4 +479,66 @@ process.stdout.write(JSON.stringify({ type: 'turn_done', turnId: 'turn_' + turn,
     expect(finals[0]).toMatchObject({ turnId: 'bt-1', dispatchAttempt: 1, content: 'Reply #1: first prompt' });
     expect(finals[1]).toMatchObject({ turnId: 'bt-2', dispatchAttempt: 1, content: 'Reply #2: second prompt with image' });
   });
+
+  it('decodes a multibyte character split across stdout chunks without replacement chars', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-linbo-utf8-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-linbo-utf8.mjs');
+
+    // Write the `中` (E4 B8 AD) of the final JSON line with its first byte in
+    // one chunk and the remaining bytes in a later chunk, forcing the runner's
+    // stdout decoder to span a UTF-8 sequence boundary.
+    writeFileSync(fakeBin, `#!/usr/bin/env node
+const line = JSON.stringify({ type: 'turn_done', turnId: 'turn_enc', state: 'completed', text: '中文回复' });
+const buf = Buffer.from(line, 'utf8');
+const zhong = Buffer.from('中', 'utf8');
+const idx = buf.indexOf(zhong);
+const cut = idx + 1;
+process.stdout.write(buf.subarray(0, cut));
+setTimeout(() => process.stdout.write(Buffer.concat([buf.subarray(cut), Buffer.from('\\n')])), 40);
+`, 'utf8');
+    chmodSync(fakeBin, 0o755);
+
+    const child = spawnTsScript(RUNNER_SCRIPT, [
+      '--session-id', 'linbo-utf8-1',
+      '--linbo-bin', fakeBin,
+      '--cwd', dir,
+    ], {
+      env: { ...process.env, NODE_ENV: 'test' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }) as ChildProcessWithoutNullStreams;
+    children.push(child);
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+
+    const deadline = Date.now() + 15_000;
+    while (!stdout.includes('Linbo CLI runner ready.') && child.exitCode === null) {
+      if (Date.now() > deadline) throw new Error(`runner not ready\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    const b64 = Buffer.from(JSON.stringify({ type: 'message', content: '请回复中文', replyTurnId: 'bt-enc' }), 'utf8').toString('base64');
+    child.stdin.write(`::botmux-linbo:${b64}\n`);
+
+    const markers = () => decodeOscMarkers(stdout);
+    const waitFinal = async () => {
+      const dl = Date.now() + 15_000;
+      while (Date.now() < dl) {
+        const found = markers().find(m => m.kind === 'final' && (m.payload as any)?.turnId === 'bt-enc');
+        if (found) return found;
+        if (child.exitCode !== null) throw new Error(`runner exited ${child.exitCode}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+        await new Promise(r => setTimeout(r, 25));
+      }
+      throw new Error(`timed out waiting for utf8 final\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    };
+
+    const final = await waitFinal();
+    const content = String((final.payload as any).content);
+    expect(content).toBe('中文回复');
+    expect(content).not.toContain('\uFFFD');
+    expect((final.payload as any).errorCode).toBeUndefined();
+  });
 });
