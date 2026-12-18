@@ -1,0 +1,335 @@
+// Unified API client aligned 100% with CONTRACT.md Section 3.
+// Read-only GET /api/* needs no token; mutating POST /api/* injects X-Console-Token from sessionStorage.
+
+const TOKEN_STORAGE_KEY = 'botmux_cognition_token';
+
+const authListeners = new Set();
+let authRequiredForWrites = true;
+let unlockPromptHandler = null;
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = 'UNKNOWN_ERROR', details = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function getToken() {
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function isUnlocked() {
+  return Boolean(getToken());
+}
+
+export function setToken(token) {
+  const clean = String(token || '').trim();
+  try {
+    if (clean) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  notifyAuthListeners();
+}
+
+export function clearToken() {
+  setToken('');
+}
+
+export function setAuthRequiredForWrites(flag) {
+  authRequiredForWrites = flag !== false;
+  notifyAuthListeners();
+}
+
+export function getAuthRequiredForWrites() {
+  return authRequiredForWrites;
+}
+
+export function onAuthChange(fn) {
+  authListeners.add(fn);
+  return () => authListeners.delete(fn);
+}
+
+function notifyAuthListeners() {
+  const state = {
+    unlocked: isUnlocked(),
+    authRequiredForWrites,
+  };
+  for (const fn of authListeners) {
+    try {
+      fn(state);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function setUnlockPromptHandler(fn) {
+  unlockPromptHandler = fn;
+}
+
+function buildQuery(params) {
+  if (!params || typeof params !== 'object') return '';
+  const search = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue;
+    search.set(k, String(v));
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : '';
+}
+
+async function parseJsonSafe(res) {
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error: text.slice(0, 300), code: 'INVALID_JSON' };
+  }
+}
+
+async function request(method, path, { body = undefined, tokenOverride = null, skipPrompt = false } = {}) {
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+
+  if (isMutation && !tokenOverride && !skipPrompt && authRequiredForWrites && !isUnlocked() && unlockPromptHandler) {
+    const unlocked = await unlockPromptHandler({ reason: '写操作需要验证 Console Token' });
+    if (!unlocked) {
+      throw new ApiError('已取消解锁', { status: 401, code: 'AUTH_CANCELLED' });
+    }
+  }
+
+  const headers = {
+    Accept: 'application/json',
+  };
+
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const activeToken = tokenOverride !== null ? tokenOverride : getToken();
+  if (isMutation && activeToken) {
+    headers['X-Console-Token'] = activeToken;
+  }
+
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+  } catch (err) {
+    throw new ApiError(`无法连接本地 Console 服务：${err instanceof Error ? err.message : String(err)}`, {
+      status: 0,
+      code: 'NETWORK_ERROR',
+    });
+  }
+
+  const payload = await parseJsonSafe(res);
+
+  if (res.status === 401 && isMutation && !skipPrompt && tokenOverride === null && unlockPromptHandler) {
+    clearToken();
+    const unlocked = await unlockPromptHandler({
+      reason: (payload && payload.error) || 'Console Token 无效或已失效，请重新输入',
+    });
+    if (!unlocked) {
+      throw new ApiError('未完成权限解锁', { status: 401, code: 'AUTH_CANCELLED' });
+    }
+    return request(method, path, { body, skipPrompt: true });
+  }
+
+  if (!res.ok || (payload && payload.ok === false)) {
+    const msg = (payload && payload.error) || `请求失败（HTTP ${res.status}）`;
+    const code = (payload && payload.code) || `HTTP_${res.status}`;
+    throw new ApiError(msg, { status: res.status, code, details: payload });
+  }
+
+  if (payload && typeof payload === 'object' && 'data' in payload) {
+    return payload.data;
+  }
+  return payload;
+}
+
+/* ---------- CONTRACT.md Section 3 Endpoints (1–28) ---------- */
+
+export const api = {
+  // 1. Overview
+  getOverview() {
+    return request('GET', '/api/overview');
+  },
+
+  // 2. Wikis list
+  getWikis() {
+    return request('GET', '/api/wikis');
+  },
+
+  // 3. Wiki tree
+  getWikiTree(wikiId) {
+    return request('GET', `/api/wikis/${encodeURIComponent(wikiId)}/tree`);
+  },
+
+  // 4. Wiki page
+  getWikiPage(wikiId, pagePath) {
+    return request('GET', `/api/wikis/${encodeURIComponent(wikiId)}/page${buildQuery({ path: pagePath })}`);
+  },
+
+  // 5. Wiki git history
+  getWikiHistory(wikiId, limit = 20) {
+    return request('GET', `/api/wikis/${encodeURIComponent(wikiId)}/history${buildQuery({ limit })}`);
+  },
+
+  // 6. Wiki git diff
+  getWikiDiff(wikiId, sha) {
+    return request('GET', `/api/wikis/${encodeURIComponent(wikiId)}/diff${buildQuery({ sha })}`);
+  },
+
+  // 7. Wiki rollback
+  rollbackWiki(wikiId, sha) {
+    return request('POST', `/api/wikis/${encodeURIComponent(wikiId)}/rollback`, {
+      body: { sha },
+    });
+  },
+
+  // 8. Wiki lint
+  lintWiki(wikiId) {
+    return request('POST', `/api/wikis/${encodeURIComponent(wikiId)}/lint`, {
+      body: {},
+    });
+  },
+
+  // 9. Wiki inbox note
+  addWikiInbox(wikiId, note) {
+    return request('POST', `/api/wikis/${encodeURIComponent(wikiId)}/inbox`, {
+      body: note,
+    });
+  },
+
+  // 10. Compile
+  runCompile(opts = {}) {
+    return request('POST', '/api/compile', {
+      body: opts,
+    });
+  },
+
+  // 11. Traces list
+  getTraces(params = {}) {
+    return request('GET', `/api/traces${buildQuery(params)}`);
+  },
+
+  // 12. Trace detail
+  getTrace(traceId) {
+    return request('GET', `/api/traces/${encodeURIComponent(traceId)}`);
+  },
+
+  // 13. Trace analytics
+  getTracesAnalytics() {
+    return request('GET', '/api/traces/analytics');
+  },
+
+  // 14. Export trace bundle
+  exportTraces(opts = {}) {
+    return request('POST', '/api/traces/export', {
+      body: { redact: true, ...opts },
+    });
+  },
+
+  // 15. Import trace bundle
+  importTraces(bundle) {
+    return request('POST', '/api/traces/import', {
+      body: bundle,
+    });
+  },
+
+  // 16. Distill eval case from trace
+  distillEvalFromTrace(traceId) {
+    return request('POST', `/api/traces/${encodeURIComponent(traceId)}/distill-eval`, {
+      body: {},
+    });
+  },
+
+  // 17. OpenLoops list
+  getLoops(status = '') {
+    return request('GET', `/api/loops${buildQuery({ status })}`);
+  },
+
+  // 18. OpenLoop micro-feedback
+  submitLoopFeedback(loopId, payload) {
+    return request('POST', `/api/loops/${encodeURIComponent(loopId)}/feedback`, {
+      body: payload,
+    });
+  },
+
+  // 19. Digest card preview
+  getDigestPreview() {
+    return request('GET', '/api/digest/preview');
+  },
+
+  // 20. Evolution proposals
+  getProposals(params = {}) {
+    return request('GET', `/api/proposals${buildQuery(params)}`);
+  },
+
+  // 21. Proposal decision
+  decideProposal(proposalId, payload) {
+    return request('POST', `/api/proposals/${encodeURIComponent(proposalId)}/decision`, {
+      body: payload,
+    });
+  },
+
+  // 22. Business repos coverage
+  getBusinessRepos() {
+    return request('GET', '/api/business-repos');
+  },
+
+  // 23. Trust level setting
+  setTrustLevel(trustLevel) {
+    return request('POST', '/api/settings/trust-level', {
+      body: { trustLevel },
+    });
+  },
+
+  // 24. Eval cases
+  getEvalCases() {
+    return request('GET', '/api/eval/cases');
+  },
+
+  // 25. Eval runs list
+  getEvalRuns() {
+    return request('GET', '/api/eval/runs');
+  },
+
+  // 26. Eval run detail
+  getEvalRun(runId) {
+    return request('GET', `/api/eval/runs/${encodeURIComponent(runId)}`);
+  },
+
+  // 27. Run A/B eval
+  runEval(payload = {}) {
+    return request('POST', '/api/eval/run', {
+      body: payload,
+    });
+  },
+
+  // 28. Verify console token
+  verifyToken(token) {
+    return request('POST', '/api/auth/verify', {
+      body: {},
+      tokenOverride: String(token || '').trim(),
+      skipPrompt: true,
+    });
+  },
+};
