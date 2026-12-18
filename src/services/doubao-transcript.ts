@@ -54,6 +54,12 @@ class DoubaoToolState {
   private readonly seen = new Map<string, number>();
   readonly questions = new Map<string, number>();
   liveCount = 0;
+  /** All distinct tool calls accepted for this turn, including calls replayed
+   *  from the checkpoint window during a restart recovery. The 2.41.1 export
+   *  writes one status paragraph per call across BOTH the restored prefix and
+   *  the calls observed after reattach, so the strip bound needs this total
+   *  rather than {@link liveCount} (which excludes restored calls). */
+  totalCount = 0;
   /** Tool-call descriptions in call order, one per distinct call id carrying a
    *  valid `description`. Duplicate ids are collapsed; equal descriptions from
    *  distinct calls are kept (the export writes one paragraph per call). */
@@ -71,8 +77,11 @@ class DoubaoToolState {
       const prior = this.seen.get(entry.id);
       if (prior !== undefined && (restoredDeadline === undefined || prior === occurrence)) continue;
       this.seen.set(entry.id, occurrence);
-      // Historical calls suppress replays but never contribute to export status.
+      // Historical calls suppress replays and are excluded from the live count
+      // used by progress/question logic, but they still occupy an export
+      // paragraph and therefore count toward the strip total.
       if (restoredDeadline === undefined) this.liveCount++;
+      this.totalCount++;
       const description = normaliseDoubaoToolDescription(entry.toolDescription);
       if (description) this.descriptions.push(description);
       if (entry.name === 'interaction.ask') {
@@ -133,6 +142,14 @@ export class DoubaoTurnTools {
 
   count(turn: CodexPendingTurn): number {
     return this.states.get(turn)?.liveCount ?? 0;
+  }
+
+  /** Total distinct tool calls for this turn, including checkpoint-restored
+   *  calls. This is the number of leading status paragraphs a 2.41.1 export
+   *  writes for the whole turn, so export stripping bounds by it rather than by
+   *  the live-only {@link count}. */
+  totalCount(turn: CodexPendingTurn): number {
+    return this.states.get(turn)?.totalCount ?? 0;
   }
 
   /** Ordered tool-call `description`s observed for this turn, in call order

@@ -445,4 +445,44 @@ describe('doubao 2.41.1 Tab indentation normalization', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('captures the native session id for a fresh zero-envelope inline-Tab submit', async () => {
+    // A fresh (non-resume) launch has a capture receipt but no envelope marker,
+    // so correlation falls back to the last-line fingerprint. The inline Tab is
+    // expanded to spaces in delivery and stored that way in assignment.md; the
+    // whitespace-normalised match must still resolve the SID (the raw Tab
+    // fingerprint used to miss and leave the first transcript unbound).
+    const home = mkdtempSync(join(tmpdir(), 'doubao-tab-fresh-'));
+    const oldHome = process.env.HOME;
+    const oldXdg = process.env.XDG_DATA_HOME;
+    process.env.HOME = home;
+    process.env.XDG_DATA_HOME = join(home, '.local', 'share');
+    const systemDir = join(home, '.local', 'share', 'doubao_cli', 'agent_mode', '100',
+      'workspace', '.sessions', SID, 'agents', 'main', 'system');
+    mkdirSync(systemDir, { recursive: true });
+    const assignment = join(systemDir, 'assignment.md');
+    writeFileSync(assignment, '# Assignment\n- Role: main\n\n');
+    const inlineTab = 'plain\tfresh';
+    const expanded = expandDoubaoTabsToSpaces(inlineTab);
+    try {
+      const harness = rawHarness(fullDraftComposer(expanded), HINT_ENTER, (data) => {
+        if (data === '\r') {
+          writeFileSync(assignment, `## [2026-12-18T00:00:00Z] 需求\n${expanded}\n\n`, { flag: 'a' });
+        }
+      });
+      const adapter = createDoubaoAdapter('/bin/doubao', { submitClock: virtualClock() });
+      adapter.buildArgs({});
+
+      const result = await adapter.writeInput(harness.pty, inlineTab);
+
+      expect(harness.log).toEqual([expanded, '\r']);
+      expect(result).toEqual({ submitted: true, cliSessionId: SID, ownershipProven: true });
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = oldXdg;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

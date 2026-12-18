@@ -178,6 +178,50 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus(`${d1}\n\n${d1}`, 0, [d1, d1])).toBe(`${d1}\n\n${d1}`);
   });
 
+  it('strips restored-plus-live description paragraphs after a restart that keeps making calls', () => {
+    // Regression: restoreQuestions keeps restored descriptions but leaves
+    // liveCount at 0; a later distinct call raises the live count to 1. The
+    // whole-turn export still leads with BOTH paragraphs, so the worker must
+    // bound the strip by the unified total count (restored + live), not the
+    // live-only count. Covers distinct and equal description text.
+    const dRestored = '恢复前的只读检查';
+    const dLive = '恢复后的只读检查';
+    const answer = '最终回答';
+
+    for (const liveDescription of [dLive, dRestored]) {
+      const root = mkdtempSync(join(tmpdir(), 'doubao-restore-mix-'));
+      const trajectory = join(root, 'trajectory.jsonl');
+      const request = { role: 'user', content: '跑一个检查' };
+      const restoredCall = {
+        role: 'assistant', content: '',
+        tool_calls: [{ id: 'c-old', type: 'function', function: { name: 'Bash', arguments: JSON.stringify({ command: 'echo old', description: dRestored }) } }],
+      };
+      const content = [JSON.stringify(request), JSON.stringify(restoredCall), ''].join('\n');
+      writeFileSync(trajectory, content);
+      const old = new Date('2026-12-01T12:00:00Z');
+      utimesSync(trajectory, old, old);
+
+      const turn = { turnId: 't-restore-mix', started: true, nativeInputText: '跑一个检查' } as unknown as CodexPendingTurn;
+      const tools = new DoubaoTurnTools();
+      tools.restoreQuestions(turn, trajectory, 0, Buffer.byteLength(content));
+      expect(tools.count(turn)).toBe(0);
+      expect(tools.totalCount(turn)).toBe(1);
+
+      // A new, distinct call observed after reattach.
+      tools.observe(turn, [
+        { kind: 'tool_call', id: 'c-new', name: 'Bash', args: '{}', toolDescription: liveDescription },
+      ]);
+      expect(tools.count(turn)).toBe(1);
+      expect(tools.totalCount(turn)).toBe(2);
+      expect(tools.descriptions(turn)).toEqual([dRestored, liveDescription]);
+
+      const exportResponse = `${dRestored}\n\n${liveDescription}\n\n${answer}`;
+      // Worker settle wiring passes totalCount; the live-only count would leak.
+      expect(stripDoubaoExportToolStatus(exportResponse, tools.totalCount(turn), tools.descriptions(turn))).toBe(answer);
+      expect(stripDoubaoExportToolStatus(exportResponse, tools.count(turn), tools.descriptions(turn))).not.toBe(answer);
+    }
+  });
+
   it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {
     const d1 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
     const mixed = `已使用相关工具\n\n${d1}\n\n正在阅读内容: https://example.com/a\n\n最终回答`;

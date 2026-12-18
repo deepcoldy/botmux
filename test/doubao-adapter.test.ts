@@ -299,6 +299,19 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('只回复 OK', since, [root])).toBeUndefined();
   });
 
+  it('correlates a zero-envelope inline-Tab prompt after Tab-to-space delivery', () => {
+    // The literal delivery path expands an inline Tab to tab-stop spaces and the
+    // native assignment records those bytes. The fresh zero-injection fingerprint
+    // must match the delivered form (whitespace-normalised), not the raw Tab.
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    writeAssignment(root, SID, 'plain   fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBe(SID);
+    // A leading Tab is already neutralised by line trim; keep that covered too.
+    writeAssignment(root, SID, '    indented', since + 100);
+    expect(findDoubaoSessionForSubmit('\tindented', since, [root])).toBe(SID);
+  });
+
   it('parses the owning botmux session id from the prompt envelope', () => {
     expect(doubaoSessionMarkerFromContent('<session_id>bmx-first</session_id>\n正文')).toBe('bmx-first');
     expect(doubaoSessionMarkerFromContent('plain prompt without envelope')).toBeUndefined();

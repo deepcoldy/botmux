@@ -249,9 +249,17 @@ export function findDoubaoSessionForSubmit(
   }
   const fingerprint = doubaoSubmitFingerprint(content);
   if (!fingerprint) return undefined;
+  // Match whitespace-insensitively: the literal delivery path expands Tab to
+  // tab-stop spaces before writing (and the native assignment records those
+  // bytes), while the pasted path may keep a raw Tab. Collapsing runs on both
+  // sides makes the last-line fingerprint correlate either delivery form, the
+  // same equivalence the bound-session receipt uses. Ambiguity still fails
+  // closed via the unique-SID requirement below.
+  const wantedFingerprint = fingerprint.replace(/\s+/g, ' ');
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
-    if (readTail(assignment, window, st.size).includes(fingerprint)) matches.add(sid);
+    const tail = readTail(assignment, window, st.size).replace(/\s+/g, ' ');
+    if (tail.includes(wantedFingerprint)) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;
 }
