@@ -24348,6 +24348,70 @@ dialog select[multiple]:hover:not(:disabled) {
 .sect-sort-pop .sect-sort-item[data-selected] .sect-sort-option-hint {
   color: color-mix(in srgb, var(--accent-strong) 72%, var(--muted));
 }
+
+/* ── 选项前置头像 / 图标（DropdownOption.leading）─────────────────────────
+   只有传了 leading 的选项才带 .sect-sort-item-leading，普通选项的单行 /
+   两行卡片布局逐字不变。头像固定 24px 不收缩，右侧文字列 min-width:0 正常
+   截断 / 换行；这里用更高特异性覆盖上面 :has(.sect-sort-option) 的纵向排列。 */
+.sect-sort-pop .sect-sort-item.sect-sort-item-leading:has(.sect-sort-option-leading) {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-leading .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.sect-sort-pop .sect-sort-item-leading .sect-sort-option {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.sect-sort-pop .sect-sort-item .sect-sort-option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* DropdownField 收起态里选中项的前置头像（Oncall 顶栏 Bot 切换等）。 */
+.dropdown-field-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.dropdown-field-choice .orb-avatar {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.dropdown-field-choice-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Oncall 顶栏 Bot 切换的触发器很窄（面包屑 max-width 220px），而 bd-field-menu
+   弹层默认锁死锚点宽度；加了头像后文字列会被挤到把短名字截成「值班…」。
+   这个菜单的弹层改为按需加宽，移动端仍收进视口。 */
+.sect-sort-pop[data-menu~="oncall-bot-menu"] {
+  width: min(280px, calc(100vw - 24px));
+  min-width: min(210px, calc(100vw - 24px));
+}
+.oncall-bot-menu {
+  --dropdown-align: start;
+}
 /* ═══ 会话/目录模式：紧凑选项组 + 独立示例侧栏（mode-diagrams.tsx） ═══
    主页只放「单选钮 + 名称 + 一句机制说明」，大图收进「查看示例」侧栏。
    标题沿用全局标准（区块 15px、子分区 13px），不额外放大。 */
@@ -35525,8 +35589,20 @@ a.card-menu-item {
 /* ── 管理 → 终端（宿主网页终端）──────────────────────────────────────────────
    终端区本身固定深色（与会话终端页同一套 Tokyo Night 底色），外框跟随 dashboard 主题。
    终端节点由 host-terminal-client.ts 命令式挂进 .terminal-host，React 不管它的子节点。 */
+.chrome-body:has(.terminal-page) {
+  padding: 0;
+  gap: 0;
+}
+
+.workspace:has(.terminal-page) {
+  margin-left: var(--sidebar-w, 248px);
+  padding: 0;
+}
+
 main:has(.terminal-page) {
-  padding-bottom: 12px;
+  width: 100%;
+  margin-right: 0;
+  padding: 0;
   overflow: hidden;
 }
 
@@ -35536,10 +35612,10 @@ main:has(.terminal-page) {
   gap: 0;
   height: 100%;
   min-height: 0;
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   overflow: hidden;
   background: #1a1b26;
-  box-shadow: var(--sh-md);
+  box-shadow: none;
   animation: none;
 }
 
@@ -35738,7 +35814,7 @@ main:has(.terminal-page) {
 
 .terminal-host {
   position: absolute;
-  inset: 6px 4px 4px 10px;
+  inset: 0;
   /* xterm 内部层（WebGL 的 link-layer 画布、helpers、滚动条）各自带 z-index，不隔离会
      越过下面的退出提示条，把按钮点击吃掉。 */
   z-index: 0;
@@ -35759,6 +35835,15 @@ main:has(.terminal-page) {
 
 .host-terminal-view .xterm {
   height: 100%;
+}
+
+.host-terminal-view.is-fixed-grid {
+  overflow: auto;
+}
+
+.host-terminal-view.is-fixed-grid .xterm {
+  height: auto;
+  min-height: 100%;
 }
 
 .host-terminal-view .xterm-viewport {
@@ -36082,15 +36167,17 @@ html.terminal-immersive-lock body {
     padding: 0 8px;
   }
 
-  .terminal-host {
-    inset: 4px 2px 2px 6px;
-  }
-
   .terminal-picker {
     top: 38px;
     width: calc(100% - 12px);
     /* 选择器挂在顶栏里，百分比会按顶栏高度算；按可视区（沉浸时随软键盘变）给上限。 */
     max-height: min(560px, calc(var(--vv-height, 100dvh) - 56px));
+  }
+}
+
+@media (max-width: 980px) {
+  .workspace:has(.terminal-page) {
+    margin-left: 0;
   }
 }
 

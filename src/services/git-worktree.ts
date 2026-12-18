@@ -47,6 +47,9 @@ export interface CreateRepoWorktreeOptions {
   /** Keep an explicit deterministic branch local even if a same-named remote
    * ref exists. Used for host-owned isolation identities, not user branches. */
   ignoreRemoteBranch?: boolean;
+  /** Surface a failed `git fetch` instead of the historical degrade-to-local-ref
+   * behavior. Only the per-bot fail-closed policy sets this. */
+  strictFetch?: boolean;
 }
 
 /**
@@ -69,13 +72,31 @@ export class WorktreePathError extends Error {
   }
 }
 
+/** A git failure with its argv and raw stderr attached. Auto-worktree uses the
+ * argv to report which phase failed without parsing localized git prose. */
+export class GitWorktreeCommandError extends Error {
+  readonly args: readonly string[];
+  readonly stderr: string;
+  constructor(message: string, args: readonly string[], stderr: string) {
+    super(message);
+    this.name = 'GitWorktreeCommandError';
+    this.args = [...args];
+    this.stderr = stderr;
+  }
+}
+
+function gitCommandError(e: any, args: string[]): GitWorktreeCommandError {
+  const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
+  const message = stderr || e?.message || String(e);
+  return new GitWorktreeCommandError(message, args, stderr);
+}
+
 async function git(args: string[], cwd: string, timeoutMs = 10_000): Promise<string> {
   try {
     const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
     return stdout.trim();
   } catch (e: any) {
-    const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
-    throw new Error(stderr || e?.message || String(e));
+    throw gitCommandError(e, args);
   }
 }
 
@@ -92,8 +113,7 @@ async function gitRaw(args: string[], cwd: string, timeoutMs = 10_000): Promise<
     const { stdout } = await execFileP('git', args, { cwd, timeout: timeoutMs, encoding: 'utf-8' });
     return stdout.replace(/\r?\n$/, '');
   } catch (e: any) {
-    const stderr = typeof e?.stderr === 'string' ? e.stderr.trim() : '';
-    throw new Error(stderr || e?.message || String(e));
+    throw gitCommandError(e, args);
   }
 }
 
@@ -123,6 +143,16 @@ async function resolveBaseRef(repo: string): Promise<string> {
  *  spamming a creating→failed message pair on every new session. */
 export async function isGitWorkTree(dir: string): Promise<boolean> {
   return (await tryGit(['rev-parse', '--is-inside-work-tree'], resolve(dir), 5_000)) === 'true';
+}
+
+/** Like isGitWorkTree but retains the git error for fail-closed diagnostics. */
+export async function probeGitWorkTree(dir: string): Promise<{ isWorkTree: boolean; error?: unknown }> {
+  try {
+    const output = await git(['rev-parse', '--is-inside-work-tree'], resolve(dir), 5_000);
+    return output === 'true' ? { isWorkTree: true } : { isWorkTree: false };
+  } catch (error) {
+    return { isWorkTree: false, error };
+  }
 }
 
 /** Branch names may contain `/` etc. — flatten to a filesystem-safe suffix. */
@@ -334,6 +364,7 @@ async function createRepoWorktreeUnlocked(
     try {
       await git(['fetch', 'origin', remoteBranch], repo, 30_000);
     } catch (e) {
+      if (opts.strictFetch) throw e;
       logger.warn(`[git-worktree] fetch origin ${remoteBranch} failed, using local ref: ${e instanceof Error ? e.message : e}`);
     }
   }
@@ -425,6 +456,7 @@ async function createRepoWorktreeUnlocked(
     try {
       await git(['fetch', 'origin', branch], repo, 30_000);
     } catch (e) {
+      if (opts.strictFetch) throw e;
       logger.warn(`[git-worktree] fetch origin ${branch} failed, checking local remote ref: ${e instanceof Error ? e.message : e}`);
     }
 

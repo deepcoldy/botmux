@@ -248,6 +248,21 @@ describe('readSessionOpenTodos (落盘 codex rollout：增量续读 / fail-close
   const read = (s: { sessionId: string; cliSessionId: string }, fresh?: boolean) =>
     readSessionOpenTodos({ cliId: 'codex', sessionId: s.sessionId, cliSessionId: s.cliSessionId, fresh });
 
+  it.each(['codex', 'codex-app'] as const)('bounds %s plans to the active turn even on cached reads', cliId => {
+    const s = newSession();
+    const query = { cliId, sessionId: s.sessionId, cliSessionId: s.cliSessionId };
+    const since = Date.parse('2026-08-10T10:00:00Z');
+    writeFileSync(s.rolloutPath, line({ ...codexPlan(['completed']), timestamp: new Date(since - 1).toISOString() }));
+    expect(readSessionOpenTodos(query)).toMatchObject({ done: 1 });
+    expect(readSessionOpenTodos(query, since)).toBeNull();
+    appendFileSync(s.rolloutPath, line({ ...codexPlan(['in_progress', 'pending']), timestamp: new Date(since).toISOString() }));
+    expect(readSessionOpenTodos(query, since)).toMatchObject({ done: 0, total: 2 });
+    expect(readSessionOpenTodos(query, since + 1)).toBeNull();
+    appendFileSync(s.rolloutPath, line(codexPlan(['completed'])));
+    expect(readSessionOpenTodos(query, since)).toBeNull();
+    expect(readSessionOpenTodos(query)).toMatchObject({ done: 1 });
+  });
+
   it('无 rollout 落盘时解析为 null，不抛异常', () => {
     const s = newSession();
     expect(read(s)).toBeNull();

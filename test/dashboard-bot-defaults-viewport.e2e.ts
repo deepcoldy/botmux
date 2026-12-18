@@ -92,6 +92,35 @@ describe('Bot configuration viewport', () => {
     } finally { await page.close(); }
   });
 
+  it('shows owner-reply safety controls and applies the read-only recommendation', async () => {
+    const {page, errors} = await openPage(1280, 900);
+    try {
+      await page.route('**/api/im-user-bridge/status?**', route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify({
+          ok: true, available: true,
+          bridges: [{pluginId: 'bridge-demo', ready: true, authenticated: true, capabilities: ['status', 'send']}],
+        }),
+      }));
+      await page.locator('#bd-tab-sessions').click();
+      const section = page.locator(`#${botDefaultsSectionDomId('substitute')}`);
+      await section.scrollIntoViewIfNeeded();
+      const owner = page.locator('[data-action="toggle-substitute-reply-as-owner"]');
+      await owner.scrollIntoViewIfNeeded();
+      await owner.locator('..').click();
+      await expect.poll(() => page.locator('[data-action="toggle-substitute-read-only-tools"]').isChecked()).toBe(true);
+      await page.locator('[data-substitute-bridge-status="ready"]').waitFor({state: 'visible'});
+      await page.locator('[data-substitute-external-policy]').waitFor({state: 'visible'});
+      await section.scrollIntoViewIfNeeded();
+      if (process.env.BOTMUX_SUBSTITUTE_SCREENSHOT) {
+        const box = await section.boundingBox();
+        if (box) await page.screenshot({path: process.env.BOTMUX_SUBSTITUTE_SCREENSHOT, clip: {
+          x: box.x, y: box.y, width: box.width, height: Math.min(box.height, 760),
+        }});
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('keeps mobile fields reachable without horizontal page overflow', async () => {
     const {page, errors} = await openPage(390, 844);
     try {
@@ -140,6 +169,47 @@ describe('Bot configuration viewport', () => {
       await expect.poll(() => page.locator('[data-bot-name]').textContent()).toBe('项目助理');
       expect(await popup.isVisible()).toBe(false);
       expect(writes).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('renders a fixed-size avatar on every selector option without squeezing the text', async () => {
+    const {page, errors} = await openPage(1280, 800);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const items = popup.locator('.sect-sort-item');
+      expect(await items.count()).toBe(2);
+      for (let i = 0; i < await items.count(); i++) {
+        const item = items.nth(i);
+        const avatar = item.locator('.sect-sort-option-leading .orb-avatar');
+        expect(await avatar.count()).toBe(1);
+        const avatarBox = await avatar.boundingBox();
+        expect(Math.round(avatarBox!.width)).toBe(24);
+        expect(Math.round(avatarBox!.height)).toBe(24);
+        // 文字列保留足够宽度，短名字不被头像挤成省略号。
+        const fits = await item.locator('.sect-sort-option-title').evaluate(
+          el => el.scrollWidth <= el.clientWidth + 1);
+        expect(fits).toBe(true);
+      }
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('keeps avatar options inside the viewport on a narrow screen', async () => {
+    const {page, errors} = await openPage(390, 844);
+    try {
+      await page.locator('#bd-bot-selector .sect-sort-trigger').click();
+      const popup = page.locator('.sect-sort-pop[data-menu~="bd-bot-selector"]');
+      await popup.waitFor({state: 'visible'});
+      const box = await popup.boundingBox();
+      expect(box!.x).toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+      const avatarBox = await popup.locator('.sect-sort-option-leading .orb-avatar').first().boundingBox();
+      expect(avatarBox).not.toBeNull();
+      expect(avatarBox!.width).toBeGreaterThan(0);
+      expect(errors).toEqual([]);
     } finally { await page.close(); }
   });
 

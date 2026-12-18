@@ -7,6 +7,7 @@
 
 import type { ServerResponse } from 'node:http';
 import { registerAsk, resolveHookAskFromCli } from './ask-broker.js';
+import { supportsDropdownAskForm } from './ask-form.js';
 import { parseOption, parseAskQuestions } from './ask-questions.js';
 export { parseAskQuestions } from './ask-questions.js';
 import { AskArgsError, parseAskBodyMarkdown, sanitizeAskAnswererLabel, sanitizeAskTitle } from './ask-args.js';
@@ -282,8 +283,10 @@ function parseAskCardShell(
     catch (error) { if (error instanceof AskArgsError) return { error: 'bad_bodyMarkdown' }; throw error; }
   }
   if (r.layout !== undefined) {
-    if (!explicit || r.layout !== 'row' || !singleChoice) return { error: 'bad_layout' };
-    out.layout = 'row';
+    if (!explicit) return { error: 'bad_layout' };
+    if (r.layout === 'row' && singleChoice) out.layout = 'row';
+    else if (r.layout === 'dropdown' && supportsDropdownAskForm(questions)) out.layout = 'dropdown';
+    else return { error: 'bad_layout' };
   }
   if (r.timeoutDefaultKey !== undefined) {
     if (!explicit || typeof r.timeoutDefaultKey !== 'string' || !singleChoice || r.timeoutMs === 0

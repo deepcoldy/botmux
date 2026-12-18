@@ -37,6 +37,14 @@ function send(message) {
     setImmediate(() => process.stdout.write(bytes.subarray(split)));
   } else process.stdout.write(bytes);
 }
+let activePrompt = null;
+let activeTimer = null;
+const steeredTexts = [];
+const promptText = request => {
+  const blocks = Array.isArray(request.params?.prompt) ? request.params.prompt : [];
+  return blocks.map(block => (typeof block?.text === 'string' ? block.text : '')).join('');
+};
+
 createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line);
   appendFileSync(process.env.AGY_TEST_LOG, JSON.stringify({ ...request, pid: process.pid,
@@ -63,7 +71,17 @@ createInterface({ input: process.stdin }).on('line', line => {
       } else writeFileSync(join(directory, `${sessionId}.db`), 'saved native session');
     }
     if (mode === 'new-before-response' || mode === 'new-empty-before-response') return;
-    send({ id: request.id, result: { sessionId, ...configs } });
+    if (mode === 'steer-slow-init') {
+      setTimeout(() => send({ id: request.id, result: { sessionId, ...configs } }), 150);
+    } else send({ id: request.id, result: { sessionId, ...configs } });
+  }
+  else if (request.method === 'session/cancel') {
+    if (activeTimer) { clearTimeout(activeTimer); activeTimer = null; }
+    if (activePrompt) {
+      const cancelled = activePrompt;
+      activePrompt = null;
+      send({ id: cancelled.id, result: { stopReason: 'cancelled' } });
+    }
   }
   else if (request.method === 'session/load') {
     if (mode === 'early-runtime' || mode === 'early-history-runtime') {
@@ -107,6 +125,56 @@ createInterface({ input: process.stdin }).on('line', line => {
     const update = value => send({ method: 'session/update', params: {
       sessionId: mode === 'foreign-update' ? 'foreign-session' : request.params.sessionId, update: value,
     } });
+    if (mode === 'steer' || mode === 'steer-slow-init' || mode === 'steer-hold') {
+      const text = promptText(request);
+      if (activePrompt) {
+        if (activeTimer) { clearTimeout(activeTimer); activeTimer = null; }
+        const yielded = activePrompt;
+        activePrompt = request;
+        steeredTexts.push(text);
+        // Mirror real agy acp YieldTurn: immediately resolve the predecessor with end_turn.
+        send({ id: yielded.id, result: { stopReason: 'end_turn' } });
+        if (mode !== 'steer-hold') {
+          activeTimer = setTimeout(() => {
+            if (activePrompt !== request) return;
+            activePrompt = null;
+            activeTimer = null;
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `steered:${steeredTexts.join(' -> ')}` } });
+            send({ id: request.id, result: { stopReason: 'end_turn' } });
+          }, 180);
+        }
+        return;
+      }
+      activePrompt = request;
+      steeredTexts.length = 0;
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `pre-steer:${text}` } });
+      update({ sessionUpdate: 'tool_call', title: `Run ${text}` });
+      activeTimer = setTimeout(() => {
+        if (activePrompt !== request) return;
+        activePrompt = null;
+        activeTimer = null;
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `done:${text}` } });
+        send({ id: request.id, result: { stopReason: 'end_turn' } });
+      }, 450);
+      return;
+    }
+    if (mode === 'steer-reject') {
+      const text = promptText(request);
+      if (activePrompt) {
+        send({ id: request.id, error: { code: -32000, message: 'the running prompt is waiting for a permission or question answer' } });
+        return;
+      }
+      activePrompt = request;
+      update({ sessionUpdate: 'tool_call', title: `Wait ${text}` });
+      activeTimer = setTimeout(() => {
+        if (activePrompt !== request) return;
+        activePrompt = null;
+        activeTimer = null;
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `done:${text}` } });
+        send({ id: request.id, result: { stopReason: 'end_turn' } });
+      }, 260);
+      return;
+    }
     if (mode === 'effort-clear') update({ sessionUpdate: 'config_option_update', configOptions: [
       { id: 'effort', category: 'thought_level', currentValue: null },
     ] });

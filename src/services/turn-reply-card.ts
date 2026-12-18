@@ -45,7 +45,13 @@ export interface ReplyCardDeliveryEvidence {
 }
 
 export type ReplyCardPhase = 'queued' | 'working' | 'waiting' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded';
-export interface ReplyCardTool { id: string; name: string; subject: string; completed?: boolean; result?: string }
+/** Preparation/execution sub-stage shown before the first explicit progress. */
+export type ReplyCardStage = 'worktree_preparing' | 'session_starting' | 'input_submitting' | 'model_running' | 'tool_running';
+export interface ReplyCardTool {
+  id: string; name: string; subject: string; completed?: boolean; failed?: true; result?: string;
+  /** Compact summaries can represent several calls. Preserve the outcome even with result bodies off. */
+  compactStatus?: 'pending' | 'done' | 'succeeded' | 'failed' | 'unknown';
+}
 export type ReplyCardActivity =
   | { kind: 'thinking' | 'progress'; id: string; text: string }
   | { kind: 'tool' | 'ask'; id: string };
@@ -70,6 +76,16 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   chatId: string;
   rootId: string;
   phase: ReplyCardPhase;
+  /** Latest preparation sub-stage; display-only, cleared at the terminal edge. */
+  stage?: ReplyCardStage;
+  /** True when this exact turn had user-visible progress before its terminal
+   * edge (card progress or a progress send marker). Distinguishes "partial
+   * result delivered, final receipt missing" from "nothing was produced". */
+  progressDelivered?: boolean;
+  /** True when the terminal edge itself carried an explanatory notice (failure
+   * reason / inactivity / stop). The renderer must not append the generic
+   * missing-final warning on top of that already-specific explanation. */
+  terminalNotice?: boolean;
   createdAtMs: number;
   updatedAtMs?: number;
   startedAtMs?: number;
@@ -83,6 +99,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   finalCard?: string;
   finalText?: string;
   finalSource?: 'explicit' | 'bridge';
+  /** The authoritative final is a failure diagnostic, not a successful answer.
+   * Persisted so crash recovery cannot turn it into a completed turn before the
+   * authoritative failed terminal arrives. */
+  failureFinal?: true;
   /**
    * Plugin attribution (`--plugin-card-action`) of the process that actually
    * published the authoritative final card. Persisted in the same record commit
@@ -153,16 +173,17 @@ export type TurnReplyCardEvent =
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
   | { kind: 'ask'; entry: ReplyCardAsk }
   | { kind: 'progress'; text: string }
-  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string }
-  | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping' }
-  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number }
+  | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string; /** The final is a failure diagnostic (e.g. a turnFailed card that precedes its failed terminal). It must not eagerly settle the phase to completed; the authoritative terminal owns the outcome. */ failure?: boolean }
+  | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping'; existingOnly?: boolean }
+  | { kind: 'stage'; stage: ReplyCardStage }
+  | { kind: 'terminal'; phase: 'completed' | 'failed' | 'cancelled' | 'ambiguous' | 'superseded'; notice?: string; durationMs?: number; completedAtMs?: number; disconnected?: boolean; orphanAskIds?: string[]; silent?: boolean; unprocessedQueuedCount?: number; progressDelivered?: boolean }
   | { kind: 'display_retired'; notice?: string; silent?: boolean; phase?: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; durationMs?: number; completedAtMs?: number }
   | { kind: 'refresh' }
   /** Set or clear the next-step row; valid after the terminal edge too. */
   | { kind: 'next_step'; nextStep?: import('../im/lark/next-step-card.js').NextStepButton }
   /** Set or clear the「本轮回顾」panel; valid after the terminal edge too. */
   | { kind: 'recap'; markdown?: string }
-  | { kind: 'recover'; beforeMs?: number; orphanAskIds?: string[] };
+  | { kind: 'recover'; beforeMs?: number; orphanAskIds?: string[]; /** Durable turn-send evidence reconciles an interrupted card to a delivered final. */ finalDelivery?: 'card' | 'external' };
 
 /** Display-only view over the canonical stored activity. Blank thinking is
  *  always dropped, and a thinking paragraph is shown once per stage segment: a
@@ -372,6 +393,14 @@ export class TurnReplyCardStore {
       if (!record) throw new Error('Reply-card turn was not prepared by the daemon');
       await io.beforeEffect();
       let event = typeof inputEvent === 'function' ? inputEvent() : inputEvent;
+      // Quiet-window ticks may only repaint an existing live message. Check
+      // inside the writer lock so a racing terminal or Ask always wins.
+      if (event.kind === 'phase' && event.existingOnly && (!record.messageId || record.withdrawn
+        || (record.phase !== 'working' && record.phase !== 'waiting') || record.finalCard
+        || (event.phase === 'waiting' && record.asks?.some(a => !a.result && !a.ask.settled))
+        || record.phase === event.phase)) {
+        return { messageId: record.messageId, delivered: false, record };
+      }
       const recovering = event.kind === 'recover';
       let hideUndeliveredFinal = false;
       if (record.withdrawn && event.kind === 'recover') return { messageId: record.messageId, delivered: false, record };
@@ -416,20 +445,47 @@ export class TurnReplyCardStore {
             reconciledAsk = true;
           }
         }
+        // A final already proven by the send ledger (or by an earlier card
+        // acknowledgement) outranks a stale ambiguous/queued/disconnected
+        // display. This is startup/sweep reconciliation: no new answer is
+        // fabricated, and a separate final is represented by externalFinal.
+        let reconciledDeliveredFinal = false;
+        const reconcilablePhase = record.failureFinal !== true
+          && (record.phase === 'ambiguous' || record.phase === 'queued'
+            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
+        if (event.finalDelivery || (record.finalDelivered === true && record.finalCard && reconcilablePhase)) {
+          if (event.finalDelivery === 'external') record.externalFinal = true;
+          if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
+            record.finalDelivered = true;
+          }
+          if (reconcilablePhase && (record.finalDelivered || record.externalFinal)) {
+            record.phase = 'completed';
+            delete record.disconnected;
+            delete record.stage;
+            record.completedAtMs ??= Date.now();
+            reconciledDeliveredFinal = true;
+          } else if (event.finalDelivery && record.failureFinal !== true) {
+            // A destination/external-final mark is still a render revision on
+            // an already-terminal card (it suppresses the missing-answer body).
+            reconciledDeliveredFinal = true;
+          }
+          record.publishPending = true;
+        }
         // A pending or freshly reconciled Ask includes live responder state.
         // Re-render instead of replaying a body cached before that state changed.
         const pendingAsk = (record.asks ?? []).some(entry => !entry.result && !entry.ask.settled);
-        if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk) {
+        if (replyCardIsTerminal(record) && record.pendingPatch && !pendingAsk && !reconciledAsk && !reconciledDeliveredFinal) {
           const delivery = await this.retryPendingPatchLocked(key, record, io);
           return { messageId: record.messageId, delivered: true, card: record.lastCard, record, delivery };
         }
-        if (cleanTerminal && !pendingAsk) {
+        if (cleanTerminal && !pendingAsk && !reconciledDeliveredFinal) {
           // A confirmed terminal phase was already acknowledged. Reconcile only
           // the provisional Ask display; do not rewrite it as disconnected.
           hideUndeliveredFinal = false;
           event = { kind: 'refresh' };
         } else {
-          hideUndeliveredFinal = record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
+          hideUndeliveredFinal = reconciledDeliveredFinal ? false
+            : record.recoveryHideFinal ?? (!replyCardIsTerminal(record) || !!record.disconnected || !record.publishPending);
           event = !hideUndeliveredFinal
             ? { kind: 'refresh' }
             : { kind: 'terminal', phase: 'ambiguous', disconnected: true, orphanAskIds };
@@ -498,12 +554,31 @@ export class TurnReplyCardStore {
         && event.allowWhileTerminal === true
         && record.phase === 'completed'
         && !record.displayRetired;
-      if ((event.kind === 'final' && record.finalDelivered)
-        || (terminal && !allowBackgroundTools && ['tools', 'phase', 'start'].includes(event.kind))) {
-        if (event.kind === 'final' && event.source === 'explicit' && record.finalText !== event.text) {
-          throw new Error('This turn already delivered a different final answer');
-        }
+      // A late authoritative final (or a retry of an already-delivered one)
+      // settles an interrupted/queued display instead of leaving it visually
+      // ambiguous forever. Failed/cancelled/superseded outcomes are not rewritten.
+      const finalPhaseReconciliation = event.kind === 'final'
+        && event.failure !== true && record.failureFinal !== true
+        && (record.phase === 'ambiguous'
+          // A normal fast turn can emit its final before `start`; that first
+          // final must not lock the phase to completed before a failed terminal
+          // arrives. Only an already-published queued card is a zombie display
+          // being repaired by a late final.
+          || (record.phase === 'queued' && record.finalDelivered !== true && !!record.messageId)
+          || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
+      if (event.kind === 'final' && record.finalDelivered && event.source === 'explicit'
+        && record.finalText !== event.text) {
+        throw new Error('This turn already delivered a different final answer');
+      }
+      if ((event.kind === 'final' && record.finalDelivered && !finalPhaseReconciliation)
+        || (terminal && !allowBackgroundTools && ['tools', 'phase', 'start', 'stage'].includes(event.kind))) {
         return { messageId: record.messageId, delivered: !!record.messageId, card: record.lastCard, record };
+      }
+      if (finalPhaseReconciliation) {
+        record.phase = 'completed';
+        delete record.disconnected;
+        delete record.stage;
+        record.completedAtMs ??= Date.now();
       }
       record.activity ??= [
         ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: `progress:${i}`, text })),
@@ -538,6 +613,8 @@ export class TurnReplyCardStore {
           record.finalCard = event.card;
           record.finalText = event.text;
           record.finalSource = event.source;
+          if (event.failure === true) record.failureFinal = true;
+          else delete record.failureFinal;
           record.feedback = event.feedback;
           if (!replayingPendingCreate) {
             // Bind the durable owner to the authoritative final card commit. A
@@ -553,6 +630,7 @@ export class TurnReplyCardStore {
             record.phase = 'completed';
             delete record.disconnected;
           }
+          delete record.stage;
         }
       } else if (event.kind === 'next_step') {
         if (event.nextStep) record.nextStep = event.nextStep;
@@ -561,6 +639,16 @@ export class TurnReplyCardStore {
         if (event.markdown) record.recap = { markdown: event.markdown };
         else delete record.recap;
       } else if (event.kind === 'terminal') {
+        // Capture pre-terminal output before this event's own failure notice is
+        // appended to progress (a failure explanation is not a partial answer).
+        const progressBeforeTerminal = record.progress.some(text => text.trim().length > 0);
+        // Monotonic OR: an explicit false must not override real progress already
+        // observed (or a prior true), which would render a "no reply produced"
+        // warning contradicting the progress text. A genuinely empty record with
+        // an explicit false still resolves to false.
+        record.progressDelivered = record.progressDelivered === true
+          || event.progressDelivered === true
+          || progressBeforeTerminal;
         for (const entry of record.asks ?? []) {
           if (!entry.result && (!event.disconnected || event.orphanAskIds?.includes(entry.ask.askId))) {
             entry.result = { kind: 'invalidated', reason: 'Task no longer awaiting this answer', selected: null, by: null, comment: null, timedOut: false };
@@ -591,23 +679,45 @@ export class TurnReplyCardStore {
           && (event.phase === 'failed' || event.phase === 'ambiguous')
           && queuedCount !== undefined
           && queuedCount > (record.unprocessedQueuedCount ?? 0);
-        if (!terminal || silentFailureReconciliation || queuedCountUpgrade
+        // A recovery terminal can positively prove completion after an earlier
+        // ambiguous disconnect. Only upgrade when an explicit final was already
+        // acknowledged; an arbitrary completed status alone cannot erase an
+        // ambiguous side-effect warning.
+        const deliveredFinalCompletion = terminal
+          && record.phase === 'ambiguous' && event.phase === 'completed'
+          && record.finalDelivered === true && record.failureFinal !== true;
+        // A provider-authoritative failure may correct an earlier ambiguous
+        // observation even after a failure diagnostic was delivered. This is
+        // deliberately narrower than the completed upgrade above: no bare
+        // completed terminal may erase the unconfirmed side-effect warning.
+        const authoritativeFailureTerminal = terminal
+          && record.phase === 'ambiguous' && event.phase === 'failed';
+        // A late final may already have reconciled the phase before the
+        // recovery terminal arrives. Still persist its execution timing once.
+        const terminalTimingUpdate = terminal && event.phase === record.phase && (
+          (record.durationMs === undefined && event.durationMs !== undefined)
+          || (record.completedAtMs === undefined && event.completedAtMs !== undefined)
+        );
+        if (!terminal || silentFailureReconciliation || queuedCountUpgrade || deliveredFinalCompletion
+          || authoritativeFailureTerminal || terminalTimingUpdate
           || (record.displayRetired && (!displayRetirement || record.finalDelivered))) {
           if (silentFailureReconciliation) {
             record.phase = 'failed';
             delete record.silentTurn;
             if (queuedCount !== undefined) record.unprocessedQueuedCount = queuedCount;
-          } else if (queuedCountUpgrade) {
+          } else if (queuedCountUpgrade && !authoritativeFailureTerminal) {
             record.unprocessedQueuedCount = queuedCount;
           } else {
             // Publish a retirement notice with its terminal edge under one lock.
             // A duplicate retirement must never append progress after completion
             // or turn an already-delivered answer into a missing-output warning.
+            if (event.notice?.trim()) record.terminalNotice = true;
             if (!record.finalDelivered && event.notice?.trim() && record.progress.at(-1) !== event.notice) {
               record.progress.push(event.notice);
               record.activity.push({ kind: 'progress', id: `progress:${record.progress.length - 1}`, text: event.notice });
             }
             record.phase = record.phase === 'stopping' && event.phase === 'completed' ? 'cancelled' : event.phase;
+            delete record.stage;
             record.durationMs = event.durationMs;
             record.completedAtMs = event.completedAtMs;
             record.disconnected = event.disconnected;
@@ -629,6 +739,7 @@ export class TurnReplyCardStore {
       } else if (!terminal || allowBackgroundTools) {
         if (event.kind === 'tools') {
           record.tools = event.tools;
+          if (!terminal) record.stage = 'tool_running';
           // The stored activity is the canonical, un-collapsed sequence: blank
           // thinking is filtered at the edge, but segment dedupe happens only
           // at render time. Merging by source id keeps an identical cumulative
@@ -641,7 +752,11 @@ export class TurnReplyCardStore {
           }
         } else if (event.kind === 'start' && !record.finalDelivered) {
           record.phase = 'working';
+          record.stage = 'model_running';
           record.startedAtMs ??= Date.now();
+        } else if (event.kind === 'stage' && !record.finalDelivered) {
+          record.phase = 'working';
+          record.stage = event.stage;
         } else if (event.kind === 'progress' && event.text.trim() && record.progress.at(-1) !== event.text) {
           record.progress.push(event.text);
           record.activity.push({ kind: 'progress', id: `progress:${record.progress.length - 1}`, text: event.text });
