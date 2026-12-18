@@ -26,6 +26,11 @@ const SESSION_STYLE_ENV = 'BOTMUX_REPLY_STYLE';
 const XPI_AS_SECTION_START = '### 对方正在执行任务时：`--as`';
 const XPI_AS_SECTION_END = '### 引用串联（普通群）';
 
+/** Bounds of the optional recipe block in the monolithic skill; the attention
+ *  heading is the end anchor that follows it. */
+const RECIPE_SECTION_START = '### 可选排版配方（参考，不是强制模板）';
+const ATTENTION_HEADING = '## 卡住了需要人介入：`--attention`';
+
 const LAYOUT_GUIDE = `### 可选语义卡头：\`--layout\`
 
 \`--layout\` 只在对用户有明确意义的关键节点使用，不是每条回复的固定外壳。单句确认、简短状态和无实质进展的消息不要加卡头。
@@ -84,7 +89,15 @@ function replaceBetween(source: string, start: string, end: string, replacement:
 function addLayoutParameterRow(source: string): string {
   const anchor = '| \`--session-id <id>\` | 手动指定 session（通常自动推断，不需要传） |';
   const row = '| \`--layout <result\\|progress\\|risk\\|blocked\\|handoff>\` | 可选语义卡头；只用于关键节点 |';
-  return source.includes(anchor) ? source.replace(anchor, `${row}\n${anchor}`) : source;
+  if (!source.includes(anchor)) return source;
+  // The same --session-id row exists earlier in the card-patch parameter table
+  // inside the full skill. Scope the insertion to the main `botmux send` flags
+  // table (the `## 参数` section); a bare replace() would hit card patch first.
+  const heading = /(?:^|\n)## 参数\s*\n/.exec(source);
+  const scopeStart = heading ? heading.index + heading[0].length : 0;
+  const anchorAt = source.indexOf(anchor, scopeStart);
+  if (anchorAt < 0) return source;
+  return source.slice(0, anchorAt) + row + '\n' + source.slice(anchorAt);
 }
 
 /**
@@ -135,25 +148,39 @@ export function renderBotmuxSendSkill(
  * Render the complete self-contained factory template for
  * `botmux customize skill show botmux-send`. Every section is inlined (there is
  * deliberately no virtual `skill read` index: once the exported body is saved
- * as an override, factory resources are no longer addressable). It still applies
- * the same full-text transformations the session renderer used to apply to
- * the monolithic guide — the XPI `--as` gating and the semantic-layout chapter
- * plus its parameter row — so an export → override round-trip keeps them.
+ * as an override, factory resources are no longer addressable). It applies the
+ * same full-text transformations the session renderer used to apply to the
+ * monolithic guide — recipe removal/replacement, the semantic-layout chapter
+ * plus its parameter row, and the XPI `--as` gating — so an export → override
+ * round-trip preserves the effective guide.
  */
 export function renderFullSendSkillTemplate(
   env: Record<string, string | undefined> = process.env,
 ): string {
-  let rendered = SEND_SKILL;
+  const style = parseReplyStyleGuideConfig(env[SESSION_STYLE_ENV]);
+  const recipesEnabled = style.recipes !== false;
+  const layoutEnabled = style.layout !== false;
+  const customRecipe = typeof style.recipePrompt === 'string' ? style.recipePrompt.trim() : '';
+
+  // Mirror the monolithic renderer's recipe decision on the full body: keep the
+  // factory recipes, replace them with a custom prompt, or drop the block.
+  let recipeSection = '';
+  if (recipesEnabled) {
+    if (customRecipe) {
+      recipeSection = customRecipeForLayoutGate(customRecipe, layoutEnabled);
+    } else {
+      const from = SEND_SKILL.indexOf(RECIPE_SECTION_START);
+      const to = SEND_SKILL.indexOf(ATTENTION_HEADING, from + RECIPE_SECTION_START.length);
+      recipeSection = from >= 0 && to >= 0 ? SEND_SKILL.slice(from, to).trim() : SEND_RECIPES;
+    }
+  }
+  const recipeAndLayout = [recipeSection, layoutEnabled ? LAYOUT_GUIDE : ''].filter(Boolean).join('\n\n');
+  let rendered = replaceBetween(SEND_SKILL, RECIPE_SECTION_START, ATTENTION_HEADING, recipeAndLayout);
+
   if (!isCrossPrincipalInterruptionEnabled(env)) {
     rendered = replaceBetween(rendered, XPI_AS_SECTION_START, XPI_AS_SECTION_END, '');
   }
-  if (parseReplyStyleGuideConfig(env[SESSION_STYLE_ENV]).layout !== false) {
-    rendered = addLayoutParameterRow(rendered);
-    const attentionHeading = '## 卡住了需要人介入：`--attention`';
-    if (rendered.includes(attentionHeading)) {
-      rendered = rendered.replace(attentionHeading, `${LAYOUT_GUIDE}\n\n${attentionHeading}`);
-    }
-  }
+  if (layoutEnabled) rendered = addLayoutParameterRow(rendered);
   return rendered.endsWith('\n') ? rendered : `${rendered}\n`;
 }
 

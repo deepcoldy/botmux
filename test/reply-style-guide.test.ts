@@ -108,13 +108,46 @@ describe('session-scoped botmux-send reply style guide', () => {
   it('renders the full export template with layout and XPI gating but no resource index', () => {
     const tpl = renderFullSendSkillTemplate({ BOTMUX_XPI_ENABLED: 'false' });
     expect(tpl).toContain('可选语义卡头：`--layout`');
-    expect(tpl).toContain('--layout <result\\|progress\\|risk\\|blocked\\|handoff>');
     expect(tpl).toContain('## 什么时候不用');
     expect(tpl).not.toContain('## 按需查阅');
     expect(tpl).not.toContain('对方正在执行任务时');
     expect(tpl).not.toContain('--as independent');
     // The gated section's successor still survives the cut.
     expect(tpl).toContain('### 引用串联（普通群）');
+  });
+
+  it('inserts the --layout parameter row into the send flags table, not the card-patch table', () => {
+    const tpl = renderFullSendSkillTemplate({ BOTMUX_XPI_ENABLED: 'false' });
+    const layoutRow = '| `--layout <result\\|progress\\|risk\\|blocked\\|handoff>` | 可选语义卡头；只用于关键节点 |';
+    expect(tpl.split(layoutRow).length - 1).toBe(1);
+    const flagsStart = tpl.indexOf('\n## 参数');
+    expect(flagsStart).toBeGreaterThan(0);
+    expect(tpl.indexOf(layoutRow)).toBeGreaterThan(flagsStart);
+    // Everything before the send flags section (including the card patch table)
+    // must not carry the row.
+    expect(tpl.slice(0, flagsStart)).not.toContain(layoutRow);
+  });
+
+  it('drops the factory recipe block from the full export when recipes are disabled', () => {
+    const tpl = renderFullSendSkillTemplate({
+      BOTMUX_XPI_ENABLED: 'false',
+      BOTMUX_REPLY_STYLE: JSON.stringify({ recipes: false }),
+    });
+    expect(tpl).not.toContain('可选排版配方');
+    expect(tpl).not.toContain('结果摘要');
+    // The layout chapter is independent of recipes and stays.
+    expect(tpl).toContain('可选语义卡头');
+  });
+
+  it('replaces factory recipes with a custom recipePrompt in the full export', () => {
+    const tpl = renderFullSendSkillTemplate({
+      BOTMUX_XPI_ENABLED: 'false',
+      BOTMUX_REPLY_STYLE: JSON.stringify({ recipePrompt: '### 团队写作约定\n\n先给结论，再列证据。' }),
+    });
+    expect(tpl).toContain('团队写作约定');
+    expect(tpl).toContain('先给结论');
+    expect(tpl).not.toContain('可选排版配方（参考，不是强制模板）');
+    expect(tpl).not.toContain('结果摘要');
   });
 
   it('keeps the --as section in the full export when XPI is enabled', () => {

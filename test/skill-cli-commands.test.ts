@@ -159,7 +159,12 @@ describe('botmux skill session command', () => {
     // not the raw fragment table: it carries the dynamic layout chapter/row
     // and the when-to-send list, but no virtual resource index.
     expect(template).toContain('可选语义卡头');
-    expect(template).toContain('--layout <result');
+    const layoutRow = '| `--layout <result\\|progress\\|risk\\|blocked\\|handoff>` | 可选语义卡头；只用于关键节点 |';
+    expect(template.split(layoutRow).length - 1).toBe(1);
+    const flagsStart = template.indexOf('\n## 参数');
+    expect(flagsStart).toBeGreaterThan(0);
+    expect(template.indexOf(layoutRow)).toBeGreaterThan(flagsStart);
+    expect(template.slice(0, flagsStart)).not.toContain(layoutRow);
     expect(template).toContain('## 什么时候不用');
     expect(template).not.toContain('## 按需查阅');
     // XPI is off by default in this env: the experimental --as section is
@@ -183,6 +188,21 @@ describe('botmux skill session command', () => {
     setSkillDisabled('botmux-send', true);
     expect(runSkillSessionCommand(['show', 'botmux-send'], {}).code).not.toBe(0);
     expect(runSkillSessionCommand(['read', 'botmux-send', 'cards.md'], {}).code).not.toBe(0);
+  });
+
+  it('carries recipe style through export → override → show instead of resurrecting factory recipes', () => {
+    vi.stubEnv('BOTMUX_XPI_ENABLED', 'false');
+    vi.stubEnv('BOTMUX_REPLY_STYLE', JSON.stringify({ recipes: false }));
+    const exported = runCustomizeCommand(['skill', 'show', 'botmux-send']);
+    expect(exported.stdout).not.toContain('可选排版配方');
+    expect(exported.stdout).not.toContain('结果摘要');
+    // Save the exported body as an override; the override path bypasses the
+    // factory renderer, so the exported recipe decision must be self-contained.
+    setSkillOverrideBody('botmux-send', exported.stdout);
+    const shown = runSkillSessionCommand(['show', 'botmux-send'], {}).stdout;
+    expect(shown.trim()).toBe(exported.stdout.trim());
+    expect(shown).not.toContain('可选排版配方');
+    expect(shown).not.toContain('结果摘要');
   });
 
   it('accepts skip, custom text, defaults and multiple choices in the shipped ask form', () => {
