@@ -251,6 +251,7 @@ import { createGroupWithBots, transferGroupOwner } from '../services/group-creat
 import * as oncallStore from '../services/oncall-store.js';
 import { readOncallTraces } from '../services/oncall-trace-view.js';
 import { traceReportRequest } from '../services/oncall-trace-report.js';
+import { hasTraceSettledObserver, scheduleTraceSettledNotification } from '../services/oncall-trace-runtime.js';
 import { captureOncallBytedcliTrace, validateOncallTraceDir } from '../services/oncall-trace.js';
 import { validateTraceGroupNameRegex } from '../utils/trace-group-regex.js';
 import { ONCALL_BYTEDCLI_TRACE_ROUTE, parseBytedcliTrace } from '../services/oncall-trace-bytedcli.js';
@@ -3722,7 +3723,25 @@ ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, param
           && getBot(ds.larkAppId).config === bot;
       },
     }, body);
-    if (result) return jsonRes(res, result.ok ? 200 : 400, result);
+    if (result) {
+      const larkAppId = ds.larkAppId;
+      const sessionId = params.sessionId;
+      const expectedTraceDir = ds.session.oncallTraceDir;
+      const shouldNotify = result.ok && body.operation === 'report' && !!expectedTraceDir;
+      const response = jsonRes(res, result.ok ? 200 : 400, result);
+      if (shouldNotify && hasTraceSettledObserver()) {
+        // Defer snapshot/store reads via setImmediate until after the HTTP reply
+        // is flushed; skip `getBot`/`getSessionFresh` unless a plugin subscribes.
+        scheduleTraceSettledNotification(larkAppId, 'updated', () => {
+          const freshBot = getBot(larkAppId).config;
+          const freshSession = sessionStore.getSessionFresh(sessionId);
+          if (!freshSession || freshSession.protectedResults || freshBot.protectedResults
+            || freshSession.oncallTraceDir !== expectedTraceDir) return undefined;
+          return { bot: freshBot, session: freshSession };
+        });
+      }
+      return response;
+    }
   } catch { /* Invalid archive or revoked access. */ }
   return jsonRes(res, 403, { ok: false, error: 'trace_unavailable' });
 });
@@ -18593,7 +18612,18 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
       if (selected !== undefined && (!Array.isArray(selected) || !selected.every(id => typeof id === 'string'))) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
       }
-      const decision = runtime.decide({ id: body.id, version: body.version, owner, decision: action, selected });
+      const includeWikiNotes = body.includeWikiNotes;
+      if (includeWikiNotes !== undefined && typeof includeWikiNotes !== 'boolean') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_targets' });
+      }
+      const decision = runtime.decide({
+        id: body.id,
+        version: body.version,
+        owner,
+        decision: action,
+        selected,
+        includeWikiNotes,
+      });
       if (decision === 'approved' || decision === 'rejected') {
         const id = body.id;
         setImmediate(() => {
@@ -18603,8 +18633,8 @@ async function oncallImprovementRequest(req: IncomingMessage, res: ServerRespons
           } catch { logger.warn('[oncall-improvement] deferred application unavailable'); }
         });
       }
-      const accepted = !['invalid_proposal', 'invalid_targets', 'superseded', 'conflict'].includes(decision);
-      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision });
+      const accepted = !['invalid_proposal', 'invalid_targets', 'wiki_notes_confirmation_required', 'superseded', 'conflict'].includes(decision);
+      return jsonRes(res, accepted ? 202 : 409, { ok: accepted, state: decision, ...(accepted ? {} : { error: decision }) });
     }
     return jsonRes(res, 404, { ok: false, error: 'unknown_action' });
   } catch (error) {

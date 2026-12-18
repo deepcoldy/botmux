@@ -1197,7 +1197,11 @@ import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { ZellijBackend } from './adapters/backend/zellij-backend.js';
 import { ZmxBackend } from './adapters/backend/zmx-backend.js';
 import { probeHcAvailability } from './setup/ensure-hc.js';
-import { createOncallTraceFollowupSweeper } from './services/oncall-trace-runtime.js';
+import {
+  createOncallTraceFollowupSweeper,
+  drainPendingTraceSettledNotifications,
+  setTraceSettledObserver,
+} from './services/oncall-trace-runtime.js';
 import { createGroupIdleCloseSweeper } from './core/group-idle-close-sweeper.js';
 import {
   coalesceSweepTriggers,
@@ -1540,6 +1544,7 @@ import {
 import {
   buildAsyncTriggerSettledObservation,
   buildImMessageObservation,
+  buildTraceSettledObservation,
   buildVcActivityObservation,
   buildVcTranscriptObservation,
 } from './core/plugins/observations/emitters.js';
@@ -42397,6 +42402,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
     });
   });
+  setTraceSettledObserver((larkAppId, resolve) => {
+    emitPluginObservationLazy(larkAppId, 'trace.settled', () => {
+      const input = resolve();
+      return input ? buildTraceSettledObservation(input) : undefined;
+    });
+  });
   // NOTE: the core-only ready line + readiness release (setCoreOnlyReady) are
   // emitted LATER, AFTER restoreActiveSessions completes — until then BOTH
   // /healthz AND the public control routes (trigger/result/insight) return 503,
@@ -46695,7 +46706,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       logger.warn(`[scheduler] durable settlement flush failed during shutdown: ${String(error)}`);
     });
     scheduler.setDurableScheduleGate(null);
+    await drainPendingTraceSettledNotifications(Math.min(2_000, remainingBudget())).catch(() => {});
     setAsyncTriggerSettlementObserver(undefined);
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     for (const watcher of durableConfigReloadWatchers) {
@@ -46799,6 +46812,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     oncallImprovement?.stop();
     ownerGroupFollower?.stop();
     setAsyncTriggerSettlementObserver(undefined);
+    // `process.on('exit')` is strictly synchronous so async drain cannot run here;
+    // graceful `shutdown` awaits `drainPendingTraceSettledNotifications` above, and
+    // abrupt exits rely on downstream cursor scanning plus `reconcileAppend`.
+    setTraceSettledObserver(undefined);
     setDefaultPluginObservationForbiddenPorts(undefined);
     stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);

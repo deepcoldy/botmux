@@ -402,6 +402,11 @@ import {
   captureOncallTraceInput, ensureSessionOncallTraceDir,
   recordOncallTraceClosedBestEffort, recordOncallTraceTurnBestEffort,
 } from '../services/oncall-trace.js';
+import {
+  hasTraceSettledObserver,
+  notifyOncallTraceSettledLazy,
+  trackTraceSettledTask,
+} from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
@@ -2007,23 +2012,40 @@ function queueOncallTraceTurn(
   });
 }
 
-function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
+export function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
   if (!larkAppId || !session?.oncallTraceDir) return;
   const now = new Date();
-  setImmediate(() => {
-    try {
-      void recordOncallTraceClosedBestEffort({
-        bot: getBot(larkAppId).config, session, reason: 'closed', now,
-        onFollowupDue: async () => {
-          const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
-          await collectOncallTraceFollowup(larkAppId, session.sessionId);
-        },
-        stillClosed: () => sessionStore.getSessionFresh(session.sessionId)?.status !== 'active',
-      });
-    } catch {
-      logger.warn('[oncall-trace] WARN resolve closed session context');
-    }
+  const expectedTraceDir = session.oncallTraceDir;
+  const sessionId = session.sessionId;
+  const task = new Promise<void>(resolve => {
+    setImmediate(() => {
+      try {
+        const bot = getBot(larkAppId).config;
+        void recordOncallTraceClosedBestEffort({
+          bot, session, reason: 'closed', now,
+          onFollowupDue: async () => {
+            const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
+            await collectOncallTraceFollowup(larkAppId, sessionId);
+          },
+          stillClosed: () => sessionStore.getSessionFresh(sessionId)?.status !== 'active',
+        }).then(() => {
+          if (!hasTraceSettledObserver()) return;
+          notifyOncallTraceSettledLazy(larkAppId, 'closed', () => {
+            let freshBot: ReturnType<typeof getBot>['config'];
+            try { freshBot = getBot(larkAppId).config; } catch { return undefined; }
+            const latest = sessionStore.getSessionFresh(sessionId);
+            if (!latest || latest.status === 'active' || latest.protectedResults
+              || freshBot.protectedResults || latest.oncallTraceDir !== expectedTraceDir) return undefined;
+            return { bot: freshBot, session: latest };
+          });
+        }).catch(() => {}).finally(resolve);
+      } catch {
+        logger.warn('[oncall-trace] WARN resolve closed session context');
+        resolve();
+      }
+    });
   });
+  trackTraceSettledTask(task);
 }
 
 function workerForkEnv(base: NodeJS.ProcessEnv, protectedEnvKeys: readonly string[] = []): NodeJS.ProcessEnv {
