@@ -17,6 +17,13 @@ export type DropdownOption<T extends string> = {
    * Lets option lists double as inline help for hard-to-name settings.
    */
   hint?: ReactNode;
+  /**
+   * Optional leading node (e.g. a 24px bot avatar) rendered at the left of the
+   * option's title/hint column. Avatar-aware layout (fixed leading box +
+   * min-width:0 text) only kicks in for options that pass it; options without
+   * it keep the exact legacy markup and spacing.
+   */
+  leading?: ReactNode;
   /** Non-selectable informational entry (e.g. a mode the current CLI can't use). */
   disabled?: boolean;
 };
@@ -100,14 +107,36 @@ export function DropdownTriggerValue(props: { label: ReactNode }): React.JSX.Ele
   return <span className="sect-sort-value">{props.label}</span>;
 }
 
+/** Item class hook: the avatar/leading layout needs a row-direction override
+ *  against the two-line hint card layout, so both Base UI implementations add it. */
+export function dropdownItemClassName(option: DropdownOption<string>): string {
+  return ['sect-sort-item', option.leading ? 'sect-sort-item-leading' : ''].filter(Boolean).join(' ');
+}
+
 export function DropdownOptionContent(props: { option: DropdownOption<string> }): React.JSX.Element {
   const { option } = props;
-  if (!option.hint) return <>{option.label}</>;
+  // Decorative by default: the option's accessible name stays the text label,
+  // and botAvatarHtml already marks the orb itself aria-hidden.
+  const leading = option.leading
+    ? <span className="sect-sort-option-leading" aria-hidden="true">{option.leading}</span>
+    : null;
+  if (!option.hint) {
+    if (!leading) return <>{option.label}</>;
+    return (
+      <>
+        {leading}
+        <span className="sect-sort-option-label">{option.label}</span>
+      </>
+    );
+  }
   return (
-    <span className="sect-sort-option">
-      <span className="sect-sort-option-title">{option.label}</span>
-      <span className="sect-sort-option-hint">{option.hint}</span>
-    </span>
+    <>
+      {leading}
+      <span className="sect-sort-option">
+        <span className="sect-sort-option-title">{option.label}</span>
+        <span className="sect-sort-option-hint">{option.hint}</span>
+      </span>
+    </>
   );
 }
 

@@ -42,6 +42,7 @@ import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
 import { syncAntigravityBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import { assertEffectiveClientAssertionCombo, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
@@ -188,7 +189,9 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'lang', configKey: 'lang', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['zh', 'en'], hint: '机器人 UI 语言 zh|en；unset 回全局默认' },
   { key: 'skillInjection', configKey: 'skillInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['global', 'prompt', 'off'], hint: 'botmux skills 注入方式（仅影响 codex/opencode 等全局 skills 目录的 CLI）：prompt=注入会话不落全局盘(默认)｜global=装进 CLI 全局目录(会被独立 CLI 看到)｜off=只留提示+botmux --help；切到/离开 global 需重启 daemon 才完全生效；unset 回机器级默认' },
   { key: 'defaultWorkingDir', configKey: 'defaultWorkingDir', kind: 'dir', effect: 'next-session', clearable: true, hint: '新话题默认工作目录（跳过仓库选择卡片）' },
+  { key: 'defaultWorkingDirAutoWorktreeFailClosed', configKey: 'defaultWorkingDirAutoWorktreeFailClosed', kind: 'boolean', effect: 'immediate', clearable: true, hint: '自动 worktree 失败时禁止回退默认目录 on|off（默认 off）：on 时非 Git 目录、fetch、分支冲突、权限或 checkout 错误都会拒绝启动并返回失败阶段/原因；仅建议不允许在共享主仓直接执行任务的 Bot 开启；显式 /tw 的失败本来就拒绝回退' },
   { key: 'defaultWorkingDirAutoWorktreeNotify', configKey: 'defaultWorkingDirAutoWorktreeNotify', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '自动创建 worktree 的进度/结果提示 on|off（默认 on）：off 仅静默普通自动「创建中/创建成功」提示；创建失败、回退默认目录等异常仍会提示，显式 /tw 等命令保留操作反馈；开启 hideLocalAddresses 时群聊提示自动省略宿主绝对路径' },
+  { key: 'turnInactivityTimeoutMs', configKey: 'turnInactivityTimeoutMs', kind: 'number', effect: 'next-session', clearable: true, min: 1, max: MAX_TURN_INACTIVITY_TIMEOUT_MS, hint: '无原生轮次超时的 CLI（如 Claude Code）的可选无活动硬超时（毫秒，正整数，默认关闭）：一半阈值先提醒，连续无工具事件/输出心跳达到硬阈值后将当前轮收敛为 ambiguous 并尝试中断；持续有活动的长任务会自动续期；下一次 worker fork 生效' },
   { key: 'brandLabel', configKey: 'brandLabel', kind: 'string', effect: 'immediate', clearable: true, hint: '卡片页脚品牌文案；unset 回默认 botmux 链接' },
   { key: 'replyFooterEnabled', configKey: 'replyFooterEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚总开关 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterBrand', configKey: 'replyFooterBrand', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚品牌签名 on|off（默认 on）；总开关关闭时保留各信息块配置' },

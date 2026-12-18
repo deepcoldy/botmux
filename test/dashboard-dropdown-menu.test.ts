@@ -1,12 +1,15 @@
 import { readFileSync } from 'node:fs';
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import TestRenderer, { act } from 'react-test-renderer';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createDropdownMenu, DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import {
   commitDropdownChoice,
+  dropdownItemClassName,
   dropdownRootClassName,
+  DropdownOptionContent,
   filterDropdownOptions,
   swallowClosedTypeahead,
   type DropdownMenuProps,
@@ -55,6 +58,58 @@ describe('DropdownMenu choice', () => {
     expect(filterDropdownOptions(options, 'Gem').map(option => option.value)).toEqual(['gemini']);
     expect(filterDropdownOptions(options, 'Gemini!')).toEqual([]);
     expect(filterDropdownOptions(options, ' ')).toBe(options);
+  });
+});
+
+describe('DropdownOptionContent leading node', () => {
+  const renderOption = (option: Parameters<typeof DropdownOptionContent>[0]['option']) =>
+    renderToStaticMarkup(React.createElement(DropdownOptionContent, { option }));
+
+  it('places the leading node before a two-line title/hint column', () => {
+    const html = renderOption({
+      value: 'a', label: 'Alpha', hint: 'alpha hint',
+      leading: React.createElement('img', { src: '/avatar.png', alt: '' }),
+    });
+    expect(html).toContain('sect-sort-option-leading');
+    expect(html).toContain('sect-sort-option-title">Alpha<');
+    expect(html).toContain('sect-sort-option-hint">alpha hint<');
+    expect(html.indexOf('/avatar.png')).toBeLessThan(html.indexOf('Alpha'));
+    // Decorative leading is hidden from assistive tech; the label stays the name.
+    expect(html).toContain('aria-hidden="true"');
+  });
+
+  it('wraps a single-line label so it can truncate beside a fixed leading box', () => {
+    const html = renderOption({
+      value: 'a', label: 'A very long bot name that should truncate',
+      leading: React.createElement('span', { className: 'orb-avatar orb-avatar-sm' }),
+    });
+    expect(html).toContain('sect-sort-option-leading');
+    expect(html).toContain('sect-sort-option-label');
+    expect(html.indexOf('orb-avatar')).toBeLessThan(html.indexOf('A very long'));
+  });
+
+  it('keeps the exact legacy markup for options without a leading node', () => {
+    expect(renderOption({ value: 'a', label: 'Alpha' })).toBe('Alpha');
+    expect(renderOption({ value: 'a', label: 'Alpha', hint: 'Hint' })).toBe(
+      '<span class="sect-sort-option"><span class="sect-sort-option-title">Alpha</span>'
+      + '<span class="sect-sort-option-hint">Hint</span></span>',
+    );
+    expect(renderOption({ value: 'a', label: 'Alpha', leading: null })).toBe('Alpha');
+  });
+
+  it('marks only leading options with the row-layout item modifier', () => {
+    expect(dropdownItemClassName({ value: 'a', label: 'Alpha' })).toBe('sect-sort-item');
+    expect(dropdownItemClassName({ value: 'a', label: 'Alpha', leading: undefined })).toBe('sect-sort-item');
+    expect(dropdownItemClassName({ value: 'a', label: 'Alpha', leading: null })).toBe('sect-sort-item');
+    expect(dropdownItemClassName({ value: 'a', label: 'Alpha', leading: 'avatar' }))
+      .toBe('sect-sort-item sect-sort-item-leading');
+  });
+
+  it('preserves the leading node on options returned by search filtering', () => {
+    const options = [{ value: 'a', label: 'Alpha', leading: 'orb-a' }, { value: 'b', label: 'Beta' }];
+    const matches = filterDropdownOptions(options, 'alp');
+    expect(matches).toHaveLength(1);
+    expect(matches[0].leading).toBe('orb-a');
   });
 });
 
