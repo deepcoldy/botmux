@@ -35,8 +35,12 @@ const BOB = 'ou_bobby';
 const OWNER = 'ou_owner';
 const SOURCE_BOT = 'ou_sourcebot';
 
+// Mint one stable expiry for the whole file: the grant path and the assertion
+// re-invoke cloudJwt, and a per-call Date.now() can straddle a second boundary
+// so the two otherwise-identical tokens differ by exp=1 (CI flake #5523).
+const CLOUD_JWT_EXP = Math.floor(Date.now() / 1000) + 3600;
 const cloudJwt = (who: string, kind = 'cloud', email?: string) =>
-  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Math.floor(Date.now() / 1000) + 3600, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
+  `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: CLOUD_JWT_EXP, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
 
 let ipc: IpcServerHandle | undefined;
 let dataDir: string;
