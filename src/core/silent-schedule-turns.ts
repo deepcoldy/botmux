@@ -10,10 +10,18 @@ export function retireSilentNextStep(session: DaemonSession['session']): void {
   delete session.silentScheduleNextStep;
 }
 
-export function reapplySilentNextStepRevocation(session: DaemonSession['session']): void {
-  if (session.silentScheduleNextStep && revokedReplies.get(session) === session.silentScheduleNextStep.replyTurnId) {
-    delete session.silentScheduleNextStep;
+export function reapplySilentNextStepRevocation(session: DaemonSession['session'], cached = session): boolean {
+  const local = revokedReplies.get(session);
+  const inherited = revokedReplies.get(cached);
+  const reply = session.silentScheduleNextStep?.replyTurnId;
+  // A rollback can join two objects that saw different replies revoked.
+  if (reply && (reply === local || reply === inherited)) {
+    retireSilentNextStep(session);
+    return true;
   }
+  // A fresh snapshot may itself become the next cache entry.
+  if (!local && inherited) revokedReplies.set(session, inherited);
+  return false;
 }
 
 // Silent schedule turn ids are intentionally retained past turn_terminal: a

@@ -224,7 +224,10 @@ export function noteTurnBlocked(
     ...(terminalStatus ? { terminalStatus } : {}),
   };
   const next = withTurnDeliveryBlock(previous, turnId, block);
-  invalidateScheduledNextStep(ds, turnId);
+  // Resolving a new blocker must not re-enable the pre-block suggestion,
+  // even if the blocker belongs to the original reply itself.
+  const held = ds.session.silentScheduleNextStep;
+  if (held && (turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(ds.session);
   ds.session.turnDeliveryBlocks = next;
   let saved: boolean;
   if (current?.turnId === turnId && attemptsMatch(current.dispatchAttempt, opts.dispatchAttempt)
@@ -430,6 +433,13 @@ export function noteTurnInputActivity(ds: DaemonSession, turnId: string, order =
   }
 }
 
+export function isTurnDisplacedByInput(ds: DaemonSession, turnId: string): boolean {
+  const latest = latestInput.get(ds);
+  if (!latest || latest.turnId === turnId) return false;
+  const admitted = admittedInputs.get(ds)?.get(turnId);
+  return latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order);
+}
+
 /** daemon 开始一轮（把输入交给 CLI）时调用。 */
 export function noteTurnStarted(ds: DaemonSession, turnId: string, at: number = Date.now()): void {
   if (turnId) remember(turnStarts, ds, turnId, at);
@@ -577,7 +587,7 @@ export function recoverTurnDeliveryBlocksFromMarkers(
     if (!turnId || !messageId || typeof at !== 'number' || !Number.isFinite(at)
       || marker.deliveryKind !== 'current_session_send' || isMaintenanceTurnId(turnId)) continue;
     const held = session.silentScheduleNextStep;
-    if (held && (marker.responseKind === 'final' || marker.taskDelivery === 'blocked')
+    if (held && marker.responseKind === 'final'
       && (turnId === held.scheduledTurnId || (at >= held.since && session.scheduledRuns?.[turnId]?.silent))) {
       retireSilentNextStep(session);
       changed = true;
@@ -591,6 +601,7 @@ export function recoverTurnDeliveryBlocksFromMarkers(
       if (!differentAttempt && old && (at < old.at || (old.resolvedAt !== undefined && at <= old.resolvedAt))) continue;
       if (session.lastTurn?.turnId === turnId && session.lastTurn.dispatchAttempt !== undefined
         && marker.dispatchAttempt !== undefined && session.lastTurn.dispatchAttempt > marker.dispatchAttempt) continue;
+      if (held && (turnId === held.scheduledTurnId || at >= held.since)) retireSilentNextStep(session);
       const reason = marker.previewText?.replace(/\s+/g, ' ').trim().slice(0, 500);
       blocks = withTurnDeliveryBlock(blocks, turnId, {
         at, messageId,
@@ -814,11 +825,7 @@ export function recordUnstartedTurnExpiry(
   const { turnId } = claim;
   if (isTurnOutcomeExcluded(ds, turnId)) return undefined;
   if (ds.currentTurnId !== turnId) return undefined;
-  const latest = latestInput.get(ds);
-  if (latest && latest.turnId !== turnId) {
-    const admitted = admittedInputs.get(ds)?.get(turnId);
-    if (latest.displacedTurnId === turnId || (admitted !== undefined && admitted < latest.order)) return undefined;
-  }
+  if (isTurnDisplacedByInput(ds, turnId)) return undefined;
   const currentAttempt = ds.turnDispatchAttemptHighWater?.turnId === turnId
     ? ds.turnDispatchAttemptHighWater.dispatchAttempt
     : undefined;

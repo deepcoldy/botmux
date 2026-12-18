@@ -47,7 +47,10 @@ import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { composeRowFromActive } from '../src/core/dashboard-rows.js';
 import { armSilentScheduledTurn, noteNonSilentTurnActivity } from '../src/core/silent-schedule-turns.js';
 import { currentNextStepTurnId } from '../src/core/reply-card-turn-ownership.js';
-import { noteFinalOutputReceipt, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers } from '../src/core/turn-outcome.js';
+import {
+  isTurnBlocked, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteHumanTurnBlockResolved,
+  noteTurnBlockedAndSettle, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers,
+} from '../src/core/turn-outcome.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { normalizeExecutionActivity } from '../src/core/execution-activity.js';
 import { sessionLastActivityAt } from '../src/dashboard/web/sessions.js';
@@ -1388,18 +1391,25 @@ describe('editable next step after a silent schedule', () => {
       lastCliInputTurnId: session.lastCliInputTurnId } as DaemonSession);
   }
 
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date'] });
+  function holdReply(replyTurnId = 'om_turn', runId = '1') {
     const at = Date.now();
-    ds.session.lastTurn = { turnId: 'om_turn', outcome: 'delivered', at: at - 1, startedAt: at - 2 };
-    ds.session.scheduledRun = { taskId: 'poll', runId: '1', turnId, silent: true };
-    ds.session.silentScheduleNextStep = { replyTurnId: 'om_turn', scheduledTurnId: turnId, at, since: at };
-    ds.session.lastCliInputTurnId = turnId;
+    const scheduledTurnId = `schedule:poll:${runId}`;
+    ds.session.lastTurn = { turnId: replyTurnId, outcome: 'delivered', at: at - 1, startedAt: at - 2 };
+    ds.session.scheduledRun = { taskId: 'poll', runId, turnId: scheduledTurnId, silent: true };
+    ds.session.silentScheduleNextStep = { replyTurnId, scheduledTurnId, at, since: at };
+    ds.session.lastCliInputTurnId = scheduledTurnId;
+    ds.currentReplyTarget!.turnId = replyTurnId;
     ds.lastMessageAt = at;
     ds.session.lastMessageAt = new Date(at).toISOString();
     sessionStore.updateSession(ds.session);
-    expect(currentNextStepTurnId(ds)).toBe('om_turn');
-    expect(restoredOwner()).toBe('om_turn');
+    expect(currentNextStepTurnId(ds)).toBe(replyTurnId);
+    expect(restoredOwner()).toBe(replyTurnId);
+    return scheduledTurnId;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    holdReply();
   });
   afterEach(() => {
     sessionStore.__testOnly_setBeforeRowPersist(undefined);
@@ -1425,6 +1435,101 @@ describe('editable next step after a silent schedule', () => {
     expect(restoredOwner()).toBeUndefined();
   });
 
+  it.each(['terminal', 'receipt', 'continuation', 'lineage'])('keeps a failed revocation through a fresh row write (%s)', async source => {
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    if (source !== 'receipt') {
+      await worker.listeners('message')[0]({ type: 'terminal_input', submitted: true, at: Date.now() });
+    } else {
+      noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    }
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    expect(restoredOwner()).toBe('om_turn');
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    if (source === 'continuation') {
+      ds.session.deploymentContinuation = { state: 'cancelled', turnId: 'om_turn' };
+      sessionStore.updateDeploymentContinuation(ds.session, undefined);
+    } else if (source === 'lineage') {
+      sessionStore.persistActiveRemoteLineageExact(ds.session.sessionId, 'remote');
+    } else {
+      sessionStore.updateSessionTag(ds.session.sessionId, tag => tag);
+    }
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it.each(['before', 'after', 'between replies'])('keeps revocation when the cached object changes %s', when => {
+    const id = ds.session.sessionId;
+    let current = turnId;
+    if (when === 'between replies') {
+      noteFinalOutputReceipt(ds, turnId, { text: 'first' });
+      vi.setSystemTime(Date.now() + 1000);
+      current = holdReply('om_later', '2');
+    }
+    const snapshot = sessionStore.getSessionFresh(id)!;
+    if (when !== 'after') sessionStore.updateSession(snapshot);
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, current, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    if (when === 'after') sessionStore.updateSession(sessionStore.getSessionFresh(id)!);
+    sessionStore.updateSessionTag(id, tag => tag);
+    if (when === 'after') sessionStore.updateSession(snapshot);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('does not revive the held reply on re-entry into an existing shadow lane', () => {
+    const source = sessionStore.createSession('oc_parent', 'om_source', 'principal', 'group', 'thread');
+    Object.assign(source, { larkAppId: APP, ownerUnionId: 'on_source', ownerOpenId: 'ou_source', workingDir: config.session.dataDir });
+    sessionStore.updateSession(source);
+    expect(sessionStore.ensurePrincipalLaneSource({ sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' } }).status).toBe('ready');
+    const enter = () => sessionStore.ensureShadowPrincipalLane({ sourceSessionId: source.sessionId,
+      identity: { larkAppId: APP, unionId: 'on_b', openId: 'ou_b' } });
+    const lane = enter();
+    if (lane.status !== 'ready') throw new Error(lane.status);
+    ds.session = lane.session;
+    holdReply();
+    sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
+    noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
+    sessionStore.__testOnly_setBeforeRowPersist(undefined);
+    expect(enter()).toMatchObject({ status: 'ready', created: false });
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('ignores a delayed blocker sent before the held reply', () => {
+    const sentAt = Date.now() - 1000;
+    vi.setSystemTime(Date.now() + 30_000);
+    expect(noteTurnBlockedAndSettle(ds, 'om_older', 'om_old_block', sentAt)).toBe(true);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual(['om_turn', 'om_turn']);
+  });
+
+  it.each(['result', 'human'])('does not revive a blocked reply after %s resolution', resolution => {
+    const at = Date.now() + 10;
+    expect(noteTurnBlockedAndSettle(ds, 'om_turn', 'om_block', at)).toBe(true);
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
+    if (resolution === 'human') {
+      expect(noteHumanTurnBlockResolved(ds, 'om_followup', at + 1, 'om_turn')).toBe(true);
+    } else {
+      noteExplicitTaskReceipt(ds, { turnId: 'om_turn', taskDelivery: 'result',
+        responseKind: 'auxiliary', messageId: 'om_result', sentAtMs: at + 1 });
+    }
+    expect(isTurnBlocked(ds, 'om_turn')).toBe(false);
+    expect([currentNextStepTurnId(ds), restoredOwner()]).toEqual([undefined, undefined]);
+  });
+
+  it('does not revive the held reply when recovering its blocker and result from markers', () => {
+    const dir = join(config.session.dataDir, 'turn-sends');
+    mkdirSync(dir, { recursive: true });
+    const session = sessionStore.getSessionFresh(ds.session.sessionId)!;
+    const marker = { turnId: 'om_turn', deliveryKind: 'current_session_send', responseKind: 'auxiliary' };
+    writeFileSync(join(dir, `${session.sessionId}.jsonl`), [
+      JSON.stringify({ ...marker, messageId: 'om_block', taskDelivery: 'blocked', sentAtMs: Date.now() }),
+      JSON.stringify({ ...marker, messageId: 'om_result', taskDelivery: 'result', sentAtMs: Date.now() + 1 }),
+    ].join('\n'));
+    expect(recoverTurnDeliveryBlocksFromMarkers(session, config.session.dataDir)).toBe(true);
+    expect(session.turnDeliveryBlocks?.om_turn?.resolvedBy).toBe('om_result');
+    sessionStore.updateSession(session);
+    expect(restoredOwner()).toBeUndefined();
+  });
+
   it('keeps a revocation through another failed session write before storage recovers', () => {
     sessionStore.__testOnly_setBeforeRowPersist(() => { throw new Error('offline'); });
     noteFinalOutputReceipt(ds, turnId, { text: 'visible' });
@@ -1433,6 +1538,19 @@ describe('editable next step after a silent schedule', () => {
     sessionStore.__testOnly_setBeforeRowPersist(undefined);
     sessionStore.updateSession(ds.session);
     expect(restoredOwner()).toBeUndefined();
+  });
+
+  it.each(['direct_submit_started', 'screen_update'] as const)('rejects takeover via %s before the first fire', async type => {
+    delete ds.session.silentScheduleNextStep;
+    delete ds.session.scheduledRun;
+    ds.session.lastCliInputTurnId = ds.currentTurnId = ds.lastTurnTerminalTurnId = 'om_turn';
+    ds.lastTurnTerminalStatus = 'completed';
+    sessionStore.updateSession(ds.session);
+    expect(currentNextStepTurnId(ds)).toBe('om_turn');
+    vi.setSystemTime(Date.now() + 5000);
+    if (type === 'screen_update') await screenUpdate('working', undefined, { directSubmit: true, turnId: undefined });
+    else await worker.listeners('message')[0]({ type, directSubmitId: 'submit' });
+    expect(currentNextStepTurnId(ds)).toBeUndefined();
   });
 
   it.each(['direct_submit_started', 'screen_update'] as const)('recognizes a direct submit via %s alone', async type => {

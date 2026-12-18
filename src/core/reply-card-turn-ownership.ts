@@ -6,7 +6,7 @@
 import type { DaemonSession } from './types.js';
 import { normalizeLastTurn } from './session-task-status.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
-import { isTurnBlocked, revokeScheduledNextStep } from './turn-outcome.js';
+import { isTurnBlocked, isTurnDisplacedByInput, revokeScheduledNextStep } from './turn-outcome.js';
 
 interface ReplyCardTurnOwner {
   turnId: string;
@@ -14,6 +14,15 @@ interface ReplyCardTurnOwner {
 }
 
 const owners = new WeakMap<DaemonSession, ReplyCardTurnOwner>();
+const supersededByDirectSubmit = new WeakMap<DaemonSession, string>();
+
+export function noteNextStepDirectSubmit(ds: DaemonSession): void {
+  // A hook or screen frame can arrive before the first silent fire, when
+  // there is no persisted hold yet and no terminal_input timestamp.
+  const reply = ds.session.silentScheduleNextStep?.replyTurnId ?? currentReplyCardTurnId(ds) ?? ds.session.lastTurn?.turnId;
+  if (reply) supersededByDirectSubmit.set(ds, reply);
+  revokeScheduledNextStep(ds);
+}
 
 export function noteReplyCardTurnOwner(ds: DaemonSession, turnId: string): void {
   if (ds.session.silentScheduleNextStep && ds.session.silentScheduleNextStep.replyTurnId !== turnId) {
@@ -54,7 +63,8 @@ export function currentNextStepTurnId(ds: DaemonSession): string | undefined {
   }
 
   const turnId = current ?? last?.turnId;
-  if (!turnId || isTurnBlocked(ds, turnId) || lineage.some(id => id !== undefined && id !== turnId)) return;
+  if (!turnId || supersededByDirectSubmit.get(ds) === turnId || isTurnDisplacedByInput(ds, turnId)
+    || isTurnBlocked(ds, turnId) || lineage.some(id => id !== undefined && id !== turnId)) return;
   // A human input can be admitted before its attachments and CLI payload are ready.
   if (last?.turnId === turnId && humanActivity > last.at) return;
   // Exact input/routing lineage wins over the turn's own slightly later activity stamp.

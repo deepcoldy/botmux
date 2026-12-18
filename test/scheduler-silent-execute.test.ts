@@ -240,6 +240,7 @@ vi.mock('../src/adapters/hook-installer.js', () => ({
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
+import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { markSessionActivity } from '../src/core/session-activity.js';
 import { noteTurnBlockedAndSettle, noteTurnInputActivity, recordTurnOutcome, recoverTurnDeliveryBlocksFromMarkers } from '../src/core/turn-outcome.js';
 import { createTaskWithOptionalPrecondition, updateTaskWithOptionalPrecondition } from '../src/core/schedule-precondition-config.js';
@@ -1433,6 +1434,23 @@ describe('executeScheduledTask — live-session injection', () => {
     if (mode === 'lost silence') ds.session.scheduledRuns![last].silent = false;
     expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
     expect(sendWorkerInputMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a thread suggestion displaced at the exact delivery millisecond before the first fire', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { ds, fire, accept } = scheduledNextStep('thread');
+      ds.session.lastTurn!.at = Date.now();
+      noteTurnInputActivity(ds, 'om_intervening');
+      markSessionActivity(ds, Date.now(), { human: true });
+      ds.session.quoteTargetId = 'om_intervening';
+      beginReplyTargetTurn(ds, ROOT, 'om_intervening', new Date().toISOString(), { senderOpenId: 'ou_owner' });
+      vi.setSystemTime(Date.now() + 100);
+      await fire('first');
+      expect(await accept()).toMatchObject({ ok: false, reason: 'stale_next_step' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects a signed suggestion when a human message is admitted in the same millisecond as the fire', async () => {

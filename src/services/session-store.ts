@@ -2240,7 +2240,7 @@ export function persistActiveRemoteLineagesExactBatch(
             ...fresh.session,
             riffParentTaskId: u.targetTaskId ?? undefined,
           };
-          const json = JSON.stringify(next);
+          const json = serializeOwnedSessionUpdate(next);
           if (json !== fresh.raw) {
             update.run(sessionStatusText(next), json, u.sessionId);
             changed = true;
@@ -2300,6 +2300,12 @@ export function persistActiveRemoteLineagesExactBatch(
   }
 }
 
+// Exact metadata writers bypass persistRow but still rewrite the entire row.
+function serializeOwnedSessionUpdate(row: Session): string {
+  reapplySilentNextStepRevocation(row, sessions.get(row.sessionId));
+  return JSON.stringify(row);
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
@@ -2323,6 +2329,9 @@ function persistRow(session: Session, options: {
   // Retirement is a terminal invariant even when the durable row has no marker yet.
   if (session.workspaceRetirement && session.status !== 'closed') throw new Error('workspace_retired');
   testOnlyBeforeRowPersist?.(session.sessionId);
+  // A fresh transaction row can predate a failed revocation. Strip the held
+  // reply before either the durable write or the post-commit cache refresh.
+  reapplySilentNextStepRevocation(session, sessions.get(session.sessionId));
   const existing = ownStore.selectRow.get(session.sessionId) as { row: string } | undefined;
   let durableWasActive = false;
   let durableChatId: string | undefined;
@@ -3611,7 +3620,7 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
       for (const target of new Set([session, cached].filter((s): s is Session => !!s))) {
         for (const key of Object.keys(target)) delete (target as unknown as Record<string, unknown>)[key];
         Object.assign(target, durable);
-        reapplySilentNextStepRevocation(target);
+        reapplySilentNextStepRevocation(target, target === session ? cached : session);
       }
     }
     throw error;
@@ -3656,7 +3665,7 @@ export function recordNativeStatusRelayWitness(
 
   if (!isDeepStrictEqual(witness, durable.nativeStatusRelayWitness)) {
     durable.nativeStatusRelayWitness = witness;
-    const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+    const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
     if (Number(result.changes) !== 1) return false;
   }
   session.nativeStatusRelayWitness = structuredClone(witness);
@@ -3688,7 +3697,7 @@ export function replaceRetiredNativeStatusRelayTarget(
 
   delete durable.nativeStatusRelayWitness;
   durable.persistentBackendTarget = target;
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) return false;
   delete session.nativeStatusRelayWitness;
   session.persistentBackendTarget = structuredClone(target);
@@ -3716,7 +3725,7 @@ export function updateDeploymentContinuation(
     throw new Error('continuation authority changed');
   }
   durable.deploymentContinuation = structuredClone(session.deploymentContinuation);
-  const result = db.updateExact.run(sessionStatusText(durable), JSON.stringify(durable), session.sessionId, hit.row);
+  const result = db.updateExact.run(sessionStatusText(durable), serializeOwnedSessionUpdate(durable), session.sessionId, hit.row);
   if (Number(result.changes) !== 1) throw new Error('continuation session changed concurrently');
   const cached = sessions.get(session.sessionId);
   if (cached) cached.deploymentContinuation = structuredClone(durable.deploymentContinuation);
@@ -4358,6 +4367,7 @@ export function ensurePrincipalLaneSource(args: {
     const hit = store.selectRow.get(args.sourceSessionId) as { row: string } | undefined;
     if (!hit) throw new Error(`principal-lane source session not found: ${args.sourceSessionId}`);
     const sourceSession = JSON.parse(hit.row) as Session;
+    reapplySilentNextStepRevocation(sourceSession, sessions.get(args.sourceSessionId));
     if (sourceSession.status !== 'active') throw new Error('principal-lane source session is not active');
     if (sourceSession.principalLaneDisabledReason) {
       return { status: 'disabled', reason: sourceSession.principalLaneDisabledReason };
@@ -5583,6 +5593,8 @@ export function ensureShadowPrincipalLane(args: {
         'UPDATE principal_lane_aliases SET canonical_principal_key = ?, updated_at = ? '
         + 'WHERE source_session_id = ? AND lane_id = ?',
       ).run(binding.principalKey, now, args.sourceSessionId, laneId);
+      // Re-entering an unchanged lane also replaces its cached session.
+      if (reapplySilentNextStepRevocation(child, sessions.get(child.sessionId))) persistRow(child);
       return { status: 'ready', created: false, lane: binding, session: child, worktree };
     }
 
@@ -6592,7 +6604,7 @@ export function persistActiveRemoteLineageExact(
       inTxn = true;
       const hit = select.get(sessionId) as { row: string } | undefined;
       const next = applyChecksAndBuildNext(hit ? JSON.parse(hit.row) as Session : undefined);
-      const json = JSON.stringify(next);
+      const json = serializeOwnedSessionUpdate(next);
       if (json !== hit!.row) {
         testOnlyBeforeRowPersist?.(sessionId);
         db.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')

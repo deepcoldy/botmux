@@ -41,6 +41,7 @@ import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-tu
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
+import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -257,6 +258,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   // handler in rate-limit-notify. Unrelated source slices use a miss rather
   // than materializing a partial module-local recovery ledger.
   if (key === 'noteDirectInputSubmission') return () => false;
+  if (key === 'noteNextStepDirectSubmit') return noteNextStepDirectSubmit;
   // #4450 auto-title poller / title-patch seams for sliced worker-pool handlers.
   if (key === 'cliAutoTitlePoller') return scope[key] ??= { trigger: () => {}, dispose: () => {} };
   if (key === 'scheduleStreamingCardTitlePatch') return scope[key] ??= () => false;
