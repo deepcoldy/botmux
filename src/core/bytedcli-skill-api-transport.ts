@@ -6,6 +6,7 @@ import { BytedcliBrokerError, type BytedcliChildResult } from './bytedcli-broker
 import type { BytedcliCredentialLease } from './bytedcli-broker-credentials.js';
 import type { SkillApiDescriptor } from './bytedcli-skill-api.js';
 import { bytedcliHostNetworkEnvironment } from './bytedcli-host-network.js';
+import { parseBytedcliHostApiProxyRoutes, type BytedcliHostApiProxyRoute } from './bytedcli-host-api-proxy.js';
 import { safeDutyPlan } from './bytedcli-duty-plan.js';
 import { parseBytedcliUpstreamDiagnostics, type BytedcliUpstreamDiagnostics } from '../cli/bytedcli-exec-protocol.js';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -245,8 +246,10 @@ function dutyCodeFailure(data: any): boolean {
 export const BYTEDCLI_ERROR_BODY_TIMEOUT_MS = 5000;
 /** Frozen daemon networking only. Never consult Agent/process env at dispatch.
  * Node HTTPS does not follow redirects. A fresh agent prevents shared cookies. */
-export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest): BytedcliHostApiRunner {
+export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>, stillCurrent: () => boolean, requestTransport: typeof httpsRequest = httpsRequest,
+  apiProxyRoutes: readonly BytedcliHostApiProxyRoute[] = []): BytedcliHostApiRunner {
   const env = bytedcliHostNetworkEnvironment(network);
+  const routes = new Map(parseBytedcliHostApiProxyRoutes(JSON.stringify(apiProxyRoutes)).map(route => [route.hostname, route.proxy]));
   const proxy = env.https_proxy ?? env.HTTPS_PROXY ?? env.http_proxy ?? env.HTTP_PROXY ?? '';
   const noProxy = (env.no_proxy ?? env.NO_PROXY ?? '').split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
   const proxyUrl = proxy ? new URL(proxy) : undefined;
@@ -255,6 +258,8 @@ export function createBytedcliHostApiRunner(network: Readonly<NodeJS.ProcessEnv>
     ...(env.NODE_EXTRA_CA_CERTS ? [readFileSync(env.NODE_EXTRA_CA_CERTS, 'utf8')] : [])]);
   const proxyFor = (url: string) => {
     const target = new URL(url); const host = target.hostname.toLowerCase();
+    const dedicated = routes.get(host);
+    if (dedicated) return dedicated;
     return noProxy.some(rule => rule === '*' || rule === host || rule === `${host}:${target.port || '443'}`
       || rule.startsWith('.') && host.endsWith(rule)) ? '' : proxy;
   };
