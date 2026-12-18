@@ -148,6 +148,8 @@ export class WecomBridge {
   /** Last queued whole-group /revoke per chat. The serial lane decides every
    * earlier one first. Schedules run off the lane and must not overtake it. */
   readonly pendingGroupRevocations = new Map<string, AbortSignal>();
+  /** Only outstanding schedule POSTs, by run id. Recovery requests stay independent. */
+  readonly pendingScheduleAdmissions = new Map<string, { chatId: string; controller: AbortController }>();
   /** Deterministic synthetic Worker message ids whose `receive` admission is
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */
@@ -338,6 +340,7 @@ export class WecomBridge {
 
   halt(): void {
     this.halted = true;
+    for (const pending of this.pendingScheduleAdmissions.values()) pending.controller.abort();
   }
 
   /** The signed request can confirm the paired owner, never pick a chat or supply content. */

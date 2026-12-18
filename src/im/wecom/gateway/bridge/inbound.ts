@@ -989,6 +989,9 @@ async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: s
       state.epoch++;
     }
     delete this.state.scheduleGroups?.[scope];
+    for (const pending of this.pendingScheduleAdmissions.values()) {
+      if (pending.chatId === message.conversationId) pending.controller.abort('revoke');
+    }
     return saveThenReply.call(this, ctx, '已关闭本群对话授权，单独授予的权限不变。');
   }
   const [userId, rights = 'talk', extra] = target.split(/\s+/);

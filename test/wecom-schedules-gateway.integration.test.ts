@@ -103,7 +103,7 @@ it('delivers a signed Dashboard schedule on the original group socket and waits 
       return row;
     }, { timeout: 10_000 });
     const create = { action: 'create' as const, createRequestId: 'a'.repeat(32),
-      name: 'Sample', schedule: 'every 1h', prompt: 'fixture-input', chatId };
+      name: 'Sample', schedule: 'every 1h', prompt: 'fixture-input', chatId, expectedGroupRevision: bot.groups[0].revision };
     expect(await dashboard.schedule(bot.connectionId, { ...create, chatId: 'unknown' }))
       .toMatchObject({ ok: false, error: 'wecom_schedule_group_unavailable' });
     const created = await dashboard.schedule(bot.connectionId, create);
@@ -111,7 +111,7 @@ it('delivers a signed Dashboard schedule on the original group socket and waits 
     const id = created.task.id;
     expect(await dashboard.schedule(bot.connectionId, create)).toMatchObject({ ok: true, task: { id } });
     expect((await dashboard.listSchedules()).bots[0].tasks).toHaveLength(1);
-    const run = { action: 'run' as const, id, expectedRevision: created.task.revision };
+    const run = { action: 'run' as const, id, expectedRevision: created.task.revision, expectedLastRunId: null };
     expect(await dashboard.schedule(bot.connectionId, run)).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(socket.deliveries).toHaveLength(1), { timeout: 10_000 });
     const [delivery] = socket.deliveries;

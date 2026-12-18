@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import * as scheduler from '../../../core/scheduler.js';
 import { ScheduleAuthorityStore } from '../../../services/schedule-authority-store.js';
 import {
-  appendScheduleRunLog, findScheduleRunTrigger, queryScheduleRunLogs, type ScheduleRunLogEntry,
+  appendMissingScheduleRunLogs, queryScheduleRunLogs, retainedNativeScheduleLogs, type ScheduleRunLogEntry,
 } from '../../../services/schedule-run-log-store.js';
 import { setScheduleScope } from '../../../services/schedule-store.js';
 import type { ScheduledTask } from '../../../types.js';
@@ -33,12 +33,12 @@ const uncertain = 'wecom_schedule_delivery_uncertain';
 // A second connection must never replace the first one's running callbacks.
 let active = false;
 
-/** Editing replaces the whole definition. Ignore runtime changes such as
- * ticks and pauses. A revocation invalidates an open editor even when the
- * same group is granted again before that editor saves. */
+/** A tick does not invalidate an editor. Operator changes and revocations
+ * do, even when the same settings or group are restored before saving. */
 function definitionRevision(task: ScheduledTask, liveGrant: string | undefined): string {
   return createHash('sha256').update(JSON.stringify([
-    task.larkAppId, task.id, task.name, task.prompt, task.schedule, task.chatId, task.nativeGroupRevision, liveGrant,
+    task.larkAppId, task.id, task.name, task.prompt, task.schedule, task.chatId,
+    task.nativeGroupRevision, liveGrant, task.nativeControlRevision,
   ])).digest('hex');
 }
 
@@ -73,35 +73,6 @@ function logEntry(id: string, context: scheduler.ScheduleExecutionContext, error
   };
 }
 
-function writeLog(scope: string, entry: ScheduleRunLogEntry, retry = false): boolean {
-  try {
-    if (retry && findScheduleRunTrigger(entry.taskId, entry.id, scope)) return true;
-    appendScheduleRunLog(entry, scope);
-    return true;
-  } catch {
-    // A history I/O failure after an ACK is never a reason to retry a send.
-    console.error('[wecom] 无法写入定时任务执行记录');
-    return false;
-  }
-}
-
-function interruptedRun(scope: string, task: ScheduledTask) {
-  const { id, lastRunId, lastRunAt } = task;
-  if (lastRunId && lastRunAt) {
-    try {
-      const [entry] = queryScheduleRunLogs(id, { limit: 1 }, scope).logs;
-      if (entry?.id === lastRunId) {
-        if (entry.outcome === 'model_dispatched') return { success: true } as const;
-        return { success: false, error: entry.errorCode ?? uncertain } as const;
-      }
-      writeLog(scope, logEntry(id, {
-        runId: lastRunId, startedAt: lastRunAt, trigger: task.nativeRunTrigger ?? 'scheduler',
-      }, uncertain));
-    } catch { /* No trustworthy confirmation for this exact run. */ }
-  }
-  return { success: false, error: uncertain } as const;
-}
-
 export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connected: () => boolean) {
   const { connectionId, coreIdentity, botId } = bridge.options;
   if (active || !connectionId || !coreIdentity) throw new Error(unavailable.error);
@@ -110,15 +81,69 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
   const scope = 'wecom_' + wecomScheduleConnectionId(connectionId, botId, coreIdentity);
   const authority = ScheduleAuthorityStore.open(botRoot);
   const stopSignal = new AbortController();
-  // null until the outcome is known. Keep a failed write only until cleanup
-  // finishes or the gateway stops, whichever comes first.
+  // null until the outcome is known. Retain a failed write in memory as well
+  // until cleanup finishes, in case both storage paths were temporarily down.
   const executing = new Map<string, ScheduleRunLogEntry | null>();
   const usable = () => !stopSignal.signal.aborted && !bridge.halted && !bridge.poisoned && connected();
 
-  function finishLog(runId: string): void {
+  // Save only undelivered *history* in the authority row. Neither a failed
+  // append nor a failed queue cleanup after an append may retry the send.
+  function writeLog(task: ScheduledTask, entry?: ScheduleRunLogEntry): 'logged' | 'queued' | 'unavailable' {
+    const pending = task.nativePendingLogs ?? [];
+    const batch = retainedNativeScheduleLogs(task, entry);
+    let written = false;
+    try {
+      if (batch.length) appendMissingScheduleRunLogs(task.id, batch, scope);
+      written = true;
+    } catch {
+      console.error('[wecom] 无法写入定时任务执行记录');
+    }
+    if (written ? pending.length : entry && !pending.some(row => row.id === entry.id)) {
+      try {
+        authority.updateTask(scope, task.id, live => live.lastRunId === task.lastRunId
+          ? { ...live, nativePendingLogs: written ? undefined : batch } : undefined);
+      } catch {
+        console.error('[wecom] 无法更新定时任务待补写记录');
+        if (!written) return 'unavailable';
+      }
+    }
+    return written ? 'logged' : 'queued';
+  }
+
+  function interruptedRun(task: ScheduledTask) {
+    const { id, lastRunId, lastRunAt } = task;
+    if (lastRunId && lastRunAt) {
+      let entry: ScheduleRunLogEntry | undefined = task.nativePendingLogs?.find(row => row.taskId === id && row.id === lastRunId);
+      if (!entry) {
+        try {
+          [entry] = queryScheduleRunLogs(id, { limit: 1 }, scope).logs;
+        } catch { /* No trustworthy confirmation for this exact run. */ }
+      }
+      if (entry?.id === lastRunId) {
+        if (entry.outcome === 'model_dispatched') return { success: true } as const;
+        return { success: false, error: entry.errorCode ?? uncertain } as const;
+      }
+      const interrupted = logEntry(id, {
+        runId: lastRunId, startedAt: lastRunAt, trigger: task.nativeRunTrigger ?? 'scheduler',
+      }, uncertain);
+      if (writeLog(task, interrupted) === 'unavailable') {
+        return { success: false, error: uncertain, nativePendingLog: interrupted } as const;
+      }
+    }
+    return { success: false, error: uncertain } as const;
+  }
+
+  function finishLog(runId: string): ScheduleRunLogEntry | undefined {
     const pending = executing.get(runId);
     executing.delete(runId);
-    if (pending) writeLog(scope, pending, true);
+    if (!pending) return;
+    try {
+      const task = scheduler.getRuntimeTask(pending.taskId, scope);
+      if (task?.lastRunId === runId && writeLog(task, pending) === 'unavailable') return pending;
+    } catch {
+      console.error('[wecom] 无法读取定时任务待补写记录');
+      return pending;
+    }
   }
 
   async function execute(task: ScheduledTask, context: scheduler.ScheduleExecutionContext): Promise<void> {
@@ -138,7 +163,7 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
     const record = (error?: string) => {
       if (executing.get(context.runId) !== null || stopSignal.signal.aborted) return;
       const entry = logEntry(id, context, error);
-      if (writeLog(scope, entry)) executing.delete(context.runId);
+      if (writeLog(task, entry) === 'logged') executing.delete(context.runId);
       else executing.set(context.runId, entry);
     };
     try {
@@ -155,7 +180,9 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
       record(error);
       throw new Error(error);
     } finally {
-      finishLog(context.runId);
+      // If neither store accepted the receipt, carry it through the existing
+      // settlement retry. No part of a message is sent during that retry.
+      context.nativePendingLog = finishLog(context.runId);
     }
   }
 
@@ -167,14 +194,14 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
     const grants = new Map(targets.map(group => [group.chatId, group.revision]));
     const snapshot = (task: ScheduledTask) => publicTask(task, grants.get(task.chatId));
     if (action === 'list') {
-      const groups = targets.map(({ chatId, name }) => ({ chatId, name }));
+      const groups = targets.map(({ chatId, name, revision }) => ({ chatId, name, revision }));
       return { ok: true, tasks: authority.listTasks(scope).map(snapshot), groups, timeZone: scheduleTimeZone() };
     }
     const task = id && scheduler.getRuntimeTask(id, scope);
     if (action !== 'create' && !task) return missing;
     // The gateway is the sole writer for its scope. Keep the live checks
     // and the corresponding update or claim synchronous, with no await.
-    if (task && (action === 'update' || action === 'run')
+    if (task && (action === 'update' || action === 'resume' || action === 'run' || action === 'delete')
       && input.expectedRevision !== definitionRevision(task, grants.get(task.chatId))) return stale;
     if (action === 'create' || action === 'update') {
       if (task && task.lastStatus === 'running') return running;
@@ -184,7 +211,9 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
       if (!name || name.length > 100 || /[\x00-\x1f]/.test(name) || !prompt || prompt.length > 8000
         || prompt.includes('\0') || !schedule || schedule.length > 128 || !input.chatId) return invalid;
       const grant = grants.get(input.chatId);
-      if (!grant) return noGroup;
+      // A draft can outlive a revoke and re-grant, including when switching
+      // to a different group without changing the existing task's revision.
+      if (!grant || input.expectedGroupRevision !== grant) return noGroup;
       const fields = { name, prompt, schedule, chatId: input.chatId };
       const binding = { nativeGroupRevision: grant };
       if (!task) {
@@ -217,16 +246,21 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
     } else {
       if (!task) return missing;
       if (action === 'logs') {
+        if (writeLog(task) !== 'logged') return unavailable;
         const { logs, total, hasMore } = queryScheduleRunLogs(task.id, input, scope);
         return { ok: true, logs, total, hasMore };
       }
       if (action === 'delete') {
         if (!scheduler.removeTaskForDashboard(task.id).ok) return missing;
-        if (task.lastRunId) executing.delete(task.lastRunId);
+        if (task.lastRunId) {
+          executing.delete(task.lastRunId);
+          bridge.pendingScheduleAdmissions.get(task.lastRunId)?.controller.abort();
+        }
         return { ok: true };
       }
       if (action === 'pause') {
-        scheduler.setEnabled(task.id, false);
+        if (!scheduler.setEnabled(task.id, false).ok) return unavailable;
+        if (task.lastRunId) bridge.pendingScheduleAdmissions.get(task.lastRunId)?.controller.abort();
       } else {
         if (task.lastStatus === 'running') return running;
         if (!task.nativeGroupRevision || grants.get(task.chatId) !== task.nativeGroupRevision) return noGroup;
@@ -238,6 +272,9 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
           if (task.lastError === uncertain) {
             if (!task.lastRunId || input.confirmRunId !== task.lastRunId) return { ok: false, error: uncertain };
           } else if (input.confirmRunId !== undefined) return stale;
+          // runNow commits a new lastRunId before dispatch. A replay of this
+          // request after a lost reply (even across restarts) cannot claim again.
+          if (input.expectedLastRunId !== (task.lastRunId ?? null)) return stale;
         }
         const result = action === 'run' ? scheduler.runNow(task.id) : scheduler.setEnabled(task.id, true);
         if (!result.ok) return unavailable;
@@ -266,7 +303,8 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
     scheduler.setOwnerFilter(scope, false);
     scheduler.setScheduleAuthorityStore(authority);
     scheduler.setExecuteCallback(execute);
-    scheduler.startScheduler({ interruptedRun: task => interruptedRun(scope, task) });
+    for (const task of authority.listTasks(scope)) writeLog(task);
+    scheduler.startScheduler({ interruptedRun });
     return { request, stop };
   } catch (error) {
     stop();

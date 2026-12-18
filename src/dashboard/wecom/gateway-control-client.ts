@@ -1,6 +1,7 @@
 import { createDaemonClient } from '../daemon-internal-client.js';
 import {
   WECOM_GATEWAY_CONTROL_PATHS,
+  wecomScheduleFailure,
   type WecomControlResult,
   type WecomOnboardingTipsRequest,
   type WecomScheduleControlRequest,
@@ -50,15 +51,14 @@ export async function requestWecomSchedule(input: WecomScheduleControlRequest & 
       method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.schedules, body, retries: 0,
     });
     const result = response.body as WecomScheduleResult;
-    if (response.status === 200 && result?.ok === true) return result;
-    if (result?.ok === false && /^wecom_schedule_[a-z_]+$/.test(result.error)) {
-      return { ok: false, error: result.error };
+    if (response.status === 200 && result?.ok === true
+      && (body.request.action !== 'create' || (typeof result.task?.id === 'string' && result.task.id))) return result;
+    if (result?.ok === false && response.status >= 400 && response.status < 500 && response.status !== 408) {
+      if (result.error === 'unauthorized' || result.error === 'stale_instance') {
+        return { ok: false, error: 'wecom_schedule_unavailable' };
+      }
+      if (response.status === 400 || response.status === 409) return wecomScheduleFailure(body.request, result.error);
     }
-  } catch {
-    // A lost reply can follow a committed change. Never retry a write.
-    if (!['list', 'logs'].includes(body.request.action)) {
-      return { ok: false, error: 'wecom_schedule_uncertain' };
-    }
-  }
-  return { ok: false, error: 'wecom_schedule_unavailable' };
+  } catch { /* A transport failure can follow a committed change. Never retry a write. */ }
+  return wecomScheduleFailure(body.request);
 }

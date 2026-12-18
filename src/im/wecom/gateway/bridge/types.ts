@@ -49,7 +49,7 @@ export interface BridgeTransport {
 }
 
 /** The guard invokes dispatch in the same turn as its last authorization check. */
-export type WecomTriggerGuard = (dispatch: () => Promise<TriggerResponse>) => Promise<TriggerResponse>;
+export type WecomTriggerGuard = (dispatch: (signal?: AbortSignal) => Promise<TriggerResponse>) => Promise<TriggerResponse>;
 
 export interface WecomCore {
   asks?(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;

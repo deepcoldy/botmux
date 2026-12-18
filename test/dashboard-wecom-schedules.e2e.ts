@@ -25,7 +25,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   let browser: Browser;
   let page: Page;
   let bundle: string;
-  let current: typeof task | undefined;
+  let current: (Omit<typeof task, 'lastRunId'> & { lastRunId?: string }) | undefined;
+  let alternateGrant: string;
   let uncertain: boolean;
   let nextCreateFailure: 'uncertain' | 'network' | 'invalid_time' | undefined;
   const created = new Map<string, WecomScheduleRequest>();
@@ -70,6 +71,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   beforeEach(async () => {
     requests.length = unexpected.length = 0;
     current = undefined;
+    alternateGrant = '4'.repeat(64);
     uncertain = true;
     nextCreateFailure = undefined;
     created.clear();
@@ -99,11 +101,13 @@ describe('Dashboard WeCom schedules in Chromium', () => {
       if (path === endpoint) {
         if (page.url().includes('?guest')) unexpected.push(path);
         return route.fulfill({ json: { unavailableCount: 0, bots: [
-          { connectionId: first, name: '测试助手', timeZone: 'UTC', groups: [{ name: 'group-test', chatId: 'group-test' }],
+          { connectionId: first, name: '测试助手', timeZone: 'UTC', groups: [{ name: 'group-test', chatId: 'group-test', revision: '9'.repeat(64) }],
             tasks: mixed ? [{ ...task, name: '每日测试检查', prompt: '列出当前失败的测试用例。', chatId: 'group-test',
               parsed: { kind: 'cron', display: '0 1 * * *' }, schedule: '0 1 * * *', lastStatus: 'ok' }] : [] },
           { connectionId: second, name: '构建助手', timeZone: 'Asia/Shanghai',
-            groups: [definition.chatId, 'group-alt'].map(chatId => ({ name: chatId, chatId })),
+            groups: [definition.chatId, 'group-alt'].map(chatId => ({
+              name: chatId, chatId, revision: chatId === 'group-alt' ? alternateGrant : '5'.repeat(64),
+            })),
             tasks: current ? [uncertain ? { ...current, lastError: run.error, lastStatus: 'error' } : { ...current, lastStatus: 'ok' }] : [] },
         ] } });
       }
@@ -137,21 +141,29 @@ describe('Dashboard WeCom schedules in Chromium', () => {
           }
         }
         if (data.action === 'update' && current && data.name && data.chatId) {
-          if (data.expectedRevision !== current.revision) {
+          if (data.expectedRevision !== current.revision
+            || (data.chatId !== current.chatId && data.chatId === 'group-alt' && data.expectedGroupRevision !== alternateGrant)) {
             return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
           }
           current = { ...current, name: data.name, chatId: data.chatId, revision: '2'.repeat(64) };
         }
-        if (data.action === 'run' && current) {
+        if ((data.action === 'run' || data.action === 'resume' || data.action === 'delete') && current) {
           if (data.expectedRevision !== current.revision) {
             return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
           }
+        }
+        if (data.action === 'run' && current) {
           if (uncertain && data.confirmRunId !== current.lastRunId) {
             return route.fulfill({ status: 409, json: { ok: false, error: run.error } });
           }
+          if (data.expectedLastRunId !== (current.lastRunId ?? null)) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
+          }
         }
         if (data.action === 'delete') current = undefined;
-        if ((data.action === 'pause' || data.action === 'resume') && current) current.enabled = data.action === 'resume';
+        if ((data.action === 'pause' || data.action === 'resume') && current) {
+          current = { ...current, enabled: data.action === 'resume', revision: (data.action === 'pause' ? '7' : '8').repeat(64) };
+        }
         return route.fulfill({ json: { ok: true, task: current && uncertain ? { ...current, lastError: run.error, lastStatus: 'error' } : current } });
       }
       if (request.method() !== 'GET') unexpected.push(path);
@@ -175,6 +187,28 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.locator('.schedule-prompt-textarea').fill(definition.prompt);
     return dialog;
   }
+
+  it.each([
+    [408, { ok: false, error: 'wecom_schedule_unavailable' }],
+    [502, { ok: false, error: 'wecom_schedule_unavailable' }],
+    [409, { error: 'wecom_operation_failed' }],
+    [200, { ok: true }],
+  ] as const)('keeps a create on its bot after an ambiguous HTTP %i response', async (status, json) => {
+    await page.goto(origin);
+    const dialog = await fillCreateForm();
+    const submit = dialog.locator('.schedule-form-submit');
+    let original: WecomScheduleRequest | undefined;
+    await page.route(origin + endpoint + '/' + second, route => {
+      original = route.request().postDataJSON();
+      return route.fulfill({ status, json });
+    }, { times: 1 });
+    await submit.click();
+    await dialog.locator('.schedule-form-error').waitFor();
+    expect(await dialog.locator('#schedule-form-bot-picker').isDisabled()).toBe(true);
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(requests.filter(r => r.data.action === 'create')).toMatchObject([{ path: endpoint + '/' + second, data: original }]);
+  });
 
   it('keeps retries of one create on the original bot and request, including a changed draft', async () => {
     await page.goto(origin);
@@ -207,6 +241,21 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.waitFor({ state: 'hidden' });
     expect(created.size).toBe(2);
     expect(creates()[3].data.createRequestId).not.toBe(id);
+  });
+
+  it('invalidates a new draft selection when the group grant changes on refresh', async () => {
+    await page.goto(origin);
+    const dialog = await fillCreateForm();
+    const group = dialog.locator('select[name=wecomChatId]');
+    await group.selectOption('group-alt');
+    alternateGrant = '6'.repeat(64);
+    await dialog.locator('.schedule-form-help .schedule-action-button').click();
+    await expect.poll(() => group.inputValue()).toBe('');
+    expect(await dialog.locator('.schedule-form-submit').isDisabled()).toBe(true);
+    await group.selectOption('group-alt');
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(requests.filter(r => r.data.action === 'create').map(r => r.data.expectedGroupRevision)).toEqual([alternateGrant]);
   });
 
   it('can retry a clone after an interrupted response without reusing the key on another clone', async () => {
@@ -336,7 +385,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     expect(writes.map(r => r.data.action)).toEqual(['create', 'update', 'pause', 'resume', 'run', 'delete']);
     expect(writes[0].data).toMatchObject(definition);
     expect(writes[1].data).toMatchObject({ ...definition, name: '构建结果', expectedRevision: task.revision });
-    expect(writes[4].data).toMatchObject({ expectedRevision: '2'.repeat(64), confirmRunId: run.id });
+    expect(writes[3].data).toMatchObject({ expectedRevision: '7'.repeat(64) });
+    expect(writes[4].data).toMatchObject({ expectedRevision: '8'.repeat(64), expectedLastRunId: run.id, confirmRunId: run.id });
     for (const request of requests) {
       expect(request.path).toBe(`${endpoint}/${second}`);
       expect(request.csrf).toBe('test-token');
@@ -368,6 +418,30 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     expect(current).toMatchObject({ name: '重命名', chatId: 'group-alt' });
   });
 
+  it.each(['refresh', 'save'])('requires reselecting a replacement grant discovered on %s', async mode => {
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    await row.locator('.schedule-edit-button').click();
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    const group = dialog.locator('select[name=wecomChatId]');
+    const submit = dialog.locator('.schedule-form-submit');
+    const writes = () => requests.filter(r => r.data.action === 'update').map(r => r.data.expectedGroupRevision);
+    await group.selectOption('group-alt');
+    const oldGrant = alternateGrant;
+    alternateGrant = '6'.repeat(64);
+    if (mode === 'refresh') await dialog.locator('.schedule-form-help .schedule-action-button').click();
+    else await submit.click();
+    await expect.poll(() => group.inputValue()).toBe('');
+    expect(await submit.isDisabled()).toBe(true);
+    expect(writes()).toEqual(mode === 'refresh' ? [] : [oldGrant]);
+    expect(current?.chatId).toBe(definition.chatId);
+    await group.selectOption('group-alt');
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(writes().at(-1)).toBe(alternateGrant);
+    expect(current?.chatId).toBe('group-alt');
+  });
+
   it('uses the original revision of an open draft when another editor changes the group', async () => {
     await page.goto(`${origin}/?mixed`);
     const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
@@ -381,6 +455,49 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.locator('.schedule-form-error').waitFor();
     expect(requests.filter(r => r.data.action === 'update').map(r => r.data.expectedRevision)).toEqual([task.revision]);
     expect(current).toMatchObject({ name: definition.name, chatId: 'group-alt' });
+  });
+
+  it.each(['row', 'batch'])('rejects a stale %s resume and requires selecting the new recipient again', async mode => {
+    current = { ...task, enabled: false };
+    await page.goto(origin);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    const paused = row.locator('.schedule-enabled-switch[aria-pressed=false]');
+    await paused.waitFor();
+    if (mode === 'batch') await row.getByRole('checkbox').check();
+    current = { ...task, enabled: false, chatId: 'group-alt', revision: '3'.repeat(64) };
+    await (mode === 'batch' ? page.locator('[data-batch-op=resume]') : paused).click();
+    await row.locator('.schedule-chat-chip').filter({ hasText: 'group-alt' }).waitFor();
+    expect(current.enabled).toBe(false);
+    expect(await row.getByRole('checkbox').isChecked()).toBe(false);
+    const writes = () => requests.filter(r => r.data.action !== 'logs').map(r => r.data);
+    expect(writes()).toEqual([{ action: 'resume', id: task.id, expectedRevision: task.revision }]);
+    const reselectedRevision = current.revision;
+    await row.getByRole('checkbox').check();
+    await page.locator('[data-batch-op=resume]').click();
+    await row.locator('.schedule-enabled-switch[aria-pressed=true]').waitFor();
+    expect(writes().at(-1)).toEqual({ action: 'resume', id: task.id, expectedRevision: reselectedRevision });
+  });
+
+  it('does not apply an old deletion confirmation to a newly edited group', async () => {
+    await page.goto(`${origin}/?mixed`);
+    const row = page.locator('.schedule-list-row').filter({ hasText: definition.name });
+    await row.locator('.schedule-delete-button').click();
+    const confirmButton = page.locator('.confirm-modal-dialog[open] .btn-danger');
+    await confirmButton.waitFor();
+    current = { ...task, chatId: 'group-alt', revision: '3'.repeat(64) };
+    await confirmButton.click();
+    await row.locator('.schedule-chat-chip').filter({ hasText: 'group-alt' }).waitFor();
+    expect(requests.filter(r => r.data.action === 'delete').map(r => r.data.expectedRevision)).toEqual([task.revision]);
+  });
+
+  it('sends an explicit empty previous run for the first manual claim', async () => {
+    uncertain = false;
+    current = { ...task, lastRunId: undefined };
+    await page.goto(origin);
+    await page.locator('.schedule-list-row [data-op=run]').click();
+    await expect.poll(() => requests.filter(r => r.data.action !== 'logs').map(r => r.data)).toEqual([
+      { action: 'run', id: task.id, expectedRevision: task.revision, expectedLastRunId: null },
+    ]);
   });
 
   it('refreshes a rejected manual run and binds each confirmation to the run the user saw', async () => {
@@ -406,6 +523,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     expect(attempts()).toEqual([undefined, 'run-2']);
     await confirmButton.click();
     await expect.poll(attempts).toEqual([undefined, 'run-2', 'run-3']);
+    expect(requests.filter(r => r.data.action === 'run').map(r => r.data.expectedLastRunId)).toEqual(['run-1', 'run-2', 'run-3']);
   });
 
   it('does not redirect a confirmed manual run when another editor changes the group', async () => {
@@ -419,7 +537,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await page.locator('.toast-item-error').waitFor();
     await row.locator('.schedule-chat-chip').filter({ hasText: 'group-alt' }).waitFor();
     expect(requests.filter(r => r.data.action === 'run').map(r => r.data)).toEqual([
-      { action: 'run', id: task.id, expectedRevision: task.revision, confirmRunId: run.id },
+      { action: 'run', id: task.id, expectedRevision: task.revision, expectedLastRunId: run.id, confirmRunId: run.id },
     ]);
   });
 
@@ -481,7 +599,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     const group = dialog.locator('select[name=wecomChatId]');
     expect(await group.inputValue()).toBe(definition.chatId);
     await page.route(`${origin}${endpoint}`, route => route.fulfill({ json: { bots: [{
-      connectionId: first, name: '构建助手', timeZone: 'Asia/Shanghai', groups: [{ name: definition.chatId, chatId: definition.chatId }], tasks: [],
+      connectionId: first, name: '构建助手', timeZone: 'Asia/Shanghai', groups: [{ name: definition.chatId, chatId: definition.chatId, revision: '5'.repeat(64) }], tasks: [],
     }] } }));
     await dialog.locator('.schedule-form-help .schedule-action-button').click();
     await expect.poll(() => group.isDisabled()).toBe(true);
@@ -500,7 +618,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   it('rejects a date with no offset and distinguishes a consumed future one-shot from a paused future one', async () => {
     await page.route(`${origin}${endpoint}`, route => route.fulfill({ json: { bots: [{
       connectionId: second, name: '构建助手', timeZone: 'Asia/Shanghai',
-      groups: [{ name: definition.chatId, chatId: definition.chatId }],
+      groups: [{ name: definition.chatId, chatId: definition.chatId, revision: '5'.repeat(64) }],
       tasks: [true, false].map(onceFinished => ({
         ...task, id: onceFinished ? 'consumed' : 'paused', enabled: false, onceFinished,
         nextRunAt: undefined, schedule: task.nextRunAt, parsed: { kind: 'once', runAt: task.nextRunAt },

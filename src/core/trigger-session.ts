@@ -90,6 +90,8 @@ import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updat
 export interface TriggerSessionDeps {
   larkAppId: string;
   activeSessions: Map<string, DaemonSession>;
+  /** Only a signed gateway request can bound its fresh scheduled admission. */
+  nativeScheduleAdmissionOpen?: () => boolean;
   /** Supplied only by the authenticated host trigger handler. */
   triggerEnv?: Record<string, string>;
   /** Set only by the daemon's public trigger entry for a request submitted
@@ -2788,6 +2790,7 @@ async function dispatchSessionTurn(
   // journal, which can fold in other messages or replay after a restart.
   const nativeSchedule = nativeGatewayAutoWt
     && req.source.type === 'schedule' && req.options?.asyncReturnSessionId === true;
+  const admissionExpired = () => nativeSchedule && deps.nativeScheduleAdmissionOpen?.() === false;
   const scheduleWorktree = wantsAutoWt && nativeSchedule;
   const usePendingRepo = wantsAutoWt && !scheduleWorktree;
 
@@ -2823,6 +2826,11 @@ async function dispatchSessionTurn(
     // constructor wire with redundant flags or undefined internal fields.
     const opening = seededOpening ?? resolveTriggerOpeningAgent(deps.connectorAgent, routingChatId, bot.config, req.options);
     if (opening.kind === 'invalid') return opening;
+    if (admissionExpired()) {
+      return { kind: 'denied' as const, response: {
+        ok: false, errorCode: 'wait_timeout' as const, error: 'scheduled turn admission expired',
+      } };
+    }
     const { cliLaunchSnapshot, openingCliId, acceptsTaskOverride } = opening;
     const triggerModelOverride = acceptsTaskOverride
       && typeof req.options?.model === 'string'
@@ -3439,6 +3447,10 @@ async function dispatchSessionTurn(
         const accepted = forkWorker(newDs, promptInput, forkArg, options);
         if (nativeSchedule && !accepted) admission.options.onDeferredLaunchFailed?.(triggerId);
       };
+      // A slow reservation or lease write can outlive the request too. Use
+      // the existing post-claim failure path to settle and close this turn.
+      // Once admitted, a detached Git operation has its own ownership checks.
+      if (admissionExpired()) throw new Error('scheduled turn admission expired');
       if (scheduleWorktree) {
         // Git may outlive the gateway HTTP request. Keep the first-owner
         // reservation and let same-key retries observe an in-flight admission.

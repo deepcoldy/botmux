@@ -6,6 +6,7 @@ import {
   WECOM_GATEWAY_CONTROL_PATHS,
   isWecomScheduleRequest,
   wecomScheduleConnectionId,
+  wecomScheduleFailure,
   type WecomOnboardingTipsRequest,
   type WecomScheduleControlRequest,
   type WecomScheduleRequest,
@@ -89,17 +90,21 @@ export async function startWecomGatewayControl(options: {
           || !isWecomScheduleRequest(body.request)) {
           return reply(400, { ok: false, error: 'wecom_schedule_invalid_request' });
         }
+        let dispatched = false;
         try {
           if (!body.expectedCoreBootId || typeof body.expectedCoreBootId !== 'string'
             || !await options.verifyCoreBoot?.(body.expectedCoreBootId)
             || options.bridge.halted || options.bridge.poisoned) {
             return reply(409, { ok: false, error: 'wecom_schedule_unavailable' });
           }
+          dispatched = true;
           const result = await options.schedules(body.request);
           if (result.ok) return reply(200, result);
-          return reply(409, { ok: false, error: scheduleError(result.error) });
-        } catch (error) {
-          return reply(409, { ok: false, error: scheduleError(error instanceof Error ? error.message : '') });
+          return reply(409, wecomScheduleFailure(body.request, result.error));
+        } catch {
+          // Cleanup can throw after SQLite COMMIT, before a receipt is returned.
+          return reply(409, dispatched ? wecomScheduleFailure(body.request)
+            : { ok: false, error: 'wecom_schedule_unavailable' });
         }
       }
       if (req.url === WECOM_GATEWAY_CONTROL_PATHS.terminalAuthorize) {
@@ -145,8 +150,4 @@ export async function startWecomGatewayControl(options: {
       server.closeAllConnections();
     },
   };
-}
-
-function scheduleError(code: string): string {
-  return /^wecom_schedule_[a-z_]+$/.test(code) ? code : 'wecom_schedule_unavailable';
 }

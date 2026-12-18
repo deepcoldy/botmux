@@ -2361,8 +2361,14 @@ export interface ScheduledTask {
   /** Native gateway grant pinned by the host when choosing a group. Revoking
    * and reopening the group must not re-authorize an old task. */
   nativeGroupRevision?: string;
+  /** Persisted with native task edits and enable/disable transitions so an
+   * old request cannot regain validity when the settings are changed back. */
+  nativeControlRevision?: string;
   /** For recovery when a native delivery was interrupted before logging. */
   nativeRunTrigger?: 'scheduler' | 'dashboard';
+  /** Bounded fallback for native receipts while the per-task history is unavailable.
+   * Only the gateway's SQLite authority may supply these records for recovery. */
+  nativePendingLogs?: Array<import('./services/schedule-run-log-store.js').ScheduleRunLogEntry & { runNumber: number }>;
   /** All execution chats in deterministic dispatch order. Persisted only
    *  when more than one chat is configured; absent means `[chatId]`. */
   chatIds?: string[];
@@ -2438,6 +2444,12 @@ export interface ScheduledTask {
   createdAt: string;
   lastRunAt?: string;
   nextRunAt?: string;
+  /** Zone used when computing nextRunAt. A wall clock gap may shift a cron
+   *  instant off the normal grid. Absent on pre-upgrade tasks. */
+  nextRunTimeZone?: string;
+  /** Second passes of wall times already claimed before a clock rollback.
+   *  Only pending duplicates are kept, independently of manual runs. */
+  cronFoldClaims?: Array<{ timeZone: string; at: number }>;
   /** Durable state of the most recently claimed run. `running` is written
    *  before asynchronous dispatch and settled only by the matching run id.
    *  `deferred` means the run could not start because an incompatible managed

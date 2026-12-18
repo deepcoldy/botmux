@@ -110,6 +110,63 @@ describe('durable schedule lifecycle settlement', () => {
     await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
   }
 
+  it.each(['observed', 'during observation', 'offline', 'unclaimed'])('checks the peer claim at the second 01:30 (%s)', async mode => {
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    const schedule = '30 1 * * *';
+    const first = '2027-11-07T05:30:00.000Z';
+    installBoth(task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: first,
+      nextRunTimeZone: 'America/New_York' }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    vi.setSystemTime(Date.parse(first) + 1000);
+    if (mode !== 'unclaimed') await tick('a');
+    if (mode === 'observed') await tick('b');
+    if (mode === 'during observation') {
+      const claim = coords.b.gate.claimOccurrence;
+      coords.b.gate.claimOccurrence = async input => {
+        const result = await claim(input);
+        vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/Panama');
+        return result;
+      };
+      await tick('b');
+      coords.b.gate.claimOccurrence = claim;
+    }
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/Panama');
+    vi.setSystemTime(Date.parse('2027-11-07T05:35:00Z'));
+    await tick('b');
+    expect(local('b')?.nextRunAt).toBe('2027-11-07T06:30:00.000Z');
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    vi.setSystemTime(Date.parse('2027-11-07T06:30:05Z'));
+    scheduler.startScheduler();
+    if (mode === 'observed' || mode === 'during observation') {
+      expect(local('b')?.nextRunAt).toBe('2027-11-08T06:30:00.000Z');
+    }
+    await tick('b');
+    expect(local('b')?.nextRunAt).toBe('2027-11-08T06:30:00.000Z');
+    expect(executions).toEqual([mode === 'unclaimed' ? 'b' : 'a']);
+  });
+
+  it('distinguishes Panama 00:00 from New York 01:00 even with an intervening half-hour claim', async () => {
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/Panama');
+    const schedule = '0,30 0,1 * * *';
+    installBoth(task({ schedule, parsed: scheduler.parseSchedule(schedule), nextRunAt: '2027-11-07T05:00:00.000Z',
+      nextRunTimeZone: 'America/Panama' }));
+    const executions: Side[] = [];
+    scheduler.setExecuteCallback(async () => { executions.push(currentSide); });
+    for (const at of ['2027-11-07T05:00:01Z', '2027-11-07T05:30:01Z']) {
+      vi.setSystemTime(Date.parse(at));
+      await tick('a');
+      await tick('b');
+    }
+    expect(local('b')?.nextRunAt).toBe('2027-11-07T06:00:00.000Z');
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'America/New_York');
+    vi.setSystemTime(Date.parse('2027-11-07T06:00:05Z'));
+    scheduler.startScheduler();
+    await tick('b');
+    await tick('b');
+    expect(executions).toEqual(['a', 'a', 'b']);
+  });
+
   it('settles finite repeat globally across alternating winners', async () => {
     installBoth(task({ repeat: { times: 2, completed: 0 } }));
     const executions: Side[] = [];
@@ -498,7 +555,7 @@ describe('durable schedule lifecycle settlement', () => {
     await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
     expect(calls).toBe(2);
     const terminal = await store.readAuxiliaryState(durableUntilDoneTerminalKey(APP, 'task-lifecycle'));
-    expect(terminal?.value.untilDone).toMatchObject({ status: 'done', doneNote: 'newer operator completion' });
+    expect(terminal?.value).toMatchObject({ untilDone: { status: 'done', doneNote: 'newer operator completion' } });
   });
 
   it('recovers a released closing compensation after admission response loss and restart', async () => {
@@ -524,7 +581,7 @@ describe('durable schedule lifecycle settlement', () => {
     await scheduler.flushDurableScheduleSettlements({ awaitAdmissions: true });
     expect(local('a')).toMatchObject({ lastStatus: 'skipped', untilDone: { status: 'open' } });
     const admittedRecord = await store.readAuxiliaryState(durableScheduleFireKey(APP, 'task-lifecycle', occurrenceKey));
-    expect(admittedRecord?.value.admittedAt).toBeDefined();
+    expect(admittedRecord?.value).toHaveProperty('admittedAt', expect.any(Number));
 
     scheduler.setDurableScheduleGate(null);
     useReplica('a');

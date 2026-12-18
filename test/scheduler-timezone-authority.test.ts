@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as scheduler from '../src/core/scheduler.js';
-import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { scheduleAuthorityDbPath, ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { setScheduleScope } from '../src/services/schedule-store.js';
 
 const previousDir = config.session.dataDir;
@@ -65,6 +66,47 @@ function fixture(provider: 'lark' | 'wecom', zone: string, start: string) {
   }
   return { add, next, fired, restart, tick, switchZone };
 }
+
+it.each(['lark', 'wecom'] as const)('retries a failed startup realignment without losing the new due time (%s)', async provider => {
+  const { add, fired, next, restart, tick } = fixture(provider, 'Asia/Shanghai', '2026-07-01T00:59:25Z');
+  const oldZone = add('0 9 * * *');
+  const newZone = add('0 1 * * *');
+  const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(config.session.dataDir));
+  try {
+    db.exec("CREATE TRIGGER fail_realign BEFORE UPDATE ON schedule_authority_tasks BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'UTC');
+    restart('2026-07-01T00:59:30Z');
+    await tick('2026-07-01T01:00:01Z');
+    expect(fired).toEqual([]);
+    db.exec('DROP TRIGGER fail_realign');
+    await tick('2026-07-01T01:00:05Z');
+    expect(fired).toEqual([newZone.id]);
+    expect(next(oldZone.id)).toBe('2026-07-01T09:00:00.000Z');
+    await tick('2026-07-01T09:00:05Z');
+    expect(fired).toEqual([newZone.id, oldZone.id]);
+  } finally {
+    db.close();
+  }
+});
+
+it('saves a recovered realignment on clean shutdown before the next tick', async () => {
+  const { add, fired, restart, tick } = fixture('wecom', 'UTC', '2026-07-01T00:59:25Z');
+  const task = add('0 9 * * *');
+  const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(config.session.dataDir));
+  try {
+    db.exec("CREATE TRIGGER fail_realign BEFORE UPDATE ON schedule_authority_tasks BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'Asia/Shanghai');
+    restart('2026-07-01T00:59:30Z');
+    await tick('2026-07-01T01:00:01Z');
+    expect(fired).toEqual([]);
+    db.exec('DROP TRIGGER fail_realign');
+    restart('2026-07-01T01:00:10Z');
+    await tick('2026-07-01T01:00:15Z');
+    expect(fired).toEqual([task.id]);
+  } finally {
+    db.close();
+  }
+});
 
 it('uses realigned cron times in the very tick that notices a timezone change', async () => {
   const { add, next, fired } = fixture('lark', 'Asia/Shanghai', '2026-07-01T00:59:55Z');
@@ -164,8 +206,8 @@ it('never catches up a different old-zone occurrence near a spring gap', async (
   expect(next(task.id)).toBe('2027-03-14T17:00:00.000Z');
 });
 
-it('retains the shifted occurrence when the previous WeCom dispatch settles across the spring jump', async () => {
-  const { add, next, fired, restart, tick } = fixture('wecom', 'America/New_York', '2027-03-14T06:55:00Z');
+it.each(['lark', 'wecom'] as const)('retains the shifted occurrence when the previous dispatch settles across the spring jump (%s)', async provider => {
+  const { add, next, fired, restart, tick } = fixture(provider, 'America/New_York', '2027-03-14T06:55:00Z');
   const task = add('59 1,2 * * *');
   let acknowledge!: () => void;
   const receipt = new Promise<void>(resolve => { acknowledge = resolve; });
@@ -248,4 +290,112 @@ it('finds the next future second for a stored six-field cron during the repeated
   expect(scheduler.computeNextRun(parsed)).toBe('2027-11-07T07:00:00.000Z');
   vi.setSystemTime(new Date('2027-11-07T07:00:00.500Z'));
   expect(scheduler.computeNextRun(parsed)).toBe('2027-11-07T07:00:01.000Z');
+});
+
+const zoneChanges = [
+  ['lark', 'live'], ['lark', 'startup'], ['wecom', 'live'], ['wecom', 'startup'],
+] as const;
+
+it.each(zoneChanges)('drops an old zone instant even if it looks like a shifted spring occurrence (%s, %s)', async (provider, mode) => {
+  const { add, next, fired, tick, switchZone } = fixture(provider, 'UTC', '2027-03-14T06:55:00Z');
+  const task = add('30 2,7 * * *');
+  await switchZone('America/New_York', '2027-03-14T07:05:00Z', mode);
+  await tick('2027-03-14T07:30:05Z');
+  expect(fired).toEqual([]);
+  expect(next(task.id)).toBe('2027-03-14T11:30:00.000Z');
+  await tick('2027-03-14T11:30:05Z');
+  expect(fired).toEqual([task.id]);
+});
+
+it.each(zoneChanges)('uses the first remaining time after a half-hour spring gap (%s, %s)', async (provider, mode) => {
+  const { add, next, fired, tick, switchZone } = fixture(provider, 'Asia/Kolkata', '2027-10-02T15:25:00Z');
+  const task = add('15,35 2,21 * * *');
+  await switchZone('Australia/Lord_Howe', '2027-10-02T15:31:00Z', mode);
+  expect(next(task.id)).toBe('2027-10-02T15:35:00.000Z');
+  await tick('2027-10-02T15:35:05Z');
+  await tick('2027-10-02T15:45:05Z');
+  expect(fired).toEqual([task.id]);
+});
+
+it.each(zoneChanges)('preserves the first due occurrence when switching into a repeated hour (%s, %s)', async (provider, mode) => {
+  const { add, fired, switchZone, restart, tick } = fixture(provider, 'America/Panama', '2027-11-07T06:15:00Z');
+  const task = add('30 1 * * *');
+  await switchZone('America/New_York', '2027-11-07T06:30:05Z', mode);
+  expect(fired).toEqual([task.id]);
+  restart('2027-11-07T06:30:10Z');
+  await tick('2027-11-07T06:30:15Z');
+  expect(fired).toEqual([task.id]);
+});
+
+it.each(zoneChanges)('does not mistake a manual dispatch for the first pass of a repeated hour (%s, %s)', async (provider, mode) => {
+  const { add, fired, switchZone } = fixture(provider, 'America/Panama', '2027-11-07T06:05:00Z');
+  const task = add('30 1 * * *');
+  expect(scheduler.runNow(task.id).ok).toBe(true);
+  await scheduler.runSchedulerTickNow();
+  await switchZone('America/New_York', '2027-11-07T06:30:05Z', mode);
+  expect(fired).toEqual([task.id, task.id]);
+});
+
+it.each(['lark', 'wecom'] as const)('does not replay a prior minute when a later one has also been sent (%s)', async provider => {
+  const { add, fired, tick, switchZone } = fixture(provider, 'America/New_York', '2027-11-07T04:59:00Z');
+  const task = add('0,30 1 * * *');
+  await tick('2027-11-07T05:00:01Z');
+  await tick('2027-11-07T05:30:01Z');
+  expect(fired).toEqual([task.id, task.id]);
+  await switchZone('America/Panama', '2027-11-07T05:35:00Z', 'live');
+  await switchZone('America/New_York', '2027-11-07T06:00:01Z', 'startup');
+  expect(fired).toEqual([task.id, task.id]);
+});
+
+it.each(['lark', 'wecom'] as const)('retains the first 01:00 when only 01:30 has been sent (%s)', async provider => {
+  const { add, fired, tick, switchZone } = fixture(provider, 'America/New_York', '2027-11-07T05:15:00Z');
+  const task = add('0,30 1 * * *');
+  await tick('2027-11-07T05:30:01Z');
+  await switchZone('America/Panama', '2027-11-07T05:35:00Z', 'live');
+  await switchZone('America/New_York', '2027-11-07T06:00:01Z', 'startup');
+  expect(fired).toEqual([task.id, task.id]);
+});
+
+it.each(['lark', 'wecom'] as const)('repairs a plan created under a transient timezone between two ticks (%s)', async provider => {
+  const { add, next, fired, tick } = fixture(provider, 'UTC', '2027-01-01T00:59:35Z');
+  vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'Asia/Shanghai');
+  const task = add('0 9 * * *');
+  vi.stubEnv('BOTMUX_SCHEDULE_TIMEZONE', 'UTC');
+  await tick('2027-01-01T01:00:05Z');
+  expect(fired).toEqual([]);
+  expect(next(task.id)).toBe('2027-01-01T09:00:00.000Z');
+  await tick('2027-01-01T09:00:05Z');
+  expect(fired).toEqual([task.id]);
+});
+
+it.each(['lark', 'wecom'] as const)('repairs a malformed stored instant without blocking another due task (%s)', async provider => {
+  const { add, next, fired, restart, tick } = fixture(provider, 'UTC', '2027-01-01T00:59:35Z');
+  const damaged = add('0 9 * * *');
+  const other = add('0 1 * * *');
+  authority.updateTask(damaged.larkAppId!, damaged.id, task => ({ ...task, nextRunAt: 'broken-legacy' }));
+  restart('2027-01-01T01:00:02Z');
+  await tick('2027-01-01T01:00:05Z');
+  expect(fired).toEqual([other.id]);
+  expect(next(damaged.id)).toBe('2027-01-01T09:00:00.000Z');
+  authority.updateTask(damaged.larkAppId!, damaged.id, task => ({ ...task, nextRunAt: 'broken-live' }));
+  await tick('2027-01-01T01:01:05Z');
+  expect(fired).toEqual([other.id]);
+  expect(next(damaged.id)).toBe('2027-01-01T09:00:00.000Z');
+});
+
+it.each(zoneChanges)('preserves a shifted spring time when only the timezone spelling changes (%s, %s)', async (provider, mode) => {
+  const { add, fired, tick, switchZone } = fixture(provider, 'America/New_York', '2027-03-14T06:55:00Z');
+  const task = add('30 2 * * *');
+  await switchZone('US/Eastern', '2027-03-14T07:05:00Z', mode);
+  await tick('2027-03-14T07:30:05Z');
+  expect(fired).toEqual([task.id]);
+});
+
+it.each(zoneChanges)('recognizes a consumed wall time under a timezone alias (%s, %s)', async (provider, mode) => {
+  const { add, fired, tick, switchZone } = fixture(provider, 'America/New_York', '2027-11-07T05:29:00Z');
+  const task = add('30 1 * * *');
+  await tick('2027-11-07T05:30:01Z');
+  await switchZone('America/Panama', '2027-11-07T05:35:00Z', 'live');
+  await switchZone('US/Eastern', '2027-11-07T06:30:05Z', mode);
+  expect(fired).toEqual([task.id]);
 });

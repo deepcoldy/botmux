@@ -202,6 +202,9 @@ export interface NativeGatewayCoreProfileResponse {
 /** General daemon route the gateway dispatches every turn through. */
 export const NATIVE_GATEWAY_TRIGGER_PATH = '/api/trigger';
 
+/** One managed gateway HTTP request, including a scheduled turn's admission. */
+export const NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS = 15_000;
+
 export function nativeGatewayScheduleRegistrationPath(key: string): string {
   return NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration.replace(':key', encodeURIComponent(key));
 }

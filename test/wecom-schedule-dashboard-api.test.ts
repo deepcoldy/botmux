@@ -3,6 +3,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { config as hostConfig } from '../src/config.js';
+import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
+import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
 import { handleWecomConnectionsApi } from '../src/dashboard/wecom/api.js';
 import { requestWecomSchedule } from '../src/dashboard/wecom/gateway-control-client.js';
 import { WecomDashboardSessions, wecomCoreIdentity } from '../src/dashboard/wecom/sessions.js';
@@ -11,6 +14,7 @@ import { wecomBotRoot } from '../src/im/wecom/config/runtime.js';
 import type { WecomScheduleRequest, WecomScheduleResult } from '../src/im/wecom/contract/gateway-control.js';
 import { WecomBridge } from '../src/im/wecom/gateway/bridge.js';
 import { startWecomGatewayControl } from '../src/im/wecom/gateway/gateway-control.js';
+import { startWecomSchedules } from '../src/im/wecom/gateway/schedules.js';
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -46,11 +50,17 @@ async function fixture() {
     const coreIdentity = wecomCoreIdentity(config), instanceId = 'instance-' + n;
     const bridge = new WecomBridge({
       botId, connectionId: id, coreIdentity, allowedUsers: config.allowedUsers, stateFile: join(stateDir, 'state.json'),
+      policy: () => ({ allowedUsers: config.allowedUsers, workingDirectory: root }),
       transport: { send: vi.fn(), reply: vi.fn() }, core: { trigger: vi.fn(), result: vi.fn(), interrupt: vi.fn() },
     });
     const schedules = vi.fn((request: WecomScheduleRequest): WecomScheduleResult =>
       request.action === 'list'
-        ? { ok: true, groups: [{ chatId: 'group-' + n, name: 'Group' }], tasks: [], timeZone: 'Asia/Shanghai' }
+        ? { ok: true, groups: [{ chatId: 'group-' + n, name: 'Group', revision: 'd'.repeat(64) }], tasks: [], timeZone: 'Asia/Shanghai' }
+        : request.action === 'create' ? { ok: true, task: {
+          id: 'task', revision: 'e'.repeat(64), enabled: true, createdAt: new Date().toISOString(),
+          name: request.name!, prompt: request.prompt!, chatId: request.chatId!, schedule: request.schedule!,
+          parsed: { kind: 'cron', display: request.schedule!, expr: request.schedule! },
+        } }
         : { ok: true });
     const gateway = await startWecomGatewayControl({
       bridge, instanceId, coreIdentity, secret, coreAction: vi.fn(), verifyCoreBoot: async id => id === boot, schedules,
@@ -94,7 +104,8 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     expect((await call(undefined, {}, false)).status).toBe(403);
     expect((await call(guessed, { action: 'run' }, true, false)).status).toBe(403);
     expect((await call(guessed, { action: 'run' }, false)).status).toBe(403);
-    expect((await call(guessed, { action: 'run', id: 'task', expectedRevision: guessed })).status).toBe(409);
+    const run = { action: 'run', id: 'task', expectedRevision: guessed, expectedLastRunId: null };
+    expect((await call(guessed, run)).status).toBe(409);
     expect(a.schedules).not.toHaveBeenCalled();
     const list = await call();
     expect(list.cache).toBe('no-store');
@@ -104,12 +115,14 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     ]);
     expect(JSON.stringify(list.body)).not.toContain('FIXTURE_SECRET');
     const id = list.body.bots[0].connectionId;
-    const draft = { action: 'create', name: 'Example', chatId: 'group-0', schedule: '0 9 * * *', prompt: '示'.repeat(8000) };
+    const draft = { action: 'create', name: 'Example', chatId: 'group-0', schedule: '0 9 * * *', prompt: '示'.repeat(8000),
+      expectedGroupRevision: list.body.bots[0].groups[0].revision };
     const input = { ...draft, createRequestId: '1'.repeat(32) };
     expect((await call(id, draft)).status).toBe(400);
+    expect((await call(id, { ...input, expectedGroupRevision: undefined })).status).toBe(400);
     expect((await call(id, { ...draft, createRequestId: '../bad' })).status).toBe(400);
     expect((await call(id, { action: 'pause', id: 'task', createRequestId: input.createRequestId })).status).toBe(400);
-    expect((await call(id, { action: 'delete' })).status).toBe(400);
+    expect((await call(id, { action: 'delete', id: 'task' })).status).toBe(400);
     for (const extra of [{ ownerOpenId: 'foreign' }, { port: b.target.port }, { chatIds: ['group-1'] }, { workingDir: '/tmp' }]) {
       expect((await call(id, { ...input, ...extra })).status).toBe(400);
     }
@@ -121,23 +134,84 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     expect((await call(id, logs)).status).toBe(200);
     expect(a.schedules).toHaveBeenLastCalledWith(logs);
     a.schedules.mockImplementationOnce(() => { throw new Error('private credential'); });
-    const failed = await call(id, { action: 'run', id: 'task', expectedRevision: guessed });
-    expect(failed).toMatchObject({ status: 409, body: { ok: false, error: 'wecom_schedule_unavailable' } });
+    const failed = await call(id, run);
+    expect(failed).toMatchObject({ status: 409, body: { ok: false, error: 'wecom_schedule_uncertain' } });
     expect(a.schedules).toHaveBeenCalledTimes(4);
+  });
+
+  it('reports a thrown error after SQLite commit as unconfirmed and retries the same draft exactly once', async () => {
+    const { sources: [source], call } = await fixture();
+    const stateDir = source.config.managedCore.stateDir;
+    const previous = hostConfig.session.dataDir;
+    hostConfig.session.dataDir = stateDir;
+    cleanup.push(() => { hostConfig.session.dataDir = previous; });
+    const scheduler = startWecomSchedules(source.bridge, stateDir, () => true);
+    cleanup.push(() => { scheduler.stop(); setScheduleAuthorityStore(null); });
+    await source.bridge.receive({ chatType: 'group', conversationId: 'group-0', userId: 'owner',
+      text: '/help', attachments: [], messageId: 'msg', replyContext: { requestId: 'msg' } });
+    source.schedules.mockImplementation(scheduler.request);
+    const bot = (await call()).body.bots[0];
+    const id = bot.connectionId;
+    const draft = { action: 'create', createRequestId: 'b'.repeat(32), name: 'Example',
+      schedule: 'every 1h', chatId: 'group-0', prompt: 'check', expectedGroupRevision: bot.groups[0].revision };
+    source.schedules.mockImplementationOnce(request => {
+      const result = scheduler.request(request);
+      if (!result.ok) return result;
+      // A cleanup failure after COMMIT cannot prove the write failed.
+      throw new Error('EIO while releasing private directory');
+    });
+    expect((await call(id, draft)).body).toEqual({ ok: false, error: 'wecom_schedule_uncertain' });
+    const tasks = (await call()).body.bots[0].tasks;
+    expect(tasks).toMatchObject([{ enabled: true, chatId: draft.chatId }]);
+    expect((await call(id, draft)).body).toEqual({ ok: true, task: tasks[0] });
+    expect((await call()).body.bots[0].tasks).toEqual(tasks);
+  });
+
+  it('does not retry a write or infer rejection from a missing, malformed or contradictory receipt', async () => {
+    const target = { port: 23001, instanceId: 'instance', coreIdentity: 'core',
+      expectedCoreBootId: 'boot', connectionId: 'c'.repeat(64) };
+    const request = { action: 'create' as const, createRequestId: 'd'.repeat(32),
+      name: 'Daily', schedule: 'every 1h', chatId: 'group-0', prompt: 'check', expectedGroupRevision: 'd'.repeat(64) };
+    const refusal = { ok: false, error: 'wecom_schedule_group_unavailable' };
+    const transport = vi.fn<() => Promise<Response>>();
+    const previous = __setLoopbackTransportForTests(transport);
+    cleanup.push(() => { __setLoopbackTransportForTests(previous); });
+    for (const response of [
+      Response.json(refusal, { status: 408 }), Response.json(refusal, { status: 500 }),
+      Response.json(refusal), Response.json({ ok: true }), Response.json({ ok: false }, { status: 409 }),
+      new Response('bad JSON', { status: 409 }), new Response('bad JSON'),
+    ]) {
+      transport.mockResolvedValueOnce(response);
+      expect(await requestWecomSchedule({ ...target, request }, secret))
+        .toEqual({ ok: false, error: 'wecom_schedule_uncertain' });
+      expect(transport).toHaveBeenCalledTimes(1);
+      transport.mockClear();
+    }
+    transport.mockResolvedValueOnce(Response.json(refusal, { status: 409 }));
+    expect(await requestWecomSchedule({ ...target, request }, secret)).toEqual(refusal);
+    transport.mockRejectedValueOnce(new Error('ECONNRESET'));
+    expect(await requestWecomSchedule({ ...target, request: { action: 'list' } }, secret))
+      .toEqual({ ok: false, error: 'wecom_schedule_unavailable' });
   });
 
   it('passes edit revisions and delivery confirmations only to their intended gateway operations', async () => {
     const { sources: [source], call } = await fixture();
-    const id = (await call()).body.bots[0].connectionId;
+    const bot = (await call()).body.bots[0];
+    const id = bot.connectionId;
     const update = { action: 'update', id: 'task', name: 'Example', chatId: 'group-0', schedule: 'every 1h', prompt: 'check' };
-    const edit = { ...update, expectedRevision: 'e'.repeat(64) };
-    const run = { action: 'run', id: update.id, expectedRevision: edit.expectedRevision, confirmRunId: 'previous-run' };
+    const edit = { ...update, expectedRevision: 'e'.repeat(64), expectedGroupRevision: bot.groups[0].revision };
+    const resume = { action: 'resume', id: update.id, expectedRevision: edit.expectedRevision };
+    const run = { ...resume, action: 'run', expectedLastRunId: 'previous-run', confirmRunId: 'previous-run' };
     for (const bad of [update, { ...edit, expectedRevision: 42 }, { ...edit, confirmRunId: 'run' },
+      { ...edit, expectedGroupRevision: 'forged' }, { ...resume, expectedGroupRevision: edit.expectedGroupRevision },
+      { action: 'resume', id: update.id }, { ...resume, action: 'run' }, { ...resume, expectedLastRunId: null },
+      { ...run, expectedLastRunId: '' }, { ...run, expectedLastRunId: 1 },
       { ...run, confirmRunId: '' }, { action: 'run', id: update.id }, { ...run, action: 'pause' }]) {
       expect((await call(id, bad)).status).toBe(400);
     }
     expect(source.schedules).toHaveBeenCalledTimes(1); // list only
-    for (const [request, error] of [[edit, 'wecom_schedule_stale'], [run, 'wecom_schedule_delivery_uncertain']] as const) {
+    for (const [request, error] of [[edit, 'wecom_schedule_stale'], [resume, 'wecom_schedule_stale'],
+      [run, 'wecom_schedule_delivery_uncertain']] as const) {
       source.schedules.mockReturnValueOnce({ ok: false, error });
       expect(await call(id, request)).toMatchObject({ status: 409, body: { ok: false, error } });
       expect(source.schedules).toHaveBeenLastCalledWith(request);
@@ -165,7 +239,7 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
   it('rejects a wrong signature, stale boot, foreign recipient, poisoned or halted gateway before dispatch', async () => {
     const { sources: [a], call } = await fixture();
     const [first, second] = (await call()).body.bots;
-    const request = { action: 'delete' as const, id: 'task' };
+    const request = { action: 'delete' as const, id: 'task', expectedRevision: '1'.repeat(64) };
     const input = { ...a.target, connectionId: first.connectionId, request };
     expect((await requestWecomSchedule(input, 'wrong-key')).ok).toBe(false);
     for (const extra of [

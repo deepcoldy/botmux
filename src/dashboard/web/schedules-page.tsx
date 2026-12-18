@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { Cron } from 'croner';
+import { nextCronAfter } from '../../utils/cron-time.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
@@ -110,10 +111,17 @@ type ActionFeedback = 'success' | 'error' | 'unconfirmed';
 function changeSchedule(s: ScheduleRow, action: ScheduleAction | 'delete', confirmRunId?: string): Promise<Response> {
   if (s.wecom) return postWecomSchedule(s.wecom.connectionId, {
     action, id: s.wecom.taskId,
-    ...(action === 'run' ? { expectedRevision: s.wecom.revision, confirmRunId } : {}),
+    ...(action === 'pause' ? {} : { expectedRevision: s.wecom.revision }),
+    ...(action === 'run' ? { expectedLastRunId: s.wecom.lastRunId ?? null, confirmRunId } : {}),
   });
   const path = `/api/schedules/${encodeURIComponent(s.id)}`;
   return action === 'delete' ? fetch(path, { method: 'DELETE' }) : fetch(`${path}/${action}`, { method: 'POST' });
+}
+
+// A background refresh may change the recipient of a selected (even
+// filtered-out) WeCom row. Require selecting the new definition explicitly.
+function selectionKey(s: ScheduleRow): string {
+  return s.wecom ? `${s.id}:${s.wecom.revision}` : s.id;
 }
 
 function readScheduleLogs(s: ScheduleRow, limit: number, offset: number, signal: AbortSignal): Promise<Response> {
@@ -130,15 +138,24 @@ type ScheduleMutationReceipt =
   | { kind: 'rejected'; error: string }
   | { kind: 'unconfirmed' };
 
-async function readScheduleMutationReceipt(response: Response): Promise<ScheduleMutationReceipt> {
+async function readScheduleMutationReceipt(response: Response, wecomCreate = false): Promise<ScheduleMutationReceipt> {
   const body: { ok?: unknown; error?: unknown; task?: unknown } | null = await response.json().catch(() => null);
   if (body?.error === 'wecom_schedule_uncertain') return { kind: 'unconfirmed' };
+  // Only a definite rejection may unlock the bot picker for this draft.
+  if (wecomCreate) {
+    const refused = (response.status === 400 || response.status === 409) && body?.ok === false
+      && typeof body.error === 'string' && /^wecom_schedule_[a-z_]+$/.test(body.error);
+    const forbidden = response.status === 403
+      && (body?.error === 'wecom_host_admin_required' || body?.error === 'control_csrf_invalid');
+    if (!refused && !forbidden && !(response.status === 200 && body?.ok === true)) return { kind: 'unconfirmed' };
+  }
   if (!response.ok || body?.ok === false) {
     return { kind: 'rejected', error: typeof body?.error === 'string' ? body.error : `HTTP ${response.status}` };
   }
   if (body?.ok !== true) return { kind: 'unconfirmed' };
   const task = body.task && typeof body.task === 'object' && !Array.isArray(body.task)
     && typeof (body.task as { id?: unknown }).id === 'string' ? body.task as ScheduleRow : undefined;
+  if (wecomCreate && !task?.id) return { kind: 'unconfirmed' };
   return { kind: 'confirmed', ...(task ? { task } : {}) };
 }
 type ScheduleRunOutcome = 'model_dispatched' | 'precondition_skipped' | 'calendar_skipped' | 'error';
@@ -1233,7 +1250,8 @@ export function checkSchedule(
 
   const checkCronExpr = (expr: string): ScheduleCheck => {
     try {
-      const next = new Cron(expr, timeZone ? { timezone: timeZone } : undefined).nextRun();
+      const cron = new Cron(expr, timeZone ? { timezone: timeZone } : undefined);
+      const next = nextCronAfter(cron, Date.now());
       if (!next) return { ok: false, error: tr('schedules.form.errCron') };
       return { ok: true, preview: fmtScheduleDate(next.toISOString(), timeZone) };
     } catch {
@@ -1466,7 +1484,7 @@ function ScheduleRowCard(props: {
                 checked={Boolean(props.selected)}
                 disabled={props.batchBusy}
                 aria-label={tr('schedules.batch.selectRowNamed', { name: s.name ?? s.id })}
-                onChange={event => props.onToggleSelect?.(s.id, event.currentTarget.checked)}
+                onChange={event => props.onToggleSelect?.(selectionKey(s), event.currentTarget.checked)}
               />
             </label>
           ) : null}
@@ -1725,7 +1743,7 @@ export function SchedulesPage() {
   useEffect(() => {
     setSelectedIds(current => {
       if (current.size === 0) return current;
-      const liveIds = new Set(scheduleRows.map(s => s.id));
+      const liveIds = new Set(scheduleRows.map(selectionKey));
       let changed = false;
       const next = new Set<string>();
       for (const id of current) {
@@ -1815,9 +1833,9 @@ export function SchedulesPage() {
     });
   }
 
-  const visibleSelectedCount = rows.filter(r => selectedIds.has(r.id)).length;
+  const visibleSelectedCount = rows.filter(r => selectedIds.has(selectionKey(r))).length;
   const allVisibleSelected = rows.length > 0 && visibleSelectedCount === rows.length;
-  const selectedRows = scheduleRows.filter(s => selectedIds.has(s.id));
+  const selectedRows = scheduleRows.filter(s => selectedIds.has(selectionKey(s)));
   const selectedPausedCount = selectedRows.filter(s => !s.enabled && !wecomOnceFinished(s)).length;
   const selectedEnabledCount = selectedRows.filter(s => Boolean(s.enabled)).length;
 
@@ -1825,9 +1843,9 @@ export function SchedulesPage() {
     setSelectedIds(current => {
       const next = new Set(current);
       if (allVisibleSelected) {
-        for (const r of rows) next.delete(r.id);
+        for (const r of rows) next.delete(selectionKey(r));
       } else {
-        for (const r of rows) next.add(r.id);
+        for (const r of rows) next.add(selectionKey(r));
       }
       return next;
     });
@@ -1858,9 +1876,9 @@ export function SchedulesPage() {
         try {
           const response = await changeSchedule(s, op);
           const receipt = await readScheduleMutationReceipt(response);
-          return { id: s.id, kind: receipt.kind };
+          return { id: selectionKey(s), kind: receipt.kind };
         } catch {
-          return { id: s.id, kind: 'unconfirmed' as const };
+          return { id: selectionKey(s), kind: 'unconfirmed' as const };
         }
       }));
       const summary = summarizeBatchOutcome(settled);
@@ -2070,11 +2088,11 @@ export function SchedulesPage() {
 
     try {
       const r = await submitSchedule();
-      const receipt = await readScheduleMutationReceipt(r);
+      const receipt = await readScheduleMutationReceipt(r, Boolean(createBot));
       // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
       // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
       const isCurrentGeneration = generation === formGeneration.current;
-      if (receipt.kind === 'unconfirmed' || (createBot && (r.status === 408 || r.status >= 500))) {
+      if (receipt.kind === 'unconfirmed') {
         showUnconfirmed();
         return;
       }
@@ -2277,7 +2295,7 @@ export function SchedulesPage() {
                   scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
                   pending={pending}
                   feedback={feedback}
-                  selected={selectedIds.has(s.id)}
+                  selected={selectedIds.has(selectionKey(s))}
                   batchBusy={batchBusy}
                   tr={tr}
                   onToggleSelect={toggleRowSelect}
@@ -2666,7 +2684,12 @@ export function ScheduleFormModal(props: {
   const isWecom = botKey.startsWith('wecom:');
   const larkAppId = isWecom ? '' : botKey;
   const wecomBot = isWecom ? wecomBots.find(bot => `wecom:${bot.connectionId}` === botKey) : undefined;
-  const wecomGroup = wecomBot?.groups.find(group => group.chatId === chatIds[0]);
+  // A refresh may invalidate a selection, but only the user can accept a
+  // replacement grant. Editing and cloning start with the displayed group.
+  const [pickedGrant, setPickedGrant] = useState(() => wecomBot?.groups.find(group => group.chatId === chatIds[0])?.revision);
+  const wecomGroup = pickedGrant
+    ? wecomBot?.groups.find(group => group.chatId === chatIds[0] && group.revision === pickedGrant)
+    : undefined;
   const scheduleTimeZone = isWecom ? wecomBot?.timeZone : props.scheduleTimeZone;
   const [droppedChatsOnBotSwitch, setDroppedChatsOnBotSwitch] = useState<string[]>([]);
   const [groups, setGroups] = useState<GroupChat[]>([]);
@@ -3173,6 +3196,7 @@ export function ScheduleFormModal(props: {
       if (!wecomBot || !wecomGroup || !check.ok) return;
       props.onSubmit({
         connectionId: wecomBot.connectionId, chatId: wecomGroup.chatId,
+        expectedGroupRevision: wecomGroup.revision,
         name: name.trim(), schedule: schedule.trim(), prompt,
       });
       return;
@@ -3485,7 +3509,11 @@ export function ScheduleFormModal(props: {
               id={`${scheduleInputId}-wecom-group`}
               name="wecomChatId"
               value={wecomGroup?.chatId ?? ''}
-              onChange={e => setChatIds(e.target.value ? [e.target.value] : [])}
+              onChange={e => {
+                const chatId = e.target.value;
+                setChatIds(chatId ? [chatId] : []);
+                setPickedGrant(wecomBot?.groups.find(group => group.chatId === chatId)?.revision);
+              }}
               required
               disabled={!wecomBot?.groups.length}
             >

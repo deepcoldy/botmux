@@ -135,6 +135,8 @@ export async function executeSchedule(bridge: WecomBridge, input: ScheduleExecut
   let terminal = false;
   let sent = false;
   const idempotencyKey = `wecom-schedule:${input.runId}`;
+  const controller = new AbortController();
+  const admission = input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
   let awaitingTrigger = false;
   try {
     const response = await whenAuthorized(policy => {
@@ -151,7 +153,13 @@ export async function executeSchedule(bridge: WecomBridge, input: ScheduleExecut
         envelope: { format: 'text', sourceName: '企业微信定时任务', trusted: false },
         presentation: { thinking: 'hidden', topicMessage: null },
         options: { asyncReturnSessionId: true, idempotencyKey },
-      }, whenAuthorized);
+      }, dispatch => whenAuthorized(async () => {
+        // Closing the POST lets a queued core reject admission. If the core
+        // already committed, the independent registration lookup below cleans up.
+        bridge.pendingScheduleAdmissions.set(input.runId, { chatId: input.chatId, controller });
+        try { return await dispatch(admission); }
+        finally { bridge.pendingScheduleAdmissions.delete(input.runId); }
+      }));
     });
     awaitingTrigger = false;
     if (response.idempotent || response.target?.kind !== 'turn' || !response.target.sessionId?.trim()
@@ -210,7 +218,9 @@ export async function executeSchedule(bridge: WecomBridge, input: ScheduleExecut
     }
   } catch (error) {
     const failure = sent ? new ScheduleError('delivery_uncertain')
-      : error instanceof ScheduleError ? error : new ScheduleError('execution_failed');
+      : error instanceof ScheduleError ? error
+      : awaitingTrigger && admission.aborted ? new ScheduleError(admission.reason === 'revoke' ? 'group_unavailable' : 'cancelled')
+      : new ScheduleError('execution_failed');
     input.onOutcome?.(failure.message);
     // The original POST may have committed. Look up the exact fresh turn for
     // cleanup only. Never POST again or forward a result recovered this way.

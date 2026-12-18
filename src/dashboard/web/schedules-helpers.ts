@@ -1,5 +1,6 @@
 import { Cron } from 'croner';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
+import { nextCronAfter } from '../../utils/cron-time.js';
 
 export type ScheduleRowBase = Record<string, any> & {
   id: string;
@@ -410,12 +411,12 @@ export function previewNextScheduleRuns(
     try {
       const cron = new Cron(expr, timeZone ? { timezone: timeZone } : undefined);
       const out: string[] = [];
-      let cursor = new Date(nowMs);
+      let cursor = nowMs;
       for (let i = 0; i < count; i++) {
-        const next = cron.nextRun(cursor);
+        const next = nextCronAfter(cron, cursor);
         if (!next) break;
         out.push(next.toISOString());
-        cursor = next;
+        cursor = next.getTime();
       }
       return out;
     } catch {

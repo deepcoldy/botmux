@@ -10,6 +10,7 @@ const emptyBots: WecomScheduleBot[] = [];
 export interface WecomScheduleDefinition {
   connectionId: string;
   chatId: string;
+  expectedGroupRevision: string;
   name: string;
   prompt: string;
   schedule: string;

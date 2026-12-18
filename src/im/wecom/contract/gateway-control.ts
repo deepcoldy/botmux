@@ -49,7 +49,7 @@ export type WecomScheduleTask = Pick<ScheduledTask,
 export interface WecomScheduleBot {
   connectionId: string;
   name: string;
-  groups: { chatId: string; name: string }[];
+  groups: { chatId: string; name: string; revision: string }[];
   tasks: WecomScheduleTask[];
   timeZone: string;
 }
@@ -63,8 +63,12 @@ export interface WecomScheduleRequest {
   chatId?: string;
   /** Stable for one new draft, including retries after a lost response. */
   createRequestId?: string;
-  /** Definition seen when opening the editor or requesting a manual run. */
+  /** Task version seen before an edit, deletion, resume or manual run. */
   expectedRevision?: string;
+  /** Target group's grant when the operator chose it in the form. */
+  expectedGroupRevision?: string;
+  /** Last claim seen before pressing Run. Null explicitly means no previous claim. */
+  expectedLastRunId?: string | null;
   /** Only sent after the operator confirms a possibly delivered run. */
   confirmRunId?: string;
   limit?: number;
@@ -80,14 +84,21 @@ export function isWecomScheduleRequest(value: unknown): value is WecomScheduleRe
   }
   if (action !== 'list' && action !== 'create' && (typeof id !== 'string' || !id)) return false;
   if (action === 'create' && !Object.hasOwn(value, 'createRequestId')) return false;
-  const needsRevision = action === 'update' || action === 'run';
+  const needsGrant = action === 'create' || action === 'update';
+  if (needsGrant && !Object.hasOwn(value, 'expectedGroupRevision')) return false;
+  const needsRevision = action === 'update' || action === 'resume' || action === 'run' || action === 'delete';
   if (needsRevision && !Object.hasOwn(value, 'expectedRevision')) return false;
+  if (action === 'run' && !Object.hasOwn(value, 'expectedLastRunId')) return false;
   return Object.entries(value).every(([key, field]) => {
     if (key === 'action') return true;
     if (key === 'id') return action !== 'list' && action !== 'create' && typeof field === 'string';
     if (key === 'createRequestId') return action === 'create' && typeof field === 'string' && /^[a-f0-9]{32}$/.test(field);
     if (key === 'expectedRevision') return needsRevision && typeof field === 'string' && /^[a-f0-9]{64}$/.test(field);
-    if (key === 'confirmRunId') return action === 'run' && typeof field === 'string' && field.length > 0 && field.length <= 128;
+    if (key === 'expectedGroupRevision') return needsGrant && typeof field === 'string' && /^[a-f0-9]{64}$/.test(field);
+    if (key === 'expectedLastRunId' || key === 'confirmRunId') {
+      return action === 'run' && ((key === 'expectedLastRunId' && field === null)
+        || (typeof field === 'string' && field.length > 0 && field.length <= 128));
+    }
     if (key === 'limit' || key === 'offset') return action === 'logs' && Number.isSafeInteger(field) && field >= 0;
     return (action === 'create' || action === 'update')
       && ['name', 'schedule', 'prompt', 'chatId'].includes(key) && typeof field === 'string';
@@ -98,6 +109,14 @@ export type WecomScheduleResult =
   | ({ ok: true; task?: WecomScheduleTask; logs?: ScheduleRunLogEntry[]; total?: number; hasMore?: boolean }
       & Partial<Pick<WecomScheduleBot, 'tasks' | 'groups' | 'timeZone'>>)
   | { ok: false; error: string };
+
+/** After dispatch only an explicit refusal proves a mutation did not commit.
+ * Never pass a thrown message as a refusal, even if it resembles an error code. */
+export function wecomScheduleFailure(request: WecomScheduleRequest, refusal?: unknown): WecomScheduleResult {
+  if (typeof refusal === 'string' && /^wecom_schedule_[a-z_]+$/.test(refusal)) return { ok: false, error: refusal };
+  const read = request.action === 'list' || request.action === 'logs';
+  return { ok: false, error: read ? 'wecom_schedule_unavailable' : 'wecom_schedule_uncertain' };
+}
 
 export interface WecomScheduleControlRequest {
   instanceId: string;

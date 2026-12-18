@@ -608,6 +608,10 @@ function migrate(raw: any): ScheduledTask | null {
     createdAt: raw.createdAt,
     lastRunAt: raw.lastRunAt,
     nextRunAt: raw.nextRunAt,
+    nextRunTimeZone: typeof raw.nextRunTimeZone === 'string' ? raw.nextRunTimeZone : undefined,
+    cronFoldClaims: Array.isArray(raw.cronFoldClaims)
+      ? raw.cronFoldClaims.filter((claim: any) => typeof claim?.timeZone === 'string' && Number.isFinite(claim.at))
+      : undefined,
     lastStatus: raw.lastStatus,
     lastRunId: raw.lastRunId,
     lastError: raw.lastError,
@@ -927,6 +931,7 @@ export function createTask(input: {
   creatorRootMessageId?: string;
   creatorLarkAppId?: string;
   nextRunAt?: string;
+  nextRunTimeZone?: string;
   repeat?: { times: number | null; completed: number };
   deliver?: 'origin' | 'local' | 'new-topic';
   silent?: boolean;
@@ -1028,6 +1033,7 @@ export function createTask(input: {
       enabled: true,
       createdAt: new Date().toISOString(),
       nextRunAt: params.nextRunAt,
+      nextRunTimeZone: params.nextRunTimeZone,
       repeat: params.repeat,
       // Legacy `deliver:new-topic` is converted by scheduler.addTask into the
       // explicit executionPosition field before reaching the store.
@@ -1065,7 +1071,7 @@ export function removeTask(id: string, appId?: string, expectedFingerprint?: str
 export function updateTask(
   id: string,
   updates: Partial<Pick<ScheduledTask,
-    'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
+    'calendar' | 'calendarDayType' | 'lastCalendarCheck' | 'manualRunRequested' | 'enabled' | 'disabledReason' | 'lastRunAt' | 'nextRunAt' | 'nextRunTimeZone' | 'cronFoldClaims' | 'lastStatus' | 'lastRunId' | 'lastError' | 'lastDeliveryError' | 'failureAlertSent' | 'repeat' | 'rootMessageId' | 'scope' | 'executionPosition' | 'topicTitle' | 'chatType' | 'deliver' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'silent' | 'workingDir' | 'followActive' | 'preconditionRef' | 'chatId' | 'model' | 'reasoningEffort'
     | 'runStats' | 'untilDone' | 'notify' | 'deferredRun' | 'messageTrigger' | 'messageTriggerState' | 'resultDelivery'
   >> & { chatIds?: readonly string[] | null },
   appId?: string,
@@ -1116,7 +1122,7 @@ export type ScheduleRunClaimResult =
  * admission point shared by natural ticks and Dashboard run-now requests. */
 export function claimRun(
   id: string,
-  claim: Pick<ScheduledTask, 'lastRunAt' | 'nextRunAt' | 'lastRunId'> & Partial<Pick<ScheduledTask, 'untilDone'>>,
+  claim: Pick<ScheduledTask, 'lastRunAt' | 'nextRunAt' | 'lastRunId' | 'nextRunTimeZone' | 'cronFoldClaims' | 'untilDone'>,
   appId?: string,
   options: { allowDisabled?: boolean } = {},
 ): ScheduleRunClaimResult {

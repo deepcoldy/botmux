@@ -1,16 +1,14 @@
-import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type WebSocket from 'ws';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
 import { WecomHttpCore } from '../src/im/wecom/gateway/core-client.js';
 import { WECOM_TASK_RETENTION_MS } from '../src/im/wecom/gateway/bridge/prune.js';
-import { WecomTransport } from '../src/im/wecom/protocol/transport.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
 import { validateTriggerRequest, type TriggerRequest, type TriggerResponse } from '../src/services/trigger-types.js';
 import { flushFakeTimers } from './helpers/flush-fake-timers.js';
+import { scheduleTransport } from './helpers/wecom-schedule-socket.js';
 
 let root: string;
 beforeEach(() => {
@@ -105,22 +103,6 @@ describe('WeCom schedule group discovery', () => {
   });
 });
 
-// Real acknowledgement handling, but never a network connection.
-class FakeSocket extends EventEmitter {
-  messages: unknown[] = [];
-  response?: number;
-  send(data: string) {
-    const frame = JSON.parse(data);
-    const push = frame.cmd === 'aibot_send_msg' && frame.body.msgtype === 'markdown';
-    if (push) this.messages.push(frame.body);
-    const errcode = push ? this.response : 0;
-    if (errcode !== undefined) {
-      this.emit('message', Buffer.from(JSON.stringify({ headers: frame.headers, errcode })));
-    }
-  }
-  terminate() { this.emit('close'); }
-}
-
 describe('WeCom scheduled managed-core turns', () => {
   it.each([
     { ack: 0, outcome: 'success' },
@@ -128,14 +110,8 @@ describe('WeCom scheduled managed-core turns', () => {
     { ack: undefined, outcome: 'wecom_schedule_delivery_uncertain' },
   ])('polls an isolated turn and accepts exactly one send attempt for $outcome', async ({ ack, outcome }) => {
     const f = fixture();
-    const socket = new FakeSocket();
-    socket.response = ack;
-    const transport = new WecomTransport({
-      botId: 'bot', secret: 'fixture', ackTimeoutMs: 100, socketFactory: () => socket as unknown as WebSocket,
-    });
-    const ready = transport.start();
-    socket.emit('open');
-    await ready;
+    const { transport, socket } = await scheduleTransport('bot');
+    socket.response = ack === undefined ? undefined : { errcode: ack };
     try {
       f.bridge.options.transport = transport;
       const input = await f.admit();
@@ -270,6 +246,43 @@ async function blockInbound(bridge: WecomBridge) {
 }
 
 describe('WeCom schedule dispatch authorization', () => {
+  it.each([false, true])('only cancels a posted turn for an authorized revoke of its group (revoked=%s)', async revoked => {
+    const f = fixture();
+    const input = await f.admit();
+    const posted = latch();
+    const response = Promise.withResolvers<Response>();
+    const paths: string[] = [];
+    const key = 'wecom-schedule:' + input.runId;
+    f.bridge.options.core = new WecomHttpCore('http://127.0.0.1:1234', (async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      init.signal?.throwIfAborted();
+      if (path === '/api/trigger') {
+        // The core has admitted the turn but the gateway hasn't received its response yet.
+        init.signal?.addEventListener('abort', () => response.reject(init.signal?.reason), { once: true });
+        posted.release();
+        return response.promise;
+      }
+      if (path.startsWith('/api/native-gateway/schedule-registration/')) {
+        return Response.json({ ok: true, pending: true, idempotencyKey: key, sessionId: 'session', triggerId: 'trg_turn' });
+      }
+      return Response.json(complete);
+    }) as typeof fetch);
+    const job = f.bridge.executeSchedule(input).then(() => 'ok', error => error.message);
+    await posted.ready;
+    await f.bridge.receive(message('other', '/revoke', 'operator', 'elsewhere'));
+    await f.bridge.receive(message('denied', '/revoke', 'guest'));
+    await f.bridge.receive(message('personal', '/revoke guest'));
+    if (revoked) await f.bridge.receive(message('revoke', '/revoke'));
+    response.resolve(Response.json({ ok: true, target: { kind: 'turn', sessionId: 'session' }, triggerId: 'trg_turn' }));
+    expect(await job).toBe(revoked ? 'wecom_schedule_group_unavailable' : 'ok');
+    expect(f.send).toHaveBeenCalledTimes(revoked ? 0 : 1);
+    expect(paths).toEqual(['/api/trigger', ...(revoked ? [
+      '/api/native-gateway/schedule-registration/' + encodeURIComponent(key),
+      '/api/sessions/session/turns/trg_turn/interrupt',
+    ] : ['/api/sessions/session/trigger-result']), '/api/sessions/session/close']);
+  });
+
   it.each([false, true])('a queued group revoke wins before a send (one part already sent = %s)', async partial => {
     const f = fixture();
     const input = await f.admit();

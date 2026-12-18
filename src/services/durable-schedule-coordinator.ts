@@ -40,6 +40,8 @@ export interface DurableScheduleFireRecord {
   plannedNextRunAt?: string;
   lifecycle?: 'repeat' | 'until_done';
   occurrenceRunAt?: string;
+  /** Local cron date and time encoded as UTC milliseconds (not an instant). */
+  cronWallTime?: number;
   admittedAt?: number;
   settlement?: DurableScheduleSettlement;
 }
@@ -81,6 +83,7 @@ export interface DurableScheduleRepeatStateRecord {
 export type DurableScheduleClaimResult =
   | { kind: 'claimed'; record: DurableScheduleFireRecord }
   | { kind: 'already_claimed'; record: DurableScheduleFireRecord }
+  | { kind: 'fold_claimed' }
   | { kind: 'terminated'; untilDone: ScheduleUntilDone & { status: 'done' | 'expired' } }
   | { kind: 'repeat_state'; state: DurableScheduleRepeatStateRecord }
   | { kind: 'stale'; reason: 'stale_unclaimed' }
@@ -94,6 +97,9 @@ export interface DurableScheduleGate {
     deadlineDue: boolean;
     nextRunAt?: string;
     plannedNextRunAt?: string;
+    /** Earlier UTC instant for this same repeated local cron time, if any. */
+    firstFoldAt?: string;
+    cronWallTime?: number;
     /** A stale finite-repeat occurrence may be observed, but never newly claimed. */
     stale?: boolean;
     runId: string;
@@ -285,6 +291,10 @@ export function parseDurableScheduleFireRecord(
   }
   const lifecycle = raw.lifecycle as DurableScheduleFireRecord['lifecycle'];
   const occurrenceRunAt = optionalIsoTimestamp(raw.occurrenceRunAt, 'occurrenceRunAt');
+  const cronWallTime = raw.cronWallTime;
+  if (cronWallTime !== undefined && (typeof cronWallTime !== 'number' || !Number.isSafeInteger(cronWallTime))) {
+    throw new Error('schedule fire wall time is invalid');
+  }
   if (raw.admittedAt !== undefined) nonNegativeInt(raw.admittedAt, 'admittedAt');
   const admittedAt = raw.admittedAt as number | undefined;
   if (expected?.larkAppId && larkAppId !== expected.larkAppId) {
@@ -309,6 +319,7 @@ export function parseDurableScheduleFireRecord(
     ...(plannedNextRunAt !== undefined ? { plannedNextRunAt } : {}),
     ...(lifecycle !== undefined ? { lifecycle } : {}),
     ...(occurrenceRunAt !== undefined ? { occurrenceRunAt } : {}),
+    ...(cronWallTime !== undefined ? { cronWallTime } : {}),
     ...(admittedAt !== undefined ? { admittedAt } : {}),
     ...(settlement !== undefined ? { settlement } : {}),
   };
@@ -556,6 +567,21 @@ export function createDurableScheduleCoordinator(input: {
       const lifecycle = lifecycleFor(claimInput.task, claimInput.deadlineDue);
 
       try {
+        // A replica may have been offline during the first pass. Observe its
+        // exact key read-only: claimOccurrence can replace expired admissions.
+        if (claimInput.firstFoldAt && !lifecycle && claimInput.task.parsed.kind === 'cron') {
+          const firstKey = scheduleOccurrenceKey({ task: claimInput.task, deadlineDue: false, nextRunAt: claimInput.firstFoldAt });
+          const first = await input.store.readAuxiliaryState(durableScheduleFireKey(larkAppId, taskId, firstKey));
+          if (first) {
+            const peer = parseDurableScheduleFireRecord(first.value, { larkAppId, taskId, occurrenceKey: firstKey });
+            // The same instant can be 00:30 in the old zone and 01:30 in
+            // the new one. Older peers only recorded their next occurrence.
+            const repeated = peer.cronWallTime !== undefined
+              ? peer.cronWallTime === claimInput.cronWallTime
+              : peer.plannedNextRunAt !== claimInput.nextRunAt;
+            if (repeated) return { kind: 'fold_claimed' };
+          }
+        }
         if (lifecycle === 'repeat') {
           const stateRaw = await input.store.readAuxiliaryState(durableScheduleRepeatStateKey(larkAppId, taskId));
           if (stateRaw) {
@@ -671,6 +697,7 @@ export function createDurableScheduleCoordinator(input: {
             expiresAt: ts + retentionMs,
             ...(lifecycle ? { lifecycle } : {}),
             ...(claimInput.nextRunAt ? { occurrenceRunAt: claimInput.nextRunAt } : {}),
+            ...(claimInput.cronWallTime !== undefined ? { cronWallTime: claimInput.cronWallTime } : {}),
             ...(claimInput.plannedNextRunAt !== undefined
               ? { plannedNextRunAt: claimInput.plannedNextRunAt }
               : {}),
