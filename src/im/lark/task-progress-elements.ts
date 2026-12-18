@@ -137,9 +137,15 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
         if (/^(?:正在|当前正在|目前正在|running\b|checking\b|testing\b|verifying\b|reviewing\b|investigating\b)/i.test(part)) {
           if (latest) current = part.replace(/^(?:当前|目前)?正在/, '').trim();
         } else if (reportsBlocker(prose)) {
-          if (latest && !blocker) blocker = part;
+          if (latest) blocker = part;
         } else if (reportsResult(prose)) {
-          if (latest) freshResult = true;
+          if (latest) {
+            freshResult = true;
+            // A different check passing does not resolve the current failure.
+            if (blocker && resolvesBlocker(prose, blocker)) blocker = '';
+            if (/批准|审批|授权|\bapproval\b/i.test(waiting)
+              && /已(?:获(?:得)?|通过)?(?:批准|审批|授权)|\b(?:approved|approval (?:was )?(?:granted|received))\b/i.test(prose)) waiting = '';
+          }
           results.add(part);
         }
       }
@@ -179,8 +185,17 @@ function reportsNoRecurrence(text: string): boolean {
     && /(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/.test(text);
 }
 
+function resolvesBlocker(text: string, blocker: string): boolean {
+  const resolved = text.match(/^(.*?)(?:已(?:全部)?(?:恢复|解决|修复|通过)|\b(?:recovered|resolved|fixed|passed|did pass)\b)/i);
+  if (!resolved) return false;
+  const subject = resolved[1]!.trim().toLowerCase().replace(/\s+(?:has|was|is|now)$/, '');
+  return !subject || /^(?:重跑|复跑|重试|rerun|retry)$/.test(subject) || blocker.toLowerCase().includes(subject);
+}
+
 function reportsBlocker(text: string): boolean {
-  if (reportsNoRecurrence(text) || /排除|避免|不再|已(?:全部)?(?:解决|恢复|修复|通过)|\b(no|not|resolved|fixed|passed)\b/i.test(text)) return false;
+  const failure = /\b(?:not pass(?:ing|ed)?|failed to)\b/i.exec(text);
+  if (failure) return !/\b(?:now (?:passes|passing)|recovered|resolved|fixed|passed)\b/i.test(text.slice(failure.index + failure[0].length));
+  if (reportsNoRecurrence(text) || /排除|避免|不再|已(?:全部)?(?:解决|恢复|修复|通过)|\b(no|not|resolved|fixed|recovered|passed)\b/i.test(text)) return false;
   if (/(?:没(?:有)?|未)(?:能|全部)?(?:解决|修复|恢复|通过)(?:$|[，,])/.test(text)) return true;
   if (/没有|并未/.test(text)) return false;
   return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|需要.*授权|等待.*批准|未通过|失败|超时|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
@@ -191,7 +206,7 @@ function reportsResult(text: string): boolean {
   if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有重复|没有变化/.test(text)) return true;
   if (/未|还没|没有|无法|尚待|计划|将要|待确认|\b(not|never|pending)\b/i.test(text)) return false;
   return /已|通过了|(?:测试|检查|用例|复跑|重跑|回归|构建)全部通过$|成功|一致|确认了|发现了/.test(text)
-    || /\b(identified|isolated|found|reproduced|resolved|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
+    || /\b(identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
 }
 
 function escapeCardInline(raw: string): string {

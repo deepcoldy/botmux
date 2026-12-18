@@ -424,6 +424,43 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     }
   });
 
+  it.each([
+    ['部署失败。部署已恢复。正在核对版本。', '部署失败', '部署已恢复'],
+    ['等待批准。已获批准。正在核对代码。', '批准', '已获批准'],
+    ['Tests did not pass. Tests did pass after fix.', 'Tests did not pass', 'Tests did pass after fix'],
+    ['Tests failed. Tests recovered.', 'Tests failed', 'Tests recovered'],
+    ['Waiting for approval. Approval granted.', 'approval', 'Approval granted'],
+    ['Tests are not passing. Tests now passed.', 'Tests are not passing', 'Tests now passed'],
+  ])('retires resolved status on both cards and in reminders: %s', (update, stale, result) => {
+    const notes = ['开始。', update];
+    const stream = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, { context: null, tokens: null, commentary: notes }));
+    const unified = JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+      showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    }));
+    for (const elements of [stream.elements, unified.body.elements]) {
+      const rows = elements.filter((e: any) => e.element_id?.includes('_plan_summary_'));
+      const values = rows.map((row: any) => row.columns[1].elements[0].text.content);
+      expect(values).toContain(result);
+      expect(values).not.toContain(stale);
+    }
+    const reminder = codexProgressSummary(null, notes, false)!;
+    expect(reminder).toContain(result);
+    expect(reminder).not.toMatch(/⚠|○/);
+  });
+
+  it.each(['Tests did not pass', 'Tests are not passing', 'Tests failed to start'])(
+    'reports a failed check ahead of earlier successes: %s', failure => {
+      const summary = codexProgressSummary(null, ['Build passed.', failure + '. I am investigating.'], true)!;
+      expect(summary.split('\n')[1]).toContain(failure);
+      expect(summary.split('\n')[1]).toContain('⚠');
+    });
+
+  it.each(['部署失败。测试已通过。', '测试已通过。部署失败。', '构建失败。构建已恢复。部署失败。'])(
+    'preserves an unrelated or newer blocker: %s', update => {
+      expect(codexProgressSummary(null, ['开始。', update], false)).toMatch(/⚠.*部署失败/);
+    });
+
   it('keeps a non-recurring timeout out of the blocker row on both cards and in reminders', () => {
     const passed = '50 个相关测试文件首轮复跑全部通过，Qoder 的超时也没再出现';
     const stopped = '全量测试在一条值班会话记录 Git 版本的用例上停了';

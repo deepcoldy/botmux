@@ -1343,7 +1343,7 @@ export function getDaemonStreamingCardUsageSnapshot(
   const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
     ? commentaryExecution(ds)?.execution : undefined;
   const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;
-  const toolActivity = enabled && taskProgressBotCfg?.replyCardShowTools !== false ? current?.toolActivity : undefined;
+  const toolActivity = enabled ? current?.toolActivity : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,

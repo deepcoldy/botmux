@@ -7,6 +7,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
+import { replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -130,6 +131,18 @@ it('rejects commentary whose authenticated execution source belongs to another t
   ds.managedTurnOrigin = { capability: 'test', turnId: 'om_turn', dispatchAttempt: 2 };
   expect(add('matched-origin')).toBe(true);
   expect(snapshot().commentary).toEqual(['matched-origin']);
+});
+
+it('ignores the unified tool preference in legacy mode but honors the progress switch', () => {
+  const { config, execution, snapshot } = fixture();
+  const prefs = Object.assign(config, { replyCardMode: 'legacy', replyCardShowTools: false });
+  Object.assign(execution, { toolActivity: 'ci' });
+  expect(snapshot().toolActivity).toBe('ci');
+  config.taskProgressInCard = false;
+  expect(snapshot().toolActivity).toBeUndefined();
+  prefs.replyCardMode = 'unified';
+  prefs.taskProgressInCard = true;
+  expect(replyCardPresentation(prefs, 'oc_chat').showTools).toBe(false);
 });
 
 it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility at repaint', () => {
