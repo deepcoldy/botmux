@@ -605,7 +605,8 @@ import {
   type DocSubscription,
 } from '../services/doc-subs-store.js';
 import { fetchDocTitle, resolveDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
-import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice, type RoleInjectMode } from './role-resolver.js';
+import { isValidRoleChatId, isRoleCompositionMode, resolveRole, resolveRoleFile, readRoleFileStrict, writeRoleFile, writeRoleComposition, RoleContentRequiredError, deleteRoleFile, readRoleInjectMode, writeRoleInjectMode, deleteRoleMeta, readRoleDispatchCompletionEnabled, writeRoleDispatchCompletionEnabled, readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice, writeRolePrivateReplyNotice } from './role-resolver.js';
+import { isRoleInjectMode } from './role-inject-mode.js';
 import {
   deleteRoleProfileEntry,
   deleteRoleProfileIfEmpty,
@@ -14805,10 +14806,8 @@ ipcRoute('PUT', '/api/roles/:chatId', requireBoundBot(async (req, res, p) => {
   const body = await readJsonBodyOrBadJson<{ content?: unknown; compositionMode?: unknown; injectMode?: unknown; dispatchCompletionEnabled?: unknown; replyPrivately?: unknown; privateReplyNotice?: unknown }>(req, res);
   if (body === BAD_JSON) return;
   // injectMode is a per-chat setting that can be updated on its own (no content)
-  // — e.g. toggling "inject once" for a chat whose effective role is the team
-  // default. Only 'every'/'once' are accepted; anything else is ignored.
-  const injectMode: RoleInjectMode | undefined =
-    body.injectMode === 'once' ? 'once' : body.injectMode === 'every' ? 'every' : undefined;
+  // — e.g. changing the frequency for a chat that inherits its team role.
+  const injectMode = isRoleInjectMode(body.injectMode) ? body.injectMode : undefined;
   const dispatchCompletionEnabled = typeof body.dispatchCompletionEnabled === 'boolean'
     ? body.dispatchCompletionEnabled
     : undefined;

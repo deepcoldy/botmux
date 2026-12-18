@@ -15705,6 +15705,18 @@ main:has(.whiteboards-page) {
   width: 132px;
 }
 
+#roles-editor-inject-mode,
+.bot-defaults-page .bd-role-inject-menu {
+  width: max-content;
+  min-width: 148px;
+  max-width: 100%;
+}
+
+#roles-editor-inject-mode .sect-sort-value,
+.bd-role-inject-menu .sect-sort-value {
+  max-width: none;
+}
+
 .roles-profile-apply-controls .roles-apply-group-menu {
   --dropdown-align: start;
   width: 100%;
@@ -23723,10 +23735,6 @@ dialog select[multiple]:hover:not(:disabled) {
 
 .bot-defaults-page .bd-role-inject > .bd-subsection-title {
   margin: 0;
-}
-
-.bot-defaults-page .bd-role-inject-menu {
-  min-width: 148px;
 }
 
 /* Bot-config toggle-rows all carry a single-line label, so the switch should

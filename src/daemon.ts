@@ -1083,7 +1083,7 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from './core/bot-turn-mutation-gate.js';
-import { claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
+import { buildPendingRawFollowUp, claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
 import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
 import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js';
@@ -26959,6 +26959,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
+  ds.pendingFollowUpTurnId = undefined;
   ds.pendingFollowUpTurnIds = undefined;
   ds.pendingStructuredOpeningTurnId = undefined;
   ds.pendingCodexAppFollowUps = undefined;
@@ -28452,6 +28453,7 @@ async function driveNextXpiSharedCwdTurn(
 
 export const __testOnly_driveNextXpiSharedCwdTurn = driveNextXpiSharedCwdTurn;
 export const __testOnly_forkReservedInitialSession = forkReservedInitialSession;
+export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSession;
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
@@ -30396,28 +30398,8 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
     const bufferedCodexAppInputAccepted = bufferedGateDecisions.length > 0
       ? bufferedGateDecisions.every(Boolean)
       : codexAppCleanInputAcceptedForSession(ds);
-    ds.pendingFollowUpInput = {
-      userPrompt: ds.pendingCodexAppText !== undefined || ds.pendingCodexAppFollowUps
-        ? [ds.pendingCodexAppText ?? '', ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n')
-        : ds.pendingPrompt || ds.pendingFollowUps?.join('\n\n') || '',
-      cliInput: input.content,
-      ...(typeof ds.pendingPromptEnqueuedAt === 'number'
-        && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0
-        ? { enqueuedAt: ds.pendingPromptEnqueuedAt }
-        : {}),
-      // 会话生效 CLI 用与 sessionCliId 同样的 snapshot → session.cliId → bot 优先级。曾经是
-      // session.cliId 与 bot.cliId「任一为 codex-app」的 OR：`/cli codex-app` 之后、首次 fork 之前
-      // （snapshot pending、session.cliId 为空）而 bot 默认不是 codex-app 时，OR 恒为 false，
-      // 把 bufferedCodexAppInputAccepted 已放行的 sidecar 又丢掉。
-      ...(isCodexAppCliId(ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId)
-        && bufferedCodexAppInputAccepted
-        && input.codexAppInput
-        ? { codexAppInput: input.codexAppInput }
-        : {}),
-      ...(input.displayText ? { displayText: input.displayText } : {}),
-      ...(input.localImages?.length ? { localImages: input.localImages } : {}),
-      codexAppInputGateFrozen: true,
-    };
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    ds.pendingFollowUpInput = buildPendingRawFollowUp(ds, input, isCodexAppCliId(cliId) && bufferedCodexAppInputAccepted);
   }
   const rawInput = ds.pendingRawInput ?? '';
   rememberLastCliInput(ds, rawInput, rawInput, ds.pendingRawTurnId ?? ds.pendingTurnId);
@@ -37928,6 +37910,9 @@ async function handleThreadReplyAdmittedInner(
     // 不能无条件先跑 buildRefork——它现在有副作用（写 follow-up sidecar），opening 时
     // 结果会被 buildNewTopicCliInput 覆盖丢弃，但 sidecar 已写入 opening 的 turnId，
     // opening 的 hook 会领到这份从没发出去的 speculative reminder → 双注入。
+    const reforkTurnId = queuedHasDurableTail
+      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
+      : parsed.messageId;
     let wrappedInput: CliTurnPayload;
     if (openingTurn) {
       const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId;
@@ -37984,7 +37969,7 @@ async function handleThreadReplyAdmittedInner(
         acceptedInput: queuedHasDurableTail ? ds.pendingAcceptedInput : ctx.acceptedInput,
         codexAppApplicationContext: queuedHasDurableTail ? undefined : codexAppApplicationContext,
         codexAppMessageContext: reforkCodexApp.messageContext,
-        turnId: parsed.messageId,
+        turnId: reforkTurnId,
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(!queuedHasDurableTail ? { messageLocation: buildTurnMessageLocation(ds) } : {}),
       });
@@ -38023,9 +38008,6 @@ async function handleThreadReplyAdmittedInner(
       driveNextPrincipalLaneTurn(ds);
       return;
     }
-    const reforkTurnId = queuedHasDurableTail
-      ? (ds.session.queuedActivationTurnId ?? `queued-opening:${ds.session.sessionId}`)
-      : parsed.messageId;
     let reforkAccepted = true;
     let xpiAdmission: XpiSharedCwdTurnAdmission = { kind: 'unmanaged' };
     let xpiAdmissionAcquired = false;

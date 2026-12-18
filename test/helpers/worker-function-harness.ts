@@ -156,6 +156,7 @@ import { traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../../s
 import { traexStartupInputReady } from '../../src/core/traex-startup-input.js';
 import { TraexNativeContinuationTracker } from '../../src/core/traex-native-continuation.js';
 import { TraexRetiredOwnerIdleGate } from '../../src/core/traex-retired-owner-idle.js';
+import { prepareTraexPasteContext } from '../../src/core/traex-native-context.js';
 import {
   ANTIGRAVITY_PROGRAM_STATUS_BUSY_REFRESH_MAX_MS,
   decideFirstPromptTimeoutProgramStatus,
@@ -998,6 +999,9 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'cursorOpeningBridgeMarkInput') return cursorOpeningBridgeMarkInput;
     if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
     if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
+    // flushPending rewrites a parked TraeX paste envelope through this imported
+    // module function; the with(scope) slice cannot see worker.ts imports.
+    if (key === 'prepareTraexPasteContext') return prepareTraexPasteContext;
     if (key === 'sanitizeClaudeInput') return sanitizeClaudeInput;
     if (key === 'rekeyPromptContextWithFallback') return rekeyPromptContextWithFallback;
     if (key === 'removePromptContextForTurn') return removePromptContextForTurn;
@@ -1072,6 +1076,9 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'prepareCursorManagedWrite') return prepareCursorManagedWrite;
       if (key === 'createCursorOpeningPromptMarker') return createCursorOpeningPromptMarker;
       if (key === 'applyCursorOpeningPromptMarker') return applyCursorOpeningPromptMarker;
+    // flushPending rewrites a parked TraeX paste envelope through this imported
+    // module function; the with(scope) slice cannot see worker.ts imports.
+    if (key === 'prepareTraexPasteContext') return prepareTraexPasteContext;
       if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;

@@ -196,7 +196,8 @@ import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-a
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
-import type { RoleInjectMode } from './roles.js';
+import { roleInjectOptions, type RoleInjectMode } from './roles.js';
+import { isRoleInjectMode } from '../../core/role-inject-mode.js';
 import {
   CreateActionButton,
   DropdownMenu,
@@ -10755,7 +10756,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
         if (!active) return;
         if (r.ok && body.ok) {
           const nextRole = typeof body.role === 'string' ? body.role : '';
-          const nextMode: RoleInjectMode = body.injectMode === 'once' ? 'once' : 'every';
+          const nextMode = isRoleInjectMode(body.injectMode) ? body.injectMode : 'every';
           setSnapshot({ role: nextRole, injectMode: nextMode });
           setRole(nextRole);
           setInjectMode(nextMode);
@@ -10800,7 +10801,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           setReloadVersion(value => value + 1);
           return;
         }
-        const storedMode: RoleInjectMode = body.injectMode === 'once' || body.injectMode === 'every'
+        const storedMode = isRoleInjectMode(body.injectMode)
           ? body.injectMode
           : mode;
         setSnapshot({ role: body.role, injectMode: storedMode });
@@ -10812,10 +10813,8 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
     });
   }
 
-  const injectOptions: Array<{ value: RoleInjectMode; label: string }> = [
-    { value: 'every', label: tr('roles.injectModeEvery') },
-    { value: 'once', label: tr('roles.injectModeOnce') },
-  ];
+  // WeCom assembles its own role outside the daemon's session prompt.
+  const injectOptions = roleInjectOptions(tr, !isWecomSource(bot));
 
   return (
     <section className="bd-section">
@@ -10839,7 +10838,7 @@ export function RoleSection(props: { supportsProfileRoles?:boolean; bot: BotDefa
           label={dropdownLabel(injectOptions, injectMode)}
           value={injectMode}
           options={injectOptions}
-          onChange={mode => { const next = mode === 'once' ? 'once' : 'every'; setInjectMode(next); void putRole(role, role.trim() === '', next); }}
+          onChange={mode => { setInjectMode(mode); void putRole(role, role.trim() === '', mode); }}
         />
       </div>
       <div className="actions">

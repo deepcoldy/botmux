@@ -121,6 +121,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   getActiveSessionsRegistry: vi.fn(() => undefined),
   getCurrentCliVersion: vi.fn(() => '1.0.0'),
   codexAppCleanInputAcceptedForSession: vi.fn(() => false),
+  findActiveBySessionId: vi.fn(() => undefined),
 }));
 
 // ─── Imports ──────────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoleSection } from '../src/dashboard/web/bot-defaults-page.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { t } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -73,6 +74,22 @@ describe('RoleSection compare-and-set', () => {
   it('scopes profile discovery to the current bot', async () => {
     const h = await mount([{ body: { ok: true, role: 'original', injectMode: 'once' } }]);
     expect(h.profileCalls).toEqual([`/api/role-profiles?bot=${appId}`]);
+  });
+
+  it('saves the compact default and keeps it as the expectation for the next edit', async () => {
+    const h = await mount([{ body: { ok: true, role: 'v1', injectMode: 'once' } }], [
+      { body: { ok: true, role: 'v1', injectMode: 'compact' } },
+      { body: { ok: true, role: 'v2', injectMode: 'compact' } },
+    ]);
+    const menu = h.renderer.root.findByType(DropdownMenu);
+    expect(menu.props.options.map((option: any) => option.value)).toContain('compact');
+    await act(async () => { menu.props.onChange('compact'); await flush(); });
+    await h.edit('v2');
+    await h.click(h.save());
+    expect(h.calls.filter(call => call.method === 'PUT').map(call => call.body)).toEqual([
+      { role: 'v1', injectMode: 'compact', expectedRole: 'v1', expectedInjectMode: 'once' },
+      { role: 'v2', injectMode: 'compact', expectedRole: 'v1', expectedInjectMode: 'compact' },
+    ]);
   });
 
   it('uses one same-origin GET snapshot and advances expectedRole from the persisted PUT value', async () => {

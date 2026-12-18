@@ -4,6 +4,7 @@ import {
   TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES,
   appendTraexSkillCatalog,
   prepareTraexNativeContext,
+  prepareTraexPasteContext,
   settleTraexNativeContextReceipt,
   type TraexNativeContextReceipt,
 } from '../src/core/traex-native-context.js';
@@ -49,6 +50,21 @@ describe('TraeX native-thread context receipt', () => {
     expect(changed.roleDigest).not.toBe(receipt.roleDigest);
     expect(changed.content).toContain('CHANGED_GROUP_BOUNDARY');
   });
+  it('keeps an accepted project protocol when a once role disappears or a regular role changes', () => {
+    const group = '<project_group_mode>PROJECT_A</project_group_mode>';
+    const prepare = (content: string, receipt?: TraexNativeContextReceipt) =>
+      prepareTraexNativeContext(content + '\n\n' + user, 'native-thread-1', receipt);
+    const first = prepare(role + '\n\n' + group);
+    const accepted = settleTraexNativeContextReceipt(first, 'opening', 'accepted')!;
+    expect(prepare(group, accepted).content).toBe(user);
+    const edited = prepare('<role>edited</role>\n\n' + group, accepted);
+    expect(edited.content).toContain('<role>edited</role>');
+    expect(edited.content).not.toContain(group);
+    expect(prepare(group.replace('PROJECT_A', 'PROJECT_B'), accepted).content).toContain('PROJECT_B');
+    expect(prepare(group, { ...accepted, status: 'unknown' }).content).toContain(group);
+    expect(prepare(group, { ...accepted, nativeThreadId: 'other' }).content).toContain(group);
+  });
+
   it('records the minimal accepted receipt and excludes variable payload from the fixed budget', () => {
     const prepared = prepareTraexNativeContext(
       [role, skills, '<session_id>sid</session_id>', user, identity].join('\n\n'),
@@ -333,5 +349,70 @@ describe('TraeX native-thread context receipt', () => {
     const steady = prepareTraexNativeContext(original, 'native-thread-1', newReceipt);
     expect(steady.content).not.toContain('botmux_response_style');
     expect(steady.budgetBytes).toBe(TRAEX_STEADY_FIXED_CONTEXT_BUDGET_BYTES);
+  });
+
+  it('binds RPC and paste compaction consumption to the payload epoch', () => {
+    const thread = 'native-thread-1';
+    const marked = (role: string, epoch: number, text: string) =>
+      `<role inject="compact" compact_epoch="${epoch}" context="group">${role}</role>\n\n<user_message>${text}</user_message>`;
+    const opening = prepareTraexNativeContext(
+      '<role context="group">ROLE_A</role>\n\n<user_message>opening</user_message>', thread,
+    );
+    const compacted: TraexNativeContextReceipt = {
+      ...settleTraexNativeContextReceipt(opening, 'opening', 'accepted')!,
+      status: 'unknown', compacted: true, compactionEpoch: 1,
+    };
+
+    const old = marked('ROLE_A', 0, 'old user');
+    const stale = prepareTraexNativeContext(old, thread, compacted);
+    expect(stale.content).toBe('<user_message>old user</user_message>');
+    expect(stale.compactionReceipt).toBeUndefined();
+    expect(settleTraexNativeContextReceipt(stale, 'old', 'accepted')).toMatchObject({
+      compacted: true, compactionEpoch: 1,
+    });
+    const stalePaste = prepareTraexPasteContext(old, thread, compacted);
+    expect(stalePaste.content).toBe('<user_message>old user</user_message>');
+    expect(stalePaste.consumed).toBeUndefined();
+    const legacy = old.replace(' compact_epoch="0"', '');
+    expect(prepareTraexNativeContext(legacy, thread, compacted).content).toBe('<user_message>old user</user_message>');
+    expect(prepareTraexPasteContext(legacy, thread, compacted)).toEqual({ content: '<user_message>old user</user_message>' });
+
+    const current = marked('ROLE_B', 1, 'new user');
+    const fresh = prepareTraexNativeContext(current, thread, compacted);
+    expect(fresh.content).toContain('ROLE_B');
+    expect(fresh.content).not.toContain('compact_epoch');
+    expect(fresh.content).not.toContain('inject="compact"');
+    const accepted = settleTraexNativeContextReceipt(fresh, 'new', 'accepted')!;
+    expect(accepted).toMatchObject({ compactionEpoch: 1 });
+    expect(accepted.compacted).toBeUndefined();
+    expect(prepareTraexNativeContext(old, thread, accepted).content).not.toContain('ROLE_A');
+    expect(prepareTraexNativeContext(current, thread, accepted).content).not.toContain('ROLE_B');
+
+    const freshPaste = prepareTraexPasteContext(current, thread, compacted);
+    expect(freshPaste.content).toContain('ROLE_B');
+    expect(freshPaste.content).not.toContain('compact_epoch');
+    expect(freshPaste.consumed).toBe(compacted);
+  });
+
+  it('binds ordinary and opening roles to their assembly epoch on RPC and paste', () => {
+    const thread = 'native-thread-1';
+    const compacted: TraexNativeContextReceipt = {
+      nativeThreadId: thread, roleDigest: '', skillCatalogDigest: '', turnId: 'old',
+      status: 'unknown', compacted: true, compactionEpoch: 1,
+    };
+    const legacy = '<role context="group">ROLE_OLD</role>\n\n<user_message>old user</user_message>';
+    const current = '<role compact_epoch="1" context="group">ROLE_NEW</role>\n\n<user_message>new user</user_message>';
+    expect(prepareTraexNativeContext(legacy, thread, compacted).content).toBe('<user_message>old user</user_message>');
+    expect(prepareTraexPasteContext(legacy, thread, compacted)).toEqual({ content: '<user_message>old user</user_message>' });
+
+    const fresh = prepareTraexNativeContext(current, thread, compacted);
+    expect(fresh.content).toBe('<role context="group">ROLE_NEW</role>\n\n<user_message>new user</user_message>');
+    const accepted = settleTraexNativeContextReceipt(fresh, 'new', 'accepted')!;
+    expect(accepted.compacted).toBeUndefined();
+    expect(accepted.compactionEpoch).toBe(1);
+    expect(prepareTraexPasteContext(current, thread, compacted)).toEqual({
+      content: '<role context="group">ROLE_NEW</role>\n\n<user_message>new user</user_message>',
+      consumed: compacted,
+    });
   });
 });
