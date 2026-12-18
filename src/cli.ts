@@ -7498,6 +7498,87 @@ async function cmdDelete(): Promise<void> {
 }
 
 /**
+ * `botmux protected-topic enable|rollback|check` — migrate ONE existing topic
+ * to the generic protected-result plugin-slot delivery, or roll one committed
+ * migration back. Host-only; the owning bot must be stopped (the store must not
+ * be held). See services/protected-topic-migration.ts.
+ */
+async function cmdProtectedTopic(argv: string[]): Promise<void> {
+  const usage = [
+    '用法:',
+    '  botmux protected-topic check    --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic enable   --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic rollback --bot <appId> --session <完整会话ID> --migration <迁移编号>',
+    '  会话所属机器人必须已停止（botmux stop-bot），一次只处理一个话题。',
+    '  注意：enable 只改变该话题迁移之后的结果投递，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容；rollback 仅还原策略字段。',
+  ].join('\n');
+  const sub = argv[0];
+  const flag = (name: string): string | undefined => {
+    const i = argv.indexOf(name);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const appId = flag('--bot');
+  const sessionId = flag('--session');
+  const migrationId = flag('--migration');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (!['check', 'enable', 'rollback'].includes(sub ?? '') || !appId || !sessionId || !uuid.test(sessionId)
+      || (sub === 'rollback' && !migrationId)) {
+    console.error(usage);
+    process.exit(1);
+  }
+  if (isolatedCliProcess()) {
+    console.error(`❌ ${ISOLATED_CLI_OFFLINE_ERROR}`);
+    process.exit(1);
+  }
+  const migration = await import('./services/protected-topic-migration.js');
+  const { readFleetStatus, fleetCommandPath, resolveFleetBotByAppId } = await import('./core/fleet-runtime.js');
+  const { readFleetCommands } = await import('./core/fleet-command-queue.js');
+  const { readSessionRowSnapshot } = await import('./services/session-store.js');
+  const { getLoadedConfigPath } = await import('./bot-registry.js');
+  const dataDir = resolveDataDir();
+  const loadConfig = (): import('./services/protected-topic-migration.js').ProtectedTopicConfig => ({
+    bot: loadBotConfigs().find(b => b.larkAppId === appId) as import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined,
+  });
+  // Resolve once to learn which bots config file is authoritative; the real
+  // read happens again inside the stop window.
+  loadConfig();
+  const window = migration.fleetStopWindow({
+    fleetLockTarget: PM2_FLEET_MUTATION_LOCK_TARGET,
+    configLockTargets: [getLoadedConfigPath() ?? BOTS_JSON_FILE, globalConfigPath()],
+    member: { appId: appId!, name: resolveFleetBotByAppId(appId!)?.name },
+    readStatus: () => readFleetStatus(),
+    readCommands: () => readFleetCommands(fleetCommandPath()),
+  });
+  const report = (r: { outcome: string } & Record<string, unknown>): never => {
+    const ok = r.outcome === 'applied' || r.outcome === 'rolled_back' || r.outcome === 'eligible';
+    console.log(JSON.stringify(r));
+    process.exit(ok ? 0 : 2);
+  };
+  // The operator-facing warning must not live only in --help/PR text: this
+  // migration changes future delivery only and can never retroactively isolate
+  // or remove history already in the model transcript.
+  if (sub === 'enable' || sub === 'rollback') {
+    console.error('⚠ 该操作只改变此话题之后的受保护结果投递策略，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容。');
+  }
+  if (sub === 'check') {
+    // Read-only: no locks, no schema bootstrap, no lease claim.
+    const read = readSessionRowSnapshot({ sessionId: sessionId!, larkAppId: appId! }, dataDir);
+    if (read.outcome !== 'ok') report(read);
+    const cfg = loadConfig();
+    const reasons = [
+      ...window.refusals(),
+      ...migration.protectedBotRefusals(cfg),
+      ...migration.protectedRowRefusals((read as { row: import('./types.js').Session }).row, cfg.bot),
+    ];
+    report(reasons.length ? { outcome: 'refused', reasons } : { outcome: 'eligible' });
+  }
+  if (sub === 'enable') {
+    report(migration.enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, window, loadConfig }) as { outcome: string });
+  }
+  report(migration.rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir, window }) as { outcome: string });
+}
+
+/**
  * `botmux suspend` — 手动挂起活跃会话：杀掉 worker + CLI/pane，但会话保持
  * active，下条消息从 transcript 冷恢复（--resume 续上下文）。与 idle-worker
  * sweeper 超额挂起是同一语义（daemon 侧 /api/sessions/:id/suspend 复用
@@ -27203,6 +27284,7 @@ switch (command) {
   case 'rm':      await cmdDelete(); break;
   case 'resume':  await cmdResume(); break;
   case 'suspend': await cmdSuspend(); break;
+  case 'protected-topic': await cmdProtectedTopic(process.argv.slice(3)); break;
   case 'maintenance': await cmdMaintenance(process.argv.slice(3)); break;
   case 'slash':   await cmdSlash(); break;
   case 'cd': {

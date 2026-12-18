@@ -2452,6 +2452,18 @@ function persistRow(session: Session, options: {
     if (session.serviceTier === undefined && durable.serviceTier !== undefined) {
       session = { ...session, serviceTier: durable.serviceTier };
     }
+    // These fields are frozen with the sandbox decision. Ordinary whole-row
+    // writers may hold a pre-migration or pre-rollback snapshot: carrying the
+    // latest durable values prevents them from erasing OR resurrecting the
+    // protected delivery policy. The dedicated unowned migration transaction
+    // bypasses this merge deliberately; an intervening commit is still caught
+    // by updateExact's raw-row CAS below.
+    if (durable.sandbox !== undefined) {
+      session = { ...session,
+        protectedResults: durable.protectedResults,
+        protectedResultTools: durable.protectedResultTools,
+      };
+    }
     if (durable.protectedHttpEgressPolicy !== undefined) {
       if (session.protectedHttpEgressPolicy !== undefined
         && !isDeepStrictEqual(
@@ -3508,9 +3520,12 @@ export function closeSession(
         persistRow(next);
       });
       const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-      Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+      const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+      Object.assign(session, next, committedRow ?? {});
+      evictRemovedProtectedPolicy(session, committedRow);
     } else if (durable?.status === 'closed') {
       Object.assign(session, next);
+      evictRemovedProtectedPolicy(session, durable);
     }
     const released = applied.outcome === 'applied' ? applied.released.dashboardAttachments : undefined;
     if (session.larkAppId && released?.length) {
@@ -3612,7 +3627,9 @@ export function reactivateClosedSession(
   }
   commitContractLifecycle(session, 'resume', () => persistRow(next));
   const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-  Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+  const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+  Object.assign(session, next, committedRow ?? {});
+  evictRemovedProtectedPolicy(session, committedRow);
   return { ok: true, session };
 }
 
@@ -3654,6 +3671,20 @@ export function clearSessionPidsIfUnchanged(
   return targets.length;
 }
 
+/**
+ * Evict security-frozen policy keys from the LIVE cache object when the
+ * committed durable row no longer carries them. `Object.assign` never removes a
+ * key the source row lacks, so an offline `protected-topic` rollback (which
+ * deletes these fields on disk behind a lease-less daemon's back) would
+ * otherwise leave the live object dispatching the stale policy on the next
+ * fork/init — including across close/reactivate.
+ */
+function evictRemovedProtectedPolicy(session: Session, durable: Session | undefined): void {
+  if (!durable) return;
+  if (durable.protectedResults === undefined) delete session.protectedResults;
+  if (durable.protectedResultTools === undefined) delete session.protectedResultTools;
+}
+
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
   try { loadForWrite(); }
   catch (error) {
@@ -3685,6 +3716,7 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
   if (row.modelPin === undefined) delete session.modelPin;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
+  evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
 }
 
@@ -7223,7 +7255,9 @@ type UnownedRowOptions = {
 };
 
 /** One step over the fresh row: whether to publish it, and what to report. */
-type UnownedRowStep<T> = (current: Session) => { publish: boolean; result: T };
+/** `db` is the open BEGIN IMMEDIATE handle: a step may read or write other
+ *  tables of the same store, and those writes commit or roll back with the row. */
+type UnownedRowStep<T> = (current: Session, db: SqliteDatabaseLike) => { publish: boolean; result: T };
 
 function owned(heldBy: HolderReason): UnownedRowBlocked {
   return { outcome: 'owned', heldBy };
@@ -7266,6 +7300,7 @@ function runUnownedRowTxnWithFence<T>(
   let inTxn = false;
   const contract = hasContract ? sessionContractStore(dataDir, target.larkAppId) : undefined;
   try {
+    testOnlyBeforeUnownedRowBegin?.(target);
     db = openDbForOwnStore(dbPath);
     db.exec('BEGIN IMMEDIATE');
     inTxn = true;
@@ -7278,7 +7313,7 @@ function runUnownedRowTxnWithFence<T>(
     const current = JSON.parse(hit.row) as Session;
     const previousStatus = current.status;
     const previousChatId = current.chatId;
-    const { publish, result } = step(current);
+    const { publish, result } = step(current, db);
     if (!publish) return result;
     const write = () => {
       const persist = () => db!.prepare('UPDATE sessions SET status = ?, row = ? WHERE session_id = ?')
@@ -7324,6 +7359,54 @@ function sessionRowIsAdopted(row: Session): boolean {
  * so a multi-step host command (abandon: stop the worker, destroy the
  * backing, close) can re-judge ownership before each irreversible step.
  */
+/**
+ * Run a host-defined step over the FRESH row of its owning per-bot store with
+ * the same exclusion as {@link applySessionCommandUnowned}: refused while a
+ * daemon lease or fresh descriptor holds the store, and the lease re-read
+ * inside BEGIN IMMEDIATE, so a daemon load (which claims its lease in its own
+ * BEGIN IMMEDIATE) either commits before this step and makes it refuse, or
+ * waits until this step commits and then loads the published row.
+ */
+export function runSessionRowStepUnowned<T>(
+  target: { sessionId: string; larkAppId: string },
+  options: UnownedRowOptions,
+  step: UnownedRowStep<T>,
+): T | UnownedRowBlocked {
+  return runUnownedRowTxn<T>(target, options, step);
+}
+
+/**
+ * Read one row without bootstrapping or writing anything: no schema creation,
+ * no lease claim, no transaction. For read-only host inspections (`check`),
+ * which must leave an old store exactly as found.
+ */
+export function readSessionRowSnapshot(
+  target: { sessionId: string; larkAppId: string },
+  dataDir: string,
+): { outcome: 'ok'; row: Session } | { outcome: 'missing' | 'unmigrated' } {
+  const presence = classifyStorePresence(target.larkAppId, dataDir);
+  if (presence === 'unmigrated') return { outcome: 'unmigrated' };
+  if (presence === 'absent') return { outcome: 'missing' };
+  const db = openDbForRead(storeDbPath(target.larkAppId, dataDir));
+  try {
+    const hit = db.prepare('SELECT row FROM sessions WHERE session_id = ?').get(target.sessionId) as { row: string } | undefined;
+    return hit ? { outcome: 'ok', row: JSON.parse(hit.row) as Session } : { outcome: 'missing' };
+  } catch (err) {
+    if (/no such table/i.test(err instanceof Error ? err.message : String(err))) return { outcome: 'missing' };
+    throw err;
+  } finally {
+    db.close();
+  }
+}
+
+let testOnlyBeforeUnownedRowBegin: ((target: { sessionId: string; larkAppId: string }) => void) | undefined;
+/** Runs after the pre-transaction holder probe and before BEGIN IMMEDIATE. */
+export function __testOnly_setBeforeUnownedRowBegin(
+  hook: ((target: { sessionId: string; larkAppId: string }) => void) | undefined,
+): void {
+  testOnlyBeforeUnownedRowBegin = hook;
+}
+
 export function readSessionRowUnowned(
   target: { sessionId: string; larkAppId: string },
   options: UnownedRowOptions = {},
