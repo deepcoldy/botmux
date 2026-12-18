@@ -116,6 +116,7 @@ export function canonicalScheduleInput(t: {
   prompt: string;
   workingDir: string;
   chatId: string;
+  nativeGroupRevision?: string;
   chatIds?: readonly string[];
   chatType?: 'group' | 'p2p' | 'topic_group';
   rootMessageId?: string;
@@ -161,6 +162,7 @@ export function canonicalScheduleInput(t: {
     prompt: t.prompt,
     workingDir: t.workingDir,
     chatId: targets.chatId,
+    nativeGroupRevision: t.nativeGroupRevision,
     // Keep this absent for old and single-chat tasks. `computeInputHash`
     // drops the undefined property, preserving their historical canonical
     // JSON and hash byte-for-byte; multi-chat routing remains canonical input.
@@ -581,6 +583,8 @@ function migrate(raw: any): ScheduledTask | null {
       : undefined,
     chatType: raw.chatType,
     larkAppId: raw.larkAppId,
+    nativeGroupRevision: typeof raw.larkAppId === 'string' && raw.larkAppId.startsWith('wecom_')
+      && typeof raw.nativeGroupRevision === 'string' ? raw.nativeGroupRevision : undefined,
     creatorChatId: raw.creatorChatId,
     creatorRootMessageId: raw.creatorRootMessageId,
     creatorLarkAppId: raw.creatorLarkAppId,
@@ -902,6 +906,7 @@ function assertValidTaskId(id: string): void {
  */
 export function createTask(input: {
   id?: string;
+  nativeGroupRevision?: string;
   preconditionRef?: string;
   calendar?: string;
   calendarDayType?: import('./work-calendar.js').CalendarDayType;
@@ -1013,6 +1018,7 @@ export function createTask(input: {
       topicTitle: params.topicTitle,
       chatType: params.chatType,
       larkAppId: params.larkAppId,
+      nativeGroupRevision: params.nativeGroupRevision,
       creatorChatId: params.creatorChatId,
       creatorRootMessageId: params.creatorRootMessageId,
       creatorLarkAppId: params.creatorLarkAppId,

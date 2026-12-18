@@ -302,6 +302,9 @@ export interface ControlIntent {
 
 export interface State  extends WecomReminderState, WecomPlatformState, NativeFeedbackState, NativeAskState {
   native?: NativeCoreState;
+  /** Authenticated group input from allowed users, by group scope. A new
+   *  revision fences schedules created before a group was revoked. */
+  scheduleGroups?: Record<string, { revision: string; users: Record<string, number> }>;
   sessionLocks?: Record<string, 'pending' | 'suspended' | 'uncertain'>;
   controls?: Record<string, ControlIntent>;
   version: 1;

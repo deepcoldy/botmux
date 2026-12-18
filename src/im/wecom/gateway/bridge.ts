@@ -43,6 +43,7 @@ import * as sessionControl from './bridge/session-control.js';
 import * as inbound from './bridge/inbound.js';
 import * as results from './bridge/results.js';
 import * as tickLoop from './bridge/tick.js';
+import * as schedules from './bridge/schedules.js';
 import { recoverTopicWorkerIntents } from './bridge/topic-agent.js';
 
 export type {
@@ -290,6 +291,14 @@ export class WecomBridge {
 
   tick(): Promise<void> {
     return tickLoop.tick.call(this);
+  }
+
+  scheduleGroups(): schedules.ScheduleGroup[] {
+    return schedules.scheduleGroups(this);
+  }
+
+  executeSchedule(input: schedules.ScheduleExecution): Promise<void> {
+    return schedules.executeSchedule(this, input);
   }
 
   receiveCardEvent(event: WecomCardEvent): Promise<void> {

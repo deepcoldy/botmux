@@ -11,16 +11,22 @@ export type ScheduleRowBase = Record<string, any> & {
   chatIds?: string[];
   chatDisplayName?: string;
   larkAppId?: string;
+  wecom?: { connectionId: string; taskId: string; timeZone: string };
   botName?: string;
   enabled?: boolean;
   nextRunAt?: string;
   lastRunAt?: string;
-  lastStatus?: 'running' | 'ok' | 'error' | 'skipped';
+  lastStatus?: 'running' | 'ok' | 'error' | 'skipped' | 'deferred';
   lastError?: string;
   parsed?: { kind?: string; display?: string; runAt?: string; expr?: string; minutes?: number };
   model?: string;
   reasoningEffort?: string;
 };
+
+/** Keys used by the mixed list and its bot picker, never sent to Lark. */
+export function scheduleBotKey(row: ScheduleRowBase): string | undefined {
+  return row.wecom ? `wecom:${row.wecom.connectionId}` : row.larkAppId;
+}
 
 export type ScheduleStatusFilter = 'all' | 'enabled' | 'paused' | 'error';
 export type ScheduleSortKey = 'next_run' | 'last_run' | 'name';
@@ -107,7 +113,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
 
   const filtered = rows
     .filter(s => !filters.kind || s.parsed?.kind === filters.kind)
-    .filter(s => !filters.botAppId || s.larkAppId === filters.botAppId)
+    .filter(s => !filters.botAppId || scheduleBotKey(s) === filters.botAppId)
     .filter(s => {
       if (status === 'enabled') return Boolean(s.enabled);
       if (status === 'paused') return !s.enabled;
@@ -118,7 +124,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
       if (!q) return true;
       const chatIds = targetChatIdsOf(s);
       const chatNames = chatIds.map(id => (
-        resolvers?.chatTitle?.(id, s.chatId === id ? s.chatDisplayName : undefined)
+        (s.wecom ? undefined : resolvers?.chatTitle?.(id, s.chatId === id ? s.chatDisplayName : undefined))
         ?? (s.chatId === id ? s.chatDisplayName : undefined)
         ?? ''
       ));
@@ -131,7 +137,7 @@ export function filterSchedules<T extends ScheduleRowBase>(
         s.workingDir,
         s.larkAppId,
         s.botName,
-        resolvers?.botName?.(s.larkAppId),
+        s.wecom ? undefined : resolvers?.botName?.(s.larkAppId),
         s.model,
         s.lastError,
         s.topicTitle,

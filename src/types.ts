@@ -2358,6 +2358,11 @@ export interface ScheduledTask {
   /** Primary execution chat retained for backward compatibility. For a
    *  multi-chat task this is always the first entry of `chatIds`. */
   chatId: string;
+  /** Native gateway grant pinned by the host when choosing a group. Revoking
+   * and reopening the group must not re-authorize an old task. */
+  nativeGroupRevision?: string;
+  /** For recovery when a native delivery was interrupted before logging. */
+  nativeRunTrigger?: 'scheduler' | 'dashboard';
   /** All execution chats in deterministic dispatch order. Persisted only
    *  when more than one chat is configured; absent means `[chatId]`. */
   chatIds?: string[];

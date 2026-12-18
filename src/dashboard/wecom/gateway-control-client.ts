@@ -3,6 +3,8 @@ import {
   WECOM_GATEWAY_CONTROL_PATHS,
   type WecomControlResult,
   type WecomOnboardingTipsRequest,
+  type WecomScheduleControlRequest,
+  type WecomScheduleResult,
   type WecomSessionControlRequest,
 } from '../../im/wecom/contract/gateway-control.js';
 
@@ -37,4 +39,26 @@ export async function requestWecomOnboardingTips(input: WecomOnboardingTipsReque
     method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.onboardingTips, body, retries: 0,
   });
   return response.status === 200 && (response.body as { ok?: boolean })?.ok === true;
+}
+
+export async function requestWecomSchedule(input: WecomScheduleControlRequest & {
+  port: number;
+}, secret?: string): Promise<WecomScheduleResult> {
+  const { port, ...body } = input;
+  try {
+    const response = await gatewayClient(port, secret).request({
+      method: 'POST', path: WECOM_GATEWAY_CONTROL_PATHS.schedules, body, retries: 0,
+    });
+    const result = response.body as WecomScheduleResult;
+    if (response.status === 200 && result?.ok === true) return result;
+    if (result?.ok === false && /^wecom_schedule_[a-z_]+$/.test(result.error)) {
+      return { ok: false, error: result.error };
+    }
+  } catch {
+    // A lost reply can follow a committed change. Never retry a write.
+    if (!['list', 'logs'].includes(body.request.action)) {
+      return { ok: false, error: 'wecom_schedule_uncertain' };
+    }
+  }
+  return { ok: false, error: 'wecom_schedule_unavailable' };
 }

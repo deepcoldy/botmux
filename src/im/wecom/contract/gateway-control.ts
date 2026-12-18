@@ -11,13 +11,16 @@
  *
  * The routes the Dashboard serves for the gateway are in ./dashboard-routes.ts.
  */
+import { createHash } from 'node:crypto';
+import type { ScheduledTask } from '../../../types.js';
+import type { ScheduleRunLogEntry } from '../../../services/schedule-run-log-store.js';
 import type { NativeTerminalRequest } from './dashboard-routes.js';
 
 /**
  * Routes of the gateway control server. Every route is POST. Typed as plain
  * strings (not `as const`) so the server can test `req.url` against a list.
  */
-export const WECOM_GATEWAY_CONTROL_PATHS: Readonly<Record<'sessionControl' | 'peer' | 'terminalAuthorize' | 'onboardingTips', string>> = {
+export const WECOM_GATEWAY_CONTROL_PATHS: Readonly<Record<'sessionControl' | 'peer' | 'terminalAuthorize' | 'onboardingTips' | 'schedules', string>> = {
   /** Dashboard: one session control operation (WecomSessionControlRequest). */
   sessionControl: '/__wecom/session-control',
   /** Another gateway: a native peer request. Not bound to a core identity. */
@@ -26,7 +29,68 @@ export const WECOM_GATEWAY_CONTROL_PATHS: Readonly<Record<'sessionControl' | 'pe
   terminalAuthorize: '/__wecom/terminal-authorize',
   /** Dashboard: one fixed private greeting after a new connection is ready. */
   onboardingTips: '/__wecom/onboarding-tips',
+  /** Dashboard: manage only this gateway's own native schedules. */
+  schedules: '/__wecom/schedules',
 };
+
+/** The config id alone identifies a file. Replacing its bot or managed core
+ * must invalidate an editor already open in the Dashboard. */
+export function wecomScheduleConnectionId(configId: string, botId: string, coreIdentity: string): string {
+  return createHash('sha256').update(JSON.stringify([configId, botId, coreIdentity])).digest('hex');
+}
+
+export type WecomScheduleTask = Pick<ScheduledTask,
+  'id' | 'name' | 'prompt' | 'schedule' | 'parsed' | 'enabled' | 'chatId' | 'createdAt'
+  | 'nextRunAt' | 'lastStatus' | 'lastRunAt' | 'lastError' | 'disabledReason' | 'runStats'> & { onceFinished?: boolean };
+
+export interface WecomScheduleBot {
+  connectionId: string;
+  name: string;
+  groups: { chatId: string; name: string }[];
+  tasks: WecomScheduleTask[];
+  timeZone: string;
+}
+
+export interface WecomScheduleRequest {
+  action: 'list' | 'create' | 'update' | 'pause' | 'resume' | 'delete' | 'logs' | 'run';
+  id?: string;
+  name?: string;
+  schedule?: string;
+  prompt?: string;
+  chatId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** No host paths, run-as identities or transport settings cross this boundary. */
+export function isWecomScheduleRequest(value: unknown): value is WecomScheduleRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { action, id } = value as Record<string, unknown>;
+  if (typeof action !== 'string' || !['list', 'create', 'update', 'pause', 'resume', 'delete', 'logs', 'run'].includes(action)) {
+    return false;
+  }
+  if (action !== 'list' && action !== 'create' && (typeof id !== 'string' || !id)) return false;
+  return Object.entries(value).every(([key, field]) => {
+    if (key === 'action') return true;
+    if (key === 'id') return action !== 'list' && action !== 'create' && typeof field === 'string';
+    if (key === 'limit' || key === 'offset') return action === 'logs' && Number.isSafeInteger(field) && field >= 0;
+    return (action === 'create' || action === 'update')
+      && ['name', 'schedule', 'prompt', 'chatId'].includes(key) && typeof field === 'string';
+  });
+}
+
+export type WecomScheduleResult =
+  | ({ ok: true; task?: WecomScheduleTask; logs?: ScheduleRunLogEntry[]; total?: number; hasMore?: boolean }
+      & Partial<Pick<WecomScheduleBot, 'tasks' | 'groups' | 'timeZone'>>)
+  | { ok: false; error: string };
+
+export interface WecomScheduleControlRequest {
+  instanceId: string;
+  coreIdentity: string;
+  expectedCoreBootId: string;
+  connectionId: string;
+  request: WecomScheduleRequest;
+}
 
 /** The ready instance and managed core proven by the onboarding health check. */
 export interface WecomGatewayTarget {

@@ -40,6 +40,7 @@ import {
   commandTriggerArgs,
 } from '../../../../services/command-trigger.js';
 import { turnRepository, wecomTurnEnvelope, wecomTurnRequest } from './turn-request.js';
+import { observeScheduleGroup } from './schedules.js';
 import { saveWecomAttachments, discardWecomAttachments, WecomMediaError, WECOM_MEDIA_MAX_BYTES, WECOM_MEDIA_MAX_ITEMS, type WecomLocalAttachment } from '../media.js';
 import { taskCardActionsExpired } from './card-events.js';
 import {
@@ -206,6 +207,9 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
     if (!ctx) {
       return;
     }
+    // The much broader seenGroups table is also refreshed by denied input.
+    // Remember an allowed user's own group input only after ACL and dedupe.
+    observeScheduleGroup(this, message);
     // 频道 Super-Agent：先过一遍工单路由（关闭时零行为）。命令不走路由。
     // 直通会把消息改投到工单帖的会话，并带上一段 Worker / Router 上下文块。
     if (message.chatType === 'topic') snapshotTopicRoute.call(this);
@@ -965,6 +969,7 @@ async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: s
       delete groups[scope];
       state.epoch++;
     }
+    delete this.state.scheduleGroups?.[scope];
     return saveThenReply.call(this, ctx, '已关闭本群对话授权，单独授予的权限不变。');
   }
   const [userId, rights = 'talk', extra] = target.split(/\s+/);
