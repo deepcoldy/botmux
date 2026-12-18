@@ -78,6 +78,8 @@ export interface DashboardBotDescriptor {
   nativeSubagentRuntime?: NativeSubagentRuntimePolicy;
   /** dsh / MiniMax runner turn budget (ms). */
   turnTimeoutMs?: number;
+  /** Opt-in quiet-time inactivity watchdog (ms) for CLIs without a native timeout. */
+  turnInactivityTimeoutMs?: number;
   /** dsh runtime variant ('official' | 'tui'); dashboard exposes it for the dsh CLI only. */
   dshRuntime?: 'official' | 'tui' | null;
   /** Qoder CLI startup permission mode; dashboard exposes it for qodercli only. */
@@ -239,6 +241,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     ...(bot.serviceTier ? { serviceTier: bot.serviceTier } : {}),
     ...(bot.nativeSubagentRuntime ? { nativeSubagentRuntime: bot.nativeSubagentRuntime } : {}),
     ...(typeof bot.turnTimeoutMs === 'number' ? { turnTimeoutMs: bot.turnTimeoutMs } : {}),
+    ...(typeof bot.turnInactivityTimeoutMs === 'number' ? { turnInactivityTimeoutMs: bot.turnInactivityTimeoutMs } : {}),
     ...(bot.dshRuntime ? { dshRuntime: bot.dshRuntime } : {}),
     ...(resolvedQoderPermissionMode ? { qoderPermissionMode: resolvedQoderPermissionMode } : {}),
     ...(resolvedDisableCliBypass ? { disableCliBypass: true } : {}),
@@ -273,6 +276,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     workingDir: typeof j?.workingDir === 'string' ? j.workingDir : null,
     defaultWorkingDirAutoWorktree: j?.defaultWorkingDirAutoWorktree === true,
     defaultWorkingDirAutoWorktreeNotify: j?.defaultWorkingDirAutoWorktreeNotify !== false,
+    defaultWorkingDirAutoWorktreeFailClosed: j?.defaultWorkingDirAutoWorktreeFailClosed === true,
     // Older daemons omit these fields: preserve unknown so modified-only can fail open.
     commandTriggersConfigured: typeof j?.commandTriggersConfigured === 'boolean' ? j.commandTriggersConfigured : undefined,
     blockedUsersConfigured: typeof j?.blockedUsersConfigured === 'boolean' ? j.blockedUsersConfigured : undefined,

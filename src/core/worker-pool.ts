@@ -30622,6 +30622,7 @@ function forkWorkerPrepared(
     // dsh runner turn timeout: read live from bot config so tuning bots.json
     // takes effect on the next worker fork without recreating the session.
     turnTimeoutMs: botCfg.turnTimeoutMs,
+    turnInactivityTimeoutMs: botCfg.turnInactivityTimeoutMs,
     // dsh profile name: read live from bot config so it takes effect on the
     // next worker fork without recreating the session.
     dshProfile: botCfg.dshProfile,
@@ -43483,12 +43484,20 @@ function setupWorkerHandlers(
               && sessionController.store.authorizedExecutionObserver(sessionController.ref, runtime, contractWorker, execution);
           }) : [];
           const continuation = sessionController.store.executionContinuation(sessionController.ref, msg.bindingId);
-          worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute,
-            ...(continuation ? { continuation } : {}),
-            ...(currentObservedExecutions.length ? { observedExecutions: currentObservedExecutions } : {}),
-            ...(observerDecision ? { observerDecision: true } : {}),
-            executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === liveRuntime.ref.runtimeId).map(execution => execution.ref),
-            admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
+          try {
+            worker.send({ type: 'runtime_contract_assigned', bindingId: msg.bindingId, runtime: liveRuntime.ref, mayExecute,
+              ...(continuation ? { continuation } : {}),
+              ...(currentObservedExecutions.length ? { observedExecutions: currentObservedExecutions } : {}),
+              ...(observerDecision ? { observerDecision: true } : {}),
+              executions: sessionController.store.executions(sessionController.ref).filter(execution => execution.runtime?.runtimeId === liveRuntime.ref.runtimeId).map(execution => execution.ref),
+              admissionStates: sessionController.store.executions(sessionController.ref).map(({ ref, runtime, phase }) => ({ ref, runtime, phase })) } as DaemonToWorker);
+          } catch (error) {
+            // The worker can exit between its message and this control reply.
+            // A broken IPC channel is handled by the exit/retirement owner; it
+            // must not escape the message handler as an uncaught EPIPE.
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code !== 'EPIPE' && code !== 'ECONNRESET' && code !== 'ERR_IPC_CHANNEL_CLOSED') throw error;
+          }
           const replayedExits = new Set<string>();
           for (const pending of sessionController.store.deferredEvents<WorkerToDaemon>(sessionController.ref, msg.bindingId)) {
             const eventId = (pending.sessionContract as WorkerContractContext | undefined)?.eventId;
@@ -47015,6 +47024,11 @@ function deliverFinalOutput(
         : !managedReceiver && (!msg.kind || msg.kind === 'bridge')
           ? await updateTurnReplyCard(ds, msg.turnId, {
               kind: 'final', text: safeAssistantText, card: cardJson, source: 'bridge',
+              // A turnFailed final is a failure carrier (e.g. TRAE image upload /
+              // failed-prompt actions) that precedes the authoritative failed
+              // terminal; do not let the late-final reconciliation mark it
+              // completed before that terminal settles the card.
+              ...(msg.turnFailed === true ? { failure: true as const } : {}),
               ...(feedbackPolicy && feedback ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
             }, (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.replyTurnId ?? msg.turnId,
               frozenReplyTarget ? { uuid, beforeWrite, replyTarget: frozenReplyTarget } : { uuid, beforeWrite }),
@@ -47846,6 +47860,7 @@ function forkAdoptWorkerUnmetered(
     model: agentCfg.model,
     modelBackendVariant: agentCfg.modelBackendVariant,
     turnTimeoutMs: botCfg.turnTimeoutMs,
+    turnInactivityTimeoutMs: botCfg.turnInactivityTimeoutMs,
     dshProfile: botCfg.dshProfile,
     dshRuntime: botCfg.dshRuntime,
     ...qoderForkInitFields(ds, botCfg, adoptedCliId, isWorkflowNodeSessionMarker(ds.session.workflowNode)),

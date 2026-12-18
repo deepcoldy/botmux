@@ -103,6 +103,30 @@ describe('protectedResultTools setup validation', () => {
   });
 });
 
+describe('worktree fail-closed and inactivity timeout validation', () => {
+  const entry = { larkAppId: 'cli_worktree_policy', larkAppSecret: 'synthetic' };
+
+  it('accepts the explicit opt-in policy and a positive inactivity timeout', () => {
+    expect(validateBotConfigEntries([{
+      ...entry,
+      defaultWorkingDirAutoWorktreeFailClosed: true,
+      turnInactivityTimeoutMs: 1_800_000,
+    }])).toEqual({ ok: true, count: 1 });
+  });
+
+  it.each([
+    { defaultWorkingDirAutoWorktreeFailClosed: 'true' },
+    { defaultWorkingDirAutoWorktreeFailClosed: 1 },
+    { turnInactivityTimeoutMs: 0 },
+    { turnInactivityTimeoutMs: -1 },
+    { turnInactivityTimeoutMs: 1.5 },
+    { turnInactivityTimeoutMs: '60000' },
+    { turnInactivityTimeoutMs: 2_147_483_648 },
+  ])('rejects invalid values before daemon startup: %j', change => {
+    expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
+  });
+});
+
 describe('writeBotsJsonAtomic', () => {
   it('writes valid JSON with trailing newline', () => {
     writeBotsJsonAtomic(botsPath, [{ larkAppId: 'cli_1', larkAppSecret: 's1' }], null);

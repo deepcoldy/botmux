@@ -292,6 +292,16 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   }
   if (!record.finalCard && !pendingAsks.length) {
     const latest = record.progress.at(-1);
+    const stageLabelKeys = {
+      worktree_preparing: 'worker.turn_reply_stage.worktree_preparing',
+      session_starting: 'worker.turn_reply_stage.session_starting',
+      input_submitting: 'worker.turn_reply_stage.input_submitting',
+      model_running: 'worker.turn_reply_stage.model_running',
+      tool_running: 'worker.turn_reply_stage.tool_running',
+    } as const;
+    const stageText = !terminal && record.stage
+      ? t(stageLabelKeys[record.stage], undefined, en ? 'en' : 'zh')
+      : undefined;
     // Live progress is display-only text with no image upload path, just like
     // the process panel: strip its image syntax BEFORE the body renderer. The
     // renderer's key-aware normalization would otherwise keep a key-shaped but
@@ -308,25 +318,50 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     // needed" receipt nor the "missing final answer" warning is honest once an
     // answer is already visible in the chat.
     const externallyDelivered = record.externalFinal === true;
-    const content = record.displayRetired && record.progress.length === 0
-      // Silent display retirement after external delivery/an earlier notice has
-      // no warning body to add. Do not synthesise the generic "no final" prose.
-      ? ''
-      : latest
-        ? stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'))
-        : terminal && externallyDelivered ? ''
-        : terminal && record.silentTurn ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
-        : terminal && record.phase === 'superseded' ? ''
-        : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
-          : (en ? 'Working on your request…' : '正在处理你的请求…');
-    const summary = presentation.codexSummary && !terminal && presentation.showProcess
+    const silentReceipt = terminal && record.silentTurn
+      ? t('worker.turn_terminal_receipt.silent_superseded', undefined, en ? 'en' : 'zh')
+      : undefined;
+    const suppressMissingFinal = externallyDelivered
+      || !!silentReceipt
+      || record.phase === 'superseded'
+      || record.terminalNotice === true
+      || (record.displayRetired === true && !latest);
+    const hasDeliveredProgress = record.progressDelivered === true
+      || (record.progressDelivered !== false && record.progress.some(text => text.trim().length > 0));
+    const missingFinalText = hasDeliveredProgress
+      ? t('worker.turn_terminal_receipt.missing_final_progress', undefined, en ? 'en' : 'zh')
+      : t('worker.turn_terminal_receipt.missing_final_no_output', undefined, en ? 'en' : 'zh');
+    // Codex tiered progress: collapse multiple progress dots into one summary
+    // line instead of painting every live update as the card body. It replaces
+    // only the body carrier; the unified stage notation below still applies.
+    const codexSummary = presentation.codexSummary && !terminal && presentation.showProcess
       && !presentation.taskProgress?.todos && record.progress.length > 1
       ? codexProgressSummary(null, record.progress, en) : undefined;
-    if (summary) {
-      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: summary } });
-    } else {
+    let content = '';
+    if (!(record.displayRetired && record.progress.length === 0)) {
+      if (latest) {
+        content = stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'));
+      } else if (!externallyDelivered && silentReceipt) {
+        content = silentReceipt;
+      } else if (!terminal) {
+        content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
+      }
+    }
+    if (codexSummary) {
+      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: codexSummary } });
+    } else if (content) {
       card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    }
+    if (!terminal && stageText && latest) {
+      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_stage', text_size: 'notation', content: stageText });
+    }
+    if (terminal && !suppressMissingFinal) {
+      card.body.elements.push({
+        tag: 'markdown',
+        element_id: latest ? 'botmux_turn_progress_missing_final' : 'botmux_turn_progress_0',
+        content: missingFinalText,
+      });
     }
   }
   if (terminal && (record.phase === 'failed' || record.phase === 'ambiguous')

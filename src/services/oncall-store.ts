@@ -239,8 +239,9 @@ export async function setWorkingDirMode(
   autoWorktreeNotify?: boolean,
   traceDir?: string,
   traceBytedcli?: boolean,
+  autoWorktreeFailClosed?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
@@ -249,6 +250,9 @@ export async function setWorkingDirMode(
   if (autoWorktreeNotify !== undefined && typeof autoWorktreeNotify !== 'boolean') {
     return { ok: false, reason: 'invalid_auto_worktree_notify' };
   }
+  if (autoWorktreeFailClosed !== undefined && typeof autoWorktreeFailClosed !== 'boolean') {
+    return { ok: false, reason: 'invalid_auto_worktree_fail_closed' };
+  }
 
   const dir = (workingDir ?? '').trim();
   // The toggle only rides along with 'default' mode; force it off otherwise.
@@ -256,12 +260,14 @@ export async function setWorkingDirMode(
   let nextOncall: BotDefaultOncall | null = null;
   let nextWorkingDir: string | null = null;
   let nextAutoWorktreeNotify = true;
+  let nextAutoWorktreeFailClosed = false;
   let removedAutoboundChats: string[] = [];
 
   const r = await rmwBotEntry<{
     nextOncall: BotDefaultOncall;
     nextWorkingDir: string | null;
     nextAutoWorktreeNotify: boolean;
+    nextAutoWorktreeFailClosed: boolean;
     removedAutoboundChats: string[];
   }>(larkAppId, (entry) => {
     const prior: BotDefaultOncall | undefined = entry.defaultOncall;
@@ -322,7 +328,12 @@ export async function setWorkingDirMode(
     if (autoWorktreeNotify === false) entry.defaultWorkingDirAutoWorktreeNotify = false;
     else if (autoWorktreeNotify === true) delete entry.defaultWorkingDirAutoWorktreeNotify;
     nextAutoWorktreeNotify = entry.defaultWorkingDirAutoWorktreeNotify !== false;
-    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, removedAutoboundChats } };
+    // Fail-closed defaults off: persist only the explicit true (equal-to-default
+    // false is deleted) so bots.json stays clean. Omitted value preserves prior.
+    if (autoWorktreeFailClosed === true) entry.defaultWorkingDirAutoWorktreeFailClosed = true;
+    else if (autoWorktreeFailClosed === false) delete entry.defaultWorkingDirAutoWorktreeFailClosed;
+    nextAutoWorktreeFailClosed = entry.defaultWorkingDirAutoWorktreeFailClosed === true;
+    return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats } };
   }, {
     onCommitted: () => {
       // Publish after rename while still holding the write lock. Lock teardown
@@ -332,6 +343,7 @@ export async function setWorkingDirMode(
       bot.config.defaultWorkingDir = nextWorkingDir ?? undefined;
       bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
       bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
+      bot.config.defaultWorkingDirAutoWorktreeFailClosed = nextAutoWorktreeFailClosed || undefined;
       if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
         bot.config.oncallChats = bot.config.oncallChats.filter(
           c => !removedAutoboundChats.includes(c.chatId),
@@ -348,7 +360,7 @@ export async function setWorkingDirMode(
       ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
       : ''),
   );
-  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify };
+  return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed };
 }
 
 /**
