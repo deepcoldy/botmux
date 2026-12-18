@@ -54,6 +54,7 @@ import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createOnlyLoopsAdapter } from '../src/adapters/cli/onlyloops.js';
+import { createLinboAdapter } from '../src/adapters/cli/linbo.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const REAL_ARGV1 = process.argv[1];
@@ -71,6 +72,7 @@ const ADAPTERS: ReadonlyArray<{ id: string; entry: BotmuxEntry; make: () => { bu
   { id: 'qodercli', entry: 'qoder-runner', make: () => createQodercliAdapter('/bin/true') as never },
   { id: 'antigravity-acp', entry: 'antigravity-runner', make: () => createAntigravityAcpAdapter('/bin/true') as never },
   { id: 'onlyloops', entry: 'onlyloops-runner', make: () => createOnlyLoopsAdapter('/bin/true') as never },
+  { id: 'linbo', entry: 'linbo-runner', make: () => createLinboAdapter('/bin/true') as never },
   { id: 'mir', entry: 'mir-runner', make: () => createMirAdapter() as never },
 ];
 
@@ -128,7 +130,7 @@ describe('CLI-adapter runners — compiled binary form', () => {
     // fleet entries, whose launch path is resolveEntrySpawn, not this one.
     expect([...RUNNER_ENTRIES]).toEqual([
       'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner',
-      'minimax-runner', 'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'lark-tool-runner', 'cli-identity-runner',
+      'minimax-runner', 'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'linbo-runner', 'lark-tool-runner', 'cli-identity-runner',
     ]);
   });
 });
