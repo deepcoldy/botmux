@@ -117,6 +117,15 @@ child.on('exit', () => process.exit());
       const birth = vi.spyOn(darwin, 'darwinReadProcessStartIdentity').mockReturnValueOnce(start).mockReturnValue('changed');
       expect(survives(configuredExecutable)).toBe(false);
       birth.mockRestore();
+      // The same official launcher can outlive an update to its native binary.
+      const readImage = darwin.darwinReadExecutableImage;
+      const image = vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation((pid, options) => {
+        if (pid !== leafPid) return readImage(pid, options);
+        const mapped = readImage(pid);
+        return options?.allowUnlinked && mapped ? { ...mapped, unlinked: true } : undefined;
+      });
+      expect(survives(configuredExecutable)).toBe(true);
+      image.mockRestore();
     }
   }
   const ref = { appId: 'cli_recovery', sessionId: 'recovery' };

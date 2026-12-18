@@ -310,7 +310,7 @@ describe('warm superseded final recovery after completed activity was already AC
 });
 
 describe('macOS Codex App upgrade during a running turn', () => {
-  function upgraded(npm = false, unlinked = false) {
+  function upgraded(npm = false, unlinked = false, engineExecPath = '/app/codex') {
     vi.useFakeTimers();
     const h = harness('native-recovery', true);
     h.env.process.platform = 'darwin';
@@ -322,7 +322,7 @@ describe('macOS Codex App upgrade during a running turn', () => {
     const runner = { pid: 111, dev: '1', ino: '2', procStart: '111.001000', path: '/bin/botmux.prev' };
     const engine = { pid: 222, dev: '1', ino: '3', procStart: '222.001000', path: unlinked ? '/update/old/codex' : '/app/codex' };
     const args = ['/bin/botmux', '__codex-app-runner', '--session-id', h.ref.sessionId];
-    const engineArgs = ['/app/codex', 'app-server', '--listen', 'stdio://'];
+    const engineArgs = [engineExecPath, 'app-server', '--listen', 'stdio://'];
     const parents = [{ pid: 111, ppid: 10 }, { pid: 222, ppid: 111 }];
     const launcher = { pid: 333, dev: '1', ino: '4', procStart: '121.001000', path: '/bin/node' };
     const launcherArgs = ['/bin/node', '/bin/codex', 'app-server', '--listen', 'stdio://'];
@@ -337,16 +337,17 @@ describe('macOS Codex App upgrade during a running turn', () => {
       return pid === 111 ? { ...runner } : pid === 222 ? { ...engine } : npm && pid === 333 ? { ...launcher } : undefined;
     });
     vi.spyOn(darwin, 'darwinReadProcessArgsAndEnv').mockImplementation(pid => ({
-      execPath: pid === 111 ? runner.path : pid === 333 ? launcher.path : '/app/codex',
+      execPath: pid === 111 ? runner.path : pid === 333 ? launcher.path : engineExecPath,
       argv: pid === 111 ? args : pid === 333 ? launcherArgs : engineArgs, env: {},
     }));
     resources.push(() => vi.restoreAllMocks());
     return { h, runner, engine, args, engineArgs, parents, launcher, launcherArgs };
   }
 
-  it.each(['intact', 'wrong-exec', 'changed-inode'])(
+  it.each(['intact', 'wrong-exec', 'changed-inode', 'relative', 'foreign'])(
     'checks the mapped app-server after a desktop update unlinks its executable (%s)', async condition => {
-      const { h, engine, engineArgs } = upgraded(false, true);
+      const exec = condition === 'relative' ? 'codex' : condition === 'foreign' ? '/app/other' : '/app/codex';
+      const { h, engine, engineArgs } = upgraded(false, true, exec);
       if (condition === 'wrong-exec') engineArgs[0] = '/other/codex';
       if (condition === 'changed-inode') h.env.readCodexLiveSessionId.mockImplementation(() => {
         engine.ino = '123';
