@@ -74,7 +74,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic0600 } from './cli-credential-source.js';
 import { codexTaskFailureCode, safeFailureSummary, type CodexCotEntry } from './codex-transcript.js';
-import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.js';
+import { boundSubjectForTransport, isCodemodeToolName, subjectFromInputObject } from './cot-subject.js';
 import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import { contentHasToolCall, messageContentText } from './pi-family-content.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
@@ -630,9 +630,10 @@ function piCotEntries(message: Record<string, unknown>, includeText: boolean): C
       let args = '';
       try { args = JSON.stringify(input) ?? ''; } catch { /* display without arguments */ }
       const subject = boundSubjectForTransport(subjectFromInputObject(input));
+      const maxArgsChars = isCodemodeToolName(block.name) ? 2_400 : 600;
       entries.push({
         kind: 'tool_call', id: block.id, name: block.name,
-        args: args.length > 600 ? `${args.slice(0, 600)}…` : args,
+        args: args.length > maxArgsChars ? `${args.slice(0, maxArgsChars)}…` : args,
         ...(subject ? { subject } : {}),
       });
     }

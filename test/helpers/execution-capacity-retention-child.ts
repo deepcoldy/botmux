@@ -457,7 +457,22 @@ function mixedOrdinaryBurst() {
     assert.deepEqual(after[key], before[key], `immutable responsibility bookkeeping ${key}`);
   }
   assert.deepEqual(idsOf(after.history), expectedIds.slice(-WINDOW));
-  assert.deepEqual(snapshotQueries(), queryBefore);
+  // PR #5462 added per-turn activity observability to the projection:
+  // lastProgressAt and lastCompletedTurn legitimately advance with every settled
+  // round. Everything else in the query snapshot must stay byte-identical under
+  // 300 ordinary completions; pin the advancing fields separately below.
+  const stripActivity = (rows: unknown[]) => rows.map(row => {
+    const copy = clone(row as Record<string, unknown>);
+    delete copy.lastProgressAt;
+    delete copy.lastCompletedTurn;
+    return copy;
+  });
+  assert.deepEqual(stripActivity(snapshotQueries()), stripActivity(queryBefore),
+    'ordinary completion pruning cannot alter the stable query projection');
+  const queryAfterRows = snapshotQueries();
+  const afterSubject = queryAfterRows.find(value => value.subject.subjectId === target.sessionId);
+  assert.equal(afterSubject?.lastCompletedTurn?.turnId, `turn:RETENTION_same_record_complete_${ROUNDS - 1}`);
+  assert.ok((afterSubject?.lastProgressAt ?? 0) >= (queryBefore.find(value => value.subject.subjectId === target.sessionId)?.lastProgressAt ?? 0));
   return { route: 'mixed-ordinary', rounds: ROUNDS, window: WINDOW,
     measurements: { historyCount: after.history.length, heldAfter: held(), inFlightAfter: after.inFlight.length },
     originalUnknownBefore: before.inFlight[0], originalUnknownAfter: after.inFlight[0], before, after, queryBefore,

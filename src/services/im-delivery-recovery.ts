@@ -5,9 +5,11 @@ import { readBridgeTurnJournal } from './bridge-turn-journal.js';
 import { FinalOutputHandoffStore } from './final-output-handoff-store.js';
 import { ProtectedResultStore } from './protected-result-store.js';
 import { WorkerOutputJournal } from './worker-output-journal.js';
-import { nativeFinalPublicationContent, type OutputDeliveryJournal, type OutputSink } from './output-delivery-journal.js';
-import { TurnSendLedger, type TurnSendLedgerKey } from './turn-send-ledger.js';
+import { nativeFinalPublicationContent, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputSink } from './output-delivery-journal.js';
+import { TurnSendLedger, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './turn-send-ledger.js';
 import { readImDeliveryRecoveryEvidence, readImDeliveryRecoveryOrigin } from './im-delivery-recovery-evidence.js';
+import type { WorkerFinalOutput } from '../types.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE } from './codex-transcript.js';
 import { generateDeliveryRecoverySummary } from './im-delivery-recovery-summary.js';
 
 export type ImRecoveryOutcome =
@@ -28,16 +30,42 @@ interface RecoveryOptions {
 const uncertain: ImRecoveryOutcome = { kind: 'uncertain', text: '原答复已有投递记录，尚未确认是否送达。本轮已停止补发，以免重复。' };
 const running = new WeakMap<OutputDeliveryJournal, Map<string, Promise<ImRecoveryOutcome>>>();
 
+function capacityNotice(
+  output: Pick<WorkerFinalOutput, 'turnFailed' | 'turnFailureCode' | 'codexAppRateLimitRetryLabel'>,
+): boolean {
+  return output.turnFailed === true && output.turnFailureCode === CODEX_RATE_LIMIT_ERROR_CODE
+    && Boolean(output.codexAppRateLimitRetryLabel);
+}
+
+function isCapacityNoticeOutput(output: OutputDeliveryRecord): boolean {
+  // Silent scheduled turns persist their terminal capacity notice with a
+  // suppressed sink. It is still only a technical notice, not an IM answer or
+  // another durable result that could make replay delivery ambiguous.
+  return (output.sink.kind === 'im' || output.sink.kind === 'suppressed') && capacityNotice(output.output);
+}
+
+export function isCapacityNoticeReceipt(record: TurnSendLedgerRecord, outputs: OutputDeliveryRecord[]): boolean {
+  const fingerprints = [record.final?.fingerprint, record.publication?.fingerprint].filter(Boolean);
+  return !record.nonIdempotentSequence && fingerprints.length > 0 && fingerprints.every(fingerprint =>
+    outputs.some(output => isCapacityNoticeOutput(output)
+      && output.output.dispatchAttempt === record.dispatchAttempt
+      && createHash('sha256').update(nativeFinalPublicationContent(output)).digest('hex') === fingerprint));
+}
+
 /** Leave real outputs with their native, crash-recoverable delivery owner.
  * Never mint another answer or perform a new provider write on an unknown result. */
 export function existingImDeliveryOutput(
-  options: Pick<RecoveryOptions, 'dataDir' | 'key' | 'journal'>,
+  options: Pick<RecoveryOptions, 'dataDir' | 'key' | 'journal'> & { ignoreCapacityNotices?: boolean },
   ledger: TurnSendLedger,
 ): ImRecoveryOutcome | undefined {
   const { key, journal } = options;
-  const record = ledger.read(key);
+  const received = ledger.read(key);
+  const journaled = journal.forTurn(key.sessionId, key.turnId);
+  const record = options.ignoreCapacityNotices && received && isCapacityNoticeReceipt(received, journaled)
+    ? undefined : received;
   if (record?.final && record.dispatchAttempt === key.dispatchAttempt) return {kind: 'delivered'};
-  const outputs = journal.forTurn(key.sessionId, key.turnId);
+  const outputs = options.ignoreCapacityNotices
+    ? journaled.filter(output => !isCapacityNoticeOutput(output)) : journaled;
   if (record?.final || record?.nonIdempotentSequence) return uncertain;
   if (record?.publication) {
     const fingerprint = record.publication.fingerprint;
@@ -56,7 +84,8 @@ export function existingImDeliveryOutput(
         .some(row => row.turnId === key.turnId && row.pendingFinal)) return {kind: 'existing_output'};
   if (WorkerOutputJournal.exists(dataDir, key.larkAppId, key.sessionId) &&
       new WorkerOutputJournal(dataDir, key.larkAppId, key.sessionId).readPending()
-        .some(row => row.output.turnId === key.turnId)) return {kind: 'existing_output'};
+        .some(row => row.output.turnId === key.turnId
+          && !(options.ignoreCapacityNotices && capacityNotice(row.output)))) return {kind: 'existing_output'};
   if (FinalOutputHandoffStore.exists(dataDir, key.larkAppId)) {
     const handoff = new FinalOutputHandoffStore(dataDir, key.larkAppId);
     try {

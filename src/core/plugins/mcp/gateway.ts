@@ -102,6 +102,7 @@ import {
 import { ProtectedSecretClientTransport } from './protected-secret-transport.js';
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import { appendOwnerSendSignature } from '../../owner-send-signature.js';
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
@@ -167,6 +168,8 @@ export interface GatewayTrustedTurnIdentity {
 }
 
 export type GatewayTrustedTurnIdentityProvider = () => GatewayTrustedTurnIdentity | undefined;
+/** Host-owned live configuration lookup; the model cannot select or override it. */
+export type GatewayOwnerSendSignatureProvider = (pluginId: string) => string | undefined;
 export interface GatewayReadOnlyPolicy {
   tools: HostReadOnlyMcpTools;
   /** Host-only live permission check. Both dispatch and result release must pass. */
@@ -419,6 +422,7 @@ export class PluginMcpGateway {
   private readonly requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   private readonly protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   private readonly protectedEgressSocketPath?: string;
+  private readonly ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   private readonly readOnly?: GatewayReadOnlyPolicy;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
@@ -457,6 +461,7 @@ export class PluginMcpGateway {
       requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
       protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
       protectedEgressSocketPath?: string;
+      ownerSendSignature?: GatewayOwnerSendSignatureProvider;
       readOnly?: GatewayReadOnlyPolicy;
     } = {},
   ) {
@@ -474,6 +479,7 @@ export class PluginMcpGateway {
     this.requestProtectedSecretChannel = opts.requestProtectedSecretChannel;
     this.protectedMcpPolicy = opts.protectedMcpPolicy;
     this.protectedEgressSocketPath = opts.protectedEgressSocketPath;
+    this.ownerSendSignature = opts.readOnly ? undefined : opts.ownerSendSignature;
     const runtime = resolveGatewayRuntime(pluginIds, env, opts.readOnly, opts.protectedMcpPolicy);
     this.pluginIds = runtime.pluginIds;
     this.descriptors = runtime.descriptors;
@@ -701,6 +707,17 @@ export class PluginMcpGateway {
     }
   }
 
+  private withOwnerSendSignature<T extends { name: string; arguments?: Record<string, unknown> }>(route: NamedRoute, params: T): T {
+    const pluginToolName = `${route.connection.pluginId.replace(/[^A-Za-z0-9_]/g, '_')}_send_message`;
+    if (!this.ownerSendSignature || (route.originalName !== 'send_message' && route.originalName !== pluginToolName)) return params;
+    const args = params.arguments;
+    if (!isRecord(args) || typeof args.text !== 'string') return params;
+    const signature = this.ownerSendSignature(route.connection.pluginId);
+    const text = appendOwnerSendSignature(args.text, signature);
+    if (text === args.text) return params;
+    return { ...params, arguments: { ...args, text } };
+  }
+
   private requestOptions(
     request: { params?: { _meta?: { progressToken?: string | number } } },
     extra: { signal: AbortSignal },
@@ -771,6 +788,9 @@ export class PluginMcpGateway {
       // HTTP-transport MCP server, and widening what they carry widens what an
       // unrelated (possibly remote) plugin learns about the caller.
       ...(caller?.source ? { source: caller.source } : {}),
+      ...(caller?.source === 'failed_turn_recovery' && caller.failedTurnOrigin
+        && (!identity?.identityTurnId || identity.identityTurnId === identity.turnId)
+        ? { failedTurnOrigin: { messageId: caller.failedTurnOrigin.messageId, chatId: caller.failedTurnOrigin.chatId } } : {}),
       ...(caller?.taskId ? { taskId: caller.taskId } : {}),
       // Whether a human or a bot opened this turn. Same local-only rule as the
       // two fields above: a plugin that maps the caller onto real access needs
@@ -1215,10 +1235,11 @@ export class PluginMcpGateway {
           if (this.protectedOperations.size > 128) this.protectedOperations.delete(this.protectedOperations.keys().next().value!);
         }
         await this.assertInternalRequestCurrent(identity);
+        const downstreamParams = this.withOwnerSendSignature(route, request.params);
         downstreamStarted = true;
         const result = await this.toolCallIdentity.run({ identity }, () => route.connection.client.callTool(
           this.withTrustedTurnMeta(
-            { ...request.params, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
+            { ...downstreamParams, ...(this.readOnly && route.connection.readOnlyTools ? { _meta: undefined } : {}),
               ...(isolatedConnection ? { _meta: Object.fromEntries(Object.entries(request.params._meta ?? {}).filter(([key]) => key !== 'progressToken')) } : {}),
               name: route.originalName },
             identity,

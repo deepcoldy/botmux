@@ -622,6 +622,15 @@ export function admitManualRunTurn(id: string, runId: string, turnId: string, ap
   return admitted;
 }
 
+/** Retract only the never-dispatched continuation; retain the original manual run. */
+export function revokeManualRunTurn(id: string, runId: string, turnId: string, appId: string): void {
+  mutateRuntimeTask(id, task => {
+    if (!isManualScheduleRun(task, runId) || !task.manualRunAuthorization?.turnIds.includes(turnId)) return;
+    return { ...task, manualRunAuthorization: { runId,
+      turnIds: task.manualRunAuthorization.turnIds.filter(id => id !== turnId) } };
+  }, appId);
+}
+
 function runtimeTask(id: string, appId?: string): ScheduledTask | undefined {
   if (authorityUnavailable) return;
   if (!authorityStore) return scheduleStore.getTask(id, appId);

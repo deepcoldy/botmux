@@ -180,6 +180,18 @@ describe('DeferredTopicClaimRegistry', () => {
     expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toBeUndefined();
   });
 
+  it('refuses a commit when replay ownership moves during the root lookup', async () => {
+    const ds = liveSession();
+    const { leaseId } = await registry.handle(ds, { action: 'claim' }) as any;
+    lookupRoot.mockImplementationOnce(async () => {
+      ds.session.deferredScheduleRun = { ...ds.session.deferredScheduleRun!, turnId: 'schedule:task-1:replay' };
+      return GOOD_ROOT;
+    });
+    expect(await registry.handle(ds, { action: 'commit', leaseId, rootMessageId: 'om_old_turn' }))
+      .toMatchObject({ ok: false, status: 409, error: 'turn_mismatch' });
+    expect(readDeferredTopicBinding(dataDir, SESSION_ID)).toBeUndefined();
+  });
+
   it('refuses a commit once the capability moved to another turn', async () => {
     const ds = liveSession();
     const { leaseId } = await registry.handle(ds, { action: 'claim' }) as any;

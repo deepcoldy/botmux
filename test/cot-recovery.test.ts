@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -17,7 +17,7 @@ import {
 
 let dataDir: string;
 let sequence = 0;
-let entities: Map<string, { status: string; events: Array<{ type: string; content: any }> }>;
+let entities: Map<string, { status: string; events: Array<{ type: string; content: any; timestamp: number }> }>;
 let intercept: ((req: any) => Promise<any> | undefined) | undefined;
 let sessionCliId = 'antigravity';
 const makeDs = (over: any = {}): any => ({
@@ -53,7 +53,7 @@ function deliver(req: any): any {
   if (!entity) throw new Error('unknown entity');
   if (entity.status !== 'open') throw new Error('COT already in terminal state');
   if (req.method === 'PUT') {
-    const events = req.data.events.map((e: any) => ({ type: e.event_type, content: JSON.parse(e.content) }));
+    const events = req.data.events.map((e: any) => ({ type: e.event_type, content: JSON.parse(e.content), timestamp: e.timestamp }));
     entity.events.push(...events);
     if (events.some((e: any) => e.type === 'RUN_FINISHED')) entity.status = 'done';
   } else entity.status = req.params.reason;
@@ -612,5 +612,503 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     expect(types[0]).toBe('REASONING_START');
     expect(types.at(-1)).toBe('REASONING_END');
     expect(types).toContain('REASONING_MESSAGE_CONTENT');
+  });
+
+  it('persists lastEventTimestamp and toolParentIds across daemon restart and cleans up consumed tool mappings', async () => {
+    vi.setSystemTime(1_700_000_000_000);
+    const before = makeDs();
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '第一步' },
+        { kind: 'tool_call', id: 'tc_1', name: 'Read', args: '{"file_path":"/repo/app.ts"}' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    await settleCotMessageForShutdown(before);
+
+    const firstTextId = entities.get('cot1')!.events.find(e => e.type === 'TEXT_MESSAGE_START')!.content.messageId;
+    const savedBeforeRestart = marker();
+    expect(savedBeforeRestart.lastEventTimestamp).toBeGreaterThanOrEqual(1_700_000_000_000);
+    expect(savedBeforeRestart.toolParentIds).toEqual([['tc_1', firstTextId]]);
+    expect(savedBeforeRestart.resultLanguages).toEqual([['tc_1', 'typescript']]);
+
+    // Simulate clock skew backward across restart; timestamps must still stay strictly monotonic.
+    vi.setSystemTime(1_699_999_990_000);
+    const after = makeDs();
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '第二步' },
+        { kind: 'tool_result', id: 'tc_1', result: 'export const ok = true;' },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+
+    // Consumed tool metadata must be pruned from the persisted marker to avoid unbounded growth.
+    const savedAfterResult = marker();
+    expect(savedAfterResult.toolParentIds).toEqual([]);
+    expect(savedAfterResult.resultLanguages).toEqual([]);
+
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+
+    const events = entities.get('cot1')!.events;
+    const textStarts = events.filter(e => e.type === 'TEXT_MESSAGE_START');
+    expect(textStarts).toHaveLength(2);
+    expect(textStarts[1].content.messageId).not.toBe(firstTextId);
+
+    const toolEvents = events.filter(e => e.type.startsWith('TOOL_CALL_') && e.content.toolCallId === 'tc_1');
+    expect(toolEvents.map(e => e.type)).toEqual([
+      'TOOL_CALL_START',
+      'TOOL_CALL_ARGS',
+      'TOOL_CALL_END',
+      'TOOL_CALL_RESULT',
+    ]);
+    for (const event of toolEvents) {
+      expect(event.content.parentMessageId).toBe(firstTextId);
+    }
+    const resultEvent = toolEvents.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(resultEvent.content.status).toBe('done');
+    expect(JSON.parse(resultEvent.content.content)).toEqual({
+      type: 'code',
+      language: 'typescript',
+      code: 'export const ok = true;',
+    });
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+    }
+  });
+
+  it('keeps orphan sweep interrupted notice timestamps strictly greater than pre-crash lastEventTimestamp', async () => {
+    vi.setSystemTime(1_700_000_000_000);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'text', text: '正在执行长任务' }],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TEXT_MESSAGE_END') === true);
+    const preCrashCount = entities.get('cot1')!.events.length;
+    const lastBeforeCrash = entities.get('cot1')!.events.at(-1)!.timestamp;
+
+    // Simulate crash + immediate restart with clock skew backward.
+    vi.setSystemTime(1_699_999_995_000);
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+
+    const allEvents = entities.get('cot1')!.events;
+    expect(allEvents.length).toBeGreaterThan(preCrashCount);
+    expect(allEvents[preCrashCount].timestamp).toBeGreaterThan(lastBeforeCrash);
+    for (let i = 1; i < allEvents.length; i++) {
+      expect(allEvents[i].timestamp).toBeGreaterThan(allEvents[i - 1].timestamp);
+    }
+  });
+
+  it('recovers legacy v2 markers missing lastEventTimestamp and toolParentIds gracefully', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const orphanDir = join(dataDir, 'cot-orphans');
+    mkdirSync(orphanDir, { recursive: true });
+    vi.setSystemTime(1_700_000_010_000);
+
+    entities.set('cot_legacy_fields', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_legacy_fields.json'), JSON.stringify({
+      version: 2,
+      larkAppId: 'app1',
+      cotId: 'cot_legacy_fields',
+      messageId: 'om_cot_legacy_fields',
+      sessionId: 'session1',
+      chatId: 'oc_chat',
+      turnId: 'om_turn',
+      turnKey: 'om_turn|',
+      nextNodeIndex: 2,
+      resumable: true,
+      nativeSessionId: 'native1',
+      targetKey: JSON.stringify(['bmx-session1', '']),
+      prologueStarted: true,
+      lastParentId: 'text-om_turn-1',
+      reasoningOpenId: null,
+    }));
+
+    const ds = makeDs();
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'tc_legacy', result: 'ok' }],
+    });
+    await settled(() => entities.get('cot_legacy_fields')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot_legacy_fields')?.status === 'done');
+
+    const events = entities.get('cot_legacy_fields')!.events;
+    const resultEvent = events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(resultEvent.content.status).toBe('done');
+    expect('parentMessageId' in resultEvent.content).toBe(false);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
+    }
+  });
+
+  it('persists codemode script across daemon restart and prunes it after tool_result', async () => {
+    vi.setSystemTime(1_700_000_020_000);
+    const script = 'const res = await check();\nreturn res;';
+    const before = makeDs();
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [
+        { kind: 'text', text: '准备执行 codemode' },
+        { kind: 'tool_call', id: 'cm_r1', name: 'codemode', args: JSON.stringify({ code: script }) },
+      ],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    await settleCotMessageForShutdown(before);
+
+    expect(marker().toolCallScripts).toEqual([['cm_r1', script]]);
+
+    const after = makeDs();
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update',
+      turnId: 'om_turn',
+      entries: [{ kind: 'tool_result', id: 'cm_r1', result: '{"ok":true}' }],
+    });
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    expect(marker().toolCallScripts).toEqual([]);
+
+    const resultEvent = entities.get('cot1')!.events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(JSON.parse(resultEvent.content.content)).toEqual([
+      { type: 'code', language: 'javascript', code: script },
+      { type: 'code', code: '{"ok":true}' },
+    ]);
+  });
+
+  it('keeps reasoningOpenId intact when shutdown notice fails and avoids duplicate notices when complete fails after notice succeeds', async () => {
+    vi.setSystemTime(1_700_000_030_000);
+    // Use non-recoverable claude-code session so settleCotMessageForShutdown sends an interrupted notice.
+    const ds1 = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds1, 'thinking before failed shutdown');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Sub-case A: both notice PUT and complete POST fail → marker keeps reasoningOpenId open so sweep closes cleanly.
+    intercept = () => Promise.reject(new Error('offline'));
+    await settleCotMessageForShutdown(ds1);
+    expect(marker().reasoningOpenId).toBeTruthy();
+    expect(marker().noticeSent).toBeUndefined();
+
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs1 = entities.get('cot1')!.events;
+    expect(evs1.filter(e => e.type === 'REASONING_START')).toHaveLength(1);
+    expect(evs1.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+    for (let i = 1; i < evs1.length; i++) {
+      expect(evs1[i].timestamp).toBeGreaterThan(evs1[i - 1].timestamp);
+    }
+
+    // Sub-case B: orphan sweep notice PUT succeeds, complete POST fails → retry sweep skips duplicate notice.
+    const ds2 = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds2, 'thinking before crash');
+    await settled(() => entities.get('cot2')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    intercept = req => req.url.includes('/complete/') ? Promise.reject(new Error('503')) : undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot2')!.status).toBe('open');
+
+    // Clock jumps backward before retry sweep.
+    vi.setSystemTime(1_699_999_990_000);
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot2')!.status).toBe('error');
+    const evs2 = entities.get('cot2')!.events;
+    expect(evs2.filter(e => e.type === 'REASONING_START')).toHaveLength(1);
+    expect(evs2.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+    expect(evs2.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // 1 real thinking + 1 interrupted notice (never duplicated)
+    for (let i = 1; i < evs2.length; i++) {
+      expect(evs2[i].timestamp).toBeGreaterThan(evs2[i - 1].timestamp);
+    }
+  });
+});
+
+describe('PR #5499 review fixes: notice delivery confirmation and resume flag', () => {
+  it('does not mark the interrupted notice sent when legacy mode accepts a non-zero code, then sweep retries once', async () => {
+    vi.setSystemTime(1_700_000_040_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before rejected notice');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Legacy (non-stop-policy, non-recovery) mode tolerates a non-zero business
+    // code in assertCotResponse; the notice must still count as undelivered.
+    intercept = (req: any) => {
+      if (req.method === 'PUT') return Promise.resolve({ code: 230099, msg: 'business rejected' });
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined; // fall through to deliver() for the create POST
+    };
+    await settleCotMessageForShutdown(ds);
+    const retained = marker();
+    expect(retained.noticeSent).toBeUndefined();
+    expect(retained.reasoningOpenId).toBeTruthy();
+
+    // Healthy retry sweep delivers exactly one interrupted notice.
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs = entities.get('cot1')!.events;
+    expect(evs.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // real thinking + one notice
+    expect(evs.filter(e => e.type === 'REASONING_END')).toHaveLength(1);
+  });
+
+  it('restores noticeSent on resume so re-recording the marker does not strip it', () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    // Default tmux target key for makeDs()'s sessionId ('session1').
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 1,
+      reasoningOpenId: null, noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    expect(marker().noticeSent).toBe(true);
+  });
+
+  it('worker-disconnect path does not record noticeSent when the legacy PUT rejects, and sweep retries', async () => {
+    vi.setSystemTime(1_700_000_050_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'before worker loss');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    intercept = (req: any) => {
+      if (req.method === 'PUT') return Promise.resolve({ code: 230099, msg: 'business rejected' });
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined;
+    };
+    abortCotMessage(ds);
+    await flush();
+    await flush();
+    const retained = marker();
+    expect(retained.noticeSent).toBeUndefined();
+    expect(retained.reasoningOpenId).toBeTruthy();
+
+    intercept = undefined;
+    await sweepOrphanCotMessages('app1');
+    expect(entities.get('cot1')!.status).toBe('error');
+    const evs = entities.get('cot1')!.events;
+    expect(evs.filter(e => e.type === 'REASONING_MESSAGE_START')).toHaveLength(2); // real thinking + one notice
+  });
+
+  it('advances and persists the sweep clock before the PUT so an ACK-lost retry never reuses timestamps', async () => {
+    vi.setSystemTime(1_700_000_060_000);
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const base = 1_700_000_000_000;
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      reasoningOpenId: 'r-open', lastReasoningId: 'r-open', lastParentId: 'r-open',
+      nextNodeIndex: 1, lastEventTimestamp: base,
+    }), { mode: 0o600 });
+
+    // First sweep: notice PUT reaches the wire but the ACK is lost; complete fails.
+    let firstPutEvents: any[] = [];
+    intercept = (req: any) => {
+      if (req.method === 'PUT') {
+        firstPutEvents = req.data.events.map((e: any) => e.timestamp);
+        return Promise.reject(new Error('ACK lost'));
+      }
+      if (req.method === 'POST' && req.url.includes('/complete/')) return Promise.reject(new Error('503'));
+      return undefined;
+    };
+    await sweepOrphanCotMessages('app1');
+    const afterFirst = JSON.parse(readFileSync(join(dir, 'cot1.json'), 'utf8'));
+    expect(afterFirst.lastEventTimestamp).toBeGreaterThan(base);
+    expect(afterFirst.noticeSent).toBeUndefined();
+    expect(firstPutEvents.length).toBeGreaterThan(0);
+
+    // Second healthy sweep: its timestamps must be strictly after the first attempt.
+    intercept = undefined;
+    request.mockClear();
+    await sweepOrphanCotMessages('app1');
+    const secondTs = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT')
+      .flatMap(([r]: any) => r.data.events.map((e: any) => e.timestamp));
+    expect(secondTs.length).toBeGreaterThan(0);
+    expect(Math.min(...secondTs)).toBeGreaterThan(Math.max(...firstPutEvents));
+  });
+
+  it('invalidates a recovered noticeSent flag once new work arrives after resume', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 2,
+      reasoningOpenId: 'reasoning-om_turn-2', noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    // The first real update after resume is a new generation of work.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'text', text: 'new work' }] });
+    await flush();
+    expect(marker().noticeSent).toBeUndefined();
+  });
+
+  it('does not send the orphan notice when the pre-PUT clock checkpoint cannot be written', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    const markerPath = join(dir, 'cot1.json');
+    writeFileSync(markerPath, JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      reasoningOpenId: 'r-open', lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+    // Block the mandatory `.pretmp` checkpoint with a directory.
+    const pretmp = `${markerPath}.${process.pid}.pretmp`;
+    mkdirSync(pretmp);
+    try {
+      await sweepOrphanCotMessages('app1');
+      const putCalls = request.mock.calls.filter(([r]: any) => r.method === 'PUT');
+      expect(putCalls).toHaveLength(0);
+    } finally {
+      rmSync(pretmp, { recursive: true, force: true });
+    }
+  });
+
+  it('checkpoints the advanced terminal clock before the terminal PUT so recovery cannot reuse it', async () => {
+    vi.setSystemTime(1_700_000_070_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'terminal clock');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    let checkpointDuringTerminalPut: number | undefined;
+    let terminalTs: number | undefined;
+    intercept = (req: any) => {
+      if (req.method === 'PUT' && req.data.events?.some((e: any) => e.event_type === 'REASONING_END')) {
+        terminalTs = Math.max(...req.data.events.map((e: any) => e.timestamp));
+        try { checkpointDuringTerminalPut = JSON.parse(readFileSync(join(dataDir, 'cot-orphans', 'cot1.json'), 'utf8')).lastEventTimestamp; } catch { /* marker may be gone */ }
+      }
+      return undefined; // deliver
+    };
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+    expect(terminalTs).toBeDefined();
+    // The marker observed inside the terminal PUT already carries the advanced
+    // terminal clock (>= the last terminal event), not the pre-terminal value.
+    expect(checkpointDuringTerminalPut).toBeGreaterThanOrEqual(terminalTs!);
+  });
+
+  it('keeps recovered noticeSent when an empty unified resume update arrives', async () => {
+    const dir = join(dataDir, 'cot-orphans');
+    mkdirSync(dir, { recursive: true });
+    // The recovered bubble already exists remotely; seed the harness entity so
+    // the resumed pump's prologue/batch PUTs are accepted instead of disabling.
+    entities.set('cot1', { status: 'open', events: [] });
+    const targetKey = JSON.stringify(['bmx-session1', '']);
+    writeFileSync(join(dir, 'cot1.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot1', messageId: 'om_cot1',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      resumable: true, nativeSessionId: 'native1', targetKey, nextNodeIndex: 2,
+      prologueStarted: true, reasoningOpenId: 'reasoning-om_turn-2', noticeSent: true, lastEventTimestamp: 1_700_000_000_000,
+    }), { mode: 0o600 });
+
+    const ds = makeDs();
+    // Unified prepareCotMessageBeforeReply() resumes via an empty barrier update.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [] });
+    await flush();
+    expect(marker().noticeSent).toBe(true);
+
+    // A real update with new entries does invalidate the generation.
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn', entries: [{ kind: 'text', text: 'new work' }] });
+    await flush();
+    expect(marker().noticeSent).toBeUndefined();
+  });
+
+  it('blocks the terminal PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_080_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'terminal checkpoint failure');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    // Block recordCotOrphanMarker's tmp file with a directory.
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const reasoningEndPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      finalizeCotMessage(ds, 'om_turn', 'completed');
+      await flush();
+      await flush();
+      const reasoningEndPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(reasoningEndPutsAfter - reasoningEndPutsBefore).toBe(0);
+      // The terminal batch was not completed/cleared: the marker survives with
+      // its open span for the bounded retry.
+      const m = marker();
+      expect(m.reasoningOpenId).toBeTruthy();
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks the shutdown notice PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_090_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'shutdown prewrite');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const endPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      await settleCotMessageForShutdown(ds);
+      const endPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(endPutsAfter - endPutsBefore).toBe(0);
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks the worker-disconnect notice PUT when the advanced-clock checkpoint cannot be written', async () => {
+    vi.setSystemTime(1_700_000_095_000);
+    const ds = makeDs({ session: { cliId: 'claude-code' } });
+    update(ds, 'worker prewrite');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+
+    const tmpPath = join(dataDir, 'cot-orphans', `cot1.json.${process.pid}.tmp`);
+    mkdirSync(tmpPath);
+    const endPutsBefore = request.mock.calls
+      .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+    try {
+      abortCotMessage(ds);
+      await flush();
+      await flush();
+      const endPutsAfter = request.mock.calls
+        .filter(([r]: any) => r.method === 'PUT' && r.data.events?.some((e: any) => e.event_type === 'REASONING_END')).length;
+      expect(endPutsAfter - endPutsBefore).toBe(0);
+    } finally {
+      rmSync(tmpPath, { recursive: true, force: true });
+    }
+  });
+
+  it('does not synchronously re-enter the pump when recovery identity changes at terminal', async () => {
+    vi.setSystemTime(1_700_000_100_000);
+    const ds = makeDs(); // resumable codex/antigravity binding
+    update(ds, 'identity reentry');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_END') === true);
+    // Change the owner identity after the state was created so recovery checks fail.
+    ds.chatId = 'oc_identity_changed';
+    expect(() => finalizeCotMessage(ds, 'om_turn', 'completed')).not.toThrow();
+    await flush();
+    await flush();
+    // The mismatch must not leave a retry timer armed or throw; a fresh sweep
+    // for the new identity simply ignores the stale marker.
+    expect(markers().some(f => f.startsWith('cot1'))).toBe(true);
   });
 });

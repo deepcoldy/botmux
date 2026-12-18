@@ -2,7 +2,24 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 import { normalizeModelDisplayNames, withModelDisplayName } from '../src/services/model-display-name.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
-import { cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import MarkdownIt from 'markdown-it';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
+import { buildReplyCardFooter, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+
+/** Visible text of an inline Markdown fragment, NBSP and the invisible footer marker read as spaces. */
+function renderedText(markdown: string): string {
+  return new MarkdownIt().renderInline(markdown).replace(/<[^>]+>/g, '').replace(/&gt;/g, '>').replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&').replace(/\u00a0|\u2063/g, ' ').replace(/ +/g, ' ').trim();
+}
+
+/** Signed footer with the brand segment turned off: the runtime segment is its
+ * only part, so the invisible signature marker follows it directly. */
+function modelOnlyFooter(identity: Partial<CardUsageSnapshot>): string {
+  return buildReplyCardFooter({
+    usage: { context: null, tokens: null, ...identity },
+    presentation: replyFooterPresentation({ replyFooterBrand: false }, undefined),
+  })!.content;
+}
 
 // Fixture map shared by the pure-function cases. The daemon-path cases reach the
 // same map through the bot-registry mock below. The mock factory is deliberately
@@ -17,6 +34,8 @@ const MODEL_DISPLAY_NAMES: Record<string, string> = {
 
 vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: () => 'off',
+  resolveCostDisplay: () => 'off',
+  DEFAULT_COST_DISPLAY: 'off',
   getBot: (appId: string) => ({
     config: {
       modelDisplayNames: appId === 'cli_model_display_test' ? MODEL_DISPLAY_NAMES : undefined,
@@ -99,12 +118,42 @@ describe('model display names', () => {
 
   it('retains native Antigravity labels when no map is configured', () => {
     const native = { context: null, tokens: null, model: 'Gemini 4 Neon (XHigh)' };
-    expect(cardUsageRuntimeSegment(withModelDisplayName(native))).toBe('**Gemini 4 Neon (XHigh)**');
+    expect(renderedText(cardUsageRuntimeSegment(withModelDisplayName(native))!)).toBe('Gemini 4 Neon (XHigh)');
+  });
+
+  // Feishu pairs `**` by CommonMark flanking rules; markdown-it reproduces them.
+  // A model-only signed footer carries an invisible marker straight after the
+  // runtime segment, so a label ending in punctuation must still render bold.
+  it.each([
+    ['native qualifier', { model: 'Gemini 4 Hydrogen (Medium)' }, 'Gemini 4 Hydrogen (Medium)', 'Gemini 4 Hydrogen'],
+    ['mapped qualifier', { model: 'ep-alpha', modelDisplayName: 'Alpha (beta)', modelDisplayNameModel: 'ep-alpha' }, 'Alpha (beta)', 'Alpha'],
+    ['truncated label', { model: 'm'.repeat(80) }, `${'m'.repeat(63)}…`, 'm'.repeat(63)],
+    ['trailing CJK punctuation', { model: '模型（预览）' }, '模型（预览）', '模型'],
+    ['symbol-only last word', { model: 'Model -' }, 'Model -', 'Model'],
+    ['escaped trailing character', { model: 'foo>' }, 'foo>', 'foo'],
+    ['escaped bracket pair', { model: 'x[y]' }, 'x[y]', 'x[y'],
+    ['trailing named HTML entity', { model: 'Model&amp;' }, 'Model&', 'Model'],
+    ['trailing named symbol entity', { model: 'Model&copy;' }, 'Model©', 'Model'],
+    ['trailing decimal entity', { model: 'Model&#35;' }, 'Model#', 'Model'],
+    ['trailing hex entity', { model: 'Model&#x23;' }, 'Model#', 'Model'],
+    ['entity before parenthesized qualifier', { model: 'Model&amp; (Medium)' }, 'Model& (Medium)', 'Model'],
+  ])('renders a model-only footer bold for a %s', (_name, identity, visible, strong) => {
+    const footer = modelOnlyFooter(identity);
+    const md = new MarkdownIt();
+    const html = md.renderInline(footer).replace(/\u00a0/g, ' ');
+    expect(html).not.toContain('**');
+    expect(html).toContain(`<strong>${md.utils.escapeHtml(strong)}</strong>`);
+    expect(renderedText(footer)).toContain(visible);
+  });
+
+  it('leaves an all-punctuation label unbolded instead of emitting literal asterisks', () => {
+    const footer = modelOnlyFooter({ model: '???' });
+    expect(new MarkdownIt().renderInline(footer)).not.toContain('*');
   });
 
   it('escapes label markup instead of interpreting a configured label', () => {
     const mapped = withModelDisplayName(usage(), { 'ep-alpha': '**Wrong**' });
-    expect(cardUsageRuntimeSegment(mapped)).toContain('\\*\\*Wrong\\*\\*');
+    expect(renderedText(cardUsageRuntimeSegment(mapped)!)).toBe('**Wrong** (XHigh)');
   });
 
   it('keeps selected/last-execution effort provenance on mapped labels', () => {

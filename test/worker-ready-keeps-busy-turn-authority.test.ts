@@ -11,6 +11,10 @@ import {
   STRUCTURED_SUBMIT_START_GRACE_MS,
 } from '../src/services/codex-bridge-queue.js';
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { BusyReadyDeferralTracker } from '../src/utils/busy-ready-deferral.js';
+import { BusyReadyFallbackGate } from '../src/utils/busy-ready-fallback.js';
+import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import {
   isAntigravityIdleComposerScreen,
   isAntigravityInterruptedScreen,
@@ -26,7 +30,7 @@ import {
   resolveAntigravityTranscriptPath,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
-import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 /**
  * A prompt-ready edge that the worker itself turns back into `working` is not
@@ -163,6 +167,81 @@ describe('a prompt-ready edge that is not the turn boundary keeps the turn autho
     expect(h.isPromptReady).toBe(true);
     expect(takeStartedCarryOver).not.toHaveBeenCalled();
     expect(h.restartCarryRetireGeneration).toBe(7);
+  });
+
+  it('retries shared-thread attach until a matching daemon ACK after a timeout busy-probe ready', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ cliId: 'codex' });
+      const be = {};
+      let screen = 'Working — esc to interrupt\n›';
+      Object.assign(h, {
+        backend: be,
+        cliAdapter: createCodexAdapter('/bin/codex'),
+        // releaseFirstPromptTimeout clears this before its busy-marker probe.
+        awaitingFirstPrompt: false,
+        currentBotmuxTurnId: 'turn-a',
+        cliSpawnGeneration: 7,
+        lastInitConfig: {
+          cliId: 'codex', cliSessionId: 'shared-thread',
+          sharedThreadDefaults: { model: 'gpt-5.3-codex', reasoningEffort: 'high' },
+        },
+        busyReadyDeferral: new BusyReadyDeferralTracker(),
+        busyReadyFallbackGate: new BusyReadyFallbackGate(() => ({ fallbackMs: 60_000, stableScreenMs: 1_000 })),
+        busyPatternIdleProbeTimer: null,
+        cursorIdleProbeConfirmTimer: null,
+        IDLE_PROBE_INTERVAL_MS: 500,
+        backendScreenRevision: 1,
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        canCaptureBusyPatternScreen: () => true,
+        captureBackendScreen: () => screen,
+        busyProbeRegion,
+        traexQuestionHoldsIdle: () => false,
+        reattachedTurnStillOpen: () => false,
+        openClaudeLifecycleTurn: () => undefined,
+        maybeForceReadyOnStaleBusyMarker: () => false,
+      });
+      h.markPromptReady = loadWorkerFunction('markPromptReady', h);
+      for (const name of ['deferBusyReady', 'deferPromptReadyWhileBusy', 'probeBusyPatternIdle', 'scheduleBusyPatternIdleProbe']) {
+        h[name] = loadWorkerFunction(name, h);
+      }
+
+      // The timeout sees a busy composer and arms the real retry chain. Once the
+      // marker clears, that chain publishes its source-less ready before the
+      // ordinary screen-idle edge arrives.
+      expect(h.deferPromptReadyWhileBusy('Codex first-prompt-timeout', be)).toBe(true);
+      screen = '›';
+      await vi.advanceTimersByTimeAsync(500);
+      expect(h.isPromptReady).toBe(true);
+      expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'prompt_ready' }));
+      expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ sharedThreadAttached: 'shared-thread' }));
+      expect(h.lastInitConfig.sharedThreadDefaults).toBeDefined();
+
+      h.markPromptReady('screen');
+
+      // Evidence confirms the attach, but the local snapshot survives until the
+      // daemon has committed its removal. Even a source-less ready re-entry
+      // retries while that ACK is outstanding.
+      expect(h.lastInitConfig.sharedThreadDefaults).toBeDefined();
+      expect(h.send).toHaveBeenCalledWith({
+        type: 'shared_thread_attached', threadId: 'shared-thread', cliGeneration: 7,
+      });
+      expect(h.send.mock.calls.filter(([message]) => message.type === 'shared_thread_attached')).toHaveLength(1);
+      h.markPromptReady();
+      expect(h.send.mock.calls.filter(([message]) => message.type === 'shared_thread_attached')).toHaveLength(2);
+      expect(h.send.mock.calls.filter(([message]) => message.type === 'prompt_ready')).toHaveLength(1);
+
+      const acknowledge = loadWorkerMessageHandler('shared_thread_attached_ack', h);
+      await acknowledge({ type: 'shared_thread_attached_ack', threadId: 'shared-thread', cliGeneration: 6 });
+      expect(h.lastInitConfig.sharedThreadDefaults).toBeDefined();
+      await acknowledge({ type: 'shared_thread_attached_ack', threadId: 'shared-thread', cliGeneration: 7 });
+      expect(h.lastInitConfig.sharedThreadDefaults).toBeUndefined();
+      h.markPromptReady('screen');
+      expect(h.send.mock.calls.filter(([message]) => message.type === 'shared_thread_attached')).toHaveLength(2);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   it('retires the carry on a source-less normal first-ready while awaitingFirstPrompt', () => {

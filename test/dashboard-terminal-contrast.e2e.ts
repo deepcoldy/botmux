@@ -1,5 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { build } from 'esbuild';
+import { gunzipSync } from 'node:zlib';
+import { buildReplayTerminalSrcdoc } from '../src/dashboard/web/v3-terminal.js';
+import { XTERM_VENDOR_ASSET_DATA } from '../src/core/xterm-vendor-assets-data.js';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
@@ -72,5 +75,29 @@ describe('Dashboard terminal text contrast', () => {
     await page.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
     await page.addScriptTag({ content: hostTerminalScript });
     await expectReadableText(page);
+  });
+
+  it('keeps the same text readable in the actual read-only PTY replay document', async () => {
+    await page.route('http://localhost/', route => route.fulfill({
+      contentType: 'text/html',
+      body: buildReplayTerminalSrcdoc('/api/v3/runs/test/nodes/test/pty-log', 'PTY replay'),
+    }));
+    await page.route('**/api/v3/runs/test/nodes/test/pty-log', route => route.fulfill({
+      body: output, contentType: 'application/octet-stream',
+      headers: { 'x-botmux-log-bytes': String(Buffer.byteLength(output)), 'x-botmux-served-bytes': String(Buffer.byteLength(output)) },
+    }));
+    await page.route('**/__botmux/vendor/**', route => {
+      const key = new URL(route.request().url()).pathname.split('/__botmux/vendor/')[1];
+      const data = XTERM_VENDOR_ASSET_DATA[key];
+      return route.fulfill({ body: gunzipSync(Buffer.from(data.gzipBase64, 'base64')),
+        contentType: key.endsWith('.css') ? 'text/css' : 'application/javascript' });
+    });
+    await page.goto('http://localhost/');
+    await expectReadableText(page);
+    if (process.env.BOTMUX_TERMINAL_EVIDENCE) {
+      mkdirSync(process.env.BOTMUX_TERMINAL_EVIDENCE, { recursive: true });
+      await page.setViewportSize({ width: 980, height: 160 });
+      await page.screenshot({ path: process.env.BOTMUX_TERMINAL_EVIDENCE + '/terminal-replay-shared-contrast.png' });
+    }
   });
 });

@@ -414,7 +414,7 @@ import {
   durableDirectSessionControlEvent,
   durableLarkSessionControlPartitionPrefix,
 } from './services/durable-lark-session-control.js';
-import { failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
+import { canAdmitScheduledCapacityReplay, failedTurnCaller, recordLimitedFailedTurn, clearLimitedFailedTurn, recordFailedTurnTerminal, noteFailedTurnRecoveryInput } from './core/failed-turn-recovery.js';
 import { clearRecoveredRemoteTurnMarker } from './services/failed-turn-retry.js';
 import { startQuotaFallbackChainSwitch } from './core/quota-fallback-chain-switch.js';
 import {
@@ -946,6 +946,7 @@ import {
 import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.js';
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
+import { restoreUserAuthorizationCards } from './core/user-authorization-card.js';
 import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
@@ -1006,7 +1007,6 @@ import {
   resumeSession,
   takeOverDurableActiveRemoteSession,
   closeCliMismatchedSessionsForBot,
-  resolveScheduledTaskExecutionPosition,
   promptHookRunsInCli,
   setSuperAgentContextBlockProvider,
 } from './core/session-manager.js';
@@ -1019,10 +1019,10 @@ import type { IdentityStorageModel } from './core/lark-tool-binding.js';
 import { getLarkToolDelegation, rememberLarkToolDelegation } from './core/lark-tool-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
+import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
-import { inspectHostedTurnProof } from './im/lark/hosted/turn-proof.js';
-import { acquireHostedScheduleTurn, HOSTED_SCHEDULE_FIRE_EVENT_TYPE, registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
+import { registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
 import { scheduledTaskRunAs } from './core/schedule-run-as.js';
 import { validateRoleLibraryPath } from './core/role-library.js';
 import { assertDispatchTaskApproved, confirmDispatchTask, deliverApprovedDispatchTask, deliverStickyDispatchWithUser, readTaskBinding, restoreDispatchTaskOwner } from './im/lark/dispatch-task-consent.js';
@@ -1047,6 +1047,8 @@ import { authorizeTalkerScheduleRun, countLiveTalkerTasks, effectiveTalkerSchedu
 import { assertScheduledAuthorityCurrent, authorizeScheduledTurn, isManualScheduleRun, isManualScheduledTurn, parseScheduledTurnId, readScheduledTaskFromAuthority } from './core/scheduled-turn-provenance.js';
 import { validateScheduleChildOneShot } from './core/schedule-child-one-shot.js';
 import {
+  assertScheduledReplayAuthority,
+  assertScheduledReplayPrincipal,
   prepareScheduledRecoveryRun,
   reconcileScheduledDelivery,
   SCHEDULED_SEND_IN_FLIGHT_LIMIT_MS,
@@ -1057,8 +1059,9 @@ import {
   type ScheduledDeliveryStep,
   type ScheduledSendSettlement,
 } from './core/scheduled-send.js';
+import { advanceDeferredScheduleReplay } from './core/deferred-schedule-replay.js';
 import { markScheduleRunLogDelivered } from './services/schedule-run-log-store.js';
-import { backfillOwnerUnionId, claimCardLocation, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
+import { backfillOwnerUnionId, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
 import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
 import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
@@ -1393,6 +1396,7 @@ import {
 import type { WorkflowDaemonMutation } from './workflows/v3/daemon-ipc-client.js';
 import type { SavedWorkflowActorContext } from './workflows/v3/library-service.js';
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
+import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
 import { runPluginSlashCommand } from './core/plugins/commands/execute.js';
@@ -5452,48 +5456,6 @@ function bindHostedTurnSource(ds: DaemonSession, turnId: string, sourceRef?: str
   }
 }
 
-/** A hosted Bot's scheduled run has no inbound event to carry the platform
- *  TurnAuth. Each fire asks the platform for one from the task's registration
- *  and binds it as the turn's source. `undefined`: the Bot is not hosted, or
- *  its platform predates scheduled-task registration. */
-async function acquireScheduledHostedTurn(
-  ds: DaemonSession,
-  taskId: string,
-  turnId: string,
-  unionId: string,
-): Promise<'bound' | 'unregistered' | 'failed' | undefined> {
-  const transport = getBot(ds.larkAppId).config.larkTransport;
-  if (transport?.mode !== 'hosted') return undefined;
-  if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId)) return 'bound';
-  const result = await acquireHostedScheduleTurn(
-    { appId: ds.larkAppId, scheduleId: taskId, fireId: turnId, unionId },
-    { platformUrl: transport.platformUrl },
-  );
-  if (!result.ok) {
-    if (result.reason === 'not_deployed') return undefined;
-    if (result.reason === 'unregistered') return 'unregistered';
-    logger.warn(`[schedule-hosted] task=${taskId} turn source unavailable: ${result.reason === 'failed' ? result.detail : result.reason}`);
-    return 'failed';
-  }
-  try {
-    const sourceRef = hostedTurnProvenance.capture({
-      appId: ds.larkAppId,
-      eventId: turnId,
-      eventType: HOSTED_SCHEDULE_FIRE_EVENT_TYPE,
-      generation: inspectHostedTurnProof(result.turnProof).claims.hostedGeneration,
-      turnProof: result.turnProof,
-      turnGrantId: result.turnGrantId,
-      grantExpiresAtMs: result.expiresAt,
-    });
-    bindHostedTurnSource(ds, turnId, sourceRef);
-    if (hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, ds.session.sessionId, turnId) === sourceRef) return 'bound';
-    logger.warn(`[schedule-hosted] task=${taskId} turn source could not be bound`);
-  } catch (error) {
-    logger.warn(`[schedule-hosted] task=${taskId} turn source rejected: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return 'failed';
-}
-
 /** Registers `task` on the platform to run as `unionId`, who must be the person
  *  of the live interaction `sourceRef`. `not_required` means a direct Bot or a
  *  platform that predates scheduled-task registration. */
@@ -5529,7 +5491,15 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       persist: () => sessionStore.updateSession(ds.session),
     });
   }
+  const deferredReplayHandoff = ds.session.failedTurnRecovery?.scheduleReplay
+    ? advanceDeferredScheduleReplay(ds, turnId, () => sessionStore.updateSession(ds.session)) : undefined;
   if (turnId.startsWith('schedule:')) {
+    const verifyReplayAuthority = () => {
+      if (ds.session.failedTurnRecovery?.turnId !== turnId || !ds.session.failedTurnRecovery.scheduleReplay) return;
+      const taskId = parseScheduledTurnId(turnId);
+      assertScheduledReplayAuthority(ds.session, turnId, taskId ? scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId) : undefined);
+    };
+    verifyReplayAuthority();
     const modeAtStart = configuredCliExecutionMode(getBot(ds.larkAppId).config);
     const authAtStart = triggerUserAuthEnabledFor(ds);
     const clearControlActor = () => {
@@ -5554,6 +5524,7 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       try {
         await preparation;
         const assertStable = () => {
+          verifyReplayAuthority();
           if (configuredCliExecutionMode(getBot(ds.larkAppId).config) !== modeAtStart
             || triggerUserAuthEnabledFor(ds) !== authAtStart) {
             throw new Error('CLI execution policy changed during scheduled turn admission');
@@ -5589,12 +5560,14 @@ function prepareTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void
       }
     };
     if (modeAtStart === 'native' || !authAtStart) {
-      return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId, true)
-        .then(() => prepareNativeScheduledControlIdentity(ds, turnId)));
+      const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId, true)
+        .then(() => prepareNativeScheduledControlIdentity(ds, turnId));
+      return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
     }
     // managed delegated turn 不再保留 native 控制人证明；即时查询另有模式门控。
     clearControlActor();
-    return finishScheduledAdmission(prepareScheduledTurnCliIdentity(ds, turnId));
+    const prepare = () => prepareScheduledTurnCliIdentity(ds, turnId);
+    return finishScheduledAdmission(deferredReplayHandoff ? deferredReplayHandoff.then(prepare) : prepare());
   }
   if (!triggerUserAuthEnabledFor(ds)) return;
   bindHostedTurnSource(ds, turnId);
@@ -5642,6 +5615,9 @@ async function dispatchUserForTurn(ds: DaemonSession, turnId: string, opts: { ke
   const active = ds.activeInteractiveTurn;
   const recoveryCaller = ds.session.failedTurnRecovery?.turnId === turnId
     ? ds.session.failedTurnRecovery.caller : undefined;
+  // A host replay of a non-person turn does not acquire a grant by looking
+  // up another turn on the same reply root.
+  if (recoveryCaller && !recoveryCaller.requestUserOpenId) return undefined;
   const caller = recoveryCaller ?? (active?.turnId === turnId ? active.caller : dispatchCallerFromReply(ds.larkAppId, reply));
   // A positively identified human already has a platform identity. Their turn
   // does not depend on the unrelated delegation store being readable.
@@ -5919,6 +5895,7 @@ async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
 }
 
 async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string, reauthorizeTalkerOnly = false): Promise<void> {
+  const principalWorkerGeneration = ds.workerGeneration;
   if (!reauthorizeTalkerOnly && identityPublicationConflicted(ds)) return;
   if (!reauthorizeTalkerOnly && await prepareDelegatedScheduledTurnIdentity(ds, turnId)) return;
   const taskId = parseScheduledTurnId(turnId);
@@ -5942,8 +5919,9 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     throw new Error('scheduled turn target does not match its authority');
   }
   // The claimant from the claim card, else the creator (scheduledTaskRunAs).
-  // open_id is app-scoped. Ownerless/legacy tasks and people whose access was
-  // removed receive a denial, even if this session once held valid tokens.
+  // open_id is app-scoped. An ownerless/legacy task may use the session principal
+  // only while that person passes the live operate gate. A revoked creator or
+  // claimant receives a denial; their access loss never promotes another person.
   // A talker-created task is different: its creator never had operate access,
   // so it is re-admitted on talk access + membership instead, and a lapse
   // refuses the turn outright rather than offering the task to a claimant.
@@ -5963,16 +5941,24 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
     identity = resolveScheduledRunIdentity(task, ds.larkAppId,
       (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId));
   }
-  const senderOpenId = identity.ok ? identity.openId : undefined;
+  if (ds.session.failedTurnRecovery?.scheduleReplay) {
+    assertScheduledReplayPrincipal(ds.session, turnId, identity.ok ? identity : undefined);
+  }
+  const senderOpenId = identity.ok ? identity.openId
+    : identity.reason === 'no_creator' ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId) : undefined;
   // A scheduled run has no inbound event to learn the union_id from; the host
   // authority recorded it with the creator or the claim.
   if (identity.ok) {
     noteSenderUnionId(ds.larkAppId, identity.openId, identity.unionId);
-    const hosted = await acquireScheduledHostedTurn(ds, taskId, turnId, identity.unionId);
-    if (hosted === 'unregistered' && !isTalkerScheduledTask(task)) {
-      noteScheduledIdentityGap(ds, task, turnId, { ok: false, reason: 'hosted_unregistered', lapsedOpenId: identity.openId });
-    } else if (hosted !== 'failed') noteScheduledIdentityRestored(ds, task, turnId, identity);
-  } else noteScheduledIdentityGap(ds, task, turnId, identity);
+    noteSessionPrincipal(ds, identity.openId, () => {
+      if (ds.workerGeneration !== principalWorkerGeneration) return false;
+      if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+      if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+      const origin = ds.managedTurnOrigin;
+      return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
+    });
+    noteScheduledIdentityRestored(ds, task, turnId, identity);
+  }
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig: getBot(ds.larkAppId).config,
@@ -5996,27 +5982,6 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
   }
   assertScheduledAuthorityCurrent(authority, scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId),
     { turnId, allowCompleted: true });
-}
-
-/** Ask the task's chat for a claimant (core/schedule-identity-claim). Off the
- *  turn's critical path: the run proceeds without an identity either way, and
- *  a Lark failure here must not fail it. */
-function noteScheduledIdentityGap(
-  ds: DaemonSession,
-  task: import('./types.js').ScheduledTask,
-  turnId: string,
-  gap: Extract<ScheduledRunIdentity, { ok: false }>,
-): void {
-  const location = claimCardLocation({
-    position: resolveScheduledTaskExecutionPosition(task),
-    task,
-    fireChatId: ds.chatId,
-  });
-  void scheduleIdentityClaims.noteIdentityGap({
-    appId: ds.larkAppId, task, turnId, fireChatId: ds.chatId, location, gap,
-  }).catch(error => logger.warn(
-    `[schedule-claim] could not post claim card for ${task.id}: ${error instanceof Error ? error.message : String(error)}`,
-  ));
 }
 
 /** The task has a usable identity on this turn: settle a claim card that is
@@ -6052,8 +6017,6 @@ const scheduleIdentityClaims = createScheduleIdentityClaims({
   registerHostedSchedule: (appId, task, unionId, sourceRef) => registerHostedScheduleFor(appId, task, unionId, sourceRef, 1_500),
   canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),
   resolveOperator: (data, appId) => resolveCardOperatorUnionId(data, appId),
-  sendCard: (appId, chatId, card) => sendMessage(appId, chatId, card, 'interactive'),
-  replyCard: (appId, rootMessageId, card) => replyMessage(appId, rootMessageId, card, 'interactive', true),
   updateCard: (appId, messageId, card) => updateMessage(appId, messageId, card),
   isCardGone: error => error instanceof MessageUpdateExpiredError
     || error instanceof MessageWithdrawnError
@@ -6100,6 +6063,7 @@ async function prepareNativeScheduledControlIdentity(ds: DaemonSession, turnId: 
     assertCurrent: () => assertScheduledAuthorityCurrent(authority,
       scheduleAuthorityStore?.getRecord(ds.larkAppId, taskId!), { turnId, allowCompleted: true }),
   });
+  if (ds.session.failedTurnRecovery?.scheduleReplay) assertScheduledReplayPrincipal(ds.session, turnId, actor);
   if (actor) {
     noteSenderUnionId(ds.larkAppId, actor.openId, actor.unionId);
     (ds.scheduledControlActors ??= new Map()).set(turnId, actor);
@@ -6187,6 +6151,7 @@ async function prepareDelegatedScheduledTurnIdentity(
 }
 
 async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  const principalWorkerGeneration = ds.workerGeneration;
   let botConfig;
   try { botConfig = getBot(ds.larkAppId).config; } catch { return; }
   if (!botConfig.triggerUserAuth?.enabled) return;
@@ -6378,12 +6343,20 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
   if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
     delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
   }
+  noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
+    if (ds.workerGeneration !== principalWorkerGeneration) return false;
+    if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
+    if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
+    const origin = ds.managedTurnOrigin;
+    // A notification turn without a caller does not erase the latest human principal.
+    return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
+  });
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
     sessionDataDir: config.session.dataDir,
     sessionId: ds.session.sessionId,
-    senderOpenId: turnSenderOpenId,
+    senderOpenId: turnSenderOpenId ?? (delegatedIdentity || delegationBlocked ? undefined : sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId)),
     ...(delegatedIdentity ? { delegatedIdentity } : {}),
     locale: localeForBot(ds.larkAppId),
     turnId,
@@ -7796,6 +7769,7 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
           retainKeys: [...new Set([...configured, ...(liveBot.config.blockedUsers ?? [])])],
         });
         republishResolvedAllowedUsers(larkAppId, applied.resolved);
+        restoreUserAuthorizationCards();
         if (!applied.failed) {
           logger.info(
             `[${larkAppId}] allowedUsers resolve retry succeeded: ${applied.resolved.join(', ') || '(empty — entries definitively gone)'}`,
@@ -31040,6 +31014,9 @@ async function startInitialPassthroughSession(args: {
     pendingRawInput: commandContent,
     pendingRawInputEnqueuedAt: now,
     pendingRawTurnId: messageId,
+    // Raw openings have no pendingTurnId. Retain their exact reply identity
+    // after prompt_ready dequeues pendingRawTurnId for the raw_input dispatch.
+    ...(scope === 'thread' ? { openingDisplayTurnId: messageId } : {}),
     pendingSender: (!pinnedWorkingDir || autoWt) ? initialPassthroughSender : undefined,
     ownerOpenId,
     currentTurnTitle: commandContent.substring(0, 50),
@@ -33078,6 +33055,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (quoteTargetId === marker.turnId) holds on session-group first turns.
     // Outside a birth replyAnchorId === messageId, so plain paths are unchanged.
     pendingTurnId: replyAnchorId,
+    ...(scope === 'thread' && replyAnchorId !== anchor ? { openingDisplayTurnId: replyAnchorId } : {}),
     pendingTrustedCaller: trustedCaller,
     pendingCodexAppText: codexAppVisibleText,
     pendingAcceptedInput: ctx.acceptedInput,
@@ -36608,6 +36586,9 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
+        // This inbound replaces the empty placeholder as the durable opening,
+        // so the display identity must follow the same new turn id as dispatch.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingStructuredOpeningTurnId = parsed.messageId;
         ds.pendingTrustedCaller = turnTrustedCaller;
         ds.pendingCodexAppText = parsed.content;
@@ -36706,11 +36687,17 @@ async function handleThreadReplyAdmittedInner(
         // on its older id would fail provenance as soon as the follow-up moves
         // the durable pointer forward.
         ds.pendingRawTurnId = parsed.messageId;
+        // The surviving display identity must follow the same folded raw turn;
+        // executionDisplayTurnId still prefers live/persisted pending evidence.
+        ds.openingDisplayTurnId = parsed.messageId;
         ds.pendingFollowUpTurnId = parsed.messageId;
       } else {
         // Mixed callers cannot share one durable turn pointer. Revoke the
         // entire batch rather than letting either identity borrow the other.
         ds.pendingRawTurnId = undefined;
+        // Do not retain a folded ID whose live authority was just revoked.
+        // Keep only the exact persisted fallback (or none) past the ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
         ds.pendingFollowUpTurnId = undefined;
       }
     } else if (ds.pendingTurnId) {
@@ -36720,8 +36707,14 @@ async function handleThreadReplyAdmittedInner(
       // letting either identity authorize the combined prompt.
       if (sameInitialCaller) {
         ds.pendingTurnId = parsed.messageId;
+        // The folded batch executes under the newest message id; keep the
+        // opening display identity aligned until beginNewTurn takes over.
+        ds.openingDisplayTurnId = parsed.messageId;
       } else {
         ds.pendingTurnId = undefined;
+        // Roll the survivor back to the fork's persisted fallback. Leaving the
+        // folded ID here would reappear after the queued activation ACK cleanup.
+        ds.openingDisplayTurnId = ds.session.pendingRepoSetup?.turnId;
       }
     }
     if (!ds.pendingFollowUps) ds.pendingFollowUps = [];
@@ -36929,6 +36922,9 @@ async function handleThreadReplyAdmittedInner(
       pendingPrompt: promptContent,
       pendingPromptEnqueuedAt: now,
       pendingTurnId: parsed.messageId,
+      // A thread reply that auto-creates the session is itself the opening
+      // turn; the thread root differs, so record the reply id for display.
+      ...(scope === 'thread' ? { openingDisplayTurnId: parsed.messageId } : {}),
       pendingCodexAppText: parsed.content,
       pendingAcceptedInput: autoCreateAcceptedInput,
       pendingCodexAppApplicationContext: codexAppApplicationContext,
@@ -40219,6 +40215,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   retainKeys: [...new Set([...(latest.allowedUsers ?? []), ...(latest.blockedUsers ?? [])])],
                 });
                 republishResolvedAllowedUsers(cfg.larkAppId, live.resolvedAllowedUsers);
+                restoreUserAuthorizationCards();
                 if (allowed.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved allowedUsers in degraded mode; scheduling retry`);
                   scheduleAllowedUsersResolveRetry(cfg.larkAppId, 1, allowed.applied.hasPermanentBatchError === true);
@@ -41143,6 +41140,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const record = scheduleAuthorityStore.getRecord(appId, taskId);
       return record?.state !== 'revoked' ? record?.task : undefined;
     },
+    loadScheduledReplayAuthority: (appId, taskId) => {
+      if (!scheduleAuthorityStore) throw new Error('schedule authority unavailable');
+      return scheduleAuthorityStore.getRecord(appId, taskId);
+    },
+    canAdmitScheduledCapacityReplay,
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
     onExternalAuthorizationRequested: async (ds, turnId) => {
       await externalAuthorizationCoordinator?.requestTurnAuthorization(ds, turnId);
@@ -42527,6 +42529,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       desc.resolvedAllowedUsers = bot.resolvedAllowedUsers.filter(u => u.startsWith('ou_'));
       try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
     }
+    const restoredAuthorizationCards = restoreUserAuthorizationCards();
+    if (restoredAuthorizationCards > 0) logger.info(`[user-oauth-card] restored ${restoredAuthorizationCards} durable card watcher(s)`);
     if (!cfg.apiOnly) startAdminUnionsPublisher(cfg.larkAppId);
 
     // Resolve blockedUsers 黑名单（P1c）。复用 allowedUsers 同一套解析器与同一
@@ -45336,6 +45340,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     brand: () => getBotBrand(cfg.larkAppId),
     dashboardOrigin: () => resolveDashboardOrigin(),
     ownerOpenId: () => getOwnerOpenId(cfg.larkAppId),
+    ownerSendMcpPluginIds: () => {
+      try {
+        return resolveEnabledLarkOwnerSendMcpPluginIds(getBot(cfg.larkAppId).config, readGlobalConfig({ fresh: true }));
+      } catch {
+        // 插件注册表暂时不可读时保留旧 guide，不让按需规则查询拖垮看板。
+        return [];
+      }
+    },
     ownerName: async () => {
       const owner = getOwnerOpenId(cfg.larkAppId);
       return owner ? (await resolveSender(cfg.larkAppId, owner, 'user'))?.name : undefined;

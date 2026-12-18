@@ -33,6 +33,9 @@ import {
 // the host admission verdict is replaced; fork/retry/attach/presence/sweep are real.
 vi.mock('../src/core/worker-budget.js', () => ({
   checkWorkerAdmission: vi.fn(),
+  // worker-pool wraps the live config with this env resolver at both admission
+  // call sites; a partial mock must supply it or the fork path throws.
+  resolveWorkerAdmissionConfig: (config: unknown) => config,
   tierWorkerAdmission: (decision: { allowed: boolean }) => decision.allowed ? 'allowed' : 'marginal',
   formatMemoryBytes: (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`,
 }));

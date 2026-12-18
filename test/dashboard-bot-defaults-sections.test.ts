@@ -282,6 +282,20 @@ describe('SessionGroupTagRow closed tag settings', () => {
     expect(bodies.at(-1)).toEqual({ closedName: '' });
   });
 
+  it('closed tag input accepts 60 emoji and clamps the 61st Unicode code point', async () => {
+    const row = await renderRow();
+    const input = () => row.root.findByProps({ 'data-input': 'sessionGroupClosedTagName' });
+    const expected = '🗂'.repeat(60);
+
+    await act(async () => input().props.onChange({ currentTarget: { value: `${expected}🗂` } }));
+
+    expect(input().props.value).toBe(expected);
+    expect(input().props.maxLength).toBeGreaterThanOrEqual(expected.length);
+    expect(Array.from(input().props.value)).toHaveLength(60);
+    await act(async () => input().props.onBlur());
+    expect(bodies.at(-1)).toEqual({ closedName: expected });
+  });
+
   it.each(['off', 'chat-tag'])('does not expose unsupported closed tagging in %s mode', async value => {
     mode = value;
     const row = await renderRow();

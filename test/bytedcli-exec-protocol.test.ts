@@ -6,6 +6,12 @@ const response = { schema: 'botmux.bytedcli-exec.v1', requestId: 'request-1', op
   effectiveIdentity: { kind: 'machine' }, outcome: 'completed', stdoutBase64: 'b2sK', stderrBase64: '', exitCode: 0 };
 
 describe('ByteCloud broker wire validation', () => {
+  it.each(['codebase.repo.get','skill-api.selfdo.auth.me'])('accepts frozen command declarations for known business operation %s',operationId=>{
+    const path=operationId.startsWith('skill-api.')?['skill-api','selfdo.auth.me']:['codebase','repo','get'];
+    const data={...response,operationId,operationEffect:'read',commandDeclarations:[{path,rule:'actor',parameters:{flags:[],positionals:[]},effect:'read'}]};
+    expect(protocol.parseBytedcliExecResponse(data)).toMatchObject({operationId,commandDeclarations:data.commandDeclarations});
+    expect(()=>protocol.parseBytedcliExecResponse({...data,operationId:'unparsed'})).toThrow();
+  });
   it('preserves closed upstream metadata without changing uncertain-write semantics', () => {
     const failed = { ...response, operationEffect: 'write', effectiveIdentity: { kind: 'actor' }, outcome: 'write_outcome_unknown',
       exitCode: 77, errorCode: 'write_outcome_unknown', failureCode: 'upstream_failed',

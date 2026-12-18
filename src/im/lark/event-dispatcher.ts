@@ -30,6 +30,7 @@ import { createHostedFileCredentialProvider } from './hosted/hosted-credential.j
 import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
+import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
@@ -3332,6 +3333,51 @@ export function canTalk(
 ): boolean {
   return evaluateTalk(larkAppId, chatId, senderOpenId, senderUnionId, memberUnionId, chatType).allowed;
 }
+
+/** Re-evaluate a session-group owner on the source DM, never its frozen birth verdict. */
+function recoveryTalkContext(
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  chatType?: ChatKind,
+): { chatId: string | undefined; chatType?: ChatKind } {
+  const entry = chatId ? getSessionGroup(chatId) : undefined;
+  if (entry && entry.ownerOpenId === senderOpenId) {
+    // New entries name the source DM. For a legacy entry without it, an empty
+    // chatId deliberately bypasses inherited/oncall talk: global/current-user
+    // legs remain usable while source-specific chat grants fail closed.
+    return { chatId: entry.originChatId, chatType: entry.originChatId ? 'p2p' : chatType };
+  }
+  return { chatId, chatType };
+}
+
+function recoveryTalkAdmission(
+  larkAppId: string,
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  senderUnionId?: string,
+  memberUnionId?: string,
+  chatType?: ChatKind,
+): boolean {
+  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
+  return canTalk(larkAppId, source.chatId, senderOpenId, senderUnionId, memberUnionId, source.chatType);
+}
+
+/** Full live human /login admission, including grant-only command revocation. */
+export function loginRecoveryStillAllowed(
+  larkAppId: string,
+  chatId: string | undefined,
+  senderOpenId: string | undefined,
+  chatType?: ChatKind,
+): boolean {
+  const source = recoveryTalkContext(chatId, senderOpenId, chatType);
+  return canTalk(larkAppId, source.chatId, senderOpenId, undefined, undefined, source.chatType)
+    && !grantCommandRestriction(larkAppId, source.chatId, senderOpenId).blocked;
+}
+
+// Feed/login recovery must use this exact policy without importing the whole
+// dispatcher through their own module graphs. Registration is fail-closed by
+// default and completes before any external event can be admitted.
+registerRecoveryTalkAdmission(recoveryTalkAdmission);
 
 /**
  * @param senderUnionId  BOT-trust union（teamBot 腿）——调用方必须已按 sender_type

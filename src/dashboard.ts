@@ -371,6 +371,7 @@ import {
   resolveCodexNotifierRecipientView,
   resolveGroupCreationSettings,
 } from './dashboard/settings-write-applier.js';
+import { createAutoUpdateSupportResolver } from './dashboard/auto-update-support.js';
 import {
   addBotsToGroup,
   bindOncall,
@@ -511,10 +512,9 @@ import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, per
 import { buildApprovalConsoleUrl } from './setup/approval-scope-resolver.js';
 import { repairOpenPlatformRedirects } from './setup/open-platform-redirect-repair.js';
 import { checkVcMeetingPreflightScopes } from './setup/verify-permissions.js';
-import { maybeInstallTraexPluginOnSettingsChange, TRAEX_RECOMMENDED_SOURCE, TRAEX_RECOMMENDED_REF } from './setup/ensure-herdr-integrations.js';
 import { deriveCreateGroupName, selectCreateSessionTargets } from './core/session-create.js';
 import { DASHBOARD_IMAGE_JSON_LIMIT, parseDashboardImageUploads } from './core/dashboard-images.js';
-import { checkLarkCliVersion, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
+import { checkLarkCliVersion, getLarkCliVersionSnapshot, MIN_LARK_CLI_VERSION_FOR_VC_BOT } from './vc-agent/polling-source.js';
 import { normalizeBrand } from './im/lark/lark-runtime-hosts.js';
 import {
   classifyLarkRequestError,
@@ -579,6 +579,7 @@ import { listPluginDashboardSummaries } from './core/plugins/dashboard-summary.j
 import { handlePluginDashboardSummaryApi } from './dashboard/plugin-dashboard-summary-api.js';
 import { handleDashboardImUserBridgeHttp } from './dashboard/im-user-bridge-api.js';
 import { fetchDaemonIpc } from './core/daemon-ipc-auth.js';
+import { daemonIpcReadCache } from './core/daemon-read-cache.js';
 import { createLazyTopicLinkBackfill } from './dashboard/lazy-topic-link-backfill.js';
 import {
   buildDashboardSummary,
@@ -614,6 +615,14 @@ const dashboardAutostart = createDashboardAutostartController({
 /** Per-daemon budget for the cross-daemon insight overview fan-out — bounds
  *  aggregate latency when one daemon's insight parse is slow or hung. */
 const INSIGHT_FANOUT_TIMEOUT_MS = 10_000;
+/** One stalled bot must not hold the whole Bot Defaults roster until the HTTP
+ * agent's much longer socket timeout. Other rows still render from live registry
+ * and bots.json fallbacks through botDefaultsPayload. */
+const BOT_DEFAULTS_IPC_TIMEOUT_MS = 1_500;
+// Role profiles are local file reads, not Lark calls. Allow genuinely slow but
+// healthy nodes well beyond the oncall budget while keeping a hung daemon from
+// holding the aggregate forever.
+const ROLE_PROFILE_IPC_TIMEOUT_MS = 5_000;
 const BOTS_JSON_PATH = resolveBotsConfigFile();
 const queryDashboardUsage = createUsageAnalytics();
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
@@ -1761,10 +1770,6 @@ interface ResolvedDashboardSettings {
   sessionTitleMode: SessionTitleMode;
   /** Experimental current-chat bot discovery via Lark `/members/bots`. Default ON. */
   chatBotDiscovery: boolean;
-  /** Machine-wide opt-in TraeX herdr plugin bootstrap. Default OFF.
-   *  `recommendedSource`/`recommendedRef` are a non-default, author-recommended
-   *  source the SPA can offer as a one-click fill; never persisted unless picked. */
-  herdrTraexPlugin: { enabled: boolean; source: string; ref: string; recommendedSource: string; recommendedRef: string };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback?: boolean;
@@ -1843,6 +1848,8 @@ interface ResolvedDashboardSettings {
     larkCliVersion?: string | null;
     /** True when the installed lark-cli meets the VC bot minimum version. */
     larkCliMeetsRequirement?: boolean;
+    /** Background host probe is still running; UI may follow up without remount. */
+    larkCliProbePending?: boolean;
     /** Minimum lark-cli version required for VC bot meeting commands. */
     larkCliMinVersion?: string;
   };
@@ -1943,25 +1950,38 @@ async function validateCodexNotifierTargetBotAppId(
   }
 }
 
-function codexNotifierBotOptions(): ResolvedDashboardSettings['codexNotifier']['botOptions'] {
-  try {
-    const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    const configs = loadBotConfigs();
-    const nameOf = dashboardBotNameLookup(configs);
-    return configs
-      .filter(bot => bot.cliId === 'codex' || bot.cliId === 'codex-app')
-      .map(bot => {
-        const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
-        return {
-          larkAppId: bot.larkAppId,
-          botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
-          cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
-          ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
-        };
-      });
-  } catch {
-    return [];
-  }
+type SettingsBotSnapshot = {
+  configs: readonly BotConfig[];
+  nameOf: ReturnType<typeof dashboardBotNameLookup>;
+  onlineByAppId: ReadonlyMap<string, import('./dashboard/registry.js').DaemonInfo>;
+};
+
+/** One parsed bots.json + display-name + registry snapshot for every bot picker
+ * in a settings response. loadBotConfigsCached still reads the current text, so
+ * an external write is visible immediately without paying four full parses. */
+function settingsBotSnapshot(): SettingsBotSnapshot {
+  let configs: readonly BotConfig[] = [];
+  try { configs = loadBotConfigsCached(); } catch { /* settings remain readable with empty pickers */ }
+  return {
+    configs,
+    nameOf: dashboardBotNameLookup(configs),
+    onlineByAppId: new Map(registry.list().map(bot => [bot.larkAppId, bot] as const)),
+  };
+}
+
+function codexNotifierBotOptions(snapshot: SettingsBotSnapshot): ResolvedDashboardSettings['codexNotifier']['botOptions'] {
+  const { configs, nameOf, onlineByAppId } = snapshot;
+  return configs
+    .filter(bot => bot.cliId === 'codex' || bot.cliId === 'codex-app')
+    .map(bot => {
+      const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
+      return {
+        larkAppId: bot.larkAppId,
+        botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+        cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
+        ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
+      };
+    });
 }
 
 /** Validate an overload-alert notifier bot. Unlike codexNotifier this is NOT
@@ -1992,61 +2012,44 @@ async function validateHostOverloadAlertTargetBotAppId(
   }
 }
 
-function hostOverloadAlertBotOptions(): ResolvedDashboardSettings['hostOverloadAlert']['botOptions'] {
-  try {
-    const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    const configs = loadBotConfigs();
-    const nameOf = dashboardBotNameLookup(configs);
-    return configs
-      .filter(bot => bot.apiOnly !== true) // apiOnly bots can't send Feishu messages
-      .map(bot => {
-        const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
-        return {
-          larkAppId: bot.larkAppId,
-          botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
-          cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
-          apiOnly: bot.apiOnly === true,
-          ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
-        };
-      });
-  } catch {
-    return [];
-  }
+function hostOverloadAlertBotOptions(snapshot: SettingsBotSnapshot): ResolvedDashboardSettings['hostOverloadAlert']['botOptions'] {
+  const { configs, nameOf, onlineByAppId } = snapshot;
+  return configs
+    .filter(bot => bot.apiOnly !== true) // apiOnly bots can't send Feishu messages
+    .map(bot => {
+      const resolvedOwners = onlineByAppId.get(bot.larkAppId)?.resolvedAllowedUsers ?? [];
+      return {
+        larkAppId: bot.larkAppId,
+        botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+        cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
+        apiOnly: bot.apiOnly === true,
+        ...resolveCodexNotifierRecipientView(bot.allowedUsers, resolvedOwners),
+      };
+    });
 }
 
 /** Bots that can take part in a dispatch on this host (apiOnly bots cannot
  *  post into a chat, so they are neither source nor target). */
-function scheduleBotGrantBotOptions(): ResolvedDashboardSettings['scheduleBotGrants']['botOptions'] {
-  try {
-    const configs = loadBotConfigs();
-    const nameOf = dashboardBotNameLookup(configs);
-    return configs
-      .filter(bot => bot.apiOnly !== true)
-      .map(bot => ({
-        larkAppId: bot.larkAppId,
-        botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
-      }));
-  } catch {
-    return [];
-  }
+function scheduleBotGrantBotOptions(snapshot: SettingsBotSnapshot): ResolvedDashboardSettings['scheduleBotGrants']['botOptions'] {
+  const { configs, nameOf } = snapshot;
+  return configs
+    .filter(bot => bot.apiOnly !== true)
+    .map(bot => ({
+      larkAppId: bot.larkAppId,
+      botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+    }));
 }
 
 /** Local host bots selectable as the task-routing CLI one-shot semantic matcher. */
-function taskRoutingMatcherBotOptions(): ResolvedDashboardSettings['taskRouting']['botOptions'] {
-  try {
-    const onlineByAppId = new Map(registry.list().map(bot => [bot.larkAppId, bot] as const));
-    const configs = loadBotConfigs();
-    const nameOf = dashboardBotNameLookup(configs);
-    return configs.map(bot => ({
-      larkAppId: bot.larkAppId,
-      botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
-      cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
-      online: onlineByAppId.has(bot.larkAppId),
-      oneShotAllowed: oneShotTitleAllowed(bot),
-    }));
-  } catch {
-    return [];
-  }
+function taskRoutingMatcherBotOptions(snapshot: SettingsBotSnapshot): ResolvedDashboardSettings['taskRouting']['botOptions'] {
+  const { configs, nameOf, onlineByAppId } = snapshot;
+  return configs.map(bot => ({
+    larkAppId: bot.larkAppId,
+    botName: nameOf(bot.larkAppId) ?? bot.name ?? null,
+    cliId: onlineByAppId.get(bot.larkAppId)?.cliId ?? bot.cliId,
+    online: onlineByAppId.has(bot.larkAppId),
+    oneShotAllowed: oneShotTitleAllowed(bot),
+  }));
 }
 
 function normalizeVcMeetingAgentRecord(raw: unknown): Record<string, unknown> {
@@ -2356,7 +2359,8 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
   // VC bot 入会命令(vc +meeting-join/events/message-send --as bot)要求
   // lark-cli >= MIN_LARK_CLI_VERSION_FOR_VC_BOT；更老的版本会以
   // "this command only supports: user" 静默拒绝 `--as bot`。
-  const larkCli = checkLarkCliVersion();
+  // 用户显式点击配置权限时重新探测，避免刚安装/升级后仍吃到 TTL 空快照。
+  const larkCli = await checkLarkCliVersion({ force: true });
   if (!larkCli) {
     return { ok: false, error: 'vcMeetingBot_preflight_larkCli_not_found: 未检测到 lark-cli，请先安装 `npm i -g @larksuite/cli`' };
   }
@@ -2536,9 +2540,10 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
   // isRemoteAccessEnabled() must not make this display disagree with the write.
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
-  const codexNotifierBots = codexNotifierBotOptions();
+  const botSnapshot = settingsBotSnapshot();
+  const codexNotifierBots = codexNotifierBotOptions(botSnapshot);
   const codexNotifierState = readCodexNotifierWorkerState(config.session.dataDir);
-  const larkCli = checkLarkCliVersion();
+  const larkCli = getLarkCliVersionSnapshot();
   return {
     ...resolveGroupCreationSettings(global),
     // Default ON — only an explicit stored false disables (matches the resolver
@@ -2561,13 +2566,6 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     localCliOpenMode: dashboard.localCliOpenMode ?? 'attach',
     sessionTitleMode: dashboard.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: dashboard.chatBotDiscovery !== false, // default ON
-    herdrTraexPlugin: {
-      enabled: dashboard.herdrTraexPlugin?.enabled === true,
-      source: dashboard.herdrTraexPlugin?.source ?? '',
-      ref: dashboard.herdrTraexPlugin?.ref ?? '',
-      recommendedSource: TRAEX_RECOMMENDED_SOURCE,
-      recommendedRef: TRAEX_RECOMMENDED_REF,
-    },
     codexRpcInput: dashboard.codexRpcInput === true, // default OFF until live-verified
     autoUpgradeCodexSessions: dashboard.autoUpgradeCodexSessions === true, // default OFF until live-verified
     terminalEffortWriteback: dashboard.terminalEffortWriteback === true,
@@ -2601,7 +2599,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       targetBotAppId: global.hostOverloadAlert?.targetBotAppId ?? null,
       enterLoadRatio: global.hostOverloadAlert?.enterLoadRatio ?? DEFAULT_OVERLOAD_THRESHOLDS.enterLoadRatio,
       enterMemUsedFrac: global.hostOverloadAlert?.enterMemUsedFrac ?? DEFAULT_OVERLOAD_THRESHOLDS.enterMemUsedFrac,
-      botOptions: hostOverloadAlertBotOptions(),
+      botOptions: hostOverloadAlertBotOptions(botSnapshot),
       targetDaemonOnline: !!global.hostOverloadAlert?.targetBotAppId
         && registry.list().some(bot => bot.larkAppId === global.hostOverloadAlert?.targetBotAppId),
     },
@@ -2613,12 +2611,13 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       childOneShotEnabled: global.scheduleDelegation?.childOneShotEnabled === true, // default OFF
       grants: global.scheduleDelegation?.botGrants ?? [],
       ignoredCount: ignoredScheduleBotGrantCount(),
-      botOptions: scheduleBotGrantBotOptions(),
+      botOptions: scheduleBotGrantBotOptions(botSnapshot),
     },
     vcMeetingAgent: {
       enabled: global.vcMeetingAgent?.enabled !== false,
-      larkCliVersion: larkCli?.version ?? null,
-      larkCliMeetsRequirement: larkCli?.meetsVcBotRequirement ?? false,
+      larkCliVersion: larkCli.value?.version ?? null,
+      larkCliMeetsRequirement: larkCli.value?.meetsVcBotRequirement ?? false,
+      larkCliProbePending: larkCli.pending,
       larkCliMinVersion: MIN_LARK_CLI_VERSION_FOR_VC_BOT,
     },
     repoPickerMode: global.repoPickerMode ?? 'all',
@@ -2628,7 +2627,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     // the UI can never render the toggle disabled while the backend would accept
     // it — or the reverse. A plain `tryResolveGlobalInstallPlan()` here reported
     // false for every compiled binary, because its package root is "/".
-    autoUpdateSupported: lastSuccessfulUpdatePlan !== undefined || isAutoUpdateSupportedInstall(),
+    autoUpdateSupported: dashboardAutoUpdateSupported(),
     whiteboard: { enabled: global.whiteboard?.enabled === true },
     workflow: {
       enabled: global.workflow?.enabled === true, // default OFF
@@ -2652,7 +2651,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     taskRouting: {
       ...global.taskRouting,
       enabled: global.taskRouting?.enabled === true, // default OFF
-      botOptions: taskRoutingMatcherBotOptions(),
+      botOptions: taskRoutingMatcherBotOptions(botSnapshot),
     },
     remoteAccess,
     oauthRedirectBase: global.oauthRedirectBase ?? null,
@@ -2730,6 +2729,7 @@ const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   reloadLocaleOnAllDaemons,
   disableCrossPrincipalInterruptionOnAllDaemons,
 );
+settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSupported;
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
@@ -2880,6 +2880,16 @@ let updateInFlight = false;
 // the successful plan (including its stable package root) so follow-up status,
 // update, and restart requests do not reuse the removed old runtime realpath.
 let lastSuccessfulUpdatePlan: GlobalInstallPlan | undefined;
+// Install layout success is stable for this process (a successful in-place
+// update is separately covered by lastSuccessfulUpdatePlan). A negative probe
+// may be a transient pnpm failure, so it expires and retries instead of hiding
+// auto-update until the next Dashboard restart.
+const processAutoUpdateSupported = createAutoUpdateSupportResolver({
+  probe: isAutoUpdateSupportedInstall,
+});
+function dashboardAutoUpdateSupported(): boolean {
+  return lastSuccessfulUpdatePlan !== undefined || processAutoUpdateSupported();
+}
 let pendingBinaryRestart: { target: string; version: string } | undefined;
 let sourceReleaseBackup: string | null | undefined;
 const sourceReleaseInstall = new SourceReleaseInstall();
@@ -4002,13 +4012,14 @@ function configuredCliIds(): Map<string, string> {
  * configuredBotAgentFields 同款兜底,见其 doc）——冷缓存 /api/groups 与
  * /api/bots 仍走 DaemonRegistry 降级 roster,前端 normalizeBrand 兜底 feishu。
  */
-function configuredBrands(): Map<string, string | undefined> {
+function configuredBrands(configs?: readonly BotConfig[]): Map<string, string | undefined> {
+  if (configs) return new Map(configs.map(bot => [bot.larkAppId, bot.brand]));
   return brandMapByAppId(loadBotConfigs);
 }
 
-function configuredTransportModes(): Map<string, 'direct' | 'hosted'> {
+function configuredTransportModes(configs?: readonly BotConfig[]): Map<string, 'direct' | 'hosted'> {
   try {
-    return new Map(loadBotConfigs().map(bot => [
+    return new Map((configs ?? loadBotConfigs()).map(bot => [
       bot.larkAppId,
       bot.larkTransport?.mode === 'hosted' ? 'hosted' : 'direct',
     ]));
@@ -4018,9 +4029,9 @@ function configuredTransportModes(): Map<string, 'direct' | 'hosted'> {
 }
 
 /** Raw-only boolean projection: recovery metadata itself never leaves the service. */
-function configuredRevertDirectPending(): Set<string> {
+function configuredRevertDirectPending(raw?: any[]): Set<string> {
   try {
-    return new Set(readBotsJsonOrEmpty(BOTS_JSON_PATH)
+    return new Set((raw ?? readBotsJsonOrEmpty(BOTS_JSON_PATH))
       .filter(row => typeof row?.larkAppId === 'string' && row.hostedRevertPending !== undefined)
       .map(row => String(row.larkAppId)));
   } catch {
@@ -4028,9 +4039,9 @@ function configuredRevertDirectPending(): Set<string> {
   }
 }
 
-function configuredBotAgentFields(): Map<string, ConfiguredBotAgentFields> {
+function configuredBotAgentFields(configs?: readonly BotConfig[]): Map<string, ConfiguredBotAgentFields> {
   try {
-    return new Map(loadBotConfigs().map(b => [b.larkAppId, {
+    return new Map((configs ?? loadBotConfigs()).map(b => [b.larkAppId, {
       cliId: b.cliId,
       apiOnly: b.apiOnly,
       cliRuntime: b.cliRuntime,
@@ -4068,10 +4079,11 @@ type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacemen
  * the unavailable daemon to proxy its own configuration. */
 async function configuredBotDefaultsRecoveryRows(
   onlineAppIds: ReadonlySet<string>,
+  snapshot?: { configs: readonly BotConfig[]; raw: any[] },
 ): Promise<any[]> {
   try {
-    const configs = loadBotConfigs();
-    const raw = await readRawConfig(requireConfigPath());
+    const configs = snapshot?.configs ?? loadBotConfigs();
+    const raw = snapshot?.raw ?? await readRawConfig(requireConfigPath());
     const rawByAppId = new Map(raw.map(entry => [String(entry?.larkAppId ?? ''), entry]));
     const cycles = findQuotaFallbackCycles(raw);
     const blockByAppId = new Map<string, QuotaFallbackStartupBlock>();
@@ -4529,7 +4541,14 @@ function verifyCliRequest(req: IncomingMessage, pathname: string):
   }
   const remote = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
   const bind = cliAuthBind(req.method ?? 'POST', pathname, boundDashboardPort);
-  const r = verifyHmac(SECRET, { ts, nonce, sig }, remote, bind);
+  let secret: string | null;
+  try {
+    secret = loadDashboardSecret(SECRET_PATH);
+  } catch {
+    return { ok: false, status: 401, body: { error: 'unauthorized', reason: 'secret_unavailable' } };
+  }
+  if (!secret) return { ok: false, status: 401, body: { error: 'unauthorized', reason: 'secret_unavailable' } };
+  const r = verifyHmac(secret, { ts, nonce, sig }, remote, bind);
   if (!r.ok) return { ok: false, status: 401, body: { error: 'unauthorized', reason: r.reason } };
   return { ok: true };
 }
@@ -6304,18 +6323,7 @@ const server = createServer(async (req, res) => {
           && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
         await broadcastOpenApiTransportReload();
       }
-      // Opt-in TraeX herdr plugin: when this write enabled it (with a spec),
-      // install right away instead of waiting for the next daemon restart, and
-      // echo the outcome back so the SPA can toast success/failure. No-op for
-      // any settings write that didn't touch herdrTraexPlugin (or left it off /
-      // spec-less). Runs in-daemon (herdr on PATH here); never throws.
-      const herdrTraexInstall = await maybeInstallTraexPluginOnSettingsChange(
-        typeof parsed === 'object' && parsed !== null && 'herdrTraexPlugin' in parsed,
-        result.settings.herdrTraexPlugin,
-      );
-      return jsonRes(res, 200, herdrTraexInstall
-        ? { ok: true, settings: result.settings, herdrTraexInstall }
-        : { ok: true, settings: result.settings });
+      return jsonRes(res, 200, { ok: true, settings: result.settings });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/autostart') {
@@ -9291,9 +9299,19 @@ const server = createServer(async (req, res) => {
         botEntries: Array<{ larkAppId: string; hasEntry: boolean }>;
       };
       const merged = new Map<string, RoleProfileAggregate>();
-      await Promise.all(registry.list().map(async d => {
+      const hasBotScope = url.searchParams.has('bot');
+      const requestedBot = url.searchParams.get('bot')?.trim() ?? '';
+      if (hasBotScope && !requestedBot) return jsonRes(res, 400, { ok: false, error: 'bot_required' });
+      const scopedDaemon = hasBotScope ? registry.getByAppId(requestedBot) : undefined;
+      // 无参数保持角色管理页的全 fleet 聚合；Bot Defaults 只关心当前 appId，
+      // 用 ?bot= 把 N 个 daemon 的扇出缩成一个。离线/未知 Bot 与旧聚合的单节点
+      // 失败语义一致：返回空列表，而不是让整页报错。
+      const daemons = hasBotScope ? (scopedDaemon ? [scopedDaemon] : []) : registry.list();
+      await Promise.all(daemons.map(async d => {
         try {
-          const r = await fetchDaemonIpc(d.ipcPort, '/api/role-profiles');
+          const r = await fetchDaemonIpc(d.ipcPort, '/api/role-profiles', {
+            signal: AbortSignal.timeout(ROLE_PROFILE_IPC_TIMEOUT_MS),
+          });
           if (!r.ok) return;
           const j = await r.json() as { profiles?: any[]; larkAppId?: string };
           for (const p of j.profiles ?? []) {
@@ -9615,28 +9633,30 @@ const server = createServer(async (req, res) => {
     // 各配置项的写入走 PUT /api/bots/:appId/<field>，逐项代理到该 bot 的 daemon
 
     if (req.method === 'GET' && url.pathname === '/api/bots') {
-      const agentFields = configuredBotAgentFields();
+      let configs: readonly BotConfig[] = [];
+      try { configs = loadBotConfigsCached(); } catch { /* registry-only roster remains available */ }
+      let rawConfigs: any[] | undefined;
+      try { rawConfigs = await readRawConfig(requireConfigPath()); } catch { /* recovery rows degrade independently */ }
+      const agentFields = configuredBotAgentFields(configs);
       // brand 是 bots.json 的 per-bot 字段（DaemonRegistry 心跳态不带它），
-      // 从 configuredBrands（失败安全,返空 Map）按 appId 补进每个 descriptor,
-      // 供前端派生飞书后台深链 host;缺配置时前端 normalizeBrand 兜底 feishu。
-      const brandByAppId = configuredBrands();
-      const transportModeByAppId = configuredTransportModes();
-      const revertDirectPending = configuredRevertDirectPending();
+      // 从同一份配置快照按 appId 补进每个 descriptor, 供前端派生飞书后台深链 host;
+      // 缺配置时前端 normalizeBrand 兜底 feishu。
+      const brandByAppId = configuredBrands(configs);
+      const transportModeByAppId = configuredTransportModes(configs);
+      const revertDirectPending = configuredRevertDirectPending(rawConfigs ?? []);
       // 保存的零注入模式也要带进在线描述符：当某个 Bot 的 oncall IPC 非 2xx/抛异常时，
       // 错误行走 botDefaultsPayload(d, undefined, error)，只能从 d 回退到磁盘值，
       // 否则前端把缺失值当 default，会把「已同步」误锁成「未同步」。
       const promptInjectionByAppId = new Map<string, 'none' | 'default'>();
       const compiledWikiByAppId = new Map<string, import('./core/wiki/index.js').CompiledWikiConfig>();
-      try {
-        for (const cfg of loadBotConfigs()) {
-          if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
-            promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
-          }
-          if (cfg.compiledWiki) {
-            compiledWikiByAppId.set(cfg.larkAppId, cfg.compiledWiki);
-          }
+      for (const cfg of configs) {
+        if (cfg.promptInjection === 'none' || cfg.promptInjection === 'default') {
+          promptInjectionByAppId.set(cfg.larkAppId, cfg.promptInjection);
         }
-      } catch { /* 配置不可读时退化为 default，与历史行为一致 */ }
+        if (cfg.compiledWiki) {
+          compiledWikiByAppId.set(cfg.larkAppId, cfg.compiledWiki);
+        }
+      }
       const onlineBots = [...registry.list()]
         .map(b => withConfiguredCliId(b, agentFields))
         .map(b => ({
@@ -9650,11 +9670,22 @@ const server = createServer(async (req, res) => {
         .sort((a, b) => a.botIndex - b.botIndex);
       const onlineOut = await Promise.all(onlineBots.map(async d => {
         try {
-          const r = await fetchDaemonIpc(d.ipcPort, '/api/bot-default-oncall');
-          if (!r.ok) {
-            return { ...botDefaultsPayload(d, undefined, `http_${r.status}`), botIndex: d.botIndex };
+          const result = await daemonIpcReadCache.read(
+            d.ipcPort,
+            '/api/bot-default-oncall',
+            JSON.stringify([d.bootInstanceId, d.pid, d.startedAt]),
+            async () => {
+              const r = await fetchDaemonIpc(d.ipcPort, '/api/bot-default-oncall', {
+                signal: AbortSignal.timeout(BOT_DEFAULTS_IPC_TIMEOUT_MS),
+              });
+              if (!r.ok) return { ok: false as const, status: r.status };
+              return { ok: true as const, json: await r.json() as any };
+            },
+          );
+          if (!result.ok) {
+            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`), botIndex: d.botIndex };
           }
-          const j = await r.json() as any;
+          const j = result.json;
           return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j), botIndex: d.botIndex };
         } catch (e: any) {
           return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e)), botIndex: d.botIndex };
@@ -9662,6 +9693,7 @@ const server = createServer(async (req, res) => {
       }));
       const recoveryRows = await configuredBotDefaultsRecoveryRows(
         new Set(onlineBots.map(bot => bot.larkAppId)),
+        rawConfigs ? { configs, raw: rawConfigs } : undefined,
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));

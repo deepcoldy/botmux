@@ -276,6 +276,29 @@ describe('管家群常驻提示', () => {
     sessionStore.init('test-reset');
   });
 
+  it('Codex App 零注入只把 steward 放进 additionalContext，legacy 回退仍完整', async () => {
+    await loaded([{ larkAppId: 'app_s', cliId: 'codex-app', steward: { enabled: true, taskBoardCard: true } }]);
+    vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions-codex-app-zero'));
+    sessionStore.init('app_s');
+    const session = sessionStore.createSession('oc_owner_dm', 'om_first', 'first', 'p2p', 'chat');
+    Object.assign(session, { larkAppId: 'app_s', ownerOpenId: 'ou_owner', creatorOpenId: 'ou_owner' });
+    sessionStore.updateSession(session);
+    const opening = sessionManager.buildNewTopicCliInput(
+      'hello', session.sessionId, 'codex-app', undefined, undefined, undefined, undefined, undefined, undefined, 'zh', undefined,
+      { larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'none' },
+    );
+    const followUp = sessionManager.buildFollowUpCliInput('继续', session.sessionId, {
+      cliId: 'codex-app', larkAppId: 'app_s', chatId: 'oc_owner_dm', promptInjection: 'none',
+    });
+    for (const built of [opening, followUp]) {
+      expect(built.content).toContain('<botmux_steward chat_id="oc_owner_dm">');
+      expect(built.codexAppInput?.text).not.toContain('<botmux_steward');
+      expect(built.codexAppInput?.additionalContext?.botmux_role.value).toContain('<botmux_steward chat_id="oc_owner_dm">');
+      expect(Object.keys(built.codexAppInput?.additionalContext ?? {})).toEqual(['botmux_role']);
+    }
+    sessionStore.init('test-reset');
+  });
+
   it('prebuilt command first DM (e.g. /status) writes ownerOpenId only and still activates the hint on the next ordinary turn', async () => {
     await loaded([{ larkAppId: 'app_s', steward: { enabled: true, taskBoardCard: true } }]);
     vi.stubEnv('SESSION_DATA_DIR', join(dir, 'sessions-precreate'));

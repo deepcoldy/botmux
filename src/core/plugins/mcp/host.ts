@@ -10,6 +10,7 @@ import type {
   GatewayTrustedTurnIdentityProvider,
   GatewayTrustedTurnIdentity,
   GatewayReadOnlyPolicy,
+  GatewayOwnerSendSignatureProvider,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
@@ -77,6 +78,7 @@ export async function startSessionMcpGatewayHost(opts: {
   requestProtectedSecretChannel?: (capabilityId: string) => Promise<Duplex>;
   protectedMcpPolicy?: ProtectedMcpWorkerPolicy;
   protectedEgressSocketPath?: string;
+  ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   readOnly?: GatewayReadOnlyPolicy;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
@@ -128,6 +130,7 @@ export async function startSessionMcpGatewayHost(opts: {
         requestProtectedSecretChannel: opts.requestProtectedSecretChannel,
         protectedMcpPolicy: opts.protectedMcpPolicy,
         protectedEgressSocketPath: opts.protectedEgressSocketPath,
+        ownerSendSignature: opts.ownerSendSignature,
         readOnly: opts.readOnly,
       });
       let gatewayClose: Promise<void> | undefined;

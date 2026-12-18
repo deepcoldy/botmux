@@ -2502,6 +2502,9 @@ function inGroupMode(turn: ActiveTurn): boolean {
  * root additionally requires its own matching steer to have been accepted.
  */
 function canSteerInputToNativeTurn(head: QueuedInput, nativeTurnId: string | undefined, privateTurn = false): boolean {
+  // A signed card click starts its own task. It can receive follow-ups once
+  // active, but must never be folded into an earlier task.
+  if (head.replyTurnId?.startsWith('cct_')) return false;
   // Autonomous Goal turns have no private owner. A merged turn shares one answer.
   return !compactUncertain && !compactBlocksNativeTurn() && isDutyTurn(head.replyTurnId) === privateTurn
     && head.codexAppSteerable === true

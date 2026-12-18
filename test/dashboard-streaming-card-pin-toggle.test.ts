@@ -336,7 +336,7 @@ describe('group manage streaming-card pin rows', () => {
       if (url === '/api/groups') {
         return initialResponse.promise;
       }
-      if (url === '/api/role-profiles') {
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) {
         return Promise.resolve(jsonResponse({ profiles: [] }));
       }
       if (url === '/api/groups/oc_group/pin-streaming-card/cli_a' && method === 'PUT') {
@@ -479,7 +479,7 @@ describe('group manage streaming-card pin rows', () => {
     let reloadCount = 0;
     installFetch(vi.fn((input: string, init?: RequestInit) => {
       const url = String(input);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === '/api/groups/oc_group/pin-streaming-card/cli_a' && init?.method === 'PUT') {
         return saveResponse.promise;
       }
@@ -562,7 +562,7 @@ describe('group manage streaming-card pin rows', () => {
     };
     installFetch(vi.fn((input: string, init?: RequestInit) => {
       const url = String(input);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === '/api/feed-groups') {
         return Promise.resolve(jsonResponse({ ok: true, groups: [], larkAppId: 'cli_a' }));
       }
@@ -675,7 +675,7 @@ describe('group manage streaming-card pin rows', () => {
     };
     installFetch(vi.fn((input: string, init?: RequestInit) => {
       const url = String(input);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === '/api/feed-groups') {
         return Promise.resolve(jsonResponse({ ok: true, groups: [], larkAppId: 'cli_a' }));
       }
@@ -762,7 +762,7 @@ describe('group manage streaming-card pin rows', () => {
     primeGroupsSnapshotCache({ chats: [initialChat], bots: [] });
     installFetch(vi.fn((input: string, init?: RequestInit) => {
       const url = String(input);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === '/api/groups?refresh=1') {
         refreshCount += 1;
         if (refreshCount === 1) return olderResponse.promise;
@@ -827,7 +827,7 @@ describe('group manage streaming-card pin rows', () => {
         if (refreshCount === 1) return pageReloadResponse.promise;
         if (refreshCount === 2) return externalRefreshResponse.promise;
       }
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       throw new Error(`Unexpected request: ${String(init?.method ?? 'GET')} ${url}`);
     }));
 
@@ -1119,7 +1119,7 @@ describe('group manage streaming-card pin rows', () => {
       const url = String(input);
       const method = String(init?.method ?? 'GET');
       requests.push(`${method} ${url}`);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === `/api/groups/oc_group/${action}` && method === 'POST') {
         mutationStarted.resolve();
         return mutationResponse.promise;
@@ -1212,7 +1212,7 @@ describe('group manage streaming-card pin rows', () => {
       const url = String(input);
       const method = String(init?.method ?? 'GET');
       requests.push(`${method} ${url}`);
-      if (url === '/api/role-profiles') return Promise.resolve(jsonResponse({ profiles: [] }));
+      if (url === '/api/role-profiles' || url.startsWith('/api/role-profiles?')) return Promise.resolve(jsonResponse({ profiles: [] }));
       if (url === '/api/groups/oc_group_a/leave' && method === 'POST') return leaveResponse.promise;
       if (url === '/api/groups?refresh=1') return Promise.resolve(jsonResponse({ chats: [chatA, chatB], bots: [] }));
       throw new Error(`Unexpected request: ${method} ${url}`);

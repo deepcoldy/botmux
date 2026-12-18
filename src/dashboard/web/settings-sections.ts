@@ -30,7 +30,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     section: 'settings.sectionExperimental',
     fields: [
       'settings.chatBotDiscovery',
-      'settings.herdrTraexPlugin',
       'settings.codexRpcInput',
       'settings.autoUpgradeCodexSessions',
       'settings.terminalEffortWriteback',
@@ -71,6 +70,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     'executionConcurrency.enabled', 'executionConcurrency.defaultPerInitiator', 'executionConcurrency.totalPerBot',
     'executionConcurrency.perInitiator', 'executionConcurrency.maxQueuedSessions', 'executionConcurrency.maxWaitMs',
     'executionConcurrency.maxInputsPerSession', 'executionConcurrency.maxInputBytes', 'executionConcurrency.exemptScheduledPerCreator',
+    'executionConcurrency.queueStrategy', 'executionConcurrency.warmContinuationWindowMs',
+    'executionConcurrency.releaseOnDeliveredFinal', 'executionConcurrency.staleExecutionRelease',
+    'executionConcurrency.maxColdStartsPerDrain', 'executionConcurrency.coldStartSpacingMs',
+    'executionConcurrency.postTerminalIdleGraceMs', 'executionConcurrency.postTerminalStaleMs',
+    'executionConcurrency.idleUnsettledStaleMs', 'executionConcurrency.reservedStaleMs',
+    'executionConcurrency.usageLimitReleaseMs', 'executionConcurrency.reconciliationStaleMs', 'executionConcurrency.executionStaleMs',
   ] },
   { id: 'settings-compiled-wiki', module: 'settings.moduleGeneral', section: 'settings.sectionCompiledWiki', fields: [
     'settings.compiledWikiRoot', 'settings.compiledWikiMaxLines', 'settings.compiledWikiMaxBytes',
