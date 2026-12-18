@@ -1,6 +1,6 @@
-import { CodexBridgeQueue, codexBridgeEventRolloutOffset } from './codex-bridge-queue.js';
+import { CodexBridgeQueue, codexBridgeEventRolloutOffset, type CodexPendingTurn } from './codex-bridge-queue.js';
 import { splitCodexEventsByCutoff, type CodexBridgeEvent } from './codex-transcript.js';
-import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal, type BridgeTurnJournalEntry } from './bridge-turn-journal.js';
+import { clearBridgeTurnJournal, readBridgeTurnJournal, selectRestorableBridgeTurns, writeBridgeTurnJournal, type BridgeTurnJournalEntry, type DoubaoExportJournalState } from './bridge-turn-journal.js';
 
 /** Persist attribution only. Recovery never re-submits input to the CLI.
  * Durable deliveries have a separate recovery owner and are excluded. */
@@ -11,6 +11,7 @@ export function checkpointCodexAdoptTurns(
   offsetAtMark: number = 0,
   persistNativeUserProof = false,
   antigravityCursor?: BridgeTurnJournalEntry['antigravityCursor'],
+  doubaoExportForTurn?: (turn: CodexPendingTurn) => DoubaoExportJournalState | undefined,
 ): void {
   const previous = readBridgeTurnJournal(path);
   const safeOffsetAtMark = Number.isSafeInteger(offsetAtMark) && offsetAtMark >= 0
@@ -58,6 +59,9 @@ export function checkpointCodexAdoptTurns(
       ? turn.finalText !== undefined ? prior?.nativeUserProof
         : { ...turn.nativeUserProof, trajectoryOffset: safeOffsetAtMark }
       : undefined;
+    const doubaoExport = nativeUserProof
+      ? turn.finalText !== undefined ? prior?.doubaoExport : doubaoExportForTurn?.(turn)
+      : undefined;
     const originalOffset = prior?.offsetAtMark ?? capturedOffset;
     let offsetAtMark = turn.passedBySuccessor
       ? safeOffsetAtMark
@@ -90,6 +94,7 @@ export function checkpointCodexAdoptTurns(
     return [{ turnId: turn.turnId, markTimeMs: turn.markTimeMs,
       ...(cursor ? { antigravityCursor: { ...cursor } } : {}),
       ...(nativeUserProof ? { nativeUserProof } : {}),
+      ...(doubaoExport ? { doubaoExport } : {}),
       fingerprint: turn.contentFingerprint, jsonlPath: rolloutPath,
       ...(turn.inputTextHash ? { inputTextHash: turn.inputTextHash } : {}),
       ...(turn.wholeInputHash ? { wholeInputHash: turn.wholeInputHash } : {}),
