@@ -242,6 +242,13 @@ export class HostTerminalView {
   private touchY: number | null = null;
   private touchX = 0;
   private touchCarry = 0;
+  /**
+   * 下一段 xterm 合成输入来自手势（边界交还的 wheel / touchScroll），而非真实键盘。
+   * 这类导航字节（鼠标上报或合成方向键）不得触发 fixedGridFollow 回底。在事件任务内
+   * 置位、任务结束后用 macrotask 复位，覆盖 xterm 同步产出的 onData。
+   */
+  private gestureNavigation = false;
+  private gestureNavReset: number | null = null;
   private resizeObserver: ResizeObserver;
   private clipboardRequest = 0;
   /** 最新一次有效 OSC / 显式按钮点击希望留在系统剪贴板里的文本。 */
@@ -374,7 +381,12 @@ export class HostTerminalView {
       const nextLeft = Math.min(maxLeft, Math.max(0, el.scrollLeft + dx));
       const movedY = nextTop !== el.scrollTop;
       const movedX = nextLeft !== el.scrollLeft;
-      if (!movedY && !movedX) return;
+      if (!movedY && !movedX) {
+        // 两轴都到边界 / 无溢出：交还 xterm。它可能合成鼠标上报或 ESC[A/B 方向键，
+        // 这些都是手势导航，标记来源以免 sendInput 把外层拉回底部。
+        this.markGestureNavigation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       if (movedY) el.scrollTop = nextTop;
@@ -391,18 +403,23 @@ export class HostTerminalView {
   }
 
   /**
-   * 鼠标上报序列：X10/常规跟踪为 ESC[M + 3 字节，SGR/URXVT 为 ESC[< … M/m。
-   * 键盘（含方向键）不会以这两个前缀开头。用于区分滚轮/点击手势与真正的键盘输入。
+   * 标记当前事件任务内 xterm 合成的输入来自手势导航（边界交还的 wheel / touchScroll）。
+   * xterm 在同一事件派发内同步产出 onData，故用 macrotask 在任务结束后复位即可。
    */
-  private static isMouseReport(data: string): boolean {
-    return data.startsWith('\x1b[M') || data.startsWith('\x1b[<');
+  private markGestureNavigation(): void {
+    this.gestureNavigation = true;
+    if (this.gestureNavReset !== null) clearTimeout(this.gestureNavReset);
+    this.gestureNavReset = window.setTimeout(() => {
+      this.gestureNavigation = false;
+      this.gestureNavReset = null;
+    }, 0);
   }
 
   /** 用户输入：先接管尺寸再发字节（同一条 WS 上保序，PTY 先变尺寸再收到按键）。 */
   private sendInput(data: string): void {
-    // 键盘输入表示要回到实时底部；滚轮/点击产生的鼠标上报是手势的延续（尤其边界交还
-    // 给 TUI 后 xterm 编码出的滚轮字节），不能把用户正在回看的外层网格强行拉回底部。
-    if (!HostTerminalView.isMouseReport(data)) {
+    // 真实键盘输入要回到实时底部；手势在边界交还后由 xterm 合成的鼠标 / 方向键字节
+    // 属于手势延续，不能把用户正在回看的外层网格强行拉回底部。
+    if (!this.gestureNavigation) {
       this.fixedGridFollow = true;
       this.followFixedGridBottom();
     }
@@ -565,14 +582,16 @@ export class HostTerminalView {
           return;
         }
       }
-      if (Math.abs(dy) < 1) return;
+      if (Math.abs(dy) < 0.01) return;
       e.preventDefault();
-      // 按行累积：一次滑动换算成整行滚轮，避免亚像素抖动刷屏。
+      // 按行累积：小数位移也计入 touchCarry（不能在 1px 阈值处丢弃并推进基准），
+      // 凑够一行再换算成滚轮，避免慢速亚像素滑动完全无响应。
       const cell = Math.max(8, this.element.clientHeight / Math.max(1, this.term.rows));
       this.touchCarry += dy;
       const lines = Math.trunc(this.touchCarry / cell);
       if (!lines) return;
       this.touchCarry -= lines * cell;
+      this.markGestureNavigation();
       this.touchScroll(lines, this.touchX, t.clientY);
     }, { passive: false });
     el.addEventListener('touchend', () => { this.touchY = null; }, { passive: true });
@@ -743,6 +762,7 @@ export class HostTerminalView {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
     if (this.ackTimer !== null) clearTimeout(this.ackTimer);
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer);
+    if (this.gestureNavReset !== null) clearTimeout(this.gestureNavReset);
     if (this.fitFrame !== null) cancelAnimationFrame(this.fitFrame);
     this.resizeObserver.disconnect();
     const ws = this.ws;

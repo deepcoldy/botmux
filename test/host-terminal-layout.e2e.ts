@@ -229,6 +229,36 @@ describe('management terminal layout', () => {
     expect(binaryAfter).toBeGreaterThan(binaryBefore);
   });
 
+  it('does not snap back when a top wheel is synthesized to arrow keys in alternate buffer', async () => {
+    await page.setViewportSize({ width: 1200, height: 420 });
+    await page.evaluate(() => (window as any).createFixedView('dom'));
+    // 进入备用屏但不开鼠标上报：xterm 会把边界 wheel 合成为 ESC[A。
+    const output = '\x1b[?1049h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(49) + 'LAST';
+    await page.evaluate(async data => {
+      (window as any).socket.output(data);
+      await (window as any).flush();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, output);
+    await page.evaluate(() => {
+      const el = (window as any).view.element;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).view.element.scrollTop)).toBe(0);
+    const binaryBefore = await page.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+    const box = await page.evaluate(() => { const r = (window as any).view.element.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await page.mouse.move(box.x, box.y);
+    await page.mouse.wheel(0, -300);
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      top: (window as any).view.element.scrollTop,
+      binary: (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length,
+    }));
+    // 手势合成的方向键不得触发回底；但事件确实交还给了 TUI（有字节）。
+    expect(state.binary).toBeGreaterThan(binaryBefore);
+    expect(state.top).toBeLessThan(5);
+  });
+
   it('does not swallow Ctrl+wheel (browser zoom / trackpad pinch)', async () => {
     await page.setViewportSize({ width: 1200, height: 420 });
     await page.evaluate(() => (window as any).createFixedView('dom'));
@@ -389,6 +419,49 @@ describe('management terminal layout', () => {
       await tpage.waitForTimeout(200);
       const left = await tpage.evaluate(() => (window as any).view.element.scrollLeft);
       expect(left).toBeGreaterThan(50);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('accumulates sub-pixel vertical touch moves into TUI scroll', async () => {
+    const context = await browser.newContext({ hasTouch: true, viewport: { width: 1200, height: 1600 } });
+    const tpage = await context.newPage();
+    try {
+      await tpage.route('http://localhost/**', route => route.fulfill({
+        contentType: 'text/html',
+        body: '<div class="app-shell"><header class="topbar">Botmux Dashboard</header>'
+          + '<div class="chrome-body"><aside class="sidebar">Terminal</aside>'
+          + '<div class="workspace"><main id="root"></main></div></div></div>',
+      }));
+      await tpage.goto('http://localhost/');
+      await tpage.addStyleTag({ content: readFileSync('src/dashboard/web/style.css', 'utf8') });
+      await tpage.addStyleTag({ content: readFileSync('node_modules/@xterm/xterm/css/xterm.css', 'utf8') });
+      await tpage.addScriptTag({ content: script });
+      await tpage.waitForFunction(() => (window as any).workspace.inventoryState === 'ready');
+      await tpage.evaluate(() => (window as any).createFixedView('dom'));
+      await tpage.evaluate(async () => {
+        // 无鼠标上报的备用屏：回退路径会用方向键；关键是小数位移要能累计成一次滚动。
+        (window as any).socket.output('\x1b[?1049h\x1b[2J\x1b[H' + 'LINE\r\n'.repeat(40));
+        await (window as any).flush();
+      });
+      const binaryBefore = await tpage.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+      await tpage.evaluate(() => {
+        const el = (window as any).view.element as HTMLElement;
+        const touch = (y: number) => new Touch({ identifier: 1, target: el, clientX: 600, clientY: y });
+        const ev = (type: string, y: number) => new TouchEvent(type, {
+          touches: type === 'touchend' ? [] : [touch(y)],
+          targetTouches: type === 'touchend' ? [] : [touch(y)],
+          changedTouches: [touch(y)], bubbles: true, cancelable: true,
+        });
+        el.dispatchEvent(ev('touchstart', 900));
+        // 200 次、每次 0.5px：合计 100px，旧实现因阈值前推进基准而全部丢弃。
+        for (let i = 1; i <= 200; i++) el.dispatchEvent(ev('touchmove', 900 - i * 0.5));
+        el.dispatchEvent(ev('touchend', 800));
+      });
+      await tpage.waitForTimeout(250);
+      const binaryAfter = await tpage.evaluate(() => (window as any).socket.sent.filter((d: unknown) => typeof d !== 'string').length);
+      expect(binaryAfter).toBeGreaterThan(binaryBefore);
     } finally {
       await context.close();
     }
