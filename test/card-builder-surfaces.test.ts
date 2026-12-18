@@ -287,6 +287,21 @@ describe('streaming execution activity', () => {
       .toEqual({ activity: 'working', elapsedSeconds: 4 });
   });
 
+  it('keeps the Codex App quiet screen neutral until a fault is confirmed', () => {
+    const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'stalled', 'codex-app'));
+    expect(card.header.template).toBe('blue');
+  });
+
+  it.each(['codex-app', 'codex'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
+    const render = (age: number) => buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+      undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
+      { activity: 'tool', elapsedSeconds: 180, progressAgeSeconds: age });
+    const hint = t('worker.codex_app.stage_tool_hint', undefined, 'zh');
+    expect(render(89)).not.toContain(hint);
+    expect(render(90)).toContain(hint);
+    expect(render(0)).not.toContain(hint);
+  });
+
   it.each(['zh', 'en'] as const)('renders phase and running time with output collapsed (%s)', locale => {
     function card(activity: ActivityCardLabel, status: 'working' | 'idle' = 'working') {
       return JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', status, 'traex', 'hidden',
@@ -299,6 +314,11 @@ describe('streaming execution activity', () => {
     const line = running.elements.find((element: any) => element.element_id === 'botmux_stream_activity');
     expect(line.content).toContain(t('card.status.activity_elapsed', { seconds: 64 }, locale));
     expect(line.content).toContain(t('card.status.activity_progress_age', { seconds: 12 }, locale));
+    const drained = card({ ...activity, queuedMessages: 0 });
+    expect(drained.elements.find((e: any) => e.element_id === 'botmux_stream_activity').content).toBe(line.content);
+    const withQueue = card({ ...activity, queuedMessages: 2 });
+    expect(withQueue.elements.find((e: any) => e.element_id === 'botmux_stream_activity').content)
+      .toContain(locale === 'zh' ? '排队 2 条' : '2 queued');
     const waiting = card({ ...activity, activity: 'model_queue' });
     expect(waiting.header.title.content).toContain(t('card.status.model_queue', undefined, locale));
     expect(card({ ...activity, activity: 'working' }).header.title.content).toContain(t('card.status.working', undefined, locale));

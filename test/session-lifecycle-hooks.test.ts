@@ -312,7 +312,7 @@ describe('worker-pool lifecycle hook integration', () => {
     }));
   });
 
-  it('mutes only the Lark push for codex_app_no_progress when the live bot opts out', async () => {
+  it('preserves the attention hook without reposting even an unmuted legacy App nudge', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
       sessionReply,
@@ -342,17 +342,17 @@ describe('worker-pool lifecycle hook integration', () => {
     }));
     expect(sessionReply).not.toHaveBeenCalled();
 
-    // Unmuted (config read is live): the same nudge goes through.
+    // A surviving older worker still sends the legacy event. Only the daemon timer may post.
     vi.mocked(getBot).mockImplementation(() => botWith({ enabled: true }) as never);
     worker.emit('message', { type: 'user_notify', kind: 'codex_app_no_progress', message: 'nudge delivered' });
     await flush();
-    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
 
     // Plain user_notify without the kind is never affected by the opt-out.
     vi.mocked(getBot).mockImplementation(() => botWith({ enabled: false }) as never);
     worker.emit('message', { type: 'user_notify', message: 'unrelated warning' });
     await flush();
-    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
 
     vi.mocked(getBot).mockImplementation(() => defaultGetBot() as never);
   });

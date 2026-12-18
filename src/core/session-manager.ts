@@ -41,6 +41,7 @@ import {
   getRuntimeTask,
   getScheduleAuthorityRecord,
   getRuntimeTaskRootAwaitingSession,
+  releaseUnsentDeferredTarget,
   scheduledWorkingDirSwapReason,
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
@@ -156,6 +157,7 @@ import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../se
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
+import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
 import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
@@ -1719,8 +1721,10 @@ function replyDeliveryFor(
   promptInjection?: PromptInjection,
   sessionSandbox?: Session['sandbox'],
   sessionEnv?: { env?: Record<string, string>; envUnset?: readonly string[] },
+  forceTranscript = false,
 ): ReplyDelivery {
   if (!larkAppId || !cliId) return 'send';
+  if (forceTranscript) return 'transcript';
   try {
     return effectiveReplyDelivery(larkAppId, cliId, promptInjection, { sessionSandbox, sessionEnv });
   } catch { return 'send'; }
@@ -1770,6 +1774,10 @@ function frozenSessionEnv(sessionId: string): { env?: Record<string, string>; en
     const ds = registry ? [...registry.values()].find(candidate => candidate.session.sessionId === sessionId) : undefined;
     return ds?.initConfig ? { env: ds.initConfig.env, envUnset: ds.initConfig.envUnset } : undefined;
   } catch { return undefined; }
+}
+
+function frozenSessionSubstituteTranscriptDelivery(sessionId: string): boolean {
+  try { return sessionStore.getSession(sessionId)?.substituteTranscriptDelivery === true; } catch { return false; }
 }
 
 /** All public builders share the durable session policy, including callers
@@ -2050,7 +2058,7 @@ function buildNewTopicBlocks(
   const noTransport = noTransportOpening;
   const session = sessionStore.getSession(sessionId);
   const tmates = isTMatesPrompt(session, cliId, opts?.larkAppId);
-  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection);
+  const replyDelivery: ReplyDelivery = tmates ? 'transcript' : noTransport ? 'send' : replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || session?.substituteTranscriptDelivery === true);
   const attentionSupported = attentionSendSupported({
     noTransport,
     coordinationMode: process.env.BOTMUX_COORDINATION_MODE,
@@ -2492,7 +2500,7 @@ export function buildNewTopicCliInput(
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
-    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection),
+    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
     locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
@@ -2729,7 +2737,7 @@ function buildFollowUpBlocks(
   const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const tmates = isTMatesPrompt(session, opts?.cliId, opts?.larkAppId);
   const transcript = tmates
-    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)) === 'transcript');
+    || (!noTransport && replyDeliveryFor(opts?.larkAppId, opts?.cliId, opts?.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), session?.substituteTranscriptDelivery === true || opts?.substituteTrigger?.replyAsOwner === true) === 'transcript');
   const roleCliId = session?.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? session?.cliId;
   const traexRpcContext = opts?.traexRpcContext ?? (roleCliId === 'traex' && !opts?.isAdoptMode
     ? traexRpcContextForInput(sessionId, session) : undefined);
@@ -3588,7 +3596,7 @@ function buildFollowUpCliInputUnmarked(
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
-    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId)),
+    replyDelivery: replyDeliveryFor(opts.larkAppId, opts.cliId, opts.promptInjection, frozenSessionSandbox(sessionId), frozenSessionEnv(sessionId), opts.substituteTrigger?.replyAsOwner === true || opts.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
     locale: opts.locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts.larkAppId, opts.locale);
@@ -6394,6 +6402,26 @@ function disarmRefusedSilentScheduledTurn(ds: DaemonSession, turnId: string): vo
   sessionStore.updateSession(ds.session);
 }
 
+// beginReplyTargetTurn and rememberLastCliInput replace these fields before
+// persisting. A failed write must also unwind the live worker's replay cursor.
+function snapshotScheduledInput(ds: DaemonSession): () => void {
+  const shared = ['lastUserPrompt', 'lastCliInput', 'lastCliInputIsFollowUp', 'lastHookEnvelope',
+    'lastCliInputTurnId', 'lastCodexAppInput', 'replyThreadAliases', 'currentReplyTarget'] as const;
+  function capture<T extends object>(target: T, keys: (keyof T)[]) {
+    const prior = keys.map(key => [key, target[key]] as const);
+    return () => {
+      for (const [key, value] of prior) {
+        if (value === undefined) delete target[key];
+        else target[key] = value;
+      }
+    };
+  }
+  const restoreLive = capture(ds, [...shared, 'suppressRecoveryCard']);
+  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough',
+    'lastMessageAt', 'silentScheduleNextStep', 'lastAttachments', 'lastLocalImages']);
+  return () => { restoreLive(); restoreRow(); };
+}
+
 async function releaseStartRefusedForMissingDir(ds: DaemonSession, err: unknown): Promise<void> {
   const { MissingWorkingDirError } = await import('./working-dir-recovery.js');
   if (!(err instanceof MissingWorkingDirError)) return;
@@ -6994,7 +7022,6 @@ export async function executeScheduledTask(
     // the exact scheduledTurnCallers/managed-origin lifetime, not a durable
     // reply-target fallback after that schedule authority has been retired.
     beginReplyTargetTurn(selected, sharedTopicRootId, scheduledTurnId);
-    sessionStore.updateSession(selected.session);
   };
   const settleFollowActiveSession = (): void => {
     if (!followActiveSessionPending) return;
@@ -7102,7 +7129,6 @@ export async function executeScheduledTask(
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
-        markSessionActivity(existing);
         if (runtime?.runId) {
           const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
@@ -7122,7 +7148,6 @@ export async function executeScheduledTask(
           else delete existing.session.deferredScheduleRun.runId;
           sessionStore.updateSession(existing.session);
         }
-        freezeScheduledReplyTarget(existing);
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
@@ -7136,7 +7161,40 @@ export async function executeScheduledTask(
           turnId: scheduledTurnId,
           trustedCaller: scheduledTrustedCaller,
         });
-        rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        // A refused fire must not displace the previous input or the button
+        // it owns. Live dispatch and its cold fallback share this admission.
+        if (!(await persistDispatch(existing))) {
+          if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+          return 'deferred';
+        }
+        if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
+          throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
+        }
+        // Check before replacing activity, route and replay input. Carry only a
+        // still-current reply across consecutive silent fires, never a stale one.
+        const replyTurnId = silent ? currentNextStepTurnId(existing) : undefined;
+        const activityAt = Date.now();
+        const restoreInput = snapshotScheduledInput(existing);
+        try {
+          if (replyTurnId) {
+            // A missed final receipt can leave a marker between two quiet fires.
+            const prior = existing.session.silentScheduleNextStep;
+            const since = prior?.replyTurnId === replyTurnId ? prior.since : activityAt;
+            const replyStartedAt = nextStepReplyStartedAt(existing, replyTurnId);
+            existing.session.silentScheduleNextStep = { replyTurnId, replyStartedAt, scheduledTurnId, at: activityAt, since };
+          } else delete existing.session.silentScheduleNextStep;
+          existing.session.lastMessageAt = new Date(activityAt).toISOString();
+          freezeScheduledReplyTarget(existing);
+          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+        } catch (error) {
+          restoreInput();
+          // Never extend this catch across send/fork: a worker may then own the input.
+          if (!runtime?.runId || !runtime.onBeforeDispatch
+            || !releaseUnsentDeferredTarget(task.id, runtime.runId, task.chatId, scheduledTurnId, larkAppId)) throw error;
+          logger.warn(`[scheduler] Deferred unsent continuation ${task.id} after replay write failed: ${error}`);
+          return 'deferred';
+        }
+        markSessionActivity(existing, activityAt);
         if (silent) armSilentScheduledTurn(existing, scheduledTurnId);
         if (existing.worker && !existing.worker.killed) {
           try {
@@ -7146,11 +7204,6 @@ export async function executeScheduledTask(
             // this is the steady-state path for a recurring task (first fire
             // creates the session, every later fire injects into it), so the
             // failure shape would be "worked once, silently identity-less after".
-            // A refused durable admission must stop before the IPC send.
-            if (!(await persistDispatch(existing))) {
-              if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
-              return 'deferred';
-            }
             if (sendWorkerInput(
               existing,
               input,
@@ -7171,10 +7224,6 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
-          if (!(await persistDispatch(existing))) {
-            if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
-            return 'deferred';
-          }
           if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
             noteTurnDispatched(existing, scheduledTurnId);
           }
@@ -7279,6 +7328,7 @@ export async function executeScheduledTask(
     };
     noteTurnStarted(ds, scheduledTurnId);
     freezeScheduledReplyTarget(ds);
+    sessionStore.updateSession(ds.session);
     ensureSessionWhiteboard(ds);
     // Keep the candidate out of the live registry until authorization succeeds.
     // On rejection there is no worker or activation journal to recover: close

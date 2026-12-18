@@ -14,6 +14,7 @@ const deleteAuxiliaryCapability = process.argv.includes('--delete-auxiliary-capa
 const readInboxStatusCapability = process.argv.includes('--read-inbox-status-capability');
 const readQueueStatsCapability = process.argv.includes('--read-queue-stats-capability');
 const readQueueStatsOldShape = process.argv.includes('--read-queue-stats-old-shape');
+const pruneQueuesCapability = process.argv.includes('--prune-queues-capability');
 const storeTimeCapability = process.argv.includes('--store-time-capability');
 const atomicControlCapability = process.argv.includes('--atomic-control-capability');
 const emitStderr = process.argv.includes('--emit-stderr');
@@ -76,6 +77,7 @@ lines.on('line', line => {
       ...(deleteAuxiliaryCapability ? ['deleteAuxiliaryState'] : []),
       ...(readInboxStatusCapability ? ['readInboxStatus'] : []),
       ...(readQueueStatsCapability ? ['readCoordinationQueueStats'] : []),
+      ...(pruneQueuesCapability ? ['pruneTerminalCoordinationRecords'] : []),
       ...(storeTimeCapability ? ['readStoreTime'] : []),
       ...(atomicControlCapability ? ['commitControlOperationCanonical'] : []),
     ];
@@ -167,6 +169,21 @@ lines.on('line', line => {
         outbox,
         controlOperations: { pending: 0, attempting: 0, ambiguous: 0, completed: 5 },
       },
+    });
+    return;
+  }
+  if (request.method === 'pruneTerminalCoordinationRecords') {
+    const limit = request.input?.limitPerTable;
+    send({
+      ...base,
+      type: 'result',
+      result: limit === 1
+        ? { kind: 'stale_lease' }
+        : {
+            kind: 'pruned',
+            inboxDeleted: 3,
+            hasMore: limit === 2,
+          },
     });
     return;
   }

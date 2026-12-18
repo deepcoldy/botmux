@@ -46,7 +46,7 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -1131,6 +1131,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  queuedMessages?: number;
   workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
@@ -1383,14 +1384,16 @@ function pushStreamBody(
   if (hasActivity) {
     const elapsed = t('card.status.activity_elapsed', { seconds: activity.elapsedSeconds }, locale);
     const worker = activity.workerAlive ? ` · ${t('card.status.worker_alive', undefined, locale)}` : '';
-    const hint = (cliId === 'codex-app' || cliId === 'antigravity')
+    const hint = (cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity')
       && (activity.progressAgeSeconds ?? activity.elapsedSeconds) >= 90
       ? ' · ' + t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale)
       : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
+    const queue = activity.queuedMessages === undefined || activity.queuedMessages <= 0 ? ''
+      : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}${hint}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
@@ -1431,16 +1434,21 @@ function pushStreamBody(
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const summary = (cliId === 'codex' || cliId === 'codex-app') && !usage?.taskProgress?.todos && notes.length > 1
+      ? codexProgressSummary(null, notes, locale === 'en') : undefined;
+    const showSummary = summary && summary.split('\n').length > 2;
+    if (showSummary) elements.push({ ...note(summary), element_id: `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary` });
+    else elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
     if (notes.length > 1) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        title: { tag: 'plain_text', content: showSummary ? (locale === 'en' ? 'All updates' : '完整进展')
+          : locale === 'en' ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: notes.slice(0, -1).reverse().map(note),
+      elements: (showSummary ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
     });
   }
   if (usage?.taskProgress) {
@@ -1448,6 +1456,7 @@ function pushStreamBody(
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
+      codexSummary: (cliId === 'codex' || cliId === 'codex-app') && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });
@@ -1560,6 +1569,7 @@ export function buildStreamingCard(
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
+  const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
 
@@ -2033,10 +2043,10 @@ export function buildStreamingCard(
     // are group-visible mutable UI, so this is part of their wire contract.
     extraConfig: { update_multi: true },
     header: cardHeader(
-      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
+      `🖥️ ${cliName}${serviceTierBadge ? ` ${serviceTierBadge}` : ''} · ${plainTitle(title)} — ${quietApp ? t('card.status.waiting_progress', undefined, locale) : streamStatusLabel(status, usageLimit, locale, silentIdle)}`,
       backgroundWait ? BACKGROUND_WAIT_TEMPLATE
         : recoveryWait ? RECOVERY_WAIT_TEMPLATE
-          : STREAM_STATUS_TEMPLATE_MAP[displayStatus],
+          : STREAM_STATUS_TEMPLATE_MAP[quietApp ? 'working' : displayStatus],
     ),
     elements,
   });

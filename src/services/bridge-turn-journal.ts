@@ -37,6 +37,19 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
 
+export interface DoubaoExportJournalCall {
+  id: string;
+  description?: string;
+}
+
+/** Whole-turn Doubao export metadata captured at the same native frontier as
+ *  nativeUserProof. Call ids make post-restore drain observation idempotent;
+ *  ordered descriptions preserve duplicate text from distinct calls. */
+export interface DoubaoExportJournalState {
+  trajectoryOffset: number;
+  calls: DoubaoExportJournalCall[];
+}
+
 export interface BridgeTurnJournalEntry {
   turnId: string;
   /** Optional Antigravity file-generation cursor captured with the pending
@@ -69,6 +82,9 @@ export interface BridgeTurnJournalEntry {
   };
   /** Exact native user record already attributed before a persistent reattach. */
   nativeUserProof?: { uuid: string; hash: string; timestampMs: number; trajectoryOffset: number };
+  /** Full ordered export calls observed through nativeUserProof's frontier.
+   *  Older journals omit this and retain the bounded trajectory rescan fallback. */
+  doubaoExport?: DoubaoExportJournalState;
   /** Only newly admitted turns under the negotiated protocol opt in. */
   handoffVersion?: 1;
   pendingFinal?: FinalOutputSnapshot;
@@ -260,7 +276,7 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         || !Number.isFinite(entry.pendingNotice.createdAtMs))) {
         throw new Error('Invalid pending bridge notice journal');
       }
-      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, ...rest } = entry;
+      const { mergedExecution, claimedAtMs, inputTextHash, wholeInputHash, antigravityCursor, scheduledFire, scheduledFrontier, doubaoExport, ...rest } = entry;
       const cursorStepsValid = antigravityCursor?.transcriptConsumedSteps === undefined
         || (Array.isArray(antigravityCursor.transcriptConsumedSteps)
           && antigravityCursor.transcriptConsumedSteps.every((item: any) => typeof item?.type === 'string'
@@ -341,9 +357,25 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
           ...(Array.isArray(scheduledFrontier.ignoredDaemonTaskIds) ? { ignoredDaemonTaskIds: [...new Set(scheduledFrontier.ignoredDaemonTaskIds as string[])] } : {}),
         } } : {}),
       };
+      // Optional export metadata is sanitized independently: a bad field falls
+      // back to the legacy bounded rescan and must not discard the pending turn.
+      const validDoubaoExport = isJsonObject(doubaoExport)
+        && Number.isSafeInteger(doubaoExport.trajectoryOffset) && doubaoExport.trajectoryOffset >= 0
+        && Array.isArray(doubaoExport.calls)
+        && doubaoExport.calls.every((call: any) => isJsonObject(call)
+          && typeof call.id === 'string' && call.id.length > 0
+          && (call.description === undefined || typeof call.description === 'string'));
+      const durableDoubaoExport: DoubaoExportJournalState | undefined = validDoubaoExport ? {
+        trajectoryOffset: doubaoExport.trajectoryOffset as number,
+        calls: (doubaoExport.calls as any[]).map(call => ({
+          id: call.id as string,
+          ...(typeof call.description === 'string' ? { description: call.description as string } : {}),
+        })),
+      } : undefined;
       const plain = {
         ...rest,
         ...scheduled,
+        ...(durableDoubaoExport ? { doubaoExport: durableDoubaoExport } : {}),
         ...(cursor ? { antigravityCursor: cursor } : {}),
         ...(typeof inputTextHash === 'string' && /^[a-f0-9]{64}$/.test(inputTextHash) ? { inputTextHash } : {}),
         ...(typeof wholeInputHash === 'string' && /^[a-f0-9]{64}$/.test(wholeInputHash) ? { wholeInputHash } : {}),

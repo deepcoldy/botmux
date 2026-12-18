@@ -485,6 +485,10 @@ export type CodexCotEntry =
     /** 截断前从原始 arguments / input / action 提取的单行主题（≤1000）；
      *  无可用字段时不带此键。 */
     subject?: string;
+    /** Doubao 2.41.1 起 `--export` 会把每个 tool_call 的 arguments.description
+     *  原样写成回复开头的独立状态段；解析自未截断的原始 arguments（≤2000），
+     *  供导出回收精确剥离。其它 CLI 不带此键。 */
+    toolDescription?: string;
   }
   | { kind: 'tool_result'; id: string; result: string };
 

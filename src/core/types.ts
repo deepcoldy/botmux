@@ -1462,6 +1462,9 @@ export interface DaemonSession {
     usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreateTokens: number };
   }>;
   latestAsyncTriggerId?: string;
+  /** Boot-local proof of the one fresh turn owned by a gateway schedule.
+   * Kept through admission rejection until the disposable session closes. */
+  nativeScheduleRegistration?: { idempotencyKey: string; triggerId: string };
   /** Set on a fresh async virtual turn dispatched under an at-most-once
    *  idempotency lease (options.idempotencyKey). Lets the worker-exit handler
    *  converge an INCOMPLETE idempotent async turn to a durable
