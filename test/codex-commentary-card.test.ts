@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
@@ -22,6 +25,34 @@ function fixture() {
   const add = (text: string) => notePublicCommentary(ds, 'om_turn', 2, text);
   return { ds, config, execution, snapshot, add };
 }
+
+it.each(['codex-app', 'codex'] as const)('never summarizes a %s plan written while this attempt was still queued', cli => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-summary-'));
+  const prior = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  try {
+    const { ds, execution } = fixture();
+    const id = ds.session.cliSessionId = 'test-plan-' + cli;
+    const dir = join(home, 'sessions', '2026', '10', '02');
+    mkdirSync(dir, { recursive: true });
+    const write = (at: number, label: string) => appendFileSync(join(dir, `rollout-2026-10-02T12-00-00-${id}.jsonl`),
+      JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'response_item', payload: {
+        type: 'function_call', name: 'update_plan', arguments: { plan: [1, 2, 3].map(n => ({
+          step: label + n, status: 'pending',
+        })) },
+      } }) + '\n');
+    ds.turnReceivedAtMs = new Map([['om_turn', 1000]]);
+    execution.startedAtMs = 3000;
+    write(2000, 'old');
+    expect(getDaemonStreamingCardUsageSnapshot(ds, cli).taskProgress?.todos).toBeFalsy();
+    write(4000, 'fresh');
+    expect(getDaemonStreamingCardUsageSnapshot(ds, cli).taskProgress?.todos?.items[0].text).toBe('fresh1');
+  } finally {
+    if (prior === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prior;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 it('keeps the latest public note visible and older notes folded on the same live card', () => {
   const { add, snapshot } = fixture();

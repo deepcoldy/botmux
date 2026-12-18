@@ -41,6 +41,20 @@ describe('daemon-owned CLI silence notices', () => {
     expect(quiet.mock.calls.map(call => call[1])).toEqual([true, false]);
   });
 
+  it('drops a summary hidden before transport and retries with only the stage', async () => {
+    const h = harness(); h.begin();
+    let visible = true;
+    h.deps.summary = () => visible ? 'milestone' : undefined;
+    const delivered: (string | undefined)[] = [];
+    h.deps.send = async (_r, _level, guard, summary) => {
+      visible = false; guard(); delivered.push(summary); return 'id';
+    };
+    h.time(300_000); await h.n.poll();
+    expect(delivered).toEqual([]);
+    h.time(315_000); await h.n.poll();
+    expect(delivered).toEqual([undefined]);
+  });
+
   it('keeps reminders active if an in-place card refresh fails', async () => {
     const h = harness(); h.begin();
     h.deps.quiet = () => { throw new Error('card unavailable'); };

@@ -1,4 +1,5 @@
 import type { FrozenSessionReplyTarget } from '../types.js';
+import { TASK_PROGRESS_TURN_ELEMENT_ID } from '../im/lark/task-progress-element-id.js';
 /** Notification-only state machine. No model request, restart or task replay. */
 export type ProgressStage = 'input_started' | 'model_output' | 'tool_started' | 'tool_returned';
 export interface CliProgressNotice {
@@ -35,7 +36,9 @@ export interface CliProgressNoticeDeps {
   waiting: (r: CliProgressNotice) => boolean;
   timeout: () => number;
   quiet?: (r: CliProgressNotice, quiet: boolean) => void;
-  send: (r: CliProgressNotice, level: number, beforeWrite: () => void) => Promise<string>;
+  /** Display-only. Never persist text in the notification receipts. */
+  summary?: (r: CliProgressNotice) => string | undefined;
+  send: (r: CliProgressNotice, level: number, beforeWrite: () => void, summary?: string) => Promise<string>;
   update: (r: CliProgressNotice, messageId: string, beforeWrite: () => void) => Promise<void>;
   error: (error: unknown) => void;
   warn: (message: string) => void;
@@ -207,6 +210,7 @@ export class CliProgressNotifier {
       const fault = r.fault;
       const level = fault ? 3 : idle >= Math.max(900_000, first * 3) ? 2 : idle >= first ? 1 : 0;
       if (!level || r.deliveryPending || (fault ? r.faultMessageId : level <= r.claimed)) continue;
+      const summary = !fault ? this.deps.summary?.(r) : undefined;
       const previousClaim = r.claimed;
       // A confirmed fault has its own receipt. A later quiet window still
       // owns the normal two thresholds after a successful recovery.
@@ -220,14 +224,15 @@ export class CliProgressNotifier {
           try {
             this.guard(r);
             if (this.closing || r.settled || !r.stalled || r.progressAt !== observedAt
-              || r.fault !== fault || (!fault && this.deps.waiting(r))) {
+              || r.fault !== fault || (!fault && this.deps.waiting(r))
+              || (summary && this.deps.summary?.(r) !== summary)) {
               throw new Error('stale progress notification');
             }
           } catch { throw new PreTransportAbortError('CLI progress send cancelled before transport'); }
           // The API gate may retry after an ambiguous network/5xx failure.
           // A later beforeWrite abort cannot prove the earlier attempt unsent.
           enteredTransport = true;
-        });
+        }, summary);
         if (!this.ownsReceipt(r)) return;
         r.messages.push(id); r.deliveryPending = false;
         if (fault) {
@@ -271,8 +276,8 @@ export class CliProgressNotifier {
   }
 }
 
-/** Deliberately no free-form model/tool text. This is observation, not diagnosis. */
-export function cliProgressNoticeCard(r: CliProgressNotice, now: number, level = r.claimed, english = false): string {
+/** Only the daemon's bounded, public summary is rendered, always as literal text. */
+export function cliProgressNoticeCard(r: CliProgressNotice, now: number, level = r.claimed, english = false, summary?: string): string {
   const minutes = Math.max(1, Math.floor((now - r.progressAt) / 60_000));
   const stage = english ? {
     input_started: 'The last signal was the start of input submission.',
@@ -315,5 +320,7 @@ export function cliProgressNoticeCard(r: CliProgressNotice, now: number, level =
   }
   const template = !active ? 'grey' : fault ? 'red' : level === 2 ? 'orange' : 'blue';
   return JSON.stringify({ schema: '2.0', config: { update_multi: true }, header: { title: { tag: 'plain_text', content: title }, template },
-    body: { elements: [{ tag: 'markdown', content: body }] } });
+    body: { elements: [{ tag: 'markdown', content: body },
+      ...(active && !fault && summary ? [{ tag: 'div', element_id: TASK_PROGRESS_TURN_ELEMENT_ID, text: { tag: 'plain_text', content: summary } }] : []),
+    ] } });
 }

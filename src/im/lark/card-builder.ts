@@ -46,7 +46,7 @@ import { claudeAdvisorModelDisplayName } from './streaming-card-buttons.js';
 import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
-import { buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
@@ -1431,16 +1431,21 @@ function pushStreamBody(
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const summary = (cliId === 'codex' || cliId === 'codex-app') && !usage?.taskProgress?.todos && notes.length > 1
+      ? codexProgressSummary(null, notes, locale === 'en') : undefined;
+    const showSummary = summary && summary.split('\n').length > 2;
+    if (showSummary) elements.push({ ...note(summary), element_id: `${TASK_PROGRESS_STREAM_ELEMENT_ID}_summary` });
+    else elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
     if (notes.length > 1) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: locale === 'en' ? 'Earlier progress' : '此前进展' },
+        title: { tag: 'plain_text', content: showSummary ? (locale === 'en' ? 'All updates' : '完整进展')
+          : locale === 'en' ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: notes.slice(0, -1).reverse().map(note),
+      elements: (showSummary ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
     });
   }
   if (usage?.taskProgress) {
@@ -1448,6 +1453,7 @@ function pushStreamBody(
     const planElements = buildTaskProgressElements(usage.taskProgress, {
       elementId: TASK_PROGRESS_STREAM_ELEMENT_ID,
       collapsed: settledIdle,
+      codexSummary: (cliId === 'codex' || cliId === 'codex-app') && status !== 'idle',
       locale: locale === 'en' ? 'en' : 'zh',
       schemaVersion: '1.0',
     });

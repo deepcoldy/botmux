@@ -37,7 +37,7 @@ import { isRemoteBackendSession } from './persistent-backend.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { isSupersededByNewerInputFailure } from '../services/turn-failure-notice.js';
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools, replyCardPresentation } from '../im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
 import {
   normalizeReplyCardMode, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore,
   type TurnReplyCardMode, type TurnReplyCardEvent, type TurnReplyCardKey,
@@ -405,12 +405,15 @@ export async function updateTurnReplyCard(
         cwd: ds.workingDir ?? ds.session.workingDir,
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
+        planSinceMs: codexPlanStart(ds, cli, key),
       });
       const raw = buildTurnReplyCard(record, {
         ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
+        codexSummary: cli === 'codex' && isBotTaskProgressEnabled(ds.larkAppId)
+          && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),
       });
       // A failed final can be published before its ordered terminal has recorded

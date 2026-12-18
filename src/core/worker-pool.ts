@@ -173,7 +173,9 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './task-progress-display.js';
+import { codexPlanStart, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { readSessionOpenTodos } from '../services/todo-state.js';
+import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
 import { updateCardJson } from '../im/lark/client.js';
 import { currentGatewayCallerOpenId } from './gateway-turn-caller.js';
@@ -1343,6 +1345,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     cliSessionId: ds.session.cliSessionId,
     cwd: ds.workingDir ?? ds.session.workingDir,
     fresh: opts?.fresh,
+    planSinceMs: codexPlanStart(ds, resolvedCli),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
   });
   return {
@@ -31442,6 +31445,7 @@ function setupWorkerHandlers(
   }
   const handlerSession = ds.session;
   const handlerAnchor = sessionAnchorId(ds);
+  const handlerChatId = ds.chatId;
   const handlerLarkAppId = ds.larkAppId;
   const ownsWorkerSession = (): boolean =>
     ds.worker === worker
@@ -31864,8 +31868,35 @@ function setupWorkerHandlers(
         async () => { throw new Error('Quiet status cannot create a reply card'); },
         { dispatchAttempt: r.attempt, owns }).catch(error => logger.debug(`[${t}] Quiet status update skipped: ${error.message}`));
     },
-    send: (r, level, beforeWrite) => scopedReply(
-      cliProgressNoticeCard(r, Date.now(), level, localeForBot(ds.larkAppId) === 'en'), 'interactive', r.turnId,
+    summary: r => {
+      if ((noticeCli !== 'codex' && noticeCli !== 'codex-app') || ds.chatId !== handlerChatId
+        || (r.target?.mode === 'plain' && r.target.chatId !== ds.chatId)) return;
+      try {
+        const current = commentaryExecution(ds);
+        if (!current || current.turnId !== r.turnId || current.attempt !== r.attempt) return;
+        const { cliSessionId, sessionId } = ds.session;
+        const todos = cliSessionId ? readSessionOpenTodos({
+          cliId: noticeCli, cliSessionId, sessionId, larkAppId: ds.larkAppId,
+          cwd: ds.workingDir ?? ds.session.workingDir, fresh: true,
+        }, current.execution.startedAtMs) : null;
+        const plan = todos && todos.total >= resolveBotTaskProgressConfig(ds.larkAppId).minSteps ? todos : null;
+        let notes = noticeCli === 'codex-app' || getBot(ds.larkAppId).config.followUpReply
+          ? current.execution.commentary?.notes : undefined;
+        if (!plan && !notes?.length && noticeCli === 'codex' && !replyCardSandboxBlocked(ds)) {
+          const card = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, r.turnId, r.attempt));
+          if (card?.mode === 'unified' && card.messageId && !card.withdrawn && !card.publishPending && !card.pendingPatch && !card.finalCard
+            && (!card.deliveredTarget || (r.target && replyTargetKey(card.deliveredTarget) === replyTargetKey(r.target)))
+            && (card.phase === 'working' || card.phase === 'waiting')
+            && card.chatId === ds.chatId && card.rootId === sessionAnchorId(ds)) notes = card.progress;
+        }
+        return codexProgressSummary(plan, notes ?? [], localeForBot(ds.larkAppId) === 'en');
+      } catch {
+        // Losing a display source cannot prevent an otherwise eligible alert.
+        return;
+      }
+    },
+    send: (r, level, beforeWrite, summary) => scopedReply(
+      cliProgressNoticeCard(r, Date.now(), level, localeForBot(ds.larkAppId) === 'en', summary), 'interactive', r.turnId,
       { replyTarget: r.target, uuid: createHash('sha256').update(`cli-stall:${ds.session.sessionId}:${r.turnId}:${r.attempt ?? ''}:${level}`)
           .digest('hex').slice(0, 40), beforeWrite, suppressHook: true }),
     update: async (r, id, beforeWrite) => {
@@ -37146,6 +37177,7 @@ function setupWorkerHandlers(
             cliSessionId: ds.session.cliSessionId,
             cwd: ds.workingDir ?? ds.session.workingDir,
             fresh: true,
+            planSinceMs: codexPlanStart(ds, effectiveCliId),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
           }) ?? null;
           const digest = taskProgressDigest(nextProg);

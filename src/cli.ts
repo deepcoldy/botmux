@@ -303,7 +303,7 @@ import {
   selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -5728,6 +5728,7 @@ interface AdoptedFromData {
 interface SessionData {
   sessionId: string;
   dutyPrivateTranscript?: boolean;
+  hiddenThinkingTurns?: import('./types.js').Session['hiddenThinkingTurns'];
   followThreadEpoch?: string;
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
   chatId: string;
@@ -18505,10 +18506,13 @@ async function cmdSend(
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
+              const cliId = s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId;
+              const hidden = s.hiddenThinkingTurns?.includes(record.turnId);
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
-                cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId,
+                cliId,
+                planSinceMs: cliId === 'codex' ? (hidden ? null : record.startedAtMs ?? null) : undefined,
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -18520,6 +18524,7 @@ async function cmdSend(
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
+                codexSummary: cliId === 'codex' && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
               }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
                 phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });

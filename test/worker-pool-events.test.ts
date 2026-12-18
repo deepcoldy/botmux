@@ -5,13 +5,14 @@
  *  - CLI no-progress notice timer & generation fencing
  */
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const emitHookEventMock = vi.fn();
 const policy = { enabled: true, cliEnabled: true };
+const progressConfig = { taskProgressInCard: true, followUpReply: true };
 const asks: any[] = [];
 
 vi.mock('../src/core/ask-broker.js', () => ({ listPendingAsks: () => asks }));
@@ -44,7 +45,7 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
-    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noProgressNotify: policy },
+    config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'codex', noProgressNotify: policy, ...progressConfig },
     resolvedAllowedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
@@ -61,6 +62,7 @@ vi.mock('../src/config.js', () => ({
 }));
 
 vi.mock('../src/services/session-store.js', () => ({
+  getSession: vi.fn(),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
@@ -119,10 +121,12 @@ import {
   __testOnly_setSuspendBackingVerifier,
   __testOnly_setupWorkerHandlers,
   initWorkerPool,
+  notePublicCommentary,
 } from '../src/core/worker-pool.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
+import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 import { updateMessage } from '../src/im/lark/client.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
@@ -415,6 +419,96 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.ds.lastScreenStatus).toBe('stalled');
     expect(h.ds.streamCardId).toBeUndefined();
     expect(h.reply).not.toHaveBeenCalled();
+  });
+
+  it.each(['codex-app', 'codex'])('summarizes recent public %s milestones on both reminders, never on recovery', async cliId => {
+    const h = setup('p2p', cliId, false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    expect(notePublicCommentary(h.ds, 'om_turn', undefined, '已确认复现路径')).toBe(true);
+    expect(notePublicCommentary(h.ds, 'om_turn', undefined, '正在跑回归测试')).toBe(true);
+    await advance(900_000);
+    expect(h.reply).toHaveBeenCalledTimes(2);
+    for (const call of h.reply.mock.calls) {
+      const text = JSON.parse(call[1]).body.elements.find((e: any) => e.tag === 'div')?.text;
+      expect(text?.tag).toBe('plain_text');
+      expect(text?.content).toMatch(/已确认复现路径[\s\S]*正在跑回归测试/);
+    }
+    h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });
+    await advance(15_000);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(vi.mocked(updateMessage).mock.calls)).not.toContain('正在跑回归测试');
+    expect(JSON.stringify(h.ds.session.cliProgressNotices)).not.toContain('正在跑回归测试');
+  });
+
+  it.each([['codex-app', false], ['codex', false], ['codex-app', true], ['codex', true]] as const)(
+    'reads a fresh %s rollout plan at each threshold only in its original chat (moved=%s)', async (cliId, moved) => {
+    const home = mkdtempSync(join(tmpdir(), 'notice-rollout-'));
+    const prior = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    try {
+      const h = setup('p2p', cliId, false, false, { currentTurnId: 'om_turn' });
+      const id = h.ds.session.cliSessionId = 'summary-' + cliId;
+      const dir = join(home, 'sessions', '2026', '10', '01');
+      mkdirSync(dir, { recursive: true });
+      const publish = (step: string) => appendFileSync(join(dir, `rollout-2026-10-01T12-00-00-${id}.jsonl`),
+        JSON.stringify({ timestamp: new Date(Date.now()).toISOString(), type: 'response_item', payload: {
+          type: 'function_call', name: 'update_plan', arguments: JSON.stringify({ plan: [
+            { step: 'confirmed bug', status: 'completed' }, { step, status: 'in_progress' },
+            { step: 'submit PR', status: 'pending' },
+          ] }),
+        } }) + '\n');
+      h.start();
+      if (!moved) expect(notePublicCommentary(h.ds, 'om_turn', undefined, 'fallback-only')).toBe(true);
+      else h.ds.chatId = 'oc_different';
+      publish('testing on CLI');
+      await advance(300_000);
+      publish('validating cards');
+      await advance(600_000);
+      expect(h.reply).toHaveBeenCalledTimes(2);
+      if (moved) {
+        expect(JSON.stringify(h.reply.mock.calls)).not.toContain('confirmed bug');
+        return;
+      }
+      expect(h.reply.mock.calls[0][1]).toMatch(/1\/3.*confirmed bug.*testing on CLI.*submit PR/);
+      expect(h.reply.mock.calls[1][1]).toContain('validating cards');
+      expect(h.reply.mock.calls[1][1]).not.toContain('testing on CLI');
+      expect(JSON.stringify(h.reply.mock.calls)).not.toContain('fallback-only');
+    } finally {
+      if (prior === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prior;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['published', 'publishing', 'other thread', 'unknown patch'])('only summarizes a %s unified reply if delivered to this turn', async state => {
+    const card = {
+      mode: 'unified', messageId: 'om_reply', phase: 'waiting', rootId: 'om_root', chatId: 'oc_chat',
+      progress: ['reply milestone'], publishPending: state === 'publishing',
+      pendingPatch: state === 'unknown patch' ? { content: 'pending' } : undefined,
+      deliveredTarget: { mode: 'thread', rootMessageId: state === 'other thread' ? 'om_wrong' : 'om_original' },
+    } as TurnReplyCardRecord;
+    const read = vi.spyOn(TurnReplyCardStore.prototype, 'read').mockReturnValue(card);
+    try {
+      const h = setup('p2p', 'codex', false, false, { currentTurnId: 'om_turn' });
+      h.start();
+      await advance(300_000);
+      expect(h.reply).toHaveBeenCalledTimes(1);
+      expect(h.reply.mock.calls[0][1].includes('reply milestone')).toBe(state === 'published');
+    } finally { read.mockRestore(); }
+  });
+
+  it.each(['hidden', 'disabled', 'superseded', 'other chat'])('does not quote %s commentary in a later reminder', async reason => {
+    const h = setup('p2p', 'codex-app', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    expect(notePublicCommentary(h.ds, 'om_turn', undefined, 'secret milestone')).toBe(true);
+    if (reason === 'hidden') h.ds.session.hiddenThinkingTurns = ['om_turn'];
+    if (reason === 'disabled') progressConfig.taskProgressInCard = false;
+    if (reason === 'superseded') h.ds.currentTurnId = 'om_next';
+    if (reason === 'other chat') h.ds.chatId = 'oc_elsewhere';
+    try {
+      await advance(300_000);
+      expect(JSON.stringify(h.reply.mock.calls)).not.toContain('secret milestone');
+    } finally { progressConfig.taskProgressInCard = true; }
   });
 
   it('counts signed App activity without inventing a new tool or model stage', async () => {
