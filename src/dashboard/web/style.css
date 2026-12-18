@@ -39511,6 +39511,9 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
    1140 收缩后，单列表单会被拉到 1500px+。这里只收内容列（≤1080px，窄于该值
    时不生效，1440 档与全宽一致）；轨迹、反馈等无亚导航、依赖全宽的数据页不受影响。 */
 .oc-board .oc-layout .oc-menu + .oc-content { max-width: 1080px; }
+/* 工作台内的启动阻断告警复用 .bd-startup-blocked 视觉，但去掉档案横幅的外边距，
+   改由 .oc-board 的 grid gap 控制间距。 */
+.oc-board > .bd-startup-blocked { margin: 0; }
 .oc-board .oc-layout .oncall-v2-automation .bd-section-title[data-oc-section] {
   color: var(--fg); font-size: 15px; line-height: 22px; margin: 0 0 14px;
 }

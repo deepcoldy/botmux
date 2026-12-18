@@ -3,7 +3,7 @@ import { build } from 'esbuild';
 import { createServer, type Server } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright';
-import { botDefaultsLayoutApi } from './fixtures/bot-defaults-layout-api.js';
+import { botDefaultsLayoutApi, botDefaultsLayoutBots } from './fixtures/bot-defaults-layout-api.js';
 
 // 非文本断言：真实 Chromium + 生产 CSS/React 配置页，只断言可见性、占位与几何宽度。
 // 覆盖 Oncall 工作台两处布局缺陷：档案横幅漏出、.bd-layout 被 1140px 硬收缩。
@@ -34,13 +34,15 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openOncallPage(width = 1440, height = 900): Promise<{ page: Page; errors: string[] }> {
+async function openOncallPage(width = 1440, height = 900, botsOverride?: unknown[]): Promise<{ page: Page; errors: string[] }> {
   const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
-    const body = path === '/api/agents' ? linkedAgents : botDefaultsLayoutApi(path);
+    const body = path === '/api/agents' ? linkedAgents
+      : path === '/api/bots' && botsOverride ? { bots: botsOverride }
+      : botDefaultsLayoutApi(path);
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) }).catch(() => {});
   });
   page.setDefaultTimeout(10_000);
@@ -142,6 +144,44 @@ describe('Oncall workspace width parity', () => {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       expect(overflow).toBeLessThanOrEqual(1);
       expect(await page.locator('[data-agent-linked]').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+// 受阻 Bot 与健康 Bot 同时在 Oncall 下拉名册里：切换 Bot 不离开 Oncall 页签，
+// 启动阻断告警必须仍在工作台内可见（Kimi P2：隐藏档案横幅后这条功能性提示不能丢）。
+const blockedBots = [
+  ...botDefaultsLayoutBots,
+  { larkAppId: 'blocked_cycle', botName: '环路受阻 Bot', cliId: 'claude-code', online: false,
+    startupBlocked: { reason: 'quota_fallback_cycle', cycle: ['claude-code', 'codex', 'claude-code'] } },
+  { larkAppId: 'blocked_retired', botName: '退役 CLI Bot', cliId: 'gemini', online: false,
+    startupBlocked: { reason: 'retired_cli', cliId: 'gemini', replacement: 'claude-code' } },
+];
+
+async function chooseOncallBot(page: Page, name: string) {
+  await page.locator('#bd-menu-oncallBot .sect-sort-trigger').click();
+  const item = page.locator('.sect-sort-pop .sect-sort-item').filter({ hasText: name });
+  await item.first().waitFor({ state: 'visible' });
+  await item.first().click();
+}
+
+describe('Oncall keeps startup-blocked guidance after switching bots', () => {
+  it.each([
+    ['quota_fallback_cycle', '环路受阻 Bot', 'claude-code → codex → claude-code'],
+    ['retired_cli', '退役 CLI Bot', 'gemini'],
+  ])('shows the %s alert inside the workbench', async (_reason, name, expectedText) => {
+    const { page, errors } = await openOncallPage(1440, 900, blockedBots);
+    try {
+      await enterOncall(page);
+      await chooseOncallBot(page, name);
+      const alert = page.locator('.oc-board [data-startup-blocked]');
+      await alert.waitFor({ state: 'visible' });
+      expect(await alert.textContent()).toContain(expectedText);
+      // 工作台内的告警不是 .bd-profile 的直接子级档案横幅，不会被 Oncall 隐藏规则收掉。
+      expect(await page.locator('.bd-profile > [data-startup-blocked]').count()).toBe(0);
       expect(errors).toEqual([]);
     } finally {
       await page.close();
