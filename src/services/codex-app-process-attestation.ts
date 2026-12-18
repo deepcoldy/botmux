@@ -94,10 +94,13 @@ export function verifyCodexAppProcessIdentity(
 export function readDarwinCodexAppThread(
   runnerPid: number, sessionId: string, runnerExecutable: string, readLiveThread: (pid: number) => string | undefined,
 ): string | undefined {
-  const runner = darwinReadExecutableImage(runnerPid);
+  const runner = darwinReadExecutableImage(runnerPid, { allowUnlinked: true });
   if (!runner || (runner.path !== runnerExecutable && runner.path !== runnerExecutable + '.prev')) return;
-  const args = darwinReadProcessArgsAndEnv(runnerPid)?.argv;
+  const command = darwinReadProcessArgsAndEnv(runnerPid);
+  const args = command?.argv;
   if (args?.[1] !== '__codex-app-runner' || args[2] !== '--session-id' || args[3] !== sessionId) return;
+  // A second upgrade may replace .prev while this signed runner is busy.
+  if (runner.unlinked && (command?.execPath !== runnerExecutable || args[0] !== runnerExecutable)) return;
   const npmEntry = args[4] === '--codex-bin' ? args[5] : undefined;
   return readDarwinCodexChildThread(runner, (_, argv) =>
     argv.length === 4 && argv[1] === 'app-server' && argv[2] === '--listen' && argv[3] === 'stdio://', readLiveThread, npmEntry);

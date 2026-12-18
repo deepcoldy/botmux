@@ -319,7 +319,8 @@ describe('macOS Codex App upgrade during a running turn', () => {
     h.env.captureAttachedCodexAppProcessIdentity.mockReturnValue(undefined); // Linux /proc is absent
     h.env.readDarwinCodexAppThread = attestation.readDarwinCodexAppThread;
     h.env.readCodexLiveSessionId = vi.fn((pid: number) => pid === 222 ? 'native-conversation' : undefined);
-    const runner = { pid: 111, dev: '1', ino: '2', procStart: '111.001000', path: '/bin/botmux.prev' };
+    const runner: darwin.DarwinExecutableImage = { pid: 111, dev: '1', ino: '2', procStart: '111.001000', path: '/bin/botmux.prev' };
+    const launch = { execPath: '/bin/botmux' };
     const engine = { pid: 222, dev: '1', ino: '3', procStart: '222.001000', path: unlinked ? '/update/old/codex' : '/app/codex' };
     const args = ['/bin/botmux', '__codex-app-runner', '--session-id', h.ref.sessionId];
     const engineArgs = [engineExecPath, 'app-server', '--listen', 'stdio://'];
@@ -333,16 +334,32 @@ describe('macOS Codex App upgrade during a running turn', () => {
     }
     vi.spyOn(darwin, 'darwinListLiveProcessParents').mockImplementation(() => parents);
     vi.spyOn(darwin, 'darwinReadExecutableImage').mockImplementation((pid, options) => {
+      if (pid === 111 && runner.unlinked && !options?.allowUnlinked) return;
       if (pid === 222 && unlinked) return options?.allowUnlinked ? { ...engine, unlinked: true } : undefined;
       return pid === 111 ? { ...runner } : pid === 222 ? { ...engine } : npm && pid === 333 ? { ...launcher } : undefined;
     });
     vi.spyOn(darwin, 'darwinReadProcessArgsAndEnv').mockImplementation(pid => ({
-      execPath: pid === 111 ? runner.path : pid === 333 ? launcher.path : engineExecPath,
+      execPath: pid === 111 ? launch.execPath : pid === 333 ? launcher.path : engineExecPath,
       argv: pid === 111 ? args : pid === 333 ? launcherArgs : engineArgs, env: {},
     }));
     resources.push(() => vi.restoreAllMocks());
-    return { h, runner, engine, args, engineArgs, parents, launcher, launcherArgs };
+    return { h, runner, launch, engine, args, engineArgs, parents, launcher, launcherArgs };
   }
+
+  it.each(['intact', 'foreign-exec', 'foreign-argv', 'foreign-image', 'changed-inode'])(
+    'checks the original runner after another upgrade replaces .prev (%s)', async condition => {
+      const { h, runner, args, launch } = upgraded();
+      runner.unlinked = true;
+      if (condition === 'foreign-exec') launch.execPath = '/other/botmux';
+      if (condition === 'foreign-argv') args[0] = '/other/botmux';
+      if (condition === 'foreign-image') runner.path = '/other/botmux.prev';
+      if (condition === 'changed-inode') h.env.readCodexLiveSessionId.mockImplementation(() => {
+        runner.ino = '55';
+        return 'native-conversation';
+      });
+      h.restoreNative(); await h.drainBindings();
+      expect(h.store.authorizedExecutionObserver(h.ref, h.historicalRuntime, h.scope.worker, h.execution)).toBe(condition === 'intact');
+    });
 
   it.each(['intact', 'wrong-exec', 'changed-inode', 'relative', 'foreign'])(
     'checks the mapped app-server after a desktop update unlinks its executable (%s)', async condition => {
