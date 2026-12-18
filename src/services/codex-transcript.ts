@@ -1962,7 +1962,7 @@ function terminalExecFallbacks(
   const calls: Array<{
     id: string; name: string; input: string; output?: string; exitCode?: number; outputOffset?: number; outputTimestampMs?: number; outputRawId?: string;
   }> = [];
-  const nativeCommands: Array<{ id?: string; candidates: string[] }> = [];
+  const nativeCommands: Array<{ id?: string; candidates: string[]; failed: boolean }> = [];
   const orderedRelevant = knownRelevant ? relevant : relevant.reverse();
   for (const entry of orderedRelevant) {
     const p = entry.payload;
@@ -1989,6 +1989,7 @@ function terminalExecFallbacks(
         nativeCommands.push({
           id: typeof p.item.id === 'string' ? p.item.id : undefined,
           candidates: nativeCommandCandidates(p.item),
+          failed: Number.isSafeInteger(p.item.exit_code) && p.item.exit_code !== 0,
         });
       }
     }
@@ -1999,6 +2000,7 @@ function terminalExecFallbacks(
       ? [{ name: 'exec_command', args: call.input, source: call.input, index: 0 }]
       : wrappedToolCalls(call.input);
     const availableNative = new Set(nativeCommands.map((_, index) => index));
+    let matchedNativeFailure = false;
     const preserved = innerCalls.filter(inner => {
       if (inner.name !== 'exec_command') return true;
       const nativeIndex = nativeCommands.findIndex((native, index) => availableNative.has(index) && (
@@ -2006,6 +2008,7 @@ function terminalExecFallbacks(
         || native.candidates.some(command => wrapperContainsCommand(inner.source, command))
       ));
       if (nativeIndex === -1) return true;
+      matchedNativeFailure ||= nativeCommands[nativeIndex].failed;
       availableNative.delete(nativeIndex);
       return false;
     });
@@ -2025,7 +2028,10 @@ function terminalExecFallbacks(
       const args = preserveOuterShape ? call.input : inner.args;
       return toolCallEntry(id, name, args, subjectFromArgsString(args));
     });
-    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1 : preserved.findIndex(isWrappedCommand);
+    // A failed native command already accounts for the wrapper failure.
+    // Neither its diagnostic nor its status proves that a sibling also failed.
+    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1
+      : matchedNativeFailure && call.exitCode !== 0 ? -1 : preserved.findIndex(isWrappedCommand);
     const cotEntries: CodexCotEntry[] = toolCalls.flatMap((toolCall, index) => [
       toolCall,
       {

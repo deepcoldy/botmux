@@ -1110,6 +1110,29 @@ describe('drainCodexRollout', () => {
     ]);
   });
 
+  it('does not repeat a matched native failure on a remaining stdin poll', () => {
+    const error = 'Error: earlier exec failed';
+    writeFileSync(path, ev(userResponseItem('run')) + ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'batch',
+      input: 'await Promise.allSettled([tools.exec_command({ cmd: "false" }), tools.write_stdin({ session_id: 7 })])',
+    } }) + ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'CommandExecution', id: 'native-false', command: ['bash', '-lc', 'false'], exit_code: 1, stderr: error,
+    } } }));
+    const first = drainTimeline(path, 0);
+    appendFileSync(path, ev({ type: 'response_item', payload: {
+      type: 'custom_tool_call_output', call_id: 'batch', output: JSON.stringify({ output: error, metadata: { exit_code: 1 } }),
+    } }) + ev(assistantFinalResponseItem('done')));
+    for (const events of [drainTimeline(path, 0).events, [...first.events, ...drainTimeline(path, first.newOffset).events]]) {
+      const compact = new CompactCodexProgress(60_000, () => 1, 'codex');
+      const projected = events.flatMap(e => compact.project(e.cotEntries ?? [], e.cotExitCode));
+      expect(projected.filter(e => e.kind === 'tool_result' && e.compactStatus === 'failed'))
+        .toEqual([expect.objectContaining({ id: 'native-false' })]);
+      const poll = events.find(e => e.cotEntries?.some(entry => entry.kind === 'tool_call' && entry.name === 'write_stdin'));
+      expect(poll?.cotExitCode).toBeUndefined();
+      expect(poll?.cotEntries?.[1]).toMatchObject({ kind: 'tool_result', result: '' });
+    }
+  });
+
   it('does not transfer command failure to web after native deduplication', () => {
     writeFileSync(path, mixedWrapper(0) + ev({ type: 'event_msg', payload: { type: 'item_completed', item: {
       type: 'CommandExecution', id: 'native-test', command: ['bash', '-lc', 'npm test'], exit_code: 1, stderr: 'Error: failed',
