@@ -3433,7 +3433,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
         { text: 'warm recovery' }, 'om_warm_recovery')}\r`);
       await waitForNative(() => readRequests(logPath).filter(request => request.method === 'turn/start').length === 4);
       const head = { state: 'prepared', dispatchId: 'warm-dispatch', turnId: 'om_warm_recovery',
-        codexAppSteerable: true, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false };
+        codexAppSteerable: true, requesterOpenId: 'ou_original', requesterIsBot: false };
       scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
         committedThrough: control.committedThrough }];
       scope.codexAppRecoveredDispatches = [head];

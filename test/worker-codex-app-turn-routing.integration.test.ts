@@ -1380,7 +1380,8 @@ describe('Codex App worker replacement durable handoff', () => {
     const entry = {
       dispatchId: 'dispatch-root', turnId: 'om_root', state: 'prepared' as const, content: 'root',
       codexAppInput: { text: 'root', clientUserMessageId: 'om_root' }, codexAppSteerable: true as const,
-      replyTargetSenderOpenId: trustedCaller.requestUserOpenId, replyTargetSenderIsBot: false,
+      requesterOpenId: trustedCaller.requestUserOpenId, requesterIsBot: false,
+      replyTargetSenderOpenId: 'ou_quoted', replyTargetSenderIsBot: false,
     };
     const launch = (logs: string[], messages: WorkerToDaemon[]) =>
       spawnWorker(root, sessionId, fakeCodex, log, env.FAKE_CODEX_BEHAVIOR, logs, messages, (msg, worker) => {
@@ -1404,7 +1405,7 @@ describe('Codex App worker replacement durable handoff', () => {
     const messages: WorkerToDaemon[] = [];
     const second = launch(logs, messages);
     const foreign = { ...entry, dispatchId: 'dispatch-foreign', turnId: 'om_foreign', state: 'accepted' as const,
-      content: 'foreign', codexAppInput: { text: 'foreign', clientUserMessageId: 'om_foreign' }, replyTargetSenderOpenId: 'ou_foreign' };
+      content: 'foreign', codexAppInput: { text: 'foreign', clientUserMessageId: 'om_foreign' }, requesterOpenId: 'ou_foreign' };
     second.send(replacementInit(sessionId, fakeCodex, backlog ? 'init' : '', {
       ...(backlog ? { trustedCaller, turnId: 'om_init', codexAppDispatchId: 'dispatch-init', codexAppSteerable: true as const,
         promptCodexAppInput: { text: 'init', clientUserMessageId: 'om_init' } } : {}),

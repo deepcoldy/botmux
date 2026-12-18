@@ -35938,12 +35938,12 @@ function restoreCodexAppAttestedTurn(
   const reservations = codexAppTurnDispatchQueue.recoveredPrefix();
   if (prepared.length !== 1 || reservations.length !== 1) return;
   const entry = prepared[0];
-  const sender = entry.replyTargetSenderOpenId;
+  const sender = entry.requesterOpenId;
   if (entry.turnId !== signedTurnId || entry.dispatchId !== reservations[0].dispatchId
       || entry.turnId !== reservations[0].turnId
       || entry.dispatchAttempt !== reservations[0].dispatchAttempt
       || entry.crossChatOrigin
-      || entry.codexAppSteerable !== true || entry.replyTargetSenderIsBot !== false
+      || entry.codexAppSteerable !== true || entry.requesterIsBot !== false
       || typeof sender !== 'string' || !sender.startsWith('ou_') || !lastInitConfig?.larkAppId) return;
   const caller: TrustedCaller = {
     requestLarkAppId: lastInitConfig.larkAppId, requestUserOpenId: sender, senderType: 'user',
@@ -41840,8 +41840,9 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || codexAppTurnDispatchQueue.size() !== 1 || !reservation?.codexAppSteerable) return;
   if (entry.turnId !== cap.turnId || entry.turnId !== reservation.turnId || entry.dispatchId !== reservation.dispatchId
       || entry.dispatchAttempt !== undefined || reservation.dispatchAttempt !== undefined || entry.crossChatOrigin
-      || !entry.codexAppSteerable || entry.replyTargetSenderIsBot !== false
-      || !entry.replyTargetSenderOpenId?.startsWith('ou_') || entry.replyTargetSenderOpenId !== caller.requestUserOpenId) return;
+      || !entry.codexAppSteerable || entry.requesterIsBot !== false
+      || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
+      || entry.requesterOpenId !== caller.requestUserOpenId) return;
   return cap.token;
 }
 

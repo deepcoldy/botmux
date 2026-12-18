@@ -16,6 +16,7 @@ describe('Codex App runner control-channel primitives', () => {
     const socket = { destroyed: false };
     const token = 'a'.repeat(64);
     const owner = { turnId: 'om_root', dispatchId: 'root', state: 'prepared', codexAppSteerable: true,
+      requesterOpenId: 'ou_owner', requesterIsBot: false,
       replyTargetSenderIsBot: false, replyTargetSenderOpenId: 'ou_owner', crossChatOrigin: undefined as unknown };
     const input = { content: 'follow', turnId: 'om_follow', codexAppDispatchId: 'follow', codexAppSteerable: true,
       trustedCaller: { requestLarkAppId: 'app', senderType: 'user', requestUserOpenId: 'ou_owner' } };
@@ -34,6 +35,12 @@ describe('Codex App runner control-channel primitives', () => {
     };
     const admit = loadWorkerFunction('pendingCodexUpgradeSteer', scope);
     expect(admit()).toBe(token);
+    owner.replyTargetSenderOpenId = 'ou_quoted';
+    expect(admit()).toBe(token);
+    input.trustedCaller.requestUserOpenId = 'ou_quoted';
+    expect(admit()).toBeUndefined();
+    input.trustedCaller.requestUserOpenId = 'ou_owner';
+    owner.replyTargetSenderOpenId = 'ou_owner';
     for (const [object, key, value] of [
       [scope, 'codexRunnerFreshness', 'restarting_fresh'], [scope, 'codexAppUpgradeSteer', undefined],
       [scope, 'codexAppControlActiveSocket', {}], [scope, 'codexAppCompletionAwaitingFinal', true],
@@ -42,7 +49,8 @@ describe('Codex App runner control-channel primitives', () => {
       [capability, 'turnId', 'om_other'], [capability, 'challenge', 'old'], [socket, 'destroyed', true],
       [scope, 'codexAppRecoveredDispatches', [owner, { state: 'accepted', dispatchId: 'follow' }]],
       [owner, 'state', 'accepted'], [owner, 'crossChatOrigin', {}], [owner, 'dispatchId', 'another'],
-      [owner, 'codexAppSteerable', false], [owner, 'replyTargetSenderIsBot', true],
+      [owner, 'codexAppSteerable', false], [owner, 'requesterIsBot', true],
+      [owner, 'requesterOpenId', undefined], [owner, 'requesterOpenId', 42], [owner, 'requesterIsBot', undefined],
       [input, 'codexAppSteerable', false], [input, 'turnId', 'scheduled_job'],
       [input.trustedCaller, 'requestUserOpenId', 'ou_other'], [input.trustedCaller, 'requestLarkAppId', 'other'],
       [input.trustedCaller, 'senderType', 'bot'],
