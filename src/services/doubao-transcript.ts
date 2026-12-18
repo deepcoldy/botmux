@@ -38,6 +38,7 @@ import {
   DoubaoQueryHistory,
   isDoubaoExportSnapshot,
 } from './doubao-export-json.js';
+import type { DoubaoExportJournalCall, DoubaoExportJournalState } from './bridge-turn-journal.js';
 
 const SESSION_ID_RE = /^\d{10,24}$/;
 const ASSIGNMENT_FILE = 'assignment.md';
@@ -54,16 +55,11 @@ class DoubaoToolState {
   private readonly seen = new Map<string, number>();
   readonly questions = new Map<string, number>();
   liveCount = 0;
-  /** All distinct tool calls accepted for this turn, including calls replayed
-   *  from the checkpoint window during a restart recovery. The 2.41.1 export
-   *  writes one status paragraph per call across BOTH the restored prefix and
-   *  the calls observed after reattach, so the strip bound needs this total
-   *  rather than {@link liveCount} (which excludes restored calls). */
-  totalCount = 0;
-  /** Tool-call descriptions in call order, one per distinct call id carrying a
-   *  valid `description`. Duplicate ids are collapsed; equal descriptions from
-   *  distinct calls are kept (the export writes one paragraph per call). */
-  private readonly descriptions: string[] = [];
+  /** Ordered export calls for the current native occurrence. The id set makes
+   *  checkpoint-restored metadata idempotent when later drain rows arrive. */
+  private exportCalls: DoubaoExportJournalCall[] = [];
+  private exportCallIds = new Set<string>();
+  get totalCount(): number { return this.exportCalls.length; }
 
   record(entries: readonly CodexCotEntry[], restoredDeadline?: number, occurrence = 0): void {
     for (const entry of entries) {
@@ -81,9 +77,11 @@ class DoubaoToolState {
       // used by progress/question logic, but they still occupy an export
       // paragraph and therefore count toward the strip total.
       if (restoredDeadline === undefined) this.liveCount++;
-      this.totalCount++;
-      const description = normaliseDoubaoToolDescription(entry.toolDescription);
-      if (description) this.descriptions.push(description);
+      if (!this.exportCallIds.has(entry.id)) {
+        this.exportCallIds.add(entry.id);
+        const description = normaliseDoubaoToolDescription(entry.toolDescription);
+        this.exportCalls.push({ id: entry.id, ...(description ? { description } : {}) });
+      }
       if (entry.name === 'interaction.ask') {
         this.questions.set(entry.id, restoredDeadline ?? Date.now() + DOUBAO_QUESTION_HOLD_MS);
       }
@@ -94,7 +92,26 @@ class DoubaoToolState {
    *  carry them so export stripping can use exact anchors even though the live
    *  count is not replayed. */
   getDescriptions(): readonly string[] {
-    return [...this.descriptions];
+    return this.exportCalls.flatMap(call => call.description ? [call.description] : []);
+  }
+
+  getExportCalls(): DoubaoExportJournalCall[] {
+    return this.exportCalls.map(call => ({ ...call }));
+  }
+
+  /** Replace only export-scoped state with the durable whole-turn snapshot.
+   *  Questions and the replay map retain the bounded scan's established semantics. */
+  replaceExportCalls(calls: readonly DoubaoExportJournalCall[]): void {
+    const next: DoubaoExportJournalCall[] = [];
+    const ids = new Set<string>();
+    for (const call of calls) {
+      if (typeof call?.id !== 'string' || !call.id || ids.has(call.id)) continue;
+      ids.add(call.id);
+      const description = normaliseDoubaoToolDescription(call.description);
+      next.push({ id: call.id, ...(description ? { description } : {}) });
+    }
+    this.exportCalls = next;
+    this.exportCallIds = ids;
   }
 
   /** Drop export-scoped accumulation for a finished/earlier turn. The question
@@ -102,8 +119,8 @@ class DoubaoToolState {
    *  cross-occurrence replay semantics, while the export strip bound must count
    *  only the target occurrence's status paragraphs. */
   resetExportAccumulation(): void {
-    this.totalCount = 0;
-    this.descriptions.length = 0;
+    this.exportCalls = [];
+    this.exportCallIds.clear();
   }
 }
 
@@ -159,6 +176,23 @@ export class DoubaoTurnTools {
    *  the live-only {@link count}. */
   totalCount(turn: CodexPendingTurn): number {
     return this.states.get(turn)?.totalCount ?? 0;
+  }
+
+  /** Capture all export calls through the exact frontier being journaled. An
+   *  empty snapshot is authoritative: a started turn need not have tool calls. */
+  exportCheckpoint(turn: CodexPendingTurn, trajectoryOffset: number): DoubaoExportJournalState | undefined {
+    if (!Number.isSafeInteger(trajectoryOffset) || trajectoryOffset < 0) return undefined;
+    return { trajectoryOffset, calls: this.states.get(turn)?.getExportCalls() ?? [] };
+  }
+
+  /** Restore full export metadata independently of the bounded question scan.
+   *  A mismatched frontier is not evidence and leaves the legacy fallback intact. */
+  restoreExport(turn: CodexPendingTurn, checkpoint: DoubaoExportJournalState | undefined,
+    recoveredOffset: number): void {
+    if (!checkpoint || checkpoint.trajectoryOffset !== recoveredOffset || !Array.isArray(checkpoint.calls)) return;
+    let state = this.states.get(turn);
+    if (!state) this.states.set(turn, state = new DoubaoToolState());
+    state.replaceExportCalls(checkpoint.calls);
   }
 
   /** Ordered tool-call `description`s observed for this turn, in call order

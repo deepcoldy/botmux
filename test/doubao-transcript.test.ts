@@ -256,6 +256,89 @@ describe('Doubao export recovery authority', () => {
     expect(stripDoubaoExportToolStatus(currentExport, tools.totalCount(turn), tools.descriptions(turn))).toBe('当前轮最终回答');
   });
 
+  it('restores full export metadata beyond the bounded question window without double counting', () => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-checkpoint-window-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '长回合检查';
+    const early = { kind: 'tool_call', id: 'early', name: 'Read', args: '{}', toolDescription: '早期描述' } as const;
+    const late = { kind: 'tool_call', id: 'late', name: 'Read', args: '{}', toolDescription: '后期描述' } as const;
+    const nativeCall = (entry: typeof early | typeof late) => JSON.stringify({
+      role: 'assistant', content: '', tool_calls: [{ id: entry.id, function: {
+        name: entry.name, arguments: JSON.stringify({ description: entry.toolDescription }),
+      } }],
+    }) + '\n';
+    const content = JSON.stringify({ role: 'user', content: request }) + '\n'
+      + nativeCall(early)
+      + JSON.stringify({ role: 'tool', tool_call_id: early.id, content: 'x'.repeat(2 * 1024 * 1024) }) + '\n'
+      + nativeCall(late);
+    writeFileSync(trajectory, content);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+    const turn = { turnId: 'long-turn', started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const frontier = Buffer.byteLength(content);
+
+    const live = new DoubaoTurnTools();
+    live.observe(turn, [early, late]);
+    const checkpoint = live.exportCheckpoint(turn, frontier)!;
+    expect(checkpoint.calls).toEqual([
+      { id: early.id, description: early.toolDescription },
+      { id: late.id, description: late.toolDescription },
+    ]);
+
+    const restored = new DoubaoTurnTools();
+    restored.restoreQuestions(turn, trajectory, 0, frontier);
+    expect(restored.totalCount(turn)).toBe(1);
+    expect(restored.descriptions(turn)).toEqual([late.toolDescription]);
+    restored.restoreExport(turn, checkpoint, frontier);
+    expect(restored.totalCount(turn)).toBe(2);
+    expect(restored.descriptions(turn)).toEqual([early.toolDescription, late.toolDescription]);
+    const exported = `${early.toolDescription}\n\n${late.toolDescription}\n\n最终回答`;
+    expect(stripDoubaoExportToolStatus(exported, restored.totalCount(turn), restored.descriptions(turn))).toBe('最终回答');
+
+    // A replay after restore may pass the bounded `seen` map, but the durable
+    // whole-turn id set still prevents export count/description duplication.
+    restored.observe(turn, [early, late]);
+    expect(restored.totalCount(turn)).toBe(2);
+    expect(restored.descriptions(turn)).toEqual([early.toolDescription, late.toolDescription]);
+
+    const legacy = new DoubaoTurnTools();
+    legacy.restoreQuestions(turn, trajectory, 0, frontier);
+    legacy.restoreExport(turn, { ...checkpoint, trajectoryOffset: frontier - 1 }, frontier);
+    expect(legacy.totalCount(turn)).toBe(1);
+    expect(legacy.descriptions(turn)).toEqual([late.toolDescription]);
+  });
+
+  it.each(['request echo', 'native final'] as const)('durable export state survives a bounded-scan %s reset', boundary => {
+    const root = mkdtempSync(join(tmpdir(), 'doubao-export-checkpoint-boundary-'));
+    const trajectory = join(root, 'trajectory.jsonl');
+    const request = '同一轮请求';
+    const call = { kind: 'tool_call', id: 'call-1', name: 'Read', args: '{}', toolDescription: '当前轮描述' } as const;
+    const content = JSON.stringify({ role: 'user', content: request }) + '\n'
+      + JSON.stringify({ role: 'assistant', content: '', tool_calls: [{ id: call.id, function: {
+        name: call.name, arguments: JSON.stringify({ description: call.toolDescription }),
+      } }] }) + '\n'
+      + (boundary === 'request echo'
+        ? JSON.stringify({ role: 'user', content: request }) + '\n'
+        : JSON.stringify({ role: 'assistant', content: 'native final awaiting export' }) + '\n');
+    writeFileSync(trajectory, content);
+    const old = new Date('2026-12-01T12:00:00Z');
+    utimesSync(trajectory, old, old);
+    const turn = { turnId: boundary, started: true, nativeInputText: request } as unknown as CodexPendingTurn;
+    const frontier = Buffer.byteLength(content);
+    const live = new DoubaoTurnTools();
+    live.observe(turn, [call]);
+    const checkpoint = live.exportCheckpoint(turn, frontier)!;
+
+    const restored = new DoubaoTurnTools();
+    restored.restoreQuestions(turn, trajectory, 0, frontier, undefined, true);
+    expect(restored.totalCount(turn)).toBe(0);
+    restored.restoreExport(turn, checkpoint, frontier);
+    expect(restored.totalCount(turn)).toBe(1);
+    expect(restored.descriptions(turn)).toEqual([call.toolDescription]);
+    expect(stripDoubaoExportToolStatus(`${call.toolDescription}\n\n最终回答`,
+      restored.totalCount(turn), restored.descriptions(turn))).toBe('最终回答');
+  });
+
   it('mixes exact 2.41.1 descriptions with legacy 2.39/2.40 template paragraphs', () => {
     const d1 = '查看 botmux skill、lark-cli 路径及身份绑定变量（只读）';
     const mixed = `已使用相关工具\n\n${d1}\n\n正在阅读内容: https://example.com/a\n\n最终回答`;
