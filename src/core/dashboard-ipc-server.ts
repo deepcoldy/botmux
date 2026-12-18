@@ -6550,12 +6550,13 @@ function boundLarkToolRequest(req: IncomingMessage, sessionId: string, appId?: s
  * reparented subthread, an unresolved peer); it selects only the session
  * principal, never a speaker. Any same-UID process can read or replace the
  * binding file, so the opt-in makes the UID one trust domain. Membership holds
- * only in the worker generation the request arrived in, and every answer after
- * an await calls the returned check again.
+ * only in the reserved worker generation (a positive integer) the request
+ * arrived in, and every answer after an await calls the returned check again.
  */
 function sessionMembership(req: IncomingMessage, sessionId: string, arrivalGeneration: number | undefined,
   kernelProof: () => DaemonSession | null,
   findSession: (sessionId: string) => DaemonSession | undefined = findActiveBySessionId): (() => boolean) | null {
+  if (arrivalGeneration === undefined || !Number.isSafeInteger(arrivalGeneration) || arrivalGeneration <= 0) return null;
   const keyHolder = (): DaemonSession | null => {
     const ds = findSession(sessionId);
     if (!ds || ds.session.sessionId !== sessionId || ds.session.status !== 'active') return null;

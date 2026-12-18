@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -15,7 +15,7 @@ import { parseTriggerUserAuthConfig } from '../src/services/trigger-user-auth.js
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
-import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
+import { larkToolBindingPath, prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import type { CredentialGrantRequest } from '../src/platform/credential-grant-client.js';
 
 const APP = 'cli_principal_boundary';
@@ -117,14 +117,16 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  const sessionKey = () => ({
-    'x-botmux-lark-session': prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId: SID, appId: APP }).accessKey,
-  });
+  const accessKeyOf = (sessionId: string) =>
+    prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir, sessionId, appId: APP }).accessKey;
+  const sessionKey = () => ({ 'x-botmux-lark-session': accessKeyOf(SID) });
 
-  async function call(route: Route, fields: Record<string, unknown> = {}, withKey = false) {
+  /** `withKey` sends this session's access key, or the given key verbatim. */
+  async function call(route: Route, fields: Record<string, unknown> = {}, withKey: boolean | string = false) {
+    const keyHeader = typeof withKey === 'string' ? { 'x-botmux-lark-session': withKey } : withKey ? sessionKey() : {};
     if (route === 'actor') {
       const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-actor`, {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(withKey ? sessionKey() : {}) },
+        method: 'POST', headers: { 'content-type': 'application/json', ...keyHeader },
         body: JSON.stringify({ sessionId: SID, ...fields }),
       });
       return { status: response.status, body: await response.json() as any };
@@ -137,7 +139,7 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
       return { status: response.status, body: await response.json() as any };
     }
     const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
-      method: 'POST', headers: { 'content-type': 'application/json', ...(withKey ? sessionKey() : {}) },
+      method: 'POST', headers: { 'content-type': 'application/json', ...keyHeader },
       body: JSON.stringify({ sessionId: SID, tool: 'bytedcli', ...fields }),
     });
     return { status: response.status, body: await response.json() as any };
@@ -174,6 +176,35 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
     if (route === 'actor') expect(response.body).toMatchObject({ actor: { email: 'alice@example.test' } });
     if (route === 'lark') expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_alice' });
     expect(grants.every(grant => grant.unionId === 'on_alice')).toBe(true);
+  });
+
+  it.each(routes)('refuses %s with the session access key while the session has no reserved worker generation', async route => {
+    botConfig.sessionKeyProof = true;
+    delete ds.workerGeneration;
+    const response = await call(route, {}, true);
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
+    expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
+    expect(grants).toEqual([]);
+  });
+
+  it.each(['identity', 'actor'] as const)('refuses %s with an access key bound to another session', async route => {
+    botConfig.sessionKeyProof = true;
+    accessKeyOf(SID);
+    const otherKey = accessKeyOf('s-principal-other');
+    expect((await call(route, {}, otherKey)).status).toBe(403);
+    copyFileSync(larkToolBindingPath(dataDir, 's-principal-other'), larkToolBindingPath(dataDir, SID));
+    expect((await call(route, {}, otherKey)).status).toBe(403);
+    expect(grants).toEqual([]);
+  });
+
+  it('refuses an actor fallback with the session access key when the worker generation changes during the grant', async () => {
+    botConfig.sessionKeyProof = true;
+    grantHook = () => { ds.workerGeneration = 8; };
+    const response = await call('actor', {}, true);
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(response.body)).not.toContain('alice@example.test');
+    expect(grants.length).toBeGreaterThan(0);
   });
 
   it('refuses an arbitrary as principal with the session access key but without live-turn speaker proof', async () => {
