@@ -22,6 +22,7 @@ import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { sessionPrincipalOpenId } from '../src/core/session-principal.js';
 import { readAttestedProcessStartIdentity } from '../src/utils/process-identity.js';
 import type { CredentialGrantRequest, CredentialGrantResult } from '../src/platform/credential-grant-client.js';
 
@@ -392,5 +393,30 @@ describe('a person the bot only lets talk', () => {
     }) as any);
     expect((await bytedcliIdentity()).status).toBe(403);
     expect(grants).toEqual([]);
+  });
+
+  // open_id is app-scoped: a union learned for the same open_id string under
+  // another app must not open this app's team-member leg, even if the team
+  // store would trust that union for this app.
+  it('does not admit a union recorded under another app through the team leg', () => {
+    const DAVE = 'ou_dave_crossapp';
+    botConfig.larkTransport = { mode: 'hosted' };
+    delete botConfig.allowedChatGroups;
+    noteSenderUnionId('cli_other_app', DAVE, 'on_dave_cross');
+    vi.spyOn(teamStore, 'isPlatformTeamMember').mockImplementation((_dir, app, union) =>
+      app === APP && union === 'on_dave_cross');
+    const session = { identityPrincipalOpenId: DAVE, chatId: 'oc_replay', chatType: 'group' as const };
+    expect(sessionPrincipalOpenId(session, APP)).toBeUndefined();
+  });
+
+  it('admits the same person through the team leg when the record belongs to this app', () => {
+    const ERIN = 'ou_erin_sameapp';
+    botConfig.larkTransport = { mode: 'hosted' };
+    delete botConfig.allowedChatGroups;
+    noteSenderUnionId(APP, ERIN, 'on_erin_same');
+    vi.spyOn(teamStore, 'isPlatformTeamMember').mockImplementation((_dir, app, union) =>
+      app === APP && union === 'on_erin_same');
+    const session = { identityPrincipalOpenId: ERIN, chatId: 'oc_replay', chatType: 'group' as const };
+    expect(sessionPrincipalOpenId(session, APP)).toBe(ERIN);
   });
 });
