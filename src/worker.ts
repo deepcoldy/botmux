@@ -134,7 +134,7 @@ import { BoundedLogFile } from './utils/bounded-log-file.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { join, basename, dirname, delimiter, relative, extname, isAbsolute, resolve } from 'node:path';
 import { resolveBotmuxWrapperBinDir, prependBotmuxBin } from './core/botmux-wrapper.js';
-import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv } from './core/cli-identity.js';
+import { sessionIdentityBinDir, publishActiveTurn, canonicalPathNearest, GIT_ASKPASS_BASENAME, prepareTurnGitConfigEnv, resolveBytedcliAuditRunnerRuntime } from './core/cli-identity.js';
 import { workerCliExecutionReport } from './core/cli-execution-mode.js';
 import { prepareLarkToolEnv, usesLarkToolBinding, cleanupLarkToolBinding, larkToolBindingPath, resolveLarkToolDataDir, resolveIdentityStorageModel, larkToolLoopbackService, type WorkflowLarkBindingMode } from './core/lark-tool-binding.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
@@ -2483,9 +2483,8 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
     // GIT_CONFIG_COUNT and any per-bot/ambient numbered pair straight to git.
     prepareTurnGitConfigEnv(engineEnv, process.env.SESSION_DATA_DIR, cfg.sessionId, identityPolicy, log,
       engineIdentityModel,
-      engineIdentityModel === 'proven'
-        ? { appId: cfg.larkAppId, ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) }
-        : undefined);
+      { appId: cfg.larkAppId, ...(engineIdentityModel === 'proven'
+        ? { ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) } : {}) });
     if (boundLark) prepareLarkToolEnv({ env: engineEnv, dataDir: process.env.SESSION_DATA_DIR!,
       sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) });
     const protectedKeys = protectedMcpRedactedEnvKeys(cfg.protectedMcpPolicy);
@@ -52100,9 +52099,8 @@ async function spawnCliBody(
   // via SpawnOpts.gitConfigPairs.
   const gitConfigPairs = prepareTurnGitConfigEnv(childEnv, process.env.SESSION_DATA_DIR, cfg.sessionId, identityPolicy, log,
     childIdentityModel,
-    childIdentityModel === 'proven'
-      ? { appId: cfg.larkAppId, ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) }
-      : undefined,
+    { appId: cfg.larkAppId, ...(childIdentityModel === 'proven'
+      ? { ipcPort: parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT) } : {}) },
     { canonicalPaths: sandboxRequested, loopbackShared: spawnNetworkShape.loopbackShared, attestedLoopback, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, effectiveShell: perBotInjectEnv.SHELL ?? childEnv.SHELL });
   const preparedLarkToolBinding = boundLark ? prepareLarkToolEnv({ env: childEnv, effectivePath: perBotInjectEnv.PATH ?? childEnv.PATH, effectiveShell: perBotInjectEnv.SHELL ?? childEnv.SHELL, dataDir: process.env.SESSION_DATA_DIR!,
     sessionId: cfg.sessionId, appId: cfg.larkAppId, brand: cfg.brand, canonicalPaths: sandboxRequested, userNative: larkUserNative(cfg.larkToolTriggerUserAuth ?? cfg.triggerUserAuth) }) : undefined;
@@ -53674,6 +53672,7 @@ async function spawnCliBody(
       ]),
       readonlyRoots: [
         ...keepExisting([
+          ...resolveBytedcliAuditRunnerRuntime().readOnlyPaths,
           botmuxDependencyRoot,
           // Adapter-declared read-only host paths (e.g. traex/coco first-run
           // migration done-markers at ~/.trae root). Exposed read-only so the CLI
@@ -53800,6 +53799,9 @@ async function spawnCliBody(
       const profileDir = join(dataDir, 'read-isolation');
       mkdirSync(profileDir, { recursive: true });
       const profilePath = join(profileDir, `${cfg.sessionId}.sb`);
+      const { existingBytedcliInvocationRoot } = await import('./core/bytedcli-invocation-audit.js');
+      const auditRoot = existingBytedcliInvocationRoot(dataDir, cfg.sessionId);
+      if (auditRoot) policy.rules.push({ path: auditRoot, access: 'readWrite', source: 'internal' });
       writeFileSync(profilePath, compileToSeatbelt(policy), { mode: 0o600 });
       seatbeltProfilePath = profilePath;
       if (outbox) {

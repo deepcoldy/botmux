@@ -1,4 +1,5 @@
 import { currentBotCliFailureMessages, type CurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
+import { bytedcliConfigZh, bytedcliConfigEn } from './bytedcli-config-messages.js';
 
 function currentBotCliErrorLabels(locale: 'zh' | 'en') {
   const entries = Object.entries(currentBotCliFailureMessages).map(([code, labels]) =>
@@ -13,6 +14,7 @@ type DashboardMessages = Record<string, string>;
 export const DASHBOARD_LOCALE_STORAGE_KEY = 'botmux.dashboard.locale';
 
 const zh = {
+  ...bytedcliConfigZh,
   ...currentBotCliErrorLabels('zh'),
   'authUsers.platformNotDeployed': '平台尚未部署授权人员接口。请先升级平台，再刷新查看个人授权；当前无法确认授权人数。',
   'authUsers.platformUnbound': '当前 Bot 使用平台凭据，但本机尚未绑定平台。绑定后再查询。',
@@ -1374,6 +1376,9 @@ const zh = {
   'monitorRoom.terminalUnavailableHelp': '会话可能已关闭、还未启动 Web Terminal，或当前访问方式下没有可用代理端口。',
   'monitorRoom.updated': '更新 {time}',
   'nav.insights': '数据洞察',
+  'nav.bytedcliAudit': 'bytedcli 调用记录',
+  'workspace.cap.bytedcli-audit.summary': '查看会话中的 bytedcli 命令、执行身份与结果。',
+  'workspace.cap.bytedcli-audit.guide': '按会话、机器人、机器或用户身份筛选调用记录，并导出 JSON。',
   'insights.title': '数据洞察',
   'insights.refresh': '刷新',
   'insights.search': '搜索会话 / bot / 目录…',
@@ -4124,7 +4129,7 @@ const zh = {
   'botDefaults.bytedcliDiscovery.warning.default': '默认值仍由原生 CLI 应用；必填要求保守保留，分类时请考虑默认值。',
   'botDefaults.bytedcliDiscovery.warning.requirements': '命令含跨参数约束，未导入当前声明，由 CLI 检查。',
   'botDefaults.bytedcliDiscovery.warning.excluded_parameter': '此参数由宿主身份边界管理，未导入。',
-  'botDefaults.bytedcliRuleHelp': '输入完整业务命令路径，或编辑内置命令，配置执行身份、参数校验和读写分类。保存后立即用于本 Bot 的混合模式调用；删除配置恢复默认，宿主明确限制始终优先。',
+  'botDefaults.bytedcliRuleHelp': '填写命令路径，配置执行身份、参数校验和读写分类。保存后立即用于本 Bot 的混合模式调用；宿主明确限制始终优先。',
   'botDefaults.bytedcliRulePath': '命令路径',
   'botDefaults.bytedcliRulePathPlaceholder': 'bytedcli new-service inspect',
   'botDefaults.bytedcliRulePathHelp': '可省略 bytedcli；只填命令词，不填参数、通配符或 shell 语句。规则匹配此路径开头的调用，包括后续参数和子命令；重叠规则按禁用 > 执行人 > 机器身份生效。',
@@ -4157,7 +4162,6 @@ const zh = {
   'botDefaults.bytedcliParameters.classifiedHelp': "实际调用会先校验参数，再按声明确定读写分类；写调用保留写入审计、限额和防重复执行。多个约束同时命中时，未知或写分类优先。",
   'botDefaults.bytedcliParameters.noArguments': "不接受命令参数",
   'botDefaults.bytedcliPolicyEffect.conditional': '按参数分类',
-  'botDefaults.bytedcliRuleCustomLabel': '手动登记',
   'botDefaults.bytedcliRuleEdit': '编辑命令配置',
   'botDefaults.bytedcliRuleDelete': '删除 Bot 规则',
   'botDefaults.bytedcliRuleUnsupported': '宿主尚不支持手动登记命令，请更新 daemon 后刷新。',
@@ -7775,6 +7779,7 @@ const zh = {
 } satisfies DashboardMessages;
 
 const en: Record<keyof typeof zh, string> = {
+  ...bytedcliConfigEn,
   ...currentBotCliErrorLabels('en'),
   'authUsers.platformNotDeployed': 'The platform authorization roster API is not deployed. Upgrade the platform, then refresh. Authorization counts cannot be confirmed yet.',
   'authUsers.platformUnbound': 'This Bot uses platform credentials, but the machine is not bound. Bind it before checking.',
@@ -9132,6 +9137,9 @@ const en: Record<keyof typeof zh, string> = {
   'monitorRoom.terminalUnavailableHelp': 'The session may be closed, not started with a Web Terminal yet, or missing a reachable proxy port for this access mode.',
   'monitorRoom.updated': 'Updated {time}',
   'nav.insights': 'Data Insights',
+  'nav.bytedcliAudit': 'bytedcli invocations',
+  'workspace.cap.bytedcli-audit.summary': 'Review session commands, identities and results from bytedcli.',
+  'workspace.cap.bytedcli-audit.guide': 'Filter by session, bot, machine or user identity, and export JSON.',
   'insights.title': 'Data Insights',
   'insights.refresh': 'Refresh',
   'insights.search': 'Search session / bot / dir…',
@@ -11881,7 +11889,7 @@ const en: Record<keyof typeof zh, string> = {
   'botDefaults.bytedcliDiscovery.warning.default': 'The native CLI applies defaults. Required arguments are conservatively retained. Consider defaults when classifying effects.',
   'botDefaults.bytedcliDiscovery.warning.requirements': 'Cross-argument requirements are not imported. The CLI enforces them.',
   'botDefaults.bytedcliDiscovery.warning.excluded_parameter': 'The host identity boundary controls this parameter; it is not imported.',
-  'botDefaults.bytedcliRuleHelp': 'Enter a full business command path or edit a built-in command to configure identity, parameters and effect. Rules apply immediately to mixed-mode calls for this Bot. Deleting a rule restores defaults. Explicit host restrictions take precedence.',
+  'botDefaults.bytedcliRuleHelp': 'Enter a command path and configure its identity, parameters and effects. Saved rules immediately apply to mixed-mode calls for this Bot. Explicit host restrictions take precedence.',
   'botDefaults.bytedcliRulePath': 'Command path',
   'botDefaults.bytedcliRulePathPlaceholder': 'bytedcli new-service inspect',
   'botDefaults.bytedcliRulePathHelp': 'The bytedcli prefix is optional. Enter command words without arguments, wildcards or shell syntax. Rules match calls starting with this path, including later arguments and subcommands. Overlapping rules use deny > actor > machine.',
@@ -11914,7 +11922,6 @@ const en: Record<keyof typeof zh, string> = {
   'botDefaults.bytedcliParameters.classifiedHelp': "Calls validate arguments before classification. Writes retain durable audit, quotas and replay protection. Unknown or write declarations take precedence across matching policies.",
   'botDefaults.bytedcliParameters.noArguments': "No command arguments allowed",
   'botDefaults.bytedcliPolicyEffect.conditional': 'Conditional',
-  'botDefaults.bytedcliRuleCustomLabel': 'Manually registered',
   'botDefaults.bytedcliRuleEdit': 'Edit command rule',
   'botDefaults.bytedcliRuleDelete': 'Delete Bot rule',
   'botDefaults.bytedcliRuleUnsupported': 'The host does not support custom commands yet. Update the daemon and refresh.',
