@@ -26,7 +26,8 @@ import { shellQuote } from '../../core/cli-launch-mode.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
-import { claudeCompactionHookCommand, claudeStopFailureHookCommand, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { buildAuditedClaudeHooks } from '../hook-installer.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
@@ -1306,7 +1307,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, replyDelivery, solo, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1364,6 +1365,16 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // 全局即足够：Claude（含 cjadk / aiden 等启动器跑的真 claude）默认读 ~/.claude/settings.json，
       // 与 askUserQuestion hook 同源同渠道，比进程级更稳（还覆盖 adopt / 剥 --settings 的场景）。
       const inlineSettings: Record<string, unknown> = {};
+      if (substituteReadOnly === true) {
+        // No user/project/local settings or lifecycle commands are inherited.
+        // Audited Botmux hooks live only in this process-level JSON; provider env
+        // is merged into the child environment by the worker instead of argv.
+        args.push('--setting-sources', '');
+        inlineSettings.hooks = buildAuditedClaudeHooks(
+          hookCommandFor(variant.id), sessionReadyHookCommand(), userPromptHookCommand(),
+          claudeStopFailureHookCommand(), claudeCompactionHookCommand(),
+        );
+      }
       if (!disableCliBypass) {
         inlineSettings.skipDangerousModePermissionPrompt = true;
         inlineSettings.permissions = { defaultMode: 'bypassPermissions' };
@@ -1374,7 +1385,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // 的 bot 供应商配置会被用户全局 settings 静默改写。--settings 优先级高于
       // 用户/项目 settings 文件，是能把 bot env 顶到最上面的最稳渠道。
       const { [CLAUDE_NATIVE_WAKE_MARKER]: _inheritedWakeMarker, ...claudeSettingsEnv } = settingsEnv ?? {};
-      const hasSettingsEnv = Object.keys(claudeSettingsEnv).length > 0;
+      const hasSettingsEnv = substituteReadOnly !== true && Object.keys(claudeSettingsEnv).length > 0;
       if (hasSettingsEnv) inlineSettings.env = claudeSettingsEnv;
       // statusLine（仅 claude-code）：Claude 把 context_window / rate_limits 等 JSON 喂给
       // 这条命令的 stdin，`botmux statusline` 落盘到 `<DATA_DIR>/statusline/<sid>/`，
@@ -1419,6 +1430,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // env 仍经进程 env 传递，与旧行为一致。
       }
       const disallowedTools = ['EnterPlanMode', 'ExitPlanMode'];
+      if (substituteReadOnly === true) {
+        // This is a hard CLI deny list, not prompt guidance. In particular Bash
+        // stays denied even when bypassPermissions is used for unattended reads.
+        disallowedTools.push(
+          'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit',
+          'Agent', 'Task', 'CronCreate', 'CronDelete', 'Workflow',
+        );
+      }
       if (process.env[GOAL_ENV.V3_MARKER] === '1') {
         disallowedTools.push('AskUserQuestion');
       }
@@ -1445,8 +1464,11 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // Opt-in MCP isolation (bots.json `claudeCode.isolation`). Only for
       // claude-code itself, never for family variants. The process-level
       // --settings above is untouched: hooks still load from it.
-      if (variant.id === 'claude-code' && claudeCodeIsolation) {
-        args.push(...strictMcpConfigArgs(variant.stateJsonPath, claudeCodeIsolation));
+      const effectiveClaudeCodeIsolation = substituteReadOnly === true
+        ? { strictMcpConfig: true as const, allowedMcpServers: [] }
+        : claudeCodeIsolation;
+      if (variant.id === 'claude-code' && effectiveClaudeCodeIsolation) {
+        args.push(...strictMcpConfigArgs(claudeStateJsonPath ?? variant.stateJsonPath, effectiveClaudeCodeIsolation));
       }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone

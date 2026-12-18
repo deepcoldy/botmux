@@ -3029,6 +3029,19 @@ describe('bot-config store', () => {
     expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
   });
 
+  it('stores the sessionKeyProof opt-in, applies it at once, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('sessionkeyproof')!;
+    expect(spec.configKey).toBe('sessionKeyProof');
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'sessionKeyProof')?.on).toBe(false);
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().sessionKeyProof).toBe(true);
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBe(true);
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('sessionKeyProof');
+    expect(registry.getBot('app_default').config.sessionKeyProof).toBeUndefined();
+  });
+
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('larkUserOwnerFallback')!;

@@ -333,6 +333,7 @@ export const messages: Record<string, string> = {
   'card.status.tool_running': 'Running tools',
   'card.status.worker_alive': 'Worker process alive',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
+  'card.status.queued_messages': '{count} queued',
   'card.status.activity_progress_age': 'Last execution activity {seconds}s ago',
   'card.status.idle': 'Awaiting input',
   'card.status.idle_silent': '✓ Turn ended (AI determined no reply was needed) · Awaiting input',
@@ -2642,6 +2643,7 @@ export const messages: Record<string, string> = {
   // Fail closed: one bad field voids the whole header, so this reply is the
   // user's only feedback and must name the offending field.
   'daemon.cascade_unsupported': '⚠️ This session\'s backend (remote sandbox / adopted external session) cannot run several commands cascaded in one message — send them one by one.',
+  'daemon.substitute_policy_rejected': '⚠️ Substitute mode\'s safety policy cannot be hard-enforced in this session; the message was not sent to the CLI ({reason}). Start a new substitute topic/session or check the CLI, backend, transcript delivery and read-only settings. Full-permission fallback is not allowed.',
   'daemon.cascade_timeout': '⚠️ The CLI did not become idle within {seconds}s; the remaining {n} cascaded item(s) were sent as-is.',
   'daemon.cascade_worker_gone': '⚠️ The session ended in the middle of the cascade; the remaining {n} item(s) were not sent.',
   'daemon.cascade_busy': '⚠️ The previous cascade is still running; send this once it finishes.',
@@ -3206,6 +3208,8 @@ export const messages: Record<string, string> = {
   'card.btw_answer_from_screen': '_(Read from the terminal screen; a long answer may be incomplete.)_',
   'card.local_turn_resumed': '🖥️ Local terminal turn resumed (model was mid-output during the daemon restart)',
   'card.local_turn': '🖥️ Local terminal turn (typed directly in the adopted pane, synced to Lark)',
+  'codex.upgrade_steer_rejected': 'The original task ended or declined your follow-up during the upgrade. The message was not executed. Check the task before resending.',
+  'codex.upgrade_queue': 'After the upgrade, this message could not join the active task and is queued. Use /status for progress or /btw with a side question.',
   'card.codex_app_shared_turn': '🖥️ Codex App shared turn (synced to Lark)',
 
   // Scheduler announcements
@@ -3300,6 +3304,7 @@ export const messages: Record<string, string> = {
   'worker.final_output_undelivered': '⚠️ This turn’s reply was not posted: botmux could not confirm it came from the CLI process this thread runs now (the CLI process may have been replaced, e.g. across a botmux or session restart, or another process took over this session). It was held back so content from elsewhere is not posted here. {recovery}',
   'worker.final_output_undelivered_archived': 'The full reply is saved on the bot’s machine under {dir}; its file name starts with {stamp}, the time it was held back (`find {dir} -name "{stamp}*"` finds it). You can also check the web terminal, and resend your message if needed.',
   'worker.final_output_undelivered_unarchived': 'Check the web terminal for the full output, and resend your message if needed.',
+  'worker.substitute_owner_send_failed': '⚠️ Owner-identity delivery failed ({code}). This is an explicit Bot notice: the answer was not sent as the owner and the Bot will not impersonate them with a fallback copy. The original remains in the undelivered-reply recovery flow. Check the im-user-bridge plugin readiness/login and retry.',
   'worker.coco_session_dir_gone': '⚠️ The current CoCo session directory was deleted (e2e cleanup or a manual rm). Content written to events.jsonl lands on a stale inode the bridge can’t read. Restart CoCo and run /adopt again.',
   'worker.opencode_auto_needs_upgrade': 'This session uses {cliName} {version}, which does not support {flag}. If a tool is waiting for confirmation, respond in a writable terminal for this session or ask someone with access to help. Upgrade to {minVersion} or later to use this launch option.',
   'worker.cli_flag_needs_upgrade': '⚠️ {cliName} on this host is {version}, older than {minVersion}, and does not accept {flag}, so this launch leaves it out (older releases have no hook-trust prompt, so startup is unaffected). Upgrade to {minVersion} or later; if PATH carries several installs, check which one the bot runs (`which -a traex traecli`).',

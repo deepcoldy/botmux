@@ -9,7 +9,7 @@ if (process.env.BOTMUX_ATTESTATION_MUTATION_ROOT) process.chdir(process.env.BOTM
 
 function fixture(entryOverrides: Record<string, unknown> = {}) {
   const entry = { state: 'prepared', dispatchId: 'dispatch-original', turnId: 'om_original', dispatchAttempt: 3,
-    codexAppSteerable: true as const, replyTargetSenderOpenId: 'ou_original', replyTargetSenderIsBot: false,
+    codexAppSteerable: true as const, requesterOpenId: 'ou_original', requesterIsBot: false,
     ...entryOverrides,
   };
   const queue = new CodexAppTurnDispatchQueue(); queue.restore([entry]);

@@ -55,7 +55,9 @@ import type {
   PrincipalLaneWorktreeProof,
   Session,
   SessionEntryAgentHit,
+  SubstituteTrigger,
 } from '../types.js';
+import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
 import {
   decideLegacySourceMigration,
   lanePrincipalKey,
@@ -2510,6 +2512,9 @@ function initialEntryAgentHit(
 
 export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
+  /** Substitute launch/delivery authority frozen in the same transaction as the
+   * initial row; a later updateSession is not part of the safety boundary. */
+  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner'>;
   /** Internal receiving component only; public ingress bodies never map these fields. */
   freezeCreator?: boolean; creatorFacts?: CreatorBirthFacts; creatorBirth?: CreatorBirth; creatorBirthAlarm?: string;
 }
@@ -2767,6 +2772,7 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
+  freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
 }
 

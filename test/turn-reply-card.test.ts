@@ -37,6 +37,9 @@ it('keeps the initial answer compact while preserving stop and the final answer 
   const record: TurnReplyCardRecord = { ...key, ...input, version: 1, phase: 'working', createdAtMs: 1,
     nativeCot: true, progress: [], tools: [], usage: { context: null, tokens: null } };
   const initial = JSON.parse(buildTurnReplyCard(record, presentation));
+  const live = { ...presentation, executionLine: '工具执行中 · 本轮已运行 7 秒 · 排队 2 条' };
+  expect(buildTurnReplyCard(record, live)).toContain(live.executionLine);
+  expect(buildTurnReplyCard({ ...record, phase: 'completed' }, live)).not.toContain(live.executionLine);
   expect(initial.body.elements.some((e: any) => ['botmux_turn_status', 'botmux_turn_usage'].includes(e.element_id))).toBe(false);
   const controls = initial.body.elements.find((e: any) => e.element_id === 'botmux_reply_actions');
   const stop = controls.columns.flatMap((c: any) => c.elements).find((e: any) => e.tag === 'button');

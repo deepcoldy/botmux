@@ -22,6 +22,7 @@ import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../s
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
 export interface TurnReplyCardPresentation {
+  executionLine?: string;
   locale?: 'zh' | 'en';
   showProcess: boolean;
   showTools?: boolean;
@@ -249,7 +250,9 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   const toolCount = presentation.showProcess && presentation.showTools !== false ? record.tools.length : 0;
   const duration = record.durationMs !== undefined ? record.durationMs
     : !terminal && record.startedAtMs ? Date.now() - record.startedAtMs : undefined;
-  const title = [
+  const liveLine = record.phase === 'working' && !pendingAsks.length && !record.finalCard && presentation.showProcess
+    ? presentation.executionLine : undefined;
+  const title = liveLine ?? [
     pendingAsks.length ? (en ? 'Waiting for your response' : '等待你确认') : phaseLabels[record.phase],
     duration !== undefined ? `${(Math.max(0, duration) / 1000).toFixed(1)}s` : '',
   ].filter(Boolean).join(' · ');
@@ -474,7 +477,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         // Reuse the visible chrome text as the purpose-marker carrier so the
         // marker stamper does not append an otherwise empty Markdown row.
         { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', element_id: 'botmux_reply_footer',
-          text_size: 'notation', content: `<font color='grey'>${en ? 'Working…' : '正在处理…'}</font>` }] },
+          text_size: 'notation', content: `<font color='grey'>${liveLine ?? (en ? 'Working…' : '正在处理…')}</font>` }] },
         ...(controls?.columns ?? []),
       ] } as any);
   }

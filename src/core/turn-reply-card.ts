@@ -1,3 +1,4 @@
+import { codexAppExecutionLine } from './stream-card-activity.js';
 import { attachOncallGroupButton, prepareNativeOncallCard, recordOncallGroupDelivery } from '../im/lark/oncall-group.js';
 import { oncallSourceEnabled, OncallGroupStore } from '../services/oncall-group-store.js';
 import { join } from 'node:path';
@@ -410,8 +411,11 @@ export async function updateTurnReplyCard(
         fresh: event.kind === 'final' || event.kind === 'terminal',
         turnReceivedAtMs: ds.turnReceivedAtMs?.get(turnId),
       });
+      const locale = localeForBot(ds.larkAppId);
       const raw = buildTurnReplyCard(record, {
-        ...presentation, locale: localeForBot(ds.larkAppId), workingDir: ds.workingDir,
+        ...presentation, locale, workingDir: ds.workingDir,
+        executionLine: cli === 'codex-app' && record.phase === 'working' && !record.finalCard
+          ? codexAppExecutionLine(ds, locale, record) : undefined,
         showProcess: options.forceVisible || ds.cotForced || presentation.showProcess,
         showLiveUsage: normalizeUsageDisplay(cfg) === 'streaming',
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true,
