@@ -145,6 +145,9 @@ export class WecomBridge {
   readonly pendingStopMarks = new Map<string, WecomPendingStopMarks>();
   /** Tasks (`streamId`) currently marked `stopRequested` only by pending off-lane `/stop` fast paths. Memory only. */
   readonly pendingTaskStops = new Map<string, WecomPendingTaskStop>();
+  /** Last queued whole-group /revoke per chat. The serial lane decides every
+   * earlier one first. Schedules run off the lane and must not overtake it. */
+  readonly pendingGroupRevocations = new Map<string, AbortSignal>();
   /** Deterministic synthetic Worker message ids whose `receive` admission is
    *  still queued/running. The tick retry sweep must not enqueue a second
    *  admission for the same durable `pendingWorker` intent. Memory only. */

@@ -102,12 +102,15 @@ it('delivers a signed Dashboard schedule on the original group socket and waits 
       expect(row).toMatchObject({ groups: [{ chatId }], tasks: [] });
       return row;
     }, { timeout: 10_000 });
-    const create = { action: 'create' as const, name: 'Sample', schedule: 'every 1h', prompt: 'fixture-input', chatId };
+    const create = { action: 'create' as const, createRequestId: 'a'.repeat(32),
+      name: 'Sample', schedule: 'every 1h', prompt: 'fixture-input', chatId };
     expect(await dashboard.schedule(bot.connectionId, { ...create, chatId: 'unknown' }))
       .toMatchObject({ ok: false, error: 'wecom_schedule_group_unavailable' });
     const created = await dashboard.schedule(bot.connectionId, create);
     if (!created.ok || !created.task) throw Error('missing created task');
     const id = created.task.id;
+    expect(await dashboard.schedule(bot.connectionId, create)).toMatchObject({ ok: true, task: { id } });
+    expect((await dashboard.listSchedules()).bots[0].tasks).toHaveLength(1);
     const run = { action: 'run' as const, id, expectedRevision: created.task.revision };
     expect(await dashboard.schedule(bot.connectionId, run)).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(socket.deliveries).toHaveLength(1), { timeout: 10_000 });

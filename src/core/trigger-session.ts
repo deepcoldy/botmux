@@ -84,6 +84,7 @@ import { selectEntryAgent } from './entry-agent.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
+import type { NativeGatewayScheduleRegistration } from './native-gateway-contract.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
 
 export interface TriggerSessionDeps {
@@ -3401,6 +3402,7 @@ async function dispatchSessionTurn(
       // runs on (fork increments from the current max), so the exit handler can
       // ignore a later generation that already moved on.
       if (idempotencyKey && idempotencyLease) {
+        if (nativeSchedule) newDs.nativeScheduleRegistration = { idempotencyKey, triggerId };
         const dispatchedGeneration = Math.max(
           newDs.workerGeneration ?? 0,
           newDs.session.workerGeneration ?? 0,
@@ -3539,6 +3541,33 @@ async function dispatchSessionTurn(
   };
 }
 
+function withFreshTriggerLock<T>(deps: TriggerSessionDeps, key: string, action: () => Promise<T> | T): Promise<T> {
+  return withActiveSessionKeyLock(deps.activeSessions, `\u0000fresh-trigger:${deps.larkAppId}:${key}`, action);
+}
+
+/** Wait behind an in-flight POST, including one still queued for bot admission.
+ * The lookup itself never dispatches or takes over the idempotency lease. */
+export function lookupNativeScheduleRegistration(
+  deps: TriggerSessionDeps,
+  key: string,
+): Promise<NativeGatewayScheduleRegistration | undefined> {
+  return withFreshTriggerLock(deps, key, () => {
+    let match: NativeGatewayScheduleRegistration | undefined;
+    for (const ds of deps.activeSessions.values()) {
+      const registration = ds.nativeScheduleRegistration;
+      if (!registration || registration.idempotencyKey !== key || ds.larkAppId !== deps.larkAppId
+        || ds.session.larkAppId !== deps.larkAppId || ds.session.status !== 'active'
+        || !ds.chatId.startsWith('http_async_')) continue;
+      if (match || ds.latestAsyncTriggerId !== registration.triggerId) return undefined;
+      match = {
+        ok: true, ...registration, sessionId: ds.session.sessionId,
+        pending: ds.asyncTriggerResults?.get(registration.triggerId)?.status === 'pending',
+      };
+    }
+    return match;
+  });
+}
+
 export async function triggerSessionTurn(
   req: TriggerRequest,
   deps: TriggerSessionDeps,
@@ -3576,7 +3605,7 @@ export async function triggerSessionTurn(
   // chooses an Agent or creates a provisional session of its own.
   const freshKey = req.options?.idempotencyKey?.trim();
   const result = freshKey
-    ? await withActiveSessionKeyLock(deps.activeSessions, `\u0000fresh-trigger:${deps.larkAppId}:${freshKey}`, admit)
+    ? await withFreshTriggerLock(deps, freshKey, admit)
     : await admit();
   // Echo the steer AUTHORIZATION at the single response chokepoint (the many
   // buildAsyncQueuedResponse sites stay untouched). Skip an idempotent REUSE:

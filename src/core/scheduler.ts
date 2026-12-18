@@ -1,4 +1,4 @@
-import { Cron } from 'croner';
+import { Cron, CronDate } from 'croner';
 import { randomUUID } from 'node:crypto';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { realpathSync } from 'node:fs';
@@ -1133,7 +1133,9 @@ function markRuntimeRun(
     const consumedByRun = (finiteComplete || task.parsed.kind === 'once') && !manualPauseInFlight;
     const settled: ScheduledTask = {
       ...task,
-      lastRunAt: new Date().toISOString(),
+      // A gateway ACK may arrive across a DST transition. Keep the claim
+      // time that produced nextRunAt, consistent with the run's startedAt.
+      lastRunAt: task.nativeGroupRevision && task.lastRunAt ? task.lastRunAt : new Date().toISOString(),
       lastStatus: success ? 'ok' : 'error',
       lastError: success ? undefined : error,
       lastDeliveryError: deliveryError ?? (deliveryAlreadyCounted ? task.lastDeliveryError : undefined),
@@ -2288,6 +2290,35 @@ export function extractScheduleModifiers(prompt: string): {
 
 // ─── next-run computation ───────────────────────────────────────────────────
 
+/** Replay Croner's first planned occurrence across a clock change. Search
+ * the preceding day for the last second before the offset changed (at most
+ * 17 bisections), irrespective of cron frequency or the size of the gap. */
+function firstCronAcrossClockChange(job: Cron, at: number, since?: number): Date | null {
+  const format = new Intl.DateTimeFormat('en', { timeZone: job.options.timezone, timeZoneName: 'longOffset' });
+  const offset = (sec: number) => format.formatToParts(sec * 1000).find(p => p.type === 'timeZoneName')?.value;
+  let after = Math.floor(at / 1000);
+  let before = after - 24 * 60 * 60;
+  if (since !== undefined && Number.isFinite(since)) before = Math.max(before, Math.floor(since / 1000));
+  if (before >= after) return null;
+  const previous = offset(before);
+  if (previous === offset(after)) return null;
+  while (after - before > 1) {
+    const middle = Math.floor((before + after) / 2);
+    if (offset(middle) === previous) before = middle;
+    else after = middle;
+  }
+  return job.nextRun(new Date(before * 1000));
+}
+
+/** In a repeated hour Croner can return the first pass's UTC instant.
+ * Continue from the last wall time reached before the clock rolled back. */
+function nextCronAfter(job: Cron, now: number): Date | null {
+  const next = job.nextRun(new Date(now));
+  if (!next || next.getTime() > now) return next;
+  const resumed = firstCronAcrossClockChange(job, now);
+  return resumed && resumed.getTime() > now ? resumed : null;
+}
+
 /** Compute the next run time for a parsed schedule. Returns ISO string, or null if exhausted. */
 export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): string | null {
   const now = Date.now();
@@ -2314,7 +2345,7 @@ export function computeNextRun(parsed: ParsedSchedule, lastRunAt?: string): stri
     if (!parsed.expr) return null;
     try {
       const job = new Cron(parsed.expr, { timezone: scheduleTimeZone() });
-      const next = job.nextRun(new Date(now));
+      const next = nextCronAfter(job, now);
       return next ? next.toISOString() : null;
     } catch {
       return null;
@@ -2332,8 +2363,8 @@ function computeGraceSeconds(parsed: ParsedSchedule): number {
   } else if (parsed.kind === 'cron' && parsed.expr) {
     try {
       const job = new Cron(parsed.expr, { timezone: scheduleTimeZone() });
-      const first = job.nextRun(new Date());
-      const second = first ? job.nextRun(first) : null;
+      const first = nextCronAfter(job, Date.now());
+      const second = first ? nextCronAfter(job, first.getTime()) : null;
       periodSec = first && second ? (second.getTime() - first.getTime()) / 1000 : MIN_GRACE_SECONDS;
     } catch {
       periodSec = MIN_GRACE_SECONDS;
@@ -2402,6 +2433,35 @@ export function reconcileDurableClaimedTask(
 
 // ─── Tick loop ──────────────────────────────────────────────────────────────
 
+function needsCronRealign(task: ScheduledTask, timezone: string, now: number, mode: 'startup' | 'live'): boolean {
+  if (!taskBelongsToThisDaemon(task) || (durableScheduleGate && finiteRepeatTimes(task))) return false;
+  if (!task.nextRunAt) return mode === 'live';
+  const planned = Date.parse(task.nextRunAt);
+  const due = planned <= now;
+  // Lark historically catches up overdue jobs even after a zone change.
+  const larkCatchUp = mode === 'startup' && due && !task.nativeGroupRevision;
+  if (!task.parsed.expr || !Number.isFinite(planned)) return !larkCatchUp;
+  try {
+    const job = new Cron(task.parsed.expr, { timezone });
+    if (job.match(task.nextRunAt)) {
+      // A future occurrence may have an earlier predecessor in the new zone.
+      if (!due) return true;
+      // Both passes of a repeated hour match. Round-trip the wall clock
+      // through Croner to identify the one instant it actually schedules.
+      const canonical = new CronDate(new Date(planned), timezone).getTime();
+      if (larkCatchUp) return canonical < planned && canonical <= Date.parse(task.lastRunAt ?? '');
+      return canonical !== planned;
+    }
+    if (larkCatchUp) return false;
+    // A 02:30 shifted to 03:30 by a spring gap fails match(). It can only
+    // belong to a plan made before the jump, never to a later creation/run.
+    const since = Date.parse(task.lastRunAt ?? task.createdAt);
+    return firstCronAcrossClockChange(job, Math.min(planned, now), since)?.getTime() !== planned;
+  } catch {
+    return false; // A malformed legacy cron must not block other tasks.
+  }
+}
+
 async function tick(): Promise<void> {
   retryPendingDurableSettlements();
   for (const retry of pendingNativeSettlements.values()) retry();
@@ -2411,17 +2471,7 @@ async function tick(): Promise<void> {
   // Re-align to a changed effective timezone before the fire loop.
   const tz = scheduleTimeZone();
   if (lastTickTz !== null && lastTickTz !== tz) {
-    applyCronRealign(planCronRealign(tasks, task => {
-      if (!taskBelongsToThisDaemon(task) || (durableScheduleGate && finiteRepeatTimes(task))) return false;
-      // An occurrence due in both zones still belongs to the catch-up loop
-      // below. Recomputing from now would silently skip it and its ledger entry.
-      if (!task.nextRunAt || Date.parse(task.nextRunAt) > now || !task.parsed.expr) return true;
-      try {
-        return !new Cron(task.parsed.expr, { timezone: tz }).match(task.nextRunAt);
-      } catch {
-        return false; // A malformed legacy cron must not block other tasks.
-      }
-    }));
+    applyCronRealign(planCronRealign(tasks, task => needsCronRealign(task, tz, now, 'live')));
     // Authority writes do not mutate the snapshots already read. A cron time
     // due in the old zone must not fire in this tick after we moved it.
     tasks = runtimeTasks();
@@ -2747,6 +2797,9 @@ const pendingNativeSettlements = new Map<string, () => void>();
 
 function settleDispatch(task: ScheduledTask, runId: string, settle: () => void): void {
   if (!task.nativeGroupRevision) return settle();
+  // Recovery already chose this run's outcome. Only its queued write may
+  // retry it, even if a stopped gateway completes while SQLite is busy.
+  if (pendingNativeSettlements.has(runId)) return;
   function attempt() {
     try {
       if (!runOutcomeStale(runtimeTask(task.id), runId)) settle();
@@ -2997,15 +3050,7 @@ export function startScheduler(options: {
   // during downtime, before the live-change detector could see it.
   const startupNow = Date.now();
   const timezone = scheduleTimeZone();
-  applyCronRealign(planCronRealign(
-    tasks,
-    t => {
-      if (!taskBelongsToThisDaemon(t) || (durableScheduleGate && finiteRepeatTimes(t)) || !t.nextRunAt) return false;
-      if (Date.parse(t.nextRunAt) > startupNow) return true;
-      if (!t.nativeGroupRevision || !t.parsed.expr) return false;
-      return !new Cron(t.parsed.expr, { timezone }).match(t.nextRunAt);
-    },
-  ));
+  applyCronRealign(planCronRealign(tasks, task => needsCronRealign(task, timezone, startupNow, 'startup')));
   // Seed lastTickTz so the first tick doesn't redundantly re-align what we just did.
   lastTickTz = timezone;
 

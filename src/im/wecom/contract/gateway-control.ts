@@ -61,6 +61,8 @@ export interface WecomScheduleRequest {
   schedule?: string;
   prompt?: string;
   chatId?: string;
+  /** Stable for one new draft, including retries after a lost response. */
+  createRequestId?: string;
   /** Definition seen when opening the editor or requesting a manual run. */
   expectedRevision?: string;
   /** Only sent after the operator confirms a possibly delivered run. */
@@ -77,11 +79,13 @@ export function isWecomScheduleRequest(value: unknown): value is WecomScheduleRe
     return false;
   }
   if (action !== 'list' && action !== 'create' && (typeof id !== 'string' || !id)) return false;
+  if (action === 'create' && !Object.hasOwn(value, 'createRequestId')) return false;
   const needsRevision = action === 'update' || action === 'run';
   if (needsRevision && !Object.hasOwn(value, 'expectedRevision')) return false;
   return Object.entries(value).every(([key, field]) => {
     if (key === 'action') return true;
     if (key === 'id') return action !== 'list' && action !== 'create' && typeof field === 'string';
+    if (key === 'createRequestId') return action === 'create' && typeof field === 'string' && /^[a-f0-9]{32}$/.test(field);
     if (key === 'expectedRevision') return needsRevision && typeof field === 'string' && /^[a-f0-9]{64}$/.test(field);
     if (key === 'confirmRunId') return action === 'run' && typeof field === 'string' && field.length > 0 && field.length <= 128;
     if (key === 'limit' || key === 'offset') return action === 'logs' && Number.isSafeInteger(field) && field >= 0;

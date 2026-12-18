@@ -8,6 +8,7 @@ import type { NativeAskState } from '../native-ask.js';
 import type {
   NativeGatewayAskSnapshot,
   NativeGatewayAskCallback,
+  NativeGatewayScheduleRegistration,
   NativeGatewaySendKind,
   NativeGatewaySendSettlement,
   NativeGatewaySendSnapshot,
@@ -47,10 +48,14 @@ export interface BridgeTransport {
   replyToTopic?(context: {topicId: string; postId: string; replyId?: string}, text: string): Promise<void>;
 }
 
+/** The guard invokes dispatch in the same turn as its last authorization check. */
+export type WecomTriggerGuard = (dispatch: () => Promise<TriggerResponse>) => Promise<TriggerResponse>;
+
 export interface WecomCore {
   asks?(sessionId: string, triggerId: string): Promise<NativeGatewayAskSnapshot[]>;
   answerAsk?(sessionId: string, body: NativeGatewayAskCallback): Promise<{ outcome: string; answers?: string[][] }>;
-  trigger(request: TriggerRequest): Promise<TriggerResponse>;
+  trigger(request: TriggerRequest, guard?: WecomTriggerGuard): Promise<TriggerResponse>;
+  scheduleRegistration?(key: string): Promise<NativeGatewayScheduleRegistration>;
   result(sessionId: string, triggerId: string): Promise<TriggerResponse>;
   interrupt(sessionId: string, triggerId: string): Promise<void>;
   slash?(sessionId: string, command: string): Promise<void>;

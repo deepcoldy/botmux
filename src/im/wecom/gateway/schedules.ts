@@ -3,10 +3,12 @@
  * existing instance lock. The managed core is only the executor. In particular
  * its bot id, JSON files and Lark scheduler cannot authorize these deliveries.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as scheduler from '../../../core/scheduler.js';
 import { ScheduleAuthorityStore } from '../../../services/schedule-authority-store.js';
-import { appendScheduleRunLog, queryScheduleRunLogs } from '../../../services/schedule-run-log-store.js';
+import {
+  appendScheduleRunLog, findScheduleRunTrigger, queryScheduleRunLogs, type ScheduleRunLogEntry,
+} from '../../../services/schedule-run-log-store.js';
 import { setScheduleScope } from '../../../services/schedule-store.js';
 import type { ScheduledTask } from '../../../types.js';
 import { scheduleTimeZone } from '../../../utils/timezone.js';
@@ -62,17 +64,24 @@ function validTime(schedule: string): boolean {
   }
 }
 
-function writeLog(scope: string, id: string, context: scheduler.ScheduleExecutionContext, error?: string): void {
+function logEntry(id: string, context: scheduler.ScheduleExecutionContext, error?: string): ScheduleRunLogEntry {
+  return {
+    id: context.runId, taskId: id, trigger: context.trigger, startedAt: context.startedAt,
+    finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - Date.parse(context.startedAt)),
+    outcome: error ? 'error' : 'model_dispatched', precondition: 'none', additionalPrompt: false,
+    errorCode: error, error,
+  };
+}
+
+function writeLog(scope: string, entry: ScheduleRunLogEntry, retry = false): boolean {
   try {
-    appendScheduleRunLog({
-      id: context.runId, taskId: id, trigger: context.trigger, startedAt: context.startedAt,
-      finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - Date.parse(context.startedAt)),
-      outcome: error ? 'error' : 'model_dispatched', precondition: 'none', additionalPrompt: false,
-      errorCode: error, error,
-    }, scope);
+    if (retry && findScheduleRunTrigger(entry.taskId, entry.id, scope)) return true;
+    appendScheduleRunLog(entry, scope);
+    return true;
   } catch {
     // A history I/O failure after an ACK is never a reason to retry a send.
     console.error('[wecom] 无法写入定时任务执行记录');
+    return false;
   }
 }
 
@@ -85,9 +94,9 @@ function interruptedRun(scope: string, task: ScheduledTask) {
         if (entry.outcome === 'model_dispatched') return { success: true } as const;
         return { success: false, error: entry.errorCode ?? uncertain } as const;
       }
-      writeLog(scope, id, {
+      writeLog(scope, logEntry(id, {
         runId: lastRunId, startedAt: lastRunAt, trigger: task.nativeRunTrigger ?? 'scheduler',
-      }, uncertain);
+      }, uncertain));
     } catch { /* No trustworthy confirmation for this exact run. */ }
   }
   return { success: false, error: uncertain } as const;
@@ -101,8 +110,16 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
   const scope = 'wecom_' + wecomScheduleConnectionId(connectionId, botId, coreIdentity);
   const authority = ScheduleAuthorityStore.open(botRoot);
   const stopSignal = new AbortController();
-  const executing = new Set<string>();
+  // null until the outcome is known. Keep a failed write only until cleanup
+  // finishes or the gateway stops, whichever comes first.
+  const executing = new Map<string, ScheduleRunLogEntry | null>();
   const usable = () => !stopSignal.signal.aborted && !bridge.halted && !bridge.poisoned && connected();
+
+  function finishLog(runId: string): void {
+    const pending = executing.get(runId);
+    executing.delete(runId);
+    if (pending) writeLog(scope, pending, true);
+  }
 
   async function execute(task: ScheduledTask, context: scheduler.ScheduleExecutionContext): Promise<void> {
     const { id, chatId, nativeGroupRevision: revision } = task;
@@ -116,24 +133,30 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
       return usable() && !!live && live.chatId === chatId && live.nativeGroupRevision === revision
         && (live.enabled || live.manualRunAuthorization?.runId === context.runId);
     };
-    let error: string | undefined;
+    // Preserve the last ACK or known failure even if interrupt/close hangs.
+    // Deletion retires this run so a late ACK cannot resurrect its history.
+    const record = (error?: string) => {
+      if (executing.get(context.runId) !== null || stopSignal.signal.aborted) return;
+      const entry = logEntry(id, context, error);
+      if (writeLog(scope, entry)) executing.delete(context.runId);
+      else executing.set(context.runId, entry);
+    };
     try {
       if (!ownsClaim()) throw new Error('wecom_schedule_cancelled');
-      executing.add(context.runId);
+      executing.set(context.runId, null);
       if (!revision || task.chatType !== 'group' || !usable()) throw new Error(unavailable.error);
       await bridge.executeSchedule({
         chatId, revision, prompt: task.prompt, runId: context.runId, stillCurrent, signal: stopSignal.signal,
+        onOutcome: record,
       });
     } catch (cause) {
-      error = cause instanceof Error && /^wecom_schedule_[a-z_]+$/.test(cause.message)
+      const error = cause instanceof Error && /^wecom_schedule_[a-z_]+$/.test(cause.message)
         ? cause.message : 'wecom_schedule_execution_failed';
+      record(error);
+      throw new Error(error);
+    } finally {
+      finishLog(context.runId);
     }
-    // A late completion must not resurrect a deleted history. Avoid a SQLite
-    // read between ACK and receipt: a read failure cannot undo a delivery.
-    if (executing.delete(context.runId) && !stopSignal.signal.aborted) {
-      writeLog(scope, id, context, error);
-    }
-    if (error) throw new Error(error);
   }
 
   function request(input: WecomScheduleRequest): WecomScheduleResult {
@@ -162,18 +185,34 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
         || prompt.includes('\0') || !schedule || schedule.length > 128 || !input.chatId) return invalid;
       const grant = grants.get(input.chatId);
       if (!grant) return noGroup;
-      if ((!task || schedule !== task.schedule) && !validTime(schedule)) return invalidTime;
       const fields = { name, prompt, schedule, chatId: input.chatId };
       const binding = { nativeGroupRevision: grant };
       if (!task) {
+        // One draft maps to one SQLite primary key in this connection. A
+        // retry finds the actual row, including its original relative time.
+        // Never resurrect a tombstone or overwrite an intervening edit.
+        if (!input.createRequestId) return invalid;
+        const taskId = 'wc_' + createHash('sha256').update(JSON.stringify([scope, input.createRequestId]))
+          .digest('hex').slice(0, 32);
+        const existing = authority.getRecord(scope, taskId);
+        if (existing) {
+          const prior = existing.task;
+          if (existing.kind !== 'direct' || existing.state === 'revoked' || prior.nativeGroupRevision !== grant
+            || prior.chatId !== fields.chatId || prior.name !== name || prior.prompt !== prompt || prior.schedule !== schedule) {
+            return stale;
+          }
+          return { ok: true, task: snapshot(prior) };
+        }
+        if (!validTime(schedule)) return invalidTime;
         const workingDir = bridge.policy().workingDirectory;
         if (!workingDir) return unavailable;
         const created = scheduler.addTask({
-          ...fields, id: 'wc_' + randomUUID().replaceAll('-', ''), workingDir,
+          ...fields, id: taskId, workingDir,
           larkAppId: scope, chatType: 'group', owner: { kind: 'ownerless' },
         }, binding);
         return { ok: true, task: snapshot(created) };
       }
+      if (schedule !== task.schedule && !validTime(schedule)) return invalidTime;
       if (!scheduler.updateTask(task.id, fields, binding).ok) return invalidTime;
     } else {
       if (!task) return missing;
@@ -210,6 +249,7 @@ export function startWecomSchedules(bridge: WecomBridge, botRoot: string, connec
 
   function stop(): void {
     if (stopSignal.signal.aborted) return;
+    for (const runId of executing.keys()) finishLog(runId);
     stopSignal.abort();
     scheduler.stopScheduler();
     scheduler.setScheduleAuthorityUnavailable(unavailable.error);

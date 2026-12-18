@@ -615,6 +615,7 @@ import {
   writeRoleProfileEntry,
 } from '../services/role-profile-store.js';
 import {
+  lookupNativeScheduleRegistration,
   settleAsyncDeferredLaunchFailure,
   settleFreshAsyncMemoryRejection,
   triggerSessionTurn,
@@ -11357,6 +11358,17 @@ ipcRoute('POST', '/api/sessions/:sessionId/react-as-user', async (req, res, para
     defaultLarkAppId: () => cachedLarkAppId,
     forbiddenPorts: () => daemonImUserBridgeForbiddenPorts(req),
   });
+});
+
+// A lost HTTP response does not authorize another trigger. Only the original
+// gateway can locate its still-live disposable session on this same core boot.
+ipcRoute('GET', NATIVE_GATEWAY_ROUTE_PATTERNS.scheduleRegistration, async (_req, res, params) => {
+  const missing = () => jsonRes(res, 404, { ok: false, error: 'not_found' });
+  const activeSessions = getActiveSessionsRegistry();
+  if (!isNativeGatewayCoreProcess() || !nativeGatewayResponseProofs.has(res)
+    || !cachedLarkAppId || !activeSessions) return missing();
+  const registration = await lookupNativeScheduleRegistration({ larkAppId: cachedLarkAppId, activeSessions }, params.key);
+  return registration ? jsonRes(res, 200, registration) : missing();
 });
 
 // Authenticated host API; deliberately outside the core-only public allowlist.

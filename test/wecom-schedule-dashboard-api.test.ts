@@ -104,7 +104,11 @@ describe('Dashboard WeCom schedules via signed loopback control', () => {
     ]);
     expect(JSON.stringify(list.body)).not.toContain('FIXTURE_SECRET');
     const id = list.body.bots[0].connectionId;
-    const input = { action: 'create', name: 'Example', chatId: 'group-0', schedule: '0 9 * * *', prompt: '示'.repeat(8000) };
+    const draft = { action: 'create', name: 'Example', chatId: 'group-0', schedule: '0 9 * * *', prompt: '示'.repeat(8000) };
+    const input = { ...draft, createRequestId: '1'.repeat(32) };
+    expect((await call(id, draft)).status).toBe(400);
+    expect((await call(id, { ...draft, createRequestId: '../bad' })).status).toBe(400);
+    expect((await call(id, { action: 'pause', id: 'task', createRequestId: input.createRequestId })).status).toBe(400);
     expect((await call(id, { action: 'delete' })).status).toBe(400);
     for (const extra of [{ ownerOpenId: 'foreign' }, { port: b.target.port }, { chatIds: ['group-1'] }, { workingDir: '/tmp' }]) {
       expect((await call(id, { ...input, ...extra })).status).toBe(400);

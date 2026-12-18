@@ -1645,6 +1645,8 @@ export function SchedulesPage() {
   // 每次打开表单时递增，强制 ScheduleFormModal 重挂载以重置全部表单状态
   const [formNonce, setFormNonce] = useState(0);
   const formGeneration = useRef(0);
+  const wecomCreateRequestId = useRef('');
+  const [unconfirmedCreateBot, setUnconfirmedCreateBot] = useState<string>();
   const savesInFlight = useRef(new Set<string | null>());
   const [savingScheduleIds, setSavingScheduleIds] = useState<ReadonlySet<string | null>>(new Set());
   const [bots, setBots] = useState<ScheduleBotOption[]>([]);
@@ -1897,6 +1899,8 @@ export function SchedulesPage() {
   }
 
   function openForm(mode: 'create' | 'edit' | 'clone', row: ScheduleRow | null): void {
+    wecomCreateRequestId.current = '';
+    setUnconfirmedCreateBot(undefined);
     setFormMode(mode);
     setEditing(mode === 'edit' ? row : null);
     setCloning(mode === 'clone' ? row : null);
@@ -1956,6 +1960,10 @@ export function SchedulesPage() {
     const generation = formGeneration.current;
     const isEditSubmit = formMode === 'edit' && editing !== null;
     const isCloneSubmit = formMode === 'clone';
+    const createBot = !isEditSubmit && 'connectionId' in data ? data.connectionId : undefined;
+    // Gateways deduplicate per connection. After a lost reply, the same draft
+    // cannot be submitted to a different bot (including a Lark bot).
+    if (unconfirmedCreateBot && createBot !== unconfirmedCreateBot) return;
     const responseVersion = isEditSubmit ? store.scheduleVersion(editing.id) : 0;
     const saveKey = activeSaveKey;
     if (!formOpen || savesInFlight.current.has(saveKey)) return;
@@ -1966,7 +1974,15 @@ export function SchedulesPage() {
     function submitSchedule(): Promise<Response> {
       if ('connectionId' in data) {
         const { connectionId, ...fields } = data;
-        if (!isEditSubmit) return postWecomSchedule(connectionId, { action: 'create', ...fields });
+        if (!isEditSubmit) {
+          // One key per create or clone draft. An edit after a lost reply must
+          // let the gateway detect a conflict instead of issuing a second key.
+          wecomCreateRequestId.current ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+            byte => byte.toString(16).padStart(2, '0')).join('');
+          return postWecomSchedule(connectionId, {
+            action: 'create', createRequestId: wecomCreateRequestId.current, ...fields,
+          });
+        }
         if (editing.wecom?.connectionId !== connectionId) throw new Error('wecom_schedule_connection_not_found');
         return postWecomSchedule(connectionId, {
           action: 'update', id: editing.wecom.taskId, expectedRevision: editing.wecom.revision, ...fields,
@@ -2043,22 +2059,29 @@ export function SchedulesPage() {
       });
     }
 
+    function showUnconfirmed(): void {
+      if (generation !== formGeneration.current) {
+        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
+        return;
+      }
+      if (createBot) setUnconfirmedCreateBot(createBot);
+      setFormError(tr(createBot ? 'schedules.wecom.createUnconfirmed' : 'schedules.form.saveUnconfirmed'));
+    }
+
     try {
       const r = await submitSchedule();
       const receipt = await readScheduleMutationReceipt(r);
       // 代际守卫只阻止旧回执写入「当前」表单（关闭后重开的新草稿）；
       // 请求并未被取消，旧操作自身的全局结果反馈仍要发出——用户取消的只是表单。
       const isCurrentGeneration = generation === formGeneration.current;
-      if (receipt.kind === 'unconfirmed') {
-        if (isCurrentGeneration) {
-          setFormError(tr('schedules.form.saveUnconfirmed'));
-        } else {
-          toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
-        }
+      if (receipt.kind === 'unconfirmed' || (createBot && (r.status === 408 || r.status >= 500))) {
+        showUnconfirmed();
         return;
       }
       if (receipt.kind === 'rejected') {
-        const error = 'connectionId' in data ? wecomScheduleError(receipt.error) : receipt.error;
+        const error = createBot && receipt.error === 'wecom_schedule_stale'
+          ? tr('schedules.wecom.createStale')
+          : 'connectionId' in data ? wecomScheduleError(receipt.error) : receipt.error;
         const formMessage = error === 'too_many_target_chats'
           ? tr('schedules.form.errTooManyChats', { limit: MAX_SCHEDULE_TARGET_CHATS })
           : error === 'multiple_chats_task_unsupported'
@@ -2088,11 +2111,7 @@ export function SchedulesPage() {
         { kind: 'success' },
       );
     } catch {
-      if (generation === formGeneration.current) {
-        setFormError(tr('schedules.form.saveUnconfirmed'));
-      } else {
-        toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
-      }
+      showUnconfirmed();
     } finally {
       if ('connectionId' in data) void wecom.refresh();
       savesInFlight.current.delete(saveKey);
@@ -2288,6 +2307,7 @@ export function SchedulesPage() {
         editing={editing}
         cloning={cloning}
         saving={savingScheduleIds.has(activeSaveKey)}
+        botLocked={Boolean(unconfirmedCreateBot)}
         error={formError}
         bots={schedulesReady ? bots : []}
         wecomBots={wecom.bots}
@@ -2526,6 +2546,7 @@ export function ScheduleFormModal(props: {
   editing: ScheduleRow | null;
   cloning?: ScheduleRow | null;
   saving?: boolean;
+  botLocked?: boolean;
   error: string | null;
   bots: ScheduleBotOption[];
   wecomBots?: WecomScheduleBot[];
@@ -3312,6 +3333,7 @@ export function ScheduleFormModal(props: {
               label={tr('schedules.form.bot')}
               options={botSearchOptions}
               value={botKey}
+              disabled={props.botLocked || (isWecom && props.saving)}
               valueLabel={bots.find(b => b.larkAppId === larkAppId)?.botName ?? source?.botName ?? larkAppId}
               placeholder={tr('schedules.form.botSelectPlaceholder')}
               searchPlaceholder={tr('schedules.form.botSearchPlaceholder')}

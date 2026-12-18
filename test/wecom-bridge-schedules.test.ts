@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type WebSocket from 'ws';
 import { WecomBridge, type WecomBridgePolicy } from '../src/im/wecom/gateway/bridge.js';
+import { WecomHttpCore } from '../src/im/wecom/gateway/core-client.js';
 import { WECOM_TASK_RETENTION_MS } from '../src/im/wecom/gateway/bridge/prune.js';
 import { WecomTransport } from '../src/im/wecom/protocol/transport.js';
 import type { WecomInboundMessage } from '../src/im/wecom/protocol/types.js';
@@ -245,4 +246,151 @@ describe('WeCom scheduled managed-core turns', () => {
     await expect(f.bridge.executeSchedule(await f.admit())).rejects.toThrow('wecom_schedule_execution_failed');
     expect(f.send).not.toHaveBeenCalled();
   });
+});
+
+function latch() {
+  let release!: () => void;
+  const ready = new Promise<void>(done => { release = done; });
+  return { ready, release };
+}
+
+/** A different group's reply is still awaiting its ACK on the inbound lane. */
+async function blockInbound(bridge: WecomBridge) {
+  const started = latch();
+  const ack = latch();
+  const reply = bridge.options.transport.reply;
+  bridge.options.transport.reply = async (...args) => {
+    if (args[0].messageId !== 'busy') return reply(...args);
+    started.release();
+    await ack.ready;
+  };
+  const blocked = bridge.receive(message('busy', '/grant', 'operator', 'other'));
+  await started.ready;
+  return () => { ack.release(); return blocked; };
+}
+
+describe('WeCom schedule dispatch authorization', () => {
+  it.each([false, true])('a queued group revoke wins before a send (one part already sent = %s)', async partial => {
+    const f = fixture();
+    const input = await f.admit();
+    const arrived = latch();
+    const resume = latch();
+    const wait = async () => { arrived.release(); await resume.ready; };
+    if (partial) {
+      f.result.mockResolvedValueOnce({ ...complete, output: { content: '字'.repeat(2000) } });
+      f.send.mockImplementationOnce(wait);
+    } else {
+      f.result.mockImplementationOnce(async () => { await wait(); return complete; });
+    }
+    const job = f.bridge.executeSchedule(input).then(() => 'ok', error => error.message);
+    await arrived.ready;
+    const unblock = await blockInbound(f.bridge);
+    const revoke = f.bridge.receive(message('revoke', partial ? '@bot /revoke ALL' : '/revoke'));
+    resume.release();
+    await flushFakeTimers(250);
+    const before = f.send.mock.calls.length;
+    await unblock();
+    await revoke;
+    await flushFakeTimers();
+    expect(before).toBe(partial ? 1 : 0);
+    expect(await job).toBe(partial ? 'wecom_schedule_delivery_uncertain' : 'wecom_schedule_group_unavailable');
+    expect(f.send).toHaveBeenCalledTimes(partial ? 1 : 0);
+  });
+
+  it('does not stall on another group, a personal revoke or an unrelated pending reply', async () => {
+    const f = fixture();
+    const input = await f.admit();
+    const unblock = await blockInbound(f.bridge);
+    const other = f.bridge.receive(message('other', '/revoke', 'operator', 'other'));
+    const personal = f.bridge.receive(message('personal', '/revoke guest'));
+    const job = f.bridge.executeSchedule(input);
+    await flushFakeTimers(250);
+    const before = f.send.mock.calls.length;
+    await unblock();
+    await Promise.all([other, personal]);
+    await flushFakeTimers();
+    await job;
+    expect(before).toBe(1);
+  });
+
+  it('waits for a queued revoke and can still dispatch if the command is denied', async () => {
+    const f = fixture();
+    const input = await f.admit();
+    const unblock = await blockInbound(f.bridge);
+    const revoke = f.bridge.receive(message('pending', '/revoke', 'second'));
+    const job = f.bridge.executeSchedule(input);
+    await flushFakeTimers(250);
+    const before = f.trigger.mock.calls.length;
+    f.policy.blockedUsers!.push('second');
+    await unblock();
+    await revoke;
+    await flushFakeTimers();
+    await job;
+    expect(before).toBe(0);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['shutdown', 'timeout'])('bounds the wait for a queued revoke on %s', async change => {
+    const f = fixture();
+    const input = await f.admit();
+    const unblock = await blockInbound(f.bridge);
+    const revoke = f.bridge.receive(message('pending', '/revoke'));
+    const controller = new AbortController();
+    const job = f.bridge.executeSchedule({ ...input, signal: controller.signal })
+      .then(() => 'ok', error => error.message);
+    if (change === 'shutdown') controller.abort();
+    else vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+    await flushFakeTimers();
+    try {
+      expect(await job).toBe(change === 'shutdown' ? 'wecom_schedule_cancelled' : 'wecom_schedule_execution_failed');
+      expect(f.trigger).not.toHaveBeenCalled();
+    } finally {
+      await unblock();
+      await revoke;
+    }
+  });
+
+  it.each(['pause', 'abort', 'revoke', 'blocked', 'queued revoke', 'timeout', 'unchanged'])(
+    'checks authorization after profile sync before dispatch (%s)', async change => {
+      const f = fixture();
+      const input = await f.admit();
+      const sync = latch();
+      const started = latch();
+      const requests: string[] = [];
+      f.bridge.options.core = new WecomHttpCore('http://127.0.0.1:1234', (async (url: string) => {
+        const path = new URL(url).pathname;
+        requests.push(path);
+        return Response.json(path === '/api/trigger'
+          ? { ok: true, target: { kind: 'turn', sessionId: 'session' }, triggerId: 'turn' }
+          : complete);
+      }) as typeof fetch, { beforeTrigger: () => { started.release(); return sync.ready; } });
+      const controller = new AbortController();
+      let active = true;
+      const job = f.bridge.executeSchedule({ ...input, signal: controller.signal, stillCurrent: () => active })
+        .then(() => 'ok', error => error.message);
+      await started.ready;
+      if (change === 'pause') active = false;
+      if (change === 'abort') controller.abort();
+      if (change === 'blocked') f.policy.blockedUsers!.push('operator');
+      if (change === 'revoke') await f.bridge.receive(message('revoke', '/revoke'));
+      if (change === 'timeout') vi.setSystemTime(Date.now() + 24 * 60 * 60_000);
+      const unblock = change === 'queued revoke' ? await blockInbound(f.bridge) : undefined;
+      const revoke = unblock && f.bridge.receive(message('queued', '/revoke'));
+      sync.release();
+      await flushFakeTimers(250);
+      await unblock?.();
+      await revoke;
+      await flushFakeTimers();
+      const outcome = await job;
+      if (change === 'unchanged') {
+        expect(outcome).toBe('ok');
+        expect(requests.filter(path => path === '/api/trigger')).toHaveLength(1);
+        expect(f.send).toHaveBeenCalledTimes(1);
+      } else {
+        expect(requests).toEqual([]);
+        expect(outcome).toBe(change === 'timeout' ? 'wecom_schedule_execution_failed'
+          : change === 'abort' || change === 'pause' ? 'wecom_schedule_cancelled' : 'wecom_schedule_group_unavailable');
+        expect(f.send).not.toHaveBeenCalled();
+      }
+    });
 });

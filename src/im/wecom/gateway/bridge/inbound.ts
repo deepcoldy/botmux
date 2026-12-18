@@ -110,6 +110,12 @@ interface InboundCommand {
 const GRANT_COMMAND = /^\/(grant|revoke|grant-approve)(?:\s+([\s\S]+))?$/;
 const FEEDBACK_COMMENT = /^\/feedback ([a-f0-9]{64}-final) ([\s\S]+)$/;
 
+/** Only an empty argument or the exact "all" alias targets the group.
+ * A userid with an explicit right (including "all operate") stays personal. */
+function targetsWholeGroup(message: WecomInboundMessage, target: string): boolean {
+  return message.chatType === 'group' && !!message.conversationId && (!target || target.toLowerCase() === 'all');
+}
+
 /** The task key of a message: its msgid under this bot. A group hand-over's task (bridge/peer.ts) is keyed by its request id the same way. */
 export function messageKey(bridge: WecomBridge, message: WecomInboundMessage): string {
   return createHash('sha256').update(JSON.stringify([bridge.options.botId, message.messageId])).digest('hex');
@@ -340,6 +346,21 @@ export function receive(this: WecomBridge, inbound: WecomInboundMessage): Promis
   const settled = admission
     ? queued.finally(() => { this.mediaAdmissions.delete(admission); })
     : queued;
+  // Publish the pending decision synchronously, before receive() yields.
+  // ACL and deduplication still belong to the lane. A duplicate or denied
+  // revoke can delay a schedule but cannot permanently cancel a one-shot.
+  if (!message.syntheticWorker && message.chatType === 'group') {
+    const grant = GRANT_COMMAND.exec(message.text.trim());
+    if (grant?.[1] === 'revoke' && targetsWholeGroup(message, grant[2]?.trim() ?? '')) {
+      const chat = message.conversationId;
+      const done = new AbortController();
+      this.pendingGroupRevocations.set(chat, done.signal);
+      return settled.finally(() => {
+        if (this.pendingGroupRevocations.get(chat) === done.signal) this.pendingGroupRevocations.delete(chat);
+        done.abort();
+      });
+    }
+  }
   // The lane's /stop command consumes these receipts for its reply; any other
   // outcome (denied, talk-permission refusal, other-member guard, halted,
   // poisoned, duplicate) must still clear them so keys never leak in memory.
@@ -951,11 +972,9 @@ async function grantCommand(this: WecomBridge, ctx: InboundContext, operation: s
     return saveThenReply.call(this, ctx, approved ? '权限变更已保存。' : '申请不存在、已处理或已过期。');
   }
 
-  // Only an empty argument or the exact "all" alias targets a group.
-  // A userid with an explicit right (including "all operate") stays personal.
   const target = args.trim();
   const scope = nativeScope(message);
-  if (message.chatType === 'group' && message.conversationId && (!target || target.toLowerCase() === 'all')) {
+  if (targetsWholeGroup(message, target)) {
     const groups = state.openGroups ??= {};
     if (operation === 'grant') {
       groups[scope] ??= state.epoch;

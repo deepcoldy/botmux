@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,7 +10,7 @@ import { startWecomSchedules } from '../src/im/wecom/gateway/schedules.js';
 import type { WecomScheduleRequest } from '../src/im/wecom/contract/gateway-control.js';
 import { WecomDeliveryUncertainError } from '../src/im/wecom/protocol/types.js';
 import { getScheduleScope, scheduleFilePathFor } from '../src/services/schedule-store.js';
-import { appendScheduleRunLog, queryScheduleRunLogs } from '../src/services/schedule-run-log-store.js';
+import { appendScheduleRunLog, queryScheduleRunLogs, scheduleRunLogPath } from '../src/services/schedule-run-log-store.js';
 import { scheduleAuthorityDbPath } from '../src/services/schedule-authority-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { TriggerRequest, TriggerResponse } from '../src/services/trigger-types.js';
@@ -22,6 +23,7 @@ let bridge: WecomBridge;
 let runtime: ReturnType<typeof startWecomSchedules>;
 let connected: boolean;
 const send = vi.fn(async (_chat: string, _text: string) => {});
+const close = vi.fn(async (_sessionId: string) => ({ ok: true }));
 const trigger = vi.fn(async (input: TriggerRequest) => ({
   ok: true, target: { kind: 'turn' as const, sessionId: 's-' + input.source.requestId }, triggerId: input.source.requestId,
 }));
@@ -31,7 +33,7 @@ function boot(botId = 'test-bot') {
   bridge = new WecomBridge({
     botId, coreIdentity: 'core', connectionId: 'test-connection', stateFile: join(root, botId + '.json'),
     allowedUsers: ['operator'], policy: () => ({ allowedUsers: ['operator'], workingDirectory: root }),
-    transport: { send, reply: async () => {} }, core: { trigger, result, interrupt: async () => {} },
+    transport: { send, reply: async () => {} }, core: { trigger, result, close, interrupt: async () => {} },
   });
   runtime = startWecomSchedules(bridge, root, () => connected);
 }
@@ -47,7 +49,10 @@ function request(input: WecomScheduleRequest) {
   return response;
 }
 
-const create = (schedule = definition.schedule) => request({ action: 'create', ...definition, schedule }).task!;
+const draft = (schedule = definition.schedule) => ({
+  action: 'create' as const, createRequestId: randomUUID().replaceAll('-', ''), ...definition, schedule,
+});
+const create = (schedule = definition.schedule) => request(draft(schedule)).task!;
 const list = () => request({ action: 'list' }).tasks!;
 const runNow = (id: string) => ({ action: 'run' as const, id, expectedRevision: list().find(t => t.id === id)!.revision });
 const logs = (id: string) => request({ action: 'logs', id }).logs!;
@@ -112,6 +117,145 @@ it('creates, edits, pauses and resumes in the native zone, delivers only to the 
   expect(runtime.request({ action: 'logs', id }).ok).toBe(false);
 });
 
+it('reuses a committed create after a lost response without shifting the first interval or undoing an edit', async () => {
+  const input = draft('every 8h');
+  const first = request(input).task!;
+  runtime.stop();
+  await advance(minute);
+  boot();
+  expect(request(input).task).toMatchObject({ id: first.id, nextRunAt: first.nextRunAt });
+  await message('2', 'room-b');
+  for (const change of [{ prompt: 'other' }, { schedule: 'every 9h' }, { name: 'renamed' }, { chatId: 'room-b' }]) {
+    expect(runtime.request({ ...input, ...change })).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  }
+  expect(list()).toHaveLength(1);
+  await advance(479 * minute);
+  expect(send).toHaveBeenCalledTimes(1);
+  request({ action: 'pause', id: first.id });
+  expect(request(input).task).toMatchObject({ id: first.id, enabled: false });
+  request({ action: 'update', id: first.id, expectedRevision: first.revision, ...definition, name: 'edited' });
+  expect(runtime.request(input)).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  expect(list()).toMatchObject([{ name: 'edited', enabled: false }]);
+});
+
+it('never recreates a deleted task from a retry of its original draft', () => {
+  const input = draft();
+  const first = request(input).task!;
+  request({ action: 'delete', id: first.id });
+  runtime.stop();
+  boot();
+  expect(runtime.request(input)).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  expect(list()).toEqual([]);
+  expect(create(input.schedule).id).not.toBe(first.id);
+});
+
+it('returns the original completed one-shot even after its deadline and never rebinds a replaced grant', async () => {
+  const input = draft('2026-08-07T01:00:00Z');
+  const first = request(input).task!;
+  await advance(2 * minute);
+  expect(request(input).task).toMatchObject({ id: first.id, enabled: false, onceFinished: true });
+  await message('2', definition.chatId, '/revoke');
+  await message('3', definition.chatId);
+  expect(runtime.request(input)).toEqual({ ok: false, error: 'wecom_schedule_stale' });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('durably records the final ACK before a slow session close and never sends again after restart', async () => {
+  const cleanup = Promise.withResolvers<{ ok: boolean }>();
+  close.mockReturnValueOnce(cleanup.promise);
+  const { id } = create('1m');
+  await advance(minute + 6_000);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(logs(id)).toMatchObject([{ outcome: 'model_dispatched' }]);
+  runtime.stop();
+  boot();
+  cleanup.resolve({ ok: false });
+  await advance(minute);
+  expect(list()[0]).toMatchObject({ lastStatus: 'ok', enabled: false, runStats: { failed: 0, dispatched: 1 } });
+  expect(logs(id)).toMatchObject([{ outcome: 'model_dispatched' }]);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each(['close', 'stop', 'already-written', 'delete', 'still-unwritable'])(
+  'retries only the receipt after a history write fault during cleanup (%s)', async mode => {
+    const { id } = create('1m');
+    const cleanup = Promise.withResolvers<{ ok: boolean }>();
+    close.mockReturnValueOnce(cleanup.promise);
+    if (mode === 'stop') send.mockRejectedValueOnce(new Error('rejected'));
+    const scope = getScheduleScope()!;
+    const path = scheduleRunLogPath(id, scope);
+    // An unexpected directory in place of the log file makes appending fail.
+    mkdirSync(path, { recursive: true });
+    request(runNow(id));
+    await advance(0);
+    expect(close).toHaveBeenCalledTimes(1);
+    const finishedAt = new Date().toISOString();
+    const { lastRunId, lastRunAt } = list()[0];
+    await advance(6_000);
+    if (mode !== 'still-unwritable') rmdirSync(path);
+    if (mode === 'already-written') {
+      appendScheduleRunLog({ taskId: id, id: lastRunId!, trigger: 'dashboard',
+        outcome: 'model_dispatched', startedAt: lastRunAt!, finishedAt,
+        durationMs: 0, precondition: 'none', additionalPrompt: false }, scope);
+    }
+    if (mode === 'delete') request({ action: 'delete', id });
+    if (mode === 'stop') {
+      runtime.stop();
+      boot();
+    }
+    cleanup.resolve({ ok: true });
+    await advance(minute);
+    expect(send).toHaveBeenCalledTimes(1);
+    if (mode === 'delete') {
+      expect(queryScheduleRunLogs(id, {}, scope).logs).toHaveLength(0);
+    } else if (mode === 'stop') {
+      expect(list()[0]).toMatchObject({ lastStatus: 'error', lastError: 'wecom_schedule_send_failed' });
+      expect(logs(id)).toMatchObject([{ id: lastRunId, outcome: 'error', errorCode: 'wecom_schedule_send_failed', finishedAt }]);
+    } else {
+      expect(list()[0]).toMatchObject({ lastStatus: 'ok', runStats: { dispatched: 1, failed: 0 } });
+      if (mode !== 'still-unwritable') {
+        expect(logs(id)).toMatchObject([{ id: lastRunId, outcome: 'model_dispatched', finishedAt }]);
+      }
+    }
+  });
+
+it.each(['send_failed', 'execution_failed', 'cancelled', 'delivery_uncertain'])(
+  'preserves %s across a restart during temporary session cleanup', async reason => {
+    const cleanup = Promise.withResolvers<{ ok: boolean }>();
+    close.mockReturnValueOnce(cleanup.promise);
+    const { id } = create('1m');
+    if (reason === 'cancelled') {
+      result.mockImplementationOnce(async () => {
+        request({ action: 'pause', id });
+        return { ok: true, state: 'completed', output: { content: 'unused' } };
+      });
+    } else if (reason === 'execution_failed') {
+      result.mockResolvedValueOnce({ ok: true, state: 'failed' });
+    } else if (reason === 'send_failed') {
+      send.mockRejectedValueOnce(new Error('rejected'));
+    } else {
+      result.mockResolvedValueOnce({ ok: true, state: 'completed', output: { content: '文'.repeat(1500) } });
+      const last = Promise.withResolvers<void>();
+      send.mockResolvedValueOnce(undefined).mockReturnValueOnce(last.promise);
+      await advance(minute);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(logs(id)).toHaveLength(0);
+      last.reject(new Error('rejected'));
+    }
+    await advance(minute);
+    expect(close).toHaveBeenCalledTimes(1);
+    const errorCode = 'wecom_schedule_' + reason;
+    expect(logs(id)).toMatchObject([{ outcome: 'error', errorCode }]);
+    runtime.stop();
+    boot();
+    cleanup.resolve({ ok: true });
+    await advance(minute);
+    expect(list()[0]).toMatchObject({ lastError: errorCode, runStats: { failed: 1 } });
+    expect(logs(id)).toMatchObject([{ outcome: 'error', errorCode }]);
+    expect(send).toHaveBeenCalledTimes(reason === 'delivery_uncertain' ? 2 : reason === 'send_failed' ? 1 : 0);
+  });
+
 it('rejects a stale editor even after restart and sends to the newly selected group', async () => {
   await message('2', 'room-b');
   const { id, revision } = create();
@@ -172,7 +316,7 @@ it('cannot apply a previous confirmation to a newly edited recipient', async () 
 it('rejects missing groups, invalid instants, forged fields, foreign tasks and grants replaced after a revoke', async () => {
   for (const fields of [{ chatId: 'foreign' }, { schedule: '2026-08-07T09:00' }, { schedule: '2026-08-07T00:58:59Z' },
     { schedule: 'every 0m' }, { prompt: ' ' }, { ownerOpenId: 'forged' }]) {
-    expect(runtime.request({ action: 'create', ...definition, ...fields }).ok).toBe(false);
+    expect(runtime.request({ ...draft(), ...fields }).ok).toBe(false);
   }
   expect(list()).toHaveLength(0);
   const { id, revision } = create();
@@ -292,6 +436,29 @@ it.each([false, true])('recovers a claimed run after a crash without replay, pri
   await advance(59 * minute);
   expect(send).toHaveBeenCalledTimes(2);
   expect(logs(id)).toHaveLength(2);
+});
+
+it('keeps the recovery decision when SQLite is busy and the previous gateway returns a late ACK', async () => {
+  const { id } = create('1m');
+  const late = Promise.withResolvers<void>();
+  send.mockReturnValueOnce(late.promise);
+  await advance(minute);
+  runtime.stop();
+  const db = openDatabaseSyncOrThrow(scheduleAuthorityDbPath(root));
+  try {
+    db.exec("CREATE TRIGGER stop_settlement BEFORE UPDATE ON schedule_authority_tasks BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    boot();
+    expect(logs(id)).toMatchObject([{ errorCode: 'wecom_schedule_delivery_uncertain' }]);
+    db.exec('DROP TRIGGER stop_settlement');
+  } finally {
+    db.close();
+  }
+  late.resolve();
+  await advance(0);
+  await advance(minute);
+  expect(list()[0]).toMatchObject({ lastError: 'wecom_schedule_delivery_uncertain', runStats: { failed: 1 } });
+  expect(logs(id)).toHaveLength(1);
+  expect(send).toHaveBeenCalledTimes(1);
 });
 
 it('records a missed delivery while disconnected and waits for the next period', async () => {

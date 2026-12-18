@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -26,6 +27,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
   let bundle: string;
   let current: typeof task | undefined;
   let uncertain: boolean;
+  let nextCreateFailure: 'uncertain' | 'network' | 'invalid_time' | undefined;
+  const created = new Map<string, WecomScheduleRequest>();
   const requests: { path: string; csrf?: string; data: WecomScheduleRequest }[] = [];
   const unexpected: string[] = [];
 
@@ -68,6 +71,8 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     requests.length = unexpected.length = 0;
     current = undefined;
     uncertain = true;
+    nextCreateFailure = undefined;
+    created.clear();
     let mixed = false;
     page = await browser.newPage({ viewport: { width: 1280, height: 920 }, timezoneId: 'America/Los_Angeles', locale: 'zh-CN' });
     page.setDefaultTimeout(5000);
@@ -113,7 +118,24 @@ describe('Dashboard WeCom schedules in Chromium', () => {
           const logs = path.endsWith(second) ? [run] : [{ ...run, outcome: 'model_dispatched', error: undefined }];
           return route.fulfill({ json: { ok: true, logs, total: logs.length, hasMore: false } });
         }
-        if (data.action === 'create') current = { ...task };
+        if (data.action === 'create') {
+          const failure = nextCreateFailure;
+          nextCreateFailure = undefined;
+          if (failure === 'invalid_time') {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_invalid_time' } });
+          }
+          const key = path + '/' + data.createRequestId;
+          const previous = created.get(key);
+          if (previous && !isDeepStrictEqual(previous, data)) {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
+          }
+          created.set(key, data);
+          current = { ...task };
+          if (failure === 'network') return route.abort('failed');
+          if (failure === 'uncertain') {
+            return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_uncertain' } });
+          }
+        }
         if (data.action === 'update' && current && data.name && data.chatId) {
           if (data.expectedRevision !== current.revision) {
             return route.fulfill({ status: 409, json: { ok: false, error: 'wecom_schedule_stale' } });
@@ -141,6 +163,124 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     expect(unexpected).toEqual([]);
   });
   afterAll(async () => { await browser?.close(); });
+
+  async function fillCreateForm() {
+    await page.locator('[data-action=create-schedule]').click();
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    await dialog.locator('#schedule-form-bot-picker').click();
+    await page.getByRole('option').filter({ hasText: '构建助手' }).click();
+    await dialog.locator('select[name=wecomChatId]').selectOption(definition.chatId);
+    await dialog.locator('input[name=name]').fill(definition.name);
+    await dialog.locator('input[aria-describedby]').fill(definition.schedule);
+    await dialog.locator('.schedule-prompt-textarea').fill(definition.prompt);
+    return dialog;
+  }
+
+  it('keeps retries of one create on the original bot and request, including a changed draft', async () => {
+    await page.goto(origin);
+    const dialog = await fillCreateForm();
+    const submit = dialog.locator('.schedule-form-submit');
+    const bot = dialog.locator('#schedule-form-bot-picker');
+    nextCreateFailure = 'uncertain';
+    await submit.click();
+    await dialog.locator('.schedule-form-error').waitFor();
+    const creates = () => requests.filter(r => r.data.action === 'create');
+    const id = creates()[0].data.createRequestId;
+    expect(id).toMatch(/^[a-f0-9]{32}$/);
+    expect(await bot.isDisabled()).toBe(true);
+    if (process.env.BOTMUX_WECOM_SCHEDULE_RETRY_SCREENSHOT) {
+      await page.screenshot({ path: process.env.BOTMUX_WECOM_SCHEDULE_RETRY_SCREENSHOT, animations: 'disabled' });
+    }
+    await dialog.locator('input[name=name]').fill('改名后重试');
+    const [conflict] = await Promise.all([page.waitForResponse(r => r.url() === origin + endpoint + '/' + second
+      && r.request().postDataJSON().action === 'create'), submit.click()]);
+    expect(conflict.status()).toBe(409);
+    await dialog.locator('.schedule-form-error').waitFor();
+    expect(await bot.isDisabled()).toBe(true);
+    await dialog.locator('input[name=name]').fill(definition.name);
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(creates().map(r => r.data.createRequestId)).toEqual([id, id, id]);
+    expect(created.size).toBe(1);
+    await fillCreateForm();
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(created.size).toBe(2);
+    expect(creates()[3].data.createRequestId).not.toBe(id);
+  });
+
+  it('can retry a clone after an interrupted response without reusing the key on another clone', async () => {
+    await page.goto(`${origin}/?mixed`);
+    const clone = page.locator('.schedule-list-row').filter({ hasText: definition.name }).locator('.schedule-clone-button');
+    const dialog = page.locator('.schedule-form-dialog[open]');
+    const submit = dialog.locator('.schedule-form-submit');
+    await clone.click();
+    nextCreateFailure = 'network';
+    await submit.click();
+    await dialog.locator('.schedule-form-error').waitFor();
+    expect(await dialog.locator('#schedule-form-bot-picker').isDisabled()).toBe(true);
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(created.size).toBe(1);
+    await clone.click();
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    const ids = requests.filter(r => r.data.action === 'create').map(r => r.data.createRequestId);
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toMatch(/^[a-f0-9]{32}$/);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
+    expect(created.size).toBe(2);
+  });
+
+  it('allows switching bots after a definite create rejection', async () => {
+    await page.goto(origin);
+    const dialog = await fillCreateForm();
+    nextCreateFailure = 'invalid_time';
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.locator('.schedule-form-error').waitFor();
+    await dialog.locator('#schedule-form-bot-picker').click();
+    await page.getByRole('option').filter({ hasText: '测试助手' }).click();
+    await dialog.locator('select[name=wecomChatId]').selectOption('group-test');
+    await dialog.locator('.schedule-form-submit').click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(created.size).toBe(1);
+    expect(requests.filter(r => r.data.action === 'create').map(r => r.path)).toEqual([
+      endpoint + '/' + second, endpoint + '/' + first,
+    ]);
+  });
+
+  it('keeps a late unconfirmed create from locking or reusing the key of a new draft', async () => {
+    await page.goto(origin);
+    const dialog = await fillCreateForm();
+    const bot = dialog.locator('#schedule-form-bot-picker');
+    const submit = dialog.locator('.schedule-form-submit');
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    await page.route(origin + endpoint + '/' + second, async route => {
+      await gate;
+      await route.fallback();
+    }, { times: 1 });
+    nextCreateFailure = 'uncertain';
+    try {
+      await Promise.all([page.waitForRequest(origin + endpoint + '/' + second), submit.click()]);
+      expect(await bot.isDisabled()).toBe(true);
+      await dialog.locator('.schedule-form-cancel').click();
+      await page.locator('[data-action=create-schedule]').click();
+      await dialog.locator('input[name=name]').fill('新草稿');
+    } finally {
+      resume();
+    }
+    await page.locator('.toast-item-warning').waitFor();
+    await bot.click();
+    await page.getByRole('option').filter({ hasText: '构建助手' }).click();
+    await dialog.locator('select[name=wecomChatId]').selectOption(definition.chatId);
+    await dialog.locator('input[aria-describedby]').fill(definition.schedule);
+    await dialog.locator('.schedule-prompt-textarea').fill(definition.prompt);
+    await submit.click();
+    await dialog.waitFor({ state: 'hidden' });
+    expect(created.size).toBe(2);
+  });
 
   it('uses only groups of the selected bot and manages the task without a Lark daemon', async () => {
     await page.goto(origin);
@@ -303,7 +443,7 @@ describe('Dashboard WeCom schedules in Chromium', () => {
     await dialog.locator('.schedule-form-submit').click();
     await dialog.waitFor({ state: 'hidden' });
     expect(requests.filter(r => r.data.action === 'create')).toEqual([
-      expect.objectContaining({ path: endpoint + '/' + second, data: { action: 'create', ...definition } }),
+      expect.objectContaining({ path: endpoint + '/' + second, data: expect.objectContaining({ action: 'create', ...definition }) }),
     ]);
     await page.locator('[data-action=create-schedule]').click();
     await dialog.locator('#schedule-form-bot-picker').click();

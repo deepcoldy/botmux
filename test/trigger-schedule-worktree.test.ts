@@ -6,7 +6,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { buildCodexAppTurnStartParams } from '../src/adapters/cli/codex-app-turn.js';
 import { registerBot, synthesizeCoreOnlyBotConfig } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
-import { reconcileIdempotencyLeasesOnBoot, triggerSessionTurn } from '../src/core/trigger-session.js';
+import { lookupNativeScheduleRegistration, reconcileIdempotencyLeasesOnBoot, triggerSessionTurn } from '../src/core/trigger-session.js';
+import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import type { DaemonSession } from '../src/core/types.js';
 import * as pool from '../src/core/worker-pool.js';
 import { parseWecomConfig } from '../src/im/wecom/config/config.js';
@@ -76,6 +77,7 @@ async function start(auto: boolean | 'git', promptInjection: 'none' | 'default' 
   const poll = Promise.withResolvers<TriggerResponse>();
   const trigger = vi.fn((req: TriggerRequest) => triggerSessionTurn(req, deps));
   const bridge = {
+    pendingGroupRevocations: new Map(),
     policy: () => ({ allowedUsers: ['owner'], blockedUsers: [], workingDirectory: base }),
     sanitize: (text: string) => text,
     state: { native: { openGroups: { 'group:room': 1 }, seenGroups: { room: Date.now() } } },
@@ -104,6 +106,41 @@ async function start(auto: boolean | 'git', promptInjection: 'none' | 'default' 
     finish: () => { poll.resolve(read()); return run; },
     created: (dir = checkout) => building.resolve({ dir }), failed: building.reject };
 }
+
+it('finds a delayed admission after the gateway times out without dispatching again or taking another session', async () => {
+  const ctx = await start(false);
+  const deps = { larkAppId: ctx.app, activeSessions: ctx.activeSessions };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const mutation = withBotTurnMutation(ctx.app, async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  await entered.promise;
+  const key = 'wecom-schedule:delayed';
+  const pending = triggerSessionTurn({
+    ...ctx.req, source: { ...ctx.req.source, requestId: 'delayed' },
+    options: { ...ctx.req.options, idempotencyKey: key },
+  }, deps);
+  vi.setSystemTime(Date.now() + 16_000);
+  const lookup = lookupNativeScheduleRegistration(deps, key);
+  release.resolve();
+  await mutation;
+  const admitted = await pending;
+  const sid = admitted.target!.sessionId!;
+  expect(await lookup).toEqual({ ok: true, idempotencyKey: key, sessionId: sid, triggerId: admitted.triggerId, pending: true });
+  expect(ctx.fork).toHaveBeenCalledTimes(2);
+  expect(sid).not.toBe(ctx.sid);
+  expect(await lookupNativeScheduleRegistration({ ...deps, larkAppId: 'other' }, key)).toBeUndefined();
+  const ds = [...ctx.activeSessions.values()].find(s => s.session.sessionId === sid)!;
+  ds.latestAsyncTriggerId = 'subsequent-turn';
+  expect(await lookupNativeScheduleRegistration(deps, key)).toBeUndefined();
+  sessions.closeSession(sid);
+  pool.__testOnly_deliverFinalOutput(ctx.ds, { type: 'final_output', turnId: ctx.tid,
+    content: 'BOTMUX_NOTHING_TO_SEND', lastUuid: ctx.tid }, 'test', 0);
+  expect(await ctx.finish()).toBe('wecom_schedule_execution_failed');
+  expect(ctx.send).not.toHaveBeenCalled();
+});
 
 it('isolates simultaneous schedules with the same title without depending on model-generated branch names', async () => {
   const slug = vi.spyOn(slugs, 'worktreeSlugFromContextAI').mockResolvedValue('same-title');
