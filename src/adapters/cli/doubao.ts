@@ -249,20 +249,25 @@ export function findDoubaoSessionForSubmit(
   }
   const fingerprint = doubaoSubmitFingerprint(content);
   if (!fingerprint) return undefined;
-  // Match horizontal-whitespace-insensitively: the literal delivery path expands
-  // Tab to tab-stop spaces before writing (and the native assignment records
-  // those bytes), while the pasted path may keep a raw Tab. Collapse runs of
-  // spaces/tabs on both sides so either form correlates. Newlines MUST stay
-  // boundaries: the fingerprint is one last line, and folding line breaks would
-  // let a single-line prompt match a peer session's unrelated two-line text
-  // (e.g. "foo bar" vs "foo\nbar") and bind the wrong SID. The unique-SID rule
-  // still fails closed on any remaining ambiguity.
-  const collapseHorizontal = (text: string): string => text.replace(/[^\S\r\n]+/g, ' ');
-  const wantedFingerprint = collapseHorizontal(fingerprint);
+  // Correlate the last-line fingerprint against the raw assignment tail with
+  // EXACT substring matching, using the two byte forms the prompt can be stored
+  // in:
+  //   - the original text (bracketed-paste delivery preserves a raw Tab);
+  //   - the Tab-expanded text (the literal delivery path expands Tab to exact
+  //     tab-stop spaces before writing).
+  // We must NOT collapse whitespace: "plain\tfresh" expands to "plain   fresh"
+  // (three spaces) and must not match a peer's genuinely different "plain fresh"
+  // (one space), and folding newlines would let a single-line fingerprint match
+  // a peer's two-line "foo\nbar". Exact candidate matching keeps both boundaries
+  // precise. The unique-SID rule still fails closed on real ambiguity.
+  const fingerprintCandidates = [...new Set([
+    fingerprint,
+    doubaoSubmitFingerprint(expandDoubaoTabsToSpaces(content)),
+  ].filter((candidate): candidate is string => !!candidate))];
   const matches = new Set<string>();
   const complete = forEachDoubaoAssignment(roots, sinceMs, (sid, assignment, st) => {
-    const tail = collapseHorizontal(readTail(assignment, window, st.size));
-    if (tail.includes(wantedFingerprint)) matches.add(sid);
+    const tail = readTail(assignment, window, st.size);
+    if (fingerprintCandidates.some(candidate => tail.includes(candidate))) matches.add(sid);
   });
   return complete && matches.size === 1 ? [...matches][0] : undefined;
 }

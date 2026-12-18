@@ -323,6 +323,18 @@ describe('doubao session capture', () => {
     expect(findDoubaoSessionForSubmit('foo bar', since, [root])).toBeUndefined();
   });
 
+  it('matches the exact Tab expansion rather than collapsing whitespace', () => {
+    // "plain<Tab>fresh" is delivered as "plain   fresh" (3 tab-stop spaces).
+    // A peer with a genuinely different single space ("plain fresh") must not
+    // bind; a peer with the exact expanded run must.
+    const root = makeSessionsRoot();
+    const since = Date.now() - 1000;
+    writeAssignment(root, OTHER_SID, 'plain fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBeUndefined();
+    writeAssignment(root, SID, 'plain   fresh', since + 100);
+    expect(findDoubaoSessionForSubmit('plain\tfresh', since, [root])).toBe(SID);
+  });
+
   it('parses the owning botmux session id from the prompt envelope', () => {
     expect(doubaoSessionMarkerFromContent('<session_id>bmx-first</session_id>\n正文')).toBe('bmx-first');
     expect(doubaoSessionMarkerFromContent('plain prompt without envelope')).toBeUndefined();
