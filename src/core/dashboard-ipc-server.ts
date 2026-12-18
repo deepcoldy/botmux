@@ -636,6 +636,7 @@ import { type CliAvailabilityProbe } from '../setup/cli-availability.js';
 import { agentSaveProbePlan, probeAgentSaveAvailability, resolveAgentSaveSelection, AgentSaveProbeError } from '../dashboard/agent-save-probe.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import {
+  handleSessionHistoryCardsGet,
   handleSessionHistoryGet,
   handleSessionHistoryMediaGet,
   handleSessionHistoryMergeForwardGet,
@@ -11295,6 +11296,10 @@ ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
 
 ipcRoute('GET', '/api/sessions/:sessionId/history/reactions', (req, res, params) =>
   handleSessionHistoryReactionsGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/history/cards', (req, res, params) =>
+  handleSessionHistoryCardsGet(req, res, params.sessionId, sessionHistoryRouteDeps),
 );
 
 ipcRoute('GET', '/api/sessions/:sessionId/history/:messageId/merge-forward', (req, res, params) =>
