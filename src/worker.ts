@@ -17995,6 +17995,7 @@ function completeCotToolResultsAfterCap(entries: readonly CotEntry[]): boolean {
     if (entry.kind !== 'tool_result' || !open.delete(entry.id)) continue;
     thinkingEntries.splice(thinkingEntries.length - 1, 0, {
       kind: 'tool_result', id: entry.id, result: '',
+      ...(entry.failed ? { failed: true as const } : {}),
       ...(entry.compactStatus ? { compactStatus: entry.compactStatus } : {}),
     });
     changed = true;

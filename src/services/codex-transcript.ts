@@ -508,6 +508,8 @@ function toolCallEntry(
   args: string,
   rawSubject: string,
 ): Extract<CodexCotEntry, { kind: 'tool_call' }> {
+  // write_stdin arguments can include keystrokes, even in detailed mode.
+  if (name === 'write_stdin') return { kind: 'tool_call', id, name, args: '' };
   const subject = boundSubjectForTransport(rawSubject);
   return {
     kind: 'tool_call', id, name,
@@ -1690,7 +1692,7 @@ function codexToolKind(p: any): CodexToolKind | undefined {
   if (p?.type === 'local_shell_call') return 'shell';
   if (p?.type === 'function_call') {
     if (p.name === 'exec_command') return 'deferred';
-    return p.name === 'shell' || p.name === 'shell_command' ? 'shell' : 'other';
+    return p.name === 'shell' || p.name === 'shell_command' || p.name === 'write_stdin' ? 'shell' : 'other';
   }
   if (p?.type === 'custom_tool_call') {
     return p.name === 'exec' && typeof p.input === 'string' && hasWrappedExecCommand(p.input) ? 'deferred' : 'other';
@@ -2013,12 +2015,16 @@ function terminalExecFallbacks(
       const args = preserveOuterShape ? call.input : inner.args;
       return toolCallEntry(id, name, args, subjectFromArgsString(args));
     });
+    // A command result belongs to the last surviving exec_command. If native
+    // events already covered every command, don't assign it to a sibling tool.
+    const outputIndex = call.exitCode === undefined ? toolCalls.length - 1
+      : preserved.map(inner => inner.name).lastIndexOf('exec_command');
     const cotEntries: CodexCotEntry[] = toolCalls.flatMap((toolCall, index) => [
       toolCall,
       {
         kind: 'tool_result' as const,
         id: toolCall.id,
-        result: index === toolCalls.length - 1
+        result: index === outputIndex
           ? commandPreview(call.output ?? '', call.exitCode)
           : '',
       },
@@ -2026,9 +2032,8 @@ function terminalExecFallbacks(
     return [{
       uuid: `${path}:${call.outputOffset}`, rawId: call.outputRawId, timestampMs: call.outputTimestampMs ?? Date.now(),
       kind: 'cot' as const, text: '', cotEntries, toolCompletion: true as const,
-      // A wrapper can expand to several calls. Only its last result carries output.
-      ...(call.exitCode === undefined ? {} : { cotExitCode: toolCalls.length === 1 ? call.exitCode
-        : { [toolCalls.at(-1)!.id]: call.exitCode } }),
+      ...(call.exitCode === undefined || outputIndex < 0 ? {} : { cotExitCode: toolCalls.length === 1 ? call.exitCode
+        : { [toolCalls[outputIndex].id]: call.exitCode } }),
     }];
   });
 }

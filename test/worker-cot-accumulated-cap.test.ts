@@ -254,11 +254,18 @@ describe('Codex progress before the shared cap', () => {
     expect(w.send.mock.calls.filter(([m]: any[]) => m.type === 'turn_progress')).toHaveLength(2);
   });
 
-  it.each([true, false])('preserves empty command failures in detailed cards (show=%s)', show => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])('preserves empty command failures in detailed cards (show=%s, capped=%s)', (show, capped) => {
     const w = app('detailed');
     w.lastInitConfig.cliId = 'codex';
-    w.observeCotEntries([call('empty', 'false'), result('empty', '')], turn, 1);
+    w.observeCotEntries([call('empty', 'false')], turn);
+    if (capped) {
+      w.flushThinkingUpdate();
+      w.observeCotEntries([{ kind: 'text', text: 'x'.repeat(60_001) }], turn);
+      expect(w.thinkingEntries.at(-1)).toEqual(ellipsis);
+    }
+    w.observeCotEntries([result('empty', '')], turn, 1);
     w.flushThinkingUpdate(true);
+    if (capped) expect(w.thinkingEntries.slice(-2)).toEqual([{ ...result('empty', ''), failed: true }, ellipsis]);
     const card = buildTurnReplyCard({
       version: 1, mode: 'unified', larkAppId: 'app_test', sessionId: 's', turnId: turn.turnId, chatId: 'oc_chat', rootId: 'om_root',
       phase: 'working', createdAtMs: 1, progress: [], tools: publicReplyCardTools(w.thinkingEntries, show),

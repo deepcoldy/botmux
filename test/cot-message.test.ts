@@ -9,6 +9,7 @@
  * terminal batch fails.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const request = vi.fn();
 vi.mock('../src/bot-registry.js', () => ({
@@ -708,12 +709,20 @@ describe('handleCotThinkingUpdate', () => {
       .toEqual([tools + ' × 10', build, t('cot.tool.write', {}, localeForBot(ds.larkAppId)) + ' · view.ts']);
   });
 
-  it.each([true, false])('reports a silent detailed command failure (show=%s)', async show => {
+  it.each([[true, false], [false, false], [true, true], [false, true]])('reports a silent detailed command failure (show=%s, capped=%s)', async (show, capped) => {
     vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, thinkingCardToolResult: show } } as any);
-    handleCotThinkingUpdate(makeDs(), upd([
-      { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' },
-      { kind: 'tool_result', id: 'silent', result: '', failed: true },
-    ]));
+    const ds = makeDs();
+    const call = { kind: 'tool_call', id: 'silent', name: 'shell', args: '{"command":"false"}' };
+    const failure = { kind: 'tool_result', id: 'silent', result: '', failed: true };
+    if (capped) {
+      handleCotThinkingUpdate(ds, upd([call]));
+      await flush();
+      const scope = { thinkingCapNoted: true, thinkingEntries: [call, { kind: 'thinking', text: '…' }] };
+      loadWorkerFunction('completeCotToolResultsAfterCap', scope)([failure]);
+      handleCotThinkingUpdate(ds, upd(scope.thinkingEntries));
+    } else {
+      handleCotThinkingUpdate(ds, upd([call, failure]));
+    }
     await flush();
     const result = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT')?.content.content;
     expect(result).toContain('✗');
