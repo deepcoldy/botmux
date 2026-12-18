@@ -429,6 +429,31 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
   // Keep the 15s deadline intact and remove sibling overlap instead.
   'test/worker-pi-cot.integration.test.ts',
+  // TraeX auto-model suites spawn a real Worker + node-pty + fake TraeX CLI +
+  // app-server RPC tree per case and share one heavy fixture helper. Under the
+  // self-hosted pool's 30/30 slot saturation their cold-start herds stretch
+  // the attribution/readiness windows; each file passes alone and the victim
+  // migrates between cases/shards (issue #5518).
+  // input-queue: run 50171389068 bun 4/12 (job 154720068208) the "attribution
+  // timeout with off native status" case died at 38.9s on "timeout: first
+  // attribution expired" while the worker re-armed the 2s quarantine recheck
+  // ("unattributed same-text receipt — keeping TRAE draft quarantine") for
+  // 34s; runs 50227364307 (job 154910528435, two more occurrences) and
+  // 50237641710 (job 154942357073, 37.7s) recurred. The same contention family
+  // stretched the warm "healthy running follow-ups" burst past its 1.5s budget
+  // (2.5-4.1s vs 0.25-0.76s alone, run 50168543004). Keep the attribution
+  // fallback assertion and remove sibling process-tree overlap.
+  'test/traex-auto-model-input-queue.integration.test.ts',
+  // capacity-policy: same job 154720068208, the all-high allowlist walk
+  // completed core->backup->last (launch/order assertions passed) but the
+  // immediate notice count saw one "120%" load notice instead of two at
+  // 13.3s: under herd contention one hop's display-only load read took the
+  // load-less fallback, so the per-hop percentage count is contention-sensitive
+  // even though model order/identity are correct. Run 50237641710's
+  // capacity-recovery sibling (job 154942356940) then timed out at 48s on the
+  // preferred-model relaunch; both go green on a single-job rerun.
+  'test/traex-auto-model-capacity-policy.integration.test.ts',
+  'test/traex-auto-model-capacity-recovery.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
