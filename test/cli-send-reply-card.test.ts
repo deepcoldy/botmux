@@ -28,17 +28,17 @@ const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' }
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
 
 describe('real CLI send into a running reply card', () => {
-  it('retains a visible Codex progress summary across direct progress sends', async () => {
+  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');
     try {
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
-        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified', taskProgressInCard: true,
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId, replyCardMode: 'unified', taskProgressInCard: true,
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
-        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        ...key, status: 'active', cliId, chatId: 'oc_test', rootMessageId: 'om_root',
         scope: 'thread', chatType: 'group', workingDir: root,
       } });
       const store = new TurnReplyCardStore(dataDir);
@@ -54,7 +54,7 @@ describe('real CLI send into a running reply card', () => {
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
-      expect(JSON.stringify(visible)).toMatch(/isolated the issue.*running checks/);
+      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
 

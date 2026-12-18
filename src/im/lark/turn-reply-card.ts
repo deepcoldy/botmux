@@ -17,7 +17,7 @@ import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
-import { buildTaskProgressElements, codexProgressSummary, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
 
@@ -33,6 +33,7 @@ export interface TurnReplyCardPresentation {
   /** 旁路提取的话题内任务步骤与子话题/原生子会话进度（已通过开关与阈值门控）。 */
   taskProgress?: SessionTaskProgressSnapshot;
   codexSummary?: boolean;
+  toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -279,6 +280,8 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       ? `${pendingAsks.length - 1} more requests will appear after this one is answered.`
       : `还有 ${pendingAsks.length - 1} 个待回答请求，完成当前问题后依次显示。` });
   }
+  let inlineProgress: string | undefined;
+  let hasSummary = false;
   if (!record.finalCard && !pendingAsks.length) {
     const latest = record.progress.at(-1);
     // Live progress is display-only text with no image upload path, just like
@@ -308,12 +311,16 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         : terminal && record.phase === 'superseded' ? ''
         : terminal ? (en ? 'No final answer was provided. See the turn record below.' : '本轮没有提供最终答复，可查看下方过程记录。')
           : (en ? 'Working on your request…' : '正在处理你的请求…');
-    const summary = presentation.codexSummary && !terminal && presentation.showProcess
-      && !presentation.taskProgress?.todos && record.progress.length > 1
-      ? codexProgressSummary(null, record.progress, en) : undefined;
-    if (summary) {
-      card.body.elements.push({ tag: 'div', element_id: `${TASK_PROGRESS_TURN_ELEMENT_ID}_summary`, text: { tag: 'plain_text', content: summary } });
+    const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
+    const live = presentation.codexSummary && !terminal && presentation.showProcess;
+    const summarize = live && !presentation.taskProgress?.todos && (record.progress.length > 1 || tool);
+    const summary = summarize ? buildCodexSummaryElements(record.progress, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool) : [];
+    if (summary.length || (live && presentation.taskProgress?.todos)) {
+      hasSummary = true;
+      card.body.elements.push(...summary);
     } else {
+      // When only the latest update is shown, fold just the earlier ones.
+      if (summarize && content) inlineProgress = latest;
       card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
@@ -346,7 +353,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       // un-fence it, exposing image syntax that was inert in the bare text.
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600))}`) });
     }
-    if (!terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
+    if (!hasSummary && !terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
         toolLine(tool, 300),
       ).join('\n')) });
@@ -359,9 +366,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: String(i), text })),
     ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
   ]);
+  const alreadyVisible = inlineProgress
+    ? activity.slice().reverse().find(item => item.kind === 'progress' && item.text === inlineProgress) : undefined;
   for (const item of activity) {
+    if (item === alreadyVisible) continue;
     if (item.kind === 'progress') {
-      if (terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
+      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
     } else if (item.kind === 'ask') {
       const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
