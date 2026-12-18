@@ -115,29 +115,38 @@ export function parseBytedcliCommandRegistry(raw: unknown): BytedcliCommandRegis
   }
   compileBytedcliBusinessCatalog(row.business);
   assertConfiguredSkillApiDefinitions(row.apis);
-  const routes=new Map<string,{id:string;conditional:boolean}[]>();
-  const route=(p:readonly string[],id:string,conditional:boolean)=>{const key=p.join(' ');const seen=routes.get(key)??[];
+  type RouteFamily = 'grammar' | 'adapter' | 'business' | 'api';
+  const routes=new Map<string,{id:string;conditional:boolean;family:RouteFamily}[]>();
+  const route=(p:readonly string[],id:string,conditional:boolean,family:RouteFamily)=>{const key=p.join(' ');const seen=routes.get(key)??[];
     if(seen.some(previous=>previous.id!==id&&(!previous.conditional||!conditional)))throw new Error('ambiguous_command_declaration');
-    seen.push({id,conditional});routes.set(key,seen);};
-  for(const command of grammar.entries)for(const p of [command.path,...command.aliases])route(p,command.id,false);
-  for(const command of adapters??[])for(const p of [command.path,...command.aliases])route(p,command.id,false);
-  for(const command of row.business)for(const p of [command.path,...command.aliases])route(p,command.id,command.match!==undefined);
-  for(const command of row.apis)for(const invocation of command.invocations)for(const p of [invocation.path,...invocation.aliases??[]])route(p,command.id,invocation.match!==undefined);
-  // Reject any strict segment-prefix relationship between declared routes so a
-  // persisted registry is always deterministically routable (the runtime matcher
-  // picks prefix candidates by declaration order and can fail on word-count
-  // mismatch instead of trying the longer exact route):
-  //  - same id across a path/alias/invocation prefix is order-dependent and is
-  //    always rejected;
-  //  - distinct ids are rejected unless BOTH sides are conditional (mirrors the
-  //    exact-path guard above, so at least one unconditional side can never be
-  //    disambiguated).
+    seen.push({id,conditional,family});routes.set(key,seen);};
+  for(const command of grammar.entries)for(const p of [command.path,...command.aliases])route(p,command.id,false,'grammar');
+  for(const command of adapters??[])for(const p of [command.path,...command.aliases])route(p,command.id,false,'adapter');
+  for(const command of row.business)for(const p of [command.path,...command.aliases])route(p,command.id,command.match!==undefined,'business');
+  for(const command of row.apis)for(const invocation of command.invocations)for(const p of [invocation.path,...invocation.aliases??[]])route(p,command.id,invocation.match!==undefined,'api');
+  // Prefix validation follows actual family precedence (adapter → API → grammar
+  // → business). A higher-priority LONGER route is safe: the shorter lower-
+  // priority route is reached only when the longer route does not fully match.
+  // A higher-priority SHORTER prefix instead captures the longer invocation and
+  // fails its own exact word count, making the lower route unreachable.
+  // Within business/API, same-ID alternatives are resolved at runtime (longest
+  // business path; unique fully parsed API candidate), so only different-ID
+  // routes that can unconditionally collide are rejected here. Grammar/adapter
+  // matching keeps the legacy ordered behavior and rejects all same-ID prefixes.
+  const familyPriority:Record<RouteFamily,number>={adapter:0,api:1,grammar:2,business:3};
   for(const [key,seen]of routes){
     const words=key.split(' ');
     for(let length=1;length<words.length;length++){
       const prefix=routes.get(words.slice(0,length).join(' '));if(!prefix)continue;
       for(const longer of seen)for(const shorter of prefix){
-        if(longer.id===shorter.id)throw new Error('ambiguous_command_declaration');
+        if(longer.family!==shorter.family){
+          if(familyPriority[longer.family]<familyPriority[shorter.family])continue;
+          throw new Error('ambiguous_command_declaration');
+        }
+        if(longer.id===shorter.id){
+          if(longer.family==='business'||longer.family==='api')continue;
+          throw new Error('ambiguous_command_declaration');
+        }
         if(!longer.conditional||!shorter.conditional)throw new Error('ambiguous_command_declaration');
       }
     }

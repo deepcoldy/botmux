@@ -157,7 +157,10 @@ export function matchBytedcliConfiguredBusinessCommand(argv: readonly string[], 
   const candidates = pathCandidates(argv, data);
   const matched=candidates.filter(({ declaration, tokens }) => declaration.match === undefined || condition(declaration.match,tokens));
   if(new Set(matched.map(item=>item.declaration.id)).size>1)throw new Error('ambiguous_command_declaration');
-  const selected = matched[0];
+  // A same-declaration path/alias pair can both match by prefix. Prefer the
+  // longest candidate so an exact longer alias is validated instead of the
+  // shorter path capturing (and then rejecting) its remaining words.
+  const selected = [...matched].sort((left, right) => right.path.length - left.path.length)[0];
   if (!selected) {
     if (candidates.some(candidate => candidate.invalid) || tokenize(argv).invalid) throw new Error('unsupported_operation');
     return undefined;
