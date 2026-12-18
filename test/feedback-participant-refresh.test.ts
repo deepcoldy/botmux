@@ -58,6 +58,19 @@ describe('feedback maintenance participant refresh', () => {
     await vi.waitFor(() => expect(t.read()).toMatchObject({ migrationId: 'refresh-test', updatedAt: t.now() }));
   });
 
+  it('rewrites at once when the clock moves backwards', async () => {
+    const t = await setup();
+    const first = t.read().updatedAt;
+    t.advance(500);
+    await t.tick();
+    expect(t.read().updatedAt).toBe(first);
+    // A backward step makes the age negative; the non-negative-age guard must
+    // defeat the skip so the report is rewritten in the current clock domain.
+    t.advance(-60_000);
+    await t.tick();
+    await vi.waitFor(() => expect(t.read().updatedAt).toBe(t.now()));
+  });
+
   it('keeps unchanged reports fresh well inside the 10s staleness window', () => {
     expect(PARTICIPANT_REFRESH_MS).toBeGreaterThan(500);
     expect(PARTICIPANT_REFRESH_MS + 500).toBeLessThan(10_000 / 2);
