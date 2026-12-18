@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
+import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { loopbackFetchImpl } from '../core/loopback-fetch.js';
 import { findOnlineDaemon, parseDaemonIpcPort } from '../utils/daemon-discovery.js';
 import {
@@ -49,6 +50,8 @@ export interface ResolveCurrentActorOptions {
   /** When set, the daemon must also prove this exact scheduled turn remains
    *  registered as in-flight before returning the actor document. */
   expectedScheduledTurnId?: string;
+  /** Ancestor env port, tried once when `ipcPort` cannot verify the actor. */
+  fallbackIpcPort?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -56,6 +59,9 @@ export interface BotmuxAncestorContext {
   sessionId: string;
   larkAppId: string;
   ipcPort: number;
+  /** The ancestor env port, present only when the online descriptor moved
+   *  `ipcPort` elsewhere. */
+  fallbackIpcPort?: number;
 }
 
 export class CurrentActorError extends Error {
@@ -165,7 +171,8 @@ function isTmuxServerProcess(pid: number, procRoot: string): boolean {
 /** Read routing only from an already-running BotMux CLI ancestor. A child can
  * mutate its own env but cannot rewrite its parent's kernel-held environment.
  * The port in that environment is the one the daemon held when the CLI
- * started; when the bot's daemon is online, its descriptor port is used. */
+ * started; when the bot's daemon is online in the registry named by that same
+ * ancestor environment, its descriptor port is used first. */
 export function resolveBotmuxAncestorContext(
   startPid = process.ppid,
   procRoot = '/proc',
@@ -174,6 +181,7 @@ export function resolveBotmuxAncestorContext(
     throw new CurrentActorError('current actor ancestor attestation is unsupported');
   }
   const contexts: BotmuxAncestorContext[] = [];
+  let nearestEnv: Record<string, string> | undefined;
   let pid = startPid;
   for (let depth = 0; depth < 32 && pid > 1; depth++) {
     if (isTmuxServerProcess(pid, procRoot)) break;
@@ -192,6 +200,7 @@ export function resolveBotmuxAncestorContext(
           larkAppId: env.BOTMUX_LARK_APP_ID,
           ipcPort,
         });
+        nearestEnv ??= env;
       }
     }
     const parent = parentPid(pid, procRoot);
@@ -212,12 +221,18 @@ export function resolveBotmuxAncestorContext(
   // A daemon restarted from another managed session can legitimately retain
   // that outer session id above the current worker. Select the nearest complete
   // session; resolveCurrentActor then binds it to the live process marker.
-  // The descriptor is a routing hint like the env port; only a valid loopback
-  // port may replace the already-valid ancestor port. An out-of-range value in
-  // a corrupt descriptor falls back to the kernel-held env port instead of
-  // routing at an unusable endpoint.
-  const livePort = parseDaemonIpcPort(findOnlineDaemon(nearest.larkAppId)?.ipcPort);
-  return livePort === undefined ? nearest : { ...nearest, ipcPort: livePort };
+  // The registry location comes from the same kernel-held ancestor env as the
+  // session id; the caller's own SESSION_DATA_DIR/HOME cannot select it. The
+  // descriptor is a routing hint like the env port; only a valid loopback port
+  // may replace the already-valid ancestor port, and the env port stays
+  // available as the fallback for resolveCurrentActor.
+  const ancestorEnv = nearestEnv ?? {};
+  if (!ancestorEnv.SESSION_DATA_DIR?.trim() && !ancestorEnv.HOME) return nearest;
+  const dataDir = resolveBotmuxDataDir({ env: ancestorEnv });
+  const livePort = parseDaemonIpcPort(findOnlineDaemon(nearest.larkAppId, dataDir)?.ipcPort);
+  return livePort === undefined || livePort === nearest.ipcPort
+    ? nearest
+    : { ...nearest, ipcPort: livePort, fallbackIpcPort: nearest.ipcPort };
 }
 
 function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
@@ -256,7 +271,23 @@ function isCurrentActorDocument(value: unknown): value is CurrentActorDocument {
 export async function resolveCurrentActor(
   options: ResolveCurrentActorOptions,
 ): Promise<CurrentActorDocument> {
-  if (!Number.isSafeInteger(options.ipcPort) || options.ipcPort <= 0 || options.ipcPort > 65_535) {
+  try {
+    return await requestCurrentActor(options, options.ipcPort);
+  } catch (error) {
+    const fallback = options.fallbackIpcPort;
+    if (fallback === undefined || fallback === options.ipcPort) throw error;
+    // A fresh descriptor can still name a daemon that does not own this
+    // session (restart overlap, duplicate publisher). Only a failed attempt
+    // reaches the kernel-held env port; a verified answer is never replaced.
+    return requestCurrentActor(options, fallback);
+  }
+}
+
+async function requestCurrentActor(
+  options: ResolveCurrentActorOptions,
+  ipcPort: number,
+): Promise<CurrentActorDocument> {
+  if (!Number.isSafeInteger(ipcPort) || ipcPort <= 0 || ipcPort > 65_535) {
     throw new CurrentActorError('owning BotMux daemon port is unavailable');
   }
   if (!options.sessionId || options.sessionId.length > 256) {
@@ -265,7 +296,7 @@ export async function resolveCurrentActor(
   let response: Response;
   try {
     response = await (options.fetchImpl ?? loopbackFetchImpl)(
-      `http://127.0.0.1:${options.ipcPort}${CURRENT_ACTOR_ROUTE}`,
+      `http://127.0.0.1:${ipcPort}${CURRENT_ACTOR_ROUTE}`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
