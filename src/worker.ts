@@ -1351,7 +1351,7 @@ import {
   CodexAppTurnLiveness,
 } from './utils/codex-app-turn-liveness.js';
 import { CodexAppTurnDispatchQueue } from './utils/codex-app-turn-dispatch.js';
-import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, verifyCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
+import { captureAttachedCodexAppProcessIdentity, codexAppEngineHasExited, readDarwinCodexAppThread, verifyCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import { captureDshProcessIdentity, type DshProcessIdentity } from './services/dsh-process-attestation.js';
 import {
   committedCodexAppSequence,
@@ -3124,7 +3124,9 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
   if (nativeIdentity) return owned() ? nativeIdentity : opaque();
   const remote = (observedBackend as { getBackendState?(): { provider?: string; generation?: number; remoteSessionId?: string; agentThreadId?: string } } | null)?.getBackendState?.();
   if (remote?.generation !== undefined) return owned() ? { backend: backendType, physicalId: `${remote.provider ?? 'remote'}:${remote.remoteSessionId ?? binding.physicalId}`, nativeSessionId: remote.agentThreadId, nativeGeneration: String(remote.generation), proof: remote.remoteSessionId ? 'native_generation' : 'opaque' } : opaque();
-  const childPid = (observedBackend as { cliPid?: number } | null)?.cliPid ?? observedBackend?.getChildPid?.() ?? codexRpcEngine?.appServerPid;
+  // A launcher can rewire cliPid in place while its old process is still alive.
+  const currentPid = () => (observedBackend as { cliPid?: number } | null)?.cliPid ?? observedBackend?.getChildPid?.() ?? codexRpcEngine?.appServerPid;
+  const childPid = currentPid();
   if (relayOwnership && childPid === relayOwnership.panePid) return opaque();
   const start = childPid ? readProcessStartIdentity(childPid) : undefined;
   if (childPid && start) {
@@ -3204,13 +3206,19 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
       // with what the process holds open.
       nativeSessionId = readClaudeLiveSessionId(childPid, bridgeDataDir);
     }
-    if (owned() && readProcessStartIdentity(childPid) === start) return { backend: backendType, physicalId: `${childPid}:${start}`, proof: 'process_start', ...(nativeSessionId ? { nativeSessionId } : {}) };
+    if (readProcessStartIdentity(childPid) === start && currentPid() === childPid && owned()) {
+      return { backend: backendType, physicalId: `${childPid}:${start}`, proof: 'process_start', ...(nativeSessionId ? { nativeSessionId } : {}) };
+    }
   }
   return opaque();
 }
-async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string): Promise<void> {
+async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessionId?: string, expectedProcess?: RuntimeIdentity): Promise<void> {
   if (!workerSessionEventScope || workerSessionEventScope.currentBinding() !== binding) return;
   const observed = runtimeIdentityForContract(binding);
+  // A recovered thread was read from a particular process. Unlike a fresh
+  // launcher handoff, it cannot follow a replacement observed at publication.
+  if (expectedProcess && (observed.proof !== expectedProcess.proof || observed.backend !== expectedProcess.backend
+      || observed.physicalId !== expectedProcess.physicalId)) return;
   const identity = { ...observed,
     ...(binding.configuredExecutable ? { configuredExecutable: binding.configuredExecutable } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}) };
@@ -14632,34 +14640,44 @@ function restoreCodexAppContractNativeSession(): void {
   const scope = workerSessionEventScope;
   const previous = scope?.currentBinding();
   if (!scope || !previous || previous.identity?.proof !== 'process_start'
-      || previous.identity.nativeSessionId || !codexAppControlProven
-      || !codexAppRecoveredDispatches.some(entry => entry.state === 'prepared')
-      || !lastInitConfig) return;
+      || !codexAppControlProven || !lastInitConfig) return;
+  const runner = previous.identity;
+  // The local binding can acquire its thread before the host checkpoints and
+  // returns the observer grant. A warm reconnect may retry that same binding.
+  const needsGrant = scope.run(previous, () => codexAppRecoveredDispatches.some(entry =>
+    entry.state === 'prepared' && (!runner.nativeSessionId
+      || !scope.provesExecutionEvent(entry.turnId, entry.dispatchAttempt))));
+  if (!needsGrant) return;
   // The original thread marker may already be ACKed. A resume argument is not
   // live ownership proof: use the authenticated runner's uniquely attested
   // app-server and its sole open rollout instead.
   const observedBackend = backend;
   const backendPid = observedBackend?.getChildPid?.() ?? undefined;
   const backendStart = backendPid ? readProcessStartIdentity(backendPid) : undefined;
-  if (!backendStart) return;
-  const processIdentity = captureAttachedCodexAppProcessIdentity(
-    backendPid, lastInitConfig.sessionId, process.execPath,
-  );
-  if (!processIdentity) return;
-  const rollouts = findCodexRolloutSetByPid(processIdentity.enginePid);
-  const liveSid = typeof readCodexLiveSessionId === 'function'
-    ? readCodexLiveSessionId(processIdentity.enginePid)
-    : undefined;
-  const enrichedSid = liveSid ?? (rollouts?.size === 1 ? findCodexRolloutByPid(processIdentity.enginePid)?.cliSessionId : undefined);
-  if (!enrichedSid || !rollouts?.has(enrichedSid.toLowerCase())
-      || readProcessStartIdentity(processIdentity.enginePid) !== processIdentity.engineProcStart
+  if (!backendPid || !backendStart) return;
+  let thread: string | undefined;
+  if (process.platform === 'darwin') {
+    if (runner.physicalId !== `${backendPid}:${backendStart}`) return;
+    thread = readDarwinCodexAppThread(backendPid, lastInitConfig.sessionId, process.execPath, readCodexLiveSessionId);
+  } else {
+    const processIdentity = captureAttachedCodexAppProcessIdentity(backendPid, lastInitConfig.sessionId, process.execPath);
+    if (!processIdentity) return;
+    const rollouts = findCodexRolloutSetByPid(processIdentity.enginePid);
+    const liveSid = typeof readCodexLiveSessionId === 'function'
+      ? readCodexLiveSessionId(processIdentity.enginePid)
+      : undefined;
+    thread = liveSid ?? (rollouts?.size === 1 ? findCodexRolloutByPid(processIdentity.enginePid)?.cliSessionId : undefined);
+    if (!thread || !rollouts?.has(thread.toLowerCase())
+        || readProcessStartIdentity(processIdentity.enginePid) !== processIdentity.engineProcStart) return;
+  }
+  if (!thread || (runner.nativeSessionId && runner.nativeSessionId !== thread)
       || backend !== observedBackend || backend?.getChildPid?.() !== backendPid
-      || readProcessStartIdentity(backendPid!) !== backendStart
+      || readProcessStartIdentity(backendPid) !== backendStart
       || scope.currentBinding() !== previous) return;
   // Enrich the bare binding without moving attempts that may already belong
   // to it. The host separately grants historical result observation for exact
   // recovered executions of this proven surviving native session.
-  scope.run(previous, () => { void publishRuntimeContract(previous, enrichedSid); });
+  scope.run(previous, () => { void publishRuntimeContract(previous, thread, runner); });
 }
 
 function activateCodexAppControlConnection(
@@ -63606,7 +63624,8 @@ function publishLocalProcessAttestation(
     && (deferredNativeRelayOwnership.payloadPid === undefined || cliPid === deferredNativeRelayOwnership.panePid)) return false;
   const scope = workerSessionEventScope;
   const live = scope?.currentBinding(); const observer = scope?.contextBinding();
-  if (lastInitConfig?.cliId === 'codex' && lastInitConfig.cliRuntime?.source === 'configured'
+  if (lastInitConfig?.cliId === 'codex'
+    && (lastInitConfig.cliRuntime?.source === 'configured' || lastInitConfig.cliRuntime?.source === 'official')
     && !lastInitConfig.adoptMode && !lastInitConfig.codexRpcInput && !lastInitConfig.existingAppServerEndpoint
     && enginePid === undefined && scope && live && observer && observer !== live
     && scope.bindingSharesCurrentProcess(observer.bindingId)) {
