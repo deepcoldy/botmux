@@ -2,7 +2,7 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
-import type { KeyObject } from 'node:crypto';
+import { createHash, type KeyObject } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { CodexAppTurnInput } from './types.js';
 import { dutyDeliveryInstruction, dutyInputContext, dutySteerBatch, guidanceReceipt, isHistoryInput } from './utils/duty-steering.js';
@@ -160,6 +160,7 @@ interface ActiveTurn {
   startResponsePending?: boolean;
   /** New steer admission is closed (completion seen or a definite rejection). */
   steeringClosed?: boolean;
+  finalAnswerStarted?: true;
   /** A terminal `turn/completed` payload observed while a start/steer response
    * is still in flight. It may be canonical or non-canonical; once that RPC
    * barrier clears, the former settles directly and the latter reconciles from
@@ -204,6 +205,7 @@ interface QueuedInput {
    * runner is idle). Never inferred here — copied verbatim from the decoded
    * control line's `codexAppSteerable`. */
   codexAppSteerable?: true;
+  upgradeSteerToken?: string;
   /** Wall-clock at which the runner dequeued this control line. Used as the real
    * final's startedAtMs for a multi-member steered group so an early
    * botmux-send marker cannot suppress the true answer. */
@@ -928,12 +930,27 @@ function privateIntermediateOutput(turn: ActiveTurn | null | undefined): boolean
   return !!turn?.dutyGuided || isDutyTurn(replyOwner(turn)?.replyTurnId);
 }
 
+// Bind the PTY frame to this authenticated connection, native turn and owner.
+// Recheck at admission: a delayed frame cannot become a new turn or a Goal steer.
+function upgradeSteerToken(turn: ActiveTurn | null): string | undefined {
+  const owner = replyOwner(turn);
+  if (!controlAccepted || controlAcceptanceCount < 2 || !controlChallenge || !runnerReady
+      || !threadId || !turn?.serverStarted || !turn.canonicalNativeTurnId
+      || turn.canonicalNativeTurnId !== nativeActiveTurnId || turn.accepted?.length !== 1
+      || turn.finalAnswerStarted || turn.completionSeen || turn.reconciliation || turn.pendingCompletions.length > 0
+      || !owner?.replyTurnId?.startsWith('om_') || !canSteer(turn, owner.input)) return;
+  return createHash('sha256').update(JSON.stringify([
+    controlChallenge, threadId, turn.epoch, turn.canonicalNativeTurnId, owner.replyTurnId,
+  ])).digest('hex');
+}
+
 function emitRunnerState(
   busy = processing || queue.length > 0 || nativeActiveTurnId !== undefined || compactBlocksNativeTurn(),
   tracksTurn = activeTurn !== null,
 ): void {
   const activeReplyTurnId = replyOwner(activeTurn)?.replyTurnId;
   const appServerProcess = client?.executionIdentity;
+  const token = busy && tracksTurn && queue.length === 0 ? upgradeSteerToken(activeTurn) : undefined;
   emitMarker('state', {
     busy,
     atMs: Date.now(),
@@ -942,6 +959,7 @@ function emitRunnerState(
     // authentication alone never releases a prompt.
     acceptingInput: runnerReady,
     emitsTerminalRateLimit: true,
+    ...(token ? { upgradeSteerV1: token, upgradeSteerChallenge: controlChallenge } : {}),
     ...(runnerReady && threadId ? { sideQuestionThreadId: threadId, supportsCompact: !compactUncertain } : {}),
     ...(busy && tracksTurn && activeReplyTurnId ? { activeReplyTurnId } : {}),
     ...(client?.processIdentity ? { processIdentity: client.processIdentity } : {}),
@@ -2119,6 +2137,10 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     return;
   }
 
+  if ((msg.method === 'item/started' || msg.method === 'item/completed')
+      && item?.type === 'agentMessage' && item.phase === 'final_answer' && item.delivery !== 'async') {
+    turn.finalAnswerStarted = true;
+  }
   publishTurnThinking(turn, msg.method, params);
 
   if (msg.method === 'item/started') {
@@ -2746,6 +2768,8 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   const head = batch?.at(-1) ?? queue[0];
   if (!head || (!batch && isHistoryInput(head.replyTurnId)) || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))
     || !canSteer(turn, head, !!batch)) return false;
+  if (head.upgradeSteerToken && (batch || !head.replyTurnId?.startsWith('om_')
+      || head.upgradeSteerToken !== upgradeSteerToken(turn))) return false;
   steerAdmitting = true;
   const expectedTurnId = turn.canonicalNativeTurnId!;
   const replyTurnId = head.replyTurnId;
@@ -3324,6 +3348,18 @@ async function drainQueue(): Promise<void> {
       // and starting the next queued input would submit against a poisoned FIFO.
       // The signed fatal already tore the generation down; stop draining.
       if (generationFenced) break;
+      // A stale target or a definite rejection must settle behind its owner.
+      // Ambiguous outcomes are fenced above and must never synthesize a final.
+      if (queue[0].upgradeSteerToken) {
+        const rejected = queue.shift()!;
+        const now = Date.now();
+        emitFinalMarker({
+          turnId: rejected.replyTurnId, content: t('codex.upgrade_steer_rejected'),
+          errorCode: 'codex_app_turn_failed', startedAtMs: rejected.receivedAtMs ?? now, completedAtMs: now,
+        });
+        if (!queue.length) settleRunnerState();
+        continue;
+      }
       // Goal gate (B3): while an autonomous Goal continuation is native-busy,
       // only a daemon-authorized steerable head may enter it (as a Goal-steer
       // root). A missing/false-flag head must stay serial — leave it in the
@@ -3453,7 +3489,9 @@ function enqueueLine(line: string): void {
         effortUpdateTail = effortUpdateTail.then(() => updateReasoningEffort(decoded.requestId, decoded.effort, targetThreadId, targetTurnId, deadline));
         return;
       }
-      if (decoded?.type === 'message' && typeof decoded.content === 'string') {
+      const targeted = decoded?.type === 'upgrade_steer';
+      if (targeted && (typeof decoded.upgradeSteerToken !== 'string' || !/^[a-f0-9]{64}$/.test(decoded.upgradeSteerToken))) return;
+      if ((decoded?.type === 'message' || targeted) && typeof decoded.content === 'string') {
         const codexAppInput = isCodexAppTurnInput(decoded.codexAppInput)
           ? decoded.codexAppInput
           : undefined;
@@ -3475,6 +3513,7 @@ function enqueueLine(line: string): void {
           codexAppInput,
           ...(replyTurnId ? { replyTurnId } : {}),
           ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...(targeted ? { upgradeSteerToken: decoded.upgradeSteerToken } : {}),
           receivedAtMs: Date.now(),
         });
         // If a steerable group is active, opportunistically steer this head into

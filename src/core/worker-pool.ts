@@ -122,7 +122,7 @@ import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
-import { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
+import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
 export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
 import { listPendingAsks } from './ask-broker.js';
@@ -3663,6 +3663,10 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
+  if (execLabel && cliId === 'codex-app') {
+    const queue = composeSessionQueueState(ds);
+    if (queue?.status === 'known') execLabel.queuedMessages = queue.pendingCount;
+  }
   const idle = idleCardLabel(ds);
   if (waiting && (waiting.reason !== 'model_capacity' || notifyQueue)) {
     if (execLabel) {

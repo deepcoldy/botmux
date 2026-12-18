@@ -2668,6 +2668,72 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it.each(['steer-group-history-match', 'steer-admit-reject-buffered', 'operator-interrupt-steer', 'upgrade-final-started'])(
+    'binds an upgrade steer to the live turn after reauthentication (%s)', async behavior => {
+      const dir = mkdtempSync(join(tmpdir(), 'botmux-upgrade-steer-'));
+      const fakeCodex = join(dir, 'fake-codex');
+      const logPath = join(dir, 'requests.jsonl');
+      copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+      chmodSync(fakeCodex, 0o755);
+      const control = new ControlCollector(dir);
+      control.turnInterrupt = true;
+      await control.listen();
+      const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', behavior, control.bootstrap.path);
+      const send = (id: string, token?: string) => {
+        const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+          token ? { upgradeSteerToken: token } : true);
+        harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+      };
+      try {
+        await waitFor(harness, () => control.states.some(s => !s.busy));
+        send('om_root');
+        await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+        await control.restartEndpoint();
+        await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+        const state = control.states.at(-1)!;
+        if (behavior === 'upgrade-final-started') {
+          expect(state.upgradeSteerV1).toBeUndefined();
+          return;
+        }
+        expect(state.upgradeSteerV1).toMatch(/^[a-f0-9]{64}$/);
+        if (behavior === 'operator-interrupt-steer') {
+          const targets = () => control.markers.filter(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === 'om_root');
+          const before = targets().length;
+          await control.restartEndpoint();
+          await waitFor(harness, () => control.authCount === 3 && targets().length > before);
+          expect(control.states.at(-1)?.upgradeSteerV1).not.toBe(state.upgradeSteerV1);
+          const count = targets().length;
+          send('om_delayed', state.upgradeSteerV1);
+          send('om_regular');
+          await waitFor(harness, () => targets().length >= count + 2);
+          const target = targets().at(-1)!.payload;
+          control.guide('old-click', target.turnEpoch, 'om_regular');
+          const receipt = () => control.markers.find(m => m.kind === 'interrupt_result' && m.payload.requestId === 'old-click');
+          await waitFor(harness, () => !!receipt());
+          expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(0);
+          expect(target.queueTail).toBeUndefined();
+          expect(receipt()?.payload.status).toBe('stale_turn');
+          return;
+        }
+        send('om_follow', state.upgradeSteerV1);
+        await waitFor(harness, () => control.finals.length === 2);
+        expect(control.finals.map(f => f.turnId)).toEqual(['om_root', 'om_follow']);
+        if (behavior === 'steer-admit-reject-buffered') expect(control.finals[1].errorCode).toBeTruthy();
+        else expect(control.finals[0].disposition).toBe('steer_superseded');
+        // Even a still-running autonomous Goal must not consume a late frame.
+        send('om_late', state.upgradeSteerV1);
+        await waitFor(harness, () => control.finals.length === 3);
+        expect(control.finals[2]).toMatchObject({ turnId: 'om_late', errorCode: expect.any(String) });
+        const requests = readRequests(logPath);
+        expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+        expect(requests.filter(r => r.method === 'turn/steer')).toHaveLength(1);
+      } finally {
+        await stopChild(harness.child);
+        await control.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
   it('settles when a canonical completion is buffered and the racing tryAdmitSteer steer is then definitely rejected (accepted.length===1)', async () => {
     // REGRESSION REPRO for the tryAdmitSteer definite-rejection branch: a
     // steerable root proves canonical via exact turn/started; the first follow-up

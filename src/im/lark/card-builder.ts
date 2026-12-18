@@ -1131,6 +1131,7 @@ export interface ActivityCardLabel {
   activity: 'working' | 'tool' | 'model_queue';
   elapsedSeconds: number;
   progressAgeSeconds?: number;
+  queuedMessages?: number;
   workerAlive?: true;
   /** Cross-cutting Remote Runner TODO snapshot may ride the same rebuild label. */
   todos?: RemoteRunnerTurnTodos;
@@ -1389,8 +1390,10 @@ function pushStreamBody(
       : '';
     const progress = activity.progressAgeSeconds === undefined ? ''
       : ` · ${t('card.status.activity_progress_age', { seconds: activity.progressAgeSeconds }, locale)}`;
+    const queue = activity.queuedMessages === undefined ? ''
+      : ` · ${t('card.status.queued_messages', { count: activity.queuedMessages }, locale)}`;
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
-      content: `<font color='grey'>${elapsed}${worker}${progress}${hint}</font>` });
+      content: `<font color='grey'>${elapsed}${worker}${progress}${queue}${hint}</font>` });
   }
   const todos = remoteTurnTodos(activity);
   if (todos) {
