@@ -99,6 +99,7 @@ import {
 } from '../services/cli-install-identity.js';
 import { sessionContractPrimary } from './session-contract-primary.js';
 import { resolveSessionModelPinView } from './session-model.js';
+import { resolveSessionBackendVariant } from './session-backend-variant.js';
 import { isWorkflowNodeSessionMarker } from './workflow-node-session.js';
 import { stageOrdinaryTurnRecoveryTerminal, reconcileOrdinaryTurnRecoveryTerminalReceipt } from '../services/ordinary-turn-recovery.js';
 import {
@@ -5973,7 +5974,7 @@ export function ensureReadonlyTaskContinuationAttached(
           content: dispatch.prompt,
           turnId: dispatch.turnId,
           dispatchAttempt: dispatch.dispatchAttempt,
-          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestBackendVariantForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
@@ -6410,7 +6411,8 @@ function sessionAgentConfig(
     cliLaunchMode: ds.session.cliLaunchMode,
     model,
     traexAutoModel: modelChoice.traexAutoModel,
-    modelBackendVariant: ds.session.modelBackendVariant,
+    modelBackendVariant: modelChoice.traexAutoModel
+      ? ds.session.modelBackendVariant : resolveSessionBackendVariant(ds.session, botCfg),
     reasoningEffort: resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort),
     qoderReasoningEffort: qoderEffort,
     reasoningEffortOptional: (ds.session.cliId ?? botCfg.cliId) === 'qodercli'
@@ -12635,6 +12637,17 @@ export function latestModelForRespawn(
   return model ?? null;
 }
 
+/** A legacy TraeX session may have frozen before the bot selected a variant.
+ * Carry its resolved choice on every respawn, without altering saved sessions. */
+export function latestBackendVariantForRespawn(ds: DaemonSession): { modelBackendVariant?: 'standard' | 'max' | null } {
+  try {
+    const bot = getBot(ds.larkAppId).config;
+    if (sessionCliId(ds, bot) !== 'traex' || isSharedAdoptSession(ds)) return {};
+    if (resolveSessionLaunchModelChoice(ds, bot).traexAutoModel) return {};
+    return { modelBackendVariant: resolveSessionBackendVariant(ds.session, bot) ?? null };
+  } catch { return {}; } // Missing bot: preserve the worker's existing snapshot.
+}
+
 export function latestPinEffortForRespawn(
   ds: DaemonSession,
   launchModel?: string,
@@ -13394,6 +13407,8 @@ export function requestSessionRestart(
         ds.cliReady = false;
         try {
           const restartEnv = opts.topicEffort ? undefined : restartSessionEnvFields(ds);
+          const restartBackendVariant = opts.topicEffort ? {} : latestBackendVariantForRespawn(ds);
+          const restartTraexAutoModel = opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds);
           // Only Qoder sessions carry these keys; spreading an explicit
           // undefined/false onto other CLIs would change the exact restart IPC
           // shape asserted by crash-loop tests.
@@ -13444,6 +13459,7 @@ export function requestSessionRestart(
                 ...restartEnv, workingDir: cwdMove.updateWorkingDir,
               });
             }
+            if (ds.initConfig && !opts.topicEffort) applyRespawnConfigPatch(ds.initConfig, restartBackendVariant);
             // Mirror EXACTLY the Qoder fields captured in the enqueued IPC (not a
             // fresh config read): while queued the bot config may change, and the
             // worker must not be mirrored a different mode/bypass than it receives.
@@ -13501,10 +13517,10 @@ export function requestSessionRestart(
               restartTarget.send({ type: 'restart', attemptId, ...restartIpcReason(observer.source), ...cwdMove,
                 ...(opts.allowUnconfirmedActivationReplay === true ? { allowUnconfirmedActivationReplay: true as const } : {}),
                 ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
-                ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
+                ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...restartBackendVariant, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
                 ...restartQoderPatch,
-                traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
+                traexAutoModel: restartTraexAutoModel,
                 ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
                   larkToolBinding: latestLarkToolBindingForRespawn(ds),
                   triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
@@ -26268,7 +26284,7 @@ function sendWorkerInputUnmetered(
     // refresh its launch snapshot — so carry the current model on the message
     // itself. Only while parked: an ordinary turn changes no launch config, and
     // an unconditional field would be pure noise on every message.
-    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestBackendVariantForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -27006,7 +27022,7 @@ export function promoteQueuedActivationTail(
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
       // Same parked-worker launch-snapshot refresh as the ordinary send.
-      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestBackendVariantForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),

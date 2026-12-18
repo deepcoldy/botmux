@@ -32,6 +32,7 @@ export interface RespawnConfigPatch {
   envUnset?: string[] | null;
   envFingerprint?: string;
   model?: string | null;
+  modelBackendVariant?: 'standard' | 'max' | null;
   codexRpcInput?: boolean;
   traexAutoModel?: TraexAutoModelConfig | null;
   /** null = explicitly disabled (bots.json `larkToolBinding: false`). */
@@ -58,6 +59,7 @@ export interface RespawnPatchTarget {
   envUnset?: string[];
   envFingerprint?: string;
   model?: string;
+  modelBackendVariant?: 'standard' | 'max';
   codexRpcInput?: boolean;
   traexAutoModel?: TraexAutoModelConfig;
   larkToolBinding?: boolean;
@@ -83,7 +85,7 @@ export interface RespawnPatchResult {
  * when this message will trigger a crash-park respawn: applying them to a live
  * pane would change the worker gate without rebuilding that pane's prompt. */
 export function respawnConfigPatchFromMessage(
-  msg: Pick<RespawnConfigPatch, 'model' | 'larkToolBinding' | 'triggerUserAuth' | 'startupCommands' | 'launchShell' | 'replyDelivery' | 'qoderPermissionMode' | 'disableCliBypass'>,
+  msg: Pick<RespawnConfigPatch, 'model' | 'modelBackendVariant' | 'larkToolBinding' | 'triggerUserAuth' | 'startupCommands' | 'launchShell' | 'replyDelivery' | 'qoderPermissionMode' | 'disableCliBypass'>,
   parkedRespawnPending: boolean,
 ): RespawnConfigPatch {
   return {
@@ -91,6 +93,7 @@ export function respawnConfigPatchFromMessage(
     larkToolBinding: msg.larkToolBinding,
     triggerUserAuth: msg.triggerUserAuth,
     ...(parkedRespawnPending ? {
+      modelBackendVariant: msg.modelBackendVariant,
       startupCommands: msg.startupCommands,
       launchShell: msg.launchShell,
       replyDelivery: msg.replyDelivery,
@@ -113,6 +116,7 @@ export function applyRespawnConfigPatch(cfg: RespawnPatchTarget, patch: RespawnC
   if (patch.envUnset !== undefined) cfg.envUnset = patch.envUnset === null ? undefined : patch.envUnset;
   if (patch.envFingerprint !== undefined) cfg.envFingerprint = patch.envFingerprint;
   if (patch.model !== undefined) cfg.model = patch.model === null ? undefined : patch.model;
+  if (patch.modelBackendVariant !== undefined) cfg.modelBackendVariant = patch.modelBackendVariant ?? undefined;
   if (patch.codexRpcInput !== undefined) cfg.codexRpcInput = patch.codexRpcInput;
   if (patch.traexAutoModel !== undefined) cfg.traexAutoModel = patch.traexAutoModel ?? undefined;
   if (patch.larkToolBinding !== undefined) {
@@ -136,7 +140,7 @@ export function applyRespawnConfigPatch(cfg: RespawnPatchTarget, patch: RespawnC
     cfg.disableCliBypass = patch.disableCliBypass;
   }
   return {
-    traexReconfigure: patch.traexAutoModel !== undefined || patch.codexRpcInput !== undefined,
+    traexReconfigure: patch.traexAutoModel !== undefined || patch.codexRpcInput !== undefined || patch.modelBackendVariant !== undefined,
     startupCommandsChanged,
   };
 }

@@ -49,6 +49,7 @@ vi.mock('../src/services/session-store.js', async (importOriginal) => ({
 import {
   latestModelForRespawn,
   latestPinEffortForRespawn,
+  latestBackendVariantForRespawn,
   __testOnly_sessionAgentConfig,
   writeSessionModelPin,
   requestSessionRestart,
@@ -219,6 +220,37 @@ describe('TraeX empty-pool launch block is visible to every launch carrier', () 
 // ─── 2. daemon behavioral：live-worker restart 消息带 model ──────────────────
 
 describe('requestSessionRestart live-worker branch carries model (behavioral)', () => {
+  it('leaves actual Auto policies unchanged while fixed overrides can inherit a bot variant', () => {
+    const config = { cliId: 'traex' as const, model: 'auto', modelBackendVariant: 'standard' as const,
+      traexAutoModel: { enabled: true as const, models: ['native-model'] } };
+    getBotMock.mockReturnValue({ config });
+    const { ds, send } = makeDs({ cliId: 'traex', agentFrozen: true });
+    expect(latestBackendVariantForRespawn(ds)).toEqual({});
+    expect(__testOnly_sessionAgentConfig(ds, config).modelBackendVariant).toBeUndefined();
+    requestSessionRestart(ds, observer());
+    expect(send.mock.calls[0][0]).not.toHaveProperty('modelBackendVariant');
+    const fixed = makeDs({ cliId: 'traex' }, { spawnModelOverride: 'fixed-model' }).ds;
+    expect(latestBackendVariantForRespawn(fixed)).toEqual({ modelBackendVariant: 'standard' });
+  });
+
+  it('carries the bot standard variant into a legacy TraeX restart and its init snapshot', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', model: 'ark-custom', modelBackendVariant: 'standard' } });
+    const { ds, send } = makeDs({ cliId: 'traex', model: 'ark-custom', agentFrozen: true }, {
+      initConfig: { cliId: 'traex', workingDir: '/repo', model: 'ark-custom' },
+    });
+    requestSessionRestart(ds, observer());
+    expect(send.mock.calls[0][0]).toMatchObject({ type: 'restart', modelBackendVariant: 'standard' });
+    expect(ds.initConfig.modelBackendVariant).toBe('standard');
+  });
+
+  it('preserves a session max selection and ignores unsupported CLIs or unavailable bots', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', modelBackendVariant: 'standard' } });
+    expect(latestBackendVariantForRespawn(makeDs({ cliId: 'traex', modelBackendVariant: 'max' }).ds)).toEqual({ modelBackendVariant: 'max' });
+    expect(latestBackendVariantForRespawn(makeDs({ cliId: 'codex' }).ds)).toEqual({});
+    getBotMock.mockImplementation(() => { throw new Error('unavailable'); });
+    expect(latestBackendVariantForRespawn(makeDs({ cliId: 'traex' }).ds)).toEqual({});
+  });
+
   it('sends {type:restart, attemptId, model} with the model resolved right now', () => {
     getBotMock.mockReturnValue({ config: { cliId: 'codex', model: 'gpt-5.6' } });
     const { ds, send } = makeDs({ model: 'gpt-5.5' });   // 快照里的旧模型

@@ -22,6 +22,24 @@ function forkSnapshot(): Cfg {
 }
 
 describe('applyRespawnConfigPatch', () => {
+  it('applies, clears, and preserves a carried context variant before restart', () => {
+    const cfg: Cfg = { ...forkSnapshot(), cliId: 'traex', modelBackendVariant: 'max' };
+    applyRespawnConfigPatch(cfg, { modelBackendVariant: 'standard' });
+    expect(cfg.modelBackendVariant).toBe('standard');
+    applyRespawnConfigPatch(cfg, {});
+    expect(cfg.modelBackendVariant).toBe('standard');
+    applyRespawnConfigPatch(cfg, { modelBackendVariant: null });
+    expect(cfg.modelBackendVariant).toBeUndefined();
+  });
+
+  it('carries context variants only when an ordinary message will respawn a parked worker', () => {
+    const cfg: Cfg = { ...forkSnapshot(), cliId: 'traex', modelBackendVariant: 'max' };
+    applyRespawnConfigPatch(cfg, respawnConfigPatchFromMessage({ modelBackendVariant: 'standard' }, false));
+    expect(cfg.modelBackendVariant).toBe('max');
+    applyRespawnConfigPatch(cfg, respawnConfigPatchFromMessage({ modelBackendVariant: 'standard' }, true));
+    expect(cfg.modelBackendVariant).toBe('standard');
+  });
+
   it('updates both CLI identity switches on an in-worker respawn', () => {
     const cfg = forkSnapshot();
     cfg.triggerUserAuth = { enabled: true, tools: ['lark-cli', 'bytedcli'] };

@@ -66179,6 +66179,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           envUnset: msg.envUnset,
           envFingerprint: msg.envFingerprint,
           model: msg.model,
+          modelBackendVariant: msg.modelBackendVariant,
           codexRpcInput: msg.codexRpcInput,
           traexAutoModel: msg.traexAutoModel,
           larkToolBinding: msg.larkToolBinding,
