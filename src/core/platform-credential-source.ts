@@ -12,6 +12,7 @@
  * Who the credentials belong to is decided HERE, from the sender the daemon
  * saw, never from anything the CLI passes in.
  */
+import { normalizeActorEmail } from '../cli/current-actor.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from '../platform/binding.js';
 import {
   requestCredentialGrant,
@@ -297,7 +298,8 @@ function rememberPersonEmail(unionId: string, email: string): void {
 function cloudJwtEmail(identity: LarkCliIdentity | BytedCliIdentity): string | undefined {
   if (!('cloudJwt' in identity)) return undefined;
   const email = jwtClaims(identity.cloudJwt)?.email;
-  return typeof email === 'string' && email ? email : undefined;
+  if (typeof email !== 'string' || !email || /[\x00-\x1f\x7f]/.test(email)) return undefined;
+  try { return normalizeActorEmail(email); } catch { return undefined; }
 }
 
 /** The email the platform reported for this app's open_id, known once any of their credentials was issued. */

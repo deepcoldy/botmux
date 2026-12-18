@@ -1084,6 +1084,35 @@ describe('target daemon consumes signed message authority', () => {
     expect(h.scopeValues.noteScheduledIdentityRestored).not.toHaveBeenCalled();
   });
 
+  it('uses the active chat type for an ownerless scheduled principal fallback', async () => {
+    const h = await targetHarness();
+    directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.ds.chatType = 'p2p';
+    h.ds.session.chatType = undefined;
+    h.ds.session.identityPrincipalOpenId = ALICE;
+    bytedcliJwts.set(ALICE, { cloudJwt: 'principal-active-chat-type' });
+    const original = h.scopeValues.sessionPrincipalOpenId;
+    const principal = vi.fn((session: any, app: string, chat: string, _chatType?: string) => original(session, app, chat));
+    h.scopeValues.sessionPrincipalOpenId = principal;
+    await h.run(firstScheduledTurn);
+    expect(principal).toHaveBeenCalledWith(h.ds.session, APP, 'oc_chat', 'p2p');
+  });
+
+  it.each([
+    ['schedule', firstScheduledTurn],
+    ['no-sender', 'bgnotify-principal-revocation'],
+  ] as const)('withholds a %s fallback when admission is lost before the credential write', async (kind, turnId) => {
+    const h = await targetHarness();
+    if (kind === 'schedule') directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
+    h.ds.session.identityPrincipalOpenId = ALICE;
+    bytedcliJwts.set(ALICE, { cloudJwt: `revoked-${kind}-before-write` });
+    let checks = 0;
+    h.scopeValues.canOperate.mockImplementation(() => ++checks < 3);
+    await h.run(turnId);
+    expect(published('bytedcli', turnId)).toBe(false);
+    expect(checks).toBeGreaterThanOrEqual(3);
+  });
+
   it('withholds an ownerless schedule fallback when the session principal lost operate access', async () => {
     const h = await targetHarness();
     directSchedule(h, { ownerOpenId: undefined, ownerUnionId: undefined });
