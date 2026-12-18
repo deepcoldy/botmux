@@ -259,7 +259,7 @@ export function resolveStoredTraceMode(input: StoredTraceModeInput): TraceDispla
     if (typeof candidate !== 'string') return 'unknown';
     const trimmed = candidate.trim();
     if (!trimmed) continue;
-    if (trimmed === 'oncall' || trimmed === 'general' || trimmed === 'unknown') return trimmed;
+    if (isTraceDisplayMode(trimmed)) return trimmed;
     return 'unknown';
   }
   if (input.chatType === 'p2p' || input.scope === 'p2p') return 'general';

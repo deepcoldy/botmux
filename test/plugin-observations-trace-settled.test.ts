@@ -27,7 +27,7 @@ import {
 } from '../src/services/oncall-trace-runtime.js';
 import * as sessions from '../src/services/session-store.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
-import { resolveStoredTraceMode } from '../src/utils/trace-group-regex.js';
+import { hasExplicitOncallMetaMarker, resolveStoredTraceMode } from '../src/utils/trace-group-regex.js';
 import type { Session } from '../src/types.js';
 
 function makePlugin(id: string, observations: PluginObservationsContribution): InstalledPluginRecord {
@@ -559,7 +559,10 @@ describe('trace.settled plugin observation source', () => {
   });
 
   it('keeps the settled and stored/CLI mode resolvers aligned on the same meta', () => {
-    const table: Array<[{ traceMode?: unknown; mode?: unknown; chatType?: unknown }, boolean, string]> = [
+    const table: Array<[{
+      traceMode?: unknown; mode?: unknown; chatType?: unknown;
+      oncallBound?: unknown; traceSource?: unknown; isOncall?: unknown;
+    }, boolean, string]> = [
       [{ traceMode: 'unknown', chatType: 'group' }, true, 'unknown'],
       [{ traceMode: 'unknown', chatType: 'p2p' }, false, 'unknown'],
       [{ mode: 'oncall', chatType: 'group' }, false, 'oncall'],
@@ -570,10 +573,18 @@ describe('trace.settled plugin observation source', () => {
       [{ chatType: 'p2p' }, false, 'general'],
       [{ chatType: 'group' }, true, 'oncall'],
       [{ chatType: 'group' }, false, 'unknown'],
+      // Persisted oncall markers survive current unbinding on both surfaces.
+      [{ oncallBound: true, chatType: 'group' }, false, 'oncall'],
+      [{ traceSource: 'oncall', chatType: 'group' }, false, 'oncall'],
+      [{ isOncall: true, chatType: 'group' }, false, 'oncall'],
     ];
     for (const [meta, bound, expected] of table) {
       expect(resolveTraceSettledMode(meta, bound)).toBe(expected);
-      expect(resolveStoredTraceMode({ ...meta, isBoundOncallChat: bound })).toBe(expected);
+      expect(resolveStoredTraceMode({
+        ...meta,
+        isBoundOncallChat: bound,
+        hasExplicitOncallMarker: hasExplicitOncallMetaMarker(meta),
+      })).toBe(expected);
     }
   });
 
