@@ -63,6 +63,8 @@ function startHarness(extra: {
   tmuxArgs?: string[];
   describeManagedTmuxSession?: (n: string) => string | undefined;
   localPeerIdentity?: boolean;
+  fixedSizePollMs?: number;
+  readManagedSize?: (...args: any[]) => Promise<any>;
 } = {}): Promise<Harness> {
   const { localPeerIdentity, ...mgrExtra } = extra;
   const mgr = createHostTerminalManager({
@@ -676,6 +678,89 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     const m = client(wsUrl(harness, managed.json.terminal.id));
     await m.opened();
     expect(await waitForClient('bmx-12345678')).toContain('ignore-size');
+  });
+
+  it('shows the entire managed window in a smaller viewer without resizing its native pane', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    tmux('send-keys', '-t', 'bmx-12345678', "printf '\\033[2J\\033[H\\033[38;1H\\033[7mMODEL-SELECTED\\033[0m'", 'Enter');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    await c.waitFor(() => c.text().includes('MODEL-SELECTED'), 'bottom model selection');
+    c.control({ t: 'resize', cols: 60, rows: 16 });
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 100 && m.rows === 41), 'fixed grid reply');
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('100x40');
+  });
+
+  it('rejects an oversized managed grid instead of silently cropping it', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '1100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket] });
+    const result = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(result.status).toBe(409);
+    expect(result.json.error).toBe('tmux_size_unavailable');
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}').trim()).toBe('1100');
+  });
+
+  it('follows a native window resize after open and broadcasts the new fixed grid', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 80 });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    expect(created.json.terminal).toMatchObject({ cols: 100, rows: 41, fixedSize: true });
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    c.controls.length = 0;
+    // 查看器打开之后，worker / 用户把托管窗口从 100x40 改成 120x45。
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '120', '-y', '45');
+    await c.waitFor(
+      () => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46),
+      'followed native resize to 120x46',
+      10_000,
+    );
+    // ignore-size 仍生效：网页 attach PTY 跟随变大，但不反向改动托管窗口。
+    expect(tmux('display-message', '-p', '-t', 'bmx-12345678', '#{window_width}x#{window_height}').trim()).toBe('120x45');
+  });
+
+  it('serializes slow size polls so an older read cannot overlap and overwrite a newer grid', async () => {
+    tmux('resize-window', '-t', 'bmx-12345678', '-x', '100', '-y', '40');
+    let calls = 0;
+    let resolveSlow: ((v: { ok: boolean; stdout: string }) => void) | null = null;
+    const readManagedSize = vi.fn(() => {
+      calls++;
+      if (calls === 1) {
+        // 第一轮故意卡住，模拟超过轮询间隔 / 查询超时的慢查询。
+        return new Promise<{ ok: boolean; stdout: string }>(resolve => { resolveSlow = resolve; });
+      }
+      return Promise.resolve({ ok: true, stdout: '120 45 on' });
+    });
+    harness = await startHarness({ tmuxArgs: ['-L', socket], fixedSizePollMs: 20, readManagedSize });
+    const created = await request(harness.base, 'POST', '/api/host-terminal', {
+      target: { kind: 'tmux', session: 'bmx-12345678' }, cols: 60, rows: 16,
+    });
+    expect(created.status).toBe(200);
+    const c = client(wsUrl(harness, created.json.terminal.id));
+    await c.opened();
+    // 等第一轮慢查询进入飞行；随后跨越多个轮询间隔，in-flight 守卫必须让查询不重叠。
+    await vi.waitFor(() => expect(readManagedSize).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await new Promise(r => setTimeout(r, 260));
+    expect(readManagedSize).toHaveBeenCalledTimes(1);
+    // 慢旧查询最终返回 140x50（140x51）：此时没有更新的一轮，它是唯一观测，会生效；
+    // 关键是重叠被杜绝——下面放行后下一轮读到新尺寸 120x45 并收敛，不会再被旧值覆盖。
+    resolveSlow?.({ ok: true, stdout: '140 50 on' });
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 140 && m.rows === 51), 'slow poll applies', 5_000);
+    await c.waitFor(() => c.controls.some((m: any) => m.t === 'size' && m.cols === 120 && m.rows === 46), 'next poll converges', 5_000);
+    const sizes = c.controls.filter((m: any) => m.t === 'size').map((m: any) => `${m.cols}x${m.rows}`);
+    expect(sizes[sizes.length - 1]).toBe('120x46');
+    c.close();
   });
 
   it('attaches with -E so the clean web client env never rewrites the session environment', async () => {

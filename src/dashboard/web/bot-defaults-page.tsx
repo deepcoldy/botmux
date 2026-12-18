@@ -9423,6 +9423,26 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
     });
   }
 
+  // 内核追溯不到会话进程的后台调用（nohup/setsid、被改挂父进程的子线程、proc 扫描超时）
+  // 凭会话绑定密钥证明成员。默认关；开启即把同 UID 视为同一信任域。依赖应用绑定文件。
+  const sessionKeyProof = bot.sessionKeyProof === true;
+  const [keyProofBusy, setKeyProofBusy] = useState(false);
+  const [keyProofStatus, setKeyProofStatus] = useState<StatusMessage>(null);
+
+  async function saveSessionKeyProof(next: boolean): Promise<void> {
+    const previous = sessionKeyProof;
+    patchBot(bot.larkAppId, { sessionKeyProof: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/session-key-proof`, {
+        enabled: next,
+      }),
+      setStatus: setKeyProofStatus,
+      setBusy: setKeyProofBusy,
+      saved: tr('botDefaults.sessionKeyProofSaved'),
+      rollback: () => patchBot(bot.larkAppId, { sessionKeyProof: previous }),
+    });
+  }
+
   return (
     <section className="bd-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionLarkToolBinding')}</h3>
@@ -9452,6 +9472,20 @@ export function LarkToolBindingSection(props: { bot: BotDefaultsRow; patchBot: P
       ) : null}
       <div className="actions">
         <StatusSpan status={fallbackStatus} attr={{ 'data-lark-user-owner-fallback-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={sessionKeyProof}
+        disabled={keyProofBusy || !bound}
+        dataAction="toggle-session-key-proof"
+        title={tr('botDefaults.sessionKeyProofToggle')}
+        help={tr('botDefaults.sessionKeyProofHelp')}
+        onChange={checked => void saveSessionKeyProof(checked)}
+      />
+      {!bound ? (
+        <p className="bd-section-note" data-session-key-proof-note="unbound">{tr('botDefaults.sessionKeyProofUnbound')}</p>
+      ) : null}
+      <div className="actions">
+        <StatusSpan status={keyProofStatus} attr={{ 'data-session-key-proof-status': '' }} />
       </div>
     </section>
   );
@@ -11729,9 +11763,15 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
   }
   return (
     <div className="bd-subsection" data-topic-unavailable-policy>
+      {/* 与本页其它 DropdownField + InfoTip 行一致：标题和问号在标题行，下拉框在
+          独立控件行；不要把 DropdownField 塞进 .bd-field-title（那是两列标题网格，
+          会把触发器压到只剩选中项两三个字宽，弹层又被锚定宽度锁死而裁切选项）。 */}
       <div className="bd-row">
-        <span>{tr('botDefaults.topicUnavailablePolicy')}</span>
-        <div className="bd-field-title">
+        <div className="bd-field">
+          <FieldTitle help={tr(props.bot.topicUnavailablePolicy === 'stop'
+            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}>
+            {tr('botDefaults.topicUnavailablePolicy')}
+          </FieldTitle>
           <DropdownField<'legacy' | 'stop'>
             dataInput="topic-unavailable-policy"
             ariaLabel={tr('botDefaults.topicUnavailablePolicy')}
@@ -11743,10 +11783,11 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
             ]}
             onChange={value => void save(value)}
           />
-          <InfoTip>{tr(props.bot.topicUnavailablePolicy === 'stop'
-            ? 'botDefaults.topicUnavailableStopHelp' : 'botDefaults.topicUnavailableHelp')}</InfoTip>
         </div>
       </div>
+      <small className="bd-section-note" data-topic-unavailable-scene>
+        {tr('botDefaults.topicUnavailableScene')}
+      </small>
       <StatusSpan status={status} />
     </div>
   );
@@ -12051,6 +12092,9 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   const [busy, setBusy] = useState(false);
   const supported = props.bot.replyDeliverySupported === true;
   const defaultMode = props.bot.replyDeliveryDefault === 'transcript' ? 'transcript' : 'send';
+  // 主说明只给小白白话：默认值显示「开启 / 关闭」，不裸露 transcript / send 字面量。
+  const defaultModeLabel = tr(defaultMode === 'transcript'
+    ? 'botDefaults.replyDeliveryDefaultOn' : 'botDefaults.replyDeliveryDefaultOff');
 
   useEffect(() => setTranscript(props.bot.replyDelivery === 'transcript'), [props.bot.replyDelivery]);
 
@@ -12074,7 +12118,8 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
   return (
     <section className="bd-section" data-reply-delivery>
       <h3 className="bd-section-title">{tr('botDefaults.replyDelivery')}</h3>
-      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
+      {/* 核心开关紧接标题：先讲「自动转发最终回复」，再把发送兜底策略收口为下方子项，
+          避免标题下直接悬一条空分割线。 */}
       <ToggleRow
         checked={transcript}
         disabled={busy || !supported || zeroInjectionLocked}
@@ -12086,11 +12131,12 @@ export function ReplyDeliverySection(props: { bot: BotDefaultsRow; patchBot: Pat
       <small className="bd-section-note">
         {zeroInjectionLocked ? tr('botDefaults.replyDeliveryZeroPrompt')
           : !supported ? tr('botDefaults.replyDeliveryUnsupported')
-          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode })}
+          : tr(wecom ? 'botDefaults.wecom.replyDeliveryNote' : 'botDefaults.replyDeliveryNote', { defaultMode: defaultModeLabel })}
       </small>
       <div className="actions">
         <StatusSpan status={status} attr={{ 'data-reply-delivery-status': '' }} />
       </div>
+      {wecom ? null : <TopicUnavailablePolicySection {...props} />}
     </section>
   );
 }
