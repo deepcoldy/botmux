@@ -3520,9 +3520,12 @@ export function closeSession(
         persistRow(next);
       });
       const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-      Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+      const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+      Object.assign(session, next, committedRow ?? {});
+      evictRemovedProtectedPolicy(session, committedRow);
     } else if (durable?.status === 'closed') {
       Object.assign(session, next);
+      evictRemovedProtectedPolicy(session, durable);
     }
     const released = applied.outcome === 'applied' ? applied.released.dashboardAttachments : undefined;
     if (session.larkAppId && released?.length) {
@@ -3624,7 +3627,9 @@ export function reactivateClosedSession(
   }
   commitContractLifecycle(session, 'resume', () => persistRow(next));
   const committed = ownStore?.selectRow.get(sessionId) as { row: string } | undefined;
-  Object.assign(session, next, committed ? JSON.parse(committed.row) : {});
+  const committedRow = committed ? JSON.parse(committed.row) as Session : undefined;
+  Object.assign(session, next, committedRow ?? {});
+  evictRemovedProtectedPolicy(session, committedRow);
   return { ok: true, session };
 }
 
@@ -3666,6 +3671,20 @@ export function clearSessionPidsIfUnchanged(
   return targets.length;
 }
 
+/**
+ * Evict security-frozen policy keys from the LIVE cache object when the
+ * committed durable row no longer carries them. `Object.assign` never removes a
+ * key the source row lacks, so an offline `protected-topic` rollback (which
+ * deletes these fields on disk behind a lease-less daemon's back) would
+ * otherwise leave the live object dispatching the stale policy on the next
+ * fork/init — including across close/reactivate.
+ */
+function evictRemovedProtectedPolicy(session: Session, durable: Session | undefined): void {
+  if (!durable) return;
+  if (durable.protectedResults === undefined) delete session.protectedResults;
+  if (durable.protectedResultTools === undefined) delete session.protectedResultTools;
+}
+
 export function updateSession(session: Session, options: { modelPinWrite?: true } = {}): void {
   try { loadForWrite(); }
   catch (error) {
@@ -3697,12 +3716,7 @@ export function updateSession(session: Session, options: { modelPinWrite?: true 
   if (row.modelPin === undefined) delete session.modelPin;
   if (row.nativeStatusRelayWitness === undefined) delete session.nativeStatusRelayWitness;
   if (row.sessionTag === undefined) delete session.sessionTag;
-  // The offline protected-topic rollback can remove the frozen policy behind a
-  // lease-less daemon's back. persistRow already writes the durable-absent
-  // value; the live object must drop the stale keys too so a later fork/init
-  // does not keep dispatching protectedResults:true.
-  if (row.protectedResults === undefined) delete session.protectedResults;
-  if (row.protectedResultTools === undefined) delete session.protectedResultTools;
+  evictRemovedProtectedPolicy(session, row);
   sessions.set(session.sessionId, session);
 }
 

@@ -22,7 +22,7 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() },
 }));
 
-import { init, listSessions, getSession, updateSession, readSessionRowSnapshot, __testOnly_setBeforeUnownedRowBegin } from '../src/services/session-store.js';
+import { init, listSessions, getSession, updateSession, closeSession, reactivateClosedSession, readSessionRowSnapshot, __testOnly_setBeforeUnownedRowBegin } from '../src/services/session-store.js';
 import { withFileLockSync } from '../src/utils/file-lock.js';
 import { runSupervisorBugfixRestart } from '../src/core/supervisor-bugfix-restart.js';
 import { protectedResultEgressPolicy, requiresResultIsolation } from '../src/core/plugins/mcp/result-egress-policy.js';
@@ -246,6 +246,37 @@ describe('stop window: mutual exclusion with daemon start', () => {
     expect('protectedResults' in live).toBe(false);
     expect('protectedResultTools' in live).toBe(false);
     expect(ledger()).toMatchObject([{ state: 'rolled_back' }]);
+  });
+
+  it('rollback -> close -> reactivate keeps the live cache free of the protected policy', () => {
+    const bot = protectedBot({ protectedResultTools: { 'report-plugin': ['sensitive_report'] } });
+    seedPersistedSessionRows(tempDir, APP, { [SID]: oldTopic() });
+    const r = enable({ bot: () => bot });
+    if (r.outcome !== 'applied') throw new Error(JSON.stringify(r));
+    // Lease-less daemon loads the migrated row into its live cache.
+    init(APP, {});
+    listSessions();
+    expect(getSession(SID)?.protectedResults).toBe(true);
+
+    expect(rollback(r.migrationId).outcome).toBe('rolled_back');
+
+    closeSession(SID, {});
+    const liveClosed = getSession(SID)!;
+    expect(liveClosed.status).toBe('closed');
+    expect('protectedResults' in liveClosed).toBe(false);
+    expect('protectedResultTools' in liveClosed).toBe(false);
+
+    const reactivated = reactivateClosedSession(SID);
+    expect(reactivated.ok).toBe(true);
+    const liveResumed = getSession(SID)!;
+    expect(liveResumed.status).toBe('active');
+    expect('protectedResults' in liveResumed).toBe(false);
+    expect('protectedResultTools' in liveResumed).toBe(false);
+
+    // Disk stays consistent through the lifecycle transitions.
+    const disk = rows()[SID];
+    expect('protectedResults' in disk).toBe(false);
+    expect('protectedResultTools' in disk).toBe(false);
   });
 
   it('bugfix auto-restart waits for the fleet lock before entering the supervisor queue', async () => {
