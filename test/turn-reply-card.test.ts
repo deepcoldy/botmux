@@ -387,6 +387,31 @@ describe('one reply card per turn', () => {
     expect(store.read(failFinalKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
   });
 
+  it('does not complete a failure final during recovery before its failed terminal', async () => {
+    const recoveryKey = { ...key, turnId: 'om_failure_final_recovery' };
+    await store.prepare(recoveryKey, input);
+    await store.update(recoveryKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'queued', finalDelivered: true, failureFinal: true });
+
+    await new TurnReplyCardStore(dir).update(recoveryKey, { kind: 'recover' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'ambiguous', disconnected: true, finalDelivered: true, failureFinal: true });
+
+    await store.update(recoveryKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(recoveryKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
+  it('lets an authoritative failed terminal settle an ambiguous failure-final card', async () => {
+    const ambiguousKey = { ...key, turnId: 'om_failure_final_ambiguous' };
+    await store.prepare(ambiguousKey, input);
+    await store.update(ambiguousKey, { kind: 'start' }, io);
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'ambiguous' }, io);
+    await store.update(ambiguousKey, { ...finalEvent('failure diagnostic', 'bridge'), failure: true }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'ambiguous', finalDelivered: true });
+
+    await store.update(ambiguousKey, { kind: 'terminal', phase: 'failed' }, io);
+    expect(store.read(ambiguousKey)).toMatchObject({ phase: 'failed', finalDelivered: true });
+  });
+
   it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
     const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
     await store.prepare(bareKey, input);

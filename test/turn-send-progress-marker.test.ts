@@ -46,6 +46,16 @@ describe('hasProgressBridgeReplyMarker', () => {
     expect(hasProgressBridgeReplyMarker({ dataDir, sessionId, turnId, dispatchAttempt: 2 })).toBe(false);
   });
 
+  it('does not borrow an unattempted initial progress marker for a retry', () => {
+    writeMarkers([{ sentAtMs: 1, turnId, responseKind: 'progress' }]);
+    expect(hasProgressBridgeReplyMarker({ dataDir, sessionId, turnId, dispatchAttempt: 2 })).toBe(false);
+  });
+
+  it('does not borrow a numbered retry progress marker for the unattempted initial turn', () => {
+    writeMarkers([{ sentAtMs: 1, turnId, dispatchAttempt: 1, responseKind: 'progress' }]);
+    expect(hasProgressBridgeReplyMarker({ dataDir, sessionId, turnId })).toBe(false);
+  });
+
   it('returns false when the journal is absent or malformed', () => {
     expect(hasProgressBridgeReplyMarker({ dataDir, sessionId: 'missing', turnId })).toBe(false);
     writeFileSync(join(sessionDir, `${sessionId}.jsonl`), '{not json}\n');

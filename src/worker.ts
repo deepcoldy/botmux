@@ -61979,14 +61979,10 @@ function pollTurnInactivityWatchdog(): void {
   const turnId = currentBotmuxTurnId;
   const dispatchAttempt = currentBotmuxDispatchAttempt;
   if (!turnId) return;
-  if (!isPromptReady) watchdog.markBusy(turnId, dispatchAttempt);
-  // Prompt-ready is the ordinary end-of-turn signal for interactive CLIs even
-  // when an adapter does not emit turn_terminal. Never converge a finished turn.
-  // But only trust a ready latch that follows post-arm busy evidence: at arm time
-  // the latch can still be the PREVIOUS idle prompt (raw/passthrough writes
-  // revoke readiness only after the write transaction), and settling on that
-  // stale latch would disarm the watchdog for the whole turn.
-  if (isPromptReady && watchdog.hasSeenBusy(turnId, dispatchAttempt)) {
+  // Accept prompt-ready only after this episode's own busy evidence. The
+  // readiness state machine rejects both a stale ready latch and the ready edge
+  // of a predecessor that was already busy when this turn was armed.
+  if (watchdog.observePromptReady(turnId, dispatchAttempt, isPromptReady)) {
     watchdog.settle(turnId, dispatchAttempt);
     return;
   }
@@ -62027,21 +62023,33 @@ function settleInactiveTurn(event: TurnInactivityTimeoutEvent): void {
     idleMs: event.idleMs,
     lastStage: event.lastStage,
   };
-  emitTurnTerminal(
-    event.turnId,
-    'ambiguous',
-    'turn_inactivity_timeout',
-    event.dispatchAttempt,
-    'boundary_unobserved',
-    true,
-  );
-  // Best-effort: release the CLI from a genuinely wedged model/tool wait. The
-  // exact terminal is already claimed, so a later native cancelled terminal is
-  // deduped and cannot rewrite the structured timeout reason.
-  if (typeof handleTermAction === 'function') {
-    void handleTermAction('ctrlc').catch(error => {
-      log(`Turn inactivity interrupt failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+  try {
+    emitTurnTerminal(
+      event.turnId,
+      'ambiguous',
+      'turn_inactivity_timeout',
+      event.dispatchAttempt,
+      'boundary_unobserved',
+      true,
+    );
+  } catch (error) {
+    // poll() has already consumed the hard-timeout episode. A failed terminal
+    // publication must not leave a wedged turn with neither an interrupt nor a
+    // future watchdog attempt. Restart a full quiet window to avoid a 1s retry
+    // storm while the IPC channel is unavailable.
+    turnInactivityWatchdogForConfig()?.start(
+      event.turnId, event.dispatchAttempt, Date.now(), event.lastStage, isPromptReady,
+    );
+    log(`Turn inactivity terminal publication failed; watchdog re-armed: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    // Best-effort: release the CLI from a genuinely wedged model/tool wait. On
+    // success the exact terminal is already claimed, so a later native
+    // cancelled terminal cannot rewrite the structured timeout reason.
+    if (typeof handleTermAction === 'function') {
+      void handleTermAction('ctrlc').catch(error => {
+        log(`Turn inactivity interrupt failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 }
 /** Init precedes the opening runtime binding. Retain that start locally instead
@@ -62062,7 +62070,7 @@ function markTurnExecutionStart(
   turnExecutionClock.start(turnId, dispatchAttempt, startedAtMs);
   if (typeof turnInactivityWatchdogForConfig === 'function') {
     const inactivity = turnInactivityWatchdogForConfig();
-    inactivity?.start(turnId, dispatchAttempt, startedAtMs);
+    inactivity?.start(turnId, dispatchAttempt, startedAtMs, 'submitting', isPromptReady);
     if (inactivity?.enabled) {
       lastObservedPtyForInactivity = lastPtyProgressAtMs;
       ensureTurnInactivityPollTimer();
@@ -62375,8 +62383,8 @@ function emitTurnTerminal(
   releaseClaimOnSendFailure = true,
 ): void {
   if (!sessionId || !turnId) return;
-  if (typeof turnInactivityWatchdog !== 'undefined') turnInactivityWatchdog?.settle(turnId, dispatchAttempt);
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
+  if (typeof turnInactivityWatchdog !== 'undefined') turnInactivityWatchdog?.settle(turnId, dispatchAttempt);
   if (typeof protectedMcpTurnLifetime !== 'undefined') {
     const resume = () => emitTurnTerminal(
       turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,

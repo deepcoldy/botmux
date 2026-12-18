@@ -100,18 +100,31 @@ describe('TurnInactivityWatchdog', () => {
     expect(watchdog.size()).toBe(0);
   });
 
-  it('does not consider a freshly armed episode busy until post-arm evidence arrives', () => {
+  it('accepts ready-settle only after a post-arm ready-to-busy edge', () => {
     const watchdog = new TurnInactivityWatchdog(10_000);
-    watchdog.start(turn.turnId, turn.dispatchAttempt, 0);
-    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(false);
-    watchdog.markBusy(turn.turnId, turn.dispatchAttempt);
-    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(true);
+    watchdog.start(turn.turnId, turn.dispatchAttempt, 0, 'submitting', true);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, true)).toBe(false);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, false)).toBe(false);
+    expect(watchdog.snapshot(turn.turnId, turn.dispatchAttempt)?.seenBusy).toBe(true);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, true)).toBe(true);
+  });
+
+  it('ignores a predecessor busy level and its first ready edge', () => {
+    const watchdog = new TurnInactivityWatchdog(10_000);
+    watchdog.start(turn.turnId, turn.dispatchAttempt, 0, 'submitting', false);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, false)).toBe(false);
+    expect(watchdog.snapshot(turn.turnId, turn.dispatchAttempt)?.seenBusy).toBe(false);
+    // The predecessor becomes ready: this is not the new turn's completion.
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, true)).toBe(false);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, false)).toBe(false);
+    expect(watchdog.snapshot(turn.turnId, turn.dispatchAttempt)?.seenBusy).toBe(true);
+    expect(watchdog.observePromptReady(turn.turnId, turn.dispatchAttempt, true)).toBe(true);
   });
 
   it('real activity marks the episode busy', () => {
     const watchdog = new TurnInactivityWatchdog(10_000);
     watchdog.start(turn.turnId, turn.dispatchAttempt, 0);
     watchdog.noteActivity(turn.turnId, turn.dispatchAttempt, 1_000, 'tool');
-    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(true);
+    expect(watchdog.snapshot(turn.turnId, turn.dispatchAttempt)?.seenBusy).toBe(true);
   });
 });

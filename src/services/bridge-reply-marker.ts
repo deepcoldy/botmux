@@ -237,8 +237,7 @@ export function hasProgressBridgeReplyMarker(input: {
       try {
         const marker = JSON.parse(line) as BridgeSendMarker;
         if (marker.turnId !== input.turnId) continue;
-        if (input.dispatchAttempt !== undefined && marker.dispatchAttempt !== undefined
-          && marker.dispatchAttempt !== input.dispatchAttempt) continue;
+        if (marker.dispatchAttempt !== input.dispatchAttempt) continue;
         if (marker.responseKind === 'progress' || marker.replyCardResponseKind === 'progress') return true;
       } catch { /* skip malformed rows */ }
     }

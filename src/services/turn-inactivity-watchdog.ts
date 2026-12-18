@@ -36,10 +36,13 @@ interface Episode {
   lastStage: TurnInactivityStage;
   warned: boolean;
   /** True once the episode observed post-arm evidence that the turn actually
-   *  left the idle prompt (real activity, or a poll seeing !isPromptReady).
+   *  left the idle prompt (real activity, or a ready→busy transition after arm).
    *  Without this, a stale prompt-ready latch from BEFORE arming could settle
    *  the episode on its first tick and silently disable the watchdog. */
   seenBusy: boolean;
+  /** Last readiness level observed by this episode. An episode armed while its
+   *  predecessor is busy must not count that pre-existing busy level as its own. */
+  lastPromptReady?: boolean;
 }
 
 function episodeKey(turnId: string, dispatchAttempt?: number): string {
@@ -87,6 +90,7 @@ export class TurnInactivityWatchdog {
     dispatchAttempt?: number,
     nowMs: number = Date.now(),
     stage: TurnInactivityStage = 'submitting',
+    promptReadyAtArm?: boolean,
   ): void {
     if (!turnId || !this.enabled) return;
     const key = episodeKey(turnId, dispatchAttempt);
@@ -98,6 +102,7 @@ export class TurnInactivityWatchdog {
       lastStage: stage,
       warned: false,
       seenBusy: false,
+      lastPromptReady: promptReadyAtArm,
     });
     while (this.episodes.size > this.maxEpisodes) {
       const oldest = this.episodes.keys().next().value;
@@ -124,17 +129,18 @@ export class TurnInactivityWatchdog {
     episode.seenBusy = true;
   }
 
-  /** The poll observed the CLI leave the ready prompt after arming. This is
-   *  authoritative "the turn started" evidence even before any output event. */
-  markBusy(turnId: string | undefined, dispatchAttempt?: number): void {
-    if (!turnId || !this.enabled) return;
+  /** Observe the current readiness level and return whether it is safe to
+   *  settle this exact episode. Only a ready→busy edge observed AFTER arm counts
+   *  as busy evidence. In particular, an episode armed while its predecessor is
+   *  busy ignores the predecessor's first ready edge, then waits for a fresh
+   *  busy edge (or exact-turn activity) before accepting a later ready edge. */
+  observePromptReady(turnId: string | undefined, dispatchAttempt: number | undefined, isPromptReady: boolean): boolean {
+    if (!turnId || !this.enabled) return false;
     const episode = this.episodes.get(episodeKey(turnId, dispatchAttempt));
-    if (episode) episode.seenBusy = true;
-  }
-
-  /** Whether the episode has any post-arm busy evidence. */
-  hasSeenBusy(turnId: string, dispatchAttempt?: number): boolean {
-    return this.episodes.get(episodeKey(turnId, dispatchAttempt))?.seenBusy === true;
+    if (!episode) return false;
+    if (episode.lastPromptReady === true && !isPromptReady) episode.seenBusy = true;
+    episode.lastPromptReady = isPromptReady;
+    return isPromptReady && episode.seenBusy;
   }
 
   /** Terminal / cancel / CLI replacement: remove without emitting. */

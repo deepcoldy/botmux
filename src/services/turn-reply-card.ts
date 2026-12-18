@@ -95,6 +95,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   finalCard?: string;
   finalText?: string;
   finalSource?: 'explicit' | 'bridge';
+  /** The authoritative final is a failure diagnostic, not a successful answer.
+   * Persisted so crash recovery cannot turn it into a completed turn before the
+   * authoritative failed terminal arrives. */
+  failureFinal?: true;
   /**
    * Plugin attribution (`--plugin-card-action`) of the process that actually
    * published the authoritative final card. Persisted in the same record commit
@@ -434,8 +438,9 @@ export class TurnReplyCardStore {
         // display. This is startup/sweep reconciliation: no new answer is
         // fabricated, and a separate final is represented by externalFinal.
         let reconciledDeliveredFinal = false;
-        const reconcilablePhase = record.phase === 'ambiguous' || record.phase === 'queued'
-          || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase));
+        const reconcilablePhase = record.failureFinal !== true
+          && (record.phase === 'ambiguous' || record.phase === 'queued'
+            || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
         if (event.finalDelivery || (record.finalDelivered === true && record.finalCard && reconcilablePhase)) {
           if (event.finalDelivery === 'external') record.externalFinal = true;
           if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
@@ -591,6 +596,8 @@ export class TurnReplyCardStore {
           record.finalCard = event.card;
           record.finalText = event.text;
           record.finalSource = event.source;
+          if (event.failure === true) record.failureFinal = true;
+          else delete record.failureFinal;
           record.feedback = event.feedback;
           if (!replayingPendingCreate) {
             // Bind the durable owner to the authoritative final card commit. A
@@ -662,6 +669,12 @@ export class TurnReplyCardStore {
         const deliveredFinalCompletion = terminal
           && record.phase === 'ambiguous' && event.phase === 'completed'
           && record.finalDelivered === true;
+        // A provider-authoritative failure may correct an earlier ambiguous
+        // observation even after a failure diagnostic was delivered. This is
+        // deliberately narrower than the completed upgrade above: no bare
+        // completed terminal may erase the unconfirmed side-effect warning.
+        const authoritativeFailureTerminal = terminal
+          && record.phase === 'ambiguous' && event.phase === 'failed';
         // A late final may already have reconciled the phase before the
         // recovery terminal arrives. Still persist its execution timing once.
         const terminalTimingUpdate = terminal && event.phase === record.phase && (
@@ -669,7 +682,7 @@ export class TurnReplyCardStore {
           || (record.completedAtMs === undefined && event.completedAtMs !== undefined)
         );
         if (!terminal || silentFailureReconciliation || queuedCountUpgrade || deliveredFinalCompletion
-          || terminalTimingUpdate
+          || authoritativeFailureTerminal || terminalTimingUpdate
           || (record.displayRetired && (!displayRetirement || record.finalDelivered))) {
           if (silentFailureReconciliation) {
             record.phase = 'failed';
