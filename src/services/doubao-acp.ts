@@ -2,11 +2,15 @@
 import { StringDecoder } from 'node:string_decoder';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
+import { MINIMAX_FINAL_MAX_BYTES } from './minimax-final-control.js';
 
 type JsonObject = Record<string, unknown>;
 const DOUBAO_SESSION_ID = /^\d{10,24}$/;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
-const MAX_CONTENT_BYTES = 8 * 1024 * 1024;
+// Must stay within the runner final channel's assembled-content cap
+// (writeMinimaxFinal / MinimaxFinalReceiver), otherwise an answer in the gap
+// would pass aggregation only to fail opaquely at final emission.
+const MAX_CONTENT_BYTES = MINIMAX_FINAL_MAX_BYTES;
 
 export interface DoubaoAcpOptions {
   executable: string;
@@ -163,8 +167,17 @@ export async function runDoubaoAcp(opts: DoubaoAcpOptions, signal: AbortSignal):
       } else if (update.sessionUpdate === 'agent_thought_chunk') {
         const text = textBlock(update);
         if (text) opts.onThought?.(text);
-      } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      } else if (update.sessionUpdate === 'tool_call') {
+        // Only the initial tool_call marks a text boundary (interim narration
+        // before the tool is replaced by the answer after it). A late
+        // tool_call_update must NOT re-arm the boundary: Doubao can flush a
+        // pending tool_update (e.g. failed) after the final message has already
+        // started streaming, and clearing then would truncate the answer.
         toolSinceText = true;
+        const title = typeof update.title === 'string' && update.title ? update.title : 'tool';
+        const status = typeof update.status === 'string' && update.status ? ` (${update.status})` : '';
+        opts.onTool?.(`${title}${status}`);
+      } else if (update.sessionUpdate === 'tool_call_update') {
         const title = typeof update.title === 'string' && update.title ? update.title : 'tool';
         const status = typeof update.status === 'string' && update.status ? ` (${update.status})` : '';
         opts.onTool?.(`${title}${status}`);

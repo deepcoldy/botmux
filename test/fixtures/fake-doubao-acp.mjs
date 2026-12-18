@@ -111,6 +111,18 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ id: request.id, result: { stopReason: 'end_turn' } });
       return;
     }
+    // A legal ACP order: answer chunks for the final message are already
+    // streaming when a late tool_call_update (e.g. a pending tool flushed as
+    // failed after finish) arrives, followed by more chunks of the SAME message.
+    if (mode === 'late-tool-update' || mode === 'late-tool-update-noid') {
+      const mid = mode === 'late-tool-update' ? 'ans' : undefined;
+      update(sid, { sessionUpdate: 'agent_message_chunk', ...(mid ? { messageId: mid } : {}), content: { type: 'text', text: 'BEFORE|' } });
+      update(sid, { sessionUpdate: 'agent_message_chunk', ...(mid ? { messageId: mid } : {}), content: { type: 'text', text: 'MORE|' } });
+      update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-late', title: 'Late tool', status: 'completed' });
+      update(sid, { sessionUpdate: 'agent_message_chunk', ...(mid ? { messageId: mid } : {}), content: { type: 'text', text: 'AFTER' } });
+      send({ id: request.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (mode === 'permission' || mode === 'no-allow') {
       const permissionId = `permission-${request.id}`;
       pendingPermissions.set(permissionId, { promptId: request.id, sessionId: sid });

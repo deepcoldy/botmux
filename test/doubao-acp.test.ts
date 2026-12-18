@@ -115,6 +115,11 @@ describe('Doubao ACP protocol', () => {
     await expect(runDoubaoAcp(f.options, new AbortController().signal)).resolves.toBe('second answer');
   });
 
+  it.each(['late-tool-update', 'late-tool-update-noid'])('keeps already-streamed answer when a late tool_call_update arrives (%s)', async mode => {
+    const f = fixture(mode);
+    await expect(runDoubaoAcp(f.options, new AbortController().signal)).resolves.toBe('BEFORE|MORE|AFTER');
+  });
+
   it('keeps ACP final text compatible with native rich-media normalization', async () => {
     const f = fixture('rich-media');
     const content = await runDoubaoAcp(f.options, new AbortController().signal);

@@ -114,4 +114,15 @@ describe('doubao-runner', () => {
     expect(h.final('turn-after-cancel')?.payload.errorCode).toBeUndefined();
     expect(h.calls().filter(call => call.method === 'session/load')).toHaveLength(1);
   });
+
+  it('keeps the full answer when a late tool_call_update lands after answer chunks', async () => {
+    const h = harness('late-tool-update');
+    await h.waitFor(() => h.display().includes('Doubao ACP runner ready.'));
+    h.send('turn-late-update');
+    await h.waitFor(() => !!h.final('turn-late-update'));
+    expect(h.final('turn-late-update')?.payload).toMatchObject({
+      content: 'BEFORE|MORE|AFTER', turnId: 'turn-late-update',
+    });
+    expect(h.final('turn-late-update')?.payload.errorCode).toBeUndefined();
+  });
 });
