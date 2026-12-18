@@ -99,4 +99,19 @@ describe('TurnInactivityWatchdog', () => {
     watchdog.settle(turn.turnId, 2);
     expect(watchdog.size()).toBe(0);
   });
+
+  it('does not consider a freshly armed episode busy until post-arm evidence arrives', () => {
+    const watchdog = new TurnInactivityWatchdog(10_000);
+    watchdog.start(turn.turnId, turn.dispatchAttempt, 0);
+    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(false);
+    watchdog.markBusy(turn.turnId, turn.dispatchAttempt);
+    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(true);
+  });
+
+  it('real activity marks the episode busy', () => {
+    const watchdog = new TurnInactivityWatchdog(10_000);
+    watchdog.start(turn.turnId, turn.dispatchAttempt, 0);
+    watchdog.noteActivity(turn.turnId, turn.dispatchAttempt, 1_000, 'tool');
+    expect(watchdog.hasSeenBusy(turn.turnId, turn.dispatchAttempt)).toBe(true);
+  });
 });

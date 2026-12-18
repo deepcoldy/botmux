@@ -35,6 +35,11 @@ interface Episode {
   lastActivityAtMs: number;
   lastStage: TurnInactivityStage;
   warned: boolean;
+  /** True once the episode observed post-arm evidence that the turn actually
+   *  left the idle prompt (real activity, or a poll seeing !isPromptReady).
+   *  Without this, a stale prompt-ready latch from BEFORE arming could settle
+   *  the episode on its first tick and silently disable the watchdog. */
+  seenBusy: boolean;
 }
 
 function episodeKey(turnId: string, dispatchAttempt?: number): string {
@@ -92,6 +97,7 @@ export class TurnInactivityWatchdog {
       lastActivityAtMs: nowMs,
       lastStage: stage,
       warned: false,
+      seenBusy: false,
     });
     while (this.episodes.size > this.maxEpisodes) {
       const oldest = this.episodes.keys().next().value;
@@ -115,6 +121,20 @@ export class TurnInactivityWatchdog {
     episode.lastActivityAtMs = Math.max(episode.lastActivityAtMs, nowMs);
     if (stage) episode.lastStage = stage;
     episode.warned = false;
+    episode.seenBusy = true;
+  }
+
+  /** The poll observed the CLI leave the ready prompt after arming. This is
+   *  authoritative "the turn started" evidence even before any output event. */
+  markBusy(turnId: string | undefined, dispatchAttempt?: number): void {
+    if (!turnId || !this.enabled) return;
+    const episode = this.episodes.get(episodeKey(turnId, dispatchAttempt));
+    if (episode) episode.seenBusy = true;
+  }
+
+  /** Whether the episode has any post-arm busy evidence. */
+  hasSeenBusy(turnId: string, dispatchAttempt?: number): boolean {
+    return this.episodes.get(episodeKey(turnId, dispatchAttempt))?.seenBusy === true;
   }
 
   /** Terminal / cancel / CLI replacement: remove without emitting. */

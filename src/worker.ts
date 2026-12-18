@@ -61955,7 +61955,19 @@ function noteTurnInactivityActivity(
 function ensureTurnInactivityPollTimer(): void {
   if (turnInactivityPollTimer) return;
   turnInactivityPollTimer = setInterval(() => {
-    try { pollTurnInactivityWatchdog(); }
+    try {
+      // Config removed or this CLI/backend is excluded: stop the singleton
+      // instead of waking every second for the rest of the worker's life.
+      const watchdog = turnInactivityWatchdogForConfig();
+      if (!watchdog?.enabled) {
+        if (turnInactivityPollTimer) {
+          clearInterval(turnInactivityPollTimer);
+          turnInactivityPollTimer = undefined;
+        }
+        return;
+      }
+      pollTurnInactivityWatchdog();
+    }
     catch (error) { log(`turn-inactivity poll failed: ${error instanceof Error ? error.message : String(error)}`); }
   }, 1_000);
   turnInactivityPollTimer.unref?.();
@@ -61967,9 +61979,14 @@ function pollTurnInactivityWatchdog(): void {
   const turnId = currentBotmuxTurnId;
   const dispatchAttempt = currentBotmuxDispatchAttempt;
   if (!turnId) return;
+  if (!isPromptReady) watchdog.markBusy(turnId, dispatchAttempt);
   // Prompt-ready is the ordinary end-of-turn signal for interactive CLIs even
   // when an adapter does not emit turn_terminal. Never converge a finished turn.
-  if (isPromptReady) {
+  // But only trust a ready latch that follows post-arm busy evidence: at arm time
+  // the latch can still be the PREVIOUS idle prompt (raw/passthrough writes
+  // revoke readiness only after the write transaction), and settling on that
+  // stale latch would disarm the watchdog for the whole turn.
+  if (isPromptReady && watchdog.hasSeenBusy(turnId, dispatchAttempt)) {
     watchdog.settle(turnId, dispatchAttempt);
     return;
   }
@@ -61984,7 +62001,11 @@ function pollTurnInactivityWatchdog(): void {
       watchdog.settle(event.turnId, event.dispatchAttempt);
       continue;
     }
-    if (event.action === 'soft_warning' || event.softWarningDue) {
+    // A real soft-threshold event is a head-up while the turn is still running.
+    // A hard_timeout carrying softWarningDue (clock jump skipped the soft
+    // threshold) must NOT also post the "still running, will settle later"
+    // notice in the same tick as the contradictory hard terminal notice.
+    if (event.action === 'soft_warning') {
       send({
         type: 'user_notify', turnId, dispatchAttempt,
         message: t('worker.turn_inactivity.soft_notice', {

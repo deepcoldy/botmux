@@ -514,6 +514,37 @@ export async function updateTurnReplyPreparationStage(
   }
 }
 
+/** Terminalize a preparation-stage card when session startup is refused before
+ *  any worker exists (for example an auto-worktree fail-closed policy). Without
+ *  this the card stays visually "preparing" forever because no worker terminal
+ *  will ever arrive. Best-effort; returns whether the card was updated. */
+export async function settleTurnReplyPreparationStage(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  anchor: string,
+  notice: string,
+): Promise<boolean> {
+  if (!turnId || !notice.trim()) return false;
+  try {
+    const replyAnchor = anchor.startsWith('om_') ? anchor : sessionAnchorId(ds);
+    const send: ReplyCardSender = async (content, msgType, uuid, beforeWrite) => {
+      if (replyAnchor.startsWith('om_')) {
+        return replyMessage(ds.larkAppId, replyAnchor, content, msgType, true, uuid, undefined, { beforeWrite });
+      }
+      return sendMessage(ds.larkAppId, ds.chatId || anchor, content, msgType, uuid, undefined, { beforeWrite });
+    };
+    const delivered = await updateTurnReplyCard(ds, turnId, {
+      kind: 'terminal', phase: 'failed', notice,
+    }, send, {
+      dispatchAttempt: replyCardDispatchAttempt(ds, turnId),
+    });
+    return delivered?.delivered === true;
+  } catch (error) {
+    logger.debug(`[reply-card] preparation stage terminal skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
 type ToolsUpdate = { turnId: string; dispatchAttempt?: number; entries: import('../types.js').CotEntry[] };
 type PendingTools = {
   msg: ToolsUpdate;

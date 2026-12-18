@@ -309,6 +309,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const suppressMissingFinal = externallyDelivered
       || !!silentReceipt
       || record.phase === 'superseded'
+      || record.terminalNotice === true
       || (record.displayRetired === true && !latest);
     const hasDeliveredProgress = record.progressDelivered === true
       || (record.progressDelivered !== false && record.progress.some(text => text.trim().length > 0));

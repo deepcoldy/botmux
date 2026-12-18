@@ -78,6 +78,10 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
    * edge (card progress or a progress send marker). Distinguishes "partial
    * result delivered, final receipt missing" from "nothing was produced". */
   progressDelivered?: boolean;
+  /** True when the terminal edge itself carried an explanatory notice (failure
+   * reason / inactivity / stop). The renderer must not append the generic
+   * missing-final warning on top of that already-specific explanation. */
+  terminalNotice?: boolean;
   createdAtMs: number;
   updatedAtMs?: number;
   startedAtMs?: number;
@@ -613,9 +617,13 @@ export class TurnReplyCardStore {
         // Capture pre-terminal output before this event's own failure notice is
         // appended to progress (a failure explanation is not a partial answer).
         const progressBeforeTerminal = record.progress.some(text => text.trim().length > 0);
-        record.progressDelivered = event.progressDelivered
-          ?? record.progressDelivered
-          ?? progressBeforeTerminal;
+        // Monotonic OR: an explicit false must not override real progress already
+        // observed (or a prior true), which would render a "no reply produced"
+        // warning contradicting the progress text. A genuinely empty record with
+        // an explicit false still resolves to false.
+        record.progressDelivered = record.progressDelivered === true
+          || event.progressDelivered === true
+          || progressBeforeTerminal;
         for (const entry of record.asks ?? []) {
           if (!entry.result && (!event.disconnected || event.orphanAskIds?.includes(entry.ask.askId))) {
             entry.result = { kind: 'invalidated', reason: 'Task no longer awaiting this answer', selected: null, by: null, comment: null, timedOut: false };
@@ -672,6 +680,7 @@ export class TurnReplyCardStore {
             // Publish a retirement notice with its terminal edge under one lock.
             // A duplicate retirement must never append progress after completion
             // or turn an already-delivered answer into a missing-output warning.
+            if (event.notice?.trim()) record.terminalNotice = true;
             if (!record.finalDelivered && event.notice?.trim() && record.progress.at(-1) !== event.notice) {
               record.progress.push(event.notice);
               record.activity.push({ kind: 'progress', id: `progress:${record.progress.length - 1}`, text: event.notice });

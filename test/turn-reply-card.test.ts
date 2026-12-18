@@ -374,6 +374,53 @@ describe('one reply card per turn', () => {
     expect(store.read(key)?.disconnected).toBeUndefined();
   });
 
+  it('does not upgrade an ambiguous card to completed from a bare completed terminal without a final receipt', async () => {
+    const bareKey = { ...key, turnId: 'om_bare_completed_no_final' };
+    await store.prepare(bareKey, input);
+    await store.update(bareKey, { kind: 'start' }, io);
+    // The inactivity timeout settles ambiguous WITHOUT disconnected; that is the
+    // case the finalDelivered guard protects.
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'ambiguous', durationMs: 1000, completedAtMs: 2000,
+    }, io);
+    await store.update(bareKey, {
+      kind: 'terminal', phase: 'completed', durationMs: 1200, completedAtMs: 2200,
+    }, io);
+    expect(store.read(bareKey)).toMatchObject({ phase: 'ambiguous' });
+    expect(store.read(bareKey)?.finalDelivered).not.toBe(true);
+  });
+
+  it('keeps progressDelivered monotonic: an explicit false after real progress cannot downgrade it', async () => {
+    const monoKey = { ...key, turnId: 'om_progress_monotonic' };
+    await store.prepare(monoKey, input);
+    await store.update(monoKey, { kind: 'start' }, io);
+    await store.update(monoKey, { kind: 'progress', text: '已经完成一半分析' }, io);
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: true }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    // A repeated/replayed terminal whose daemon-side evidence read missed the
+    // progress must not flip the durable flag back to false.
+    await store.update(monoKey, { kind: 'terminal', phase: 'ambiguous', progressDelivered: false }, io);
+    expect(store.read(monoKey)?.progressDelivered).toBe(true);
+    const rendered = progressElements(store.read(monoKey)!);
+    expect(rendered.some(element => String(element.content).includes(
+      t('worker.turn_terminal_receipt.missing_final_progress', undefined, 'zh'),
+    ))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('已经完成一半分析'))).toBe(true);
+  });
+
+  it('does not append the generic missing-final warning when the terminal carried its own notice', async () => {
+    const noticeKey = { ...key, turnId: 'om_terminal_notice' };
+    await store.prepare(noticeKey, input);
+    await store.update(noticeKey, { kind: 'start' }, io);
+    await store.update(noticeKey, {
+      kind: 'terminal', phase: 'ambiguous', notice: '⌛ 已按配置收敛并尝试中断',
+    }, io);
+    const rendered = progressElements(store.read(noticeKey)!);
+    expect(rendered.some(element => String(element.content).includes('已按配置收敛'))).toBe(true);
+    expect(rendered.some(element => String(element.content).includes('本轮未产出任何回复'))).toBe(false);
+    expect(rendered.some(element => String(element.content).includes('已发出阶段结果'))).toBe(false);
+  });
+
   it('replays the same PATCH after its remote acceptance was not acknowledged', async () => {
     await store.update(key, { kind: 'start' }, io);
     const patch = io.patch;

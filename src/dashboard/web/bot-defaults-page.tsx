@@ -5202,6 +5202,10 @@ export function BotAgentSection(props: {
   const [turnTimeoutMin, setTurnTimeoutMin] = useState(turnTimeoutMinFromMs(bot.turnTimeoutMs));
   const [turnTimeoutTouched, setTurnTimeoutTouched] = useState(false);
   const [turnTimeoutError, setTurnTimeoutError] = useState<string | null>(null);
+  // Opt-in quiet-time inactivity watchdog for CLIs without a native turn timeout.
+  const [inactivityMin, setInactivityMin] = useState(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+  const [inactivityTouched, setInactivityTouched] = useState(false);
+  const [inactivityError, setInactivityError] = useState<string | null>(null);
   // dsh runtime variant: 'official' (JSON-RPC runner) or 'tui' (dsh-tui PTY).
   // Defaults to 'official' so a bot that never touched the toggle stays on the
   // headless runner. `touched` gates whether a save sends the field at all.
@@ -5264,6 +5268,9 @@ export function BotAgentSection(props: {
     setTurnTimeoutMin(turnTimeoutMinFromMs(bot.turnTimeoutMs));
     setTurnTimeoutTouched(false);
     setTurnTimeoutError(null);
+    setInactivityMin(turnTimeoutMinFromMs(bot.turnInactivityTimeoutMs));
+    setInactivityTouched(false);
+    setInactivityError(null);
     setDshRuntime(bot.dshRuntime === 'tui' ? 'tui' : 'official');
     setDshRuntimeTouched(false);
     // Preserve an unconfirmed Qoder draft across the parent resync triggered by
@@ -5295,6 +5302,7 @@ export function BotAgentSection(props: {
     bot.serviceTier,
     bot.nativeSubagentRuntime,
     bot.turnTimeoutMs,
+    bot.turnInactivityTimeoutMs,
     bot.dshRuntime,
     bot.qoderPermissionMode,
     bot.disableCliBypass,
@@ -5555,6 +5563,20 @@ export function BotAgentSection(props: {
       setTurnTimeoutError(null);
       turnTimeoutField = parsed; // number (minutes→ms) or '' (clear)
     }
+    // Quiet-time inactivity watchdog: only offered for CLIs without a native
+    // turn timeout (the worker ignores it for the native-timeout set).
+    let inactivityTimeoutField: number | '' | undefined;
+    if (!supportsTurnTimeout && inactivityTouched) {
+      const parsed = parseTurnTimeoutMinInput(inactivityMin);
+      if (parsed === 'invalid') {
+        const text = tr('botDefaults.agentInactivityTimeoutInvalid');
+        setInactivityError(text);
+        setAgentStatus({ text: `✗ ${text}` });
+        return;
+      }
+      setInactivityError(null);
+      inactivityTimeoutField = parsed;
+    }
     const trimmedNativeModel = nativeModel.trim();
     const saveCliId = selectedAgentCliId(cliKey);
     const overloadThresholdPercent = autoOverloadThresholdPercent.trim() === ''
@@ -5639,6 +5661,7 @@ export function BotAgentSection(props: {
         // Only send a supported budget when edited. For supported runners, the
         // server preserves omitted values; for unsupported CLIs, it deletes them.
         ...(supportsTurnTimeout && turnTimeoutField !== undefined ? { turnTimeoutMs: turnTimeoutField } : {}),
+        ...(!supportsTurnTimeout && inactivityTimeoutField !== undefined ? { turnInactivityTimeoutMs: inactivityTimeoutField } : {}),
         // dsh-only runtime variant: only send when touched, same semantics as
         // turnTimeoutMs. 'official' clears a stored 'tui' selection.
         ...(cliKey === 'dsh' && dshRuntimeTouched ? { dshRuntime } : {}),
@@ -5682,6 +5705,7 @@ export function BotAgentSection(props: {
           serviceTier: res.body.serviceTier ?? undefined,
           nativeSubagentRuntime: res.body.nativeSubagentRuntime ?? undefined,
           turnTimeoutMs: typeof res.body.turnTimeoutMs === 'number' ? res.body.turnTimeoutMs : undefined,
+          turnInactivityTimeoutMs: typeof res.body.turnInactivityTimeoutMs === 'number' ? res.body.turnInactivityTimeoutMs : undefined,
           dshRuntime: typeof res.body.dshRuntime === 'string' ? res.body.dshRuntime : bot.dshRuntime ?? null,
           dshProfile: typeof res.body.dshProfile === 'string' ? res.body.dshProfile : bot.dshProfile ?? null,
           qoderPermissionMode: res.body.qoderPermissionMode === undefined
@@ -6587,6 +6611,29 @@ export function BotAgentSection(props: {
               }}
             />
             {turnTimeoutError ? <small className="hint-warn" data-turn-timeout-error="">{turnTimeoutError}</small> : null}
+          </label>
+        </div>
+      )}
+      {!supportsTurnTimeout && (
+        <div className="bd-row">
+          <label>
+            <FieldTitle help={tr('botDefaults.agentInactivityTimeoutHelp')}>{tr('botDefaults.agentInactivityTimeout')}</FieldTitle>
+            <input
+              type="number"
+              min={0}
+              step="any"
+              inputMode="decimal"
+              data-input="agentInactivityTimeout"
+              placeholder={tr('botDefaults.agentInactivityTimeoutPlaceholder')}
+              value={inactivityMin}
+              disabled={agentBusy}
+              onChange={event => {
+                setInactivityMin(event.currentTarget.value);
+                setInactivityTouched(true);
+                setInactivityError(null);
+              }}
+            />
+            {inactivityError ? <small className="hint-warn" data-inactivity-timeout-error="">{inactivityError}</small> : null}
           </label>
         </div>
       )}
@@ -8082,6 +8129,7 @@ export function WorkingDirSection(props: {
   const [oncallTraceBytedcli, setOncallTraceBytedcli] = useState(bot.defaultOncall?.traceBytedcli === true);
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+  const [autoWorktreeFailClosed, setAutoWorktreeFailClosed] = useState(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -8091,12 +8139,14 @@ export function WorkingDirSection(props: {
     setWorkingDir(next.workingDir);
     setAutoWorktree(bot.defaultWorkingDirAutoWorktree === true);
     setAutoWorktreeNotify(bot.defaultWorkingDirAutoWorktreeNotify !== false);
+    setAutoWorktreeFailClosed(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
   }, [
     bot.defaultOncall?.enabled,
     bot.defaultOncall?.workingDir,
     bot.defaultWorkingDir,
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
+    bot.defaultWorkingDirAutoWorktreeFailClosed,
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
@@ -8117,6 +8167,7 @@ export function WorkingDirSection(props: {
         workingDir: dir,
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
+        autoWorktreeFailClosed,
         ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
@@ -8140,6 +8191,7 @@ export function WorkingDirSection(props: {
           defaultWorkingDir: body.defaultWorkingDir ?? null,
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
+          defaultWorkingDirAutoWorktreeFailClosed: body.defaultWorkingDirAutoWorktreeFailClosed === true,
         });
       },
     });
@@ -8157,6 +8209,7 @@ export function WorkingDirSection(props: {
         oncallTraceBytedcli={props.onOpenOncall ? undefined : oncallTraceBytedcli}
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
+        autoWorktreeFailClosed={autoWorktreeFailClosed}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
@@ -8165,6 +8218,7 @@ export function WorkingDirSection(props: {
           if (patch.oncallTraceBytedcli !== undefined) setOncallTraceBytedcli(patch.oncallTraceBytedcli);
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
+          if (patch.autoWorktreeFailClosed !== undefined) setAutoWorktreeFailClosed(patch.autoWorktreeFailClosed);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
@@ -8201,8 +8255,9 @@ export function WorkingDirModeFields(props: {
   oncallTraceBytedcli?: boolean;
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
+  autoWorktreeFailClosed?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -8285,6 +8340,14 @@ export function WorkingDirModeFields(props: {
         <span className="toggle-tx">
           <strong><FieldTitle help={tr('botDefaults.autoWorktreeNotifyHelp')}>{tr('botDefaults.autoWorktreeNotify')}</FieldTitle></strong>
           <small>{tr(props.autoWorktreeNotify === undefined ? 'botDefaults.autoWorktreeNotifyInherited' : 'botDefaults.autoWorktreeNotifyHelp')}</small>
+        </span>
+      </label>:null}
+      {props.supportsAutoWorktree!==false?<label className="toggle-row" data-wd-worktree-fail-closed-row hidden={mode !== 'default' || !autoWorktree}>
+        <input type="checkbox" data-input="autoWorktreeFailClosed" checked={props.autoWorktreeFailClosed === true} disabled={disabled} onChange={event => props.onChange({ autoWorktreeFailClosed: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.autoWorktreeFailClosedHelp')}>{tr('botDefaults.autoWorktreeFailClosed')}</FieldTitle></strong>
+          <small>{tr('botDefaults.autoWorktreeFailClosedHelp')}</small>
         </span>
       </label>:null}
     </>

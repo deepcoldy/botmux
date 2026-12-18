@@ -1384,9 +1384,20 @@ export async function runAutoWorktreeCommit(deps: {
   // during the up-to-30s build) — commitRepoSelection's forkWorker is what would
   // otherwise emit session.spawned, far too late.
   announcePendingRepoSession(ds);
+  // Hoisted so the fail-closed catch can terminalize the stage card it created.
+  let worktreeStageVisible = false;
   try {
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
-    const worktreeStageVisible = await publishPreparationStage('worktree_preparing');
+    // The worktree stage is the unified-card replacement for the ordinary
+    // "creating worktree" notice, so the explicit notify=false opt-out must
+    // suppress it too; the session_starting stage still belongs to the turn card.
+    const worktreeNotifyEnabled = (() => {
+      try { return getBot(larkAppId).config.defaultWorkingDirAutoWorktreeNotify !== false; }
+      catch { return true; }
+    })();
+    worktreeStageVisible = worktreeNotifyEnabled
+      ? await publishPreparationStage('worktree_preparing')
+      : false;
     let committedUnderTargetLock = false;
     const commitCreated = async (creation: { path: string }) => {
       if (!ds.pendingRepo) return;
@@ -1494,7 +1505,21 @@ export async function runAutoWorktreeCommit(deps: {
             : redactPaths
               ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
               : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
-        await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
+        // If the preparing card was published, terminalize THAT card with the
+        // refusal (one message) instead of leaving it stuck on "preparing" and
+        // posting a second text notice. Fall back to the text notice when no
+        // card is visible or the terminal PATCH fails.
+        let cardSettled = false;
+        if (worktreeStageVisible && preparationTurnId) {
+          try {
+            const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+            const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
+            cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage);
+          } catch { cardSettled = false; }
+        }
+        if (!cardSettled) {
+          await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
+        }
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)

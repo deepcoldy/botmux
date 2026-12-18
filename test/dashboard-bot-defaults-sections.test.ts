@@ -85,6 +85,7 @@ describe('WorkingDirSection automatic worktree notices', () => {
     await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
     expect(request).toHaveBeenCalledWith('PUT', '/api/bots/app_worktree/working-dir-mode', {
       mode: 'default', workingDir: '/repo', autoWorktree: true, autoWorktreeNotify: false,
+      autoWorktreeFailClosed: false,
     });
     expect(patchBot).toHaveBeenCalledWith('app_worktree', expect.objectContaining({ defaultWorkingDirAutoWorktreeNotify: false }));
     await act(async () => renderer.update(element({ ...bot, defaultWorkingDirAutoWorktreeNotify: false })));
