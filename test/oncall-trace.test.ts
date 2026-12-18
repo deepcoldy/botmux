@@ -296,6 +296,16 @@ describe('ordinary group trace recording', () => {
     expect(readdirSync(join(dir, 'trace'))).toEqual([]);
   });
 
+  it('keeps a retained rule inactive while its switch is off: no admission, directory or hint', () => {
+    bot.defaultOncall!.traceGroupNameRegexEnabled = false;
+    // The pattern is still stored (stop-recording keeps it), but the switch is
+    // the admission gate; dropping it would record a group the user turned off.
+    expect(isOncallTraceEligible(bot, session)).toBe(false);
+    expect(oncallReportHint(bot, session.chatId, 'group', false, session.chatDisplayName)).toBe('');
+    expect(ensureSessionOncallTraceDir({ bot, session, protection })).toBeUndefined();
+    expect(readdirSync(join(dir, 'trace'))).toEqual([]);
+  });
+
   it('leaves legacy unbound groups excluded and keeps bound groups eligible despite a broken filter', () => {
     bot.defaultOncall = { enabled: true, workingDir: join(dir, 'project'), since: 1, traceDir: join(dir, 'trace') };
     expect(isOncallTraceEligible(bot, session)).toBe(false);
