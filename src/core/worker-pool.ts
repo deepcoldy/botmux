@@ -3663,7 +3663,7 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
   const notifyQueue = cliId === 'traex' && observed?.phase === 'model_queue'
     && readGlobalConfig().dashboard?.modelQueueNotify === true;
   const execLabel = streamCardExecutionLabel(cliId, observed, notifyQueue);
-  if (execLabel && cliId === 'codex-app' && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)) {
+  if (execLabel && isCodexAppCliId(cliId) && !isActiveTurnSilentSchedule(ds, ds.lastScreenStatus, now)) {
     const queue = composeSessionQueueState(ds);
     if (queue?.status === 'known' && queue.pendingCount > 0) execLabel.queuedMessages = queue.pendingCount;
   }
