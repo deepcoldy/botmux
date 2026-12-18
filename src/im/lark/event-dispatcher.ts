@@ -81,7 +81,7 @@ import { docWatchAnchor, getDocSubscription, putDocSubscription, removeDocSubscr
 import { wasPendingReviewNotified, markPendingReviewNotified } from '../../services/under-review-notify-store.js';
 import { clearRequiredScopeNotice, recordRequiredScopeNoticeDelivered, requiredScopeNoticeKey, wasRequiredScopeNoticeDelivered } from '../../services/required-scope-notice-store.js';
 import { beginVcScopeObservation, notifyVcMissingScopesOnce } from '../../services/vc-scope-notify-store.js';
-import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
+import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed, docCommentMentionsSelf, fetchDocTitle, BOT_REPLY_SENTINEL, addCommentReactionChecked } from './doc-comment.js';
 import {
   requiredScopesForBotConfig,
   DOC_FEATURE_SCOPES,
@@ -6527,6 +6527,8 @@ export interface DocCommentContext {
   isWhole?: boolean;
   /** 评论发表者 open_id。 */
   authorOpenId?: string;
+  /** This exact reply explicitly mentions this application's bot. */
+  mentionsSelf?: boolean;
 }
 
 /**
@@ -7721,6 +7723,7 @@ async function processCommentEvent(
     })).filter(reply => reply.text.length > 0),
     isWhole: comment.isWhole,
     authorOpenId: trigger.userId,
+    mentionsSelf: docCommentMentionsSelf(trigger.mentions, selfBotOpenId),
   };
   logger.info(`[doc-comment] dispatch file=${fileToken.slice(0, 12)} comment=${commentId.slice(0, 12)} mode=${sub.commentTriggerMode} → session anchor=${sub.sessionAnchor.slice(0, 12)}`);
   // 标题补齐（只在缺时补，**故意不 await**）：评论事件热路径，用户在等回复，不能
@@ -7749,6 +7752,7 @@ async function processCommentEvent(
       priorReplies: delivery.priorReplies,
       isWhole: delivery.isWhole,
       authorOpenId: delivery.authorOpenId,
+      mentionsSelf: delivery.mentionsSelf,
       queuedAt: Date.now(),
     },
     accepted,

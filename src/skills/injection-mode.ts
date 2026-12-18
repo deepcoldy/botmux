@@ -41,6 +41,7 @@ import {
   WORKFLOW_FEATURE_SKILLS,
   ASK_SKILL, ASK_SKILL_NAME,
   WHITEBOARD_SKILL, WHITEBOARD_SKILL_NAME,
+  DOC_COMMENT_SKILL, DOC_COMMENT_SKILL_NAME,
   CHAT_MANAGER_SKILL, CHAT_MANAGER_SKILL_NAME,
 } from './definitions.js';
 import {
@@ -428,6 +429,7 @@ export function builtinSkillContent(
     ...showableBuiltinSkills(isWorkflowFeatureEnabled(), isMultiTopicOrchestrationEnabled(env), workflowSessionKind(env)),
     { name: ASK_SKILL_NAME, content: ASK_SKILL },
     { name: WHITEBOARD_SKILL_NAME, content: WHITEBOARD_SKILL },
+    { name: DOC_COMMENT_SKILL_NAME, content: DOC_COMMENT_SKILL },
     { name: CHAT_MANAGER_SKILL_NAME, content: CHAT_MANAGER_SKILL },
   ];
   const shipped = all.find((d) => d.name === name)?.content;

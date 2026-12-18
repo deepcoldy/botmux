@@ -123,9 +123,26 @@ describe('document comment event identity', () => {
     { stringify: true, wrapped: true },
   ])('识别 notice_meta.from_user_id，owner 不收到误报通知 %j', async options => {
     await dispatch(event({ from_user_id: { open_id: OWNER } }, options));
-    expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ authorOpenId: OWNER, replyId: REPLY }));
+    expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ authorOpenId: OWNER, replyId: REPLY, mentionsSelf: true }));
     expect(mocks.sendUserMessage).not.toHaveBeenCalled();
     expect(mocks.settleDocCommentWsDelivery).toHaveBeenCalled();
+  });
+
+  it('uses the reply mentions, not the fact it arrived as an event', async () => {
+    mocks.getDocSubscription.mockReturnValue({ fileToken: FILE, fileType: 'docx', ownerOpenId: OWNER,
+      sessionAnchor: `doc:${FILE}`, commentTriggerMode: 'all' });
+    mocks.getDocComment.mockResolvedValue(comment(OWNER, 'please edit', [OTHER]));
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ mentionsSelf: false }));
+    expect(mocks.settleDocCommentWsDelivery).toHaveBeenCalledWith(expect.anything(), APP, FILE,
+      expect.objectContaining({ mentionsSelf: false }), true);
+  });
+
+  it('persists the exact reply mention when admission must be retried', async () => {
+    mocks.handleDocComment.mockResolvedValue(false);
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    expect(mocks.settleDocCommentWsDelivery).toHaveBeenCalledWith(expect.anything(), APP, FILE,
+      expect.objectContaining({ replyId: REPLY, mentionsSelf: true }), false);
   });
 
   it('正文不可读时仍可从事件识别 owner', async () => {

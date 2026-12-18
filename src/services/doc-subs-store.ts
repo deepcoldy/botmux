@@ -46,6 +46,8 @@ export interface PendingDocCommentDelivery {
   priorReplies?: Array<{ authorOpenId?: string; text: string }>;
   isWhole?: boolean;
   authorOpenId?: string;
+  /** Absent on legacy records, which must not grant edit authority. */
+  mentionsSelf?: boolean;
   queuedAt: number;
   /** Delivery crossed the daemon admission boundary; --all keeps this marker until cursor commit. */
   acceptedAt?: number;
