@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { normalizeSubstituteMode } from '../src/services/substitute-mode-normalize.js';
 import {
+  freezeSubstituteSessionPolicy,
   substituteReadOnlyMcpTools,
   substituteReadOnlySessionAdmission,
   substituteReadOnlySupportReason,
@@ -27,6 +28,25 @@ describe('substitute mode security configuration', () => {
       ownerSendSignature: '  — owner\r\n',
     })).toMatchObject({ replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— owner' });
     expect(normalizeSubstituteMode({ ...base, ownerSendSignature: 'x'.repeat(501) })).not.toHaveProperty('ownerSendSignature');
+  });
+
+  it('freezes the full read-only and owner contract for a cold-start session', () => {
+    const session: Parameters<typeof freezeSubstituteSessionPolicy>[0] = {};
+    freezeSubstituteSessionPolicy(session, {
+      readOnly: { external: false, trust: 'internal' }, replyAsOwner: true,
+    });
+    expect(session).toEqual({
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      substituteTranscriptDelivery: true,
+      substituteOwnerSession: true,
+    });
+
+    const readOnlyOnly: typeof session = {};
+    freezeSubstituteSessionPolicy(readOnlyOnly, { readOnly: { external: true, trust: 'unknown' } });
+    expect(readOnlyOnly).toEqual({
+      substituteReadOnly: { schemaVersion: 1, external: true, trust: 'unknown' },
+      substituteTranscriptDelivery: true,
+    });
   });
 
   it('rejects runtimes that cannot hard-enforce read-only tools', () => {

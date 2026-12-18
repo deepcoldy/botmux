@@ -5389,16 +5389,6 @@ function validateExistingSubstituteSession(
   return undefined;
 }
 
-function freezeSubstituteSessionPolicy(
-  session: DaemonSession['session'],
-  trigger: RoutingContext['substituteTrigger'],
-): void {
-  if (!trigger) return;
-  if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
-  if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
-  if (trigger.replyAsOwner) session.substituteOwnerSession = true;
-}
-
 async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): Promise<void> {
   logger.warn(`[substitute:${ctx.larkAppId}] admission refused reason=${reason} message=${ctx.messageId}`);
   await replyMessage(ctx.larkAppId, ctx.messageId,
@@ -30954,6 +30944,9 @@ async function startInitialPassthroughSession(args: {
   commandContent: string;
   senderOpenId?: string;
   substitute: boolean;
+  /** Full admission policy, including read-only launch authority. Required at
+   * both call sites so cold-start passthrough cannot freeze only owner replies. */
+  substituteTrigger: RoutingContext['substituteTrigger'];
   substituteReplyAsOwner?: boolean;
   /** Bot-locked union_id (quota gate's teamBot leg — bot senders only). */
   senderUnionId?: string;
@@ -30990,7 +30983,7 @@ async function startInitialPassthroughSession(args: {
 }): Promise<void> {
   const {
     larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId,
-    parsed, promptResources, commandContent, senderOpenId, substitute, substituteReplyAsOwner, senderUnionId, senderAppId,
+    parsed, promptResources, commandContent, senderOpenId, substitute, substituteTrigger, substituteReplyAsOwner, senderUnionId, senderAppId,
     memberUnionId, ownerOpenId, ownerUnionId, creatorOpenId, botSender,
     senderIsBot, cardlessForceTopicSeed, onDurablyAdmitted,
     routeToCanonicalOwner, lifecycle,
@@ -31046,6 +31039,7 @@ async function startInitialPassthroughSession(args: {
     source: 'ordinary-feishu', cliLaunchSnapshot: args.cliLaunchSnapshot,
     creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
       trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
+    substituteTrigger,
   });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   const now = Date.now();
@@ -33057,9 +33051,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(messageListener?.replyMode === 'none'
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
+    substituteTrigger,
   });
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
-  freezeSubstituteSessionPolicy(session, substituteTrigger);
   if (messageListener?.autoCloseAfterCompletion === true) session.messageListenerAutoClose = true;
   if (messageListener) rememberMessageListenerExecution(session, retargetMessageListenerExecution(replyAnchorId, messageListener.execution));
   const now = Date.now();
@@ -33706,7 +33700,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           cmd,
           commandContent,
           senderOpenId,
-          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+          substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot
@@ -36912,10 +36906,10 @@ async function handleThreadReplyAdmittedInner(
       ...(ctx.messageListener ? { messageListenerExecution: retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution) } : {}),
       creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
+      substituteTrigger,
     });
     if (ctx.messageListener) rememberMessageListenerExecution(session,
       retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
-    freezeSubstituteSessionPolicy(session, substituteTrigger);
     if (pendingTopicContinuity) {
       session.continuity = { ...pendingTopicContinuity, at: new Date().toISOString() };
       sessionStore.updateSession(session);
@@ -38616,7 +38610,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           cmd,
           commandContent,
           senderOpenId: senderOpenId,
-          substitute: !!substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+          substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot

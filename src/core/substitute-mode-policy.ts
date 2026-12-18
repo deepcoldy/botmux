@@ -15,6 +15,25 @@ export interface SubstituteReadOnlySessionMarker extends SubstituteReadOnlyTurnP
   schemaVersion: 1;
 }
 
+/** Freeze launch and delivery authority when a substitute session is created.
+ * Every cold-start shape must call this before its first worker fork. */
+export function freezeSubstituteSessionPolicy(
+  session: {
+    substituteReadOnly?: SubstituteReadOnlySessionMarker;
+    substituteTranscriptDelivery?: boolean;
+    substituteOwnerSession?: boolean;
+  },
+  trigger: {
+    readOnly?: SubstituteReadOnlyTurnPolicy;
+    replyAsOwner?: boolean;
+  } | undefined,
+): void {
+  if (!trigger) return;
+  if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
+  if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
+  if (trigger.replyAsOwner) session.substituteOwnerSession = true;
+}
+
 export function substituteReadOnlySupportReason(
   bot: {
     cliId?: string;

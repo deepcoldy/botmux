@@ -1,4 +1,5 @@
-import { getChatRoutingFacts } from '../im/lark/client.js';
+import { getChatRoutingFacts, getChatRoutingFactsWithClient } from '../im/lark/client.js';
+import { createDetachedLarkClient, loadBotConfigs } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import type { SubstituteReadOnlyTurnPolicy } from '../core/substitute-mode-policy.js';
@@ -54,3 +55,24 @@ export function createSubstituteChatTrustResolver(deps: {
 }
 
 export const resolveSubstituteChatTrust = createSubstituteChatTrustResolver();
+
+/** Worker processes deliberately do not call registerBot. Resolve the same
+ * fresh bot config they already load for other host checks and use a one-shot
+ * detached client (direct, clientAssertion and hosted all share this factory).
+ * The daemon resolver above keeps using its registered long-lived client. */
+export function createDetachedSubstituteChatTrustResolver(deps: {
+  now?: () => number;
+  ttlMs?: number;
+  warn?: (message: string) => void;
+} = {}) {
+  return createSubstituteChatTrustResolver({
+    ...deps,
+    fetchFacts: async (appId, chatId) => {
+      const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+      if (!bot) throw new Error(`Bot config not found: ${appId}`);
+      return getChatRoutingFactsWithClient(createDetachedLarkClient(bot), chatId);
+    },
+  });
+}
+
+export const resolveDetachedSubstituteChatTrust = createDetachedSubstituteChatTrustResolver();

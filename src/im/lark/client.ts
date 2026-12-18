@@ -4583,16 +4583,23 @@ export async function listChatBotMembers(
 /** Current application only. Throws on missing scope/unknown membership. */
 /** Strict chat facts for an authorization gate: throws on any provider failure
  *  or an unclassifiable chat, never guesses a default. */
-export async function getChatRoutingFacts(
-  larkAppId: string,
+export async function getChatRoutingFactsWithClient(
+  client: ReturnType<typeof getBotClient>,
   chatId: string,
 ): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
-  const res: any = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+  const res: any = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
   if (res.code !== 0) throw larkApiError('get chat', res);
   const rawMode = String(res.data?.chat_mode ?? '').toLowerCase();
   const mode = rawMode === 'p2p' ? 'p2p' : rawMode === 'group' || rawMode === 'topic' ? 'group' : null;
   if (!mode || typeof res.data?.external !== 'boolean') throw new Error('chat_facts_unknown');
   return { external: res.data.external, mode };
+}
+
+export async function getChatRoutingFacts(
+  larkAppId: string,
+  chatId: string,
+): Promise<{ external: boolean; mode: 'group' | 'p2p' }> {
+  return getChatRoutingFactsWithClient(getBotClient(larkAppId), chatId);
 }
 
 /** Native invite links let non-members join without BotMux user authorization. */

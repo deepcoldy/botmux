@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../src/core/substitute-owner-reply.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
+import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 
-function gatewayWith(send: ReturnType<typeof vi.fn>): ImUserBridgeGateway {
+function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
     send: async (...args: any[]) => {
-      await args[2]?.beforeSend?.();
+      if (reachesSend) await args[2]?.beforeSend?.();
       return send(...args);
     },
   } as unknown as ImUserBridgeGateway;
@@ -93,7 +98,7 @@ describe('substitute owner-identity final delivery', () => {
       ...base,
       bot,
       target: { mode: 'plain', chatId: 'oc_chat' },
-      gateway: gatewayWith(send),
+      gateway: gatewayWith(send, false),
       effectHooks,
     });
     await expect(promise).rejects.toMatchObject({
@@ -101,12 +106,44 @@ describe('substitute owner-identity final delivery', () => {
       code: 'bridge_not_ready',
     });
     expect(send).toHaveBeenCalledTimes(1);
+    expect(effectHooks.providerRequestStarted).not.toHaveBeenCalled();
     expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an upstream 503 uncertain so journal recovery cannot send a duplicate', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-substitute-owner-journal-'));
+    const journal = new OutputDeliveryJournal(directory, 'cli_test');
+    try {
+      const output = {
+        type: 'final_output' as const,
+        sessionId: 'session-1', turnId: 'om_owner_turn', lastUuid: 'owner-final-uuid', content: 'answer',
+      };
+      const record = journal.accept(outputSnapshot('cli_test', output), {
+        kind: 'im', context: {} as any, chatId: 'oc_chat', chatType: 'group',
+      });
+      expect(journal.claim(record.id, 'owner')).toBe(true);
+      const send = vi.fn()
+        .mockResolvedValueOnce({ ok: false, status: 503, code: 'plugin_im_user_bridge_http_status:503', message: 'upstream unavailable', providerAttempted: true })
+        .mockResolvedValueOnce({ ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_duplicate' } });
+      const gateway = gatewayWith(send);
+      const dispatch = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+        ...base, bot, target: { mode: 'plain', chatId: 'oc_chat' }, gateway, effectHooks,
+      });
+
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
+        .rejects.toMatchObject({ name: 'SubstituteOwnerSendError' });
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
+        .rejects.toThrow('output_effect_unknown');
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      journal.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('keeps a timeout attempt uncertain instead of claiming it was not delivered', async () => {
     const send = vi.fn().mockResolvedValue({
-      ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'timeout',
+      ok: false, status: 504, code: 'plugin_im_user_bridge_timeout', message: 'timeout', providerAttempted: true,
     });
     const effectHooks = {
       beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),

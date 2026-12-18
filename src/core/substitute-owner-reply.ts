@@ -46,7 +46,6 @@ export async function sendSubstituteOwnerFinal(input: {
   const signature = mode.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
   const text = appendOwnerSendSignature(input.text, signature);
   const target = input.target;
-  input.effectHooks?.providerRequestStarted();
   const outcome = await gateway.send('lark', {
     platform: 'lark',
     sessionId: input.sessionId,
@@ -70,15 +69,14 @@ export async function sendSubstituteOwnerFinal(input: {
         input.effectHooks?.providerRequestNotDelivered();
         throw new SubstituteOwnerSendError('session_not_current');
       }
+      // From this point every upstream HTTP status is ambiguous: the plugin may
+      // have accepted the owner message even when it answers 401/409/429/503.
+      // Only pre-send failures below may clear the durable attempting record.
+      input.effectHooks?.providerRequestStarted();
     },
   });
   if (!outcome.ok) {
-    // These statuses are returned before any accepted downstream send. Timeouts
-    // and transport/5xx ambiguity remain attempting so recovery cannot duplicate
-    // an owner message whose provider outcome is unknown.
-    if ([400, 404, 409, 413, 422, 429, 503].includes(outcome.status)) {
-      input.effectHooks?.providerRequestNotDelivered();
-    }
+    if (outcome.providerAttempted !== true) input.effectHooks?.providerRequestNotDelivered();
     logger.error(`[substitute] owner send failed code=${outcome.code} plugin=${outcome.pluginId ?? '-'} chat=${input.chatId} session=${input.sessionId}`);
     throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
   }
