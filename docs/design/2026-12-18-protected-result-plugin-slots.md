@@ -95,8 +95,7 @@
 
 ### 锁定与显式迁移
 
-- 缺省合并是单调的：工具模式按保护强度取强（`metadata < delivery < host-status < projected-status < deny`），同名冲突时不允许任何声明把已锁定的模式减弱；同强度保留宿主兼容默认（保留旧 `project` 回调与可见性）。状态/回读策略位只能保持或增强，普通追加声明不能降级。
-- 旧数组形式的每个名字是显式投递授权：当兼容默认只把该工具分类为 `metadata` 时，数组成员把它升级为 `delivery`（复刻数组时代「列入即强制隔离，即使硬编码模式是 metadata」的语义，原始明文结果会被拒并走失败卡）；数组列出 `projected-status`/`host-status` 工具时仍保留其专用路径，不被 `delivery` 覆盖。
+- 缺省合并是单调的：同名工具默认保留宿主兼容声明，状态/回读策略位只能保持或增强，普通对象追加声明不能降级或改类默认模式。唯一例外是旧数组形式：每个名字是显式投递授权，当兼容默认只把该工具分类为 `metadata` 时，数组成员把它升级为 `delivery`（复刻数组时代「列入即强制隔离，即使硬编码模式是 metadata」的语义，原始明文结果会被拒并走失败卡）；数组列出 `projected-status`/`host-status` 工具时仍保留其专用路径，不被 `delivery` 覆盖。需要完全重分类时只能用 `replaceHostDefaults: true`。
 - `replaceHostDefaults: true` 是唯一的兼容默认退出机制。它只存在于 `bots.json` → 冻结 Session → worker init 的宿主配置链，不存在于插件 manifest 或 MCP 协议。使用它时必须给出完整替代 `tools`；未列工具仍然 deny。
 - `project` 函数是仅供宿主兼容代码使用的内部投影器。JSON 配置校验拒绝函数和内部归一化字段；通用插件只能声明 `projection` 数据。
 - 修改 live bots 配置不改写已创建会话；fork/recovery 继续复制同一份声明。策略归一化还会深冻结嵌套工具与投影字段，防止后续对象 mutation 改变已接纳行为。

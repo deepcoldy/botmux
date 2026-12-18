@@ -285,7 +285,9 @@ describe('host-required MCP result isolation', () => {
     expect(arrayMerge['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
     expect(arrayMerge['data-mcp']!.tools.get_query_delivery_status_for_user?.mode).toBe('host-status');
     expect(arrayMerge['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
-    // An object declaration may only strengthen, never weaken, a default mode.
+    // An object declaration cannot reclassify or weaken a locked default: even
+    // an explicit deny/metadata on a compat tool keeps the host mode unless the
+    // full replacement switch is used.
     const objectMerge = protectedResultEgressPolicy(true, { 'data-mcp': {
       tools: {
         data_mcp_query_plan: { mode: 'deny' },
@@ -293,7 +295,7 @@ describe('host-required MCP result isolation', () => {
         run_query_for_user: 'metadata',
       },
     } })!;
-    expect(objectMerge['data-mcp']!.tools.data_mcp_query_plan?.mode).toBe('deny');
+    expect(objectMerge['data-mcp']!.tools.data_mcp_query_plan?.mode).toBe('metadata');
     expect(objectMerge['data-mcp']!.tools.validate_sql_for_user?.mode).toBe('projected-status');
     expect(objectMerge['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
   });

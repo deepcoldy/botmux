@@ -188,28 +188,18 @@ export function requiresResultIsolation(
   return mode === 'delivery' || mode === 'host-status' || mode === 'projected-status';
 }
 
-/** Protection specificity for a tool mode. When host defaults and a session
- * declaration name the same tool, the more specific/stronger mode wins so a
- * session can never weaken the locked boundary. A legacy array entry is an
- * explicit delivery grant: its `delivery` therefore upgrades a built-in
- * `metadata` classification, reproducing the pre-slots array semantics where
- * membership forced isolation even for metadata-classified tools. Special
- * projection/status modes outrank plain delivery so array listing them keeps
- * their dedicated path. Ties keep the host default (legacy projector callback,
- * visibility). */
-const TOOL_MODE_STRENGTH: Record<ProtectedResultToolMode, number> = {
-  metadata: 1,
-  delivery: 2,
-  'host-status': 3,
-  'projected-status': 4,
-  deny: 5,
-};
-
+/** Merge host defaults with session additions. The locked host default wins
+ * duplicate tool names so a session/object declaration can never reclassify or
+ * weaken the boundary. The sole exception reproduces the pre-slots legacy-array
+ * semantics: a legacy array entry is an explicit delivery grant, so when the host
+ * default only classifies the tool as plain `metadata`, that `delivery` grant
+ * upgrades it to protected delivery (otherwise the raw result would leak).
+ * Special `projected-status`/`host-status` defaults are never overridden. */
 function mergeToolPolicy(
   previous: GatewayProtectedResultToolPolicy,
   extra: GatewayProtectedResultToolPolicy,
 ): GatewayProtectedResultToolPolicy {
-  if (TOOL_MODE_STRENGTH[extra.mode] > TOOL_MODE_STRENGTH[previous.mode]) return extra;
+  if (previous.mode === 'metadata' && extra.mode === 'delivery') return extra;
   return previous;
 }
 
@@ -225,10 +215,9 @@ function mergeToolMaps(
   return merged;
 }
 
-/** Merge host defaults with session additions. Tool modes only strengthen and
- * their read/status flags are monotonic, so a session or plugin update cannot
- * downgrade the previously locked boundary; an explicit legacy-array delivery
- * grant can nevertheless upgrade a default metadata tool to delivery. */
+/** Merge host defaults with session additions. Tool modes stay locked except
+ * the legacy-array metadata→delivery upgrade above; read/status flags are
+ * monotonic, so a session or plugin update cannot downgrade the boundary. */
 export function mergeResultEgressPolicies(
   base: GatewayResultEgressPolicy,
   addition: GatewayResultEgressPolicy,
