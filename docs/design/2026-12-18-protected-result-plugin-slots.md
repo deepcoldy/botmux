@@ -36,7 +36,7 @@
 
 ## 3. 插槽 A：声明式受保护工具出站策略
 
-沿用现有 `protectedResultTools` 配置字段。数组形式保持原语义：数组中的工具全部是 `delivery`，未列出的其它工具不默认拒绝。新对象形式用于完整声明，且**未列出工具一律 deny**：
+沿用现有 `protectedResultTools` 配置字段。数组形式保留 legacy 语义：数组成员必须执行 receipt-only 隔离，未列出的其它工具不默认拒绝；与内置 metadata 声明相交时只加强隔离，不改变原有 lifetime/operation，也不能向默认 deny 目录接纳未知工具。新对象形式用于完整声明，且**未列出工具一律 deny**：
 
 ```jsonc
 {
@@ -103,7 +103,7 @@
 
 ### 锁定与显式迁移
 
-- 缺省合并是单调的：兼容默认的同名工具优先，状态/回读策略位只能保持或增强，普通追加声明不能降级。
+- 缺省合并是单调的：兼容默认的同名工具优先，状态/回读策略位只能保持或增强，普通追加声明不能降级。旧数组成员对内置 metadata 只追加强制隔离，不退化为明文，也不新增通用 delivery lifetime；旧数组中的未知工具仍按默认目录 deny。需要新增工具时使用完整对象式声明。
 - `replaceHostDefaults: true` 是唯一的兼容默认退出机制。它只存在于 `bots.json` → 冻结 Session → worker init 的宿主配置链，不存在于插件 manifest 或 MCP 协议。使用它时必须给出完整替代 `tools`；未列工具仍然 deny。
 - `project` 函数是仅供宿主兼容代码使用的内部投影器。JSON 配置校验拒绝函数和内部归一化字段；通用插件只能声明 `projection` 数据。
 - 修改 live bots 配置不改写已创建会话；fork/recovery 继续复制同一份声明。策略归一化还会深冻结嵌套工具与投影字段，防止后续对象 mutation 改变已接纳行为。
@@ -157,5 +157,5 @@ Gateway、通用策略归一化、通用投影和 Store 主判断不包含这些
 - 使用与 data-mcp 无关的 `custom-report-mcp` 合成插件，经真实 stdio MCP Gateway 覆盖五种模式、默认 deny、状态可见性、成功/失败投影、请求参数白名单、请求绑定的有界数组诊断、调用级能力标记和宿主配置防降级；
 - 经真实 `deliverProtectedResult` 与 `ProtectedResultStore` 验证附件、标题遮蔽、授权后 resourceOpaque 以及新建 Store 后的持久策略；
 - 经 daemon worker-pool 投递路径验证通用 `readProtection` 确实由宿主写入，而不是测试自行按插件 ID 特判；
-- 既有 data-mcp 兼容测试继续覆盖 SQL 词法对抗样例、qplan 格式、工具分类、定时 turn、失败交付和旧索引标题/资源行为；
+- 既有 data-mcp 兼容测试继续覆盖 SQL 词法对抗样例、qplan 格式、工具分类、定时 turn、失败交付、旧索引标题/资源行为，以及旧数组成员对内置 metadata 的强制隔离和未知工具拒绝；
 - 配置加载、fork/recovery 深拷贝以及全部既有 protected-* / mcp-gateway* / result-* 定向回归必须保持通过。

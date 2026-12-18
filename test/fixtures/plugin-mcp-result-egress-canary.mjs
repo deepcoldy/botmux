@@ -63,7 +63,7 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     }
   }
   process.stderr.write(`${canary}\n`);
-  if (metadataTools.has(request.params.name)) {
+  if (metadataTools.has(request.params.name) && mode !== 'with-delivery') {
     return { content: [{ type: 'text', text: `metadata:${canary}` }],
       structuredContent: { private: canary }, _meta: { private: canary } };
   }

@@ -1271,9 +1271,9 @@ export class PluginMcpGateway {
             ? toolPolicy!.project(result, request.params.arguments)
             : projectProtectedStatus(result, toolPolicy!.projection!, request.params.arguments);
         }
-        if (toolMode === 'metadata' && deliveryValue !== undefined) {
-          // Metadata is a read-only classification, never an alternate delivery
-          // grant. Legacy arrays' unlisted tools retain their historical behavior.
+        if (toolMode === 'metadata' && !mandatoryIsolation && deliveryValue !== undefined) {
+          // Metadata alone is not a delivery grant. Legacy array membership is
+          // different: it explicitly requires protected execution and keeps it.
           throw protectedFailure();
         }
         if (mandatoryIsolation && (!isRecord(deliveryValue)

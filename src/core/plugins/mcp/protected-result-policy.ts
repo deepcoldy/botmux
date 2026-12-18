@@ -36,6 +36,9 @@ export interface GatewayProtectedResultToolPolicy extends ProtectedResultToolDec
   project?: ProtectedStatusProjector;
   /** Capability advertised only while invoking this host-owned projector. */
   projectCapability?: string;
+  /** Internal legacy-array membership: mandatory receipt-only isolation without
+   * changing metadata's lifetime/operation semantics. */
+  forceProtectedExecution?: boolean;
 }
 
 export interface GatewayProtectedResultPluginPolicy {
@@ -84,13 +87,15 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
   }
   if (!isRecord(value) || !MODES.includes(value.mode as ProtectedResultToolMode)
     || !exactKeys(value, allowHostExtensions
-      ? ['mode', 'hostStatusVisible', 'projection', 'project', 'projectCapability']
+      ? ['mode', 'hostStatusVisible', 'projection', 'project', 'projectCapability', 'forceProtectedExecution']
       : ['mode', 'hostStatusVisible', 'projection'])) invalid();
   const hostStatusVisible = boolean(value.hostStatusVisible);
   if (value.mode !== 'host-status' && value.hostStatusVisible !== undefined) invalid();
   if (value.project !== undefined && (!allowHostExtensions || typeof value.project !== 'function')) invalid();
   if (value.projectCapability !== undefined && (!allowHostExtensions || value.project === undefined
     || typeof value.projectCapability !== 'string' || !HOST_CAPABILITY.test(value.projectCapability))) invalid();
+  if (value.forceProtectedExecution !== undefined && (!allowHostExtensions || value.mode !== 'metadata'
+    || typeof value.forceProtectedExecution !== 'boolean')) invalid();
   if (value.mode === 'projected-status') {
     if ((value.projection === undefined) === (value.project === undefined)) invalid();
   } else if (value.projection !== undefined || value.project !== undefined || value.projectCapability !== undefined) invalid();
@@ -102,6 +107,7 @@ function snapshotTool(value: unknown, allowHostExtensions: boolean): GatewayProt
       : {}),
     ...(value.project !== undefined ? { project: value.project as ProtectedStatusProjector } : {}),
     ...(value.projectCapability !== undefined ? { projectCapability: value.projectCapability as string } : {}),
+    ...(value.forceProtectedExecution === true ? { forceProtectedExecution: true } : {}),
   });
 }
 
@@ -189,8 +195,30 @@ export function requiresResultIsolation(
   const plugin = protectedResultPluginPolicy(policy, pluginId);
   if (!plugin) return false;
   if (toolName === undefined) return plugin.denyUnlisted || Object.keys(plugin.tools).length > 0;
-  const mode = protectedResultToolPolicy(policy, pluginId, toolName)?.mode;
-  return mode === 'delivery' || mode === 'host-status' || mode === 'projected-status';
+  const tool = protectedResultToolPolicy(policy, pluginId, toolName);
+  return tool?.forceProtectedExecution === true
+    || tool?.mode === 'delivery' || tool?.mode === 'host-status' || tool?.mode === 'projected-status';
+}
+
+/** Legacy array membership adds mandatory isolation, but it never admitted a
+ * previously unknown tool into a deny-by-default catalog and never changed a
+ * metadata tool's lifetime semantics. Object declarations are the explicit
+ * migration path for adding new tools. */
+function mergedTools(
+  previous: GatewayProtectedResultPluginPolicy,
+  extra: GatewayProtectedResultPluginPolicy,
+): Readonly<Record<string, GatewayProtectedResultToolPolicy>> {
+  if (previous.denyUnlisted && !extra.readProtectionDeclared) {
+    const tools: Record<string, GatewayProtectedResultToolPolicy> = { ...previous.tools };
+    for (const name of Object.keys(extra.tools)) {
+      const declared = tools[name];
+      if (declared?.mode === 'metadata') {
+        tools[name] = Object.freeze({ ...declared, forceProtectedExecution: true });
+      }
+    }
+    return Object.freeze(tools);
+  }
+  return Object.freeze({ ...extra.tools, ...previous.tools });
 }
 
 /** Merge host defaults with session additions. Existing defaults win duplicate
@@ -204,7 +232,7 @@ export function mergeResultEgressPolicies(
   for (const [pluginId, extra] of Object.entries(addition)) {
     const previous = combined[pluginId];
     combined[pluginId] = previous && !extra.replaceHostDefaults ? Object.freeze({
-      tools: Object.freeze({ ...extra.tools, ...previous.tools }),
+      tools: mergedTools(previous, extra),
       hostStatusVisible: previous.hostStatusVisible || extra.hostStatusVisible,
       resourceOpaque: previous.resourceOpaque || extra.resourceOpaque,
       cardTitleOnly: previous.cardTitleOnly || extra.cardTitleOnly,

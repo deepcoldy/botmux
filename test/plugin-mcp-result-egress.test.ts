@@ -250,15 +250,37 @@ describe('host-required MCP result isolation', () => {
     const configured = { 'data-mcp': ['sensitive'], 'test-plugin': ['sensitive'] };
     const merged = protectedResultEgressPolicy(true, configured)!;
     expect(merged['data-mcp']!.tools.run_query_for_user?.mode).toBe('delivery');
-    expect(merged['data-mcp']!.tools.sensitive?.mode).toBe('delivery');
+    expect(merged['test-plugin']!.tools.sensitive?.mode).toBe('delivery');
+    expect(merged['data-mcp']!.tools.sensitive).toBeUndefined();
     configured['data-mcp'].length = 0;
-    expect(merged['data-mcp']!.tools.sensitive?.mode).toBe('delivery');
+    expect(merged['data-mcp']!.tools.sensitive).toBeUndefined();
     expect(protectedResultEgressPolicy(false, configured)).toBeUndefined();
     const { client } = await setup({
       resultEgressPolicy: protectedResultEgressPolicy(false), protectedResultDeliveryAvailable: () => false,
     }, ['data-mcp']);
     const result = await client.callTool({ name: 'run_query_for_user', arguments: { mode: 'missing' } });
     expect(JSON.stringify(result)).toContain(CANARY);
+  });
+
+  it('keeps legacy array metadata members isolated without delivery lifetime or unknown admission', async () => {
+    const begin = vi.fn();
+    const { client, delivered } = await setup({
+      resultEgressPolicy: protectedResultEgressPolicy(true, {
+        'data-mcp': ['data_mcp_query_plan', 'future_data_tool'],
+      }),
+      protectedCallLifetime: begin,
+    }, ['data-mcp']);
+    const result = await client.callTool({ name: 'data_mcp_query_plan', arguments: { mode: 'with-delivery' } });
+    expect(result).toEqual(SUBMITTED);
+    expect(JSON.stringify(result)).not.toContain(CANARY);
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(begin).not.toHaveBeenCalled();
+
+    await expect(client.callTool({ name: 'future_data_tool', arguments: { mode: 'with-delivery' } }))
+      .rejects.toThrow('protected_result_unavailable');
+    expect(delivered).toHaveBeenCalledTimes(1);
+    const executed = readFileSync(join(pluginHome('data-mcp'), 'executed'), 'utf8');
+    expect(executed.trim().split('\n')).toHaveLength(1);
   });
 
   it('does not let a duplicate session declaration downgrade locked compatibility defaults', () => {
