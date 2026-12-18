@@ -6544,21 +6544,25 @@ function boundLarkToolRequest(req: IncomingMessage, sessionId: string, appId?: s
 
 /**
  * Membership of a live session for its principal fallback: the kernel proof
- * that the caller descends from the session root, else the bound-session
- * access key. The key covers callers the kernel cannot trace to the root (an
- * orphaned background job, a reparented subthread, an unresolved peer); it
- * selects only the session principal, never a speaker. Membership holds only
- * in the worker generation the request arrived in, and every answer after an
- * await calls the returned check again.
+ * that the caller descends from the session root, else, for a bot that opted
+ * into `sessionKeyProof`, the bound-session access key. The key covers callers
+ * the kernel cannot trace to the root (an orphaned background job, a
+ * reparented subthread, an unresolved peer); it selects only the session
+ * principal, never a speaker. Any same-UID process can read or replace the
+ * binding file, so the opt-in makes the UID one trust domain. Membership holds
+ * only in the worker generation the request arrived in, and every answer after
+ * an await calls the returned check again.
  */
 function sessionMembership(req: IncomingMessage, sessionId: string, arrivalGeneration: number | undefined,
   kernelProof: () => DaemonSession | null,
   findSession: (sessionId: string) => DaemonSession | undefined = findActiveBySessionId): (() => boolean) | null {
   const keyHolder = (): DaemonSession | null => {
     const ds = findSession(sessionId);
-    return ds && ds.session.sessionId === sessionId && ds.session.status === 'active'
+    if (!ds || ds.session.sessionId !== sessionId || ds.session.status !== 'active') return null;
+    const botConfig = (() => { try { return getBot(ds.larkAppId).config; } catch { return undefined; } })();
+    return botConfig?.sessionKeyProof === true
       && larkToolIdentityEnabled({ chatId: ds.chatId, apiOnly: ds.initConfig?.apiOnly, headless: ds.session.headless })
-      && boundLarkToolRequest(req, sessionId, ds.larkAppId) ? ds : null;
+      && boundLarkToolRequest(req, sessionId, ds.larkAppId, botConfig) ? ds : null;
   };
   const member = () => {
     const ds = kernelProof() ?? keyHolder();

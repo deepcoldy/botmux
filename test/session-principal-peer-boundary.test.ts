@@ -150,7 +150,16 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
     ds.managedTurnOrigin = undefined;
   }
 
+  it.each(routes)('refuses %s outside session lineage even with the session access key unless the bot opted in', async route => {
+    const response = await call(route, {}, true);
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
+    expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
+    expect(grants).toEqual([]);
+  });
+
   it.each(['identity', 'actor'] as const)('refuses %s without session lineage or the session access key and makes no grant', async route => {
+    botConfig.sessionKeyProof = true;
     const response = await call(route);
     expect(response.status).toBe(403);
     expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_alice'));
@@ -158,6 +167,7 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
   });
 
   it.each(routes)('serves %s outside session lineage as the session principal with the session access key', async route => {
+    botConfig.sessionKeyProof = true;
     const response = await call(route, {}, true);
     expect(response.status).toBe(200);
     if (route === 'identity') expect(response.body.env).toContain(cloudJwt('on_alice'));
@@ -167,6 +177,7 @@ describe.skipIf(process.platform !== 'linux')('session-principal IPC process and
   });
 
   it('refuses an arbitrary as principal with the session access key but without live-turn speaker proof', async () => {
+    botConfig.sessionKeyProof = true;
     const response = await call('identity', { as: BOB }, true);
     expect(response.status).toBe(403);
     expect(JSON.stringify(response.body)).not.toContain(cloudJwt('on_bobby'));

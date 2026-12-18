@@ -176,6 +176,8 @@ describe('bytedcli / codebase / git credentials outside the live turn', () => {
     ds.session.identityPrincipalOpenId = ALICE;
     arrange();
     const key = sessionAccessKey();
+    expect(await bytedcliIdentity({}, 'bytedcli', key)).toMatchObject({ status: 403, body: { reason } });
+    botConfig.sessionKeyProof = true;
     const granted = await bytedcliIdentity({}, 'bytedcli', key);
     expect(granted.status).toBe(200);
     expect(granted.body).toMatchObject({ status: 'verified', identityTurnId: `session:${ALICE}` });
@@ -315,6 +317,8 @@ describe('git author (botmux actor current)', () => {
     ds.managedTurnOrigin = undefined;
     ds.session.identityPrincipalOpenId = ALICE;
     arrange();
+    expect((await actor(sessionAccessKey())).status).toBe(403);
+    botConfig.sessionKeyProof = true;
     expect((await actor()).status).toBe(403);
     expect((await actor('f'.repeat(64))).status).toBe(403);
     expect(await actor(sessionAccessKey())).toMatchObject({ status: 200, body: { actor: { email: 'alice@example.com' } } });
@@ -342,6 +346,7 @@ describe('lark-cli --as user outside the live turn', () => {
     ['no live turn is left (bgnotify-01, lineage-02)', () => { ds.managedTurnOrigin = undefined; }],
     // lineage-02/09: a nohup lane outside the session process tree, during a live turn.
     ['the caller cannot be traced to the session (lineage-02, lineage-09)', () => {
+      botConfig.sessionKeyProof = true;
       vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
     }],
     // bgnotify-11, platformturn-03/07, identity-04: a scheduled or retry turn with nobody behind it.
@@ -359,6 +364,14 @@ describe('lark-cli --as user outside the live turn', () => {
     const response = await larkUser();
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ ok: true, mode: 'user', appId: 'cli_platform', credential: 'uat-on_alice' });
+  });
+
+  it('refuses a caller that cannot be traced to the session unless the bot opted into sessionKeyProof', async () => {
+    ds.session.identityPrincipalOpenId = ALICE;
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });
+    const response = await larkUser();
+    expect(response.status).toBe(403);
+    expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
   });
 
   it('uses the bot owner when no person ever ran a turn here (identity-04, platformturn-03)', async () => {
