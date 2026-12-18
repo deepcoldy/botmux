@@ -85,6 +85,84 @@ function reattachHarness() {
   return h;
 }
 
+describe('TRAE busy input without a surviving rename', () => {
+  it.each([
+    ['human correction', () => input()],
+    ['automatic reminder', () => ({ content: '<botmux_reminder>finish the task</botmux_reminder>', turnId: 'om_reminder' })],
+  ])('keeps fresh %s on ordinary admission while automatic rename is pending', (_label, makeInput) => {
+    const h = reattachHarness();
+    h.scope.lastSpawnPersistentReattach = false;
+    h.scope.pendingSessionRename = 'automatic title';
+    const next = makeInput();
+    h.scope.pendingMessages.splice(0, 1, next);
+    expect(h.scope.recoverSessionRenameAfterPersistentReattach(next)).toBe(false);
+    expect(h.scope.pendingMessages).toEqual([next]);
+    expect(h.scope.pendingSessionRename).toBe('automatic title');
+    expect(h.scope.notifySessionRenameInputHeld).not.toHaveBeenCalled();
+    expect(h.scope.armSessionRenameReattachRecoveryRetry).not.toHaveBeenCalled();
+    expect(h.scope.cliAdapter.watchSessionRename).not.toHaveBeenCalled();
+    expect(h.scope.sessionRenamePhase).toBe('idle');
+    expect(h.scope.isPromptReady).toBe(false);
+  });
+
+  it('writes a fresh human correction through sendToPty without waiting for automatic rename', async () => {
+    const h = reattachHarness();
+    h.scope.lastSpawnPersistentReattach = false;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.pendingSessionRename = 'automatic title';
+    h.scope.pendingMessages.length = 0;
+    const next = input();
+    expect(h.scope.sendToPty(next.content, next.turnId, { trustedCaller: next.trustedCaller })).toBe(true);
+    expect(h.scope.flushPending).toHaveBeenCalledOnce();
+    await h.scope.flushPending.mock.results[0].value;
+    expect(h.scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(h.scope.pendingMessages).toHaveLength(0);
+    expect(h.scope.pendingSessionRename).toBe('automatic title');
+    expect(h.scope.notifySessionRenameInputHeld).not.toHaveBeenCalled();
+    expect(h.scope.isPromptReady).toBe(false);
+  });
+
+  it.each(['unattributed reminder', 'foreign native identity', 'administrative command'])
+    ('keeps reattached %s held without reporting a rename failure', kind => {
+      const h = reattachHarness();
+      const next = kind === 'administrative command' ? undefined
+        : kind === 'unattributed reminder' ? { content: 'reminder', turnId: 'om_reminder' } : input();
+      if (kind === 'foreign native identity') h.scope.findTraexRolloutSetByPid = () => new Set(['foreign-id']);
+      expect(h.scope.recoverSessionRenameAfterPersistentReattach(next)).toBe(true);
+      expect(h.scope.armSessionRenameReattachRecoveryRetry).toHaveBeenCalledOnce();
+      expect(h.scope.notifySessionRenameInputHeld).not.toHaveBeenCalled();
+      expect(h.scope.sessionRenameHoldNoticeSent).toBe(false);
+      expect(h.scope.cliAdapter.watchSessionRename).not.toHaveBeenCalled();
+      expect(h.scope.sessionRenamePhase).toBe('idle');
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.isPromptReady).toBe(false);
+    });
+
+  it('rechecks a busy restored reminder without issuing rename notices or consuming its notice latch', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = reattachHarness();
+      h.scope.pendingMessages.splice(0, 1, { content: 'reminder', turnId: 'om_reminder' });
+      Object.assign(h.scope, {
+        SESSION_RENAME_FAST_RECHECK_WINDOW_MS: 30_000, SESSION_RENAME_RECHECK_MS: 2_000,
+        SESSION_RENAME_SLOW_RECHECK_MS: 10_000,
+      });
+      h.scope.armSessionRenameReattachRecoveryRetry = loadWorkerFunction('armSessionRenameReattachRecoveryRetry', h.scope);
+      await h.flush();
+      expect(h.scope.sessionRenameReattachRetryTimer).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(4_001);
+      expect(h.scope.flushPending).toHaveBeenCalledTimes(2);
+      expect(h.scope.pendingMessages).toHaveLength(1);
+      expect(h.scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+      expect(h.scope.notifySessionRenameInputHeld).not.toHaveBeenCalled();
+      expect(h.scope.sessionRenameHoldNoticeSent).toBe(false);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('plain TRAE busy input after persistent worker reattach', () => {
   it('flushes a fresh human correction without a new idle event or rename recovery', async () => {
     const h = reattachHarness();
