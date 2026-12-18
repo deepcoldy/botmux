@@ -336,6 +336,7 @@ export const messages: Record<string, string> = {
   'card.status.tool_running': '工具执行中',
   'card.status.worker_alive': '工作进程在线',
   'card.status.activity_elapsed': '本轮已运行 {seconds} 秒',
+  'card.status.queued_messages': '排队 {count} 条',
   'card.status.activity_progress_age': '最近执行活动在 {seconds} 秒前',
   'card.status.idle': '等待输入',
   'card.status.idle_silent': '✓ 本轮已结束（AI 判断无需回复） · 等待输入',
@@ -3187,6 +3188,8 @@ export const messages: Record<string, string> = {
   'card.btw_answer_from_screen': '_（从终端屏幕读取，较长的回答可能不完整）_',
   'card.local_turn_resumed': '🖥️ 终端本地对话续传（daemon 重启时模型正在输出）',
   'card.local_turn': '🖥️ 终端本地对话（在 adopted pane 中直接输入，已同步至飞书）',
+  'codex.upgrade_steer_rejected': '升级期间原任务已结束或拒绝了本次补充。这条消息未执行，请确认后重新发送。',
+  'codex.upgrade_queue': '升级后暂时无法将这条消息插入当前任务，已排队。用 /status 查看进度，或发「/btw 怎样了」单独提问。',
   'card.codex_app_shared_turn': '🖥️ Codex App 共享对话（已同步至飞书）',
 
   // Scheduler announcements

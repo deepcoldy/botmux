@@ -207,6 +207,10 @@ export interface HistoryState {
   loading: boolean;
   loadingMore?: boolean;
   loadMoreFailed?: boolean;
+  deferredCardCount?: number;
+  /** Cold card ids the server did not fully resolve in the first paint; these
+   *  must be background-hydrated even if they already carry a partial card. */
+  deferredCardIds?: string[];
   messages: HistoryMessageItem[];
   ownerOpenId?: string;
   scope?: 'chat' | 'thread';
