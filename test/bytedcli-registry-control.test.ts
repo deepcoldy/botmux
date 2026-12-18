@@ -63,18 +63,42 @@ describe('configuration migration and control',()=>{
     expect(rolled.activationRevision).toBe(before.activationRevision);
   });
 
-  it('rejects unconditional prefix-overlapping declarations that cannot be uniquely routed at runtime', () => {
-    const seed = structuredClone(createBytedcliRegistrySeed()) as any;
-    const template = seed.business[0];
-    seed.business.push(
-      { ...structuredClone(template), id: 'prefix.future', path: ['future'], match: undefined },
-      { ...structuredClone(template), id: 'prefix.future.lookup', path: ['future', 'lookup'], match: undefined },
-    );
-    expect(() => parseBytedcliCommandRegistry(seed)).toThrow('ambiguous_command_declaration');
-    // A conditional prefix is still allowed because its match gates runtime routing.
-    const conditional = structuredClone(seed);
-    conditional.business[conditional.business.length - 2].match = { $op: 'eq', args: [{ $get: ['values', '--x'] }, 'a'] };
-    expect(() => parseBytedcliCommandRegistry(conditional)).not.toThrow();
+  it('rejects prefix-overlapping declarations that cannot be uniquely routed', () => {
+    const t = structuredClone(createBytedcliRegistrySeed()) as any;
+    const template = t.business[0];
+    const mk = (id: string, path: string[], extra: Record<string, unknown> = {}) =>
+      ({ ...structuredClone(template), id, path, aliases: [], match: undefined, ...extra });
+    // Two unconditional distinct ids (both directions of the prefix).
+    const bothUncond = structuredClone(t);
+    bothUncond.business.push(mk('prefix.future', ['future']), mk('prefix.future.lookup', ['future', 'lookup']));
+    expect(() => parseBytedcliCommandRegistry(bothUncond)).toThrow('ambiguous_command_declaration');
+    // Unconditional short + conditional long that can be true at runtime is still
+    // not deterministically routable (Kimi counterexample).
+    const oneCond = structuredClone(t);
+    oneCond.business.push(mk('prefix.future', ['future']),
+      mk('prefix.future.lookup', ['future', 'lookup'], { match: { $literal: true } }));
+    expect(() => parseBytedcliCommandRegistry(oneCond)).toThrow('ambiguous_command_declaration');
+    // Same id path + extending alias is order/word-count dependent.
+    const selfPrefix = structuredClone(t);
+    selfPrefix.business.push(mk('self.future', ['future'], { aliases: [['future', 'lookup']] }));
+    expect(() => parseBytedcliCommandRegistry(selfPrefix)).toThrow('ambiguous_command_declaration');
+    // Two conditional distinct ids are allowed (author-provided exclusive gates),
+    // mirroring the exact-path guard.
+    const bothCond = structuredClone(t);
+    const gate = { $op: 'eq', args: [{ $get: ['values', '--x'] }, 'a'] };
+    bothCond.business.push(mk('cond.future', ['cfuture'], { match: gate }),
+      mk('cond.future.lookup', ['cfuture', 'lookup'], { match: gate }));
+    expect(() => parseBytedcliCommandRegistry(bothCond)).not.toThrow();
+    // Same managed API with two invocations in a prefix relationship is order
+    // dependent and must be rejected regardless of array order.
+    const apiSeed = structuredClone(createBytedcliRegistrySeed()) as any;
+    const apiTemplate = apiSeed.apis[0];
+    const inv = (path: string[]) => ({ ...structuredClone(apiTemplate.invocations[0]), path, aliases: [] });
+    for (const order of [['api.foo', 'api.foo bar'], ['api.foo bar', 'api.foo']]) {
+      const apiReg = structuredClone(apiSeed);
+      apiReg.apis.push({ ...structuredClone(apiTemplate), id: 'self.api.prefix', invocations: order.map(p => inv(p.split(' '))) });
+      expect(() => parseBytedcliCommandRegistry(apiReg)).toThrow('ambiguous_command_declaration');
+    }
   });
 
   it('enforces configured Git parameter restrictions for native and alias bundle inputs',()=>{
